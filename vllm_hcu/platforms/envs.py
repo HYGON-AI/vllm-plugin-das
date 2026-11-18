@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND: str = "auto"
     VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = True
     VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = False
+    VLLM_HCU_K3_KDA_FUSED_INPROJ: bool = True
 
 def maybe_convert_int(value: Optional[str]) -> Optional[int]:
     """
@@ -185,6 +186,32 @@ def k3_moe_tighten_telemetry_enabled() -> bool:
 
     return _environment_flag(
         os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", "0")
+    )
+
+
+def k3_kda_fused_inproj_enabled() -> bool:
+    """Merged-QKV fast path for the K3 mixed SlimQuant KDA in_proj.
+
+    Default ON (team ruling): the fused path concatenates the rank-local
+    Q/K/V int8 operands once and runs one W8A8 GEMM on one shared
+    activation quantization, removing two duplicate quant kernels and two
+    GEMM launches per layer per step (stock forward quantizes the
+    identical x once per branch). The merged GEMM consumes the same int8
+    operands and the same per-token activation quantization as the stock
+    branches, and the kernel's int32 accumulation is exact -- a container
+    probe at production N/K compared merged N=192 against the
+    concatenated stock outputs and measured max_abs = 0.000
+    (bit-identical), matching the 1e-3 CUDA smoke gate.
+    ``VLLM_HCU_K3_KDA_FUSED_INPROJ=0`` restores the stock composition; it
+    also stays a per-call fallback for biased branches, an unbuilt merge
+    during capture, and operands that are not all on one CUDA device.
+    Deployments whose Q/K/V widths are not 64-granular should validate
+    against the stock path first (that alignment case is still
+    unprobed).
+    """
+
+    return _environment_flag(
+        os.environ.get("VLLM_HCU_K3_KDA_FUSED_INPROJ", "1")
     )
 
 
