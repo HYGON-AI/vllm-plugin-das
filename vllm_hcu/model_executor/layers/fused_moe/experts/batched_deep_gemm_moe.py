@@ -41,6 +41,10 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_hcu.model_executor.layers.fused_moe.experts.expected_m_policy import (
+    tighten_expected_m,
+)
+
 logger = init_logger(__name__)
 
 
@@ -503,6 +507,41 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             topk=topk_ids.size(-1),
         )
         self._hcu_expected_m_local_tokens = None
+        # Default-on (kill switch VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=0):
+        # replace the even-load-balancing envelope with the real per-expert
+        # peak from the dispatch metadata. round_up(peak, 16) guarantees the
+        # envelope never sits below the true maximum
+        # (docs/vendor_deepgemm_masked_expected_m.md).
+        # Inside a CUDA-graph capture the device-count fallback must not
+        # host-sync (night-20261118 attempt-7 died at PIECEWISE capture
+        # on "operation not permitted when stream is capturing"): reuse the
+        # running max seeded by earlier synced calls in this site's cache
+        # slot, else keep the upstream envelope. On deployed 0.28.1
+        # ``max_num_tokens`` here is the module's fixed workspace capacity,
+        # so the slot is constant per module today (one running max, no
+        # cross-shape overwrite possible; monotone-safe but conservative --
+        # see tighten_expected_m's docstring).
+        peak_cache = getattr(self, "_hcu_expected_m_peak_cache", None)
+        if peak_cache is None:
+            peak_cache = {}
+            self._hcu_expected_m_peak_cache = peak_cache
+        expected_m = tighten_expected_m(
+            expected_m,
+            expert_num_tokens_cpu=(
+                expert_tokens_meta.expert_num_tokens_cpu
+                if expert_tokens_meta is not None
+                else None
+            ),
+            expert_num_tokens=(
+                expert_tokens_meta.expert_num_tokens
+                if expert_tokens_meta is not None
+                else None
+            ),
+            max_tokens_per_expert=max_num_tokens,
+            sync_ok=not torch.cuda.is_current_stream_capturing(),
+            peak_cache=peak_cache,
+            shape_key=int(max_num_tokens),
+        )
 
         if use_w4a8:
             is_situ = (

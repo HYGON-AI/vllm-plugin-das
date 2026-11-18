@@ -99,6 +99,8 @@ if TYPE_CHECKING:
     VLLM_HCU_GLM5NEXT_KDA_STRIDED_INPUTS: bool = True
     VLLM_HCU_K3_DSPARK_DRAFT_KV_DTYPE: str = "auto"
     VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND: str = "auto"
+    VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = True
+    VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = False
 
 def maybe_convert_int(value: Optional[str]) -> Optional[int]:
     """
@@ -147,6 +149,42 @@ def fused_rms_quant_enabled() -> bool:
 
     return optional_custom_op_enabled(
         _environment_flag(os.environ.get("VLLM_HCU_USE_FUSED_RMS_QUANT", "True"))
+    )
+
+
+def k3_moe_tighten_expected_m_enabled() -> bool:
+    """Masked-GEMM ``expected_m`` tightening for the K3 MoE experts.
+
+    Default ON: replace the even-load-balancing estimate with the real
+    per-expert peak from the dispatch metadata (trace evidence: the
+    proprietary masked-GEMM F<float> duration scales with the envelope,
+    not with routed rows). Set ``VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=0``
+    to fall back to the upstream estimate — e.g. if a wheel generation
+    violates the masked_m-bound contract in
+    ``docs/vendor_deepgemm_masked_expected_m.md``. Not coupled to the
+    ``VLLM_HCU_USE_CUSTOM_OPS`` master: this changes a host-side launch
+    envelope only. The GPU-side fallback reads ``expert_num_tokens`` on
+    the host (one sync per MoE layer per step); the CPU-tensor path used
+    by the DeepEP-HT receiver stays sync-free.
+    """
+
+    return _environment_flag(
+        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "1")
+    )
+
+
+def k3_moe_tighten_telemetry_enabled() -> bool:
+    """Host-side tighten-path counters for the masked-GEMM envelope policy.
+
+    Default OFF: the counters live in a module-level dict on the policy
+    and are only touched from host code (the same code that already runs
+    the envelope decision), so the flag is pure observability. Set
+    ``VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY=1`` to get a periodic INFO digest
+    of tightened/capture-hit/passthrough splits per call site.
+    """
+
+    return _environment_flag(
+        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", "0")
     )
 
 
