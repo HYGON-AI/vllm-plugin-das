@@ -277,6 +277,11 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_eplb_model")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_reference_paths")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_mla_gate")),
+    # Capture-time ``torch.cat`` X-ray (diagnosis, not a perf path): logs
+    # each unique cat call site while a cudagraph capture is running, then
+    # disarms itself once its signature budget is exhausted. Kill switch
+    # ``VLLM_HCU_CAT_XRAY=0``; the wrapper always stays a pass-through.
+    _CallbackSpec(_adapter("op_opt", "patch_cat_xray")),
     # fp8 decode epilogue: Triton q-concat + cache-rope route replacing the
     # vendor fused op, which drops warp writes at large B under FULL
     # cudagraph replay. Opt-out: VLLM_HCU_K3_QCAT_TRITON=0.
