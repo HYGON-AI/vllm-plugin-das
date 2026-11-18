@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -602,6 +603,18 @@ def test_worker_boundary_drains_callbacks_deferred_while_target_imported() -> No
         calls.append,
         targets=f"{name}.TARGET",
     )
+    # Capture the evidence logger's records directly (a dedicated handler, not
+    # caplog's root handler, so the assertion does not depend on the vllm
+    # logger's propagation configuration and cannot see a record twice).
+    evidence_logger = logging.getLogger("vllm.hcu.worker")
+    captured: list[logging.LogRecord] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record)
+
+    capture = _CaptureHandler()
+    evidence_logger.addHandler(capture)
     try:
         # nothing is applied while the target spec is still executing
         assert calls == []
@@ -610,7 +623,73 @@ def test_worker_boundary_drains_callbacks_deferred_while_target_imported() -> No
             require_applied=False, coordinator=coordinator
         )
         assert calls == [module]
-        # the drain is idempotent: an applied callback is never re-run
+        late_warnings = [
+            record
+            for record in captured
+            if record.name == "vllm.hcu.worker"
+            and "applied late" in record.getMessage()
+        ]
+        assert len(late_warnings) == 1
+        assert "worker.test.deferred" in late_warnings[0].getMessage()
+        # the drain is idempotent: an applied callback is never re-run and the
+        # late-application warning is not repeated
+        worker_dispatcher.validate_worker_patches(
+            require_applied=False, coordinator=coordinator
+        )
+        assert calls == [module]
+        assert len(
+            [
+                record
+                for record in captured
+                if record.name == "vllm.hcu.worker"
+                and "applied late" in record.getMessage()
+            ]
+        ) == 1
+    finally:
+        evidence_logger.removeHandler(capture)
+        sys.modules.pop(name, None)
+        coordinator.reset_for_tests()
+
+
+def test_worker_boundary_rejects_required_chain_applied_late() -> None:
+    """A required chain drained only at the terminal boundary fails closed.
+
+    ``require_applied=True`` promises to reject an enabled required chain that
+    did not reach its construction-time patches.  Applying it after the
+    model/communicator graph loaded cannot be trusted to reproduce the
+    construction-time effect, so the terminal drain must raise instead of
+    accepting a half-effective chain.
+    """
+
+    name = "hcu_worker_dispatcher_late_required_target"
+    required_id = "worker.framework_opt.forward_context.hcu_runtime_fields"
+    assert required_id in worker_dispatcher._REQUIRED_TERMINAL_IDS
+    coordinator = ExactImportCoordinator(registry=PatchRegistry())
+    module = ModuleType(name)
+    spec = importlib.machinery.ModuleSpec(name, loader=None)
+    spec._initializing = True
+    module.__spec__ = spec
+    sys.modules[name] = module
+    calls: list[ModuleType] = []
+
+    coordinator.register_callback(
+        required_id,
+        name,
+        calls.append,
+        targets=f"{name}.TARGET",
+        feature_enabled=True,
+    )
+    try:
+        assert calls == []
+        spec._initializing = False
+        with pytest.raises(RuntimeError, match="applied only late.*not guaranteed"):
+            worker_dispatcher.validate_worker_patches(
+                require_applied=True, coordinator=coordinator
+            )
+        # the callback did run (the late drain is not skipped) but its late
+        # application is rejected for the required chain
+        assert calls == [module]
+        # without the fail-closed contract the same boundary is tolerated
         worker_dispatcher.validate_worker_patches(
             require_applied=False, coordinator=coordinator
         )

@@ -1040,6 +1040,12 @@ def validate_worker_patches(
     Feature-off callbacks may remain armed indefinitely.  Model-specific
     always-on compatibility callbacks are intentionally outside this terminal
     set because their modules are not expected in every model family.
+
+    Callbacks whose target was still mid-import when they were registered are
+    drained at the top of this boundary first.  When ``require_applied`` is
+    set, a required chain drained only here is rejected
+    (``RuntimeError``): applying it after the model/communicator graph loaded
+    cannot be trusted to reproduce its construction-time effect.
     """
 
     if not isinstance(require_applied, bool):
@@ -1047,18 +1053,45 @@ def validate_worker_patches(
     coordinator = IMPORT_COORDINATOR if coordinator is None else coordinator
     # Terminal worker boundary: apply callbacks whose target finished
     # importing after registration (see _drain_ready_callbacks) before the
-    # required-chain check reads their status.  A construction-time patch
-    # applied only now (after the model/communicator graph loaded) may be
-    # only partially effective, so report it loudly instead of silently
-    # accepting a half-applied patch.
+    # required-chain check reads their status.
+    #
+    # A required construction-time patch (communicator/forward-context/
+    # DeepEP chain) applied only here, after the model and communicator graph
+    # loaded, cannot be trusted to have its construction-time effect: the
+    # caller asked this function to fail closed on such a chain, so a late
+    # required patch is rejected instead of being silently accepted.  Late
+    # non-required patches are reported as a bounded WARNING only.
     late = _drain_ready_callbacks(coordinator)
     if late:
-        _logger.warning(
-            "HCU worker patches applied late at the terminal worker boundary "
-            "(after model/communicator load): %s; a construction-time patch "
-            "applied this late may be only partially effective",
-            ", ".join(late),
-        )
+        late_ids = set(late)
+        required_late: list[str] = []
+        optional_late: list[str] = []
+        for registration in coordinator.registrations():
+            if registration.patch_id not in late_ids:
+                continue
+            if (
+                registration.patch_id in _REQUIRED_TERMINAL_IDS
+                and registration.feature_enabled
+            ):
+                required_late.append(registration.patch_id)
+            else:
+                optional_late.append(registration.patch_id)
+        warned = late if not require_applied else optional_late
+        if warned:
+            _logger.warning(
+                "HCU worker patches applied late at the terminal worker "
+                "boundary (after model/communicator load): %s; a "
+                "construction-time patch applied this late may be only "
+                "partially effective",
+                ", ".join(sorted(warned)),
+            )
+        if required_late and require_applied:
+            raise RuntimeError(
+                "enabled HCU worker feature chain was applied only late at "
+                "the terminal worker boundary (after model/communicator "
+                "load), so its construction-time effect is not guaranteed: "
+                + ", ".join(sorted(required_late))
+            )
     _raise_latched_or_required_failures(coordinator)
     if not require_applied:
         return
