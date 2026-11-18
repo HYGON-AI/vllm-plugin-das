@@ -38,13 +38,16 @@ def test_flag_off_returns_estimate_untouched(monkeypatch):
     )
 
 
-def test_default_on_without_env(monkeypatch):
+def test_default_off_without_env(monkeypatch):
+    # Measured regression: enabling the tighten policy made the vendor
+    # dispatch pick the slower MT64x128 masked GEMM (+3.4 ms/step), so the
+    # default is OFF and the upstream estimate passes through untouched.
     monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", raising=False)
     assert (
         tighten_expected_m(
             96, expert_num_tokens_cpu=_cpu([37, 4]), max_tokens_per_expert=128
         )
-        == 48
+        == 96
     )
 
 

@@ -118,12 +118,17 @@ def tighten_expected_m(
     peak_cache: dict | None = None,
     shape_key=None,
 ) -> int:
-    """Return the tightened launch envelope (default-on policy).
+    """Return the tightened launch envelope (default-OFF policy).
+
+    Default OFF since the 2026-11-18 controlled A/B on nmz22: tightening
+    made the vendor dispatch pick the slower ``MT64x128`` masked GEMM
+    (+3.4 ms/step at bs16 decode), so the upstream estimate passes through
+    unless ``VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=1`` is set explicitly.
 
     ``expert_num_tokens_cpu`` is preferred: a host tensor costs nothing.
     The device-tensor fallback performs one host sync and exists for the
     DeepEP-LL path whose metadata never lands on the CPU. With the flag
-    set to ``0`` (kill switch) or no counts available, the upstream
+    set to ``0`` (default) or no counts available, the upstream
     estimate is returned untouched.
 
     ``sync_ok=False`` marks a CUDA-graph capture context: a device-count

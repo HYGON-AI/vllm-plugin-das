@@ -99,7 +99,7 @@ if TYPE_CHECKING:
     VLLM_HCU_GLM5NEXT_KDA_STRIDED_INPUTS: bool = True
     VLLM_HCU_K3_DSPARK_DRAFT_KV_DTYPE: str = "auto"
     VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND: str = "auto"
-    VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = True
+    VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = False
     VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = True
     VLLM_HCU_K3_KDA_FUSED_INPROJ: bool = True
     VLLM_HCU_K3_KDA_PACK_VIEW: bool = True
@@ -157,21 +157,23 @@ def fused_rms_quant_enabled() -> bool:
 def k3_moe_tighten_expected_m_enabled() -> bool:
     """Masked-GEMM ``expected_m`` tightening for the K3 MoE experts.
 
-    Default ON: replace the even-load-balancing estimate with the real
-    per-expert peak from the dispatch metadata (trace evidence: the
-    proprietary masked-GEMM F<float> duration scales with the envelope,
-    not with routed rows). Set ``VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=0``
-    to fall back to the upstream estimate — e.g. if a wheel generation
-    violates the masked_m-bound contract in
-    ``docs/vendor_deepgemm_masked_expected_m.md``. Not coupled to the
-    ``VLLM_HCU_USE_CUSTOM_OPS`` master: this changes a host-side launch
-    envelope only. The GPU-side fallback reads ``expert_num_tokens`` on
-    the host (one sync per MoE layer per step); the CPU-tensor path used
-    by the DeepEP-HT receiver stays sync-free.
+    Default OFF (controlled A/B on nmz22, 2026-11-18, same commit tree,
+    bs16/4000/128 decode): tightening made the vendor dispatch pick the
+    ``MT64x128`` masked-GEMM configuration instead of ``MT16x128`` and cost
+    +3.4 ms/step (42.17 -> 38.77 ms/step wall when disabled).  Set
+    ``VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=1`` to re-enable it for
+    experiments when a wheel/config generation actually benefits: the policy
+    replaces the even-load-balancing estimate with the real per-expert peak
+    from the dispatch metadata (the proprietary masked-GEMM F<float>
+    duration can scale with the envelope rather than routed rows).  Not
+    coupled to the ``VLLM_HCU_USE_CUSTOM_OPS`` master: this changes a
+    host-side launch envelope only.  The GPU-side fallback reads
+    ``expert_num_tokens`` on the host (one sync per MoE layer per step); the
+    CPU-tensor path used by the DeepEP-HT receiver stays sync-free.
     """
 
     return _environment_flag(
-        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "1")
+        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "0")
     )
 
 

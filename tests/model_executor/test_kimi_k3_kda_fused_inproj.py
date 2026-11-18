@@ -96,10 +96,13 @@ def test_env_flag_defaults_on(monkeypatch):
     assert k3_kda_pack_view_enabled() is True
     monkeypatch.setenv("VLLM_HCU_K3_KDA_PACK_VIEW", "0")
     assert k3_kda_pack_view_enabled() is False
-    # Tighten policy and its digest are default-on: a plain serve run must
-    # prove the K3 MoE envelope optimization engaged without any env var.
+    # Tighten policy is default-OFF after the nmz22 controlled A/B (enabling
+    # it made the vendor dispatch pick the slower MT64x128 masked GEMM), its
+    # telemetry digest stays default-on for diagnosis.
     monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", raising=False)
     monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", raising=False)
+    assert k3_moe_tighten_expected_m_enabled() is False
+    monkeypatch.setenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "1")
     assert k3_moe_tighten_expected_m_enabled() is True
     assert k3_moe_tighten_telemetry_enabled() is True
 

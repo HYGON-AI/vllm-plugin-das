@@ -39,11 +39,16 @@ decode steps pay a multi-x dead-loop overhead.
 
 ## Consumer change enabled by this contract
 
-`id: tighten-expected-m` — default-on (`VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M`,
-set `=0` to bypass), the plugin replaces the even-split estimate with
+`id: tighten-expected-m` — **default OFF** since the 2026-11-18 nmz22
+controlled A/B: with the policy enabled (`VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M=1`,
+set `=0` or leave unset to bypass) the vendor dispatch selected the
+`MT64x128` masked-GEMM configuration instead of `MT16x128` and the decode
+step went from 38.77 ms to 42.17 ms at bs16/4000/128 (same commit tree,
+same bench). The policy replaces the even-split estimate with
 `round_up(max_e masked_m[e], 16)` clamped to `[16, max_num_tokens]`
-(`expected_m_policy.tighten_expected_m`). This is safe iff requirement 1
-holds; if a wheel violates it, set the env back to `0` — the patch is fully
+(`expected_m_policy.tighten_expected_m`). Re-enable it for experiments when
+a wheel/config generation actually benefits; it is safe iff requirement 1
+holds — if a wheel violates it, keep the policy bypassed: the patch is fully
 bypassed at the policy function.
 
 ## Ask
