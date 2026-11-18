@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = True
     VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = False
     VLLM_HCU_K3_KDA_FUSED_INPROJ: bool = True
+    VLLM_HCU_K3_KDA_PACK_VIEW: bool = True
 
 def maybe_convert_int(value: Optional[str]) -> Optional[int]:
     """
@@ -212,6 +213,28 @@ def k3_kda_fused_inproj_enabled() -> bool:
 
     return _environment_flag(
         os.environ.get("VLLM_HCU_K3_KDA_FUSED_INPROJ", "1")
+    )
+
+
+def k3_kda_pack_view_enabled() -> bool:
+    """View-only packing for the fused K3 mixed KDA in_proj output.
+
+    Default ON, data-driven: the capture probe found the fused path's
+    ``[Q|K|V|G|Fa|B]`` pack cat on every KDA layer of every captured graph
+    (M x 12448 bf16 per layer per step, 6.4 MB at M=256). The only consumer,
+    ``KimiK3DeltaAttention.forward``, splits that tensor right back into
+    the same pieces it was built from, so the fused path now returns the
+    two contiguous producers and materializes the split views on demand.
+    Values, dtypes, layouts and the downstream code are unchanged; any
+    tensor-like use the split consumer does not cover (``shape``,
+    arithmetic, torch functions) materializes the stock cat, so an unknown
+    consumer keeps the old semantics. ``torch.compile`` tracing also keeps
+    the cat, so a compiled graph never sees a non-tensor intermediate.
+    ``VLLM_HCU_K3_KDA_PACK_VIEW=0`` restores the cat unconditionally.
+    """
+
+    return _environment_flag(
+        os.environ.get("VLLM_HCU_K3_KDA_PACK_VIEW", "1")
     )
 
 

@@ -81,11 +81,19 @@ def test_kill_switch_keeps_stock_composition(monkeypatch):
 def test_env_flag_defaults_on(monkeypatch):
     """Team default: the fused path is armed without any env var."""
     monkeypatch.delenv("VLLM_HCU_K3_KDA_FUSED_INPROJ", raising=False)
-    from vllm_hcu.platforms.envs import k3_kda_fused_inproj_enabled
+    from vllm_hcu.platforms.envs import (
+        k3_kda_fused_inproj_enabled,
+        k3_kda_pack_view_enabled,
+    )
 
     assert k3_kda_fused_inproj_enabled() is True
     monkeypatch.setenv("VLLM_HCU_K3_KDA_FUSED_INPROJ", "0")
     assert k3_kda_fused_inproj_enabled() is False
+    # The probe-driven pack-view elimination is default-on as well.
+    monkeypatch.delenv("VLLM_HCU_K3_KDA_PACK_VIEW", raising=False)
+    assert k3_kda_pack_view_enabled() is True
+    monkeypatch.setenv("VLLM_HCU_K3_KDA_PACK_VIEW", "0")
+    assert k3_kda_pack_view_enabled() is False
 
 
 def test_merge_concatenates_operands_rank_local(fused_on):
@@ -134,6 +142,120 @@ def test_fused_path_shares_one_quant(monkeypatch, fused_on):
     assert proj._calls == ["g"]
     assert seen["shape"] == (3 * _ROWS, _COLS)
     assert packed.shape == (3, _ROWS * 3 + _GATE)
+    # default-on pack view: the shape came from the lazy stock cat fallback,
+    # while the layer's own split is served by views.
+    parts = packed.split((3 * _ROWS, _GATE), dim=-1)
+    assert [tuple(part.shape) for part in parts] == [(3, 3 * _ROWS), (3, _GATE)]
+
+
+# ---------------------------------------------------------------------------
+# Probe-driven pack-view elimination: the capture probe attributed a hot
+# (M, 9216)+(M, 3232) cat to the fused pack; the only consumer splits it
+# straight back, so the fused path returns views instead.
+# ---------------------------------------------------------------------------
+
+
+def _fixed_fused_kernels(monkeypatch, *, qkv_fill=1.0, gate_fill=2.0):
+    import vllm_hcu.model_executor.layers.quantization.int8_runtime as rt
+    import lightop.quant as _lq
+
+    def _fake_apply(input, weight, weight_scale, params_dtype, **kwargs):
+        return torch.full((*input.shape[:-1], weight.shape[0]), qkv_fill,
+                          dtype=torch.bfloat16)
+
+    def _fake_quant(tensor):
+        x_q = torch.zeros_like(tensor, dtype=torch.int8)
+        x_s = torch.ones(*tensor.shape[:-1], 1, dtype=torch.float32,
+                         device=tensor.device)
+        return x_q, x_s
+
+    monkeypatch.setattr(rt, "apply_int8_linear", _fake_apply)
+    monkeypatch.setattr(_lq, "per_token_quant_int8", _fake_quant)
+
+
+def _count_cats(monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real_cat = torch.cat
+
+    def _cat(*args, **kwargs):
+        calls.append(1)
+        return real_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", _cat)
+    return calls
+
+
+def _fused_proj(monkeypatch, *, gate_fill=2.0):
+    proj = _stub()
+    proj._merge_qkv_weights()
+    calls = proj._calls
+
+    def _gate(x):
+        calls.append("g")
+        return (
+            torch.full((*x.shape[:-1], _GATE), gate_fill, dtype=torch.bfloat16),
+            None,
+        )
+
+    proj.fp_gate = _gate
+    _fixed_fused_kernels(monkeypatch)
+    return proj
+
+
+def test_pack_view_skips_the_packed_cat(monkeypatch, fused_on):
+    from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import (
+        _PackedQKVGateSplit,
+    )
+
+    proj = _fused_proj(monkeypatch)
+    qkv = torch.ones(2, 3 * _ROWS, dtype=torch.bfloat16)
+    gate = torch.full((2, _GATE), 2.0, dtype=torch.bfloat16)
+    expected = torch.cat((qkv, gate), dim=-1)  # reference, before counting
+    cats = _count_cats(monkeypatch)
+    x = torch.randn(2, _COLS, dtype=torch.bfloat16)
+    packed, bias = proj.forward(x)
+    assert bias is None
+    assert cats == []  # eager fused forward builds no packed cat
+    assert isinstance(packed, _PackedQKVGateSplit)
+    parts = packed.split([3 * _ROWS, _GATE], dim=-1)
+    assert torch.equal(parts[0], qkv) and torch.equal(parts[1], gate)
+    # an unrelated tensor-like use still materializes the exact stock cat
+    assert bool(torch.equal(packed, expected))
+    assert cats == [1]
+    assert proj._calls == ["g"]
+
+
+def test_pack_view_kill_switch_restores_cat(monkeypatch, fused_on):
+    monkeypatch.setenv("VLLM_HCU_K3_KDA_PACK_VIEW", "0")
+    proj = _fused_proj(monkeypatch)
+    cats = _count_cats(monkeypatch)
+    x = torch.randn(2, _COLS, dtype=torch.bfloat16)
+    packed, _ = proj.forward(x)
+    assert isinstance(packed, torch.Tensor)
+    assert tuple(packed.shape) == (2, 3 * _ROWS + _GATE)
+    assert cats == [1]
+
+
+def test_pack_view_keeps_cat_when_compiling(monkeypatch, fused_on):
+    proj = _fused_proj(monkeypatch)
+    cats = _count_cats(monkeypatch)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True,
+                        raising=False)
+    x = torch.randn(2, _COLS, dtype=torch.bfloat16)
+    packed, _ = proj.forward(x)
+    assert isinstance(packed, torch.Tensor)
+    assert cats == [1]
+
+
+def test_pack_view_drops_unused_padding_tail(monkeypatch, fused_on):
+    proj = _fused_proj(monkeypatch)
+    x = torch.randn(2, _COLS, dtype=torch.bfloat16)
+    packed, _ = proj.forward(x)
+    # in_proj padding is the trailing split size; the layer reads [:4] only.
+    parts = packed.split([3 * _ROWS, _GATE, 5], dim=-1)
+    assert len(parts) == 2
+    assert tuple(parts[0].shape) == (2, 3 * _ROWS)
+    assert tuple(parts[1].shape) == (2, _GATE)
 
 
 def test_capture_without_merge_falls_back(monkeypatch, fused_on):
@@ -218,10 +340,11 @@ def test_fused_matches_stock_on_cuda(fused_on):
     proj._merge_qkv_weights()
     fused, bias = proj.forward(x)
     assert bias is None
+    fused_tensor = fused if isinstance(fused, torch.Tensor) else fused._materialize()
     # The two paths share the same int8 operands and the same activation
     # quantization; the only latitude is hipBLASLt tile scheduling, whose
     # int32 accumulation is exact. A 1e-2 window would hide a scale-order
     # or weight-concat mistake, so the gate is tight (1e-3 relative).
-    torch.testing.assert_close(fused, stock, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(fused_tensor, stock, rtol=1e-3, atol=1e-3)
     # rows of the packed output stay branch-aligned
-    assert fused.shape == stock.shape
+    assert fused_tensor.shape == stock.shape

@@ -5,13 +5,100 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from vllm_hcu.platforms.envs import k3_kda_fused_inproj_enabled
+from vllm_hcu.platforms.envs import (
+    k3_kda_fused_inproj_enabled,
+    k3_kda_pack_view_enabled,
+)
+
+
+def _is_compiling() -> bool:
+    """True when a compiler is tracing this forward (keep real tensors)."""
+
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    return bool(is_compiling()) if callable(is_compiling) else False
 
 
 def is_mixed_slimquant(config) -> bool:
     return (config is not None
             and config.get_name() == "slimquant_w4a8"
             and getattr(config, "w8a8_include", None) is not None)
+
+
+class _PackedQKVGateSplit:
+    """View-only stand-in for the packed ``[Q|K|V|G|Fa|B]`` projection output.
+
+    ``KimiK3DeltaAttention.forward`` calls ``.split(split_sizes, dim=-1)`` on
+    the projection output and keeps the first four slices, so returning the
+    two contiguous producers and building those slices on demand removes the
+    full-width cat copy that the capture probe attributed to this module
+    (M x 12448 bf16 per KDA layer per step). Any other tensor-like access
+    materializes the stock cat through ``__getattr__``/``__torch_function__``,
+    so a consumer outside that split pattern still gets identical values.
+    """
+
+    __slots__ = ("_qkv", "_gate", "_packed")
+
+    def __init__(self, qkv: torch.Tensor, gate: torch.Tensor) -> None:
+        self._qkv = qkv
+        self._gate = gate
+        self._packed: torch.Tensor | None = None
+
+    def _materialize(self) -> torch.Tensor:
+        packed = self._packed
+        if packed is None:
+            packed = torch.cat((self._qkv, self._gate), dim=-1)
+            self._packed = packed
+        return packed
+
+    def split(self, split_sizes, dim=-1):
+        """Split into the same widths the packed tensor would expose (views)."""
+
+        qkv_width = self._qkv.shape[-1]
+        gate_width = self._gate.shape[-1]
+        widths = [int(size) for size in split_sizes]
+        if dim not in (-1, self._qkv.dim() - 1):
+            return self._materialize().split(split_sizes, dim)
+        if sum(widths) > qkv_width + gate_width:
+            # in_proj padding is the trailing split size; it is zero-filled
+            # weight rows and the layer only reads projected[:4].
+            widths = widths[:-1]
+            if sum(widths) != qkv_width + gate_width:
+                return self._materialize().split(split_sizes, dim)
+        parts: list[torch.Tensor] = []
+        offset = 0
+        for size in widths:
+            if offset < qkv_width:
+                if offset + size > qkv_width:
+                    return self._materialize().split(split_sizes, dim)
+                parts.append(self._qkv.narrow(-1, offset, size))
+                offset += size
+                continue
+            gate_offset = offset - qkv_width
+            if gate_offset + size > gate_width:
+                return self._materialize().split(split_sizes, dim)
+            parts.append(self._gate.narrow(-1, gate_offset, size))
+            offset += size
+        return parts
+
+    def __getitem__(self, index):
+        return self._materialize()[index]
+
+    def __getattr__(self, name: str):
+        return getattr(self._materialize(), name)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        def _materialize(value):
+            if isinstance(value, cls):
+                return value._materialize()
+            if isinstance(value, (tuple, list)):
+                return type(value)(_materialize(item) for item in value)
+            if isinstance(value, dict):
+                return {key: _materialize(item) for key, item in value.items()}
+            return value
+
+        return func(*_materialize(args), **_materialize(kwargs or {}))
 
 
 class KimiK3MixedKDAProjection(nn.Module):
@@ -54,9 +141,12 @@ class KimiK3MixedKDAProjection(nn.Module):
             and all(getattr(getattr(self, name), "bias", None) is None
                     for name in ("q_proj", "k_proj", "v_proj"))
         ):
-            packed = self._forward_fused_inproj(x)
-            if packed is not None:
-                return packed, None
+            fused = self._forward_fused_inproj(x)
+            if fused is not None:
+                qkv, gate = fused
+                if k3_kda_pack_view_enabled() and not _is_compiling():
+                    return _PackedQKVGateSplit(qkv, gate), None
+                return torch.cat((qkv, gate), dim=-1), None
         values = [getattr(self, name)(x)[0]
                   for name in ("q_proj", "k_proj", "v_proj", "fp_gate")]
         return torch.cat(values, dim=-1), None
@@ -98,8 +188,10 @@ class KimiK3MixedKDAProjection(nn.Module):
         and issues three hipBLASLt W8A8 GEMMs on the same input; here the
         rank-local Q/K/V operands are concatenated once (weights move at
         first eager forward, never per step) and the merged GEMM consumes
-        a single shared activation quantization. Output packing order is
-        unchanged: ``[Q | K | V | G | Fa | B(, pad)]``.
+        a single shared activation quantization. Returns the two contiguous
+        producers ``(qkv, gate)`` whose concatenation is the caller's
+        ``[Q | K | V | G | Fa | B(, pad)]`` packing order; the caller packs
+        them with views or with the stock cat.
 
         Returns None (caller falls back to the stock composition) when the
         merged operands were not built yet during a graph capture: the
@@ -146,7 +238,7 @@ class KimiK3MixedKDAProjection(nn.Module):
             x_and_scale_quanted=(x_q, x_s),
         )
         gate = self.fp_gate(x)[0]
-        return torch.cat((qkv, gate), dim=-1)
+        return qkv, gate
 
     def load_branch(self, branch, suffix, tensor):
         # Operands moved: rebuild lazily on the next eager forward. This
