@@ -41,11 +41,46 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_hcu.model_executor.layers.fused_moe.experts import (
+    w4a8_masked_mode_policy,
+)
 from vllm_hcu.model_executor.layers.fused_moe.experts.expected_m_policy import (
     tighten_expected_m,
 )
 
 logger = init_logger(__name__)
+
+
+def _call_w4a8_masked_hipc(
+    fn,
+    kind: str,
+    a: tuple[torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor],
+    d: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+):
+    """Run the HIPC W4A8 masked GEMM under the pinned vendor MODE policy.
+
+    The pin is gated statically (measured wheel identity + exact shape +
+    ``config``-capable launcher, see ``w4a8_masked_mode_policy``), never by a
+    runtime probe: decode graphs are captured before any eager decode call,
+    and a graph keeps the kernel it recorded, so a probe-gated pin would arm
+    too late to matter. Consequently the launcher call is not wrapped in
+    ``try/except`` -- a rejected MODE is a real launch error and must surface
+    as itself rather than be downgraded after graphs already captured the
+    pinned kernel.
+    """
+
+    mode = w4a8_masked_mode_policy.desired_mode(
+        kind, expected_m, int(d.shape[-1]), int(a[0].shape[-1])
+    )
+    if mode is None or not w4a8_masked_mode_policy.supports_config(fn):
+        return fn(a, b, d, masked_m, expected_m)
+    w4a8_masked_mode_policy.note_use(
+        kind, mode, expected_m, int(d.shape[-1]), int(a[0].shape[-1])
+    )
+    return fn(a, b, d, masked_m, expected_m, config={"MODE": mode})
 
 
 def scales_shape_stride_dtype(
@@ -566,7 +601,9 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                 dpsk_v4_deep_gemm_moe,
             )
 
-            m_grouped_w4a8_gemm_nt_masked_hipc(
+            _call_w4a8_masked_hipc(
+                m_grouped_w4a8_gemm_nt_masked_hipc,
+                "up",
                 (a1q, a1q_scale),
                 (self._deepgemm_w13, self.w1_scale),
                 workspace1,
@@ -599,7 +636,9 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                     workspace1,
                     tokens_per_expert=expert_num_tokens,
                 )
-            m_grouped_w4a8_gemm_nt_masked_hipc(
+            _call_w4a8_masked_hipc(
+                m_grouped_w4a8_gemm_nt_masked_hipc,
+                "down",
                 (a2q, a2q_scale),
                 (self._deepgemm_w2, self.w2_scale),
                 output,

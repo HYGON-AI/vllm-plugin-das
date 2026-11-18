@@ -195,6 +195,28 @@ def k3_moe_tighten_telemetry_enabled() -> bool:
     )
 
 
+def k3_moe_w4a8_masked_mode_pin_enabled() -> bool:
+    """Vendor ``MODE`` pin for the W4A8 masked MoE GEMMs (opt-in).
+
+    Default **OFF**: measured on the deployed gfx938 DeepGEMM wheel, the
+    production decode envelope (16, i.e. bs64 on the 32-rank service) already
+    selects MODE 1162, so the pin is a no-op on device there; it only changes
+    the kernel from envelope 32 on (the top concurrency rungs of the 16->128
+    ramp), where the vendor picks the slower 1322/1642 tiles and MODE 1162
+    measured 5-27 % faster per call. The 8-rank 12-layer service does gain at
+    envelope 16 on the down GEMM (vendor 1162 vs pinned 1002: 0.2036 ->
+    0.1318 ms/call, bit-exact).
+    ``VLLM_HCU_K3_MOE_W4A8_MODE_PIN=1`` enables the pin for a serve A/B; the
+    policy also requires the measured wheel identity and measured shapes
+    (``w4a8_masked_mode_policy.MODE_TABLE``) and otherwise keeps the vendor
+    selector.
+    """
+
+    return _environment_flag(
+        os.environ.get("VLLM_HCU_K3_MOE_W4A8_MODE_PIN", "0")
+    )
+
+
 def k3_kda_fused_inproj_enabled() -> bool:
     """Merged-QKV fast path for the K3 mixed SlimQuant KDA in_proj.
 
