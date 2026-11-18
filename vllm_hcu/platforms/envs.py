@@ -100,7 +100,7 @@ if TYPE_CHECKING:
     VLLM_HCU_K3_DSPARK_DRAFT_KV_DTYPE: str = "auto"
     VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND: str = "auto"
     VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M: bool = True
-    VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = False
+    VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY: bool = True
     VLLM_HCU_K3_KDA_FUSED_INPROJ: bool = True
     VLLM_HCU_K3_KDA_PACK_VIEW: bool = True
 
@@ -178,15 +178,18 @@ def k3_moe_tighten_expected_m_enabled() -> bool:
 def k3_moe_tighten_telemetry_enabled() -> bool:
     """Host-side tighten-path counters for the masked-GEMM envelope policy.
 
-    Default OFF: the counters live in a module-level dict on the policy
-    and are only touched from host code (the same code that already runs
-    the envelope decision), so the flag is pure observability. Set
-    ``VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY=1`` to get a periodic INFO digest
-    of tightened/capture-hit/passthrough splits per call site.
+    Default ON (team ruling: optimizations report their own effect without
+    an operator-supplied env var): the counters live in a module-level dict
+    on the policy and are only touched from host code (the same code that
+    already runs the envelope decision), so this is pure observability. The
+    digest is bounded -- one INFO line per process after the first window of
+    calls, then every 4096 calls -- so a plain serve run proves whether
+    tightening engaged and how far the envelope moved.
+    ``VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY=0`` silences it.
     """
 
     return _environment_flag(
-        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", "0")
+        os.environ.get("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", "1")
     )
 
 

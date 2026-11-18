@@ -51,9 +51,16 @@ import logging
 ALIGNMENT = 16
 _FLOOR = 16
 
-_logger = logging.getLogger(__name__)
+# The "vllm." prefix keeps the digest visible in a serve log: vLLM's
+# dictConfig only attaches its handler to the vllm logger, so a plain
+# logging.getLogger(__name__) record is silently dropped.
+_logger = logging.getLogger("vllm.hcu.k3_moe_tighten")
 
 _TELEMETRY_LOG_EVERY = 4096
+# One early digest keeps a short serve/bench run self-describing: the first
+# decode steps are enough to show whether tightening engaged, while the
+# periodic line covers long runs without flooding the log.
+_TELEMETRY_LOG_FIRST = 64
 
 # Host-side counters (pure observability): touched only from the host code
 # that already computes the envelope decision, never from device streams.
@@ -93,9 +100,10 @@ def _record(mode: str, peak: int, envelope: int) -> None:
     if peak > _telemetry["max_peak"]:
         _telemetry["max_peak"] = peak
     _telemetry["last_envelope"] = envelope
-    if k3_moe_tighten_telemetry_enabled() and (
-        _telemetry["calls"] % _TELEMETRY_LOG_EVERY == 0
-    ):
+    if (
+        _telemetry["calls"] == _TELEMETRY_LOG_FIRST
+        or _telemetry["calls"] % _TELEMETRY_LOG_EVERY == 0
+    ) and k3_moe_tighten_telemetry_enabled():
         _logger.info(
             "HCU K3 MoE expected_m tighten digest: %s", telemetry_snapshot()
         )

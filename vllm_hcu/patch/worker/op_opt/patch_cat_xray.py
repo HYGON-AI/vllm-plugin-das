@@ -51,7 +51,11 @@ import torch
 
 from ._common import already_applied, load_exact_module, require_callable
 
-_logger = logging.getLogger(__name__)
+# The "vllm." prefix is required for serve visibility: vLLM's dictConfig
+# attaches its handler to the vllm logger only (propagate=False), so a plain
+# logging.getLogger(__name__) record is silently dropped and the capture probe
+# would be unknowable from server logs (same fix as patch_kimi_k3_eager_ar.py).
+_logger = logging.getLogger("vllm.hcu.cat_xray")
 
 TARGET_MODULE = "torch"
 PATCH_ID = "worker.op_opt.cat_capture_xray"

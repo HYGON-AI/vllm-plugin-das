@@ -84,6 +84,8 @@ def test_env_flag_defaults_on(monkeypatch):
     from vllm_hcu.platforms.envs import (
         k3_kda_fused_inproj_enabled,
         k3_kda_pack_view_enabled,
+        k3_moe_tighten_expected_m_enabled,
+        k3_moe_tighten_telemetry_enabled,
     )
 
     assert k3_kda_fused_inproj_enabled() is True
@@ -94,6 +96,51 @@ def test_env_flag_defaults_on(monkeypatch):
     assert k3_kda_pack_view_enabled() is True
     monkeypatch.setenv("VLLM_HCU_K3_KDA_PACK_VIEW", "0")
     assert k3_kda_pack_view_enabled() is False
+    # Tighten policy and its digest are default-on: a plain serve run must
+    # prove the K3 MoE envelope optimization engaged without any env var.
+    monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", raising=False)
+    monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", raising=False)
+    assert k3_moe_tighten_expected_m_enabled() is True
+    assert k3_moe_tighten_telemetry_enabled() is True
+
+
+def test_engagement_log_lines_are_once_per_optimization(monkeypatch, caplog):
+    """Each default-on optimization prints one bounded serve-visible INFO."""
+
+    import logging
+
+    from vllm_hcu.model_executor.layers import kimi_k3_mixed_precision as mod
+
+    monkeypatch.setenv("VLLM_HCU_K3_KDA_FUSED_INPROJ", "1")
+    monkeypatch.delenv("VLLM_HCU_K3_KDA_PACK_VIEW", raising=False)
+    monkeypatch.setattr(mod, "_ENGAGED_LOGGED", set())
+    assert mod._logger.name.startswith("vllm."), (
+        "evidence must use a serve-visible vllm.* logger (a plain "
+        "logging.getLogger(__name__) record is dropped by vLLM's dictConfig)"
+    )
+    proj = _stub()
+
+    def _fake_fused(x):
+        # The real fused branch issues a device quant/GEMM; this test only
+        # covers the bounded engagement reporting around its success.
+        return (
+            torch.zeros(*x.shape[:-1], 3 * _ROWS, dtype=torch.bfloat16),
+            torch.zeros(*x.shape[:-1], _GATE, dtype=torch.bfloat16),
+        )
+
+    monkeypatch.setattr(proj, "_forward_fused_inproj", _fake_fused)
+    x = torch.randn(2, _COLS, dtype=torch.bfloat16)
+    with caplog.at_level(logging.INFO, logger=mod._logger.name):
+        proj._merge_qkv_weights()
+        proj.forward(x)
+        proj.forward(x)
+        # a second merge must not repeat the evidence line
+        proj._merge_qkv_weights()
+    messages = [record.getMessage() for record in caplog.records]
+    fused = [m for m in messages if "fused KDA in_proj engaged" in m]
+    pack_view = [m for m in messages if "in_proj pack-view engaged" in m]
+    assert len(fused) == 1
+    assert len(pack_view) == 1
 
 
 def test_merge_concatenates_operands_rank_local(fused_on):

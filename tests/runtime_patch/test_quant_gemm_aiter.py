@@ -894,7 +894,7 @@ def test_aiter_dispatch_expert_map_converts_asm_to_mask():
     )
 
 
-def test_aiter_dispatch_expert_mask_can_be_skipped(monkeypatch):
+def test_aiter_dispatch_expert_mask_can_be_skipped(monkeypatch, caplog):
     """DeepEP-auto drops the mask, so its hot (E,)+(1,) cat must not run."""
     expert_map = torch.tensor([-1, 0, 1, -1], dtype=torch.int64)
     cats: list[int] = []
@@ -905,8 +905,22 @@ def test_aiter_dispatch_expert_mask_can_be_skipped(monkeypatch):
         return real_cat(*args, **kwargs)
 
     monkeypatch.setattr(torch, "cat", _cat)
-    native, mask = resolve_aiter_expert_maps(expert_map, 4, build_mask=False)
-    assert native is expert_map and mask is None and cats == []
+    monkeypatch.setattr(aiter_moe_dispatch, "_MASK_SKIP_LOGGED", False)
+    evidence_logger = aiter_moe_dispatch._evidence_logger
+    assert evidence_logger.name.startswith("vllm."), (
+        "evidence must use a serve-visible vllm.* logger"
+    )
+    with caplog.at_level(logging.INFO, logger=evidence_logger.name):
+        native, mask = resolve_aiter_expert_maps(expert_map, 4, build_mask=False)
+        assert native is expert_map and mask is None and cats == []
+        # the skip is default-on and self-reporting: exactly one bounded INFO
+        resolve_aiter_expert_maps(expert_map, 4, build_mask=False)
+    skips = [
+        record for record in caplog.records
+        if "expert-mask skip engaged" in record.getMessage()
+    ]
+    assert len(skips) == 1
+    assert skips[0].name.startswith("vllm.")
     # the map-size contract is still enforced when the mask is skipped
     with pytest.raises(HcuAiterMoeDispatchError):
         resolve_aiter_expert_maps(expert_map, 5, build_mask=False)

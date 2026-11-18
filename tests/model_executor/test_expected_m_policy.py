@@ -266,3 +266,35 @@ def test_telemetry_reset_and_snapshot_isolation(tightened):
     # the snapshot is a copy: mutating it must not corrupt the counters
     snap["calls"] = 999
     assert telemetry_snapshot()["calls"] == 0
+
+
+def test_digest_is_default_on_and_bounded(monkeypatch, caplog):
+    """A plain serve run must print the tighten digest without any env var."""
+
+    import logging
+
+    from vllm_hcu.model_executor.layers.fused_moe.experts import (
+        expected_m_policy as policy,
+    )
+
+    monkeypatch.delenv("VLLM_HCU_K3_MOE_TIGHTEN_TELEMETRY", raising=False)
+    monkeypatch.setenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "1")
+    assert policy._logger.name.startswith("vllm."), (
+        "evidence must use a serve-visible vllm.* logger (a plain "
+        "logging.getLogger(__name__) record is dropped by vLLM's dictConfig)"
+    )
+    reset_telemetry()
+    try:
+        with caplog.at_level(logging.INFO, logger=policy._logger.name):
+            for _ in range(64):
+                tighten_expected_m(64)
+        digests = [
+            record for record in caplog.records
+            if "tighten digest" in record.getMessage()
+        ]
+        # exactly one digest: no digest before the first window, one at 64
+        assert len(digests) == 1
+        assert "'calls': 64" in digests[0].getMessage()
+        assert digests[0].name.startswith("vllm.")
+    finally:
+        reset_telemetry()

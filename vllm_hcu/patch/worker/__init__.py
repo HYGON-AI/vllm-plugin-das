@@ -16,6 +16,7 @@ official MoE custom-op module load before its HCU replacement.
 from __future__ import annotations
 
 import importlib
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,9 +41,14 @@ from vllm_hcu.patch.runtime_state import (
     set_process_role,
 )
 
+# The "vllm." prefix keeps the dispatcher evidence lines visible in a serve
+# log: vLLM's dictConfig only attaches its handler to the vllm logger, so a
+# plain logging.getLogger(__name__) record is silently dropped.
+_logger = logging.getLogger("vllm.hcu.worker")
 
 _DISPATCH_LOCK = threading.RLock()
 _ADAPTER_ROOT = "vllm_hcu.patch.worker"
+_OPT_SUMMARY_LOGGED = False
 
 FeatureKey = Literal[
     "always",
@@ -880,6 +886,74 @@ def _bind_deserialized_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     return normalized
 
 
+def _drain_ready_callbacks(coordinator: ExactImportCoordinator) -> tuple[str, ...]:
+    """Apply armed callbacks whose target module has finished importing.
+
+    A plugin can be discovered recursively from inside one of its own target
+    modules: registration then observes the module in ``sys.modules`` while
+    ``ModuleSpec._initializing`` is still true, so the coordinator keeps the
+    callback armed instead of patching a partially executed module and
+    expects a later lifecycle boundary to drain it.  The platform phase
+    drains before the Worker phase registers its callbacks, therefore the
+    Worker boundary must drain as well -- otherwise an always-on worker
+    callback (e.g. the K3 KDA block-table-reuse wrapper) can stay armed
+    forever and silently never run.
+
+    Returns the patch ids that were applied by this drain, so a terminal
+    boundary can warn when construction-time patches only landed after the
+    model was already built.
+    """
+
+    before = {
+        registration.patch_id: registration.status
+        for registration in coordinator.registrations()
+    }
+    coordinator.drain_ready_callbacks()
+    return tuple(
+        registration.patch_id
+        for registration in coordinator.registrations()
+        if registration.status == PatchStatus.APPLIED.value
+        and before.get(registration.patch_id) != PatchStatus.APPLIED.value
+    )
+
+
+def _log_opt_summary_once() -> None:
+    """Report the default-on Kimi-K3 optimization switches once per process.
+
+    The optimizations are default-on and must not require an operator to
+    remember env vars: a plain serve run prints this line, so the log itself
+    proves what the process armed. Each optimization additionally logs its
+    first real engagement elsewhere.
+    """
+
+    global _OPT_SUMMARY_LOGGED
+
+    if _OPT_SUMMARY_LOGGED:
+        return
+    try:
+        from vllm_hcu.platforms.envs import (
+            k3_kda_fused_inproj_enabled,
+            k3_kda_pack_view_enabled,
+            k3_moe_tighten_expected_m_enabled,
+            k3_moe_tighten_telemetry_enabled,
+        )
+
+        flags = (
+            k3_kda_fused_inproj_enabled(),
+            k3_kda_pack_view_enabled(),
+            k3_moe_tighten_expected_m_enabled(),
+            k3_moe_tighten_telemetry_enabled(),
+        )
+    except Exception:  # pragma: no cover - diagnostics must never break startup
+        return
+    _OPT_SUMMARY_LOGGED = True
+    _logger.info(
+        "HCU K3 optimizations (default-on): fused_inproj=%s "
+        "inproj_pack_view=%s moe_expected_m_tighten=%s tighten_telemetry=%s",
+        *flags,
+    )
+
+
 def apply_worker_patches(vllm_config: object | None = None) -> None:
     """Arm worker patches, bind sidecar feature state, and fail closed.
 
@@ -938,6 +1012,17 @@ def apply_worker_patches(vllm_config: object | None = None) -> None:
         states = _feature_states(vllm_config, config)
         for patch_id, feature in _patch_features().items():
             IMPORT_COORDINATOR.set_feature_enabled(patch_id, states[feature])
+        # Worker-phase boundary: drain callbacks armed while their target was
+        # still mid-import (feature state is now bound), then report the
+        # default-on optimization switches once per process.
+        drained = _drain_ready_callbacks(IMPORT_COORDINATOR)
+        if drained:
+            _logger.info(
+                "HCU worker patches applied at the worker boundary after "
+                "their target import finished: %s",
+                ", ".join(drained),
+            )
+        _log_opt_summary_once()
         _raise_latched_or_required_failures(IMPORT_COORDINATOR)
 
 
@@ -960,6 +1045,20 @@ def validate_worker_patches(
     if not isinstance(require_applied, bool):
         raise TypeError("require_applied must be bool")
     coordinator = IMPORT_COORDINATOR if coordinator is None else coordinator
+    # Terminal worker boundary: apply callbacks whose target finished
+    # importing after registration (see _drain_ready_callbacks) before the
+    # required-chain check reads their status.  A construction-time patch
+    # applied only now (after the model/communicator graph loaded) may be
+    # only partially effective, so report it loudly instead of silently
+    # accepting a half-applied patch.
+    late = _drain_ready_callbacks(coordinator)
+    if late:
+        _logger.warning(
+            "HCU worker patches applied late at the terminal worker boundary "
+            "(after model/communicator load): %s; a construction-time patch "
+            "applied this late may be only partially effective",
+            ", ".join(late),
+        )
     _raise_latched_or_required_failures(coordinator)
     if not require_applied:
         return

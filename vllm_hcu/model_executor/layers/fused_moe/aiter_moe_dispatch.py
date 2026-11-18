@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from importlib import import_module
+from logging import getLogger
 from threading import Lock
 from typing import Any
 
@@ -14,6 +15,11 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+# The "vllm." prefix keeps the optimization evidence visible in a serve log:
+# vLLM's dictConfig only attaches its handler to the vllm logger, so a plain
+# init_logger(__name__) record is silently dropped (see
+# patch_kimi_k3_eager_ar.py). Existing route logs keep their own logger.
+_evidence_logger = getLogger("vllm.hcu.aiter_moe")
 
 _SELECTION_CACHE_LIMIT = 128
 _DERIVED_CACHE_LIMIT = 8
@@ -24,6 +30,7 @@ _SCALE_CACHE_ATTR = "_hcu_aiter_moe_scale_cache"
 _NATIVE_EXPERT_MAP_ATTR = "_vllm_hcu_native_expert_map"
 _ROUTE_LOG_CACHE: OrderedDict["AiterMoeProblem", None] = OrderedDict()
 _ROUTE_LOG_LOCK = Lock()
+_MASK_SKIP_LOGGED = False
 
 
 class HcuAiterMoeDispatchError(RuntimeError):
@@ -495,6 +502,13 @@ def resolve_aiter_expert_maps(
             "global-to-local map is required for non-ASM routing and fallback"
         )
     if not build_mask:
+        global _MASK_SKIP_LOGGED
+        if not _MASK_SKIP_LOGGED:
+            _MASK_SKIP_LOGGED = True
+            _evidence_logger.info(
+                "HCU AITER MoE expert-mask skip engaged: the discarded "
+                "(E,)+(1,) int32 sentinel cat is not built on this call site"
+            )
         return expert_map, None
     sentinel = torch.zeros((1,), dtype=torch.int32, device=expert_map.device)
     expert_mask = torch.cat(((expert_map >= 0).to(torch.int32), sentinel))

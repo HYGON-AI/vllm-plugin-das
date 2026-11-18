@@ -2,6 +2,8 @@
 """K3 SlimQuant mixed projections, preserving checkpoint branch precision."""
 from __future__ import annotations
 
+import logging
+
 import torch
 from torch import nn
 
@@ -9,6 +11,26 @@ from vllm_hcu.platforms.envs import (
     k3_kda_fused_inproj_enabled,
     k3_kda_pack_view_enabled,
 )
+
+# The "vllm." prefix keeps the engagement lines visible in a serve log:
+# vLLM's dictConfig only attaches its handler to the vllm logger, so a plain
+# logging.getLogger(__name__) record is silently dropped.
+_logger = logging.getLogger("vllm.hcu.k3_inproj")
+_ENGAGED_LOGGED: set[str] = set()
+
+
+def _log_engaged_once(key: str, message: str) -> None:
+    """One bounded INFO the first time an optimization really engages.
+
+    Skipped while a compiler traces this forward: ``Logger.info`` is a graph
+    break, and the engagement is reported by the eager path instead (the
+    merged operands are built once, outside any capture/compile).
+    """
+
+    if _is_compiling() or key in _ENGAGED_LOGGED:
+        return
+    _ENGAGED_LOGGED.add(key)
+    _logger.info(message)
 
 
 def _is_compiling() -> bool:
@@ -145,6 +167,12 @@ class KimiK3MixedKDAProjection(nn.Module):
             if fused is not None:
                 qkv, gate = fused
                 if k3_kda_pack_view_enabled() and not _is_compiling():
+                    _log_engaged_once(
+                        "inproj_pack_view",
+                        "HCU K3 KDA in_proj pack-view engaged: the packed "
+                        "QKV+gate cat is served by views instead of a "
+                        "full-width copy",
+                    )
                     return _PackedQKVGateSplit(qkv, gate), None
                 return torch.cat((qkv, gate), dim=-1), None
         values = [getattr(self, name)(x)[0]
@@ -160,6 +188,15 @@ class KimiK3MixedKDAProjection(nn.Module):
             (q.weight_scale, k.weight_scale, v.weight_scale), dim=0
         ).contiguous()
         self._hcu_fused_qkv = (weight, scale)
+        # Armed == the fused in_proj really engaged for this layer: the merge
+        # only runs on the eager first forward, never inside a capture, so
+        # this line is also the compile-safe evidence for the fused path.
+        _log_engaged_once(
+            "fused_inproj",
+            "HCU K3 fused KDA in_proj engaged: merged rank-local Q/K/V int8 "
+            "operands built once, one shared QKV W8A8 GEMM (single activation "
+            "quant) per forward instead of three branch GEMMs",
+        )
 
     @staticmethod
     def _fused_operands_ready(q, k, v) -> bool:

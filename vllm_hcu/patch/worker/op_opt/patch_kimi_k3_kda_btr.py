@@ -92,7 +92,11 @@ from ._common import (
     require_exact_signature,
 )
 
-_logger = logging.getLogger(__name__)
+# The "vllm." prefix keeps the mandatory armed/reuse INFO lines visible in a
+# serve log: vLLM's dictConfig only attaches its handler to the vllm logger,
+# so a plain logging.getLogger(__name__) record is silently dropped
+# (patch_kimi_k3_eager_ar.py documents the same failure mode).
+_logger = logging.getLogger("vllm.hcu.k3_kda_btr")
 
 UTILS_MODULE = "vllm.v1.worker.gpu.attn_utils"
 KDA_MODULE = "vllm.models.kimi_k3.amd.kda_metadata"

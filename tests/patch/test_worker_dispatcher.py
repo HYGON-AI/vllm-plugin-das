@@ -512,6 +512,12 @@ def test_apply_orders_platform_role_sidecar_prepare_and_feature_binding(
             assert enabled is True
             events.append("bind")
 
+        def registrations(self):
+            return ()
+
+        def drain_ready_callbacks(self):
+            events.append("drain")
+
     fake_platform = ModuleType("vllm_hcu.patch.platform")
     fake_platform.apply_platform_patches = lambda: events.append("platform")
     monkeypatch.setitem(
@@ -565,8 +571,94 @@ def test_apply_orders_platform_role_sidecar_prepare_and_feature_binding(
         "prepare",
         "inventory",
         "bind",
+        "drain",
         "validate",
     ]
+
+
+def test_worker_boundary_drains_callbacks_deferred_while_target_imported() -> None:
+    """A callback armed during its target's import must run at the boundary.
+
+    The coordinator deliberately keeps such registrations armed while
+    ``ModuleSpec._initializing`` is true (patching a partially executed
+    module is unsafe) and expects a later lifecycle boundary to drain.  The
+    platform phase drains before the Worker callbacks exist, so the Worker
+    boundary has to drain as well or an always-on callback (e.g. the K3 KDA
+    block-table-reuse wrapper) silently never runs.
+    """
+
+    name = "hcu_worker_dispatcher_deferred_target"
+    coordinator = ExactImportCoordinator(registry=PatchRegistry())
+    module = ModuleType(name)
+    spec = importlib.machinery.ModuleSpec(name, loader=None)
+    spec._initializing = True
+    module.__spec__ = spec
+    sys.modules[name] = module
+    calls: list[ModuleType] = []
+
+    coordinator.register_callback(
+        "worker.test.deferred",
+        name,
+        calls.append,
+        targets=f"{name}.TARGET",
+    )
+    try:
+        # nothing is applied while the target spec is still executing
+        assert calls == []
+        spec._initializing = False
+        worker_dispatcher.validate_worker_patches(
+            require_applied=False, coordinator=coordinator
+        )
+        assert calls == [module]
+        # the drain is idempotent: an applied callback is never re-run
+        worker_dispatcher.validate_worker_patches(
+            require_applied=False, coordinator=coordinator
+        )
+        assert calls == [module]
+    finally:
+        sys.modules.pop(name, None)
+        coordinator.reset_for_tests()
+
+
+def test_worker_boundary_fails_closed_on_latched_deferred_callback() -> None:
+    """A deferred callback that raises is latched, and the drain fails closed."""
+
+    name = "hcu_worker_dispatcher_deferred_failure_target"
+    coordinator = ExactImportCoordinator(registry=PatchRegistry())
+    module = ModuleType(name)
+    spec = importlib.machinery.ModuleSpec(name, loader=None)
+    spec._initializing = True
+    module.__spec__ = spec
+    sys.modules[name] = module
+    calls: list[ModuleType] = []
+
+    def failing_callback(value: ModuleType) -> None:
+        calls.append(value)
+        raise RuntimeError("deferred callback boom")
+
+    coordinator.register_callback(
+        "worker.test.deferred_failure",
+        name,
+        failing_callback,
+        targets=f"{name}.TARGET",
+    )
+    try:
+        spec._initializing = False
+        # the apply path surfaces the adapter's own error and latches it
+        with pytest.raises(RuntimeError, match="deferred callback boom"):
+            worker_dispatcher.validate_worker_patches(
+                require_applied=False, coordinator=coordinator
+            )
+        assert calls == [module]
+        # a latched patch is never retried; the next drain fails closed
+        with pytest.raises(LatchedPatchError, match="previously failed"):
+            worker_dispatcher.validate_worker_patches(
+                require_applied=False, coordinator=coordinator
+            )
+        assert calls == [module]
+    finally:
+        sys.modules.pop(name, None)
+        coordinator.reset_for_tests()
 
 
 def test_terminal_validation_rejects_enabled_armed_but_allows_feature_off():
