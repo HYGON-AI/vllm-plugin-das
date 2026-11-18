@@ -32,6 +32,7 @@ from vllm_hcu.model_executor.layers.fused_moe.aiter_moe_dispatch import (
     execute_aiter_moe,
     prepare_aiter_moe_scales,
     prepare_aiter_moe_weights,
+    resolve_aiter_expert_maps,
     select_aiter_moe_config,
 )
 from vllm_hcu.model_executor.layers.quantization import (
@@ -891,6 +892,28 @@ def test_aiter_dispatch_expert_map_converts_asm_to_mask():
         actual,
         torch.tensor([0, 1, 1, 0, 0], dtype=torch.int32),
     )
+
+
+def test_aiter_dispatch_expert_mask_can_be_skipped(monkeypatch):
+    """DeepEP-auto drops the mask, so its hot (E,)+(1,) cat must not run."""
+    expert_map = torch.tensor([-1, 0, 1, -1], dtype=torch.int64)
+    cats: list[int] = []
+    real_cat = torch.cat
+
+    def _cat(*args, **kwargs):
+        cats.append(1)
+        return real_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", _cat)
+    native, mask = resolve_aiter_expert_maps(expert_map, 4, build_mask=False)
+    assert native is expert_map and mask is None and cats == []
+    # the map-size contract is still enforced when the mask is skipped
+    with pytest.raises(HcuAiterMoeDispatchError):
+        resolve_aiter_expert_maps(expert_map, 5, build_mask=False)
+    # callers that do read the mask keep the exact previous behavior
+    native, mask = resolve_aiter_expert_maps(expert_map, 4)
+    assert native is expert_map and mask is not None
+    assert mask.numel() == 5 and cats == [1]
 
 
 def test_aiter_dispatch_execute_uses_public_aiter_moe(

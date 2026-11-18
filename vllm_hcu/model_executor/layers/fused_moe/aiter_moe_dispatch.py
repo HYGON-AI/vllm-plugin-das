@@ -457,8 +457,17 @@ def _validate_expert_mapping_tensor(
 def resolve_aiter_expert_maps(
     expert_map: torch.Tensor | None,
     global_num_experts: int,
+    *,
+    build_mask: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Recover vLLM's native map and AITER's sentinel mask as a pair."""
+    """Recover vLLM's native map and AITER's sentinel mask as a pair.
+
+    ``build_mask=False`` returns the validated native map with a ``None``
+    mask, for call sites that drop the mask (the SlimQuant DeepEP-auto path
+    only consumes the native map). The capture probe attributed a hot
+    ``(E,)+(1,)`` int32 cat to that discarded mask: it was built once per
+    MoE layer per step and thrown away immediately.
+    """
 
     if expert_map is None:
         return None, None
@@ -485,6 +494,8 @@ def resolve_aiter_expert_maps(
             "AITER received an unpaired expert mask; the original vLLM "
             "global-to-local map is required for non-ASM routing and fallback"
         )
+    if not build_mask:
+        return expert_map, None
     sentinel = torch.zeros((1,), dtype=torch.int32, device=expert_map.device)
     expert_mask = torch.cat(((expert_map >= 0).to(torch.int32), sentinel))
     return expert_map, expert_mask
