@@ -282,6 +282,16 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     # disarms itself once its signature budget is exhausted. Kill switch
     # ``VLLM_HCU_CAT_XRAY=0``; the wrapper always stays a pass-through.
     _CallbackSpec(_adapter("op_opt", "patch_cat_xray")),
+    # Sibling KDA metadata sharing on the 0.28.1 build loop: attention
+    # groups inside one kv-cache group receive the same
+    # CommonAttentionMetadata object, so the first group's metadata object
+    # is reused instead of re-running the identical build.
+    # DEFAULT-ON (team ruling): the sibling receives the stock build's own
+    # metadata object, so no consumer can observe a difference.
+    # Kill switch: ``VLLM_HCU_K3_KDA_BLOCK_TABLE_REUSE=0``. The probe
+    # (``python -m vllm_hcu.patch.worker.op_opt.patch_kimi_k3_kda_btr``)
+    # reports whether this model actually has duplicate sibling builds.
+    _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_btr")),
     # fp8 decode epilogue: Triton q-concat + cache-rope route replacing the
     # vendor fused op, which drops warp writes at large B under FULL
     # cudagraph replay. Opt-out: VLLM_HCU_K3_QCAT_TRITON=0.
