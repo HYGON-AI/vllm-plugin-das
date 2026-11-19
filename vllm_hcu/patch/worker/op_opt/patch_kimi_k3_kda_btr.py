@@ -79,7 +79,10 @@ import functools
 import logging
 import os
 import threading
+import weakref
 from dataclasses import fields as dc_fields
+
+import torch
 from dataclasses import is_dataclass
 from types import ModuleType
 from typing import Any
@@ -111,6 +114,48 @@ TARGET_MODULE = UTILS_MODULE
 TARGETS = (f"{UTILS_MODULE}.build_attn_metadata",)
 _MARKER = "_vllm_hcu_kimi_kda_btr28_applied"
 _WRAPPER = "_vllm_hcu_kimi_kda_btr28_wrapper"
+
+# --- v2: address-exact sibling reuse ---------------------------------------
+# Persistent scratch attributes that stock ``GDNAttentionMetadataBuilder``
+# allocates in ``__init__`` (gdn_attn.py:128-167) and refreshes in place
+# via ``copy_``/``fill_`` inside ``build()`` (:476-499). FULL cudagraph
+# replay reads these buffers by captured ADDRESS, so skipping a sibling
+# build is only invisible when the sibling's captured pointers lead to
+# the storage the donor build refreshes. v2 re-points sibling attributes
+# onto the donor tensor objects BEFORE capture, making the skipped build
+# bit-exact by address.
+_ALIAS_BUFFERS = (
+    "spec_state_indices_tensor",
+    "non_spec_state_indices_tensor",
+    "spec_sequence_masks",
+    "spec_token_indx",
+    "non_spec_token_indx",
+    "spec_query_start_loc",
+    "non_spec_query_start_loc",
+    "num_accepted_tokens",
+)
+
+#: ``VLLM_HCU_K3_KDA_BTR_ALIAS=0`` disables the v2 address fix. Because
+#: object-only reuse without aliasing is the corrupting v1 mode, alias=0
+#: now forces the whole patch off (logged once).
+_ALIAS_ENV = "VLLM_HCU_K3_KDA_BTR_ALIAS"
+
+_ALIAS_DONE = "_vllm_hcu_kimi_kda_btr28_aliased"
+
+#: Every builder whose scratch was re-pointed (donors included). WeakSet:
+#: live builders only, so rollback never resurrects dead objects.
+_ALIAS_REGISTRY: weakref.WeakSet = weakref.WeakSet()
+#: Fallback for weakref-hostile objects (SimpleNamespace test doubles).
+_ALIAS_REGISTRY_ALT: list = []
+
+
+def _registry_add(obj: Any) -> None:
+    """Track an aliased builder; weakref when possible, strong otherwise."""
+
+    try:
+        _ALIAS_REGISTRY.add(obj)
+    except TypeError:
+        _ALIAS_REGISTRY_ALT.append(obj)
 
 _ENV = "VLLM_HCU_K3_KDA_BLOCK_TABLE_REUSE"
 
@@ -182,6 +227,12 @@ def last_probe() -> Any:
     """Metadata object reused by the last engaged call (probe only)."""
 
     return getattr(_STATE, "last_probe", None)
+
+
+def _alias_enabled() -> bool:
+    """v2 aliasing gate; default ON. See ``_ALIAS_ENV``."""
+
+    return os.environ.get(_ALIAS_ENV, "1") not in ("0", "false", "False")
 
 
 def _enabled() -> bool:
@@ -303,6 +354,44 @@ def _mamba_cache_mode(builder: Any) -> Any:
     return getattr(cache_config, "mamba_cache_mode", None)
 
 
+def _value_equal(a: Any, b: Any) -> bool:
+    """Identity-first, ambiguity-refusing value comparison.
+
+    Tensors must be the same objects. Anything whose ``==`` raises or is
+    ambiguous (numpy arrays, containers holding tensors) refuses equality,
+    which falls the caller back to the stock build: never guess.
+    """
+
+    if a is b:
+        return True
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        return False
+    try:
+        return bool(a == b)
+    except Exception:  # pragma: no cover - deliberately conservative
+        return False
+
+
+def _build_inputs_equal(
+    donor_args: tuple, donor_kwargs: dict, args: tuple, kwargs: dict
+) -> bool:
+    """Whole-call-face equality (CC fix3): positional args included.
+
+    The donor's side effects were computed from exactly its call face; a
+    sibling may only skip its own build when its face is provably equal.
+    """
+
+    if len(donor_args) != len(args) or donor_kwargs.keys() != kwargs.keys():
+        return False
+    for da, a in zip(donor_args, args):
+        if not _value_equal(da, a):
+            return False
+    for name, dv in donor_kwargs.items():
+        if not _value_equal(dv, kwargs[name]):
+            return False
+    return True
+
+
 def _config_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if a["type"] is not b["type"]:
         return False
@@ -322,6 +411,115 @@ def _config_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
         return bool(spec_a == spec_b)
     except Exception:  # pragma: no cover - defensive: never reuse unsure
         return False
+
+
+def _same_scratch(builder: Any, source: Any, config: dict[str, Any]) -> bool:
+    """Call-time proof that builder and source share scratch storage.
+
+    Identity of the eight persistent buffers is the only sound evidence
+    that skipping this build leaves every captured pointer reading live
+    data; the ``_ALIAS_DONE`` marker is bookkeeping, not proof (a builder
+    whose aliasing failed can still carry it as a promoted donor). When
+    no FULL graph is in play no address is baked anywhere, so eager
+    consumers read the shared object's tensors directly and reuse is safe
+    without aliasing.
+    """
+
+    if not config.get("use_full_cuda_graph", True):
+        return True
+    for name in _ALIAS_BUFFERS:
+        mine = getattr(builder, name, None)
+        if mine is None or mine is not getattr(source, name, None):
+            return False
+    return True
+
+
+def _aliasable(builder: Any, donor: Any) -> bool:
+    """Shape/dtype/device guard before re-pointing any buffer."""
+
+    for name in _ALIAS_BUFFERS:
+        a = getattr(builder, name, None)
+        d = getattr(donor, name, None)
+        if a is None or d is None:
+            return False
+        if a.shape != d.shape or a.dtype != d.dtype or a.device != d.device:
+            return False
+    return not getattr(builder, _ALIAS_DONE, False)
+
+
+def _alias_sibling_to_donor(builder: Any, donor: Any) -> None:
+    """Re-point sibling scratch onto donor storage; keep rollback record.
+
+    The sibling attribute is bound to the DONOR TENSOR OBJECT itself, so
+    every later ``copy_``/``fill_`` from either side lands in one storage
+    and a cudagraph captured through the sibling's attributes keeps
+    reading live data.
+    """
+
+    rollback: dict[str, Any] = {}
+    for name in _ALIAS_BUFFERS:
+        rollback[name] = getattr(builder, name)
+        setattr(builder, name, getattr(donor, name))
+    builder._btr28_alias_rollback = rollback
+    builder._btr28_alias_donor = donor
+    setattr(builder, _ALIAS_DONE, True)
+    _registry_add(builder)
+
+
+def _fingerprint_key(builder: Any) -> tuple:
+    config = _builder_config(builder)
+    return (
+        config["type"],
+        config["num_spec"],
+        config["use_spec_decode"],
+        config["mamba_cache_mode"],
+        config["use_full_cuda_graph"],
+        config["decode_cudagraph_max_bs"],
+        getattr(builder, "kernel_block_size", None),
+        id(config["kv_cache_spec"]),
+    )
+
+
+def _alias_groups_once(pairs: list[tuple[int, Any]]) -> int:
+    """Alias every (kv-group, fingerprint)-equal sibling to its donor.
+
+    Donor = first list-order member. Group identity includes the kv-cache
+    group index (CC fix2a), so two kv groups sharing one spec object are
+    never merged. Idempotent: already-done members are skipped. Host-only
+    setattr/comparisons, safe inside capture. Returns the number of newly
+    aliased builders.
+    """
+
+    groups: dict[tuple, list[Any]] = {}
+    for kv_idx, builder in pairs:
+        groups.setdefault((kv_idx,) + _fingerprint_key(builder), []).append(
+            builder
+        )
+    aliased = 0
+    for members in groups.values():
+        donor: Any | None = None
+        newly = 0
+        for member in members:
+            if getattr(member, _ALIAS_DONE, False):
+                continue
+            if donor is None:
+                donor = member
+                setattr(member, _ALIAS_DONE, True)
+                _registry_add(member)
+                continue
+            if _aliasable(member, donor):
+                _alias_sibling_to_donor(member, donor)
+                _registry_add(member)
+                aliased += 1
+                newly += 1
+        if newly:
+            _logger.info(
+                "HCU KDA btr28 v2: %d sibling scratch buffer set(s) "
+                "aliased onto donor storage (group size=%d)",
+                newly,
+                len(members),
+            )
+    return aliased
 
 
 def _builder_config(builder: Any) -> dict[str, Any]:
@@ -359,19 +557,25 @@ def probe_structure(metadata: Any) -> dict[str, Any]:
     }
 
 
-def _kda_builders(attn_groups: Any, ubatch_idx: int) -> list[Any]:
-    """KDA-class builder instances participating in this call."""
+def _kda_builders(attn_groups: Any, ubatch_idx: int) -> list[tuple[int, Any]]:
+    """KDA-class builders with their kv-cache-group index.
 
-    builders: list[Any] = []
+    The outer list of ``attn_groups`` is one entry per kv-cache group;
+    keeping that index lets alias grouping (and any later reasoning) never
+    merge builders from different kv-cache groups, even if their
+    ``kv_cache_spec`` happens to be one shared object.
+    """
+
+    pairs: list[tuple[int, Any]] = []
     try:
-        for group_list in attn_groups:
+        for kv_idx, group_list in enumerate(attn_groups):
             for attn_group in group_list:
                 builder = attn_group.get_metadata_builder(ubatch_idx)
                 if type(builder).__name__ == BUILDER_NAME:
-                    builders.append(builder)
+                    pairs.append((kv_idx, builder))
     except Exception:  # pragma: no cover - defensive, stock wins
         return []
-    return builders
+    return pairs
 
 
 def _shim_builder(builder: Any, state: dict[str, Any]) -> tuple[Any, Any]:
@@ -397,18 +601,36 @@ def _shim_builder(builder: Any, state: dict[str, Any]) -> tuple[Any, Any]:
         key = id(common)
         entry = state["shared"].get(key)
         if entry is not None:
-            metadata, entry_config, source = entry
-            if source is not builder and _config_matches(entry_config, config):
-                state["reused"] += 1
-                if state["reused"] == 1:
-                    _STATE.last_probe = metadata
-                return metadata
+            metadata, entry_config, source, donor_args, donor_kwargs = entry
+            if (
+                source is not builder
+                and _config_matches(entry_config, config)
+                and _build_inputs_equal(donor_args, donor_kwargs, args, kwargs)
+            ):
+                if _same_scratch(builder, source, config):
+                    state["reused"] += 1
+                    if state["reused"] == 1:
+                        _STATE.last_probe = metadata
+                    return metadata
+                # Storage proof failed: this sibling (or this capture
+                # cluster) was never aliased. v1 would have shared here and
+                # corrupted replay; fail closed to the stock build instead.
+                state["unaliased"] += 1
             state["distinct"] += 1
             return original_build(*args, **kwargs)
         metadata = original_build(*args, **kwargs)
         state["built"] += 1
-        # Keep the object alive so its id cannot be recycled mid-call.
-        state["shared"][key] = (metadata, config, builder)
+        # Record the whole build-call face next to the shared object so a
+        # later sibling reuse is decided on exactly the inputs the donor's
+        # side effects were computed from (CC fix3), and keep the object
+        # alive so its id cannot be recycled mid-call.
+        state["shared"][key] = (
+            metadata,
+            config,
+            builder,
+            tuple(args),
+            dict(kwargs),
+        )
         return metadata
 
     previous = builder.__dict__.get("build", None)
@@ -440,6 +662,25 @@ def apply_to_module(module: ModuleType) -> bool:
         if not _enabled():
             return original(*args, **kwargs)
         view = _call_view(args, kwargs)
+
+        # v2: alias sibling persistent scratch BEFORE any capture that
+        # could bake sibling buffer addresses into a cudagraph. Only
+        # host-side setattr/comparisons happen here, so running inside a
+        # capture call is safe (no tensor ops, no sync).
+        if view.get("for_cudagraph_capture"):
+            capture_builders = _kda_builders(
+                args[0] if args else view.get("attn_groups"),
+                int(view.get("ubatch_idx") or 0),
+            )
+            if len(capture_builders) >= 2 and _alias_enabled():
+                aliased_now = _alias_groups_once(capture_builders)
+                if aliased_now:
+                    _logger.info(
+                        "HCU KDA btr28 v2: %d sibling scratch buffer set(s) "
+                        "aliased before capture",
+                        aliased_now,
+                    )
+
         if not _step_is_decode_only(view):
             _log_probe_once(
                 "gated",
@@ -467,10 +708,21 @@ def apply_to_module(module: ModuleType) -> bool:
             "reused": 0,
             "distinct": 0,
             "unproven": 0,
+            "unaliased": 0,
         }
+        # v2 hard gate: object-only reuse (no address aliasing) is exactly
+        # the corrupting v1 mode, so aliasing disabled => patch disabled.
+        if not _alias_enabled():
+            _log_probe_once(
+                "alias_off",
+                "HCU KDA btr28 v2: %s=0 disables address aliasing; "
+                "object-only reuse would be unsound, patch stays OFF",
+                _ALIAS_ENV,
+            )
+            return original(*args, **kwargs)
         installed: list[tuple[Any, Any]] = []
         try:
-            for builder in builders:
+            for _kv_idx, builder in builders:
                 installed.append(_shim_builder(builder, state))
             return original(*args, **kwargs)
         finally:
@@ -506,6 +758,29 @@ def btr28_stats() -> dict[str, int]:
     """Counters of the last engaged call (empty dict when never engaged)."""
 
     return dict(getattr(_STATE, "last_state", {}))
+
+
+def btr28_unalias_all() -> None:
+    """Roll every aliased builder back to its own storage (tests only)."""
+
+    def _unalias_one(obj: Any) -> None:
+        rollback = getattr(obj, "_btr28_alias_rollback", None)
+        if isinstance(rollback, dict):
+            for name, tensor in rollback.items():
+                setattr(obj, name, tensor)
+        obj._btr28_alias_rollback = None
+        obj._btr28_alias_donor = None
+        try:
+            setattr(obj, _ALIAS_DONE, False)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    for obj in list(_ALIAS_REGISTRY):
+        _unalias_one(obj)
+    for obj in _ALIAS_REGISTRY_ALT:
+        _unalias_one(obj)
+    _ALIAS_REGISTRY.clear()
+    _ALIAS_REGISTRY_ALT.clear()
 
 
 def apply(module: ModuleType | None = None) -> bool:

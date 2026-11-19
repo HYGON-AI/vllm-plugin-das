@@ -54,6 +54,16 @@ class _FakeBuilder:
         self.use_full_cuda_graph = True
         self.decode_cudagraph_max_bs = 64
         self.kv_cache_spec = SimpleNamespace(kind="kda")
+        ns = self.num_spec + 1
+        mb = self.decode_cudagraph_max_bs
+        self.spec_state_indices_tensor = torch.zeros((mb, ns), dtype=torch.int32)
+        self.non_spec_state_indices_tensor = torch.zeros((mb,), dtype=torch.int32)
+        self.spec_sequence_masks = torch.zeros((mb,), dtype=torch.bool)
+        self.spec_token_indx = torch.zeros((mb * ns,), dtype=torch.int32)
+        self.non_spec_token_indx = torch.zeros((mb * ns,), dtype=torch.int32)
+        self.spec_query_start_loc = torch.zeros((mb + 1,), dtype=torch.int32)
+        self.non_spec_query_start_loc = torch.zeros((mb + 1,), dtype=torch.int32)
+        self.num_accepted_tokens = torch.zeros((mb,), dtype=torch.int32)
         self.vllm_config = SimpleNamespace(
             cache_config=SimpleNamespace(mamba_cache_mode=mamba_mode)
         )
@@ -210,6 +220,30 @@ def _run(utils, attn_groups, commons, kwargs):
 
 
 def _kv_groups(builders_per_group):
+    # Mirror the production capture-time alias pass: with fix1, FULL-graph
+    # reuse requires shared scratch storage, so the shim must encounter the
+    # builders in the same post-alias state real builders have by decode.
+    # Production AttentionGroups hand ONE kv_cache_spec object to all their
+    # builders, so share it within each group here too.
+    for builders in builders_per_group:
+        shared_spec = builders[0].kv_cache_spec
+        for builder in builders[1:]:
+            # Unify only builders still carrying the group's default spec
+            # kind; a deliberately planted deviation (kind changed by the
+            # test) must survive, since the production fingerprint relies
+            # on distinct spec objects staying distinct.
+            if (
+                isinstance(builder.kv_cache_spec, SimpleNamespace)
+                and isinstance(shared_spec, SimpleNamespace)
+                and builder.kv_cache_spec is not shared_spec
+                and builder.kv_cache_spec.kind == shared_spec.kind
+            ):
+                builder.kv_cache_spec = shared_spec
+    btr._alias_groups_once([
+        (kv_idx, builder)
+        for kv_idx, builders in enumerate(builders_per_group)
+        for builder in builders
+    ])
     return [[_FakeGroup(builder) for builder in builders]
             for builders in builders_per_group]
 
