@@ -101,6 +101,15 @@ from ._common import (
 # (patch_kimi_k3_eager_ar.py documents the same failure mode).
 _logger = logging.getLogger("vllm.hcu.k3_kda_btr")
 
+# Optional sibling patch: the per-call memo for
+# ``vllm.v1.attention.backends.utils.mamba_get_block_table_tensor`` is driven
+# from here (``begin_call`` at every build_attn_metadata entry) so a memo hit
+# can only ever reuse values derived from the same step's inputs.
+try:  # pragma: no cover - import guard only
+    from . import patch_kimi_k3_gdn_table_memo as _gdn_table_memo
+except Exception:  # pragma: no cover - memo patch absent in foreign trees
+    _gdn_table_memo = None
+
 UTILS_MODULE = "vllm.v1.worker.gpu.attn_utils"
 KDA_MODULE = "vllm.models.kimi_k3.amd.kda_metadata"
 BUILDER_NAME = "KimiK3ROCmKDAMetadataBuilder"
@@ -659,6 +668,15 @@ def apply_to_module(module: ModuleType) -> bool:
 
     @functools.wraps(original)
     def btr28_build_attn_metadata(*args, **kwargs):
+        # New scheduler step: invalidate the per-call GDN block-table memo.
+        # Every KDA builder of this call shares the same block_table/seq_lens,
+        # so the first builder computes the table and the rest reuse it.
+        _STATE.decode_calls = getattr(_STATE, "decode_calls", 0) + 1
+        if _gdn_table_memo is not None:
+            try:
+                _gdn_table_memo.begin_call()
+            except Exception:  # pragma: no cover - memo must never break serve
+                pass
         if not _enabled():
             return original(*args, **kwargs)
         view = _call_view(args, kwargs)
@@ -730,15 +748,35 @@ def apply_to_module(module: ModuleType) -> bool:
                 _restore_builder(builder, previous)
             state["shared"] = len(state["shared"])
             _STATE.last_state = dict(state)
-            if not getattr(_STATE, "logged_once", False):
+            calls = getattr(_STATE, "decode_calls", 0)
+            first = not getattr(_STATE, "logged_once", False)
+            if first:
                 _STATE.logged_once = True
+            # Periodic visibility: the one-shot armed line cannot tell whether
+            # sibling reuse actually engages during decode (the first call is
+            # the capture pass, where reuse is expected to be zero).
+            if first or calls % 200 == 0:
+                extra = ""
+                if _gdn_table_memo is not None:
+                    try:
+                        st = _gdn_table_memo.memo_stats()
+                        extra = " table_hits=%d table_misses=%d" % (
+                            st["hits"],
+                            st["misses"],
+                        )
+                    except Exception:  # pragma: no cover - diagnostics only
+                        pass
                 _logger.info(
                     "HCU KDA btr28: builders=%d built=%d reused=%d "
-                    "distinct=%d",
+                    "distinct=%d unaliased=%d unproven=%d calls=%d%s",
                     len(builders),
                     state["built"],
                     state["reused"],
                     state["distinct"],
+                    state["unaliased"],
+                    state["unproven"],
+                    calls,
+                    extra,
                 )
 
     setattr(btr28_build_attn_metadata, _WRAPPER, True)

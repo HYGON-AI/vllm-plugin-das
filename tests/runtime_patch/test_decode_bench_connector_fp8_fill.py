@@ -536,6 +536,136 @@ def test_ds_mla_3d_cache_row_broadcast():
     assert wide[0].sum().item() == 0 and wide[2].sum().item() == 0
 
 
+def test_width_classification_fills_656_without_group_mode():
+    """656-wide uint8: fp8_ds_mla pattern even when mode is unknown.
+
+    The deployed K3.1 connector fills some per-layer tensors outside the
+    ``_fill_blocks`` wrapper, so those calls arrive with ``mode=unknown`` and
+    previously degraded to zeros with one warning per block (22k warnings per
+    rank in the 128k bs32 run).  The 656 width alone identifies the record.
+    """
+    connector, patch = _load_patched_connector()
+    spec = types.SimpleNamespace(
+        cache_dtype_str="fp8_ds_mla", block_size=1, page_size_bytes=656
+    )
+    groups = _groups_from([[spec]], [["l_mla"]])
+    cache = torch.zeros((5, 1, 1, 656), dtype=torch.uint8)
+    w = _make_worker(connector, "fp8_ds_mla", groups, {"l_mla": cache})
+    setattr(w, patch._CURRENT_MODE_ATTR, patch._GROUP_MODE_UNKNOWN)
+    w._fill_block_tensor(cache, [1, 3], 0.015, 0.0)
+    row = cache[1, 0, 0]
+    assert row[0:128].view(FN).float()[0].item() == 0.015625
+    assert cache[1].tolist() == cache[3].tolist()
+    assert cache[1].sum().item() > 0
+    assert (
+        cache[0].sum().item() == 0
+        and cache[2].sum().item() == 0
+        and cache[4].sum().item() == 0
+    )
+
+
+def test_width_classification_fills_132_indexer_entry():
+    """132-wide uint8: DSA indexer pattern (128 e4m3 values + unit scale)."""
+    connector, patch = _load_patched_connector()
+    spec = types.SimpleNamespace(
+        cache_dtype_str="", block_size=1, page_size_bytes=132
+    )
+    groups = _groups_from([[spec]], [["l_idx"]])
+    cache = torch.zeros((4, 1, 64, 132), dtype=torch.uint8)
+    w = _make_worker(connector, "fp8_ds_mla", groups, {"l_idx": cache})
+    setattr(w, patch._CURRENT_MODE_ATTR, patch._GROUP_MODE_UNKNOWN)
+    w._fill_block_tensor(cache, [0, 2], 0.015, 0.0)
+    row = cache[0, 0, 0]
+    assert row[0:128].view(FN).float()[0].item() == 0.015625
+    assert row[128:132].view(torch.float32)[0].item() == 1.0
+    # the 1-D pattern row broadcasts over every sub-row of the block
+    assert cache[0, 0, 63].tolist() == row.tolist()
+    assert cache[2].sum().item() > 0
+    assert cache[1].sum().item() == 0 and cache[3].sum().item() == 0
+
+
+def test_patterns_are_built_once_and_cached(monkeypatch):
+    """656/indexer patterns must be built once, not per fill call.
+
+    Regression guard for the 2026-11-21 13:01 run: rebuilding the pattern in
+    every ``_fill_block_tensor`` turned the 4k bs16 TTFT from 1.67 s to 5.0 s
+    (fake prefill is fill-driven, thousands of calls per bench).
+    """
+    connector, patch = _load_patched_connector()
+    patch._reset_pattern_cache()
+    monkeypatch.delenv(patch._FILL_FAST_ENV, raising=False)
+    counts = {"ds_mla": 0, "indexer": 0}
+    real_ds, real_idx = patch._ds_mla_pattern, patch._indexer_pattern
+
+    def counting_ds(*args, **kwargs):
+        counts["ds_mla"] += 1
+        return real_ds(*args, **kwargs)
+
+    def counting_idx(*args, **kwargs):
+        counts["indexer"] += 1
+        return real_idx(*args, **kwargs)
+
+    monkeypatch.setattr(patch, "_ds_mla_pattern", counting_ds)
+    monkeypatch.setattr(patch, "_indexer_pattern", counting_idx)
+
+    spec656 = types.SimpleNamespace(
+        cache_dtype_str="fp8_ds_mla", block_size=1, page_size_bytes=656
+    )
+    mla = torch.zeros((6, 1, 1, 656), dtype=torch.uint8)
+    w = _make_worker(
+        connector, "fp8_ds_mla", _groups_from([[spec656]], [["l_mla"]]),
+        {"l_mla": mla},
+    )
+    for blocks in ([0], [2, 4]):
+        setattr(w, patch._CURRENT_MODE_ATTR, patch._GROUP_MODE_UNKNOWN)
+        w._fill_block_tensor(mla, blocks, 0.015, 0.0)
+    assert counts["ds_mla"] == 1, "ds_mla pattern rebuilt per call"
+    assert mla[0].tolist() == mla[2].tolist() == mla[4].tolist()
+
+    spec132 = types.SimpleNamespace(
+        cache_dtype_str="", block_size=1, page_size_bytes=132
+    )
+    idx = torch.zeros((3, 1, 1, 132), dtype=torch.uint8)
+    w2 = _make_worker(
+        connector, "fp8_ds_mla", _groups_from([[spec132]], [["l_idx"]]),
+        {"l_idx": idx},
+    )
+    for blocks in ([0], [2]):
+        setattr(w2, patch._CURRENT_MODE_ATTR, patch._GROUP_MODE_UNKNOWN)
+        w2._fill_block_tensor(idx, blocks, 0.015, 0.0)
+    assert counts["indexer"] == 1, "indexer pattern rebuilt per call"
+    assert idx[0].tolist() == idx[2].tolist()
+
+
+def test_fast_fill_env_bypasses_pattern_writes(monkeypatch):
+    """VLLM_HCU_DECODE_BENCH_FILL_FAST=1: upstream fill, no pattern cost."""
+    connector, patch = _load_patched_connector()
+    patch._reset_pattern_cache()
+    calls = {"n": 0}
+    real = patch._ds_mla_pattern
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(patch, "_ds_mla_pattern", counting)
+    monkeypatch.setenv(patch._FILL_FAST_ENV, "1")
+
+    spec = types.SimpleNamespace(
+        cache_dtype_str="fp8_ds_mla", block_size=1, page_size_bytes=656
+    )
+    cache = torch.zeros((4, 1, 1, 656), dtype=torch.uint8)
+    w = _make_worker(
+        connector, "fp8_ds_mla", _groups_from([[spec]], [["l_mla"]]),
+        {"l_mla": cache},
+    )
+    setattr(w, patch._CURRENT_MODE_ATTR, patch._GROUP_MODE_UNKNOWN)
+    w._fill_block_tensor(cache, [1], 0.015, 0.0)
+
+    assert calls["n"] == 0, "fast-fill mode must not build patterns"
+    assert patch._PATTERN_CACHE == {}, "fast-fill mode must not populate the cache"
+
+
 def test_block_ids_helper_range_keeps_step():
     """_block_ids_to_device: a range keeps its step; dense lists take the
     arange path with identical values; sparse lists fall back unchanged."""

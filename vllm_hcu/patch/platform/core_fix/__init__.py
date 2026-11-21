@@ -38,6 +38,7 @@ from . import (
     patch_gdn_conv_probe,
     patch_smoke_layer_filter,
     patch_decode_bench_connector,
+    patch_lightop_indexer_clean_logits,
     patch_layer_name,
     patch_nixl_utils,
     patch_qwen4_exp_pp,
@@ -73,6 +74,10 @@ _ORDERED_ADAPTERS = (
     patch_smoke_layer_filter,
     patch_gdn_conv_probe,
     patch_decode_bench_connector,
+    # The DSA indexer decode scorer is imported when the attention backends
+    # load; arm before the first decode step so the redundant full-logits
+    # clamp pass never runs (2026-11-21 trace: 648 x 1.097 ms).
+    patch_lightop_indexer_clean_logits,
     patch_kimi_k31_kv_groups,
     patch_kimi_tiktoken_encode,
 )

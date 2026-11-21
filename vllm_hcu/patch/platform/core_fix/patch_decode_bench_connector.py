@@ -29,7 +29,13 @@ explicit scalar per-tensor e4m3 flavour (``fp8`` / ``fp8_e4m3``); layers with
 no flavour string fall back to the global dtype.  ``fp8_ds_mla`` groups
 (DeepSeek/Kimi 656-byte block-scaled layout) are filled explicitly: e4m3 value
 bytes per 128-value tile, unit fp32 tile scales, and bf16 RoPE bytes, so the
-synthetic context decodes back to ``fill_mean`` instead of zero.  Any other
+synthetic context decodes back to ``fill_mean`` instead of zero.  Kimi-K3.1
+also carries a per-layer DSA indexer key cache (132-byte entries: 128 e4m3
+values + one fp32 tile scale); both packed widths (656 / 132) are recognised
+from the tensor's last dim as well, because some fill calls reach a per-layer
+tensor without a resolved group mode (the deployed connector fills those with
+``mode=unknown``, which previously degraded to zero bytes and spammed one
+warning per block).  Any other
 packed flavour (``nvfp4*``, per-token-head scales, ...) -- alone or MIXED with
 scalar layers -- refuses the fill with a clear PatchCompatibilityError instead
 of writing wrong bytes.  Float caches, native-FP8 tensors, state tensors and
@@ -47,6 +53,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from types import ModuleType
 from typing import Any, Mapping
 
@@ -103,6 +110,14 @@ _DS_MLA_TILE_VALUES = 128
 _DS_MLA_TILE_SCALE_BYTES = 4
 _DS_MLA_ROPE_VALUES = 64
 
+# Kimi-K3.1 per-layer DSA indexer key cache (``DeepseekV4IndexerCache`` on
+# gfx938): 128 e4m3 values followed by one fp32 tile scale = 132 B/token.
+# Same quantisation contract as the MLA cache: a unit scale keeps the encoded
+# ``fill_mean`` byte-decodable instead of producing a zero synthetic context.
+_INDEXER_WIDTH = 132
+_INDEXER_VALUES = 128
+_INDEXER_SCALE_BYTES = 4
+
 _GROUP_MODE_PLAIN = "plain_fp8"
 _GROUP_MODE_PACKED = "packed"
 _GROUP_MODE_MIXED = "mixed"
@@ -132,6 +147,48 @@ _GROUP_MODE_MAMBA = "mamba_state"
 #     legacy synchronous fill sets it to 0.
 _ASYNC_FILL_ENV = "VLLM_HCU_DECODE_BENCH_ASYNC_FILL"
 _ASYNC_FILLED_ATTR = "_hcu_async_filled_ids"
+
+# The one-row fill patterns are constant for a given
+# (fill_mean, fill_std, device, shape) but used to be rebuilt inside every
+# ``_fill_block_tensor`` call.  A fake-prefill run issues thousands of those
+# calls (per layer, per block batch), each rebuild costing several kernel
+# launches (torch.full/normal + to(fp8) + view + slice writes).  In the
+# 2026-11-21 13:01 run that turned the 4k bs16 TTFT from 1.67 s into 5.0 s and
+# pushed TPOT up by 9%: the fill is supposed to be a single broadcast write.
+# Cache the patterns instead; they are tiny (656 B / 132 B / one mamba page).
+_PATTERN_CACHE: dict[tuple, Any] = {}
+
+# Speed-only benching: skip the pattern writes entirely and fall back to the
+# upstream fill (which writes zeros for packed byte layouts).  Default off --
+# the patterns exist so the synthetic context decodes back to ``fill_mean``
+# instead of zeros.  A throughput/latency-only run that never reads the KV
+# values can set this to 1 to remove the fill cost from the critical path.
+_FILL_FAST_ENV = "VLLM_HCU_DECODE_BENCH_FILL_FAST"
+
+
+def _fast_fill_requested() -> bool:
+    return os.environ.get(_FILL_FAST_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
+def _cached_pattern(key: tuple, build):
+    """Build one fill pattern once per (kind, params, device) and reuse it."""
+    cached = _PATTERN_CACHE.get(key)
+    if cached is None:
+        cached = build()
+        if len(_PATTERN_CACHE) >= 32:
+            _PATTERN_CACHE.clear()
+        _PATTERN_CACHE[key] = cached
+    return cached
+
+
+def _reset_pattern_cache() -> None:
+    """Test hook: drop the cached patterns."""
+    _PATTERN_CACHE.clear()
 
 
 def _async_fill_enabled() -> bool:
@@ -344,6 +401,25 @@ def _ds_mla_pattern(fill_mean: float, fill_std: float, device):
         entry[start + _DS_MLA_TILE_VALUES:start + tile_bytes] = scale_bytes
     rope_start = _DS_MLA_TILES * tile_bytes
     entry[rope_start:rope_start + _DS_MLA_ROPE_VALUES * 2] = rope_bytes
+    return entry
+
+
+def _indexer_pattern(fill_mean: float, fill_std: float, device):
+    """Build one 132-byte DSA indexer entry as uint8 bytes.
+
+    Layout (``DeepseekV4IndexerCache``, same as the V3.2 fp8 indexer): 128
+    e4m3 score bytes followed by one fp32 tile scale.  The scale stays 1.0 so
+    the encoded values decode back to ``fill_mean`` instead of zero.
+    """
+    import torch
+
+    values = _encode_random(fill_mean, fill_std, (_INDEXER_VALUES,), device)
+    scale_bytes = torch.ones(
+        1, dtype=torch.float32, device=device
+    ).view(torch.uint8)
+    entry = torch.empty(_INDEXER_WIDTH, dtype=torch.uint8, device=device)
+    entry[:_INDEXER_VALUES] = values
+    entry[_INDEXER_VALUES:_INDEXER_VALUES + _INDEXER_SCALE_BYTES] = scale_bytes
     return entry
 
 
@@ -679,6 +755,9 @@ def _apply(module: ModuleType) -> bool:
             return original_fill_block(self, kv_cache, block_ids, fill_mean, fill_std)
         if kv_cache.dtype not in (torch.uint8, torch.int8):
             return original_fill_block(self, kv_cache, block_ids, fill_mean, fill_std)
+        if _fast_fill_requested():
+            # Speed-only bench: patterns (and their per-call cost) skipped.
+            return original_fill_block(self, kv_cache, block_ids, fill_mean, fill_std)
         if mode == _GROUP_MODE_MAMBA:
             group_idx = getattr(self, _CURRENT_GROUP_ATTR, -1)
             spec = getattr(self, _MAMBA_SPECS_ATTR, {}).get(group_idx)
@@ -693,9 +772,19 @@ def _apply(module: ModuleType) -> bool:
                 return original_fill_block(self, kv_cache, block_ids, fill_mean, fill_std)
             shapes, dtypes = spec
             try:
-                entry = _mamba_page_pattern(
-                    shapes, dtypes, int(kv_cache.shape[-1]),
-                    fill_mean, fill_std, kv_cache.device,
+                entry = _cached_pattern(
+                    (
+                        "mamba",
+                        tuple((tuple(s), str(d)) for s, d in zip(shapes, dtypes)),
+                        int(kv_cache.shape[-1]),
+                        float(fill_mean),
+                        float(fill_std),
+                        str(kv_cache.device),
+                    ),
+                    lambda: _mamba_page_pattern(
+                        shapes, dtypes, int(kv_cache.shape[-1]),
+                        fill_mean, fill_std, kv_cache.device,
+                    ),
                 )
             except PatchCompatibilityError as exc:
                 # Never fatal on the bench-only fill path (e.g. state spec
@@ -715,15 +804,22 @@ def _apply(module: ModuleType) -> bool:
             # pages; no full-height matrix is ever materialised.
             kv_cache[valid_block_ids] = _encode_like(entry, kv_cache.dtype)
             return None
-        if kv_cache.shape[-1] == _DS_MLA_WIDTH and mode in (
-            _GROUP_MODE_DS_MLA,
-            _GROUP_MODE_MIXED,
-        ):
-            # A 656-byte-wide byte tensor is the ds_mla entry layout whatever
-            # else shares its group (MLA fp8 layer inside a mixed MLA+KDA
-            # group); fill it with the block-scaled pattern. Non-656 byte
-            # tensors in a mixed group are scalar-FP8 storage, handled below.
-            entry = _ds_mla_pattern(fill_mean, fill_std, kv_cache.device)
+        # Packed byte layouts are recognised by their trailing width, not only
+        # by the group mode: the upstream connector fills some per-layer
+        # tensors directly, outside the ``_fill_blocks`` wrapper, so those
+        # calls arrive with ``mode=unknown``.  Both widths below are unique to
+        # their record geometry, so classifying on the last dim is exact and
+        # removes the per-block fallback (and its warning flood) for K3.1.
+        last_width = int(kv_cache.shape[-1])
+        if last_width == _DS_MLA_WIDTH:
+            # 656-byte-wide byte tensor: fp8_ds_mla block-scaled entry,
+            # whatever else shares its group (MLA fp8 layer inside a mixed
+            # MLA+KDA group). Non-656 byte tensors in a mixed group are
+            # scalar-FP8 storage, handled below.
+            entry = _cached_pattern(
+                ("ds_mla", float(fill_mean), float(fill_std), str(kv_cache.device)),
+                lambda: _ds_mla_pattern(fill_mean, fill_std, kv_cache.device),
+            )
             ids = _block_ids_to_device(block_ids, kv_cache.device)
             valid_block_ids = _valid_ids(ids, kv_cache.shape[0])
             if len(valid_block_ids) == 0:
@@ -732,6 +828,21 @@ def _apply(module: ModuleType) -> bool:
             # Keep it 1-D: a 656-wide cache may be (num_blocks, 656) or
             # (num_blocks, block_size, 656), and the 1-D row broadcasts to
             # both, matching the historical full-matrix write bit-exactly.
+            kv_cache[valid_block_ids] = _encode_like(entry, kv_cache.dtype)
+            return None
+        if last_width == _INDEXER_WIDTH:
+            # 132-byte-wide byte tensor: Kimi-K3.1 per-layer DSA indexer key
+            # cache (128 e4m3 values + one fp32 tile scale).
+            entry = _cached_pattern(
+                ("indexer", float(fill_mean), float(fill_std), str(kv_cache.device)),
+                lambda: _indexer_pattern(fill_mean, fill_std, kv_cache.device),
+            )
+            ids = _block_ids_to_device(block_ids, kv_cache.device)
+            valid_block_ids = _valid_ids(ids, kv_cache.shape[0])
+            if len(valid_block_ids) == 0:
+                return None
+            # Same 1-D row broadcast as the 656-byte MLA pattern: the indexer
+            # cache is (num_blocks, 1, block_size, 132) on this platform.
             kv_cache[valid_block_ids] = _encode_like(entry, kv_cache.dtype)
             return None
         if mode != _GROUP_MODE_PLAIN:

@@ -27,6 +27,26 @@ from vllm_hcu.v1.attention.backends.mla.kv_dtype import (
 
 logger = init_logger(__name__)
 
+# Query pre-cast clamp: ``torch.float8_e4m3fn`` conversion already saturates
+# finite values to +-448 (and keeps NaN), so the explicit ``.clamp(-448, 448)``
+# before ``.to(fp8)`` is redundant.  It is not free: the 2026-11-21 128k decode
+# trace showed it as the largest clamp kernel (648 calls x ~1.097 ms = 711 ms
+# over 52 decode steps, one per MLA layer per step).  Default = skip; set
+# ``VLLM_HCU_K3_MLA_Q_CLAMP=1`` to restore the legacy two-pass form for an A/B.
+_Q_CLAMP_ENV = "VLLM_HCU_K3_MLA_Q_CLAMP"
+
+
+def _q_clamp_enabled() -> bool:
+    import os
+
+    return os.environ.get(_Q_CLAMP_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
 _FP8_E4M3 = torch.float8_e4m3fn
 # The vendor fp8 kernel consumes 64-token pages (its kBlockN tile). Hybrid
 # page-size alignment may enlarge the *manager* block to a whole multiple of
@@ -587,11 +607,12 @@ class HcuTritonMLAImpl(TritonMLAImpl):
         # gfx938 fp8 kernel consumes the pre-quantized query (same contract
         # as the plugin's dense fp8 path): static per-tensor QuantFP8 with
         # the layer's q scale, descale fused via descale_q.
-        q_fp8 = (
-            (q_spec.to(torch.float32) / layer._q_scale.to(torch.float32))
-            .clamp(-448.0, 448.0)
-            .to(_FP8_E4M3)
-        )
+        q_scaled = q_spec.to(torch.float32) / layer._q_scale.to(torch.float32)
+        if _q_clamp_enabled():
+            # Legacy two-pass form (A/B only): e4m3fn saturation makes this
+            # clamp redundant, so the default path skips the extra kernel.
+            q_scaled = q_scaled.clamp(-448.0, 448.0)
+        q_fp8 = q_scaled.to(_FP8_E4M3)
         o, lse = flash_mla_with_kvcache_fp8(
             q=q_fp8,
             k_cache=k_cache,

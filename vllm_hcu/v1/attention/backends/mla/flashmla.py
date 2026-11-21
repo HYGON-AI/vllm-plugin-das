@@ -64,6 +64,45 @@ _NC_PAGE_BLOCK = 64
 # re-bind the SAME tensor so captured graphs never see a moved base address.
 _NC_BT_REGISTRY: dict = {}
 
+# --- decode-path clamp slimming (2026-11-21 128k trace) ---------------------
+# Two unconditional passes dominated the decode step there:
+#   * ``decode.block_table[:num_decodes].clamp_(...)`` on the expanded NC table
+#     -- but that buffer was ALREADY clamped by ``_fill_nc_bt`` when it was
+#     written (and its untouched tail is bootstrap zeros, in-pool), so the
+#     second pass is pure duplication (~1.1 ms per MLA layer per step);
+#   * ``(q / q_scale).clamp(-448, 448).to(fp8)`` -- e4m3fn conversion already
+#     saturates finite values to +-448, so the clamp is a redundant full-query
+#     elementwise pass.
+# Both are skippable without changing bytes; the env vars keep the legacy form
+# available for an A/B.
+_Q_CLAMP_ENV = "VLLM_HCU_K3_MLA_Q_CLAMP"
+_BT_CLAMP_ENV = "VLLM_HCU_K3_MLA_BT_CLAMP"
+
+
+def _env_flag(name: str, default: str) -> bool:
+    import os
+
+    return os.environ.get(name, default).strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
+def _q_clamp_enabled() -> bool:
+    """Explicit +-448 query clamp before the fp8 cast (legacy A/B form)."""
+    return _env_flag(_Q_CLAMP_ENV, "0")
+
+
+def _is_preclamped_nc_table(owner, block_table) -> bool:
+    """True when ``block_table`` is ``owner``'s own NC table (already clamped)."""
+    try:
+        buf = getattr(owner, "_nc_bt_buf", None)
+        return buf is not None and block_table.data_ptr() == buf.data_ptr()
+    except Exception:
+        return False
+
 
 def _is_flash_nc_kv_dtype(kv_cache_dtype) -> bool:
     """The nc kernel consumes e4m3-encoded bytes only.
@@ -751,19 +790,28 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
         # uncompressed storage layout, while k_cache.shape[0] is the actual
         # number of kernel pages the launch will index.  Clamp our own
         # expanded table to it before the kernel sees it.
-        decode.block_table[:num_decodes].clamp_(
-            min=0, max=k_cache.shape[0] - 1
-        )
+        # Skip when this is our own persistent NC table: ``_fill_nc_bt``
+        # already clamped every written id into the pool and the untouched
+        # tail is in-pool bootstrap zeros, so the pass is pure duplication
+        # (~1.1 ms per layer per decode step).  ``VLLM_HCU_K3_MLA_BT_CLAMP=1``
+        # forces the legacy unconditional pass for an A/B.
+        if _env_flag(_BT_CLAMP_ENV, "0") or not _is_preclamped_nc_table(
+            self, decode.block_table
+        ):
+            decode.block_table[:num_decodes].clamp_(
+                min=0, max=k_cache.shape[0] - 1
+            )
         if k_cache.dtype != _FP8_E4M3:
             k_cache = k_cache.view(_FP8_E4M3)
         # gfx938 fp8 kernel consumes the pre-quantized query (same
         # contract as the plugin's dense fp8 path): static per-tensor
         # quant with the layer's q scale, descale fused via descale_q.
-        q_fp8 = (
-            (q_spec.to(torch.float32) / layer._q_scale.to(torch.float32))
-            .clamp(-448.0, 448.0)
-            .to(_FP8_E4M3)
-        )
+        q_scaled = q_spec.to(torch.float32) / layer._q_scale.to(torch.float32)
+        if _q_clamp_enabled():
+            # Legacy two-pass form (A/B only): e4m3fn saturation makes the
+            # clamp redundant, so the default path skips the extra kernel.
+            q_scaled = q_scaled.clamp(-448.0, 448.0)
+        q_fp8 = q_scaled.to(_FP8_E4M3)
         o, lse = flash_mla_with_kvcache_fp8(
             q=q_fp8,
             k_cache=k_cache,

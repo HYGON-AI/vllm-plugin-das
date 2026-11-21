@@ -298,6 +298,14 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     # (``python -m vllm_hcu.patch.worker.op_opt.patch_kimi_k3_kda_btr``)
     # reports whether this model actually has duplicate sibling builds.
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_btr")),
+    # Per-call memo for ``mamba_get_block_table_tensor``: every KDA builder of
+    # one build_attn_metadata call shares the same block_table/seq_lens, but
+    # the stock function re-runs the gather+clamp per layer (128k decode
+    # trace: 6,720 aten::index / ~1.4-2.0 s CPU under gdn_attn.build).
+    # The KDA btr patch bumps the memo epoch at each build_attn_metadata
+    # entry, so hits only reuse same-step inputs; capture bypasses the memo.
+    # Kill switch: ``VLLM_HCU_K3_GDN_TABLE_MEMO=0``.
+    _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_gdn_table_memo")),
     # fp8 decode epilogue: Triton q-concat + cache-rope route replacing the
     # vendor fused op, which drops warp writes at large B under FULL
     # cudagraph replay. Opt-out: VLLM_HCU_K3_QCAT_TRITON=0.
