@@ -48,6 +48,9 @@ def _get_lightop_attention():
     return lightop_attention
 
 
+sparse_mask_paged_mqa_logits_fn = None
+
+
 def _get_deepgemm_paged_mqa_logits():
     """Lazily resolve deepgemm's paged-MQA scorer (block-padded pages OK)."""
     global deepgemm_paged_mqa_logits_fn
@@ -977,6 +980,82 @@ def _effective_paged_mqa_logits_width(
     return min(((max_ctx + align - 1) // align) * align, max_model_len)
 
 
+_SPARSE_MASK_SUPPORTED_HEADS = (8, 16, 32, 64)
+
+
+def _sparse_mask_decode_scorer_supported(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    next_n: int,
+    block_size: int,
+    kcache_layout: str,
+) -> bool:
+    """Whether the sparse-mask decode scorer may replace the dense scorer.
+
+    The sparse API takes ``q [B, 1, H, 128]`` only, page size 64, BF16/FP8 Q
+    with packed FP8 (uint8) KV, token-major pages, and
+    ``max_context_len == block_table.shape[1] * 64``. Anything else keeps the
+    dense path. Gated by VLLM_HCU_INDEXER_SPARSE_MASK_SCORER (default off).
+    """
+    if not henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER:
+        return False
+    if kcache_layout != "normal" or block_size != 64 or next_n != 1:
+        return False
+    if q_fp8.dim() != 4 or q_fp8.shape[1] != 1 or q_fp8.shape[3] != 128:
+        return False
+    if q_fp8.dtype != torch.float8_e4m3fn or q_fp8.shape[2] not in _SPARSE_MASK_SUPPORTED_HEADS:
+        return False
+    if kv_cache_fp8.dtype is not torch.uint8 or kv_cache_fp8.shape[1] != 64:
+        return False
+    return _get_sparse_mask_paged_mqa_logits() is not None
+
+
+def _get_sparse_mask_paged_mqa_logits():
+    """Lazily resolve deepgemm's grouped sparse-mask MQA (page padding OK)."""
+    global sparse_mask_paged_mqa_logits_fn
+    if sparse_mask_paged_mqa_logits_fn is None:
+        try:
+            from deepgemm import page_mqa_logits_sparse_mask_grouped as fn
+        except ImportError:
+            return None
+        sparse_mask_paged_mqa_logits_fn = fn
+    return sparse_mask_paged_mqa_logits_fn
+
+
+def _sparse_mask_decode_logits(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+) -> torch.Tensor:
+    """Run the grouped sparse-mask scorer and return its values view.
+
+    Rows are independent (group_size=1), so this is equivalent to the ungrouped
+    API while accepting a block-interleaved K-cache (page padding allowed).
+    ``max_context_len`` must equal the block-table capacity in tokens.
+    """
+    fn = _get_sparse_mask_paged_mqa_logits()
+    if fn is None:
+        raise RuntimeError("sparse-mask paged MQA is unavailable")
+    max_context_len = int(block_tables.shape[1]) * 64
+    values, _mask = fn(
+        q_fp8,
+        kv_cache_fp8,
+        weights.float().contiguous(),
+        context_lens,
+        block_tables,
+        max_context_len,
+        clean_logits=True,
+        num_warps=4,
+        group_size=1,
+    )
+    # Valid logits live in [0, context_lens[b]) and every consumer is bounded
+    # by row_end derived from the same lens, so the values buffer is consumed
+    # like dense logits; the INT16 mask is only needed by mask-aware top-k.
+    return values
+
+
 def rocm_fp8_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -1097,6 +1176,21 @@ def rocm_fp8_paged_mqa_logits(
             # Token-major pages: LightOp or aiter paged_mqa_logits both read
             # them directly. Neither accepts per-query [B, next_n] lengths,
             # so each MTP verify token becomes its own batch row.
+            if _sparse_mask_decode_scorer_supported(
+                q_fp8, kv_cache_fp8, next_n, block_size, kcache_layout
+            ):
+                logger.info_once(
+                    "gfx938 normal-layout sparse-indexer decode scoring: "
+                    "using deepgemm sparse-mask paged_mqa_logits (real-context "
+                    "cost, independent of the frozen logits width)"
+                )
+                return _sparse_mask_decode_logits(
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    context_lens,
+                    block_tables,
+                )
             q_fp8, context_lens, block_tables = _lightop_paged_mqa_inputs(
                 q_fp8,
                 context_lens,
