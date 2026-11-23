@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for the sparse-mask sparse-indexer decode scorer path.
 
-No CUDA is used here: the deepgemm entry point is replaced with a CPU fake so
-only the gating rules and the argument contract are exercised.
+No CUDA is used here: the deepgemm entry point is replaced with a CPU fake and
+``torch.cuda.is_current_stream_capturing`` is monkeypatched, so only the gating
+rules and the argument contract are exercised.
 """
 
 import torch
@@ -19,39 +20,46 @@ def _kv(page=64, dtype=torch.uint8, width=132, pages=8):
     return torch.empty(pages, page, 1, width, dtype=dtype)
 
 
-def test_flag_defaults_off_and_lazy_resolution(monkeypatch):
+def _enable(monkeypatch, mode="always", capturing=False):
+    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", mode)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(M, "_get_sparse_mask_paged_mqa_logits", lambda: object())
+
+
+def test_mode_defaults_to_auto(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", raising=False)
-    assert henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER is False
-    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "1")
-    assert henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER is True
+    assert henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER == "auto"
+    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "always")
+    assert henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER == "always"
 
 
-def test_supported_requires_flag(monkeypatch):
-    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "0")
-    monkeypatch.setattr(M, "_get_sparse_mask_paged_mqa_logits", lambda: object())
+def test_auto_only_inside_capture(monkeypatch):
+    _enable(monkeypatch, "auto", capturing=False)
     assert not M._sparse_mask_decode_scorer_supported(_q(), _kv(), 1, 64, "normal")
-
-
-def test_supported_when_every_gate_holds(monkeypatch):
-    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "1")
-    monkeypatch.setattr(M, "_get_sparse_mask_paged_mqa_logits", lambda: object())
+    _enable(monkeypatch, "auto", capturing=True)
     assert M._sparse_mask_decode_scorer_supported(_q(), _kv(), 1, 64, "normal")
 
 
+def test_always_and_off_modes(monkeypatch):
+    _enable(monkeypatch, "always", capturing=False)
+    assert M._sparse_mask_decode_scorer_supported(_q(), _kv(), 1, 64, "normal")
+    _enable(monkeypatch, "off", capturing=True)
+    assert not M._sparse_mask_decode_scorer_supported(_q(), _kv(), 1, 64, "normal")
+
+
 def test_unsupported_combinations(monkeypatch):
-    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "1")
-    monkeypatch.setattr(M, "_get_sparse_mask_paged_mqa_logits", lambda: object())
+    _enable(monkeypatch, "always")
     cases = [
-        dict(q=_q(), kv=_kv(), next_n=2, block_size=64, layout="normal"),      # MTP rows
-        dict(q=_q(), kv=_kv(), next_n=1, block_size=32, layout="normal"),      # page size
-        dict(q=_q(), kv=_kv(), next_n=1, block_size=64, layout="preshuffle"),  # layout
-        dict(q=_q(next_n=2), kv=_kv(), next_n=1, block_size=64, layout="normal"),  # q shape
-        dict(q=_q(heads=12), kv=_kv(), next_n=1, block_size=64, layout="normal"),   # heads
+        dict(q=_q(), kv=_kv(), next_n=2, block_size=64, layout="normal"),
+        dict(q=_q(), kv=_kv(), next_n=1, block_size=32, layout="normal"),
+        dict(q=_q(), kv=_kv(), next_n=1, block_size=64, layout="preshuffle"),
+        dict(q=_q(next_n=2), kv=_kv(), next_n=1, block_size=64, layout="normal"),
+        dict(q=_q(heads=12), kv=_kv(), next_n=1, block_size=64, layout="normal"),
         dict(q=_q(dtype=torch.bfloat16), kv=_kv(), next_n=1, block_size=64,
-             layout="normal"),                                                  # Q dtype
+             layout="normal"),
         dict(q=_q(), kv=_kv(dtype=torch.int8), next_n=1, block_size=64,
-             layout="normal"),                                                  # KV dtype
-        dict(q=_q(), kv=_kv(page=32), next_n=1, block_size=64, layout="normal"),  # KV page
+             layout="normal"),
+        dict(q=_q(), kv=_kv(page=32), next_n=1, block_size=64, layout="normal"),
     ]
     for case in cases:
         assert not M._sparse_mask_decode_scorer_supported(
@@ -87,13 +95,11 @@ def test_logits_call_contract(monkeypatch):
         "group_size": 1,
     }
     assert values.shape == (4, 600000)
-    # consumer contract: values are only read in [0, context_lens[b])
     assert int(ctx.max()) <= values.shape[1]
 
 
 def test_missing_deepgemm_keeps_dense_path(monkeypatch):
-    monkeypatch.setenv("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "1")
-    monkeypatch.setattr(M, "sparse_mask_paged_mqa_logits_fn", None)
+    _enable(monkeypatch, "always")
 
     def boom():
         raise ImportError("no sparse mask")

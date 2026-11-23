@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     VLLM_HCU_INDEXER_SCORER: str = "lightop"
     VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS: bool = False
     VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH: bool = True
-    VLLM_HCU_INDEXER_SPARSE_MASK_SCORER: bool = False
+    VLLM_HCU_INDEXER_SPARSE_MASK_SCORER: str = "auto"
     VLLM_HCU_USE_LIGHTOP_MLA_DECODE_CAT: bool = True
     VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D : bool = False
     VLLM_HCU_USE_DP_CONNECTOR : bool = False
@@ -998,14 +998,18 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # gfx938 sparse-indexer decode scoring: use deepgemm's sparse-mask MQA
     # (page_mqa_logits_sparse_mask_grouped) instead of the dense scorer. The
     # sparse kernel only writes positions inside each row's real context, so
-    # its cost follows the real context length instead of the (in a FULL
-    # cudagraph, frozen) logits width. Measured with strided KV and a frozen
-    # width of 600000: ctx=4096 rows=64 -> 0.559ms (dense) vs 0.050ms (sparse);
-    # ctx=131072 rows=64 -> 1.218ms vs 0.934ms. Default off until validated on
-    # a serving A/B.
+    # its cost follows the real context length instead of the logits width.
+    # That only helps when the dense width is frozen, i.e. inside a FULL
+    # cudagraph capture: measured there (strided KV, width=600000) ctx=4096
+    # rows=64 0.559ms -> 0.050ms and ctx=131072 rows=64 1.218ms -> 0.934ms.
+    # For eager calls the dense path plus the effective-width tweak is faster
+    # (ctx=128k rows=32: 0.472ms vs 0.602ms), hence the mode:
+    #   "auto" (default) - sparse only while a cudagraph is capturing
+    #   "always"         - force the sparse scorer
+    #   "off"            - keep the dense scorer
     "VLLM_HCU_INDEXER_SPARSE_MASK_SCORER":
-        lambda: (os.environ.get("VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "False").lower()
-                 in ("true", "1")),
+        lambda: os.environ.get(
+            "VLLM_HCU_INDEXER_SPARSE_MASK_SCORER", "auto").strip().lower(),
 
     # Route the RMSNorm applied after the mHC pre/fused-post-pre kernels
     # through aten's single fused rms_norm kernel instead of

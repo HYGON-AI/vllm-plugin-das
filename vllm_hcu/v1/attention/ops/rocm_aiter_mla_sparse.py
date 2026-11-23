@@ -997,8 +997,18 @@ def _sparse_mask_decode_scorer_supported(
     ``max_context_len == block_table.shape[1] * 64``. Anything else keeps the
     dense path. Gated by VLLM_HCU_INDEXER_SPARSE_MASK_SCORER (default off).
     """
-    if not henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER:
+    mode = henvs.VLLM_HCU_INDEXER_SPARSE_MASK_SCORER
+    if mode in ("off", "0", "false", "no"):
         return False
+    if mode == "auto":
+        # Dense only pays for the width when it is frozen: inside a cudagraph
+        # capture the width can no longer follow the step's real context, while
+        # eager calls use the effective-width dense path and are faster.
+        try:
+            if not torch.cuda.is_current_stream_capturing():
+                return False
+        except RuntimeError:
+            return False
     if kcache_layout != "normal" or block_size != 64 or next_n != 1:
         return False
     if q_fp8.dim() != 4 or q_fp8.shape[1] != 1 or q_fp8.shape[3] != 128:
