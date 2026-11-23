@@ -98,6 +98,31 @@ def test_logits_call_contract(monkeypatch):
     assert int(ctx.max()) <= values.shape[1]
 
 
+def test_context_lens_and_tables_are_normalised(monkeypatch):
+    """The sparse API demands contiguous int32 [batch] context lens."""
+    seen = {}
+
+    def fake_fn(q, kv, w, ctx, bt, max_context_len, *, clean_logits, num_warps,
+                group_size):
+        seen["ctx"] = (ctx.dtype, ctx.dim(), ctx.is_contiguous(), ctx.tolist())
+        seen["bt_contig"] = bt.is_contiguous()
+        values = torch.zeros(q.shape[0], max_context_len, dtype=torch.float32)
+        mask = torch.zeros(q.shape[0], (max_context_len + 15) // 16,
+                           dtype=torch.int16)
+        return [values, mask]
+
+    monkeypatch.setattr(M, "_get_sparse_mask_paged_mqa_logits", lambda: fake_fn)
+    # int64 column slice: wrong dtype, strided, 1-D
+    ctx = torch.full((4, 2), 4096, dtype=torch.int64)[:, 0]
+    bt = torch.zeros(4, 32, dtype=torch.int32)[:, ::2]  # non-contiguous rows
+    M._sparse_mask_decode_logits(_q(rows=4), _kv(), torch.rand(4, 32), ctx, bt)
+
+    dtype, dim, contig, values = seen["ctx"]
+    assert dtype is torch.int32 and dim == 1 and contig
+    assert values == [4096] * 4
+    assert seen["bt_contig"]
+
+
 def test_missing_deepgemm_keeps_dense_path(monkeypatch):
     _enable(monkeypatch, "always")
 

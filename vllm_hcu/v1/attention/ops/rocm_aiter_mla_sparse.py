@@ -1048,6 +1048,17 @@ def _sparse_mask_decode_logits(
     fn = _get_sparse_mask_paged_mqa_logits()
     if fn is None:
         raise RuntimeError("sparse-mask paged MQA is unavailable")
+    rows = int(q_fp8.shape[0])
+    # The sparse API validates its inputs strictly: context_lens must be a
+    # contiguous 1-D int32 [batch] tensor and the block table rows contiguous.
+    # The decode metadata may hand us [batch, next_n] / sliced / int64 views.
+    context_lens = (
+        context_lens.reshape(-1)[:rows].to(dtype=torch.int32).contiguous()
+    )
+    if not block_tables.is_contiguous():
+        block_tables = block_tables.contiguous()
+    if not q_fp8.is_contiguous():
+        q_fp8 = q_fp8.contiguous()
     max_context_len = int(block_tables.shape[1]) * 64
     values, _mask = fn(
         q_fp8,
