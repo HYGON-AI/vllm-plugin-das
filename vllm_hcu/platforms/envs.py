@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     VLLM_HCU_INDEXER_KCACHE_LAYOUT: str = "preshuffle"
     VLLM_HCU_INDEXER_SCORER: str = "lightop"
     VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS: bool = False
+    VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH: bool = True
     VLLM_HCU_USE_LIGHTOP_MLA_DECODE_CAT: bool = True
     VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D : bool = False
     VLLM_HCU_USE_DP_CONNECTOR : bool = False
@@ -977,6 +978,20 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # restore per-call cleaning.
     "VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS":
         lambda: (os.environ.get("VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS", "False").lower()
+                 in ("true", "1")),
+
+    # gfx938 sparse-indexer decode scoring: size the scorer's logits buffer by
+    # this step's padded max context instead of the model max length. The
+    # scorer materialises fp32 [rows, width], so the width -- not the real
+    # context -- dominates its cost (measured rows=128: width 128 -> 0.005 ms,
+    # width 800000 -> 0.767 ms; real ctx=131072: 1.191 ms at width 131072 vs
+    # 2.104 ms at width 800000). The library contract only requires
+    # next_n <= context_lens[b] <= min(max_model_len, T * S), so a narrower
+    # buffer is legal; consumers use row_end/stride(0), never width ==
+    # max_model_len. Keep the model-wide width inside CUDA graph capture,
+    # where the width is baked into the replay. Set to 0 to disable.
+    "VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH":
+        lambda: (os.environ.get("VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH", "True").lower()
                  in ("true", "1")),
 
     # Route the RMSNorm applied after the mHC pre/fused-post-pre kernels

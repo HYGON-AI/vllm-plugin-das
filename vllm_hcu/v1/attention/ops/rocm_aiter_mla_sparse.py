@@ -927,6 +927,56 @@ def _is_boltops_packed_paged_mqa_layout(
     )
 
 
+_PAGED_MQA_LOGITS_WIDTH_ALIGN = 64
+
+
+def _effective_paged_mqa_logits_width(
+    context_lens: torch.Tensor | None,
+    max_model_len: int,
+) -> int:
+    """Return the smallest legal paged-MQA logits width for this step.
+
+    The decode scorers (deepgemm / aiter / LightOp) return a materialised fp32
+    ``[rows, width]`` logits tensor filled up to ``width`` columns, so the width
+    argument -- not the real context length -- dominates the kernel cost.
+    Measured on gfx938 (rows=128, 3-run mean of a standalone sweep):
+
+        real ctx=128,    width=128    -> 0.005 ms
+        real ctx=128,    width=800000 -> 0.767 ms
+        real ctx=131072, width=131072 -> 1.191 ms
+        real ctx=131072, width=800000 -> 2.104 ms
+
+    The public contract (op_test/test_paged_mqa_logits.py) only requires
+    ``next_n <= context_lens[b] <= min(max_model_len, T * S)``, so passing the
+    padded maximum context of this step is legal: every valid logit column is
+    ``< context_lens[b]`` and every consumer reads ``row_end`` derived from the
+    same context lens, never ``logits.shape[1]`` as max_model_len.
+
+    CUDA-graph capture bakes the width into the replay buffers, so the
+    model-wide value is kept there. Disable with
+    ``VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH=0``.
+    """
+    if (
+        max_model_len <= 0
+        or context_lens is None
+        or not torch.is_tensor(context_lens)
+        or context_lens.numel() == 0
+        or not henvs.VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH
+    ):
+        return max_model_len
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return max_model_len
+    except RuntimeError:
+        # No CUDA context yet (CPU-only import path): keep the safe width.
+        return max_model_len
+    max_ctx = int(context_lens.max())
+    if max_ctx <= 0 or max_ctx > max_model_len:
+        return max_model_len
+    align = _PAGED_MQA_LOGITS_WIDTH_ALIGN
+    return min(((max_ctx + align - 1) // align) * align, max_model_len)
+
+
 def rocm_fp8_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -970,6 +1020,11 @@ def rocm_fp8_paged_mqa_logits(
         raise ValueError(f"Unsupported indexer K-cache layout: {kcache_layout!r}")
     batch_size, next_n = q_fp8.shape[:2]
     kv_cache_fp8 = _paged_mqa_cache_kernel_view(kv_cache_fp8)
+    # Size the logits buffer by this step's padded max context (see
+    # _effective_paged_mqa_logits_width); model-wide inside graph capture.
+    out_width = _effective_paged_mqa_logits_width(
+        context_lens, max_model_len
+    )
     is_gfx938 = on_gfx938()
     if is_gfx938:
         kv_cache_fp8 = _indexer_cache_as_hipc_view(kv_cache_fp8)
@@ -1003,9 +1058,9 @@ def rocm_fp8_paged_mqa_logits(
             fuse_output_init = block_size == 64
             output_factory = torch.empty if fuse_output_init else torch.full
             output_args = (
-                ((batch_size * next_n, max_model_len),)
+                ((batch_size * next_n, out_width),)
                 if fuse_output_init
-                else ((batch_size * next_n, max_model_len), float("-inf"))
+                else ((batch_size * next_n, out_width), float("-inf"))
             )
             out_logits = output_factory(
                 *output_args,
@@ -1023,7 +1078,7 @@ def rocm_fp8_paged_mqa_logits(
                 out_logits,
                 kernel_context_lens,
                 kernel_block_tables,
-                max_model_len,
+                out_width,
                 kv_block_size=block_size,
                 preshuffle=False,
                 fuse_output_init=fuse_output_init,
@@ -1075,7 +1130,7 @@ def rocm_fp8_paged_mqa_logits(
                         weights.float().contiguous(),
                         context_lens,
                         block_tables,
-                        max_model_len,
+                        out_width,
                         clean_logits=henvs.VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS,
                     )
                 logger.warning_once(
@@ -1110,7 +1165,7 @@ def rocm_fp8_paged_mqa_logits(
                         weights.float().contiguous(),
                         context_lens,
                         block_tables,
-                        max_model_len,
+                        out_width,
                         clean_logits=henvs.VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS,
                     )
                 logger.warning_once(
@@ -1126,7 +1181,7 @@ def rocm_fp8_paged_mqa_logits(
                 context_lens,
                 block_tables,
                 schedule_meta=None,
-                max_context_len=max_model_len,
+                max_context_len=out_width,
                 clean_logits=False,
             )
         if effective_force_aiter:
@@ -1139,7 +1194,7 @@ def rocm_fp8_paged_mqa_logits(
             weights,
             context_lens,
             block_tables,
-            max_model_len,
+            out_width,
         )
 
     aiter_paged_mqa_logits_module = None
@@ -1158,7 +1213,7 @@ def rocm_fp8_paged_mqa_logits(
             )
             batch_size, next_n, heads, _ = q_fp8.shape
             out_logits = torch.full(
-                [batch_size * next_n, max_model_len],
+                [batch_size * next_n, out_width],
                 float("-inf"),
                 device="cuda",
                 dtype=torch.float32,
@@ -1170,7 +1225,7 @@ def rocm_fp8_paged_mqa_logits(
                 out_logits,
                 context_lens,
                 block_tables,
-                max_model_len,
+                out_width,
                 ChunkK=256,
                 Preshuffle=block_size == 64,
                 KVBlockSize=block_size,
@@ -1182,7 +1237,7 @@ def rocm_fp8_paged_mqa_logits(
         )
         batch_size, next_n, heads, _ = q_fp8.shape
         out_qk = torch.full(
-            (heads, batch_size * next_n, max_model_len),
+            (heads, batch_size * next_n, out_width),
             float("-inf"),
             device="cuda",
             dtype=torch.float32,
@@ -1194,14 +1249,14 @@ def rocm_fp8_paged_mqa_logits(
             out_qk,
             context_lens,
             block_tables,
-            max_model_len,
+            out_width,
             ChunkQ=heads,
         )
         return out_qk.sum(dim=0)
     elif is_gfx938 and block_size == 1:
         # One-token pages are identical in both layouts.
         return fp8_paged_mqa_logits_torch(
-            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, out_width
         )
     elif current_platform.is_rocm():
         q_fp8, context_lens, block_tables = _lightop_paged_mqa_inputs(
@@ -1218,12 +1273,12 @@ def rocm_fp8_paged_mqa_logits(
             context_lens, 
             block_tables,
             None, 
-            max_model_len, 
+            out_width, 
             False,
         )
     else:
         return fp8_paged_mqa_logits_torch(
-            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, out_width
         )
 
 
