@@ -57,7 +57,7 @@ def _project_wo_a(self, attn_out, positions):
         return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
     grouped = getattr(self, "_wo_a_grouped_int8", None)
     if grouped is not None:
-        from hcu_adapter.kernels.grouped_int8_wo_a import supported
+        from hcu_adapter.kernels.grouped_int8_wo_a_triton import supported
 
         live = attn_out[:, :self.n_local_heads]
         if supported(live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank):
@@ -122,7 +122,7 @@ def bind_wo_a(layers, quant_config=None):
             if weight.is_cuda and torch.version.hip is not None:
                 arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
                 if arch == "gfx938":
-                    from hcu_adapter.kernels.grouped_int8_wo_a import grouped_int8_wo_a
+                    from hcu_adapter.kernels.grouped_int8_wo_a_triton import grouped_int8_wo_a
 
                     attn._wo_a_grouped_int8 = grouped_int8_wo_a
             if quant_config is not None and weight.device.type == "cuda":
