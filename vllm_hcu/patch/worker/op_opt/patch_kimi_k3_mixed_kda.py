@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Split only K3 SlimQuant mixed KDA projections at construction."""
 from types import ModuleType
+from functools import wraps
 from ._common import load_exact_module, require_callable
 
 TARGET_MODULE = "vllm.models.kimi_k3.amd.kda"
 PATCH_ID = "worker.op_opt.kimi_k3.mixed_kda"
-TARGETS = (f"{TARGET_MODULE}._KimiGDNMergedColumnParallelLinear",)
+TARGETS = (f"{TARGET_MODULE}._KimiGDNMergedColumnParallelLinear",
+           f"{TARGET_MODULE}.KimiK3DeltaAttention.forward")
 _MARKER = "_hcu_kimi_mixed_kda"
 
 
@@ -45,6 +47,39 @@ def apply_to_module(module: ModuleType) -> bool:
             merged_linear=original, **kwargs)
 
     target._KimiGDNMergedColumnParallelLinear = projection
+    # Carry the decoder's explicit norm/quant pair into the mixed projection.
+    # The original forward remains the default, including every other caller.
+    attention = getattr(target, "KimiK3DeltaAttention", None)
+    if attention is not None:
+        original_forward = attention.forward
+
+        @wraps(original_forward)
+        def forward(self, hidden_states, positions, output, x_and_scale_quanted=None):
+            from ._kimi_k3_activation_quant import enabled
+            if (x_and_scale_quanted is None or not enabled()
+                    or not isinstance(self.in_proj_qkvgfab, KimiK3MixedKDAProjection)):
+                return original_forward(self, hidden_states, positions, output)
+            projected = self.in_proj_qkvgfab(
+                hidden_states, x_and_scale_quanted=x_and_scale_quanted,
+            )[0]
+            sizes = [3 * self.local_projection_size, self.local_projection_size,
+                     self.head_dim, self.local_num_heads]
+            if self.in_proj_padding:
+                sizes.append(self.in_proj_padding)
+            mixed_qkv, g_states, f_a, beta = projected.split(sizes, dim=-1)[:4]
+            g1 = self.f_b_proj(f_a)[0]
+            g1 = target.rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
+            g2 = target.rearrange(g_states, "... (h d) -> ... h d", d=self.head_dim)
+            core = target.torch.empty(
+                (1, hidden_states.shape[0], self.local_num_heads, self.head_dim),
+                dtype=hidden_states.dtype, device=hidden_states.device,
+            )
+            self._forward(mixed_qkv=mixed_qkv, g1=g1, g2=g2,
+                          beta=beta.unsqueeze(0), core_attn_out=core)
+            output[:] = self.o_proj(target.rearrange(core, "1 n h d -> n (h d)"))[0]
+
+        attention.forward = forward
+        attention._hcu_accepts_kda_quanted = True
     setattr(target, _MARKER, True)
     return True
 

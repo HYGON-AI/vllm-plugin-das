@@ -958,7 +958,12 @@ def _sp_forward_attn_residual(
         block_residual[:, self.block_write_idx, :].copy_(prefix_sum)
         prefix_sum = None
 
-    if getattr(self, "_hcu_fused_rms_quant", False):
+    from ._kimi_k3_activation_quant import try_kda_input
+    prepared = try_kda_input(self, hidden_states)
+    if prepared is not None:
+        normalized, (q_quanted, s_quanted) = prepared
+        attn_partial = self._run_self_attn(positions, normalized, q_quanted, s_quanted)
+    elif getattr(self, "_hcu_fused_rms_quant", False):
         # The decoder-level fused input norm returns the (int8, scale) pair
         # for the QKV projection and normalizes in place (update_input=True
         # keeps the bf16 residual stream). Thread the pair exactly like the
@@ -1011,14 +1016,18 @@ def _sp_forward_attn_residual(
             * keep
         )
 
-    hidden_local = self.post_attention_layernorm(hidden_local)
+    from ._kimi_k3_activation_quant import call_mlp, try_moe_input
+    prepared_moe = try_moe_input(self, hidden_local)
+    hidden_local = (self.post_attention_layernorm(hidden_local)
+                    if prepared_moe is None else prepared_moe[0])
     if not state.checked:
         _check_runner(state.runner)
         state.checked = True
     # The router windows the global VLLM_MOE_SKIP_PADDING suffix bitmap to
     # this rank's rows itself (see _attach_padding_window: the window lives
     # on MoERunner.router, consumed inside the opaque MoE op).
-    hidden_local = self.mlp(hidden_local)
+    hidden_local = call_mlp(self.mlp, hidden_local,
+                            None if prepared_moe is None else prepared_moe[1])
     prefix_local = prefix_local + hidden_local
 
     # Back to the full domain for the next layer. The gathered tensor has

@@ -157,13 +157,14 @@ class KimiK3MixedKDAProjection(nn.Module):
         # Upstream zeros only the final padding rows through this property.
         return self.fp_gate.weight
 
-    def forward(self, x):
+    def forward(self, x, x_and_scale_quanted=None):
         if (
             k3_kda_fused_inproj_enabled()
             and all(getattr(getattr(self, name), "bias", None) is None
                     for name in ("q_proj", "k_proj", "v_proj"))
         ):
-            fused = self._forward_fused_inproj(x)
+            fused = (self._forward_fused_inproj(x) if x_and_scale_quanted is None else
+                     self._forward_fused_inproj(x, x_and_scale_quanted))
             if fused is not None:
                 qkv, gate = fused
                 if k3_kda_pack_view_enabled() and not _is_compiling():
@@ -218,7 +219,7 @@ class KimiK3MixedKDAProjection(nn.Module):
             for device in devices
         )
 
-    def _forward_fused_inproj(self, x):
+    def _forward_fused_inproj(self, x, x_and_scale_quanted=None):
         """One activation quant + one QKV GEMM instead of three of each.
 
         Stock forward quantizes the identical ``x`` once per int8 branch
@@ -254,25 +255,25 @@ class KimiK3MixedKDAProjection(nn.Module):
         q, k, v = (getattr(self, name) for name in ("q_proj", "k_proj", "v_proj"))
         fused = self._hcu_fused_qkv
         if fused is None:
-            if torch.cuda.is_current_stream_capturing():
-                return None
             if not self._fused_operands_ready(q, k, v):
+                return None
+            if torch.cuda.is_current_stream_capturing():
                 return None
             self._merge_qkv_weights()
             fused = self._hcu_fused_qkv
         from vllm_hcu.model_executor.layers.quantization.int8_runtime import (
             apply_int8_linear,
         )
-        from lightop.quant import per_token_quant_int8
-
         weight, scale = fused
-        x_q, x_s = per_token_quant_int8(x)
+        if x_and_scale_quanted is None:
+            from lightop.quant import per_token_quant_int8
+            x_and_scale_quanted = per_token_quant_int8(x)
         qkv = apply_int8_linear(
             x,
             weight,
             scale,
             getattr(getattr(self, "q_proj", None), "params_dtype", torch.bfloat16),
-            x_and_scale_quanted=(x_q, x_s),
+            x_and_scale_quanted=x_and_scale_quanted,
         )
         gate = self.fp_gate(x)[0]
         return qkv, gate

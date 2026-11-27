@@ -51,7 +51,12 @@ def forward_attn_residual(
         block_residual[:, self.block_write_idx, :].copy_(prefix_sum)
         prefix_sum = None
 
-    if getattr(self, "_hcu_fused_rms_quant", False):
+    from ._kimi_k3_activation_quant import try_kda_input
+    prepared = try_kda_input(self, hidden_states)
+    if prepared is not None:
+        normalized, (q_quanted, s_quanted) = prepared
+        hidden_states = self._run_self_attn(positions, normalized, q_quanted, s_quanted)
+    elif getattr(self, "_hcu_fused_rms_quant", False):
         # FusedRMSNormAndQuant normalizes ``hidden_states`` in place and
         # returns the int8/scale pair for the QKV projection, replacing the
         # rmsnorm kernel + per-token quant pair (default update_input=True
@@ -77,8 +82,12 @@ def forward_attn_residual(
         mlp_valid_blocks,
     )
 
-    hidden_states = self.post_attention_layernorm(hidden_states)
-    hidden_states = self.mlp(hidden_states)
+    from ._kimi_k3_activation_quant import call_mlp, try_moe_input
+    prepared = try_moe_input(self, hidden_states)
+    if prepared is None:
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+    else:
+        hidden_states = call_mlp(self.mlp, prepared[0], prepared[1])
     prefix_sum = prefix_sum + hidden_states
     return prefix_sum, block_residual
 
@@ -102,8 +111,15 @@ def _reference_mla_forward(
             [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
             dim=-1,
         )
-        q_c = self.q_a_layernorm(q_c)
-        q = self.q_b_proj(q_c)[0]
+        from ._kimi_k3_activation_quant import can_consume_pair, try_rms
+        prepared = (try_rms(self.q_a_layernorm, q_c)
+                    if can_consume_pair(self.q_b_proj) else None)
+        if prepared is None:
+            q_c = self.q_a_layernorm(q_c)
+            q = self.q_b_proj(q_c)[0]
+        else:
+            q_c, pair = prepared
+            q = self.q_b_proj._forward_with_hcu_quanted(q_c, pair)[0]
     else:
         assert self.kv_a_proj_with_mqa is not None
         assert self.q_proj is not None
@@ -152,7 +168,31 @@ def apply_to_module(module: ModuleType) -> bool:
     from vllm_hcu.model_executor.layers.fused_moe.moe_runner import MoERunner
     from vllm_hcu.model_executor.layers.quantization.kimi_k3_situ import SituAndMul
     from vllm_hcu.ops.fuse_rms_norm_quant import FusedRMSNormAndQuant
+    from ._kimi_k3_activation_quant import install_source_transform
+    install_source_transform(MoERunner)
     target.SituAndMul = SituAndMul
+    mlp_class = getattr(target, "KimiMLP", None)
+    if mlp_class is not None and callable(getattr(mlp_class, "forward", None)):
+        original_mlp_forward = mlp_class.forward
+
+        @functools.wraps(original_mlp_forward)
+        def mlp_forward(self, x):
+            from ._kimi_k3_activation_quant import try_mlp
+            result = try_mlp(self, x)
+            return original_mlp_forward(self, x) if result is None else result
+
+        mlp_class.forward = mlp_forward
+    if callable(getattr(transform, "forward", None)):
+        original_transform_forward = transform.forward
+
+        @functools.wraps(original_transform_forward)
+        def transform_forward(self, hidden_states):
+            from ._kimi_k3_activation_quant import try_norm_linear
+            result = (try_norm_linear(self.norm, self.up_proj, hidden_states)
+                      if self.norm is not None else None)
+            return original_transform_forward(self, hidden_states) if result is None else result
+
+        transform.forward = transform_forward
     mla_wrapper = target.KimiK3MultiHeadLatentAttentionWrapper
     original_mla_forward = mla_wrapper.forward
 
@@ -294,6 +334,15 @@ def apply_to_module(module: ModuleType) -> bool:
     decoder.__init__ = hcu_decoder_init
 
     moe = require_class(target, "KimiMoE", f"{TARGET_MODULE}.KimiMoE")
+    original_moe_forward = getattr(moe, "forward", None)
+    if callable(original_moe_forward):
+        @functools.wraps(original_moe_forward)
+        def moe_forward(self, hidden_states):
+            from ._kimi_k3_activation_quant import try_moe_forward
+            result = try_moe_forward(self, hidden_states)
+            return original_moe_forward(self, hidden_states) if result is None else result
+
+        moe.forward = moe_forward
     original_init = moe.__init__
 
     @functools.wraps(original_init)
