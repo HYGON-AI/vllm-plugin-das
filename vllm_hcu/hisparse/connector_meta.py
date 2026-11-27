@@ -415,6 +415,23 @@ def _make_connector_class() -> type:
             )
             self.hisparse_host_num_blocks = int(host_blocks)
         self._kv_cache_config = kv_cache_config
+        from .capacity import reclaim_options
+        reclaim = reclaim_options(vllm_config)
+        if reclaim is not None:
+            # One host slot holds the packed page of *all* participating
+            # layers. The legacy 256-KiB inference undercounts multi-layer KV.
+            stride = 0
+            for group in kv_cache_config.kv_cache_groups:
+                spec = group.kv_cache_spec
+                per_layer = getattr(spec, 'kv_cache_specs', None)
+                if per_layer is not None:
+                    stride += sum(per_layer[n].page_size_bytes for n in group.layer_names)
+                else:
+                    stride += spec.page_size_bytes * len(group.layer_names)
+            if stride <= 0:
+                raise ValueError('reclaim requires exact packed host page geometry')
+            self.hisparse_host_block_stride = stride
+            self.hisparse_host_num_blocks = int(float(reclaim['host_pool_gib']) * 2**30) // stride
         self.connector_scheduler = None
         self.connector_worker = None
         role_name = getattr(role, "name", str(role))
@@ -488,6 +505,8 @@ def _make_connector_class() -> type:
                 )
                 del _torch
             except Exception as exc:  # pragma: no cover - allocation failure path
+                if reclaim is not None:
+                    raise RuntimeError('HiSparse reclaim requires allocated host backing') from exc
                 logger.warning("HiSparseConnector worker: host pool allocation failed: %s", exc)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
@@ -522,6 +541,20 @@ def _make_connector_class() -> type:
         return self.request_finished_all_groups(request, (block_ids,))
 
     def request_finished_all_groups(self, request, block_ids):
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if _residency_enabled() and reclaimer is not None and reclaimer.bound:
+            from .engine_hooks import request_id
+            rid = request_id(request)
+            reclaimer.finishing_requests.add(rid)
+            self.connector_scheduler.requests.pop(rid, None)
+            # Native request destruction must drain real worker copies. The
+            # standalone lifecycle's cancel helper is only for CPU fake work.
+            reclaimer.coordinator.free(rid)
+            if rid in reclaimer.coordinator.planners:
+                return True, None
+            reclaimer.finishing_requests.discard(rid)
+            reclaimer.forget_request(rid)
+            return False, None
         if _residency_enabled() and self.connector_scheduler is not None:
             from .engine_hooks import request_id
 
@@ -529,11 +562,37 @@ def _make_connector_class() -> type:
         return False, None
 
     def bind_gpu_block_pool(self, block_pool) -> None:
+        previous = getattr(self, 'gpu_block_pool', None)
+        if previous is not None and previous is not block_pool:
+            raise RuntimeError('cannot replace the HiSparse GPU block pool')
         self.gpu_block_pool = block_pool
+        scheduler = getattr(self, 'connector_scheduler', None)
+        if (_residency_enabled() and scheduler is not None
+                and scheduler.coordinator is not None
+                and getattr(self, 'gpu_block_reclaimer', None) is None):
+            from .integration.gpu_block_reclaim import GpuBlockReclaimer
+            self.gpu_block_reclaimer = GpuBlockReclaimer(scheduler.coordinator, block_pool)
+
+    def bind_gpu_block_manager(self, manager, **kwargs):
+        if not _residency_enabled():
+            raise RuntimeError('GPU reclaim requires HiSparse residency enabled')
+        self.bind_gpu_block_pool(manager.block_pool)
+        self.gpu_block_reclaimer.bind_manager(manager, **kwargs)
 
     def update_connector_output(self, connector_output) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.update_connector_output(connector_output)
+            reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+            if reclaimer is not None and reclaimer.bound:
+                reclaimer.drain_completed()
+                for rid in tuple(reclaimer.finishing_requests):
+                    reclaimer.coordinator._try_free(rid)
+                    if rid not in reclaimer.coordinator.planners:
+                        finished = set(getattr(connector_output, 'finished_sending', None) or ())
+                        finished.add(rid)
+                        connector_output.finished_sending = finished
+                        reclaimer.finishing_requests.discard(rid)
+                        reclaimer.forget_request(rid)
             if _residency_enabled():
                 logger.debug("HiSparse scheduler runtime_stats=%s", self.runtime_stats())
         return None
@@ -545,7 +604,11 @@ def _make_connector_class() -> type:
         if not _residency_enabled():
             return {}
         if self.connector_scheduler is not None:
-            return self.connector_scheduler.runtime_stats()
+            stats = self.connector_scheduler.runtime_stats()
+            reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+            if reclaimer is not None and reclaimer.bound:
+                stats.update(reclaimer.stats())
+            return stats
         hooks = getattr(self, "worker_engine_hooks", None)
         return hooks.runtime_stats() if hooks is not None else {}
 
@@ -560,7 +623,8 @@ def _make_connector_class() -> type:
         return False
 
     def has_pending_block_frees(self) -> bool:
-        return False
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        return bool(reclaimer is not None and reclaimer.has_pending_block_frees())
 
     def start_load_kv(self, *args, **kwargs) -> None:
         hooks = getattr(self, "worker_engine_hooks", None)
@@ -698,6 +762,7 @@ def _make_connector_class() -> type:
         "build_connector_meta": build_connector_meta,
         "request_finished_all_groups": request_finished_all_groups,
         "bind_gpu_block_pool": bind_gpu_block_pool,
+        "bind_gpu_block_manager": bind_gpu_block_manager,
         "update_connector_output": update_connector_output,
         "get_kv_connector_stats": get_kv_connector_stats,
         "shutdown": shutdown,

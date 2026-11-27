@@ -80,6 +80,9 @@ class HiSparseCoordinator:
         new = num_pages - len(planner.tracker.pages)
         other_reserved = (self.reserved_import_pages
                           - self.imports.import_reservations.get(request_id, 0))
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None:
+            other_reserved += reclaimer.other_host_reservations(request_id)
         if new > self.manager.host.free_count - other_reserved:
             raise SlotCapacityError("host slots are reserved for pending imports")
         planner.register_pages(num_pages, resident_pages=resident_pages)
@@ -176,11 +179,15 @@ class HiSparseCoordinator:
         )
 
     def complete_transfer(self, transfer_id: int, *, failed: bool = False) -> None:
-        pending = self.outstanding_transfers.pop(transfer_id, None)
+        pending = self.outstanding_transfers.get(transfer_id)
         if pending is None:
             return  # late or duplicate acknowledgement after completion/cancellation
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None:
+            reclaimer.before_complete(pending, failed=failed)
         planner = self.planners[pending.request_id]
         planner.complete_transfer(transfer_id, failed=failed)
+        del self.outstanding_transfers[transfer_id]
         state = self.request_states[pending.request_id]
         state.pending_pages.pop(pending.page, None)
         state.stale_pages.add(pending.page)
@@ -219,7 +226,12 @@ class HiSparseCoordinator:
                 self.outstanding_transfers[tid].completed_workers += count
         for tid, pending in list(self.outstanding_transfers.items()):
             if pending.completed_workers >= pending.expected_workers:
-                self.complete_transfer(tid)
+                from .lease import LeaseError
+                try:
+                    self.complete_transfer(tid)
+                except LeaseError:
+                    if getattr(self, 'gpu_block_reclaimer', None) is None:
+                        raise
 
     @property
     def reserved_import_pages(self) -> int:
@@ -285,6 +297,9 @@ class HiSparseCoordinator:
 
     def _try_free(self, request_id: str) -> None:
         if request_id not in self.finishing_requests:
+            return
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None and not reclaimer.quiescent():
             return
         planner = self.planners.get(request_id)
         if planner is not None:

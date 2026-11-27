@@ -109,11 +109,23 @@ class HiSparseManagerGlue:
 
     @property
     def resident_free_count(self) -> int:
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None:
+            return reclaimer.free_count
         if len(self.resident_groups) == 1:
             return self.resident.free_count
         return min(pool.free_count for pool in self.resident_groups)
 
     def allocate_resident(self, page: PageKey) -> tuple[int, ...]:
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None:
+            ids = reclaimer.allocate_resident(page)
+            for pool, block in zip(self.resident_groups, ids):
+                if page not in pool.page_to_slot:
+                    pool._free.remove(block)
+                    heapq.heapify(pool._free)
+                    pool.page_to_slot[page] = block
+            return ids
         if any(page not in pool.page_to_slot and not pool.free_count
                for pool in self.resident_groups):
             raise SlotCapacityError("a resident group is full")
@@ -122,6 +134,9 @@ class HiSparseManagerGlue:
     def free_resident(self, page: PageKey) -> None:
         if any(pool.is_pinned(page) for pool in self.resident_groups):
             raise LeaseError(f"page {page} has an in-flight slot pin")
+        reclaimer = getattr(self, 'gpu_block_reclaimer', None)
+        if reclaimer is not None and page in self.resident.page_to_slot:
+            reclaimer.release_resident(page)
         for pool in self.resident_groups:
             pool.free(page)
 

@@ -1,0 +1,47 @@
+{
+  "utc": "2026-11-25T10:50:03Z",
+  "deployment_head": "0bf5dab4fd832044477f70611351d42a676d464f",
+  "deployment_status": " M vllm_hcu/distributed/device_communicators/framework_runtime.py\n M vllm_hcu/patch/worker/op_opt/moe/patch_deepep_ll.py\n?? tmp_setup/\n?? vllm_hcu/model_executor/layers/quantization/slimquant_w4a8.py.bak_ignorefix\n?? vllm_hcu/models/kimi_k31_config.py.bak_dsurface\n?? vllm_hcu/patch/platform/core_fix/__init__.py.bak_kvgroups\n?? vllm_hcu/patch/worker/__init__.py.bak_dsaoff\n?? vllm_hcu/patch/worker/op_opt/patch_flashmla_sparse.py.bak_fp8pad\n?? vllm_hcu/patch/worker/op_opt/patch_gdn_eager_state_indices.py\n?? vllm_hcu/patch/worker/op_opt/patch_kimi_k3_kda_btr.py.bak_v1\n?? vllm_hcu/platforms/hcu.py.bak_k31bs64\n?? vllm_hcu/platforms/hcu.py.bak_k31quant\n?? vllm_hcu/v1/attention/backends/mla/flashmla_sparse.py.bak_kvlayout\n?? vllm_hcu/v1/attention/ops/flashmla.py.bak_hqpad\n",
+  "sha256": {
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/v1/attention/backends/mla/flashmla.py": "44e292f9fe2a614130b5d6588a243278039a5842081a9f1e2d300e8454bd864e",
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/__init__.py": "082c00ffb2981a08bef03b1c0694385273ea572e0599ef9d160ebf036c67c7af",
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/patch_mla_attention.py": "1e5bedc8f71a4df2e774141c9f6bcd4240343349a223467bb539204bf8b2ebad",
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py": "942b76af4a54fd44c408d877a6a2dc324065149f95fff576964102cb2b6dc7e1",
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/distributed/device_communicators/framework_runtime.py": "6e175f45f72b6c36b5b7b8f47e88833e3e8316a9fb41e72a9f5b58eee1b0c8f2",
+    "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/moe/patch_deepep_ll.py": "8dffbde4453172037e66bd247c8067f5e61d0f2d5626b249c5cebe4381aff951",
+    "/usr/local/lib/python3.10/dist-packages/vllm/v1/worker/gpu/spec_decode/speculator.py": "6443d873f066c4f78b090d5afacea4a675b0b3757a4b1f4e9573cda3cc11f480",
+    "/usr/local/lib/python3.10/dist-packages/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py": "1484e9e69ae013c5e98f5c1d2f54f77678cf97c305d8fb259c8ba720b87296c5",
+    "/usr/local/lib/python3.10/dist-packages/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py": "ed020e35bccf6281382f24132717e2f48575acc35d9f26acba2e930cb8f2e8a7",
+    "/usr/local/lib/python3.10/dist-packages/vllm/model_executor/layers/attention/mla_attention.py": "054a9619b76249ef5bbb637fcf10c6b53c8f8effb646dbb8fe0654866f8ac22e"
+  },
+  "verified_utc": "2026-11-25T10:58:53.702148+00:00",
+  "worktree_head": "d23ac1856e74427e564120474343d99a3a514952",
+  "deployment_status_unchanged": true,
+  "audited_source_hashes_unchanged": true,
+  "candidate_applied": false,
+  "cpu_tests": 21,
+  "gpu_used": false,
+  "runtime_imports": [],
+  "causal_followup": {
+    "deployment_head": "0bf5dab4fd832044477f70611351d42a676d464f",
+    "deployment_status": " M vllm_hcu/distributed/device_communicators/framework_runtime.py\n M vllm_hcu/patch/worker/op_opt/moe/patch_deepep_ll.py\n?? tmp_setup/\n?? vllm_hcu/model_executor/layers/quantization/slimquant_w4a8.py.bak_ignorefix\n?? vllm_hcu/models/kimi_k31_config.py.bak_dsurface\n?? vllm_hcu/patch/platform/core_fix/__init__.py.bak_kvgroups\n?? vllm_hcu/patch/worker/__init__.py.bak_dsaoff\n?? vllm_hcu/patch/worker/op_opt/patch_flashmla_sparse.py.bak_fp8pad\n?? vllm_hcu/patch/worker/op_opt/patch_gdn_eager_state_indices.py\n?? vllm_hcu/patch/worker/op_opt/patch_kimi_k3_kda_btr.py.bak_v1\n?? vllm_hcu/platforms/hcu.py.bak_k31bs64\n?? vllm_hcu/platforms/hcu.py.bak_k31quant\n?? vllm_hcu/v1/attention/backends/mla/flashmla_sparse.py.bak_kvlayout\n?? vllm_hcu/v1/attention/ops/flashmla.py.bak_hqpad\n",
+    "sha256": {
+      "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/v1/attention/backends/mla/flashmla.py": "44e292f9fe2a614130b5d6588a243278039a5842081a9f1e2d300e8454bd864e",
+      "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py": "942b76af4a54fd44c408d877a6a2dc324065149f95fff576964102cb2b6dc7e1",
+      "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/patch_mla_attention.py": "1e5bedc8f71a4df2e774141c9f6bcd4240343349a223467bb539204bf8b2ebad",
+      "/pod/vllm-plugin-das-2801-fork-31pro/vllm_hcu/patch/worker/op_opt/patch_mla_layer.py": "4f9f22849c4737c541a209f453841a59f7faccea0224070cdf646965a7d0eee9",
+      "/usr/local/lib/python3.10/dist-packages/vllm/models/kimi_k3/nvidia/mla.py": "f68ed0b0a8d240c62be7caa86687ab3708222960c4fdb4bd92610fb8bfdf67f4",
+      "/usr/local/lib/python3.10/dist-packages/vllm/models/kimi_k3/nvidia/dspark_mla.py": "c7f3ce4dcb52f47c9fc957832b01c7258a3d1a2316516302ab25e8cbac75a090",
+      "/usr/local/lib/python3.10/dist-packages/flash_mla/cuda.cpython-310-x86_64-linux-gnu.so": "74c194c7556c02799ea244111cccba313c2b81322d68010d7df772dc52826190",
+      "/pod/Kimi-K3.1-Pro-DSpark-preview/config.json": "5b4b99b3f8c1b447e2c335b1aa448096ebe0a980fe987bc97c0fdb47f0d50824"
+    },
+    "verified_utc": "2026-11-25T11:23:46.837431+00:00",
+    "source_status_hashes_unchanged": true,
+    "candidate_applied": false,
+    "new_causal_tests_passed": 12,
+    "old_padding_tests_rechecked": 21,
+    "gpu_used": false,
+    "runtime_imports": [],
+    "open_evidence": "Exact native template parameter names/semantics require matching flashmla headers; only template positions and compiled symbol variants verified."
+  }
+}

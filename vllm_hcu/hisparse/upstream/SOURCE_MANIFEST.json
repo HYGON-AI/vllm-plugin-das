@@ -1,0 +1,152 @@
+{
+  "runtime": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/runtime.py",
+    "sha256": "ec9b56aa8733b69c17dc83f4fd9a0f6547eff74cf554d9d1bb84a90fef798945",
+    "original_lines": 1373
+  },
+  "types": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/types.py",
+    "sha256": "80d9402f29d4043f89097d63efd6a64f5eb6b98ba52da86d322b0c4bea36d08c",
+    "original_lines": 46
+  },
+  "dsa_cache": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/models/kimi_k3/common/dsa_cache.py",
+    "sha256": "cb3cc9c58aad67862523dddb10232b3dbf478085f63b34103be4a7b94420e5f6",
+    "original_lines": 248
+  },
+  "single_type_kv_cache_manager": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/single_type_kv_cache_manager.py",
+    "sha256": "9ee705ac37bc386c0fb31bd9a8cfe0be293f41326bf021e4adaed069f7336f07",
+    "original_lines": 3423
+  },
+  "conn_worker": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py",
+    "sha256": "307f0560be3c2fc52ae9acf6fd884db81ca37932f190326b9beff81451cf2918",
+    "original_lines": 1035
+  },
+  "layout": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/layout.py",
+    "sha256": "1d1766351a7ebd9426e241b580307cf01600bff7810f763b81ae296268242326",
+    "original_lines": 638
+  },
+  "coordinator": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/coordinator.py",
+    "sha256": "84827a5eb7f5764833a344a72876bf82096ef41fa0e1557600764130a8a7246f",
+    "original_lines": 1239
+  },
+  "index_group": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/index_group.py",
+    "sha256": "ebe5353525c6caf6a5f9a972f88bbee370d64b735d000de8b51f160fa1f6637a",
+    "original_lines": 389
+  },
+  "kv_cache_planning": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_planning.py",
+    "sha256": "afd4cfa427c28dcec2288bf401c8cec2f90f3b1a481bc3a9dde44fb038301e9a",
+    "original_lines": 1675
+  },
+  "conn_stats": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/stats.py",
+    "sha256": "dc42427d46583686e3ad40f3f0ee8bd81e03853a49cada4ac7dc53ce398e36a2",
+    "original_lines": 214
+  },
+  "binding": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/binding.py",
+    "sha256": "a26af5c40142a8916f8b15031a3e78c810446e177089521ae1ce2b21ea47ea47",
+    "original_lines": 491
+  },
+  "conn_connector": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py",
+    "sha256": "432029ce58a6a5993baea8da9f5ac216c6c3de3d6c53d85a4195bb3b1107289e",
+    "original_lines": 423
+  },
+  "interface": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/kv_cache_interface.py",
+    "sha256": "dcfbb1f9f05af0ab3448bbee0ba70fd8a4918065c386abb27c9ed6a1e006e553",
+    "original_lines": 990
+  },
+  "builder": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_config_builder.py",
+    "sha256": "906d3ba47477790a9ce76fb396d6a2e9f02b7be6455e8340c3007d919104886a",
+    "original_lines": 102
+  },
+  "kv_coordinator": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_coordinator.py",
+    "sha256": "1b75a31b2d11916f2a3a825922deb537c0482f58d482cdd927cf2d7dde2c731b",
+    "original_lines": 878
+  },
+  "kv_cache_layout": {
+    "source": "/tmp/hisparse-upstream-deps/kv_cache_layout.py",
+    "sha256": "5211dc9cd171fdfcd5acab5051b32e871d2ff1321740c35e7255d0de4524e5f6",
+    "original_lines": 58
+  },
+  "block_pool": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/block_pool.py",
+    "sha256": "6717b51af568b2257dc9ab3e35ad7340d262d062f9a2f1d6a155bce967e0da15",
+    "original_lines": 961
+  },
+  "kv_cache_utils": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_utils.py",
+    "sha256": "3d7bae355d15769bfbff3252eeed6922ae551d2c3d5e382fe1dd61426c5fe6ef",
+    "original_lines": 1335
+  },
+  "worker_utils": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/worker/utils.py",
+    "sha256": "602b7e308f6dff3591ed8218e9e30edc4d1a04887624443f01b7759513e9b469",
+    "original_lines": 1143
+  },
+  "shared_offload_region": {
+    "source": "/tmp/hisparse-upstream-deps/shared_offload_region.py",
+    "sha256": "f00ccff617bed5465fb6fd82e7a6bdba3b9d503de107d422d51052facc8bd957",
+    "original_lines": 562
+  },
+  "host_memory": {
+    "source": "/tmp/hisparse-upstream-deps/host_memory.py",
+    "sha256": "eca7a045968e784bfa79d4037c9a2f4650b1b0daefd63b8c2e04313c789551ab",
+    "original_lines": 122
+  },
+  "shared_block_pool": {
+    "source": "/pod/workspace/nw_night/20261124_k31_anomaly/reference/upstream_hisparse/block_pool.py",
+    "sha256": "eaa39a8f6f3bd723064228bc56d8bf3bee0264b9363d025ff6ac13c68e37db59",
+    "original_lines": 27
+  },
+  "kv_manager": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_manager.py",
+    "sha256": "2f600a47eabe79760ab70e584905c1c372d7f364e9779be427da87148cf0c589",
+    "original_lines": 977
+  },
+  "sparse_mla_attention": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/model_executor/layers/attention/sparse_mla_attention.py",
+    "sha256": "2032bc7470d005d71fd701b314ca13f6d95be61cbb74c12038987f24a9152462",
+    "original_lines": 1554
+  },
+  "flashmla_sparse": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/flashmla_sparse.py",
+    "sha256": "3e780a99cb477f24c13584e62dc40f109f834d334dd1f9d50e172649072f2f9b",
+    "original_lines": 1626
+  },
+  "compressor_utils": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/compressor_utils.py",
+    "sha256": "d60f82b4c558da8bc62f1fa6b52829cee5c4260f4d9ca780ca87bb150170b433",
+    "original_lines": 265
+  },
+  "sparse_utils": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/sparse_utils.py",
+    "sha256": "9d2d353e5b88f59cdc03023efad3a966bfedde5c854a84deeae6b361617f4bf2",
+    "original_lines": 905
+  },
+  "jit_warmup": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/model_executor/warmup/jit_warmup.py",
+    "sha256": "5df06f32994b4161587077e58e6b81128b55b12a47f93f593263f55dd53c2fdd",
+    "original_lines": 1149
+  },
+  "jit_warmup_triton_helper": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/model_executor/warmup/jit_warmup_triton_helper.py",
+    "sha256": "4779f44ed5ee1aa0bded529bfc2c653b4049459cf55a23906fd71434c033f5c3",
+    "original_lines": 795
+  },
+  "attn_utils": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/worker/gpu/attn_utils.py",
+    "sha256": "5ddb0d4cf01da023c2e300f0bcc80df316b888eb02a12b0ad884ed8cbaa456fa",
+    "original_lines": 595
+  }
+}

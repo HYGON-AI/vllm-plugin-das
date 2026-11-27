@@ -1,0 +1,28 @@
+test_all_dummy_rows_boundary (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_block_table_row_mismatch (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_divisible_but_ragged_rejected (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_malformed_offsets (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_non_divisible_rejected_before_planning (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_non_trailing_padding_rejected (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_padding_cannot_hide_wrong_token_budget (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_single_request (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_single_request_can_hide_padding_in_old_divisibility_check (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_trailing_padding_accepted (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_uniform (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_zero_physical_rows_rejected (nc_shape_offline_tests.NCBuilderTests) ... ok
+test_15_tokens_2_rows_when_query_len_5 (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_already_rectangular_unchanged (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_anchor_plus_one_layout_uses_actual_query_length (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_capacity_failure (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_dp_112_tokens_15_rows (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_empty_boundary (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_explicit_ragged_layout_delegated (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_no_guess_for_15_tokens_with_query_len_7 (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+test_only_dspark_class_and_idempotent (nc_shape_offline_tests.DSparkPaddingTests) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.141s
+
+OK
+Unapplied candidate files compiled: 4
+Imported GPU/runtime packages: []

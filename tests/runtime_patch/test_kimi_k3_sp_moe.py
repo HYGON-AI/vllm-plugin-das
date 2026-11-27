@@ -679,7 +679,7 @@ def test_tp_pynccl_probe_matches_utilization_gate(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Shared-expert replication: SP always rebuilds the shared expert's two
+# Shared-expert replication: by default SP rebuilds the shared expert's two
 # projections as disable_tp full-width weights (nvidia KimiMLP replicate
 # semantics; 2026-10-26 trace decision -- the sharded AG->MLP->RS wrap cost
 # ~2x77us/layer of pynccl, the dominant part of SP communication). Contract:
@@ -960,6 +960,215 @@ def test_feature_config_partitions_the_sp_switch():
     flipped = defaults.with_updates(k3_sp_moe=True)
     assert flipped.k3_sp_moe is True
     assert flipped != defaults  # bool-affecting fields change the hash input
+
+
+@pytest.mark.parametrize("value, expected", [(None, True), ("1", True), ("0", False)])
+def test_sp_moe_shared_replicate_env(monkeypatch, value, expected):
+    from vllm_hcu.platforms import envs as henvs
+
+    name = sp.SHARED_REPLICATE_SWITCH
+    monkeypatch.delenv(name, raising=False)
+    if value is not None:
+        monkeypatch.setenv(name, value)
+    assert henvs.k3_sp_moe_shared_replicate_enabled() is expected
+    assert henvs.hcu_vllm_environment_variables[name]() is expected
+
+
+@pytest.mark.parametrize("value", ["", "true", "false", "2", "-1", "replicate"])
+def test_sp_moe_shared_replicate_env_rejects_invalid(monkeypatch, value):
+    from vllm_hcu.platforms import envs as henvs
+
+    monkeypatch.setenv(sp.SHARED_REPLICATE_SWITCH, value)
+    with pytest.raises(ValueError, match=sp.SHARED_REPLICATE_SWITCH):
+        henvs.k3_sp_moe_shared_replicate_enabled()
+
+
+@pytest.fixture()
+def sp_shared_layer(monkeypatch):
+    """Eligible layer and runner without importing the GPU MoE runtime."""
+    import vllm.config as vc
+    import vllm.distributed as vd
+    from vllm_hcu.patch.config import HcuFeatureConfig, set_hcu_config
+
+    class FakeRunner:
+        def __init__(self, shared):
+            self._shared_experts = types.SimpleNamespace(_layer=shared)
+            self.moe_config = types.SimpleNamespace(tp_size=1, is_sequence_parallel=False)
+            self._fused_output_is_reduced = True
+            self.router = types.SimpleNamespace(_compute_routing=lambda: None)
+
+        def _maybe_reduce_shared_expert_output(self, output, fused_output_is_reduced=None):
+            raise AssertionError("runner must not all-reduce different global rows")
+
+    fake = types.ModuleType("vllm_hcu.model_executor.layers.fused_moe.moe_runner")
+    fake.MoERunner = FakeRunner
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(vd, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vd, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(sp, "_custom_ops_enabled", lambda: True)
+    monkeypatch.setattr(sp, "_tp_pynccl_usable", lambda: True)
+    monkeypatch.setattr(sp, "_verify_latent_width", lambda *a: None)
+    monkeypatch.setattr(sp, "_ensure_custom_ops_registered", lambda: None)
+    monkeypatch.setattr(sp, "_vllm_info_once", lambda *a: None)
+
+    def make(replicate, shared=None):
+        config = types.SimpleNamespace(additional_config={},
+                                       parallel_config=types.SimpleNamespace(
+                                           use_sequence_parallel_moe=True))
+        set_hcu_config(config, HcuFeatureConfig(k3_sp_moe=True,
+                                              k3_sp_moe_shared_replicate=replicate))
+        monkeypatch.setattr(vc, "get_current_vllm_config", lambda: config)
+        shared = shared if shared is not None else _SharedMLPStub()
+        runner = FakeRunner(shared)
+        moe = types.SimpleNamespace(shared_experts=shared, experts=runner)
+        o_proj = types.SimpleNamespace(reduce_results=True)
+        monkeypatch.setattr(sp, "_find_o_proj", lambda *a: o_proj)
+        layer = types.SimpleNamespace(use_attn_residuals=True, block_sparse_moe=moe,
+                                      mlp=moe, self_attn=object())
+        class Decoder:
+            def forward_attn_residual(self):
+                pass
+        setattr(Decoder.forward_attn_residual, sp._FORWARD_WRAPPER, True)
+        return layer, Decoder, runner, shared, o_proj, config
+
+    return make
+
+
+class _NumericShared(_SharedMLPStub):
+    def __init__(self, weight):
+        super().__init__()
+        self.weight_for_test = weight
+
+    def forward(self, x):
+        return x @ self.weight_for_test
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_sp_moe_sharded_shared_collectives_and_numerics(monkeypatch, rank):
+    # Five real rows plus TP padding: each rank computes a DIFFERENT weight
+    # partial over all rows, then receives its window of the summed result.
+    tp = 4
+    full = torch.arange(24, dtype=torch.float32).reshape(8, 3)
+    full[5:] = 0
+    weights = [torch.arange(6, dtype=torch.float32).reshape(3, 2) + r for r in range(tp)]
+    expected = full @ sum(weights)
+    local = full[rank * 2:(rank + 1) * 2]
+    shared = _NumericShared(weights[rank])
+    calls = []
+
+    def ag(x, size):
+        assert size == tp and torch.equal(x, local)
+        calls.append("ag")
+        return full.clone()
+
+    def rs(partial, size):
+        assert size == tp and torch.equal(partial, full @ weights[rank])
+        calls.append("rs")
+        return expected[rank * 2:(rank + 1) * 2].clone()
+
+    monkeypatch.setattr(torch.ops.vllm, "hcu_k3_sp_all_gather", ag, raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "hcu_k3_sp_reduce_scatter", rs, raising=False)
+    sp._wrap_shared_experts(shared, tp)
+    wrapper = shared.forward
+    sp._wrap_shared_experts(shared, tp)
+    assert shared.forward is wrapper  # no second AG/RS wrapper
+    assert torch.equal(shared(local), expected[rank * 2:(rank + 1) * 2])
+    assert calls == ["ag", "rs"]
+
+
+@pytest.mark.parametrize("replicate", [True, False])
+def test_sp_moe_shared_layout_construction_and_reduce(
+    monkeypatch, sp_shared_layer, recorded_builder, replicate
+):
+    layer, decoder, runner, shared, o_proj, config = sp_shared_layer(
+        replicate, _NumericShared(torch.eye(3)))
+    # Runtime policy is the one already hashed in the sidecar, even when a
+    # worker's environment is absent or disagrees with the API process.
+    monkeypatch.setenv(sp.SHARED_REPLICATE_SWITCH, "0" if replicate else "1")
+    calls = []
+    original_projections = (shared.gate_up_proj, shared.down_proj)
+    monkeypatch.setattr(torch.ops.vllm, "hcu_k3_sp_all_gather",
+                        lambda x, size: (calls.append("ag"), x.repeat(size, 1))[1], raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "hcu_k3_sp_reduce_scatter",
+                        lambda x, size: (calls.append("rs"), x.chunk(size)[1] * size)[1], raising=False)
+    state = sp._maybe_enable_layer(layer, decoder, None)
+    setattr(layer, sp._LAYER_STATE, state)
+    assert sp._maybe_enable_layer(layer, decoder, None) is state
+    assert state.shared_replicate is replicate
+    assert o_proj.reduce_results is False  # attention still emits TP partials
+    assert runner.router._hcu_sp_padding_window == (1, 2)
+    output = shared(torch.ones(2, 3))
+    assert calls == ([] if replicate else ["ag", "rs"])
+    if replicate:
+        assert recorded_builder["gate_up"][1]["disable_tp"] is True
+        assert recorded_builder["down"][1]["disable_tp"] is True
+    else:
+        assert not recorded_builder
+        assert (shared.gate_up_proj, shared.down_proj) == original_projections
+    for flag in (None, False, True):
+        assert runner._maybe_reduce_shared_expert_output(output, flag) is output
+        assert runner._maybe_reduce_shared_expert_output(None, flag) is None
+    from vllm_hcu.patch.config import get_hcu_config, set_hcu_config
+    set_hcu_config(config, get_hcu_config(config).with_updates(
+        k3_sp_moe_shared_replicate=not replicate))
+    with pytest.raises(sp.PatchCompatibilityError, match="layout changed"):
+        sp._maybe_enable_layer(layer, decoder, None)
+
+
+@pytest.mark.parametrize("problem", ["replicated", "reducing", "tp_size", "signature"])
+def test_sp_moe_sharded_shared_rejects_incompatible_layout(problem):
+    shared = _NumericShared(torch.eye(3))
+    if problem == "replicated":
+        shared.down_proj.disable_tp = True
+    elif problem == "reducing":
+        shared.down_proj.reduce_results = True
+    elif problem == "tp_size":
+        shared.down_proj.tp_size = 4
+    else:
+        shared.forward = lambda x, x_and_scale_quanted=None: x
+    with pytest.raises(sp.PatchCompatibilityError):
+        sp._wrap_shared_experts(shared, 2)
+
+
+def test_sp_moe_shared_refuses_mode_or_tp_changes():
+    shared = _NumericShared(torch.eye(3))
+    sp._wrap_shared_experts(shared, 2)
+    with pytest.raises(sp.PatchCompatibilityError, match="TP size changed"):
+        sp._wrap_shared_experts(shared, 4)
+    with pytest.raises(sp.PatchCompatibilityError, match="sharded wrapper"):
+        sp._replicate_shared_experts(shared, 2)
+    with pytest.raises(sp.PatchCompatibilityError, match="replicated weights"):
+        sp._wrap_shared_experts(_SharedMLPStub(tp_sharded=False), 2)
+
+
+@pytest.mark.parametrize("replicate", [True, False])
+def test_sp_moe_shared_rejects_runner_reduction_drift(sp_shared_layer, replicate):
+    layer, decoder, runner, shared, o_proj, _ = sp_shared_layer(replicate)
+    runner.moe_config.is_sequence_parallel = True
+    with pytest.raises(sp.PatchCompatibilityError, match="upstream sequence-parallel"):
+        sp._maybe_enable_layer(layer, decoder, None)
+    assert o_proj.reduce_results is True
+
+
+def test_sp_moe_runner_kernel_check_waits_until_post_load(sp_shared_layer):
+    layer, decoder, runner, shared, _, _ = sp_shared_layer(
+        False, _NumericShared(torch.eye(3)))
+    runner._fused_output_is_reduced = False  # kernel has not been selected yet
+    assert sp._maybe_enable_layer(layer, decoder, None) is not None
+    # First forward must still reject an unreduced combine after loading.
+    with pytest.raises(sp.PatchCompatibilityError, match="combine output is not reduced"):
+        sp._check_runner(runner)
+
+
+def test_sp_moe_sharded_shared_registered_ops_have_shape_fakes():
+    _ensure_ops()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        shared = _NumericShared(torch.eye(3))
+        sp._wrap_shared_experts(shared, 4)
+        result = shared(torch.zeros(2, 3))
+        assert result.shape == (2, 3)
 
 
 # ---------------------------------------------------------------------------

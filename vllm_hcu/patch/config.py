@@ -25,6 +25,7 @@ _FEATURE_FIELDS = (
     "fused_qwen3_rms_rope",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
+    "k3_sp_moe_shared_replicate",
     "dp_int8_allgather",
     "moe_backend",
     "hcu_flash_attn_mode",
@@ -46,6 +47,7 @@ _BOOLEAN_FIELDS = (
     "fused_qwen3_rms_rope",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
+    "k3_sp_moe_shared_replicate",
     "dp_int8_allgather",
 )
 _SUPPORTED_MOE_BACKENDS = frozenset({"auto", "deep_gemm"})
@@ -116,6 +118,10 @@ class HcuFeatureConfig:
     # opposite-mode restarts sharing a persistent compilation cache would
     # load the other mode's no-guard AOT graph and mismatch parameters.
     k3_sp_moe: bool = False
+    # Shared-expert parameter layout and collective graph under SP-MoE.
+    # Full-width replicated and TP-sharded AG/MLP/RS graphs cannot reuse AOT
+    # cache entries. True preserves the existing replication default.
+    k3_sp_moe_shared_replicate: bool = True
     # Effective opt-in policy for INT8 hidden-state transport in the naive
     # DP/EP AllGatherv dispatch path. Persisted because spawned workers do not
     # inherit arbitrary VLLM_HCU_* variables from the API process.

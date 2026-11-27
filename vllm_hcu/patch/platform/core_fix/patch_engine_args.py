@@ -774,6 +774,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 "fused_qwen3_rms_rope",
                 "qwen4_exp_hc_sp",
                 "k3_sp_moe",
+                "k3_sp_moe_shared_replicate",
                 "dp_int8_allgather",
             ) or (
                 name == "hcu_flash_attn_mode" and expected is None

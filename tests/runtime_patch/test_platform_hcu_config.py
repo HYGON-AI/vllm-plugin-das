@@ -2299,6 +2299,40 @@ def test_k3_sp_moe_effective_policy_partitions_persistent_cache(
     assert cache_key("0", "1") == disabled_key
 
 
+@pytest.mark.parametrize("value, expected", [(None, True), ("1", True), ("0", False)])
+def test_k3_sp_moe_shared_layout_is_persisted_before_hash(monkeypatch, value, expected):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_K3_SP_MOE", "1")
+    monkeypatch.delenv("VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE", value)
+    config = _validation_config(HcuFeatureConfig())
+    resolved = patch_vllm_config.validate_and_update_hcu_config(config)
+    assert resolved.k3_sp_moe_shared_replicate is expected
+    assert config.additional_config["hcu"]["k3_sp_moe_shared_replicate"] is expected
+    # Spawn/pickle round-trip preserves the policy without consulting env.
+    worker = pickle.loads(pickle.dumps(config.additional_config))
+    monkeypatch.delenv("VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE", raising=False)
+    assert get_hcu_config({"additional_config": worker}) == resolved
+
+
+def test_k3_sp_moe_shared_layout_partitions_persistent_cache(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_K3_SP_MOE", "1")
+    keys = []
+    for value in ("1", "0"):
+        monkeypatch.setenv("VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE", value)
+        config = _validation_config(HcuFeatureConfig())
+        patch_vllm_config.validate_and_update_hcu_config(config)
+        keys.append(_vllm_hash(config.additional_config))
+    assert keys[0] != keys[1]
+
+
+def test_k3_sp_moe_shared_layout_requires_boolean_config():
+    with pytest.raises(TypeError, match="k3_sp_moe_shared_replicate"):
+        HcuFeatureConfig(k3_sp_moe_shared_replicate="0")
+
+
 def test_hcu_feature_config_field_registries_stay_in_sync():
     """A new HcuFeatureConfig field must hit every registry.
 
@@ -3111,6 +3145,7 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
         "fused_qwen3_rms_rope",
         "qwen4_exp_hc_sp",
         "k3_sp_moe",
+        "k3_sp_moe_shared_replicate",
         "dp_int8_allgather",
     }
     assert skip_list == persisted

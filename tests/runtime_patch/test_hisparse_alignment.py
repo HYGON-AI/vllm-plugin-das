@@ -1,0 +1,481 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pinned upstream ownership, operators and executor contracts without devices."""
+from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace as NS
+import importlib
+
+import pytest
+import torch
+
+from vllm_hcu.hisparse import alignment
+from vllm_hcu.hisparse.executor import StreamEventTransport, create_reclaim_runtime
+from vllm_hcu.hisparse.ops import register_ops, RuntimeCacheOps
+from vllm_hcu.hisparse.upstream import interface as api
+from vllm_hcu.hisparse.upstream import single_type_kv_cache_manager as managers
+from vllm_hcu.hisparse.upstream.coordinator import get_hisparse_coordinator
+from vllm_hcu.hisparse.upstream.kv_manager import KVCacheManager
+
+
+def make_manager(*, resident_size=2, caching=False):
+    source = api.MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=4,
+                                  dtype=torch.float16, cache_dtype_str='auto')
+    groups = [
+        api.KVCacheGroup.from_layers({'layer': managers.HiSparseSourceManager.layer_config(source)}, host_resident=True),
+        api.KVCacheGroup.from_layers({'layer.hisparse_resident': managers.HiSparseResidentManager.layer_config(
+            api.HiSparsePageSpec(block_size=resident_size, page_size=resident_size * 8))}, enable_kv_transfer=False),
+        api.KVCacheGroup.from_layers({'layer.hisparse_hot': managers.HiSparseHotManager.layer_config(
+            api.HiSparseHotPageSpec(block_size=2, page_size=16), blocks_per_request=2)}, enable_kv_transfer=False)]
+    config = api.KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups,
+        hisparse_host_num_blocks=16)
+    manager = KVCacheManager(config, 64, resident_size, 2, enable_caching=caching)
+    coordinator = get_hisparse_coordinator(manager)
+    return manager, coordinator
+
+
+@pytest.mark.parametrize('module', ['runtime', 'coordinator', 'layout', 'binding', 'index_group',
+                                  'single_type_kv_cache_manager', 'kv_cache_planning', 'conn_connector',
+                                  'conn_worker', 'conn_stats', 'dsa_cache', 'sparse_mla_attention', 'flashmla_sparse'])
+def test_pinned_components_import_without_device_allocation(module, monkeypatch):
+    def forbidden(*a, **k):
+        raise AssertionError('device operation during import')
+    # Third-party flash_attn checks availability at import. Give it a CPU
+    # placement answer without querying a device or loading a device context.
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.cuda, '_lazy_init', forbidden)
+    monkeypatch.setattr(torch.cuda, 'current_device', forbidden)
+    importlib.import_module('vllm_hcu.hisparse.upstream.' + module)
+
+
+@pytest.mark.parametrize('resident_size', [2, 4])
+def test_official_managers_split_host_gpu_ownership_and_wait_for_all_workers(resident_size):
+    from vllm.v1.request import RequestStatus
+    manager, c = make_manager(resident_size=resident_size)
+    req = NS(request_id='r', num_tokens=16, num_prompt_tokens=16, num_computed_tokens=0,
+             num_in_flight_tokens=0, status=RequestStatus.WAITING, block_hashes=[])
+    assert manager.allocate_slots(req, 16) is not None
+    assert c.host_manager.block_pool is not manager.block_pool
+    assert [type(m).__name__ for m in manager.coordinator.single_type_managers] == [
+        'HiSparseSourceManager', 'HiSparseResidentManager', 'HiSparseHotManager']
+    before = manager.block_pool.get_num_free_blocks()
+    c.advance_scheduled([('r', 16)])
+    command = c.build_offload_command()
+    assert command is not None and command.page_transfers
+    if resident_size == 4:
+        assert c.pages_per_block == 2
+        assert {t.resident_page for t in command.page_transfers} == {0, 1}
+    ids = [t.transfer_id for t in command.page_transfers]
+    c.update_spills(dict.fromkeys(ids, 2), dict.fromkeys(ids, 1))
+    assert manager.block_pool.get_num_free_blocks() == before
+    assert c.pending_spills
+    c.update_spills({}, dict.fromkeys(ids, 1))
+    assert not c.pending_spills
+    # PR #67262: clean resident pages stay pinned until a hot region exists.
+    assert manager.block_pool.get_num_free_blocks() == before
+    hot = c.hot_managers[0]
+    hot.require_hot('r')
+    hot.allocate_new_blocks('r', 0, 0)
+    c.update_residency('r')
+    assert c.request_states['r'].valid_pages
+    assert c.request_states['r'].unpinned_blocks
+    # An actual allocator reuse notification removes stale residency.
+    free = manager.block_pool.get_num_free_blocks()
+    foreign = manager.block_pool.get_new_blocks(free)
+    assert any(b.is_null for b in c.resident_managers[0].get_residency_row('r'))
+    manager.block_pool.free_blocks(foreign)
+
+
+def test_real_service_factory_binds_official_coordinator_without_worker_mirror():
+    manager, c = make_manager()
+    state = NS(coordinator=None)
+    connector = NS(connector_scheduler=state)
+    connector.bind_kv_cache_manager = lambda km: setattr(state, 'coordinator', get_hisparse_coordinator(km))
+    runtime = create_reclaim_runtime(NS(kv_cache_manager=manager), connector).install()
+    assert runtime.coordinator is c and state.coordinator is c
+    assert runtime.group_indices == (1,)
+    assert runtime.stats()['host_free_blocks'] == 15
+    assert runtime.install() is runtime
+
+
+def test_stream_event_transport_does_not_report_or_release_before_completion():
+    events, copies = [], []
+    class Event:
+        complete = False
+        def record(self, stream): events.append(self)
+        def query(self): return self.complete
+        def synchronize(self): self.complete = True
+    class Stream:
+        def wait_stream(self, stream): copies.append('wait')
+    api = NS(Stream=lambda device: Stream(), Event=Event,
+             current_stream=lambda: 'compute', stream=lambda stream: nullcontext())
+    transport = StreamEventTransport('cuda:0', api=api)
+    owner = object()
+    transport.enqueue('D2H', lambda: copies.append('copy'), owners=(owner,))
+    assert copies == ['wait', 'copy']
+    assert transport.poll() == [] and transport.pending[0][2] == (owner,)
+    events[0].complete = True
+    assert transport.poll() == ['D2H'] and not transport.pending
+    transport.enqueue('H2D', lambda: None, owners=(owner,))
+    assert transport.drain() == ['H2D']
+
+
+def test_registered_gather_operators_preserve_hits_and_copy_only_misses():
+    register_ops()
+    host = torch.arange(12, dtype=torch.int32).view(6, 2)
+    hot = torch.full((3, 2, 2), -7, dtype=torch.int32)
+    src, dst = torch.tensor([[2, 3]]), torch.tensor([[4, 5]])
+    torch.ops.hcu_hisparse.gather_plan(host, hot, src, dst, torch.tensor([[1, 0]]))
+    assert torch.equal(hot[2, 0], host[2]) and hot[2, 1].tolist() == [-7, -7]
+    torch.ops.hcu_hisparse.gather_compact(host, hot, src, dst, torch.tensor([2]))
+    assert torch.equal(hot[2], host[2:4])
+
+
+def test_owned_pointer_table_invalidation_and_native_symbol_priority(monkeypatch):
+    ops = RuntimeCacheOps()
+    table = torch.tensor([[2, 7], [3, 8]], dtype=torch.int32)
+    pointers = torch.tensor([table.data_ptr()], dtype=torch.int64)
+    ops.register_index_tables(pointers, [table])
+    ops.hisparse_invalidate_written_slots(pointers, torch.tensor([1, 0]),
+        torch.tensor([0]), torch.tensor([3]), 2, 2)
+    assert table.tolist() == [[2, 7], [-1, 8]]
+    called = []
+    monkeypatch.setattr(torch.ops._C_cache_ops, 'hisparse_gather_plan', lambda *a: called.append(a), raising=False)
+    ops.hisparse_gather_plan('native')
+    assert called == [('native',)]
+
+
+def test_wheel_manager_constructor_dispatches_only_aligned_configs():
+    from vllm.v1.core.kv_cache_manager import KVCacheManager as NativeManager
+    class Legacy(NativeManager):
+        def __init__(self, config, **kwargs): self.config = config
+    module = ModuleType('test.manager'); module.KVCacheManager = Legacy
+    alignment.install_manager_factory(module)
+    sentinel = object()
+    assert Legacy(sentinel).config is sentinel
+    manager, c = make_manager()
+    instance = Legacy(manager.kv_cache_config, max_model_len=64, scheduler_block_size=2,
+                      hash_block_size=2, enable_caching=False, log_stats=False)
+    assert isinstance(instance, KVCacheManager)
+    assert isinstance(instance.coordinator.single_type_managers[0], managers.HiSparseSourceManager)
+
+
+def test_prefix_hashes_publish_only_after_all_copies_and_survive_preemption(monkeypatch):
+    from vllm import SamplingParams
+    from vllm.v1 import request as request_module
+    # Scope the native Request compatibility additions to this test.
+    monkeypatch.setattr(request_module.Request, 'prefix_cache_hit_limit',
+        property(lambda self: 0 if self.skip_reading_prefix_cache else None), raising=False)
+    monkeypatch.setattr(request_module.Request, 'get_max_cache_hit_length',
+        lambda self, upper=None: min(self.num_tokens - 1, upper) if upper is not None else self.num_tokens - 1,
+        raising=False)
+    manager, c = make_manager(caching=True)
+    req = request_module.Request(request_id='r', prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=4), pooling_params=None)
+    req.block_hashes = [bytes([i]) * 32 for i in range(8)]
+    assert manager.allocate_slots(req, 16) is not None
+    assert not c.host_manager.block_pool.cached_block_hash_to_block
+    c.advance_scheduled([('r', 16)])
+    ids = [t.transfer_id for t in c.build_offload_command().page_transfers]
+    c.update_spills(dict.fromkeys(ids, 2), dict.fromkeys(ids, 1))
+    assert not c.host_manager.block_pool.cached_block_hash_to_block
+    c.update_spills({}, dict.fromkeys(ids, 1))
+    assert c.host_manager.num_cached_block['r'] == 8
+    assert len(c.host_manager.block_pool.cached_block_hash_to_block) == 8
+    req.num_computed_tokens = 16
+    manager.free(req)
+    other = request_module.Request(request_id='other', prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=4), pooling_params=None)
+    other.block_hashes = req.block_hashes
+    blocks, tokens, _ = manager.get_computed_blocks(other)
+    assert tokens == 14 and blocks.blocks[0]
+
+
+def test_graph_hash_includes_alignment_and_hot_buffer_geometry(monkeypatch):
+    class Config:
+        def compute_hash(self): return 'baseline'
+    module = ModuleType('attention.config'); module.AttentionConfig = Config
+    alignment.install_attention_config(module)
+    config = Config()
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '0')
+    assert config.compute_hash() == 'baseline'
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    first = config.compute_hash()
+    assert first != 'baseline'
+    config.hisparse_config = NS(device_buffer_size=4096, eager_host_mirror=False)
+    assert config.compute_hash() != first
+
+
+def test_mamba_conversion_preserves_native_metadata_shape_and_prefix_policy():
+    from vllm.v1.kv_cache_interface import MambaSpec
+    native = MambaSpec(block_size=64, shapes=((3, 4), (2, 4)),
+        dtypes=(torch.float16, torch.float32), mamba_cache_mode='align', num_speculative_blocks=3)
+    config = NS(cache_config=NS(enable_prefix_caching=True, mamba_cache_mode='align'), num_speculative_tokens=3)
+    layer = alignment.layer_config(native, config=config)
+    assert layer.manager_cls is managers.MambaManager
+    assert layer.manager_config.params.enable_prefix_caching
+    assert layer.spec.page_size_bytes == native.page_size_bytes
+    class NativeBuilder: pass
+    NativeBuilder.__module__ = 'vllm.native_builder'
+    metadata = alignment.metadata_spec(layer.spec, config, NativeBuilder)
+    assert isinstance(metadata, MambaSpec)
+    assert metadata.shapes == native.shapes and metadata.dtypes == native.dtypes
+    assert metadata.num_speculative_blocks == 3 and metadata.mamba_cache_mode == 'align'
+
+
+def test_mapped_host_view_keeps_ownership_offsets_and_dtype_without_device_call():
+    from vllm_hcu.hisparse.ops import MappedHostTensor
+    tensor = torch.arange(12, dtype=torch.float16).view(6, 2)
+    mapped = MappedHostTensor(tensor, torch.device('cuda:0'), pointer=123456)
+    byte_view = mapped.view(torch.uint8)
+    assert mapped.data_ptr() == byte_view.data_ptr() == 123456
+    assert byte_view.shape == (6, 4) and byte_view.dtype == torch.uint8
+    assert mapped.tensor is tensor
+
+
+def planning_case():
+    from vllm.config import CacheConfig
+    cache = CacheConfig(block_size=64, enable_prefix_caching=True)
+    cache.kv_cache_layout = 'BLHNC'
+    config = NS(cache_config=cache, model_config=NS(max_model_len=12288,
+        original_max_model_len=12288, hf_text_config=NS(index_topk=4)),
+        attention_config=NS(hisparse_config=None),
+        kv_transfer_config=NS(kv_connector='HiSparseConnector', kv_connector_extra_config={
+            'host_pool_gib': .01, 'device_buffer_size': 128}), speculative_config=None,
+        parallel_config=NS(tensor_parallel_size=4, data_parallel_size=2,
+            decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=False,
+            max_num_batched_tokens=64, max_num_seqs=2), num_speculative_tokens=0,
+        max_in_flight_tokens=64)
+    layers = {
+        'attn': managers.FullAttentionManager.layer_config(api.MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=8, dtype=torch.float16,
+            cache_role=api.SparseCacheRole.SPARSE, topk_buffer_width=4)),
+        'indexer': managers.FullAttentionManager.layer_config(api.MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=4, dtype=torch.float16,
+            cache_role=api.SparseCacheRole.INDEXER)),
+        'kda': managers.MambaManager.layer_config(api.MambaSpec(block_size=64,
+            shapes=((16, 16),), dtypes=(torch.float16,)), enable_prefix_caching=True)}
+    return config, layers
+
+
+def test_native_three_argument_planner_uses_host_capacity_and_joint_hybrid_peak(monkeypatch):
+    from vllm_hcu.hisparse.upstream import kv_cache_planning as planner
+    from vllm_hcu.hisparse.upstream import kv_cache_utils as utils
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, layers = planning_case()
+    module = ModuleType('test.planning')
+    def configurations(vllm_config, kv_cache_specs, available_memory):
+        raise AssertionError('legacy planner')
+    def check(vllm_config, kv_cache_spec, available_memory):
+        raise AssertionError('legacy check')
+    def concurrency(vllm_config, kv_cache_config):
+        raise AssertionError('legacy concurrency')
+    def scheduler(kv_cache_configs):
+        raise AssertionError('legacy scheduler config')
+    module.get_kv_cache_configs = configurations
+    module.check_enough_kv_cache_memory = check
+    module.get_max_concurrency_for_kv_cache_config = concurrency
+    module.generate_scheduler_kv_cache_config = scheduler
+    alignment.install_planning(module)
+    configs = module.get_kv_cache_configs(vllm_config=config, kv_cache_specs=[layers],
+                                         available_memory=[128 * 1024])
+    result = configs[0]
+    assert result.host_group_ids and result.hisparse_host_num_blocks > result.num_blocks
+    # The dense logical history alone exceeds the fixed device budget.
+    assert layers['attn'].spec.page_size_bytes * (config.model_config.max_model_len // 64) > 128 * 1024
+    module.check_enough_kv_cache_memory(config, layers, 128 * 1024)
+    assert module.generate_scheduler_kv_cache_config(kv_cache_configs=configs) == result
+    assert module.get_max_concurrency_for_kv_cache_config(vllm_config=config,
+        kv_cache_config=result) == utils.get_max_concurrency_for_kv_cache_config(config, result)
+    assert any(g.role is api.KVCacheGroupRole.HISPARSE_INDEXER for g in result.kv_cache_groups)
+    assert any(isinstance(s, api.MambaSpec) for g in result.kv_cache_groups for s in g.kv_cache_specs.values())
+    config.kv_transfer_config.kv_connector_extra_config['host_pool_gib'] = .00001
+    with pytest.raises(ValueError, match='host pool holds'):
+        module.get_kv_cache_configs(config, [layers], [128 * 1024])
+
+
+@pytest.mark.parametrize('method,lookahead,hash_lookahead', [
+    ('eagle3', 1, 1), ('dspark', 1, 0), ('dflash', 1, 0), ('mtp', 4, 4)])
+def test_speculation_policy_uses_official_context_projection_hash_rules(
+        monkeypatch, method, lookahead, hash_lookahead):
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, _ = planning_case()
+    config.num_speculative_tokens = 4
+    config.speculative_config = NS(method=method, use_eagle=lambda: True,
+        use_multi_module_mtp=lambda: method == 'mtp')
+    alignment.prepare_config(config)
+    assert config.num_reprefillable_tokens == max(lookahead - 1, 0)
+    assert config.num_hash_lookahead_tokens == hash_lookahead
+
+
+def test_common_metadata_abi_keeps_extra_fields_and_native_builders(monkeypatch):
+    from vllm_hcu.hisparse.upstream.attn_utils import build_attn_metadata
+    from vllm_hcu.hisparse.upstream.worker_utils import AttentionGroup
+    seen = []
+    class Builder:
+        supports_update_block_table = False
+        def build(self, common_prefix_len, metadata, **kwargs):
+            seen.append(metadata)
+            return metadata
+    spec = api.MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=2, dtype=torch.float16)
+    group = AttentionGroup(backend=object, layer_names=['layer'], kv_cache_spec=spec,
+                           kv_cache_group_id=0, metadata_builders=[Builder()])
+    config = api.KVCacheConfig(8, [], [api.KVCacheGroup.from_layers({
+        'layer': managers.FullAttentionManager.layer_config(spec)})])
+    result = build_attn_metadata([[group]], 1, 2, torch.tensor([0, 2]),
+        torch.tensor([0, 2]), 2, torch.tensor([2]), 2, [torch.tensor([[2]])],
+        torch.tensor([[4, 5]]), config, dcp_local_seq_lens_cpu_upper_bound=torch.tensor([2]))
+    assert result['layer'] is seen[0]
+    unpadded = seen[0].unpadded(1, 1)
+    assert unpadded.dcp_local_seq_lens_cpu_upper_bound.tolist() == [2]
+    assert unpadded.slot_mapping.tolist() == [4]
+
+
+def test_native_mamba_consumers_recognize_upstream_groups_and_keep_manager_sizing():
+    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.worker.mamba_utils import get_mamba_groups
+    from vllm_hcu.hisparse.legacy_spec import group_spec
+    alignment.install_legacy_group_access()
+    _, layers = planning_case()
+    group = api.KVCacheGroup.from_layers({'kda': layers['kda']})
+    config = api.KVCacheConfig(16, [], [group])
+    spec = group_spec(group)
+    assert isinstance(spec, MambaSpec)
+    assert get_mamba_groups(config) == {spec: [0]}
+    assert spec.mamba_cache_mode == 'align'
+    c, _ = planning_case()
+    assert spec.max_num_blocks_per_req(c, 4096) == group.max_num_blocks_per_req(c, 4096)
+
+
+def test_backend_block_size_adapter_accepts_both_wheel_and_pr_signatures():
+    from vllm_hcu.hisparse.upstream.worker_utils import select_common_block_size
+    class Old:
+        @staticmethod
+        def get_supported_kernel_block_sizes(): return [64]
+    class New:
+        @staticmethod
+        def get_supported_kernel_block_sizes(spec): return [64, spec.block_size]
+    spec = api.MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.float16)
+    assert select_common_block_size(128, [Old, New], [spec, spec]) == 64
+
+
+def test_single_child_multi_connector_host_budget_and_unsupported_topology(monkeypatch):
+    from vllm_hcu.hisparse.upstream.compat import hisparse_host_pool_gib
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, _ = planning_case()
+    child = {'kv_connector': 'HiSparseConnector', 'kv_connector_extra_config': {'host_pool_gib': 8}}
+    config.kv_transfer_config = NS(kv_connector='MultiConnector', kv_connector_extra_config={'connectors': [child]})
+    alignment.prepare_config(config)
+    assert hisparse_host_pool_gib(config.kv_transfer_config) == 8
+    config.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match='DCP=1'):
+        alignment.prepare_config(config)
+    config.kv_transfer_config.kv_connector_extra_config['connectors'].append(child)
+    with pytest.raises(ValueError, match='single HiSparse'):
+        alignment.prepare_config(config)
+
+
+@pytest.mark.parametrize('with_batch', [True, False])
+@pytest.mark.parametrize('multi', [True, False])
+def test_connector_publishes_actual_batch_before_forward_even_without_sync_loads(
+        monkeypatch, with_batch, multi):
+    from vllm import forward_context as context
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector as NativeActive
+    from vllm_hcu.hisparse.upstream import conn_connector
+    order, received = [], []
+    class Connector:
+        def handle_preemptions(self, meta): order.append('preemptions')
+        def bind_connector_metadata(self, meta): order.append('bind')
+        def start_load_kv(self, ctx, **kwargs):
+            order.append('start'); received.append(kwargs)
+        def finish_forward(self): order.append('finish')
+    monkeypatch.setattr(conn_connector, 'HiSparseConnector', Connector)
+    child = Connector()
+    class Multi(Connector):
+        def __init__(self): self._connectors = [child]
+        def start_load_kv(self, ctx, **kwargs): child.start_load_kv(ctx, **kwargs)
+    class Active:
+        pre_forward = NativeActive.pre_forward
+        _start_load_kv = NativeActive._start_load_kv
+        def post_forward(self, *a, **k): order.append('post')
+    module = ModuleType('test.worker_connector'); module.ActiveKVConnector = Active
+    alignment.install_worker_connector(module)
+    active = Active(); active._disabled = False; active._pending_load_start = False
+    active.kv_connector = Multi() if multi else child
+    active.vllm_config = object()
+    metadata = {'layer': object()} if with_batch else None
+    batch = NS(idx_mapping=torch.tensor([5, 2]), req_ids=['b', 'a'], num_tokens=3) if with_batch else None
+    runner = NS(_hcu_hisparse_batch=batch, _hcu_hisparse_metadata=metadata)
+    monkeypatch.setattr(context, 'is_forward_context_available', lambda: False)
+    contexts = []
+    monkeypatch.setattr(context, 'set_forward_context', lambda meta, config: contexts.append(meta) or nullcontext())
+    monkeypatch.setattr(context, 'get_forward_context', lambda: NS(attn_metadata=metadata))
+    token = alignment.RUNNER.set(runner)
+    try:
+        active.pre_forward(NS(kv_connector_metadata=object(), has_sync_kv_loads=False))
+        order.append('forward')
+        active.post_forward(set())
+    finally:
+        alignment.RUNNER.reset(token)
+    assert order == ['preemptions', 'bind', 'start', 'forward', 'finish', 'post']
+    assert not active._pending_load_start and contexts == [metadata]
+    assert received[0]['attn_metadata'] is metadata
+    assert received[0]['request_state_indices'] is (batch.idx_mapping if with_batch else None)
+    assert received[0]['num_tokens'] == (3 if with_batch else 0)
+
+
+@pytest.mark.parametrize('method,expected', [('eagle3', 1), ('dspark', 2)])
+def test_engine_hashes_are_constructed_with_the_allocator_lookahead(monkeypatch, method, expected):
+    from vllm import SamplingParams
+    from vllm.v1.request import Request
+    from vllm.utils.hashing import sha256
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, _ = planning_case()
+    config.speculative_config = NS(method=method, use_eagle=lambda: True, use_multi_module_mtp=lambda: False)
+    module = ModuleType('test.engine')
+    class Engine:
+        def __init__(self, vllm_config):
+            module.init_none_hash(sha256)
+            self.hasher = module.get_request_block_hasher(2, sha256)
+    module.EngineCore = Engine
+    module.init_none_hash = lambda fn: None
+    module.get_request_block_hasher = lambda *a: pytest.fail('legacy hasher selected')
+    alignment.install_engine(module)
+    engine = Engine(config)
+    request = Request(request_id='hash', prompt_token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=1), pooling_params=None)
+    assert len(engine.hasher(request)) == expected
+    assert alignment.ENGINE_CONFIG.get() is None
+
+
+def test_physical_topk_shared_group_converts_once_and_orders_late_indexer(monkeypatch):
+    from vllm_hcu.hisparse.upstream import index_group as groups
+    order = []
+    class Event:
+        def __init__(self, name): self.name = name
+        def record(self, stream): order.append('record ' + self.name)
+    class Stream:
+        def wait_event(self, event): order.append('wait ' + event.name)
+        def wait_stream(self, stream): order.append('wait stream')
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    stream = Stream()
+    monkeypatch.setattr(groups, 'current_stream', lambda: stream)
+    monkeypatch.setattr(groups, 'in_piecewise_cudagraph', lambda: False)
+    converted = []
+    def convert(reqs, table, logical, **kwargs):
+        converted.append(logical)
+        kwargs['out'].copy_(torch.tensor([[18, 19, -1]], dtype=torch.int32))
+        kwargs['valid_counts_out'].fill_(2)
+    monkeypatch.setattr(groups, 'triton_convert_req_index_to_global_index', convert)
+    logical = torch.tensor([[2, 3, -1]], dtype=torch.int32)
+    group = groups.SparseMLAIndexGroup(logical, torch.empty_like(logical),
+        torch.empty(1, dtype=torch.int32), stream, Event('logical'), Event('physical'), True, 2)
+    metadata = NS(req_id_per_token=torch.tensor([0]), block_table=torch.tensor([[4, 9]]), block_size=2)
+    group.set_logical_topk_ready(0)
+    first = group.convert_logical_to_physical_topk(0, logical, metadata,
+        block_stride_rows=2, return_valid_counts=True)
+    second = group.convert_logical_to_physical_topk(1, logical, metadata,
+        block_stride_rows=2, return_valid_counts=True)
+    assert len(converted) == 1
+    assert first[0].data_ptr() == second[0].data_ptr() and second[1].tolist() == [2]
+    assert order == ['record logical', 'wait logical', 'record physical', 'wait physical', 'wait physical']

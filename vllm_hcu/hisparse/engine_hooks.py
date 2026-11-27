@@ -75,7 +75,13 @@ class SchedulerEngineHooks:
         return self.last_result
 
     def finish(self, *, failed=False):
-        return self.lifecycle.finish(failed=failed)
+        result = self.lifecycle.finish(failed=failed)
+        reclaimer = getattr(self.coordinator, 'gpu_block_reclaimer', None)
+        if reclaimer is not None:
+            reclaimer.drain_completed()
+            for rid in tuple(self.coordinator.finishing_requests):
+                self.coordinator._try_free(rid)
+        return result
 
     def free(self, rid):
         if not residency_enabled():

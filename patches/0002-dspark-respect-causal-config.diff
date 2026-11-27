@@ -1,0 +1,245 @@
+diff --git a/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py b/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py
+--- a/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py
++++ b/vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py
+@@ -66,6 +66,36 @@
+     return mla_module
+ 
+ 
++def _draft_layer_causal(config, layer_idx):
++    """Match the audited DFlash runtime resolver; unknown means no override."""
++    explicit = getattr(config, "is_causal", None)
++    if explicit is not None:
++        return bool(explicit)
++    override = (getattr(config, "dflash_config", None) or {}).get("causal")
++    if override is not None:
++        return bool(override)
++    layer_types = getattr(config, "layer_types", None)
++    if layer_types and isinstance(layer_idx, int) and 0 <= layer_idx < len(layer_types):
++        return layer_types[layer_idx] == "sliding_attention"
++    return None
++
++
++def _restrict_causal_draft_capability(layer, arguments):
++    config = arguments.get("config")
++    if config is None:
++        vconfig = arguments.get("vllm_config")
++        spec = getattr(vconfig, "speculative_config", None)
++        model = getattr(spec, "draft_model_config", None)
++        if model is None:
++            model = getattr(vconfig, "model_config", None)
++        config = getattr(model, "hf_config", None)
++    if (getattr(config, "model_type", None) == "k3_dspark"
++            and _draft_layer_causal(config, arguments.get("layer_idx")) is True):
++        # K3 owns this AttentionLayerBase and publishes its flag directly in
++        # get_kv_cache_spec(). Set it before cache specs/builders are collected.
++        layer.self_attn.non_causal_multi_token_decode = False
++
++
+ def apply_to_module(module: ModuleType) -> bool:
+     target = load_exact_module(TARGET_MODULE, module)
+     if getattr(target, _MARKER, False):
+@@ -106,6 +136,7 @@
+         backend = henvs.VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND
+         if draft_dtype is None and backend == "auto":
+             original_init(self, *args, **kwargs)
++            _restrict_causal_draft_capability(self, bound.arguments)
+             return
+         logger.info_once(
+             "Kimi-K3 DSpark draft attention: KV dtype %s (run %s), dense MLA "
+@@ -116,6 +147,7 @@
+         )
+         with draft_attention_scope(cache_config, draft_dtype, mla_module, backend):
+             original_init(self, *args, **kwargs)
++        _restrict_causal_draft_capability(self, bound.arguments)
+ 
+     layer_cls.__init__ = layer_init
+     setattr(target, _MARKER, True)
+diff --git a/vllm_hcu/v1/attention/backends/mla/flashmla.py b/vllm_hcu/v1/attention/backends/mla/flashmla.py
+--- a/vllm_hcu/v1/attention/backends/mla/flashmla.py
++++ b/vllm_hcu/v1/attention/backends/mla/flashmla.py
+@@ -296,6 +296,19 @@
+                 dtype=torch.int32,
+             )
+ 
++    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
++        # Group capability can be shared by causal and NC layers. Runtime
++        # causality must select the NC builder for each call, including capture.
++        previous = getattr(self, "_nc_runtime_enabled", None)
++        self._nc_runtime_enabled = common_attn_metadata.causal is False
++        try:
++            return super().build(common_prefix_len, common_attn_metadata, fast_build)
++        finally:
++            if previous is None:
++                del self._nc_runtime_enabled
++            else:
++                self._nc_runtime_enabled = previous
++
+     def _build_decode(
+         self,
+         block_table_tensor: torch.Tensor,
+@@ -312,9 +325,9 @@
+         # into a registry-persistent buffer (FIX13 contract: rebuilds
+         # rebind the SAME storage; captured graphs keep stable
+         # addresses) with an unconditional in-pool clamp.
+-        if getattr(self, "_nc_ready", False) and (
+-            self.non_causal_multi_token_decode
+-        ):
++        if (getattr(self, "_nc_ready", False)
++                and self.non_causal_multi_token_decode
++                and getattr(self, "_nc_runtime_enabled", False)):
+             return self._build_nc_decode(
+                 block_table_tensor,
+                 seq_lens_device,
+diff --git a/tests/runtime_patch/test_flashmla_nc_causal_offline.py b/tests/runtime_patch/test_flashmla_nc_causal_offline.py
+new file mode 100644
+--- /dev/null
++++ b/tests/runtime_patch/test_flashmla_nc_causal_offline.py
+@@ -0,0 +1,148 @@
++"""Causal NC routing contracts, executable with Python stdlib only."""
++from __future__ import annotations
++import ast
++from pathlib import Path
++from types import SimpleNamespace as NS
++import unittest
++
++ROOT = Path(__file__).resolve().parents[2]
++HOOK = "vllm_hcu/patch/worker/op_opt/patch_kimi_k3_dspark_draft_attention.py"
++BACKEND = "vllm_hcu/v1/attention/backends/mla/flashmla.py"
++
++
++def source(path):
++    overrides = globals().get("SOURCE_OVERRIDES", {})
++    return overrides[path] if path in overrides else (ROOT/path).read_text()
++
++
++def compile_nodes(nodes, env):
++    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
++    module = ast.Module(body=[future, *nodes], type_ignores=[])
++    exec(compile(ast.fix_missing_locations(module), "offline_causal", "exec"), env)
++    return env
++
++
++def policy():
++    names = {"_draft_layer_causal", "_restrict_causal_draft_capability"}
++    return compile_nodes([n for n in ast.parse(source(HOOK)).body
++                          if isinstance(n, ast.FunctionDef) and n.name in names], {})
++
++
++class PolicyTests(unittest.TestCase):
++    def config(self, **kwargs):
++        return NS(model_type="k3_dspark", **kwargs)
++
++    def test_checkpoint_causal(self):
++        cfg = self.config(dflash_config={"causal": True}, full_attention_causal=True,
++                          sliding_window_non_causal=False, layer_types=["full_attention"])
++        layer = NS(self_attn=NS(non_causal_multi_token_decode=True))
++        policy()["_restrict_causal_draft_capability"](layer, {"config": cfg, "layer_idx": 0})
++        self.assertFalse(layer.self_attn.non_causal_multi_token_decode)
++
++    def test_true_nc_preserved(self):
++        cfg = self.config(dflash_config={"causal": False})
++        layer = NS(self_attn=NS(non_causal_multi_token_decode=True))
++        policy()["_restrict_causal_draft_capability"](layer, {"config": cfg})
++        self.assertTrue(layer.self_attn.non_causal_multi_token_decode)
++
++    def test_resolver_precedence_matches_runtime(self):
++        fn = policy()["_draft_layer_causal"]
++        self.assertFalse(fn(self.config(is_causal=False, dflash_config={"causal": True}), 0))
++        self.assertTrue(fn(self.config(dflash_config={"causal": True}, layer_types=["full_attention"]), 0))
++        self.assertFalse(fn(self.config(layer_types=["full_attention"]), 0))
++        self.assertTrue(fn(self.config(layer_types=["sliding_attention"]), 0))
++
++    def test_unknown_config_not_guessed_from_legacy_flags(self):
++        cfg = self.config(full_attention_causal=True)
++        self.assertIsNone(policy()["_draft_layer_causal"](cfg, 0))
++
++    def test_speculative_draft_config_fallback(self):
++        draft = self.config(dflash_config={"causal": True})
++        vconfig = NS(speculative_config=NS(draft_model_config=NS(hf_config=draft)))
++        layer = NS(self_attn=NS(non_causal_multi_token_decode=True))
++        policy()["_restrict_causal_draft_capability"](layer, {"vllm_config": vconfig})
++        self.assertFalse(layer.self_attn.non_causal_multi_token_decode)
++
++    def test_target_config_not_modified(self):
++        cfg = NS(model_type="kimi_k3", dflash_config={"causal": True})
++        layer = NS(self_attn=NS(non_causal_multi_token_decode=True))
++        policy()["_restrict_causal_draft_capability"](layer, {"config": cfg})
++        self.assertTrue(layer.self_attn.non_causal_multi_token_decode)
++
++    def test_both_constructor_success_branches_apply_policy(self):
++        tree = ast.parse(source(HOOK))
++        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
++                 and isinstance(n.func, ast.Name)
++                 and n.func.id == "_restrict_causal_draft_capability"]
++        self.assertEqual(len(calls), 2)
++
++
++class Vector:
++    def __init__(self, values): self.values = values
++    def __getitem__(self, key): return Vector(self.values[key])
++    def __sub__(self, other): return Vector([a-b for a,b in zip(self.values, other.values)])
++    def max(self): return NS(item=lambda: max(self.values))
++
++
++def builder_fixture():
++    calls = []
++    class Base:
++        def build(self, prefix, common, fast_build=False):
++            if getattr(common, "fail", False): raise ValueError("upstream failure")
++            return self._build_decode(None, NS(shape=(2,)), 64,
++                                      Vector([0,7,14]), None, 14, None)
++    def plan(*args, **kwargs):
++        calls.append("generic")
++        return NS(), None
++    tree = ast.parse(source(BACKEND))
++    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
++               and n.name == "FlashMLAMetadataBuilder")
++    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
++               and n.name in {"build", "_build_decode"}]
++    definition = ast.ClassDef(name="Builder", bases=[ast.Name(id="Base", ctx=ast.Load())],
++                              keywords=[], body=methods, decorator_list=[])
++    env = compile_nodes([definition], dict(Base=Base, get_mla_metadata=plan,
++          FlashMLADecodeMetadata=lambda **kwargs: NS(**kwargs)))
++    obj = env["Builder"]()
++    obj._nc_ready = obj.non_causal_multi_token_decode = True
++    obj.is_fp8_kvcache = False  # fake generic planner: no device allocations
++    obj.num_q_heads = 4
++    obj.compilation_config = NS(cudagraph_mode=NS(has_full_cudagraphs=lambda: False))
++    obj._build_nc_decode = lambda *args: calls.append("NC") or "NC"
++    return obj, calls
++
++
++class RoutingTests(unittest.TestCase):
++    def test_causal_bypasses_nc_even_with_shared_capability(self):
++        obj, calls = builder_fixture()
++        obj.build(0, NS(causal=True))
++        self.assertEqual(calls, ["generic"])
++        self.assertFalse(hasattr(obj, "_nc_runtime_enabled"))
++
++    def test_true_nc_uses_nc_builder(self):
++        obj, calls = builder_fixture()
++        self.assertEqual(obj.build(0, NS(causal=False)), "NC")
++        self.assertEqual(calls, ["NC"])
++
++    def test_exception_restores_previous_context(self):
++        obj, calls = builder_fixture()
++        obj._nc_runtime_enabled = True
++        with self.assertRaisesRegex(ValueError, "upstream failure"):
++            obj.build(0, NS(causal=True, fail=True))
++        self.assertTrue(obj._nc_runtime_enabled)
++        self.assertEqual(calls, [])
++
++    def test_success_restores_previous_context(self):
++        obj, _ = builder_fixture()
++        obj._nc_runtime_enabled = False
++        obj.build(0, NS(causal=False))
++        self.assertFalse(obj._nc_runtime_enabled)
++
++    def test_no_runtime_context_does_not_assume_nc(self):
++        obj, calls = builder_fixture()
++        obj._build_decode(None, NS(shape=(2,)), 64, Vector([0,7,14]), None, 14, None)
++        self.assertEqual(calls, ["generic"])
++
++
++if __name__ == "__main__":
++    unittest.main()

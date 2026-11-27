@@ -181,6 +181,18 @@ def test_platform_framework_inventory_is_explicit_and_dependency_ordered():
             "platform.framework_opt.hcu_scheduler",
             "vllm.v1.core.sched.scheduler",
         ),
+        (
+            "platform.framework_opt.hisparse_alignment",
+            "vllm.v1.core.kv_cache_utils",
+        ),
+        (
+            "platform.framework_opt.hisparse_capacity",
+            "vllm.v1.core.kv_cache_utils",
+        ),
+        (
+            "platform.framework_opt.hisparse_gpu_block_reclaim",
+            "vllm.v1.core.sched.scheduler",
+        ),
         ("platform.framework_opt.engine_core", "vllm.v1.engine.core"),
         (
             "platform.framework_opt.output_processor_ttft",

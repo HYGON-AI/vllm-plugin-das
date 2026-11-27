@@ -46,6 +46,15 @@ reconstructing the projections because the amd construction ships no
 replication switch. Each rank's DeepEP dispatch drops from ``N`` to
 ``ceil(N/TP)`` rows.
 
+Set ``VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE=0`` before engine creation to
+restore the pre-4a5bbd2 sharded shared expert: AG(local rows) -> TP-sharded
+MLP -> RS(final local rows). Its two extra collectives use the current
+phase-routed ``hcu_k3_sp_*`` ops. Both layouts bypass the runner's shared
+all-reduce; o_proj RS and the layer-tail AG are unchanged. The default is
+``1`` (replication), and the resolved layout is persisted in the HCU config
+to partition AOT caches and survive worker env propagation. Restart workers
+to switch layouts; weights and captured graphs cannot change in place.
+
 Dense layers (``first_k_dense_replace``) keep the original forward. Their
 TP-sharded ``KimiMLP`` would need the same AG/RS pair and gains nothing from
 SP, since no dispatch happens there. Layers without attn residuals, such as
@@ -330,6 +339,8 @@ TARGETS = (
     f"{TARGET_MODULE}.KimiDecoderLayer.forward_attn_residual",
 )
 ENV_SWITCH = "VLLM_HCU_K3_SP_MOE"
+SHARED_REPLICATE_SWITCH = "VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE"
+_SHARED_WRAPPER = "_vllm_hcu_sp_shared_tp_size"
 
 # User-visible SP messages are routed through the ``vllm`` root logger.
 # ``init_logger(__name__)`` hands back a child logger with NO handler of
@@ -648,9 +659,12 @@ def _custom_ops_enabled() -> bool:
 class _SpState:
     """Per-layer static SP facts; plain Python, baked into captured graphs."""
 
-    __slots__ = ("tp_size", "tp_rank", "runner", "checked")
+    __slots__ = ("tp_size", "tp_rank", "runner", "checked", "shared_replicate")
 
-    def __init__(self, tp_size: int, tp_rank: int, runner) -> None:
+    def __init__(
+        self, tp_size: int, tp_rank: int, runner, shared_replicate: bool = True
+    ) -> None:
+        self.shared_replicate = shared_replicate
         self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.runner = runner
@@ -875,7 +889,7 @@ def _attn_res(
     )
 
 
-def _check_runner(runner) -> None:
+def _check_runner(runner, *, check_kernel: bool = True) -> None:
     """Prove the runner performs no TP reduction besides the shared AR."""
 
     moe_config = runner.moe_config
@@ -886,7 +900,7 @@ def _check_runner(runner) -> None:
         problems.append("runner already in upstream sequence-parallel mode")
     if getattr(moe_config, "skip_final_all_reduce", False):
         problems.append("skip_final_all_reduce is set")
-    if not runner._fused_output_is_reduced:
+    if check_kernel and not runner._fused_output_is_reduced:
         problems.append("combine output is not reduced (DeepEP LL/HT required)")
     # The runner can additionally fuse the shared-partials AR and the routed
     # output into one TP collective (_fuse_kimi_k3_latent_all_reduce), but its
@@ -899,7 +913,7 @@ def _check_runner(runner) -> None:
     if getattr(runner, "enable_dbo", False):
         problems.append("DBO is enabled")
     if problems:
-        raise RuntimeError(
+        raise PatchCompatibilityError(
             f"{ENV_SWITCH}=1 is incompatible with this MoE runner: "
             + "; ".join(problems)
             + f". Unset {ENV_SWITCH} to restore the replicated MoE path."
@@ -1060,6 +1074,54 @@ def _attach_padding_window(moe, tp_rank: int, tp_size: int) -> None:
     router._hcu_sp_padding_window = (tp_rank, tp_size)
 
 
+def _wrap_shared_experts(shared: torch.nn.Module, tp_size: int) -> None:
+    """Restore the pre-4a5bbd2 shared AG -> TP-partial MLP -> RS path.
+
+    Use the registered phase-routed ops, as the layer body does, so tracing
+    never bakes a communicator into the graph. The result already contains
+    final rows for this TP rank; the runner must not all-reduce it again.
+    """
+    original_forward = require_callable(shared, "forward", "KimiMLP.forward")
+    wrapped_tp = getattr(original_forward, _SHARED_WRAPPER, None)
+    if wrapped_tp is not None:
+        if wrapped_tp != tp_size:
+            raise PatchCompatibilityError(
+                f"{SHARED_REPLICATE_SWITCH}=0: shared wrapper TP size changed; "
+                "restart the workers"
+            )
+        return
+    gate_up = getattr(shared, "gate_up_proj", None)
+    down = getattr(shared, "down_proj", None)
+    if gate_up is None or down is None:
+        raise PatchCompatibilityError(
+            f"{SHARED_REPLICATE_SWITCH}=0: shared expert projections are missing"
+        )
+    if getattr(gate_up, "disable_tp", False) or getattr(down, "disable_tp", False):
+        raise PatchCompatibilityError(
+            f"{SHARED_REPLICATE_SWITCH}=0 requires TP-sharded shared experts; "
+            "cannot wrap replicated weights; restart the workers"
+        )
+    if any(getattr(proj, "tp_size", tp_size) != tp_size for proj in (gate_up, down)):
+        raise PatchCompatibilityError(
+            f"{SHARED_REPLICATE_SWITCH}=0: shared expert TP size mismatch"
+        )
+    if getattr(down, "reduce_results", None) is not False:
+        raise PatchCompatibilityError(
+            f"{SHARED_REPLICATE_SWITCH}=0: shared expert down_proj must emit TP partial sums"
+        )
+    # SharedExperts must call this forward, not bypass it via a quantized
+    # fast path. This is the original amd KimiMLP signature and row domain.
+    require_exact_signature(original_forward, "KimiMLP.forward", positional=("x",))
+
+    @functools.wraps(original_forward)
+    def sp_shared_forward(x: torch.Tensor) -> torch.Tensor:
+        partial = original_forward(torch.ops.vllm.hcu_k3_sp_all_gather(x, tp_size))
+        return torch.ops.vllm.hcu_k3_sp_reduce_scatter(partial, tp_size)
+
+    setattr(sp_shared_forward, _SHARED_WRAPPER, tp_size)
+    shared.forward = sp_shared_forward
+
+
 def _build_replicated_linears(shared: torch.nn.Module):
     """Lazy class lookup so tests can stub the vllm linear constructors."""
     from vllm.model_executor.layers.linear import (
@@ -1091,6 +1153,11 @@ def _replicate_shared_experts(shared: torch.nn.Module, tp_size: int) -> str:
 
     Returns a one-line summary for the enablement log.
     """
+    if getattr(shared.forward, _SHARED_WRAPPER, None) is not None:
+        raise PatchCompatibilityError(
+            f"{SHARED_REPLICATE_SWITCH}=1: shared expert already has a sharded "
+            "wrapper; restart the workers"
+        )
     gate_up = shared.gate_up_proj
     down = shared.down_proj
     if getattr(gate_up, "disable_tp", False) or getattr(down, "disable_tp", False):
@@ -1196,7 +1263,25 @@ def _maybe_enable_layer(layer, decoder_cls, logger) -> _SpState | None:
     if tp_size <= 1:
         return None
 
-    parallel_config = get_current_vllm_config().parallel_config
+    vllm_config = get_current_vllm_config()
+    parallel_config = vllm_config.parallel_config
+    # The API/platform already resolved the env into the compilation hash.
+    # Honor that persisted layout in workers rather than re-reading an env
+    # that may have been scrubbed by spawn or changed since hashing.
+    from vllm_hcu.patch.config import get_hcu_config
+
+    shared_replicate = get_hcu_config(vllm_config).k3_sp_moe_shared_replicate
+    tp_rank = get_tensor_model_parallel_rank()
+    previous = getattr(layer, _LAYER_STATE, None)
+    if previous is not None:
+        if (previous.tp_size, previous.tp_rank, previous.shared_replicate) != (
+            tp_size, tp_rank, shared_replicate
+        ):
+            raise PatchCompatibilityError(
+                f"{SHARED_REPLICATE_SWITCH}: SP layout changed on an existing "
+                "layer; restart the workers"
+            )
+        return previous
     problems = []
     if not _custom_ops_enabled():
         problems.append(
@@ -1222,7 +1307,7 @@ def _maybe_enable_layer(layer, decoder_cls, logger) -> _SpState | None:
     if not getattr(vars(decoder_cls).get("forward_attn_residual"), _FORWARD_WRAPPER, False):
         problems.append("KimiDecoderLayer.forward_attn_residual was re-patched after SP-MoE")
     if problems:
-        raise RuntimeError(
+        raise PatchCompatibilityError(
             f"{ENV_SWITCH}=1 cannot be applied: " + "; ".join(problems)
         )
 
@@ -1248,27 +1333,27 @@ def _maybe_enable_layer(layer, decoder_cls, logger) -> _SpState | None:
             f"{ENV_SWITCH}: runner shared expert is not KimiMoE.shared_experts"
         )
 
+    # MoE kernels are selected during post-load processing. Validate static
+    # topology now; _sp_forward_attn_residual checks the reduced-combine
+    # contract on its first call, after the kernel exists.
+    _check_runner(runner, check_kernel=False)
     o_proj = _find_o_proj(layer.self_attn, tp_size)
-    o_proj.reduce_results = False
     shared_mode = "no shared experts"
     if shared is not None:
-        # The shared expert always runs replicated under SP: its weights are
-        # rebuilt as disable_tp full-width parameters (nvidia KimiMLP
-        # replicate semantics -- see _replicate_shared_experts), so it needs
-        # no collective and exact per-rank rows by construction. This is
-        # unconditional by design decision (2026-10-26): the prod decode
-        # trace showed the previous sharded wrap's AG->MLP->RS pair costing
-        # ~2x77us per MoE layer of pynccl latency -- the dominant part of
-        # SP's per-layer communication vs sglang's single aiter RS+AG pair.
-        # The runner passthrough is still required: each rank's rows of the
-        # shared output are final, and a TP all-reduce over the shard domain
-        # would sum mismatched global rows (see "Hidden prerequisite").
-        shared_mode = _replicate_shared_experts(shared, tp_size)
+        if shared_replicate:
+            shared_mode = _replicate_shared_experts(shared, tp_size)
+        else:
+            _wrap_shared_experts(shared, tp_size)
+            shared_mode = "TP-sharded shared expert (all-gather -> MLP -> reduce-scatter)"
 
+        # Both modes produce FINAL rows for this rank: the replicated MLP
+        # computes them directly; the sharded wrapper already reduced them.
+        # A runner all-reduce here would sum DIFFERENT global row windows.
         def shared_output_already_sharded(shared_output, fused_output_is_reduced=None):
             return shared_output
 
         runner._maybe_reduce_shared_expert_output = shared_output_already_sharded
+    o_proj.reduce_results = False
 
     # Compile-safe SP collectives (P1) + router-side padding-mask window.
     # The window is consumed by the runner's router inside _compute_routing
@@ -1288,7 +1373,7 @@ def _maybe_enable_layer(layer, decoder_cls, logger) -> _SpState | None:
         tp_size,
     )
     _verify_latent_width(runner, logger)
-    return _SpState(tp_size, get_tensor_model_parallel_rank(), runner)
+    return _SpState(tp_size, tp_rank, runner, shared_replicate)
 
 
 # ---------------------------------------------------------------------------

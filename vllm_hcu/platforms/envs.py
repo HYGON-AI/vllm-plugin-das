@@ -96,6 +96,8 @@ if TYPE_CHECKING:
     VLLM_HCU_PLE_CPU_OFFLOAD: bool = False
     VLLM_HCU_PLE_PREFETCH_STREAM: bool = False
     VLLM_HCU_QWEN4_EXP_HC_SP: bool = True
+    VLLM_HCU_K3_SP_MOE: bool = False
+    VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE: bool = True
     VLLM_HCU_DP_INT8_ALLGATHER: bool = False
     VLLM_HCU_MHC_FUSED_RMSNORM: bool = True
     VLLM_HCU_GLM5NEXT_KDA_STRIDED_INPUTS: bool = True
@@ -324,6 +326,22 @@ def k3_sp_moe_enabled() -> bool:
     return optional_custom_op_enabled(k3_sp_moe_requested())
 
 
+def k3_sp_moe_shared_replicate_enabled() -> bool:
+    """Shared-expert layout under SP-MoE: 1 replicates, 0 keeps TP shards.
+
+    This selects a layout, not SP enablement. Persist it before computing
+    compilation hashes and use that sidecar in workers, even if their
+    environment differs. Changing it requires restarting the workers.
+    """
+    value = os.environ.get("VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE", "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(
+            "VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE must be '0' or '1', "
+            f"got {value!r}"
+        )
+    return value == "1"
+
+
 def glm53_router_gemv_enabled() -> bool:
     """Resolve the GLM-5.3 router GEMV under the custom-op master switch."""
 
@@ -546,6 +564,7 @@ def resolve_hcu_flash_attn_mode(explicit_mode: Optional[str]) -> str:
     return "varlen"
 
 hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
+    'VLLM_HCU_HISPARSE_ALIGNMENT': lambda: os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT', '0') == '1',
     # path to the logs of redirect-output, abstrac of related are ok
 
     # If set, vLLM will transpose weight to use nn layout
@@ -957,6 +976,11 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # install instead of failing at model construction.
     "VLLM_HCU_K3_SP_MOE":
         k3_sp_moe_enabled,
+
+    # Independent SP shared-expert layout (default replicated). The sharded
+    # mode restores AG -> TP-sharded MLP -> RS; it does not disable SP-MoE.
+    "VLLM_HCU_K3_SP_MOE_SHARED_REPLICATE":
+        k3_sp_moe_shared_replicate_enabled,
 
     # gfx938 GLM5Next sparse-indexer K-cache page layout: "preshuffle"
     # (official 16x16 tiles, HCU Triton decode reader) or "normal"

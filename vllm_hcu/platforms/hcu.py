@@ -860,6 +860,13 @@ class HCUPlatform(Platform):
             
 
     @classmethod
+    def _align_hybrid_block_size(cls, vllm_config, backend_cls) -> None:
+        from vllm_hcu.hisparse.alignment import enabled, configure_packed_hybrid
+        if enabled(vllm_config) and configure_packed_hybrid(vllm_config, backend_cls):
+            return
+        return super()._align_hybrid_block_size(vllm_config, backend_cls)
+
+    @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
         # Preserve upstream backend/hybrid alignment first. Sparse MLA models
         # also contain an indexer attention layer, which upstream can discover
@@ -867,6 +874,12 @@ class HCUPlatform(Platform):
         # block. Keep the manager block at least 64 and 64-aligned without
         # shrinking a larger hybrid block selected by upstream.
         super().update_block_size_for_backend(vllm_config)
+
+        from vllm_hcu.hisparse.alignment import enabled
+        if enabled(vllm_config):
+            # The upstream DSA cache derives slots from its kernel block table,
+            # so a packed manager block can span several 64-token pages.
+            return
 
         cache_config = getattr(vllm_config, "cache_config", None)
         model_config = getattr(vllm_config, "model_config", None)

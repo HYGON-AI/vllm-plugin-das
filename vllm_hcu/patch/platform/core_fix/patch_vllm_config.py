@@ -604,6 +604,9 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         # rewires o_proj.reduce_results, registers the hcu_k3_sp_* ops, and
         # rebuilds the shared experts as disable_tp full-width weights).
         "k3_sp_moe": hcu_envs.k3_sp_moe_enabled(),
+        "k3_sp_moe_shared_replicate": (
+            hcu_envs.k3_sp_moe_shared_replicate_enabled()
+        ),
         "dp_int8_allgather": hcu_envs.dp_int8_allgather_enabled(),
     }
     if feature_config.hcu_flash_attn_mode is None:

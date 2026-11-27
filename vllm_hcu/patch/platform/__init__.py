@@ -35,6 +35,9 @@ from .framework_opt import (
     patch_pcp_single_type_kv_cache_manager,
     patch_qwen4_exp_mtp_kv_cache_groups,
     patch_scheduler,
+    patch_hisparse_gpu_block_reclaim,
+    patch_hisparse_capacity,
+    patch_hisparse_alignment,
 )
 
 
@@ -67,6 +70,9 @@ _ORDERED_FRAMEWORK_ADAPTERS = (
     patch_glm53_pcp_kv_cache,
     patch_kv_cache_coordinator,
     patch_scheduler,
+    patch_hisparse_alignment,
+    patch_hisparse_capacity,
+    patch_hisparse_gpu_block_reclaim,
     patch_engine_core,
     patch_output_processor,
     patch_multiproc_executor,

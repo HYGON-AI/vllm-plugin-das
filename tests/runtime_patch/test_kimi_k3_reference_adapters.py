@@ -188,6 +188,35 @@ def test_kda_adapter_preserves_v_and_resets_length_scope(monkeypatch):
     assert calls == ["flash", "native"]
 
 
+@pytest.mark.parametrize("rows,stride", [(1, 7), (3, 7), (3, 1)])
+def test_kda_conv_update_normalizes_speculative_index_column(monkeypatch, rows, stride):
+    patch = patch_kimi_k3_kda_reference_paths
+    target = ModuleType(patch.TARGET_MODULE)
+    target.causal_conv1d_fn = target.causal_conv1d_update = lambda *a, **kw: None
+    target.chunk_kda_with_fused_gate = lambda **kw: None
+    target.KimiK3DeltaAttention = type("Attention", (), {"_forward": lambda *a, **kw: None})
+    assert patch.apply_to_module(target)
+    indices = torch.arange(rows * stride, dtype=torch.int32).view(rows, stride)[:, 0]
+    original = indices.clone()
+    received = []
+    external = ModuleType("causal_conv1d")
+    def native_update(x, state, weight, bias, **kwargs):
+        actual = kwargs["conv_state_indices"]
+        assert actual.stride(0) == 1
+        torch.testing.assert_close(actual, original)
+        received.append(actual)
+        return x
+    external.causal_conv1d_update = native_update
+    monkeypatch.setitem(sys.modules, "causal_conv1d", external)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_KIMI_CONV1D_BACKEND", "hcu")
+    x = torch.zeros(rows, 8)
+    assert target.causal_conv1d_update(x, None, None, conv_state_indices=indices) is x
+    assert (received[0] is indices) == (stride == 1)
+    assert indices.stride(0) == stride
+    torch.testing.assert_close(indices, original)
+
+
 def test_kda_constructor_warmup_does_not_launch_for_cpu_weights(monkeypatch):
     patch = patch_kimi_k3_kda_gemm_warmup
     target = ModuleType(patch.TARGET_MODULE)

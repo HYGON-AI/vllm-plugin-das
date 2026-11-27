@@ -12,6 +12,8 @@ import torch
 
 # Opt-in decode gather; prefill staging is unchanged (TODO: HiSparse prefill).
 def _install_hisparse_decode_gather() -> bool:
+    if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+        return False
     if (os.environ.get("VLLM_HCU_HISPARSE_RESIDENCY") != "1"
             and os.environ.get("VLLM_HCU_HISPARSE_GATHER") != "1"):
         return False
@@ -274,6 +276,9 @@ class HcuFlashMLASparseBackend(FlashMLASparseBackend):
 
     @staticmethod
     def get_builder_cls() -> type[HcuFlashMLASparseMetadataBuilder]:
+        if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+            from vllm_hcu.hisparse.upstream.flashmla_sparse import FlashMLASparseMetadataBuilder
+            return FlashMLASparseMetadataBuilder
         return HcuFlashMLASparseMetadataBuilder
 
     @classmethod
@@ -327,6 +332,9 @@ class HcuFlashMLASparseBackend(FlashMLASparseBackend):
 
     @staticmethod
     def get_impl_cls() -> type[HcuFlashMLASparseImpl]:
+        if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+            from vllm_hcu.hisparse.upstream.flashmla_sparse import FlashMLASparseImpl
+            return FlashMLASparseImpl
         return HcuFlashMLASparseImpl
 
 

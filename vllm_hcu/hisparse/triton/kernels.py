@@ -196,7 +196,7 @@ def _device_resolve(a):
             raise ValueError('resolver tensors must share the hot-cache device')
         if isinstance(value,torch.Tensor) and name not in ('hot_cache','host_cache') and not value.is_contiguous():
             raise ValueError('Triton resolver requires contiguous index/output tensors')
-    if not 1 <= a['max_union_rows'] <= lru.shape[1] <= 32767:
+    if not 1 <= a['max_union_rows'] <= lru.shape[1] <= 32768:
         raise ValueError('invalid device hot-union geometry')
     def optional(name): return a[name] if a[name] is not None else idx
     def dim(name,i): return a[name].shape[i] if a[name] is not None else 0

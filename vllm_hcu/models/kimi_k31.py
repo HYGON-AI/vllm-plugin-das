@@ -259,7 +259,12 @@ class KimiK31Indexer(nn.Module):
                 f"{prefix}: the indexer requires the model-level "
                 "topk_indices_buffer shared across DSA layers"
             )
-        self.k_cache = DeepseekV32IndexerCache(
+        from vllm_hcu.hisparse.alignment import enabled as hisparse_alignment_enabled
+        cache_cls = DeepseekV32IndexerCache
+        if hisparse_alignment_enabled(get_current_vllm_config_or_none()):
+            from vllm_hcu.hisparse.upstream.dsa_cache import KimiK3IndexerCache
+            cache_cls = KimiK3IndexerCache
+        self.k_cache = cache_cls(
             head_dim=(
                 self.index_head_dim + self.index_head_dim // 128 * 4
                 if on_gfx938()

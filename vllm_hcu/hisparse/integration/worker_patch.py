@@ -115,6 +115,9 @@ class WorkerIntegration(WorkerEngineHooks):
         self._valid_host={}
         self._host_offset=0
         self._paged_host_views={}
+        self.gpu_to_cpu_bytes = 0
+        self.cpu_to_gpu_bytes = 0
+        self.reclaim_block_tables = {}
 
     def register_kv_caches(self, kv_caches):
         if not residency_enabled(): return
@@ -252,6 +255,44 @@ class WorkerIntegration(WorkerEngineHooks):
                 raise ValueError('one non-negative resident group per layer is required')
             self.layer_groups=dict(groups)
 
+    def bind_reclaim_tables(self, manager, group_indices):
+        """CPU protocol tables; live executors must publish InputBatch too."""
+        groups = tuple(group_indices)
+        layers = self.residency_layers or self.layer_groups
+        if set(layers.values()) != set(range(len(groups))):
+            raise ValueError('reclaim publisher requires every resident layer group')
+        for name in layers:
+            self.layers[name].bind()
+        native = manager.coordinator.single_type_managers
+        requests = set().union(*(set(native[g].req_to_blocks) for g in groups))
+        self.reclaim_block_tables = {
+            rid: list(zip(*(tuple(b.block_id for b in native[g].req_to_blocks[rid]) for g in groups)))
+            for rid in requests}
+
+    def publish_reclaim_page(self, rid, page, ids, host_block):
+        table = self.reclaim_block_tables[rid]
+        previous = table[page]
+        layers = self.residency_layers or self.layer_groups
+        for name, group in layers.items():
+            if group >= len(ids):
+                raise ValueError('reclaim publication omits a worker group')
+            slots = range(host_block * self.block_size, (host_block + 1) * self.block_size)
+            if ids[group] and any(slot not in self._valid_host[name] for slot in slots):
+                raise ValueError('reclaim publication requires initialized host bytes')
+        for name, group in layers.items():
+            mapping = self._row_maps[name]
+            slots = range(host_block * self.block_size, (host_block + 1) * self.block_size)
+            for row in [row for row, slot in mapping.items() if slot in slots]:
+                del mapping[row]
+            for row in range(previous[group] * self.block_size, (previous[group] + 1) * self.block_size):
+                mapping.pop(row, None)
+            if ids[group]:
+                mapping.update({ids[group] * self.block_size + i: host_block * self.block_size + i
+                                for i in range(self.block_size)})
+            self._publish(name)
+            self.contexts[name]['host_source'] = self.sources.get(name)
+        table[page] = tuple(ids)
+
     def start_load_kv(self,metadata):
         if not residency_enabled() or metadata is None:return
         snapshot=getattr(metadata,'runtime_state',None)
@@ -276,7 +317,10 @@ class WorkerIntegration(WorkerEngineHooks):
         for layer,name in enumerate(self.caches):
             if self.residency_layers is not None and name not in self.residency_layers: continue
             group=(self.residency_layers or self.layer_groups)[name]
-            if snapshot is None and pending and len(pending[0].resident_block_ids)>1:
+            if (snapshot is None and pending and len(pending[0].resident_block_ids)>1
+                    and self.residency_layers is None
+                    and len(self.caches) == len(pending[0].resident_block_ids)
+                    and set(self.layer_groups.values()) == {0}):
                 group=layer  # legacy one-layer-per-group fixture protocol
             mapping={}
             if snapshot is not None:
@@ -307,6 +351,7 @@ class WorkerIntegration(WorkerEngineHooks):
         backups=[];old_maps={n:dict(m) for n,m in self._row_maps.items()}
         old_valid={n:set(v) for n,v in self._valid_host.items()}
         copied=0
+        gpu_to_cpu_bytes = cpu_to_gpu_bytes = 0
         try:
             if snapshot is not None:self._row_maps={name:{} for name in self.caches}
             for name,(mapping,commands) in required.items():
@@ -323,7 +368,7 @@ class WorkerIntegration(WorkerEngineHooks):
                         desc.write(ids,host.index_select(0,slots))
                     else:
                         backups.append((host,slots,host.index_select(0,slots).clone()))
-                        self.request_rows(name,ids,host_row_ids=slots)
+                        self.request_rows(name,ids,host_row_ids=slots,refresh=True)
                     expected=host.index_select(0,slots)
                     if not torch.equal(desc.read(ids).view(torch.uint8),expected.view(torch.uint8)):
                         raise RuntimeError('transfer byte verification failed')
@@ -331,6 +376,11 @@ class WorkerIntegration(WorkerEngineHooks):
                     self._row_maps[name]={r:h for r,h in self._row_maps[name].items() if h not in slot_set or r in row_set}
                     self._row_maps[name].update(zip(ids.tolist(),slots.tolist()))
                     copied+=len(ids)
+                    nbytes = len(ids) * desc.width * desc.tensor.element_size()
+                    if t.restore:
+                        cpu_to_gpu_bytes += nbytes
+                    else:
+                        gpu_to_cpu_bytes += nbytes
                 self._publish(name)
         except Exception:
             for target,ids,values in reversed(backups):
@@ -344,6 +394,8 @@ class WorkerIntegration(WorkerEngineHooks):
         self._applied.update(t.transfer_id for t in pending)
         self._completed.update({t.transfer_id:1 for t in pending})
         self.copied_rows+=copied
+        self.gpu_to_cpu_bytes += gpu_to_cpu_bytes
+        self.cpu_to_gpu_bytes += cpu_to_gpu_bytes
         self.runtime_state=snapshot
         for name,context in self.contexts.items():
             context['host_source']=self.sources.get(name)
@@ -370,4 +422,12 @@ class WorkerIntegration(WorkerEngineHooks):
         self.contexts.clear();self._descriptors.clear()
         super().close()
         self.layers.clear();self._valid_host.clear();self._paged_host_views.clear();self._host_offset=0
+        self.reclaim_block_tables.clear()
         self.runtime_state=None
+
+    def runtime_stats(self):
+        stats = super().runtime_stats()
+        if residency_enabled():
+            stats.update(GPU_to_CPU_bytes=self.gpu_to_cpu_bytes,
+                         CPU_to_GPU_bytes=self.cpu_to_gpu_bytes)
+        return stats
