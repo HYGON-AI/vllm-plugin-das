@@ -9,17 +9,17 @@
     },
     "attn_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/attn_utils.py",
-      "plugin_sha256": "e993a8309c1a23dc82aa48937dd0e60680c7c4944693c64d229b7eef04f9f112",
-      "plugin_lines": 595,
+      "plugin_sha256": "5f20c8ce56991d2d24c17f1e9f3f055fc4a20e53493508979702aa76dc29bc42",
+      "plugin_lines": 596,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/worker/gpu/attn_utils.py",
       "sha256": "5ddb0d4cf01da023c2e300f0bcc80df316b888eb02a12b0ad884ed8cbaa456fa",
       "original_lines": 595,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "backend": {
       "plugin_file": "vllm_hcu/hisparse/upstream/backend.py",
-      "plugin_sha256": "a9818ab92e83b16415152571d5fd1842f3290dddc9bc265b2a7c35466e0dc75b",
-      "plugin_lines": 94,
+      "plugin_sha256": "e2f023b8b817797098edd879622f7ccee65e10c9a138956f7c4e137678ff4272",
+      "plugin_lines": 102,
       "local_adapter": "HCU mapped-host / HIP-CUDA DMA and IPC adapter"
     },
     "binding": {
@@ -60,9 +60,9 @@
     },
     "compat": {
       "plugin_file": "vllm_hcu/hisparse/upstream/compat.py",
-      "plugin_sha256": "e4499461f30fb0f726937abf4354452cd670507b642d05befca046d4a8f373ca",
-      "plugin_lines": 68,
-      "local_adapter": "Python 3.10 / deployed backend ABI and decode-width compatibility"
+      "plugin_sha256": "a7c788e5ce1a87a364b87a0308c9b1aa60a0cf6795c9a369d81cab1bc3a4268f",
+      "plugin_lines": 81,
+      "local_adapter": "Python 3.10 / deployed backend ABI and decode-width compatibility; wheel uniform decode query width"
     },
     "compressor_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/compressor_utils.py",
@@ -75,12 +75,12 @@
     },
     "conn_connector": {
       "plugin_file": "vllm_hcu/hisparse/upstream/conn_connector.py",
-      "plugin_sha256": "64c6f24c3a42fbaf756f38e5352a5cff5d8e74dbdf152a7d88b76b019cccac10",
-      "plugin_lines": 423,
+      "plugin_sha256": "974055171743af14c0af9623c61cc72121e35707b0a013c78f2a678478a3db42",
+      "plugin_lines": 424,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py",
       "sha256": "432029ce58a6a5993baea8da9f5ac216c6c3de3d6c53d85a4195bb3b1107289e",
       "original_lines": 423,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "conn_stats": {
       "plugin_file": "vllm_hcu/hisparse/upstream/conn_stats.py",
@@ -93,7 +93,7 @@
     },
     "conn_worker": {
       "plugin_file": "vllm_hcu/hisparse/upstream/conn_worker.py",
-      "plugin_sha256": "aa7a3807f572c53a079b07fe6c78b92bd3d2a55d9370df8d0da6eebbab77b580",
+      "plugin_sha256": "ac6a6dab3c7c87ec2182ebc13dbf0a3276ba38789399b24059e0a312f35b87e7",
       "plugin_lines": 1035,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py",
       "sha256": "307f0560be3c2fc52ae9acf6fd884db81ca37932f190326b9beff81451cf2918",
@@ -120,12 +120,12 @@
     },
     "dsa_cache": {
       "plugin_file": "vllm_hcu/hisparse/upstream/dsa_cache.py",
-      "plugin_sha256": "a0b8223fd670a0ad2d96b10529126918d8150a76445ba597e89ca2c0f0945875",
-      "plugin_lines": 248,
+      "plugin_sha256": "28a61c4d021351361f54d373b594b3e20628260484692d31d1e64154d9a8d382",
+      "plugin_lines": 263,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/models/kimi_k3/common/dsa_cache.py",
       "sha256": "cb3cc9c58aad67862523dddb10232b3dbf478085f63b34103be4a7b94420e5f6",
       "original_lines": 248,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; HF mapping configs and debug layer-count overrides"
     },
     "flashmla_compat": {
       "plugin_file": "vllm_hcu/hisparse/upstream/flashmla_compat.py",
@@ -135,12 +135,12 @@
     },
     "flashmla_sparse": {
       "plugin_file": "vllm_hcu/hisparse/upstream/flashmla_sparse.py",
-      "plugin_sha256": "9ea909f60ff4dd01d37649a04ce8513353935018e1494fc2533fe5430ba64181",
-      "plugin_lines": 1626,
+      "plugin_sha256": "141cb56e8aaa665e5b003fe3cbc02c74cfd4571d01d41236a9887f2e9da34fe0",
+      "plugin_lines": 1627,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/flashmla_sparse.py",
       "sha256": "3e780a99cb477f24c13584e62dc40f109f834d334dd1f9d50e172649072f2f9b",
       "original_lines": 1626,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False; deployed wheel packed-row / optional attention config ABI defaults"
     },
     "gc_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/gc_utils.py",
@@ -171,17 +171,17 @@
     },
     "index_group": {
       "plugin_file": "vllm_hcu/hisparse/upstream/index_group.py",
-      "plugin_sha256": "b2293e6ff5216110ffeaf3308c2f62a30bb2145ab4022efa01c8b7ff2ba5bb5a",
-      "plugin_lines": 391,
+      "plugin_sha256": "bcd51bd2445712d38c0b3900a427cb6b55710f7d5e1fa8d4d3254613b86e85bd",
+      "plugin_lines": 392,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/index_group.py",
       "sha256": "ebe5353525c6caf6a5f9a972f88bbee370d64b735d000de8b51f160fa1f6637a",
       "original_lines": 389,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "interface": {
       "plugin_file": "vllm_hcu/hisparse/upstream/interface.py",
-      "plugin_sha256": "bfbe57d2d1e304b794c75c25c254c34e4c73b9ea44a57b4e3f1bba071afdbe60",
-      "plugin_lines": 993,
+      "plugin_sha256": "d61958d99dd4681efeac6e20edc54258d1c722b58aa804463e842133456e195b",
+      "plugin_lines": 996,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/kv_cache_interface.py",
       "sha256": "dcfbb1f9f05af0ab3448bbee0ba70fd8a4918065c386abb27c9ed6a1e006e553",
       "original_lines": 990,
@@ -216,21 +216,21 @@
     },
     "kv_cache_planning": {
       "plugin_file": "vllm_hcu/hisparse/upstream/kv_cache_planning.py",
-      "plugin_sha256": "d49d97a641a263e917d8da702b388a3a52c1ec6a29e1eb96867df1e18d9cb7dc",
-      "plugin_lines": 1675,
+      "plugin_sha256": "065385cf7ac5b43ca06439d8328ebac0203bbc24973fae85da498255f81833db",
+      "plugin_lines": 1678,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_planning.py",
       "sha256": "afd4cfa427c28dcec2288bf401c8cec2f90f3b1a481bc3a9dde44fb038301e9a",
       "original_lines": 1675,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "kv_cache_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/kv_cache_utils.py",
-      "plugin_sha256": "c7211137c416c67a718620fe225551b6fb629d98eace414a101aa8286e644948",
-      "plugin_lines": 1335,
+      "plugin_sha256": "6afc7744a5d00e71cdda48e8beb9fe7131c42bda9f23f56b26a16ed91e599806",
+      "plugin_lines": 1336,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/core/kv_cache_utils.py",
       "sha256": "3d7bae355d15769bfbff3252eeed6922ae551d2c3d5e382fe1dd61426c5fe6ef",
       "original_lines": 1335,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "kv_coordinator": {
       "plugin_file": "vllm_hcu/hisparse/upstream/kv_coordinator.py",
@@ -252,12 +252,12 @@
     },
     "layout": {
       "plugin_file": "vllm_hcu/hisparse/upstream/layout.py",
-      "plugin_sha256": "6a505a5f07250afef61044d9ffed8ec75853724c9e19792943d65a59e1885da8",
-      "plugin_lines": 638,
+      "plugin_sha256": "ec11d515a40ea5c32a7e24a9aa5e707797c57b766d1a2d653dea6de2a9db80e0",
+      "plugin_lines": 639,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/layout.py",
       "sha256": "1d1766351a7ebd9426e241b580307cf01600bff7810f763b81ae296268242326",
       "original_lines": 638,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "metadata": {
       "plugin_file": "vllm_hcu/hisparse/upstream/metadata.py",
@@ -267,12 +267,12 @@
     },
     "runtime": {
       "plugin_file": "vllm_hcu/hisparse/upstream/runtime.py",
-      "plugin_sha256": "4032d2fc60f0b8bb02110adb19e87019722b35b50e2e80983acc6b4bad08d450",
-      "plugin_lines": 1377,
+      "plugin_sha256": "976c091c10e1b947f29edba8f6ee2e93452187b1801165d506860a0e049d4c1b",
+      "plugin_lines": 1393,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/hisparse/runtime.py",
       "sha256": "ec9b56aa8733b69c17dc83f4fd9a0f6547eff74cf554d9d1bb84a90fef798945",
       "original_lines": 1373,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     },
     "scheduler_policy": {
       "plugin_file": "vllm_hcu/hisparse/upstream/scheduler_policy.py",
@@ -322,21 +322,21 @@
     },
     "sparse_mla_attention": {
       "plugin_file": "vllm_hcu/hisparse/upstream/sparse_mla_attention.py",
-      "plugin_sha256": "2bbfb0f8f8c4d5d34fb0bbd7a07ba43483a7f0a372b41a56e49f2608b37b0323",
-      "plugin_lines": 1554,
+      "plugin_sha256": "55a1e8c0a537631e243f5f9b831efe38db431c1307cb00bbe1ce3fa029849c27",
+      "plugin_lines": 1560,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/model_executor/layers/attention/sparse_mla_attention.py",
       "sha256": "2032bc7470d005d71fd701b314ca13f6d95be61cbb74c12038987f24a9152462",
       "original_lines": 1554,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False; deployed wheel packed-row / optional attention config ABI defaults"
     },
     "sparse_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/sparse_utils.py",
-      "plugin_sha256": "0ccc3b1ab8c15d00d41552c11bfa9df41e0dbfef107c1e9231bef29cd4f73473",
-      "plugin_lines": 905,
+      "plugin_sha256": "ddb1f815825790d0f45325ed1956c2291bcc6a2720e2eff79c1c0540b5d921aa",
+      "plugin_lines": 906,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/sparse_utils.py",
       "sha256": "9d2d353e5b88f59cdc03023efad3a966bfedde5c854a84deeae6b361617f4bf2",
       "original_lines": 905,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False; deployed wheel packed-row / optional attention config ABI defaults"
     },
     "token_buffer": {
       "plugin_file": "vllm_hcu/hisparse/upstream/token_buffer.py",
@@ -358,12 +358,18 @@
     },
     "worker_utils": {
       "plugin_file": "vllm_hcu/hisparse/upstream/worker_utils.py",
-      "plugin_sha256": "7ddf225e4df5c2bdd4bec0ff9398dbf7efea1ed2e8499025da3fc134557039ec",
+      "plugin_sha256": "edc6fb0d58da35ef193e71abc52d64b5d731bd14b8c7cbd0c303c6631f0588af",
       "plugin_lines": 1147,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/worker/utils.py",
       "sha256": "602b7e308f6dff3591ed8218e9e30edc4d1a04887624443f01b7759513e9b469",
       "original_lines": 1143,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
     }
+  },
+  "audit_native_reference": {
+    "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/csrc/hisparse_kernels.cu",
+    "sha256": "5cbdf8466de94d35d8ccbdf7fd183f15c637e560de8c2b2778d52a9a5e6a9dc2",
+    "lines": 1461,
+    "usage": "Read-only CPU audit of native operator contracts; no device compilation or execution"
   }
 }

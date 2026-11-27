@@ -10,6 +10,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.compat import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from .compat import max_decode_query_len
@@ -352,7 +353,7 @@ class SparseMLAIndexGroupBuilder:
             group_cls = (
                 HiSparseMLAIndexGroup
                 if vllm_config is not None
-                and vllm_config.attention_config.hisparse_config is not None
+                and get_hisparse_config(vllm_config) is not None
                 else SparseMLAIndexGroup
             )
             workspace_rows = self.max_decode_rows

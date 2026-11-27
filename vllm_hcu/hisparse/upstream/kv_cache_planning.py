@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
+from vllm_hcu.hisparse.alignment import get_hisparse_config, get_num_reprefillable_tokens
 from vllm_hcu.hisparse.upstream.builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
@@ -68,7 +69,7 @@ def _more_kv_cache_memory_hint(
     """How the user can make room for the KV cache, for error messages.
     after_warmup: the KV cache was sized after CUDA graph capture and warmup."""
     cache_config = vllm_config.cache_config
-    if cache_config.enable_extensible_kv_cache:
+    if getattr(cache_config, 'enable_extensible_kv_cache', False):
         used_by = "the model and its activations"
         graphs_hint = ""
         if after_warmup:
@@ -191,7 +192,7 @@ def _pool_bytes_per_block_from_builder(
     """
     if not kv_cache_groups:
         return 0
-    if vllm_config.attention_config.hisparse_config is not None:
+    if get_hisparse_config(vllm_config) is not None:
         return _pool_bytes_per_block(vllm_config, kv_cache_groups)
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
@@ -530,7 +531,7 @@ def get_kv_cache_config_from_groups(
             ),
         )
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if get_hisparse_config(vllm_config) is not None:
         host_budget = get_hisparse_host_pool_bytes(vllm_config)
         return get_hisparse_kv_cache_config(
             vllm_config, kv_cache_groups, num_blocks, host_budget
@@ -1104,7 +1105,7 @@ def _estimate_max_model_len_from_groups(
     """
     original_max = vllm_config.model_config.max_model_len
     hisparse_enabled = (
-        vllm_config.attention_config.hisparse_config is not None
+        get_hisparse_config(vllm_config) is not None
         and bool(kv_cache_groups)
     )
 
@@ -1205,13 +1206,13 @@ def _auto_fit_max_model_len(
     kv_cache_memory = (
         f"{format_gib(limiting_worker_mem)} GiB {_kv_cache_device_name(vllm_config)}"
     )
-    if vllm_config.attention_config.hisparse_config is not None:
+    if get_hisparse_config(vllm_config) is not None:
         host_pool_gib = format_gib(get_hisparse_host_pool_bytes(vllm_config))
         kv_cache_memory += f" + {host_pool_gib} GiB host"
 
     # Under the extensible KV cache the length is fitted again once CUDA graphs
     # and warmup have taken their memory; say so, and log the final length then.
-    tentative = vllm_config.cache_config.enable_extensible_kv_cache and not after_warmup
+    tentative = getattr(vllm_config.cache_config, 'enable_extensible_kv_cache', False) and not after_warmup
     tentative_note = (
         "; the final length is set after CUDA graph capture and warmup"
         if tentative
@@ -1528,12 +1529,14 @@ def get_global_kv_cache_groups(
             else:
                 assert merged_layer_configs[layer_name] == layer_config, (
                     "The KV cache configs for the same layer are different "
-                    "across workers. This is not supported yet."
+                    "across workers. This is not supported yet. "
+                    f"layer={layer_name!r}; first={merged_layer_configs[layer_name]!r}; "
+                    f"other={layer_config!r}"
                 )
 
     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
     # tag every sliding window with how many extra tokens to retain in the window.
-    extra_retained_tokens = vllm_config.num_reprefillable_tokens
+    extra_retained_tokens = get_num_reprefillable_tokens(vllm_config)
     for layer_name, layer_config in merged_layer_configs.items():
         config = layer_config.manager_config
         if isinstance(config.params, SlidingWindowManager.Params):
@@ -1578,7 +1581,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         """
         if (
             not getattr(vllm_config.model_config, 'supports_kv_cache_grouping', False)
-            or vllm_config.attention_config.hisparse_config is not None
+            or get_hisparse_config(vllm_config) is not None
         ):
             return get_kv_cache_groups(vllm_config, layer_configs)
         model_cls, _ = vllm_config.model_config.registry.resolve_model_cls(

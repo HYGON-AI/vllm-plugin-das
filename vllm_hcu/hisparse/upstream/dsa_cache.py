@@ -3,6 +3,7 @@
 """Kimi-K3.1 DSA indexer cache, shared by the NVIDIA and ROCm stacks."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from typing_extensions import Self
 
@@ -35,6 +36,10 @@ from vllm_hcu.hisparse.upstream.interface import (
 from vllm_hcu.hisparse.upstream.kv_cache_layout import KVCacheLayout
 
 
+def _config_field(config, name, default=None):
+    return config.get(name, default) if isinstance(config, Mapping) else getattr(config, name, default)
+
+
 def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """FP8 (132 B/token) indexer keys by default (`indexer_kv_dtype='auto'`);
     MXFP4 (68 B/token) only when requested with `--attention-config
@@ -46,8 +51,8 @@ def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
     dsa_config = getattr(text_config, "dsa_config", None)
     if dsa_config is not None and not (
-        getattr(dsa_config, "index_k_norm_type", "rmsnorm") == "layernorm"
-        and getattr(dsa_config, "index_rope_dim", 0) == 0
+        _config_field(dsa_config, "index_k_norm_type", "rmsnorm") == "layernorm"
+        and _config_field(dsa_config, "index_rope_dim", 0) == 0
     ):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' needs the fused Kimi K3 DSA key insert "
@@ -228,12 +233,22 @@ def packed_dsa_block_size(
     linear_attn_config = getattr(text_config, "linear_attn_config", None)
     if dsa_config is None or linear_attn_config is None:
         return None
-    num_dsa = len(linear_attn_config["full_attn_layers"])
-    num_states = len(linear_attn_config["kda_layers"])
+    dsa_layers = _config_field(linear_attn_config, "full_attn_layers")
+    state_layers = _config_field(linear_attn_config, "kda_layers")
+    # HF debug overrides reduce num_hidden_layers but retain the checkpoint's
+    # full, one-based layer lists. Size the row for layers actually loaded.
+    max_layers = getattr(text_config, 'num_hidden_layers', None)
+    if max_layers is not None:
+        dsa_layers = [idx for idx in dsa_layers if 1 <= idx <= max_layers]
+        state_layers = [idx for idx in state_layers if 1 <= idx <= max_layers]
+    num_dsa = len(dsa_layers)
+    num_states = len(state_layers)
+    if not num_dsa or not num_states:
+        return None
     states_per_row = cdiv(num_states, cdiv(num_states, num_dsa))
     # The indexer keeps fp8 values plus one fp32 scale per token, or MXFP4.
     index_bytes = indexer_cache_entry_bytes(
-        dsa_config.index_head_dim, kimi_k3_indexer_uses_fp4(vllm_config)
+        _config_field(dsa_config, 'index_head_dim'), kimi_k3_indexer_uses_fp4(vllm_config)
     )
     row_bytes_per_token = num_dsa * (
         mla_bytes_per_token + index_bytes

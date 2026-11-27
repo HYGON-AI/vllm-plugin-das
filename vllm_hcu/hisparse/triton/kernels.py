@@ -89,10 +89,11 @@ if triton is not None:
             if first==0 or previous!=req:
                 end=first+1
                 if HAS_REQ:
-                    while end<valid_n:
+                    same_request=tl.full((),True,tl.int1)
+                    while (end<valid_n)&same_request:
                         next_req=tl.load(REQ+end)
-                        if next_req!=req: break
-                        end+=1
+                        same_request=next_req==req
+                        end+=same_request.to(tl.int32)
                 pos=tl.arange(0,BLOCK)
                 order=tl.load(LRU+state*SLOTS+pos,mask=pos<SLOTS,other=0).to(tl.int32)
                 tl.device_assert(tl.sum(((order<0)|(order>=SLOTS))&(pos<SLOTS),0)==0,'corrupt hot LRU')
@@ -122,6 +123,7 @@ if triton is not None:
                                 tl.device_assert(chosen<SLOTS,'host union exceeds hot capacity')
                                 slot=tl.sum(tl.where(pos==chosen,order,0),0)
                                 block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
+                                tl.device_assert(block>0,'NULL hot block on residency miss')
                                 physical=block*BS+slot%BS
                                 if HAS_SWAPS:
                                     tl.store(SH+first*K+misses,g)
@@ -134,6 +136,7 @@ if triton is not None:
                             else:
                                 slot=tl.sum(tl.where(pos==match,order,0),0)
                                 block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
+                                tl.device_assert(block>0,'NULL hot block on residency hit')
                                 physical=block*BS+slot%BS
                                 hits+=1
                         tl.store(OUT+q*K+col,physical)
@@ -166,6 +169,11 @@ def _device_gather(a, compact):
     source=a['miss_global_indices'] if compact else a['global_indices']
     dest=a['miss_hot_indices'] if compact else a['hot_indices']
     counts=a.get('miss_counts'); mask=a.get('miss_mask')
+    # The kernel uses flat plan pointers. Accepting strided plan views would
+    # silently select different rows from the torch reference.
+    if any(value is not None and not value.is_contiguous()
+           for value in (source, dest, counts, mask)):
+        raise ValueError('Triton gather requires contiguous plan tensors')
     if host.device.type=='cpu':
         # Stage selected rows, not the full host pool. CPU indices require a
         # synchronization on device; no asynchronous performance claim is made.

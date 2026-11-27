@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
 )
 from .metadata import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -152,7 +153,7 @@ def get_kv_cache_layer_configs(
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
-    if vllm_config.attention_config.hisparse_config is not None:
+    if get_hisparse_config(vllm_config) is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
 
@@ -408,7 +409,7 @@ def init_kv_cache(
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
-        if vllm_config.attention_config.hisparse_config is not None:
+        if get_hisparse_config(vllm_config) is not None:
             assert block_tables is not None
             kv_caches = init_hisparse_kv_cache(
                 kv_cache_config,

@@ -8,6 +8,7 @@ from .compat import hisparse_host_pool_gib
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -85,7 +86,7 @@ def get_hisparse_kv_cache_groups(
     `layer_configs` (see `resolve_hisparse_specs`) are laid out again
     from the attention specs they belong to."""
     attention_config = getattr(vllm_config, "attention_config", None)
-    if attention_config is None or attention_config.hisparse_config is None:
+    if attention_config is None or get_hisparse_config(vllm_config) is None:
         return None
 
     sparse_layers = get_hisparse_source_layers(layer_configs)

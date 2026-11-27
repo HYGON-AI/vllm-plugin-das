@@ -1,5 +1,13 @@
 # HiSparse → HCU 迁移说明（夜间任务 3 第一版）
 
+## 2026-11-26 自审更正
+
+[CODE_AUDIT_AFTER_ALIGNMENT.md](../../docs/CODE_AUDIT_AFTER_ALIGNMENT.md) 记录了未修的
+Critical C01（resident KV writer 未接线）与 High H06（部分 DMA 失败缺 fence/descriptor 协议）。
+后文“已实现/已对齐”仅可作为历史移植清单；不能据此推论生产闭环正确或可起服。
+七项明确局部缺陷已加 CPU 回归修复，设备结论仍为 **GPU 未验证**。
+
+
 ## 2026-11-26 当前入口：上游 PR #67262 对齐
 
 当前实现和限制见 [HISPARSE_ALIGNMENT.md](../../docs/HISPARSE_ALIGNMENT.md)。

@@ -11,6 +11,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.jit_warmup import (
     kernel_launcher,
     zip_inputs,
@@ -303,7 +304,7 @@ class ConvertReqIndexToGlobalIndexKernel(
         )
         max_num_blocks_per_req = get_block_table_width(max_num_blocks, block_size)
         hisparse_combos: list[dict[str, Any]] = []
-        if vllm_config.attention_config.hisparse_config is not None:
+        if get_hisparse_config(vllm_config) is not None:
             hisparse_combos.extend(
                 dict(
                     HAS_PREFILL_WORKSPACE=False,
@@ -389,7 +390,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        if dcp_size > 1 and vllm_config.attention_config.sparse_mla_shard_q:
+        if dcp_size > 1 and getattr(vllm_config.attention_config, 'sparse_mla_shard_q', False):
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
             # DCP ShardQ steps remap onto the gathered context's pages, without

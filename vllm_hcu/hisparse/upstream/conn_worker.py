@@ -540,9 +540,6 @@ class HiSparseConnectorWorker:
     ) -> None:
         if not host_block_copies:
             return
-        self._completed_host_copy_dst_ids.extend(
-            copy.dst_block_id for copy in host_block_copies
-        )
         if self.is_host_writer:
             previous_host_write_event.synchronize()
             copy_kv_cache_blocks_inplace(
@@ -552,6 +549,9 @@ class HiSparseConnectorWorker:
             )
         if self.shared_host_region is not None:
             get_tp_group().barrier()
+        self._completed_host_copy_dst_ids.extend(
+            copy.dst_block_id for copy in host_block_copies
+        )
 
     def invalidate_blocks(
         self, block_ids: list[int], request_state_indices: torch.Tensor

@@ -15,6 +15,14 @@ PR 原文保存在 `docs/reference/hisparse_pr67262.patch`；逐文件来源和�
 不表示设备精度、性能、编译或起服已验证。四个 Triton 算子和设备适配均为
 **UNTESTED ON DEVICE**。本次没有设备探测、起服务、bench 或 wheel 源码修改。
 
+## 自审更正（优先于下表原移植声明）
+
+审计见 [CODE_AUDIT_AFTER_ALIGNMENT.md](CODE_AUDIT_AFTER_ALIGNMENT.md)。发现 C01：
+MLA KV writer 仍接 host source，没有调用 resident write_target/finish_kv_update；
+H06：真实 worker 的部分 DMA 失败缺少 fence/descriptor 保留协议。两项未修。
+它们是已从代码和 CPU spy 证实的软件缺口，不能只归入“GPU 未验证”。
+七项局部缺陷已修，但不能称生产数据流已完整对齐。原 818 个绿测没有覆盖这些链路。
+
 ## 组件对照
 
 上游路径以固定 SHA 的 vLLM 仓库为根。插件路径以本仓库为根。
@@ -26,18 +34,18 @@ SGLang 路径以
 | 组件 | 官方 vLLM file:line | 插件 file:line | SGLang 参考 file:line | 状态 |
 |---|---|---|---|---|
 | resolve_residency：投机步骤 union、去重、hit 保护、LRU、物理行 | `vllm/v1/hisparse/runtime.py:929` 调用 cache op | `vllm_hcu/hisparse/triton/reference.py:75`、`vllm_hcu/hisparse/triton/kernels.py:66`、`vllm_hcu/hisparse/ops.py:53`（均位于 hisparse 下） | `hisparse.cuh:335`、`:485`、`:673`；`hisparse_spec.cuh:414` | 近似：参考语义已测；Triton 为确定性实现，未移植 CUDA warp/hash 优化 |
-| invalidate_written_slots：writer→state 行映射 | `vllm/v1/hisparse/runtime.py:1075` | `vllm_hcu/hisparse/triton/reference.py:58`、`vllm_hcu/hisparse/triton/kernels.py:38`、`vllm_hcu/hisparse/ops.py:84` | `staged_write_back.cuh:65` 是写回参考；没有同 ABI 的 invalidator | 已对齐语义；fallback 使用受所有权保护的 tensor table |
-| gather_plan / gather_compact：仅复制 miss、字节保持 | `vllm/v1/hisparse/runtime.py:960` | `vllm_hcu/hisparse/triton/reference.py:44`、`:49`；`vllm_hcu/hisparse/triton/kernels.py:25` | `hisparse.cuh:178`、`:888`；`hisparse_spec.cuh:417` | 已对齐参考语义；设备代码未验证 |
-| 三个实际 manager / host prefix cache / resident + hot 工作集 | `vllm/v1/core/single_type_kv_cache_manager.py:2828`、`:3045`、`:3171` | `vllm_hcu/hisparse/upstream/single_type_kv_cache_manager.py:2828`、`:3045`、`:3171`；`vllm_hcu/hisparse/alignment.py:262` | 无对应归档 | 已对齐：使用真实 block pool；不再以旧 hot-page sentinel 代替 |
-| allocator / KV manager / 多 group | `vllm/v1/core/kv_cache_manager.py:132`、`kv_cache_coordinator.py:85` | `vllm_hcu/hisparse/upstream/kv_manager.py:132`、`vllm_hcu/hisparse/upstream/kv_coordinator.py:85`；`vllm_hcu/hisparse/wheel_manager.py:6` | 无对应归档 | 已对齐策略；旧 scheduler 额外方法由适配层提供 |
-| scheduler residency / transfer ACK / preemption | `vllm/v1/hisparse/coordinator.py:92`、`:1047` | `vllm_hcu/hisparse/upstream/coordinator.py:92`、`:1047` | `staged_write_back.cuh:271` 仅搬运侧参考 | 已对齐：全部 worker ACK 后才 clean；hot 分配后才可复用 |
+| invalidate_written_slots：writer→state 行映射 | `vllm/v1/hisparse/runtime.py:1075` | `vllm_hcu/hisparse/triton/reference.py:58`、`vllm_hcu/hisparse/triton/kernels.py:38`、`vllm_hcu/hisparse/ops.py:84` | `staged_write_back.cuh:65` 是写回参考；没有同 ABI 的 invalidator | 局部 tag 语义一致；fallback 使用受所有权保护的 tensor table；写尾闭环受 C01 阻断 |
+| gather_plan / gather_compact：仅复制 miss、字节保持 | `vllm/v1/hisparse/runtime.py:960` | `vllm_hcu/hisparse/triton/reference.py:44`、`:49`；`vllm_hcu/hisparse/triton/kernels.py:25` | `hisparse.cuh:178`、`:888`；`hisparse_spec.cuh:417` | 参考复制语义已测；dtype/连续性支持域不同，见审计 M02/M04；设备未验证 |
+| 三个实际 manager / host prefix cache / resident + hot 工作集 | `vllm/v1/core/single_type_kv_cache_manager.py:2828`、`:3045`、`:3171` | `vllm_hcu/hisparse/upstream/single_type_kv_cache_manager.py:2828`、`:3045`、`:3171`；`vllm_hcu/hisparse/alignment.py:262` | 无对应归档 | 局部 allocator 策略已测；实际 writer 仍有 C01，不能称完整 wheel 生命周期已对齐 |
+| allocator / KV manager / 多 group | `vllm/v1/core/kv_cache_manager.py:132`、`kv_cache_coordinator.py:85` | `vllm_hcu/hisparse/upstream/kv_manager.py:132`、`vllm_hcu/hisparse/upstream/kv_coordinator.py:85`；`vllm_hcu/hisparse/wheel_manager.py:6` | 无对应归档 | 局部策略已测；首次 consumer/metadata 缺陷 H01/H02 已修；C01 仍阻断闭环 |
+| scheduler residency / transfer ACK / preemption | `vllm/v1/hisparse/coordinator.py:92`、`:1047` | `vllm_hcu/hisparse/upstream/coordinator.py:92`、`:1047` | `staged_write_back.cuh:271` 仅搬运侧参考 | 局部协议已测：全部 ACK 后才 clean，hot 分配后复用；真实 KV 内容受 C01 限制 |
 | host-resident group 规划和 max_model_len 准入 | `vllm/v1/hisparse/layout.py:80`、`:449`；`vllm/v1/core/kv_cache_planning.py:1338` | `vllm_hcu/hisparse/upstream/layout.py:80`、`:449`；`vllm_hcu/hisparse/upstream/kv_cache_planning.py:1338`；`vllm_hcu/hisparse/alignment.py:203` | 无对应归档 | 已对齐：host/device 独立预算；联合 resident/hot 峰值；保留 null 和 COW 预算 |
-| 真实服务 factory / worker streams、events、地址型 DMA | `vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py:194`、`:426`、`:972` | `vllm_hcu/hisparse/executor.py:44`、`:70`；`upstream/conn_worker.py:194`、`:426`、`:972`；`upstream/backend.py:57` | `hicache.cuh:181`、`staged_write_back.cuh:271` | 已对齐生命周期；HCU DMA ABI 未验证。factory 绑定上游 coordinator，传输由真实 worker 执行 |
-| cache views / block tables / runtime binding | `vllm/v1/hisparse/binding.py:55`、`:227` | `vllm_hcu/hisparse/upstream/binding.py:54`、`:226`；`vllm_hcu/hisparse/alignment.py:346` | `relayout.cuh:20`、`:106` 仅布局搬运参考 | 已对齐布局策略；旧 wheel 类型判定通过 native spec 适配 |
-| physical top-k / index group / late top-k | `vllm/v1/attention/backends/mla/index_group.py:165`；`vllm/v1/hisparse/runtime.py:1281` | `vllm_hcu/hisparse/upstream/index_group.py:165`；`vllm_hcu/hisparse/upstream/runtime.py:1285`；`vllm_hcu/hisparse/alignment.py:512` | `hisparse.cuh:888`、`hisparse_spec.cuh:903` | 已对齐：leader 生成物理索引，followers 复用计划；计算流等待 event；不使用旧 gather 近似路径 |
-| Kimi DSA self-addressed cache / packed KDA+DSA | `vllm/models/kimi_k3/common/dsa_cache.py:73`、`:169`、`:210` | `vllm_hcu/hisparse/upstream/dsa_cache.py:73`、`:169`、`:210`；`vllm_hcu/hisparse/alignment.py:84`；`vllm_hcu/models/kimi_k31.py:265` | 无模型侧对应归档 | 已对齐（移植接线）；新旧模型/metadata ABI 的设备兼容性未验证 |
-| chunked prefill、host/resident 混合预填充 | `vllm/v1/hisparse/runtime.py:458`；`index_group.py:295` | `vllm_hcu/hisparse/upstream/runtime.py:459`；`index_group.py:300`；`vllm_hcu/hisparse/upstream/scheduler_policy.py:8` | `hisparse_spec.cuh:414` 仅投机 union 参考 | 近似：规划一致；旧 FP8 upconvert ABI 前多一次 staging |
-| DP/TP/EP、跨 rank 完成归并 | `connector.py:71` worker metadata aggregate；`vllm_hcu/hisparse/upstream/runtime.py:246` host pool | `vllm_hcu/hisparse/upstream/conn_connector.py:71`；`vllm_hcu/hisparse/upstream/runtime.py:247` | 无 Python 协调侧对应归档 | 已对齐 ACK 归并；每 DP replica / TP rank 私有 host pool；多进程设备行为未验证 |
+| 真实服务 factory / worker streams、events、地址型 DMA | `vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py:194`、`:426`、`:972` | `vllm_hcu/hisparse/executor.py:44`、`:70`；`upstream/conn_worker.py:194`、`:426`、`:972`；`upstream/backend.py:57` | `hicache.cuh:181`、`staged_write_back.cuh:271` | 正常 worker 路径有 stream/event；异常协议 H06 未修，helper 测试不证明其清理。factory 绑定上游 coordinator，传输由真实 worker 执行 |
+| cache views / block tables / runtime binding | `vllm/v1/hisparse/binding.py:55`、`:227` | `vllm_hcu/hisparse/upstream/binding.py:54`、`:226`；`vllm_hcu/hisparse/alignment.py:346` | `relayout.cuh:20`、`:106` 仅布局搬运参考 | 部分接线：views/tables 有绑定，但 resident writer 缺失 C01 |
+| physical top-k / index group / late top-k | `vllm/v1/attention/backends/mla/index_group.py:165`；`vllm/v1/hisparse/runtime.py:1281` | `vllm_hcu/hisparse/upstream/index_group.py:165`；`vllm_hcu/hisparse/upstream/runtime.py:1285`；`vllm_hcu/hisparse/alignment.py:512` | `hisparse.cuh:888`、`hisparse_spec.cuh:903` | Python 共享缓冲/event 协议已测，转换在该测试中为 stub；端到端受 C01 阻断；旧 gather 互斥有效 |
+| Kimi DSA self-addressed cache / packed KDA+DSA | `vllm/models/kimi_k3/common/dsa_cache.py:73`、`:169`、`:210` | `vllm_hcu/hisparse/upstream/dsa_cache.py:73`、`:169`、`:210`；`vllm_hcu/hisparse/alignment.py:84`；`vllm_hcu/models/kimi_k31.py:265` | 无模型侧对应归档 | 已移植/局部测试；H02/H04 修复，整体模型仍有 C01 |
+| chunked prefill、host/resident 混合预填充 | `vllm/v1/hisparse/runtime.py:458`；`index_group.py:295` | `vllm_hcu/hisparse/upstream/runtime.py:459`；`index_group.py:300`；`vllm_hcu/hisparse/upstream/scheduler_policy.py:8` | `hisparse_spec.cuh:414` 仅投机 union 参考 | 近似且未闭环：旧 FP8 upconvert 前多一次 staging，C01 未修 |
+| DP/TP/EP、跨 rank 完成归并 | `connector.py:71` worker metadata aggregate；`vllm/v1/hisparse/runtime.py:246` host pool | `vllm_hcu/hisparse/upstream/conn_connector.py:71`；`vllm_hcu/hisparse/upstream/runtime.py:247` | 无 Python 协调侧对应归档 | 只有 aggregate 代码与局部测试；依赖 exactly-once 交付，多进程未验证 |
 
 ## 启用与调度约束
 
@@ -83,7 +91,7 @@ context KV 投影不加入该 lookahead。chunk stop 使用上游 reusable-prefi
 5. 使用上游支持的每 rank 私有 host 模式；共享 host pool/IPC 事件接口有代码，
    该 backend 不启用跨进程共享 host pool。其他 connector 共存及 PCP/DCP 未支持。
 6. 上游公共模块中的原有 TODO 保留；本次没有用 TODO 或 SynchronousReclaimRuntime
-   代替服务执行。旧实验路径保留但 alignment 模式绕开其准入/gather/CPU executor。
+   代替服务执行；但这不等于 native writer 接线已完成，见 C01。旧实验路径保留但 alignment 模式绕开其准入/gather/CPU executor。
 7. **GPU 未验证**：gfx938 Triton 编译、FP8 656B 行、真实 batch/kernel 参数、graph
    replay、allocator 压力、长上下文 greedy 一致性、DSpark、DP/EP 都没有设备结论。
    这些是验证 blocker；不能据 CPU 测试宣称已可起服或 Y>X 的容量验收通过。

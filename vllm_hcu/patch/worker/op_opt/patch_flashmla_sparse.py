@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 from types import ModuleType
 
 from ._common import (
@@ -90,7 +91,9 @@ def apply_to_module(module: ModuleType) -> bool:
     require_exact_signature(
         fp8, TARGETS[1],
         positional=("self", "q", "kv_c_and_k_pe_cache", "topk_indices", "kernel_metadata"),
+        optional_positional={"topk_length": None},
     )
+    fp8_has_topk_length = "topk_length" in inspect.signature(fp8).parameters
     bf16 = require_callable(impl_cls, "_bf16_flash_mla_kernel", TARGETS[2])
     require_exact_signature(
         bf16, TARGETS[2],
@@ -103,7 +106,9 @@ def apply_to_module(module: ModuleType) -> bool:
             "actual_num_heads",
         ),
         defaults={"topk_length": None, "actual_num_heads": None},
+        optional_positional={"out": None},
     )
+    bf16_has_out = "out" in inspect.signature(bf16).parameters
     build_fp8_separate_prefill_decode = require_callable(
         builder_cls, "_build_fp8_separate_prefill_decode", TARGETS[3]
     )
@@ -249,9 +254,21 @@ def apply_to_module(module: ModuleType) -> bool:
         return result
 
     @functools.wraps(fp8)
-    def hcu_fp8(self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata):
+    def hcu_fp8(
+        self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata,
+        topk_length=None,
+    ):
+        # Keep the wheel's five-argument call intact; the aligned ABI also
+        # carries a per-call top-k bound, including on the non-ROCm path.
+        options = (
+            {"topk_length": topk_length}
+            if fp8_has_topk_length or topk_length is not None else {}
+        )
         if not flash.current_platform.is_rocm():
-            return fp8(self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata)
+            return fp8(
+                self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata,
+                **options,
+            )
         # K3.1 at TP4 leaves 96/4=24 q heads per rank, but the FP8 sparse
         # decode kernel only accepts h_q in {64, 128}.  Upstream
         # _fp8_flash_mla_kernel zero-pads q for this reason; restore that
@@ -277,10 +294,16 @@ def apply_to_module(module: ModuleType) -> bool:
             block_table=kernel_metadata.dummy_block_table,
             head_dim_v=512,
             cache_seqlens=kernel_metadata.cache_lens,
-            tile_scheduler_metadata=kernel_metadata.scheduler_metadata,
+            # As in the aligned method, a changed top-k bound needs its own
+            # scheduler rather than the metadata shared by unbounded calls.
+            tile_scheduler_metadata=(
+                kernel_metadata.scheduler_metadata if topk_length is None
+                else flash.get_mla_metadata()[0]
+            ),
             is_fp8_kvcache=True,
             indices=topk_indices,
             softmax_scale=self.softmax_scale,
+            **options,
         )
         if out is not None:
             out = out[..., :actual_num_heads, :]
@@ -296,8 +319,10 @@ def apply_to_module(module: ModuleType) -> bool:
         topk_indices,
         topk_length=None,
         actual_num_heads=None,
+        out=None,
     ):
         if not flash.current_platform.is_rocm():
+            options = {"out": out} if bf16_has_out or out is not None else {}
             return bf16(
                 self,
                 q,
@@ -305,6 +330,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 topk_indices,
                 topk_length,
                 actual_num_heads,
+                **options,
             )
         if actual_num_heads is None:
             actual_num_heads = q.shape[1]
@@ -318,6 +344,20 @@ def apply_to_module(module: ModuleType) -> bool:
             self.softmax_scale,
             topk_length=topk_length,
         )
+        # The deployed HCU operator returns an allocated tensor. Honor the
+        # aligned caller's output buffer, as its flashmla_compat adapter does.
+        if out is not None:
+            target = out[:output.shape[0], :output.shape[1], :output.shape[2]]
+            if (
+                target.shape != output.shape or target.dtype != output.dtype
+                or target.device != output.device
+            ):
+                raise ValueError(
+                    "HiSparse sparse-prefill output buffer geometry differs "
+                    "from the kernel output"
+                )
+            target.copy_(output)
+            output = target
         return output[:, :actual_num_heads, :], lse[:, :actual_num_heads]
 
     for function in (hcu_builder_init, hcu_build, hcu_fp8, hcu_bf16):

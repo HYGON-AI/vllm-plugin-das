@@ -207,6 +207,9 @@ class KVCacheSpec:
         alignment = self.block_stride_alignment
         if isinstance(alignment, int) and alignment <= 0:
             raise ValueError("block_stride_alignment must be positive")
+        from .compat import MultipleOf, ValueMultipleOf
+        if isinstance(alignment, MultipleOf) and not isinstance(alignment, ValueMultipleOf):
+            object.__setattr__(self, 'block_stride_alignment', ValueMultipleOf(alignment.base))
 
     def get_block_stride_alignment(self) -> int:
         """Bytes the stride between physical blocks must be a multiple of."""

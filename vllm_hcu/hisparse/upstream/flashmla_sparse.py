@@ -13,6 +13,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.sparse_mla_attention import (
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
@@ -380,7 +381,7 @@ def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     #   Example: DeepSeek-V3.2 with max_model_len=163840 and the default factor ->
     #            5 * 163840 * 576 * 2 = ~900 MB
     # This fits nicely below the typical MoE workspace size of >2GB so this is "free"
-    factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
+    factor = getattr(vllm_config.attention_config, 'sparse_mla_prefill_workspace_factor', 5)
     assert factor is not None
     return vllm_config.model_config.max_model_len * factor
 
@@ -410,7 +411,7 @@ class FlashMLASparseMetadataBuilder(
             )
         else:
             threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
-        self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
+        self.use_hisparse = get_hisparse_config(vllm_config) is not None
         # Varlen decodes are safe under DCP: causality comes from the
         # indexer's top-k indices, not from the kernel metadata.
         self._init_reorder_batch_threshold(
@@ -816,7 +817,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # Same decision as the metadata builder.
             self.fp8_use_mixed_batch = use_fp8_mixed_batch(
                 num_heads,
-                vllm_config.attention_config.hisparse_config is not None,
+                get_hisparse_config(vllm_config) is not None,
                 self.pcp_dcp_kv_gather,
             )
         if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS and (

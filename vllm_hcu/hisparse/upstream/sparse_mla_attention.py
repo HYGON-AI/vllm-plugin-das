@@ -39,6 +39,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroup,
@@ -64,7 +65,7 @@ from vllm_hcu.hisparse.upstream.runtime import (
     build_hisparse_prefill_staging_plan,
     hisparse_staging_block_capacity,
 )
-from vllm_hcu.hisparse.upstream.interface import is_quantized_kv_cache
+from vllm_hcu.hisparse.upstream.interface import DS_MLA_STATE_CONTENT_BYTES, is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -451,7 +452,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         supports_spec_as_decode: bool = False,
         supports_dcp_with_varlen: bool = False,
     ) -> None:
-        if self.vllm_config.attention_config.hisparse_config is not None:
+        if get_hisparse_config(self.vllm_config) is not None:
             reorder_batch_threshold = 1
         super()._init_reorder_batch_threshold(
             reorder_batch_threshold,
@@ -567,7 +568,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
             self._prefill_backend is not None
-            or self.vllm_config.attention_config.hisparse_config is not None
+            or get_hisparse_config(self.vllm_config) is not None
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
@@ -582,7 +583,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 prefill_query_lens_cpu,
             )
             staging_plan = None
-            if self.vllm_config.attention_config.hisparse_config is not None:
+            if get_hisparse_config(self.vllm_config) is not None:
                 staging_plan = build_hisparse_prefill_staging_plan(
                     block_table,
                     common_attn_metadata.seq_lens[num_decodes:],
@@ -653,8 +654,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         attention_config = self.vllm_config.attention_config
         # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
         if (
-            attention_config.sparse_mla_force_mqa
-            or attention_config.hisparse_config is not None
+            getattr(attention_config, 'sparse_mla_force_mqa', False)
+            or get_hisparse_config(self.vllm_config) is not None
             or use_shardq
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA
@@ -921,6 +922,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # (kv_gathered metadata) and is validated.
     supports_dcp_shardq: ClassVar[bool] = False
 
+    def get_fp8_ds_mla_row_bytes(self) -> int:
+        # The deployed MLA base predates this helper. Its fp8_ds_mla cache
+        # spec and writer use the same fixed 656-byte packed record.
+        return DS_MLA_STATE_CONTENT_BYTES['fp8_ds_mla']
+
     def __init__(
         self,
         num_heads: int,
@@ -1010,8 +1016,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and vllm_config.attention_config.sparse_mla_shard_q
-            and vllm_config.attention_config.hisparse_config is None
+            and getattr(vllm_config.attention_config, 'sparse_mla_shard_q', False)
+            and get_hisparse_config(vllm_config) is None
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1

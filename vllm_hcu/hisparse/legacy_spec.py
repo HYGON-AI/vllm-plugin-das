@@ -31,7 +31,7 @@ class FullAttentionSpec(_Sizing, native.FullAttentionSpec):
 
 
 def group_spec(group):
-    spec = next(iter(group.kv_cache_specs.values()))
+    spec = group.distinct_specs[0]
     if isinstance(spec, api.MambaSpec):
         cls = MambaSpec
     elif isinstance(spec, api.MLAAttentionSpec):

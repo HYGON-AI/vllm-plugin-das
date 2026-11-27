@@ -16,6 +16,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.compat import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -139,7 +140,7 @@ class ResolvedHiSparseConfig:
         model_top_k: int,
         block_size: int | None = None,
     ) -> ResolvedHiSparseConfig | None:
-        config = vllm_config.attention_config.hisparse_config
+        config = get_hisparse_config(vllm_config)
         if config is None:
             return None
 
@@ -194,6 +195,12 @@ def _check_residency_shared_memory(
     device: torch.device, config: ResolvedHiSparseConfig
 ) -> None:
     """Reject a config whose residency resolver exceeds per-block shared memory."""
+    uses_cuda_layout = getattr(get_hisparse_backend(), 'uses_cuda_residency_shared_memory', None)
+    if uses_cuda_layout is not None and not uses_cuda_layout():
+        # The HCU Triton resolver keeps its union/LRU vectors in registers;
+        # its compiler validates the actual reduction/scan shared memory.
+        # The pinned CUDA hash-table formula below does not size that kernel.
+        return
     # Minimum resolver layout: union hash keys and values (plus an empty slot),
     # per-chunk offsets, five counters, done bits, and the int16 compacted LRU.
     # The kernel uses remaining shared memory to lower the hash-table load.
@@ -655,6 +662,12 @@ class HiSparseIndexGroup:
         self.stats_row_bytes = 0
 
 
+def validate_resolved_rows(rows: torch.Tensor, null_block_rows: int) -> None:
+    """Reject NULL-block addresses before gather or attention consumes them."""
+    torch._assert_async(((rows == -1) | (rows >= null_block_rows)).all(),
+                        'HiSparse resolver produced a NULL or invalid cache row')
+
+
 class HiSparseRuntime:
     """Per-cache host/hot data plane and GPU replacement state."""
 
@@ -954,6 +967,9 @@ class HiSparseRuntime:
             else 0,
             num_valid_rows,
         )
+        if device_topk_rows.device.type == 'cuda':
+            min_slot = min(hot.block_size, resident.view.block_size) if resident is not None else hot.block_size
+            validate_resolved_rows(device_topk_rows, min_slot)
 
     def _swap_rows(self, shared_rows: slice) -> None:
         hot = self.hot

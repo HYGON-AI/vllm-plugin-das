@@ -4,7 +4,9 @@
 当前对齐实现已写入 platform 注册、真实 manager/planner、executor factory、
 InputBatch 发布、worker DMA 与 physical top-k 路径；KDA/indexer 混合组使用
 上游联合峰值规划。组件状态与差异见 [HISPARSE_ALIGNMENT.md](HISPARSE_ALIGNMENT.md)。
-设备路径未验证；on 启动失败应记为 BLOCKED，不能记作容量成功。
+自审另发现 C01（resident writer 未接线）和 H06（DMA 异常协议缺口），尚未修复。
+当前 on 路径属于软件 BLOCKED；下列命令只作为修复后的验收计划。设备结论仍未验证，
+不能把这些软件缺陷仅归为缺少 GPU 实测，不能记作容量成功。
 
 ## 固定控制项与 X / Y
 

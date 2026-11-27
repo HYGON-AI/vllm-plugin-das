@@ -330,7 +330,7 @@ class AttentionGroup:
         from vllm_hcu.hisparse.alignment import metadata_spec
         self.metadata_builders = [
             builder_cls(
-                metadata_spec(kv_cache_spec_builder, vllm_config, builder_cls),
+                metadata_spec(kv_cache_spec_builder, vllm_config, builder_cls, kv_cache_group),
                 self.layer_names,
                 vllm_config,
                 device,
@@ -823,7 +823,7 @@ def request_memory(
         # memory over-reserves address space rather than pages.
         if (
             init_snapshot.free_memory < engine_memory
-            and not cache_config.enable_extensible_kv_cache
+            and not getattr(cache_config, 'enable_extensible_kv_cache', False)
         ):
             raise ValueError(
                 f"Free memory on device {init_snapshot.device_} "
@@ -847,7 +847,7 @@ def request_memory(
 
     if (
         init_snapshot.free_memory < requested_memory
-        and not cache_config.enable_extensible_kv_cache
+        and not getattr(cache_config, 'enable_extensible_kv_cache', False)
     ):
         # With the extensible KV cache the budget is only a cap; exceeding free
         # memory over-reserves address space rather than pages.

@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
+from vllm_hcu.hisparse.alignment import get_num_reprefillable_tokens
 from vllm_hcu.hisparse.upstream.conn_stats import (
     HiSparseKVConnectorStats,
     HiSparsePromMetrics,
@@ -279,7 +280,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
             get_hisparse_coordinator(
                 kv_cache_manager,
                 import_step_tokens=self.connector_scheduler.import_step_tokens,
-                num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
+                num_reprefillable_tokens=get_num_reprefillable_tokens(self._vllm_config),
             )
         )
 

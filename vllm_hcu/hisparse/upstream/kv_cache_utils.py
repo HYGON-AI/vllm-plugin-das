@@ -25,6 +25,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm_hcu.hisparse.alignment import get_hisparse_config
 from vllm_hcu.hisparse.upstream.interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -1214,7 +1215,7 @@ def update_kv_cache_capacity(
     vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
     max_model_len = vllm_config.model_config.max_model_len
     pools = _kv_cache_device_name(vllm_config)
-    if vllm_config.attention_config.hisparse_config is not None:
+    if get_hisparse_config(vllm_config) is not None:
         pools += " + host"
     logger.info_once(
         "%s KV cache size: %s tokens, "

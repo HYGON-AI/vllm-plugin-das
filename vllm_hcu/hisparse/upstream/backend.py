@@ -15,9 +15,16 @@ from .host_memory import pin_tensor, unpin_tensor
 
 class HCUHiSparseBackend:
     supports_shared_host_pool = False
-    stats_dtype = torch.int64
+    stats_dtype = torch.uint64
     pin_tensor = staticmethod(pin_tensor)
     unpin_tensor = staticmethod(unpin_tensor)
+
+    def uses_cuda_residency_shared_memory(self):
+        # RuntimeCacheOps picks these providers before the Triton resolver.
+        # Only that CUDA implementation has the upstream union hash table
+        # and compacted LRU in dynamically allocated shared memory.
+        return any(getattr(getattr(torch.ops, namespace), 'hisparse_resolve_residency', None) is not None
+                   for namespace in ('_C_cache_ops', 'lightop'))
 
     def check_available(self):
         from ..triton.kernels import triton
@@ -66,11 +73,12 @@ class HCUHiSparseBackend:
             raise ValueError('DMA descriptors must be CPU tensors')
         if src.numel() != dst.numel() or src.numel() != sizes.numel():
             raise ValueError('DMA descriptor lengths differ')
+        descriptors = tuple(zip(src.tolist(), dst.tolist(), sizes.tolist()))
+        if any(size < 0 or source <= 0 or target <= 0 for source, target, size in descriptors):
+            raise ValueError('invalid DMA descriptor')
         runtime, memcpy = _memcpy_runtime(bool(torch.version.hip))
         stream = torch.cuda.current_stream().cuda_stream
-        for source, target, size in zip(src.tolist(), dst.tolist(), sizes.tolist()):
-            if size < 0 or source <= 0 or target <= 0:
-                raise ValueError('invalid DMA descriptor')
+        for source, target, size in descriptors:
             status = memcpy(target, source, size, 4, stream)
             if status:
                 raise RuntimeError(f'HiSparse asynchronous DMA failed: status={status}')

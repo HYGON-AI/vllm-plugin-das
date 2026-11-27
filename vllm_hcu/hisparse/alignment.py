@@ -15,6 +15,27 @@ import torch
 
 RUNNER = ContextVar('hcu_hisparse_runner', default=None)
 ENGINE_CONFIG = ContextVar('hcu_hisparse_engine_config', default=None)
+_CONFIG_KEY = 'hcu_hisparse_alignment'
+
+
+def get_hisparse_config(config):
+    """Read native options or the serializable sidecar without adding fields."""
+    native = getattr(getattr(config, 'attention_config', None), 'hisparse_config', None)
+    if native is not None:
+        return native
+    options = (getattr(config, 'additional_config', None) or {}).get(_CONFIG_KEY, {})
+    attention = options.get('hisparse_config')
+    return SimpleNamespace(**attention) if attention is not None else None
+
+
+def get_num_reprefillable_tokens(config):
+    options = (getattr(config, 'additional_config', None) or {}).get(_CONFIG_KEY, {})
+    return options.get('num_reprefillable_tokens', getattr(config, 'num_reprefillable_tokens', 0))
+
+
+def get_num_hash_lookahead_tokens(config):
+    options = (getattr(config, 'additional_config', None) or {}).get(_CONFIG_KEY, {})
+    return options.get('num_hash_lookahead_tokens', getattr(config, 'num_hash_lookahead_tokens', 0))
 
 
 def connector_extra(config):
@@ -45,29 +66,33 @@ def prepare_config(config):
     if os.environ.get('VLLM_HCU_HISPARSE_SKIP_MAXLEN_CHECK') == '1':
         raise ValueError('upstream HiSparse cannot use SKIP_MAXLEN_CHECK')
     extra = connector_extra(config)
-    attention = config.attention_config
-    if getattr(attention, 'hisparse_config', None) is None:
-        attention.hisparse_config = SimpleNamespace(
-            device_buffer_size=extra.get('device_buffer_size'),
-            eager_host_mirror=extra.get('eager_host_mirror', False))
+    attention = get_hisparse_config(config)
     spec = config.speculative_config
     policy = getattr(spec, 'speculator_config', None)
     lookahead = (policy.num_prefill_lookahead_tokens if policy is not None else
                  (config.num_speculative_tokens if spec.use_multi_module_mtp() else 1)
                  if spec is not None and spec.use_eagle() else 0)
-    if not hasattr(config, 'num_reprefillable_tokens'):
-        config.num_reprefillable_tokens = max(lookahead - 1, 0)
-    if not hasattr(config, 'num_hash_lookahead_tokens'):
-        config.num_hash_lookahead_tokens = (policy.num_hash_lookahead_tokens
-            if policy is not None else lookahead
-            if spec is not None and spec.method in ('eagle', 'eagle3', 'mtp') else 0)
+    reprefillable = getattr(config, 'num_reprefillable_tokens', max(lookahead - 1, 0))
+    hash_lookahead = getattr(config, 'num_hash_lookahead_tokens',
+        policy.num_hash_lookahead_tokens if policy is not None else lookahead
+        if spec is not None and spec.method in ('eagle', 'eagle3', 'mtp') else 0)
     parallel = config.parallel_config
     if getattr(parallel, 'prefill_context_parallel_size', 1) != 1 or getattr(parallel, 'decode_context_parallel_size', 1) != 1:
         raise ValueError('upstream HiSparse requires PCP=1 and DCP=1; DP, TP and EP are independent')
-    # The pinned planner supports a later optional allocation mode. This
-    # wheel always allocates a fixed cache and has no extensible-cache flag.
-    if not hasattr(config.cache_config, 'enable_extensible_kv_cache'):
-        config.cache_config.enable_extensible_kv_cache = False
+    # vLLM's replace() enumerates __dict__ and requires every key to be a
+    # dataclass field. Keep all bridge state in the existing, serialized and
+    # hashed additional_config field, including the attention geometry.
+    config.additional_config = {
+        **(getattr(config, 'additional_config', None) or {}),
+        _CONFIG_KEY: {
+            'hisparse_config': {
+                'device_buffer_size': getattr(attention, 'device_buffer_size', extra.get('device_buffer_size')),
+                'eager_host_mirror': getattr(attention, 'eager_host_mirror', extra.get('eager_host_mirror', False)),
+            },
+            'num_reprefillable_tokens': reprefillable,
+            'num_hash_lookahead_tokens': hash_lookahead,
+        },
+    }
     return config
 
 
@@ -106,6 +131,8 @@ def configure_packed_hybrid(config, backend):
     alignment = lcm(min(size if isinstance(size, int) else size.base for size in sizes),
                     get_mamba_prefill_checkpoint_alignment(config) or 1)
     packed = packed_dsa_block_size(config, row.page_size_bytes, state.page_size_bytes, alignment)
+    if packed is None:
+        return False
     cache.block_size = max(cache.block_size, packed)
     if cache.enable_prefix_caching:
         cache.mamba_block_size = cache.block_size
@@ -158,7 +185,7 @@ class LegacyGroupSpec:
         self.block_size = group.block_size
 
     def __getattr__(self, name):
-        return getattr(next(iter(self.group.kv_cache_specs.values())), name)
+        return getattr(self.group.distinct_specs[0], name)
 
     def max_num_blocks_per_req(self, config, max_len):
         return self.group.max_num_blocks_per_req(config, max_len)
@@ -176,7 +203,7 @@ def install_legacy_group_access():
         KVCacheGroup.is_eagle_group = property(lambda self: False)
 
 
-def metadata_spec(spec, config, builder_cls):
+def metadata_spec(spec, config, builder_cls, group=None):
     """Native metadata builders retain their wheel spec type checks."""
     from .upstream import interface as api
     from vllm.v1 import kv_cache_interface as native
@@ -187,6 +214,11 @@ def metadata_spec(spec, config, builder_cls):
         cls = native.MambaSpec
         extra = dict(mamba_cache_mode=config.cache_config.mamba_cache_mode,
                      num_speculative_blocks=config.num_speculative_tokens)
+        if group is not None:
+            params = group.manager_config.params
+            for name in ('num_speculative_blocks', 'num_prefill_checkpoint_blocks',
+                         'prefill_checkpoint_alignment'):
+                extra[name] = getattr(params, name)
     elif isinstance(spec, api.MLAAttentionSpec):
         cls, extra = native.MLAAttentionSpec, {}
     else:
@@ -215,6 +247,9 @@ def install_planning(module):
                     return original(*args, **kwargs)
                 from .upstream import kv_cache_planning as planner
                 prepare_config(config)
+                # EngineCore consumes the legacy group API before it creates
+                # Scheduler/KVCacheManager, including in a fresh worker process.
+                install_legacy_group_access()
                 if name == 'get_kv_cache_configs':
                     layers = bound.arguments['kv_cache_specs']
                     groups = planner.get_global_kv_cache_groups(config, layers)
@@ -280,7 +315,7 @@ def install_manager_factory(module):
         use_eagle = options.pop('use_eagle', False)
         lookahead = options.pop('num_prefill_lookahead', 0)
         config = ENGINE_CONFIG.get()
-        options['num_hash_lookahead_tokens'] = (config.num_hash_lookahead_tokens
+        options['num_hash_lookahead_tokens'] = (get_num_hash_lookahead_tokens(config)
             if config is not None else lookahead if use_eagle else 0)
         if lookahead and not use_eagle and config is None:
             raise ValueError('speculative prefix policy requires the aligned EngineCore config context')
@@ -314,7 +349,7 @@ def install_scheduler(module):
                      if any(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values())]
             if sizes:
                 self._vllm_hcu_mamba_block_size = min(sizes)
-            self.num_hash_lookahead_tokens = config.num_hash_lookahead_tokens
+            self.num_hash_lookahead_tokens = get_num_hash_lookahead_tokens(config)
             self.mamba_shared_prefix_checkpoint = self.mamba_fine_grained_prefix_cache
             if connector.connector_scheduler.coordinator is None:
                 connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -403,6 +438,9 @@ def install_runner(module):
     original = cls.initialize_kv_cache
     @functools.wraps(original)
     def initialize(self, *args, **kwargs):
+        # Engine and workers import independently; install the runner-facing
+        # group bridge here before the native initializer reads its config.
+        install_legacy_group_access()
         token = RUNNER.set(self)
         try:
             return original(self, *args, **kwargs)
@@ -437,7 +475,12 @@ def install_connector_metadata(module):
     def construct(owner, vllm_config, role, kv_cache_config):
         if enabled(vllm_config):
             from .upstream.conn_connector import HiSparseConnector
-            return HiSparseConnector(prepare_config(vllm_config), role, kv_cache_config)
+            connector = HiSparseConnector(prepare_config(vllm_config), role, kv_cache_config)
+            audit_dir = connector_extra(vllm_config).get('capacity_audit_dir')
+            if audit_dir:
+                from .capacity_audit import install_connector_audit
+                install_connector_audit(connector, audit_dir)
+            return connector
         return object.__new__(owner)
     cls.__new__ = staticmethod(construct)
     cls._hcu_alignment = True
@@ -524,19 +567,57 @@ def install_mla_layer(module):
         group = getattr(self.impl, 'index_group', None)
         from .upstream.index_group import HiSparseMLAIndexGroup
         self.hisparse_cache = group.cache(self.impl.index_group_index) if isinstance(group, HiSparseMLAIndexGroup) else None
+        if self.hisparse_cache is not None:
+            bind_mla_cache_writer(self)
     cls.__init__ = initialize
     original_forward = cls.forward_impl
+    forward_signature = inspect.signature(original_forward)
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         if self.hisparse_cache is not None:
-            from vllm.forward_context import get_forward_context
-            metadata = get_forward_context().attn_metadata
-            metadata = metadata.get(self.layer_name) if isinstance(metadata, dict) else metadata
+            metadata = forward_signature.bind(self, *args, **kwargs).arguments['attn_metadata']
             self.impl.record_logical_topk_ready()
-            self.impl.prepare_for_batch(metadata)
+            if getattr(self, '_hcu_hisparse_writer_prepared', False):
+                self._hcu_hisparse_writer_prepared = False
+            else:
+                self.impl.prepare_for_batch(metadata)
         return original_forward(self, *args, **kwargs)
     cls.forward_impl = forward
     cls._hcu_alignment = True
+
+
+def bind_mla_cache_writer(layer):
+    """Route both wheel MLA update entry points to allocator-owned GPU slots."""
+    original = layer.impl.do_kv_cache_update
+    if getattr(original, '_hcu_hisparse_writer', False):
+        return
+
+    @functools.wraps(original)
+    def update(kv_c_normed, k_pe, kv_cache, slot_mapping, kv_cache_dtype, k_scale):
+        from vllm.forward_context import get_forward_context
+        raw = get_forward_context().attn_metadata
+        if isinstance(raw, list):
+            raw = raw[0] if raw else None
+        metadata = raw[layer.layer_name] if isinstance(raw, dict) else raw
+        layer._hcu_hisparse_writer_prepared = False
+        layer.impl.prepare_for_batch(metadata)
+        # Profiling runs before the resident cache is bound and has no real
+        # token slots. It must not send the host source cache to the writer.
+        if metadata is None or slot_mapping is None:
+            return
+        handle = layer.hisparse_cache
+        target, slots, rows = handle.write_target(kv_c_normed.shape[0], slot_mapping.numel())
+        if rows:
+            # Block zero is the pool's NULL block. Valid token rows must use
+            # the resident slot mapping, never source slots or padding rows.
+            torch._assert_async((slots >= handle.view.block_size).all(),
+                                'HiSparse KV writer received a NULL or invalid resident slot')
+            original(kv_c_normed[:rows], k_pe[:rows], target, slots, kv_cache_dtype, k_scale)
+            handle.finish_kv_update()
+        layer._hcu_hisparse_writer_prepared = True
+
+    update._hcu_hisparse_writer = True
+    layer.impl.do_kv_cache_update = update
 
 
 def install_request(module):
@@ -572,12 +653,11 @@ def install_attention_config(module):
     cls = module.AttentionConfig
     if getattr(cls, '_hcu_alignment', False):
         return
-    cls.hisparse_config = None
     original = cls.compute_hash
     @functools.wraps(original)
     def compute(self):
         result = original(self)
-        config = self.hisparse_config
+        config = getattr(self, 'hisparse_config', None)
         if config is None and not enabled():
             return result
         factors = (result, 'hisparse-pr67262-88fb108c',
@@ -592,6 +672,20 @@ def install_engine(module):
     cls = module.EngineCore
     if getattr(cls, '_hcu_alignment', False):
         return
+    original_layout = getattr(module, 'resolve_kv_cache_layout', None)
+    if original_layout is not None:
+        @functools.wraps(original_layout)
+        def resolve_layout(vllm_config, supported_layouts, kv_cache_specs=None):
+            from .upstream.interface import KVCacheLayerConfig
+            specs = None if kv_cache_specs is None else [
+                item.spec if isinstance(item, KVCacheLayerConfig) else item
+                for item in kv_cache_specs]
+            # Raw HiSparse pages lay out themselves and have no generic HNC
+            # shape. Only generic layer views constrain the native layout.
+            if specs is not None:
+                specs = [spec for spec in specs if getattr(spec, 'has_layer_views', True)]
+            return original_layout(vllm_config, supported_layouts, specs)
+        module.resolve_kv_cache_layout = resolve_layout
     original_init = cls.__init__
     signature = inspect.signature(original_init)
     @functools.wraps(original_init)
@@ -620,6 +714,6 @@ def install_engine(module):
         if config is None:
             return original_hasher(block_size, hash_fn)
         from .upstream.kv_cache_utils import get_request_block_hasher
-        return get_request_block_hasher(block_size, hash_fn, config.num_hash_lookahead_tokens)
+        return get_request_block_hasher(block_size, hash_fn, get_num_hash_lookahead_tokens(config))
     module.get_request_block_hasher = hasher
     cls._hcu_alignment = True

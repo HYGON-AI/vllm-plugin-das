@@ -50,12 +50,15 @@ def require_exact_signature(
     target: str,
     *,
     positional: Sequence[str] = (),
+    optional_positional: dict[str, object] | None = None,
     keyword_only: Sequence[str] = (),
     defaults: dict[str, object] | None = None,
     var_positional: str | None = None,
     var_keyword: str | None = None,
 ) -> None:
-    defaults = defaults or {}
+    """Require the audited ABI, allowing only named, defaulted positional tails."""
+    optional_positional = optional_positional or {}
+    defaults = {**(defaults or {}), **optional_positional}
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as exc:
@@ -67,6 +70,10 @@ def require_exact_signature(
     expected: list[tuple[str, inspect._ParameterKind]] = [
         (name, inspect.Parameter.POSITIONAL_OR_KEYWORD) for name in positional
     ]
+    expected.extend(
+        (name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for name in optional_positional if name in signature.parameters
+    )
     expected.extend(
         (name, inspect.Parameter.KEYWORD_ONLY) for name in keyword_only
     )

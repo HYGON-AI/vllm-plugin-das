@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small compatibility primitives absent from the deployed Python/wheel."""
 from enum import Enum
+from dataclasses import dataclass
+from vllm.v1.attention.backend import MultipleOf
+
+
+@dataclass(frozen=True)
+class ValueMultipleOf(MultipleOf):
+    """Wheel-compatible constraint with stable equality across worker RPCs."""
+    base: int
 
 class StrEnum(str, Enum):
     def __str__(self):
@@ -48,14 +56,19 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config) -> int | None:
     return alignment
 
 def max_decode_query_len(vllm_config: "VllmConfig") -> int:
-    """Widest request a spec-as-decode builder treats as a decode.
+    """Widest decode query under the active wheel's scheduling ABI.
 
-    This is the widest per-request query any forward pass builds: a verification
-    request (1 + num_speculative_tokens) plus the drafter's extra slots, e.g. the
-    standalone draft model's correction token. The reorder threshold and the code
-    that mirrors the builders' decode/prefill split all read this, so they cannot
-    drift apart.
+    Prefer the wheel's verification-query contract. Older config objects
+    without it retain the pinned upstream calculation below. The metadata
+    split and hot-buffer sizing must both use the same query width.
     """
+    # This wheel distinguishes verification queries from the extra KV slots
+    # reserved by its drafter. DSpark N=7 verifies 8 queries, while reserving
+    # another 6 slots; counting those slots as queries incorrectly requires
+    # 14 * top_k hot rows and rejects the valid 16384-row buffer.
+    uniform_query_len = getattr(vllm_config, "uniform_decode_query_len", None)
+    if uniform_query_len is not None:
+        return uniform_query_len
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is None or speculative_config.num_speculative_tokens is None:
         return 1

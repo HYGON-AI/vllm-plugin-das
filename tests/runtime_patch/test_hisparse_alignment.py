@@ -303,8 +303,8 @@ def test_speculation_policy_uses_official_context_projection_hash_rules(
     config.speculative_config = NS(method=method, use_eagle=lambda: True,
         use_multi_module_mtp=lambda: method == 'mtp')
     alignment.prepare_config(config)
-    assert config.num_reprefillable_tokens == max(lookahead - 1, 0)
-    assert config.num_hash_lookahead_tokens == hash_lookahead
+    assert alignment.get_num_reprefillable_tokens(config) == max(lookahead - 1, 0)
+    assert alignment.get_num_hash_lookahead_tokens(config) == hash_lookahead
 
 
 def test_common_metadata_abi_keeps_extra_fields_and_native_builders(monkeypatch):
