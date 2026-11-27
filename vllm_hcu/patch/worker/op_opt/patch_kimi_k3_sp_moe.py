@@ -1135,7 +1135,12 @@ def _wrap_shared_experts(shared: torch.nn.Module, tp_size: int) -> None:
 
     @functools.wraps(original_forward)
     def sp_shared_forward(x: torch.Tensor) -> torch.Tensor:
-        partial = original_forward(torch.ops.vllm.hcu_k3_sp_all_gather(x, tp_size))
+        from ._kimi_k3_sp_shared_quant import try_shared_mlp
+        partial = try_shared_mlp(
+            shared, x, tp_size, torch.ops.vllm.hcu_k3_sp_all_gather
+        )
+        if partial is None:
+            partial = original_forward(torch.ops.vllm.hcu_k3_sp_all_gather(x, tp_size))
         return torch.ops.vllm.hcu_k3_sp_reduce_scatter(partial, tp_size)
 
     setattr(sp_shared_forward, _SHARED_WRAPPER, tp_size)

@@ -181,8 +181,18 @@ def _producer_quant(x, weight, y_out, q_out, scale_out, STRIDE, N: tl.constexpr,
 
 def _launch(x, weight, width, *, epsilon=0.0, kind=0, beta=1.0,
             linear_beta=None, keep_output=True, round_norm=True):
-    q = torch.empty((x.shape[0], width), dtype=torch.int8, device=x.device)
-    scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
+    if (kind == 0 and width % 4 == 0
+            and os.environ.get("VLLM_HCU_K3_SP_SHARED_QUANT_GATHER", "1") == "1"):
+        # Two contiguous, disjoint views of one wire-ready allocation. Local
+        # routed GEMMs retain their contiguous input and the shared AG can
+        # send the buffer directly, without a separate packing kernel.
+        size = x.shape[0] * width
+        packet = torch.empty(size + x.shape[0] * 4, dtype=torch.int8, device=x.device)
+        q = packet[:size].view(x.shape[0], width)
+        scale = packet[size:].view(torch.float32).view(x.shape[0], 1)
+    else:
+        q = torch.empty((x.shape[0], width), dtype=torch.int8, device=x.device)
+        scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
     y = torch.empty_like(q, dtype=x.dtype) if keep_output else None
     warps = max(4, _LIGHTOP_RMS_LAYOUTS[width][1] // 64) if kind == 0 and not round_norm else 8
     if (x.is_cuda and x.dtype == torch.bfloat16
@@ -247,7 +257,8 @@ def try_norm_linear(norm, linear, x):
     return linear._forward_with_hcu_quanted(x, pair)[0]
 
 
-def try_mlp(layer, x):
+def _mlp_width(layer, x):
+    """Admit the producer/consumer contract before any GEMM or collective."""
     if not enabled() or not can_consume_pair(layer.down_proj):
         return None
     act = layer.act_fn
@@ -265,6 +276,14 @@ def try_mlp(layer, x):
         width = layer.down_proj.weight.shape[1]
     if not (0 < width <= 16384):
         return None
+    return width
+
+
+def try_mlp(layer, x):
+    width = _mlp_width(layer, x)
+    if width is None:
+        return None
+    act = layer.act_fn
     pair = source_pair(x)
     if pair is not None and can_consume_pair(layer.gate_up_proj):
         if x.is_cuda:

@@ -22,6 +22,7 @@ HY-V4/V3.2 sparse stack already shipped in this plugin:
 
 from __future__ import annotations
 
+import os
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
@@ -440,7 +441,18 @@ class KimiK31FusedQuantMLAWrapper(MultiHeadLatentAttentionWrapper):
             [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
             dim=-1,
         )
-        q_c = self.q_a_layernorm(q_c)
+        from vllm_hcu.patch.worker.op_opt._kimi_k3_activation_quant import (
+            can_consume_pair,
+            try_rms,
+        )
+        q_prepared = (try_rms(self.q_a_layernorm, q_c)
+                      if (os.environ.get("VLLM_HCU_K3_DSA_QB_FUSED_QUANT", "1") == "1"
+                          and can_consume_pair(self.q_b_proj)) else None)
+        if q_prepared is None:
+            q_c = self.q_a_layernorm(q_c)
+        else:
+            # The DSA indexer still consumes the native BF16 normalized q_c.
+            q_c, q_pair = q_prepared
 
         kv_c, k_pe = kv_lora.split(
             [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
@@ -449,7 +461,8 @@ class KimiK31FusedQuantMLAWrapper(MultiHeadLatentAttentionWrapper):
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
-        q = self.q_b_proj(q_c)[0]
+        q = (self.q_b_proj(q_c)[0] if q_prepared is None else
+             self.q_b_proj._forward_with_hcu_quanted(q_c, q_pair)[0])
         q = q.view(-1, self.num_heads, self.qk_head_dim)
 
         if self.rotary_emb is not None:
