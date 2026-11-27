@@ -285,3 +285,49 @@ def test_balanced_pcp_replay_delegates_other_batches(lengths, prefills, pages, m
     for rank in range(8):
         args = rank, np.array(lengths), np.array(prefills)
         assert list(manager._iter_rank_chunks(*args)) == list(PCPManager._iter_rank_chunks(manager, *args))
+
+
+@pytest.mark.parametrize("length", [2048, 5120, 8192])
+def test_cached_prefill_rotates_core_segments_without_changing_boundaries(length, monkeypatch):
+    count = 8
+    import numpy as np
+
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 8
+    manager.dcp_world_size = 1
+    manager.shard_decode_requests = True
+    lengths = np.full(count, length)
+    prefills = np.ones(count, dtype=bool)
+    pages = NS(complete_prompts=True, has_cached_prefix=True)
+    monkeypatch.setattr("hcu_vllm_das.dsv41.pcp_replay.active_prefill_pages", lambda: pages)
+    expected, actual, tails = [], [], []
+    for rank in range(8):
+        expected.extend(PCPManager._iter_rank_chunks(manager, rank, lengths, prefills))
+        chunks = list(manager._iter_rank_chunks(rank, lengths, prefills))
+        tails.append(sum(max(0, start + size - max(start, lengths[i] - 128))
+                         for i, start, size in chunks))
+        actual.extend(chunks)
+    assert sorted(actual) == sorted(expected)
+    assert sum(tails) == 128 * count
+    assert max(tails) == 128 * ((count + 7) // 8)
+
+@pytest.mark.parametrize("lengths", [[5120] * 7, [5120] * 9, [2048, 5120] * 4])
+def test_cached_prefill_preserves_core_owner_for_uneven_batches(lengths, monkeypatch):
+    import numpy as np
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 8
+    manager.dcp_world_size = 1
+    manager.shard_decode_requests = True
+    pages = NS(complete_prompts=True, has_cached_prefix=True)
+    monkeypatch.setattr("hcu_vllm_das.dsv41.pcp_replay.active_prefill_pages", lambda: pages)
+    lengths = np.asarray(lengths)
+    prefills = np.ones(len(lengths), dtype=bool)
+    for rank in range(8):
+        assert list(manager._iter_rank_chunks(rank, lengths, prefills)) == list(
+            PCPManager._iter_rank_chunks(manager, rank, lengths, prefills))

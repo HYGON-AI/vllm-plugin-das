@@ -15,6 +15,7 @@ from importlib import import_module
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from .adapter_api import optional_adapter_module
 from .fp4_workspace import prefill_chunk_rows, workspace_bytes
 
 
@@ -460,6 +461,19 @@ def execute(layer, hidden, query, weights):
                 prefill_width = min(width, (total + 3) // 4 * 4)
                 rows = prefill_chunk_rows(
                     layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
+            from .dsa_prefill_pages import active_prefill_pages
+
+            pages = active_prefill_pages()
+            if not layer.candidate_write:
+                max_seq = getattr(meta.prefill, 'max_prefill_seq_len', 0)
+                if pages is not None and pages.has_cached_prefix and max_seq > 0:
+                    # Keep both the provider's query tiling and the top-k
+                    # implementation selected for this layer's original width.
+                    live = (max_seq + layer.compress_ratio - 1) // layer.compress_ratio
+                    aligned = (live + 3) // 4 * 4
+                    if prefill_width > 32768:
+                        aligned = max(aligned, 32772)
+                    prefill_width = min(prefill_width, aligned)
             positions = torch.arange(total, dtype=torch.int64, device=cache.device)
             requests = chunk.token_to_seq[:total].long()
             local = positions - chunk.cu_seq_lens[requests]
@@ -481,9 +495,20 @@ def execute(layer, hidden, query, weights):
                 # LightOp columns are relative to each query's K window.
                 lengths = ke - ks
                 starts = torch.zeros_like(lengths)
-                _select(logits, starts, lengths, out[row_start:row_end],
-                        None if candidates is None else candidates[row_start:row_end],
-                        layer.candidate_block_size, layer.candidate_write)
+                bank = None if candidates is None else candidates[row_start:row_end]
+                selected = out[row_start:row_end]
+                compact = False
+                if (bank is not None and not layer.candidate_write and
+                        pages is not None and pages.has_cached_prefix):
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_candidates')
+                    compact = kernel is not None and kernel.select_masked_prefill_topk(
+                        logits, lengths, bank, selected, layer.candidate_block_size)
+                if bank is None and pages is not None and pages.has_cached_prefix:
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_wide_topk')
+                    compact = kernel is not None and kernel.select_wide_prefill_topk(logits, starts, lengths, selected)
+                if not compact:
+                    _select(logits, starts, lengths, selected, bank,
+                            layer.candidate_block_size, layer.candidate_write)
                 del logits, lengths, starts
             # Also release the previous chunk's gather before the next gather
             # or decode-staging allocation (assignment alone releases too late).

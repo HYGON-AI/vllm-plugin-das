@@ -81,7 +81,17 @@ def _int8_o_proj(self, attn_out, positions):
     # The AMD attention backend has already applied inverse RoPE to these rows.
     rows = attn_out.shape[0]
     x = attn_out[:, :self.n_local_heads].reshape(rows, self.n_local_groups, self.wo_a.weight.shape[1])
-    z = grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
+    from ..dsa_prefill_pages import active_prefill_pages
+    from ..adapter_api import optional_adapter_module
+
+    pages = active_prefill_pages()
+    z = None
+    if pages is not None and pages.complete_prompts and pages.has_cached_prefix:
+        kernel = optional_adapter_module('hcu_adapter.kernels.dsv41_grouped_int8')
+        if kernel is not None:
+            z = kernel.try_grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
+    if z is None:
+        z = grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
     return self._wo_b_after_wo_a(z.flatten(1))
 
 

@@ -30,3 +30,34 @@ def install():
         launch_metadata=kernel.launch_metadata,
     )
     return True
+
+
+def install_compressed_prefill_gather():
+    from functools import wraps
+
+    from vllm.models.deepseek_v41.amd import rocm
+
+    from ..adapter_api import optional_adapter_module
+    from ..dsa_prefill_pages import active_prefill_pages
+
+    original = rocm.dequantize_and_gather_k_cache
+    if getattr(original, '_hcu_tiled_prefill', False):
+        return
+    module = optional_adapter_module('hcu_adapter.kernels.dsv41_prefill_kv_gather')
+    if module is None:
+        return
+
+    @wraps(original)
+    def gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
+               use_fnuz=False, max_gather_len=None):
+        if gather_lens is None and not use_fnuz and max_gather_len is not None:
+            pages = active_prefill_pages()
+            if (pages is not None and pages.has_cached_prefix
+                    and module.try_gather_compressed_prefill(
+                        out, k_cache, seq_lens, block_table, block_size, offset, max_gather_len)):
+                return
+        return original(out, k_cache, seq_lens, gather_lens, block_table, block_size,
+                        offset, use_fnuz, max_gather_len)
+
+    gather._hcu_tiled_prefill = True
+    rocm.dequantize_and_gather_k_cache = gather

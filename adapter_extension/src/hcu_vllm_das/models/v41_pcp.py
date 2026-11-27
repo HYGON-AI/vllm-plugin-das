@@ -250,8 +250,9 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         self._hcu_static_eplb_config = None
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         if uses_pcp:
-            from ..dsv41.kv_gather import install as install_kv_gather
+            from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
 
+            install_compressed_prefill_gather()
             if install_kv_gather():
                 native.logger.info('DSV4.1 ROCm KV gather uses 64-bit page offsets')
         if static_eplb.enabled(vllm_config):

@@ -133,6 +133,13 @@ class PrefillPages:
     swa_history_by_prefix: dict = field(default_factory=dict)
     replay_reads_history: bool = False
     has_cached_prefix: bool = False
+    mirrored_cut: tuple[str, object] | None = None
+
+    def mirrored_first_replay(self, prefix, metadata):
+        if self.mirrored_cut is None:
+            return False
+        stored_prefix, replay = self.mirrored_cut
+        return stored_prefix == prefix and metadata is replay.forward_context.attn_metadata
 
     def can_fill_swa(self, prefix, metadata):
         # Only independent SWA pools with known fresh pages are registered.
@@ -143,6 +150,8 @@ class PrefillPages:
         layers = self.replay_layers
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
+            if self.mirrored_first_replay(prefix, metadata):
+                return True
             return (not self.replay_reads_history and prefix != layers.first_swa_prefix
                     and prefix in self.swa_replay_by_prefix)
         return True

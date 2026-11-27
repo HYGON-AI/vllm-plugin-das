@@ -376,3 +376,67 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
     assert not plan.can_fill_swa(cut, meta)
     floor = start + count - window if trimmed else start-window+1
     assert set(plan.ids(later, meta).tolist()) == blocks(floor, start+count)
+
+
+def test_mirrored_cut_is_scoped_to_the_exact_replay_metadata():
+    cut = main(20) + '.swa_cache'
+    later = main(21) + '.swa_cache'
+    replay_meta = {}
+    replay = NS(forward_context=NS(attn_metadata=replay_meta))
+    plan = PrefillPages({cut: (), later: ()}, {}, complete_prompts=True,
+                        replay_layers=NS(first_swa_prefix=cut, replay_batch=replay))
+    assert not plan.can_fill_swa(cut, replay_meta)
+    plan.mirrored_cut = (cut, replay)
+    assert plan.mirrored_first_replay(cut, replay_meta)
+    assert plan.can_fill_swa(cut, replay_meta)
+    assert not plan.mirrored_first_replay(cut, {})
+    assert not plan.mirrored_first_replay(later, replay_meta)
+    plan.mirrored_cut = None
+    assert not plan.can_fill_swa(cut, replay_meta)
+
+
+def test_empty_replay_edges_preserve_each_live_kernel_query_extent():
+    from hcu_vllm_das.dsv41.prefill_workspace import trim_empty_edges
+
+    plan = [(0, 3, 960, 1100), (3, 5, 2048, 2240), (5, 8, 1920, 2130)]
+    offsets = [30, 30, 48, 48, 48, 48, 59, 59, 64]
+    assert trim_empty_edges(plan, offsets) == [(1, 2, 960, 1100), (5, 8, 1920, 2130)]
+
+
+def test_prepared_kv_reuses_only_same_table_and_lengths(monkeypatch):
+    import torch
+    from hcu_vllm_das.dsv41 import prefill_workspace as workspace
+
+    calls = []
+    def gather(out, cache, lengths, counts, table, block, offset, fnuz, maximum):
+        calls.append((tuple(lengths.tolist()), counts is None))
+        if counts is None:
+            out[:, :maximum].fill_(len(calls))
+        else:
+            out[:, offset:].fill_(15)
+
+    monkeypatch.setattr(workspace.rocm, 'dequantize_and_gather_k_cache', gather)
+    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    cache = torch.empty(1)
+    source = workspace._Source('layer', cache, {})
+    output = torch.zeros(1, 18, 512, dtype=torch.bfloat16)
+
+    def read(length, current_table):
+        state = workspace._ChunkReads(source, (length,), 1)
+        state.chunks = [(0, 1, length, 18)]
+        token = workspace._scope.set(state)
+        try:
+            seq = torch.tensor([length], dtype=torch.int32)
+            workspace._gather(output, cache, seq, None, current_table, 8, 0, False, length)
+            workspace._gather(output, cache, seq, seq, current_table, 8, length)
+            return state.buffer
+        finally:
+            workspace._scope.reset(token)
+
+    first = read(16, table)
+    assert read(16, table) is first
+    assert torch.all(first[:, :16] == 1) and torch.all(first[:, 16:] == 15)
+    assert read(16, table.clone()) is not first
+    assert read(8, table) is not first
+    assert sum(compressed for _, compressed in calls) == 3
+    assert not output.any()
