@@ -112,9 +112,10 @@ class KVQuantMode(IntEnum):
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a `kv_cache_dtype` string to a `KVQuantMode`."""
-    from vllm.config.cache import get_kv_cache_dtype_handler
+    from vllm.config import cache as cache_config
 
-    handler = get_kv_cache_dtype_handler(kv_cache_dtype)
+    get_handler = getattr(cache_config, 'get_kv_cache_dtype_handler', None)
+    handler = get_handler(kv_cache_dtype) if get_handler is not None else None
     if handler is not None:
         return handler.quant_mode()
     if kv_cache_dtype == "int4_per_token_head":

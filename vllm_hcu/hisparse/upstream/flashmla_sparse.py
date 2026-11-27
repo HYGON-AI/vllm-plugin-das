@@ -50,10 +50,10 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
-    flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from .flashmla_compat import flash_mla_sparse_fwd
 from vllm_hcu.hisparse.upstream.interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 

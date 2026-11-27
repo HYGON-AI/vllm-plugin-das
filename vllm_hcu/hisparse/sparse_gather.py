@@ -183,6 +183,8 @@ class HostRowSource:
 
 
 def gather_enabled() -> bool:
+    if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+        return False
     return (os.environ.get("VLLM_HCU_HISPARSE_RESIDENCY") == "1"
             or os.environ.get("VLLM_HCU_HISPARSE_GATHER") == "1")
 

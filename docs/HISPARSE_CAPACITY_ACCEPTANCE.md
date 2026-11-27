@@ -1,10 +1,10 @@
 # HiSparse 固定 GPU KV 容量的长度验收
 
 状态：**GPU 未实测（等卡）**。下文是后续持卡验收命令，不是测试结果。
-当前 CPU 实现已接入 platform 注册、connector/manager/worker completion 和
-residency 准入；真实 executor factory、InputBatch 发布、device late-top-k gate
-仍需接入。当前 Kimi 混合 KDA/indexer group 会明确拒绝回收。
-在这些前置条件完成前，on 启动失败应记为 BLOCKED，不能记作容量成功。
+当前对齐实现已写入 platform 注册、真实 manager/planner、executor factory、
+InputBatch 发布、worker DMA 与 physical top-k 路径；KDA/indexer 混合组使用
+上游联合峰值规划。组件状态与差异见 [HISPARSE_ALIGNMENT.md](HISPARSE_ALIGNMENT.md)。
+设备路径未验证；on 启动失败应记为 BLOCKED，不能记作容量成功。
 
 ## 固定控制项与 X / Y
 
@@ -13,7 +13,8 @@ residency 准入；真实 executor factory、InputBatch 发布、device late-top
 32 GiB，不能把它当成单请求可用 32 GiB。host 每 rank 12 GiB，总计最多 96 GiB，
 另计权重、workspace、host RSS 和 pinned 状态。
 
-令 B 为实际 page token 数。X 是 baseline 在该 GPU 预算下，通过 wheel 容量检查且
+令 B 为 off/on 实际 page token 数的最小公倍数（packed 布局可能改变 block size）。
+X 是 baseline 在该 GPU 预算下，通过 wheel 容量检查且
 真实 prefill+decode 成功的最大 **B 对齐 max_model_len**；同时验证 X+B 容量失败。
 若失败来自权重加载、算子、DP 启动或 tokenizer，不能据此确定 X。
 Y 先取 X+B，再尝试 2X（不得超过模型合法最大长度与 host 全页容量）。
@@ -23,19 +24,19 @@ allocator 行为；真实模型的 X/Y 数值仍**待测**，不得把示例值�
 
 HiSparse 准入的两条容量条件是：host 能容纳 Y 的所有逻辑页；GPU 能容纳每步
 真实 top-k union + 写尾页 + chunk 工作集。GPU 和 host 容量不相加。
-完整 prefix/indexer/KDA 的 GPU 足迹若仍随长度增长，必须单独核算；当前这类
-混合布局直接拒绝，不能借 sparse 的 host 预算放宽它们。
+完整 indexer、KDA 和 dense draft 的 GPU 足迹必须单独核算；规划器按各自 manager
+策略和联合峰值核算，不能借 sparse 的 host 预算放宽这些 device 组。
 
 ## 持卡后启动命令
 
 以下命令仅供未来 GPU 会话执行。本次不启动模型、不探测 GPU。
-先设置绝对模型路径、已审核的 **真实 executor factory** 路径和显式工作集 W：
+先设置绝对模型路径和工作集 W。真实 factory 已在插件实现：
 
 ```bash
 cd /pod/vllm-plugin-das-2801-fork-31pro
 export MODEL=/absolute/path/to/fixed-kimi-model
-export RECLAIM_FACTORY=your_verified_executor_module.create_reclaim_runtime
-export W=4096  # 示例；须覆盖实测全层 top-k union、写尾页和 chunk，不能只用单层 top-k
+export RECLAIM_FACTORY=vllm_hcu.hisparse.executor:create_reclaim_runtime
+export W=16384  # 示例；至少覆盖 max_decode_query_len*index_topk，还须核算 tail/chunk 的 device 峰值
 export VLLM_PLUGINS=hcu,hcu_model,hcu_ops
 export VLLM_HCU_HISPARSE_KV_CACHE_BYTES=4294967296
 export VLLM_HCU_HISPARSE_HOST_OFFLOAD_GIB=0
@@ -51,10 +52,13 @@ git diff > artifacts/hisparse-capacity/dirty.diff
 capacity_server() {
   mode=$1
   length=$2
-  export VLLM_HCU_HISPARSE_RESIDENCY=$mode
-  export VLLM_HCU_HISPARSE_GPU_BLOCK_RECLAIM=$mode
-  export VLLM_HCU_HISPARSE_DEVICE=$mode
-  export VLLM_HCU_HISPARSE_GATHER=$mode
+  export VLLM_HCU_HISPARSE_ALIGNMENT=$mode
+  export VLLM_HCU_HISPARSE_RESIDENCY=0
+  export VLLM_HCU_HISPARSE_GPU_BLOCK_RECLAIM=0
+  export VLLM_HCU_HISPARSE_DEVICE=0
+  export VLLM_HCU_HISPARSE_GATHER=0
+  kv_args=()
+  if [ "$mode" = 1 ]; then
   kv_config=$(python3 - <<'PY'
 import json, os
 print(json.dumps({
@@ -63,12 +67,15 @@ print(json.dumps({
     'kv_role': 'kv_both',
     'kv_connector_extra_config': {
         'host_pool_gib': 12,
-        'resident_working_set_tokens': int(os.environ['W']),
+        'implementation': 'upstream',
+        'device_buffer_size': int(os.environ['W']),
         'reclaim_runtime_factory': os.environ['RECLAIM_FACTORY'],
     },
 }))
 PY
   )
+    kv_args=(--kv-transfer-config "$kv_config")
+  fi
   vllm serve "$MODEL" --served-model-name capacity-model \
     --host 127.0.0.1 --port 8123 --trust-remote-code \
     --tensor-parallel-size 4 --data-parallel-size 2 \
@@ -76,14 +83,14 @@ PY
     --max-num-seqs 1 --max-num-batched-tokens "$W" \
     --enable-chunked-prefill --scheduler-reserve-full-isl \
     --enforce-eager --no-async-scheduling --no-enable-prefix-caching \
-    --seed 0 --kv-transfer-config "$kv_config" \
+    --seed 0 "${kv_args[@]}" \
     2>&1 | tee "artifacts/hisparse-capacity/mode${mode}-len${length}.log"
   return "${PIPESTATUS[0]}"
 }
 ```
 
 按实际部署补上相同的 DSpark/SP/DeepEP、量化和 attention 参数；off/on 必须一致。
-不要使用 DecodeBench 或 native OffloadingConnector。模式 0 禁用 residency/reclaim；
+不要使用 DecodeBench 或 native OffloadingConnector。模式 0 不启用 connector/alignment；
 模式 1 才安装真实 factory。`RECLAIM_FACTORY` 是待实现/验证的服务集成项，仓库中的
 `SynchronousReclaimRuntime` 只支持显式 CPU worker 协议，不能充当这个服务 factory。
 

@@ -479,3 +479,168 @@ def test_physical_topk_shared_group_converts_once_and_orders_late_indexer(monkey
     assert len(converted) == 1
     assert first[0].data_ptr() == second[0].data_ptr() and second[1].tolist() == [2]
     assert order == ['record logical', 'wait logical', 'record physical', 'wait physical', 'wait physical']
+
+
+@pytest.mark.parametrize('with_output', [False, True])
+def test_sparse_prefill_honors_pr_output_buffer_over_old_hcu_kernel_abi(monkeypatch, with_output):
+    from vllm_hcu.hisparse.upstream import flashmla_compat, flashmla_sparse
+    output = torch.randn(2, 64, 512, dtype=torch.bfloat16)
+    logits, lse = torch.randn(2, 64), torch.randn(2, 64)
+    def old_kernel(q, kv, indices, scale, d_v, sink, length):
+        return output, logits, lse
+    monkeypatch.setattr(flashmla_compat, 'native_sparse_fwd', old_kernel)
+    impl = object.__new__(flashmla_sparse.FlashMLASparseImpl)
+    impl.prefill_padding, impl.softmax_scale = 64, .125
+    impl._should_use_bf16_small_head_kernel = lambda *a: False
+    buffer = torch.empty_like(output) if with_output else None
+    result, result_lse = impl._bf16_flash_mla_kernel(
+        torch.zeros(2, 64, 576, dtype=torch.bfloat16),
+        torch.zeros(4, 1, 576, dtype=torch.bfloat16),
+        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32), out=buffer)
+    assert torch.equal(result, output) and torch.equal(result_lse, lse)
+    if buffer is not None:
+        assert result.data_ptr() == buffer.data_ptr()
+
+
+def test_kimi_hybrid_packing_uses_all_dsa_rows_and_unpadded_kda_state(monkeypatch):
+    from vllm.model_executor.models import ModelRegistry
+    from vllm_hcu.hisparse.upstream import compat
+    config, _ = planning_case()
+    config.model_config.architecture = 'KimiK3ForConditionalGeneration'
+    config.model_config.get_head_size = lambda: 576
+    config.model_config.hf_text_config.dsa_config = NS(index_head_dim=128)
+    config.model_config.hf_text_config.linear_attn_config = {
+        'full_attn_layers': [3, 7], 'kda_layers': [0, 1, 2, 4, 5, 6]}
+    config.attention_config.resolve_indexer_kv_dtype = lambda default: default
+    config.cache_config.cache_dtype = 'fp8_ds_mla'
+    config.cache_config.mamba_page_size_padded = 65536
+    class Model:
+        @staticmethod
+        def get_mamba_state_shape_from_config(config): return ((128, 128),)
+        @staticmethod
+        def get_mamba_state_dtype_from_config(config): return (torch.float16,)
+    class Backend:
+        @staticmethod
+        def get_supported_kernel_block_sizes(): return [64]
+    monkeypatch.setattr(ModelRegistry, 'resolve_model_cls', lambda *a, **k: (Model, None))
+    monkeypatch.setattr(compat, 'get_mamba_prefill_checkpoint_alignment', lambda c: 1)
+    assert alignment.configure_packed_hybrid(config, Backend)
+    assert config.cache_config.block_size == config.cache_config.mamba_block_size == 256
+    assert config.cache_config.mamba_page_size_padded is None
+
+
+def test_multiple_resident_groups_keep_one_host_prefix_and_independent_device_rows():
+    from vllm.v1.request import RequestStatus
+    source = api.MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=4,
+        dtype=torch.float16)
+    layers = ['a', 'b']
+    groups = [api.KVCacheGroup.from_layers({name:
+        managers.HiSparseSourceManager.layer_config(source) for name in layers}, host_resident=True)]
+    for name in layers:
+        groups.extend([
+            api.KVCacheGroup.from_layers({name + '.hisparse_resident':
+                managers.HiSparseResidentManager.layer_config(api.HiSparsePageSpec(
+                    block_size=4, page_size=32))}, enable_kv_transfer=False),
+            api.KVCacheGroup.from_layers({name + '.hisparse_hot':
+                managers.HiSparseHotManager.layer_config(api.HiSparseHotPageSpec(
+                    block_size=4, page_size=32), blocks_per_request=2)}, enable_kv_transfer=False)])
+    config = api.KVCacheConfig(64, [], groups, hisparse_host_num_blocks=32)
+    manager = KVCacheManager(config, 64, 4, 2, enable_caching=False)
+    c = get_hisparse_coordinator(manager)
+    request = NS(request_id='multi', num_tokens=16, num_prompt_tokens=16,
+        num_computed_tokens=0, num_in_flight_tokens=0, block_hashes=[], status=RequestStatus.WAITING)
+    assert manager.allocate_slots(request, 16) is not None
+    assert len(c.resident_managers) == len(c.hot_managers) == 2
+    rows = [m.get_residency_row('multi') for m in c.resident_managers]
+    assert not ({b.block_id for b in rows[0]} & {b.block_id for b in rows[1]})
+    c.advance_scheduled([('multi', 16)])
+    ids = [t.transfer_id for t in c.build_offload_command().page_transfers]
+    c.update_spills(dict.fromkeys(ids, 4), dict.fromkeys(ids, 3))
+    assert c.pending_spills
+    c.update_spills({}, dict.fromkeys(ids, 1))
+    assert not c.pending_spills and c.request_states['multi'].valid_pages
+
+
+@pytest.mark.parametrize('dtype,mode', [('auto', api.KVQuantMode.NONE),
+    ('bfloat16', api.KVQuantMode.NONE), ('fp8_ds_mla', api.KVQuantMode.FP8_PER_TENSOR),
+    ('fp8', api.KVQuantMode.FP8_PER_TENSOR), ('int4_per_token_head', api.KVQuantMode.INT4_PER_TOKEN_HEAD)])
+def test_quantization_mapping_uses_builtin_rules_without_new_wheel_registry(dtype, mode):
+    assert api.get_kv_quant_mode(dtype) is mode
+
+
+def test_old_engine_prefix_participation_excludes_auxiliary_hot_and_resident_groups():
+    alignment.install_legacy_group_access()
+    manager, _ = make_manager()
+    groups = manager.kv_cache_config.kv_cache_groups
+    assert [g.kv_cache_spec.prefix_cacheable for g in groups] == [True, False, False]
+    assert [g.kv_cache_spec.block_size for g in groups if g.kv_cache_spec.prefix_cacheable] == [2]
+
+
+def test_alignment_takes_priority_over_legacy_gather_flags_and_callbacks(monkeypatch):
+    from vllm_hcu.hisparse import sparse_gather
+    from vllm_hcu.patch.platform.core_fix import patch_hisparse_sparse_gather as patch
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_RESIDENCY', '1')
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_GATHER', '1')
+    assert not sparse_gather.gather_enabled()
+    assert not patch.apply_to_module()
+    sentinel = object()
+    inner = lambda *a, **k: sentinel
+    assert sparse_gather.wrap_sparse_fwd(inner)(object(), object(), object(), 1) is sentinel
+
+
+def test_native_lightop_symbols_work_without_triton(monkeypatch):
+    from vllm_hcu.hisparse.upstream.backend import HCUHiSparseBackend
+    from vllm_hcu.hisparse.triton import kernels
+    monkeypatch.setattr(kernels, 'triton', None)
+    for name in ('resolve_residency', 'invalidate_written_slots', 'gather_plan', 'gather_compact'):
+        monkeypatch.setattr(torch.ops.lightop, 'hisparse_' + name, lambda *a: None, raising=False)
+    HCUHiSparseBackend().check_available()
+
+
+def test_kimi_self_addressed_indexer_keeps_packed_manager_blocks(monkeypatch):
+    from vllm_hcu.hisparse.upstream.binding import resolve_hisparse_specs
+    from vllm_hcu.hisparse.upstream.dsa_cache import SelfAddressedMLASpec, KimiK3IndexerBackend
+    from vllm_hcu.v1.attention.backends.mla.flashmla_sparse import HcuFlashMLASparseBackend
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, _ = planning_case()
+    config.cache_config.block_size = 256
+    alignment.prepare_config(config)
+    source = api.MLAAttentionSpec(block_size=256, num_kv_heads=1, head_size=576,
+        dtype=torch.uint8, cache_dtype_str='fp8_ds_mla',
+        kv_quant_mode=api.KVQuantMode.FP8_PER_TENSOR, state_content_bytes=656,
+        cache_role=api.SparseCacheRole.SPARSE, topk_buffer_width=4)
+    indexer = SelfAddressedMLASpec(block_size=256, num_kv_heads=1, head_size=132,
+        dtype=torch.uint8, cache_role=api.SparseCacheRole.INDEXER)
+    layers = {'attn': managers.FullAttentionManager.layer_config(source),
+              'indexer': managers.FullAttentionManager.layer_config(indexer)}
+    modules = {'attn': NS(get_attn_backend=lambda: HcuFlashMLASparseBackend),
+               'indexer': NS(get_attn_backend=lambda: KimiK3IndexerBackend)}
+    resolved = resolve_hisparse_specs(config, layers, modules)
+    assert resolved['attn'].spec.block_size == resolved['indexer'].spec.block_size == 256
+    assert not resolved['indexer'].spec.uses_slot_mapping
+    assert resolved['attn.hisparse_resident'].spec.block_size == 256
+
+
+def test_factory_initialization_takes_speculative_margins_from_real_connector(monkeypatch):
+    from vllm_hcu.hisparse.upstream.conn_connector import HiSparseConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    previous, _ = make_manager()
+    manager = KVCacheManager(previous.kv_cache_config, 64, 2, 2,
+        enable_caching=False, max_in_flight_tokens=8)
+    config, _ = planning_case()
+    config.model_config.max_model_len = 64
+    config.cache_config.block_size = 2
+    config.scheduler_config.async_scheduling = True
+    config.num_speculative_tokens, config.num_lookahead_tokens = 3, 4
+    config.speculative_config = NS(method='dspark', use_eagle=lambda: True,
+        use_multi_module_mtp=lambda: False, num_speculative_tokens=3,
+        max_num_new_slots_for_drafting=4)
+    alignment.prepare_config(config)
+    connector = HiSparseConnector(config, KVConnectorRole.SCHEDULER, manager.kv_cache_config)
+    runtime = create_reclaim_runtime(NS(kv_cache_manager=manager), connector).install()
+    assert runtime.coordinator is connector.connector_scheduler.coordinator
+    assert runtime.coordinator.import_step_tokens == 8
+    assert runtime.coordinator.num_reprefillable_tokens == 0
+    assert runtime.install() is runtime

@@ -44,24 +44,29 @@ class StreamEventTransport:
 class OfficialExecutorRuntime:
     """Use upstream residency publication and allocator reuse notifications."""
     def __init__(self, scheduler, connector):
-        from .upstream.coordinator import get_hisparse_coordinator
         from .upstream.single_type_kv_cache_manager import HiSparseResidentManager
         self.scheduler, self.connector = scheduler, connector
-        self.coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+        self.coordinator = None
         self.group_indices = tuple(i for i, manager in enumerate(
             scheduler.kv_cache_manager.coordinator.single_type_managers)
             if isinstance(manager, HiSparseResidentManager))
 
     def install(self):
+        from .upstream.coordinator import get_hisparse_coordinator
         state = self.connector.connector_scheduler
         if state.coordinator is None:
+            # Connector binding supplies speculative import and re-prefill
+            # margins. Do not memoize a coordinator with zero defaults first.
             self.connector.bind_kv_cache_manager(self.scheduler.kv_cache_manager)
+        self.coordinator = get_hisparse_coordinator(self.scheduler.kv_cache_manager)
         if state.coordinator is not self.coordinator:
             raise RuntimeError('executor and connector disagree on residency owner')
         return self
 
     def stats(self):
         c = self.coordinator
+        if c is None:
+            raise RuntimeError('install the HiSparse executor before reading stats')
         return dict(pending_page_transfers=len(c.pending_spills),
                     gpu_free_blocks=c.gpu_pool.get_num_free_blocks(),
                     host_free_blocks=c.get_host_block_pool().get_num_free_blocks())

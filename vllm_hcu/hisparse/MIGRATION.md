@@ -1,5 +1,24 @@
 # HiSparse → HCU 迁移说明（夜间任务 3 第一版）
 
+## 2026-11-26 当前入口：上游 PR #67262 对齐
+
+当前实现和限制见 [HISPARSE_ALIGNMENT.md](../../docs/HISPARSE_ALIGNMENT.md)。
+`10e9819` 移植固定上游 SHA `88fb108cbf826876a845fc8d182b3195a847743f` 的
+完整 manager/planner/coordinator/runtime/worker/index-group/DSA 依赖；
+`b72a7bd` 提供 wheel import hook、真实服务 factory、native spec/metadata 适配、
+KDA+DSA packing、prefix lookahead 和 forward 前 residency 发布。
+`VLLM_HCU_HISPARSE_ALIGNMENT=1` 必须在 vLLM 导入前设置，connector 配置示例见上述文档。
+
+四个算子有 torch 参考实现、Triton 实现与插件注册，优先使用 wheel 原生符号。
+对齐模式使用 `upstream/` 的真实 allocator 和 stream/event/DMA worker，
+不使用历史章节中的 CPU-only executor 或 manager sentinel。
+
+最终代码 `91f2f2a`：指定测试 **818 passed, 19 skipped, 3757 deselected**；新增对齐测试 **54 项通过**。
+checkpoint 后 prefill out ABI、dtype registry、prefix policy、旧 gather 隔离、packed block、
+factory speculative 参数初始化均已修正并逐项提交，完整记录见对齐文档。
+**GPU 未验证；所有设备路径 UNTESTED ON DEVICE。** 已写实现、已测语义和待验证项
+在对照表分别标注。下文为历史里程碑记录，旧“缺失/后续移植”描述不代表当前入口。
+
 参考实现：vLLM main 分支
 - `vllm/v1/hisparse/{backend,binding,block_pool,coordinator,layout,runtime,types}.py`
 - `vllm/distributed/kv_transfer/kv_connector/v1/hisparse/{connector,worker,stats}.py`

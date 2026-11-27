@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 
 def apply_to_module(module: ModuleType | None = None) -> bool:
+    if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+        return False
     if (os.environ.get(_ENV) != "1"
             and os.environ.get("VLLM_HCU_HISPARSE_RESIDENCY") != "1"):
         return False

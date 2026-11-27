@@ -163,6 +163,10 @@ class LegacyGroupSpec:
     def max_num_blocks_per_req(self, config, max_len):
         return self.group.max_num_blocks_per_req(config, max_len)
 
+    @property
+    def prefix_cacheable(self):
+        return self.group.prefix_cacheable
+
 
 def install_legacy_group_access():
     from .upstream.interface import KVCacheGroup
@@ -227,7 +231,8 @@ def install_planning(module):
             dispatch._hcu_alignment = True
             return dispatch
         setattr(module, name, wrap(original, name))
-    for name in ('generate_scheduler_kv_cache_config', 'get_max_concurrency_for_kv_cache_config'):
+    for name in ('generate_scheduler_kv_cache_config', 'get_max_concurrency_for_kv_cache_config',
+                 'get_kv_cache_capacity', 'update_kv_cache_capacity'):
         original = getattr(module, name, None)
         if original is None or getattr(original, '_hcu_alignment', False):
             continue

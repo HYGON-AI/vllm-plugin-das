@@ -264,6 +264,22 @@ class HcuFlashMLASparseImpl(FlashMLASparseImpl):
 
 
 class HcuFlashMLASparseBackend(FlashMLASparseBackend):
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
+        if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+            # The aligned implementation converts packed physical rows itself;
+            # its manager block may contain several 64-token kernel pages.
+            from vllm.v1.attention.backend import MultipleOf
+            return [MultipleOf(64)]
+        return FlashMLASparseBackend.get_supported_kernel_block_sizes()
+
+    @classmethod
+    def customize_spec(cls, spec):
+        if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') == '1':
+            from vllm_hcu.hisparse.upstream.flashmla_sparse import FlashMLASparseBackend as Aligned
+            return Aligned.customize_spec(spec)
+        return super().customize_spec(spec)
+
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # K3.1 packs the per-DSA-layer indexer pages (132 B/token) beside

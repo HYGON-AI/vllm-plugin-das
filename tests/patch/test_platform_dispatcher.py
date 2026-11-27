@@ -111,6 +111,11 @@ def test_platform_core_inventory_is_explicit_and_ordered():
         ("platform.core_fix.step5_splitting_ops", "vllm.config.compilation"),
         ("platform.core_fix.step5_compile_prefix", "vllm.compilation.decorators"),
         ("platform.core_fix.step5_ep_graph_capture", "vllm.distributed.parallel_state"),
+        ("platform.core.kimi_k3_smoke_layer_filter", "vllm.model_executor.model_loader.default_loader"),
+        ("platform.core.gdn_conv_tp_packing", "vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn"),
+        ("platform.core.decode_bench_fp8_fill", "vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector"),
+        ("platform.core_fix.kimi_k31_kv_cache_groups", "vllm.v1.core.kv_cache_utils"),
+        ("platform.core.kimi_tiktoken_fast_encode", "vllm.tokenizers.registry"),
     )
 
 

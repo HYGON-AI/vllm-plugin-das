@@ -7,6 +7,10 @@ from .upstream import interface as api
 
 
 class _Sizing:
+    @property
+    def prefix_cacheable(self):
+        return self._hcu_group.prefix_cacheable
+
     def max_num_blocks_per_req(self, config, max_len):
         return self._hcu_group.max_num_blocks_per_req(config, max_len)
 

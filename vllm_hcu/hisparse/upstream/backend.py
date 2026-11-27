@@ -22,7 +22,8 @@ class HCUHiSparseBackend:
     def check_available(self):
         from ..triton.kernels import triton
         names = ('resolve_residency', 'invalidate_written_slots', 'gather_plan', 'gather_compact')
-        native = all(getattr(torch.ops._C_cache_ops, 'hisparse_' + name, None) is not None for name in names)
+        native = all(any(getattr(getattr(torch.ops, namespace), 'hisparse_' + name, None) is not None
+                         for namespace in ('_C_cache_ops', 'lightop')) for name in names)
         if triton is None and not native:
             raise RuntimeError('HiSparse requires Triton or native cache operators')
 
