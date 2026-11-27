@@ -6,7 +6,7 @@ from hcu_vllm_das.quantization.v41_int8_projections import grouped_projection
 
 
 @pytest.mark.hcu
-@pytest.mark.parametrize("rows", [0, 1, 33])
+@pytest.mark.parametrize("rows", [0, 1, 33, 513])
 def test_grouped_wo_a_matches_integer_reference(rows):
     generator = torch.Generator(device="cuda").manual_seed(77)
     groups, rank, width = 8, 1024, 4096

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Channel-INT8 output projections for the optional V4.1 W4A8 export."""
 import re
+from functools import lru_cache
 from types import MethodType
 
 import torch
@@ -41,6 +42,12 @@ def _grouped_mm(X, W, XS, WS, Y, M, G: tl.constexpr, K: tl.constexpr, N: tl.cons
              (m[:, None] < M) & (n[None, :] < N))
 
 
+@lru_cache(maxsize=None)
+def _is_gfx938(device):
+    properties = torch.cuda.get_device_properties(device)
+    return getattr(properties, "gcnArchName", "").split(":")[0] == "gfx938"
+
+
 def grouped_projection(x, weight, scale):
     from lightop.quant import per_token_quant_int8
 
@@ -49,8 +56,15 @@ def grouped_projection(x, weight, scale):
     result = x.new_empty((rows, groups, rank))
     if rows:
         codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
-        _grouped_mm[(triton.cdiv(rows, 32), triton.cdiv(rank, 64), groups)](
-            codes, weight, scales, scale, result, rows, groups, width, rank, 32, 64, 64)
+        # A full 32K-token PCP8 prefill step supplies 4096 rows per rank.
+        # Wider tiles reuse activations across more output channels on gfx938.
+        if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _is_gfx938(x.device):
+            bm, bn, warps = 128, 256, 8
+        else:
+            bm, bn, warps = 32, 64, 4
+        _grouped_mm[(triton.cdiv(rows, bm), triton.cdiv(rank, bn), groups)](
+            codes, weight, scales, scale, result, rows, groups, width, rank, bm, bn, 64,
+            num_warps=warps)
     return result
 
 
