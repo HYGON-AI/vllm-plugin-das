@@ -248,7 +248,7 @@ def test_balanced_pcp_replay_covers_every_position_once(lengths, monkeypatch):
     manager = object.__new__(WindowBalancedPCPManager)
     manager.pcp_world_size = 8
     monkeypatch.setattr('hcu_vllm_das.dsv41.pcp_replay.active_prefill_pages',
-                        lambda: NS(complete_prompts=True))
+                        lambda: NS(complete_prompts=True, has_cached_prefix=False))
     seen = [np.zeros(n, dtype=np.uint8) for n in lengths]
     prefills = np.ones(len(lengths), dtype=np.bool_)
     for rank in range(8):
@@ -265,10 +265,11 @@ def test_balanced_pcp_replay_covers_every_position_once(lengths, monkeypatch):
 
 
 @pytest.mark.parametrize("lengths,prefills,pages", [
-    ([4096, 4101], [True, True], NS(complete_prompts=True)),
-    ([4096, 1], [True, False], NS(complete_prompts=True)),
-    ([1024], [True], NS(complete_prompts=True)),
-    ([49152], [True], NS(complete_prompts=False)),
+    ([4096, 4101], [True, True], NS(complete_prompts=True, has_cached_prefix=False)),
+    ([4096, 1], [True, False], NS(complete_prompts=True, has_cached_prefix=False)),
+    ([1024], [True], NS(complete_prompts=True, has_cached_prefix=False)),
+    ([49152], [True], NS(complete_prompts=False, has_cached_prefix=False)),
+    ([5120], [True], NS(complete_prompts=True, has_cached_prefix=True)),
     ([16384], [True], None),
 ])
 def test_balanced_pcp_replay_delegates_other_batches(lengths, prefills, pages, monkeypatch):

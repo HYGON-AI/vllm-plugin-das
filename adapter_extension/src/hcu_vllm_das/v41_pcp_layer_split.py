@@ -78,10 +78,16 @@ class LayerSplitAttentionMixin:
         if state is not None:
             prefix = self.swa_cache_layer.prefix
             pages = active_prefill_pages()
-            if pages is not None and pages.take_local_swa(prefix, get_forward_context().attn_metadata):
-                return
-            broadcast_kv_source_cache(prefix, swa_cache_owner_rank(prefix, state[0]),
-                                      self.swa_cache_layer.kv_cache)
+            owner = swa_cache_owner_rank(prefix, state[0])
+            if pages is not None:
+                metadata = get_forward_context().attn_metadata
+                if pages.take_local_swa(prefix, metadata):
+                    history = pages.local_write_history(prefix, metadata)
+                    if history is not None:
+                        broadcast_kv_source_cache(prefix, owner, self.swa_cache_layer.kv_cache,
+                                                  page_ids=history)
+                    return
+            broadcast_kv_source_cache(prefix, owner, self.swa_cache_layer.kv_cache)
 
     def _broadcast_compressed_cache(self):
         state = layer_split_state()

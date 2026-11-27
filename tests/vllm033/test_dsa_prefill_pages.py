@@ -49,7 +49,7 @@ def test_fresh_prefill_unions_request_pages_at_the_scheduler_group_index():
 
 
 @pytest.mark.parametrize('attr,value', [
-    ('num_computed_tokens', 1), ('replay_start', 1), ('mm_features', [object()]),
+    ('num_computed_tokens', -1), ('num_computed_tokens', 32), ('replay_start', 1), ('mm_features', [object()]),
     ('scheduled', 97), ('block_ids', ([1], [1], [5, 0])),
     ('block_ids', ([1], [1], [5, 16])), ('block_ids', ([1], [1], [5])),
 ])
@@ -342,3 +342,37 @@ def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
     plan.local_swa_write = (later, replay_meta)
     assert plan.take_local_swa(later, replay_meta)
     assert not plan.take_local_swa(later, replay_meta)
+
+
+@pytest.mark.parametrize('count,keep', [(320, False), (64, False), (320, True)])
+def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
+    import torch
+    from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
+
+    cut, later = (main(i) + '.swa_cache' for i in (20, 21))
+    window, start, size = 128, 513, 64
+    req = swa_request('hit', start + count, 0, prompt_logprobs=keep)
+    req.num_computed_tokens, req.scheduled = start, count
+    ids = req.block_ids[2]
+    batch = output(req)
+    group = PageGroup(2, size, 64, (cut, later), window)
+    assert set(fresh_prefill_page_ids(batch, (group,))[2]) == set(ids)
+    # Old SWA pages may have been freed. The planner must never transfer them.
+    ids[:(start-window+1)//size] = [0] * ((start-window+1)//size)
+    plan = PrefillPages({}, {}, complete_prompts=True)
+    layers = NS(window=window, first_swa_prefix=cut, replay_batch=None)
+    state = NS(decoder_replay_layers=layers,
+               vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
+    _add_swa_pages(plan, (group,), batch, state, torch.device('cpu'))
+    meta = {}
+    def blocks(first, stop):
+        return {ids[pos // size] for pos in range(first, stop)}
+    assert set(plan.ids(cut, meta).tolist()) == blocks(start-window+1, start+count)
+    assert plan.can_fill_swa(cut, meta)
+    assert set(plan.local_write_history(cut, meta).tolist()) == blocks(start-window+1, start)
+    layers.replay_batch = NS(forward_context=NS(attn_metadata=meta))
+    trimmed = count > window and not keep
+    assert plan.can_fill_swa(later, meta) == trimmed
+    assert not plan.can_fill_swa(cut, meta)
+    floor = start + count - window if trimmed else start-window+1
+    assert set(plan.ids(later, meta).tolist()) == blocks(floor, start+count)

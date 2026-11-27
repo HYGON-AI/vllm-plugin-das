@@ -454,7 +454,7 @@ def _swa_live_block_ids(meta, prefix, num_blocks):
     return sorted(selected)
 
 
-def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.Tensor):
+def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.Tensor, *, page_ids=None):
     """Make the requested owner pages visible in the local scratch view.
 
     The scheduler supplies the global union for a fresh text prefill. Other
@@ -471,7 +471,9 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError('DSA layer split broadcast requires eager execution')
     prefill = active_prefill_pages()
-    planned_ids = None if prefill is None else prefill.ids(prefix, metadata)
+    planned_ids = page_ids
+    if planned_ids is None and prefill is not None:
+        planned_ids = prefill.ids(prefix, metadata)
     is_main = not prefix.endswith(('.indexer.k_cache', '.swa_cache'))
     if planned_ids is not None and is_main and prefill.ready(prefix):
         return local_cache

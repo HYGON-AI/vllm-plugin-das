@@ -32,7 +32,7 @@ class WindowBalancedPCPManager(PCPManager):
     def _balanced(self, lengths, prefilling):
         peers = self.pcp_world_size
         pages = active_prefill_pages()
-        return (pages is not None and pages.complete_prompts
+        return (pages is not None and pages.complete_prompts and not pages.has_cached_prefix
                 and len(lengths) > 0 and prefilling.all()
                 and (lengths >= 2 * peers * self.window).all()
                 and (lengths % peers == 0).all())

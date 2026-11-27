@@ -72,6 +72,16 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
     )
     if plan is None:
         return
+    requests = batch.scheduled_new_reqs
+    cached = [req for req in requests if req.num_computed_tokens]
+    if replay is not None:
+        pages.replay_reads_history = any(
+            batch.num_scheduled_tokens[req.req_id] <= replay.window
+            or model_state.vllm_config.aux_output_config.enable_return_routed_experts
+            or (req.sampling_params is not None and (
+                req.sampling_params.prompt_logprobs is not None
+                or req.sampling_params.prompt_logprob_token_ids is not None))
+            for req in cached)
     pages.replay_layers = replay
     for group in groups:
         full, first_replay, later_replay = plan[group.slot]
@@ -79,7 +89,18 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
         for ids in (full, first_replay, later_replay):
             if ids is not None and ids not in uploaded:
                 uploaded[ids] = _upload(ids, device)
+        # The native all-gather writes the suffix on every rank. Only pages
+        # intersecting the preceding window still need the owner's contents.
+        history = set()
+        for req in cached:
+            start = req.num_computed_tokens
+            first = max(0, start - group.sliding_window + 1) // group.block_size
+            stop = (start + group.block_size - 1) // group.block_size
+            history.update(req.block_ids[group.slot][first:stop])
+        history_ids = _upload(sorted(history), device) if history else None
         for prefix in group.prefixes:
+            if history_ids is not None:
+                pages.swa_history_by_prefix[prefix] = history_ids
             pages.by_prefix[prefix] = uploaded[full]
             if replay is not None:
                 ids = first_replay if prefix == replay.first_swa_prefix else later_replay
@@ -120,9 +141,13 @@ class LayerSplitPrefillRunnerMixin:
                         group_by_prefix[prefix] = group.slot
                 # A partial first chunk has fresh pages too. Preserve Core's
                 # partition and KV transport when a later step must resume it.
-                complete = all(scheduler_output.num_scheduled_tokens[req.req_id] == len(req.prompt_token_ids)
+                complete = all(req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id]
+                               == len(req.prompt_token_ids)
                                for req in scheduler_output.scheduled_new_reqs)
-                pages = PrefillPages(by_prefix, group_by_prefix, complete_prompts=complete)
+                pages = PrefillPages(
+                    by_prefix, group_by_prefix, complete_prompts=complete,
+                    has_cached_prefix=any(req.num_computed_tokens > 0
+                                          for req in scheduler_output.scheduled_new_reqs))
                 _add_swa_pages(pages, swa_groups, scheduler_output,
                                getattr(self, 'model_state', None), self.device)
         # The native replay view is rebuilt from the same physical block

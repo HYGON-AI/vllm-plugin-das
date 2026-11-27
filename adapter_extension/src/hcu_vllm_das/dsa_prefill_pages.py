@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host page plans and receive-slot validity for a fresh LayerSplit prefill."""
+"""Host page plans and receive-slot validity for newly admitted LayerSplit prefills."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -27,9 +27,10 @@ def _fresh_prefill_requests(output):
         return None
     for rid, count in scheduled.items():
         req = requests[rid]
-        if (type(count) is not int or count <= 0 or req.num_computed_tokens
+        if (type(count) is not int or count <= 0 or type(req.num_computed_tokens) is not int
+                or req.num_computed_tokens < 0
                 or req.replay_start or req.prompt_token_ids is None
-                or req.mm_features or count > len(req.prompt_token_ids)):
+                or req.mm_features or req.num_computed_tokens + count > len(req.prompt_token_ids)):
             return None
     return requests
 
@@ -47,7 +48,7 @@ def _request_pages(req, group, start, end):
 
 
 def fresh_prefill_page_ids(output, groups):
-    """Exact global page union for new text requests with no previous KV."""
+    """Exact global page union for newly admitted text prefills, including prefix hits."""
     requests = _fresh_prefill_requests(output)
     if requests is None:
         return None
@@ -55,7 +56,8 @@ def fresh_prefill_page_ids(output, groups):
     for group in groups:
         selected = set()
         for rid, count in output.num_scheduled_tokens.items():
-            active = _request_pages(requests[rid], group, 0, count)
+            req = requests[rid]
+            active = _request_pages(req, group, 0, req.num_computed_tokens + count)
             if active is None:
                 return None
             selected.update(active)
@@ -66,9 +68,8 @@ def fresh_prefill_page_ids(output, groups):
 def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False):
     """Global SWA page unions for full, first replay and later replay views.
 
-    PCP partitions a fresh prompt into contiguous segments. Each segment reads
-    its query rows plus up to window-1 preceding rows; the union for the full
-    view is the entire prompt. At the replay cut, the first layer already wrote
+    PCP partitions scheduled rows into contiguous segments. Together they read
+    the suffix plus at most window-1 preceding cached rows. At the replay cut, the first layer already wrote
     the full KV and reads the kept tail plus its history. Later layers only
     wrote the tail, and Core floors their reads at the replay boundary.
     """
@@ -84,7 +85,10 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
         trimmed = False
         for rid, count in output.num_scheduled_tokens.items():
             req = requests[rid]
-            active = _request_pages(req, group, 0, count)
+            start = req.num_computed_tokens
+            end = start + count
+            first_page = max(0, start - window + 1) // group.block_size
+            active = _request_pages(req, group, first_page * group.block_size, end)
             if active is None:
                 return None
             full.update(active)
@@ -93,17 +97,21 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
             params = req.sampling_params
             keep = keep_prompt_rows or (params is not None and (
                 params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None))
-            tail_start = 0 if keep else max(0, count - replay_window)
-            trimmed |= tail_start > 0
+            drop = 0 if keep else max(0, count - replay_window)
+            trimmed |= drop > 0
+            tail_start = start + drop
             # All subranges use coordinates already validated by the full view.
             halo_page = max(0, tail_start - window + 1) // group.block_size
-            first_replay.update(active[halo_page:])
-            later_replay.update(active[tail_start // group.block_size:])
+            first_replay.update(active[halo_page - first_page:])
+            # Core clamps the later replay floor only for trimmed requests.
+            later_replay.update(active[tail_start // group.block_size - first_page:] if drop else active)
         # At the cut, Core can retain zero-query PCP segments after another
         # request's first live prefill row. Their gather still includes the
         # old window halo. Keep native selection at this one layer for batches
         # where that can happen. Later replay floors those empty spans to zero.
-        first_is_exact = replay_window is not None and (len(requests) == 1 or not trimmed)
+        first_is_exact = replay_window is not None and (
+            not trimmed or (len(requests) == 1
+                            and all(req.num_computed_tokens == 0 for req in requests.values())))
         result[group.slot] = (
             tuple(sorted(full)),
             tuple(sorted(first_replay)) if first_is_exact else None,
@@ -122,6 +130,9 @@ class PrefillPages:
 
     complete_prompts: bool = False
     local_swa_write: tuple[str, object] | None = None
+    swa_history_by_prefix: dict = field(default_factory=dict)
+    replay_reads_history: bool = False
+    has_cached_prefix: bool = False
 
     def can_fill_swa(self, prefix, metadata):
         # Only independent SWA pools with known fresh pages are registered.
@@ -132,8 +143,15 @@ class PrefillPages:
         layers = self.replay_layers
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
-            return prefix != layers.first_swa_prefix and prefix in self.swa_replay_by_prefix
+            return (not self.replay_reads_history and prefix != layers.first_swa_prefix
+                    and prefix in self.swa_replay_by_prefix)
         return True
+
+    def local_write_history(self, prefix, metadata):
+        replay = None if self.replay_layers is None else self.replay_layers.replay_batch
+        if replay is not None and metadata is replay.forward_context.attn_metadata:
+            return None
+        return self.swa_history_by_prefix.get(prefix)
 
     def take_local_swa(self, prefix, metadata):
         entry, self.local_swa_write = self.local_swa_write, None
