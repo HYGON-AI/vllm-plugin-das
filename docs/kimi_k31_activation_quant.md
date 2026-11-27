@@ -1,6 +1,6 @@
 # Kimi K3.1 RMSNorm/SiTU and INT8 quantization
 
-This optional path fuses eligible BF16 producers with symmetric per-token INT8
+This default-on path fuses eligible BF16 producers with symmetric per-token INT8
 quantization and passes the explicit `(int8_activation, fp32_scale)` pair to the
 existing INT8 linear implementation. Model weights and communication scheduling
 are unchanged. Metadata/BoltOPs defaults are described separately in
@@ -14,7 +14,7 @@ export VLLM_HCU_USE_FUSED_RMS_QUANT=1
 export VLLM_HCU_K3_FUSED_ACT_QUANT=1
 ```
 
-`VLLM_HCU_K3_FUSED_ACT_QUANT` defaults to `0`; set it to `0` to restore the
+`VLLM_HCU_K3_FUSED_ACT_QUANT` defaults to `1`; set it to `0` to restore the
 original producers and quantization. The custom-op master switch, fused-input
 gate and unsupported-input fallback remain effective. Source-pair borrowing is
 disabled during `torch.compile`.

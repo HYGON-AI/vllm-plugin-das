@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Default-off K3 producer/INT8 fusion with native RMS operation ordering."""
+"""Default-on K3 producer/INT8 fusion with native RMS operation ordering."""
 from __future__ import annotations
 
 import math
@@ -64,7 +64,7 @@ def source_pair(x):
 
 
 def enabled():
-    if os.environ.get("VLLM_HCU_K3_FUSED_ACT_QUANT", "0") != "1":
+    if os.environ.get("VLLM_HCU_K3_FUSED_ACT_QUANT", "1") != "1":
         return False
     from vllm_hcu.platforms import envs as henvs
     # apply_int8_linear must consume the explicit pair instead of quantizing

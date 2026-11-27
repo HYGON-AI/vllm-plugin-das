@@ -54,13 +54,21 @@ def cpu_fusion(monkeypatch):
 
 def test_default_and_master_gate(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_K3_FUSED_ACT_QUANT", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_RMS_QUANT", "1")
+    assert fusion.enabled()
+    assert fusion.try_rms(None, torch.zeros(1, 4, dtype=torch.bfloat16)) is None
+    monkeypatch.setenv("VLLM_HCU_K3_FUSED_ACT_QUANT", "0")
     assert not fusion.enabled()
     assert fusion.try_rms(None, None) is None
     monkeypatch.setenv("VLLM_HCU_K3_FUSED_ACT_QUANT", "1")
-    from vllm_hcu.platforms import envs as henvs
-    monkeypatch.setattr(henvs, "fused_rms_quant_enabled", lambda: False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert not fusion.enabled()
-    monkeypatch.setattr(henvs, "fused_rms_quant_enabled", lambda: True)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_RMS_QUANT", "0")
+    assert not fusion.enabled()
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_RMS_QUANT", "1")
+    assert fusion.enabled()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert not fusion.enabled(), "opaque source borrowing must stay outside torch.compile"
 
