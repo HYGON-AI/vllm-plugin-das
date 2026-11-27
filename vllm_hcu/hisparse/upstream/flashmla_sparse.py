@@ -49,7 +49,7 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
     split_prefill_chunks,
 )
-from vllm.v1.attention.ops.flashmla import (
+from vllm_hcu.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
     flash_mla_with_kvcache,
     get_mla_metadata,

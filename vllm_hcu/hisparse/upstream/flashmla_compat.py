@@ -4,7 +4,7 @@
 UNTESTED ON DEVICE. The wheel returns (output, max_logits, lse) and has no
 ``out`` argument; preserve that ordering and honor the caller's buffer.
 """
-from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd as native_sparse_fwd
+from vllm_hcu.v1.attention.ops.flashmla import flash_mla_sparse_fwd as native_sparse_fwd
 
 
 def flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v=512, attn_sink=None,

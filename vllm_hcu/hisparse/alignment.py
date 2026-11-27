@@ -14,6 +14,7 @@ import hashlib
 import torch
 
 RUNNER = ContextVar('hcu_hisparse_runner', default=None)
+DUMMY_RUN = ContextVar('hcu_hisparse_dummy_run', default=False)
 ENGINE_CONFIG = ContextVar('hcu_hisparse_engine_config', default=None)
 _CONFIG_KEY = 'hcu_hisparse_alignment'
 
@@ -455,14 +456,18 @@ def install_runner(module):
         return batch
     cls.prepare_inputs = prepare
     original_execute = cls.execute_model
+    execute_signature = inspect.signature(original_execute)
     @functools.wraps(original_execute)
     def execute(self, *args, **kwargs):
         self._hcu_hisparse_batch = None
         self._hcu_hisparse_metadata = None
         token = RUNNER.set(self)
+        dummy = execute_signature.bind(self, *args, **kwargs).arguments.get('dummy_run', False)
+        dummy_token = DUMMY_RUN.set(dummy)
         try:
             return original_execute(self, *args, **kwargs)
         finally:
+            DUMMY_RUN.reset(dummy_token)
             RUNNER.reset(token)
     cls.execute_model = execute
     cls._hcu_alignment = True
@@ -575,7 +580,16 @@ def install_mla_layer(module):
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         if self.hisparse_cache is not None:
-            metadata = forward_signature.bind(self, *args, **kwargs).arguments['attn_metadata']
+            bound = forward_signature.bind(self, *args, **kwargs)
+            if DUMMY_RUN.get():
+                # Idle DP ranks still run the model's EP collectives, but have
+                # no request-owned resident slots. Use the wheel's zero-output
+                # attention path instead of consuming the NULL block table.
+                self.impl.prepare_for_batch(None)
+                self._hcu_hisparse_writer_prepared = False
+                bound.arguments['attn_metadata'] = None
+                return original_forward(*bound.args, **bound.kwargs)
+            metadata = bound.arguments['attn_metadata']
             self.impl.record_logical_topk_ready()
             if getattr(self, '_hcu_hisparse_writer_prepared', False):
                 self._hcu_hisparse_writer_prepared = False
@@ -599,6 +613,8 @@ def bind_mla_cache_writer(layer):
         if isinstance(raw, list):
             raw = raw[0] if raw else None
         metadata = raw[layer.layer_name] if isinstance(raw, dict) else raw
+        if DUMMY_RUN.get():
+            metadata = None
         layer._hcu_hisparse_writer_prepared = False
         layer.impl.prepare_for_batch(metadata)
         # Profiling runs before the resident cache is bound and has no real

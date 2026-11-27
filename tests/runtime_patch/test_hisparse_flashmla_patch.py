@@ -240,7 +240,7 @@ def test_hisparse_aligned_builder_retains_upstream_metadata_types(
             slot_mapping=torch.tensor([0, 1]), block_table=torch.zeros(1, 1),
             req_id_per_token=torch.tensor([0, 0]),
             num_decodes=1, num_decode_tokens=2)
-        metadata.shardq = None  # Published by the common builder after construction.
+        assert metadata.shardq is None  # Defaults on the plugin dataclass, even with the old wheel.
         return metadata
 
     monkeypatch.setattr(base, '__init__', base_init)
@@ -293,3 +293,129 @@ def test_hisparse_flashmla_rejects_unaudited_signature_drift(
         patch.apply_to_module(runtime.flash)
     assert not getattr(runtime.flash, patch._MARKER, False)
     assert runtime.flash.flash_mla_with_kvcache is before
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_hisparse_aligned_builder_constructs_real_hcu_scheduler_without_facade_globals(monkeypatch, mixed):
+    """The inherited methods execute with their defining module's globals."""
+    from vllm_hcu.hisparse.upstream import flashmla_sparse as aligned
+    from vllm_hcu.hisparse.upstream import flashmla_compat
+    from vllm_hcu.v1.attention.ops import flashmla as hcu_ops
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('constructing lazy scheduler metadata must not initialize a device')
+    monkeypatch.setattr(torch.cuda, '_lazy_init', forbidden)
+    monkeypatch.setattr(torch.cuda, 'current_device', forbidden)
+    # No source-global or provider monkeypatches: exercise the deployed HCU
+    # constructor, including the original separate-prefill/decode startup path.
+    builder = object.__new__(aligned.FlashMLASparseMetadataBuilder)
+    builder.max_model_len_tensor = torch.tensor([200000], dtype=torch.int32)
+    builder.dummy_block_table = torch.zeros((1, 1), dtype=torch.int32)
+    builder.pcp_dcp_kv_gather = False
+    if mixed:
+        metadata = builder._build_fp8_mixed_decode_prefill()
+    else:
+        metadata = builder._build_fp8_separate_prefill_decode(
+            NS(num_actual_tokens=1, query_start_loc_cpu=torch.tensor([0, 1]),
+               seq_lens=torch.tensor([1], dtype=torch.int32)),
+            NS(num_decodes=1, num_prefills=0, num_decode_tokens=1),
+        ).decode.kernel_metadata
+    assert aligned.get_mla_metadata is hcu_ops.get_mla_metadata
+    assert aligned.FlashMLASchedMeta is hcu_ops.FlashMLASchedMeta
+    assert aligned.flash_mla_with_kvcache is hcu_ops.flash_mla_with_kvcache
+    assert flashmla_compat.native_sparse_fwd is hcu_ops.flash_mla_sparse_fwd
+    assert isinstance(metadata.scheduler_metadata, hcu_ops.FlashMLASchedMeta)
+    assert not metadata.scheduler_metadata.have_initialized
+    assert metadata.scheduler_metadata.tile_scheduler_metadata is None
+    assert metadata.dummy_block_table.data_ptr() == builder.dummy_block_table.data_ptr()
+
+
+def test_hisparse_hcu_route_with_native_flashmla_extension_missing():
+    """Fresh import and both kernel dispatches while the CUDA extension is absent."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent('''
+        import importlib
+        import importlib.abc
+        import sys
+        from types import SimpleNamespace as NS
+        class MissingCUDAFlashMLA(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == 'vllm._flashmla_C' or fullname.startswith('vllm._flashmla_C.'):
+                    raise ModuleNotFoundError('simulated missing native FlashMLA', name=fullname)
+        sys.meta_path.insert(0, MissingCUDAFlashMLA())
+        try:
+            importlib.import_module('vllm._flashmla_C')
+        except ModuleNotFoundError as error:
+            assert error.name == 'vllm._flashmla_C'
+        else:
+            raise AssertionError('native CUDA extension must remain unavailable')
+        import torch
+        def forbidden(*args, **kwargs):
+            raise AssertionError('CPU regression must not initialize a device')
+        torch.cuda._lazy_init = forbidden
+        torch.cuda.current_device = forbidden
+        torch.cuda.is_available = lambda: False
+        from vllm_hcu.hisparse import alignment
+        from vllm_hcu.hisparse.upstream import attn_utils, sparse_mla_attention
+        from vllm_hcu.hisparse.upstream import flashmla_sparse as aligned
+        from vllm_hcu.hisparse.upstream import flashmla_compat
+        from vllm_hcu.v1.attention.ops import flashmla as hcu
+        assert hcu._is_flashmla_available()[0]
+        assert aligned.get_mla_metadata is hcu.get_mla_metadata
+        assert flashmla_compat.native_sparse_fwd is hcu.flash_mla_sparse_fwd
+        builder = object.__new__(aligned.FlashMLASparseMetadataBuilder)
+        builder.max_model_len_tensor = torch.tensor([200000], dtype=torch.int32)
+        builder.dummy_block_table = torch.zeros(1, 1, dtype=torch.int32)
+        builder.pcp_dcp_kv_gather = False
+        meta = builder._build_fp8_mixed_decode_prefill()
+        separate = builder._build_fp8_separate_prefill_decode(
+            NS(num_actual_tokens=1, query_start_loc_cpu=torch.tensor([0, 1]),
+               seq_lens=torch.tensor([1], dtype=torch.int32)),
+            NS(num_decodes=1, num_prefills=0, num_decode_tokens=1))
+        assert isinstance(meta.scheduler_metadata, hcu.FlashMLASchedMeta)
+        assert isinstance(separate.decode.kernel_metadata.scheduler_metadata, hcu.FlashMLASchedMeta)
+        # Exercise the production install order, then CPU kernel spies at the
+        # plugin boundary; the scheduler above is the real HCU implementation.
+        facade = importlib.import_module('vllm.v1.attention.backends.mla.flashmla_sparse')
+        alignment.install_sparse_backend(facade)
+        calls = []
+        def decode(**kwargs):
+            calls.append('fp8')
+            q = kwargs['q']
+            return q.clone(), torch.zeros(q.shape[0], q.shape[2], q.shape[1])
+        def prefill(q, kv, indices, sm_scale, d_v=512, attn_sink=None, topk_length=None):
+            calls.append('bf16')
+            return q.clone(), None, torch.zeros(q.shape[:2])
+        hcu.flash_mla_with_kvcache = decode
+        hcu.flash_mla_sparse_fwd = prefill
+        from vllm_hcu.patch.worker.op_opt import patch_flashmla_sparse as patch
+        patch.apply_to_module(facade)
+        facade.current_platform = NS(is_rocm=lambda: True)
+        from vllm_hcu.v1.attention.backends.mla.flashmla_sparse import HcuFlashMLASparseBackend
+        assert HcuFlashMLASparseBackend.get_impl_cls() is aligned.FlashMLASparseImpl
+        impl = object.__new__(aligned.FlashMLASparseImpl)
+        impl.softmax_scale, impl.fp8_decode_padded_heads = .25, 64
+        q = torch.ones(1, 1, 24, 4)
+        out, _ = impl._fp8_flash_mla_kernel(q, torch.zeros(2, 64, 8),
+            torch.zeros(1, 1, 2, dtype=torch.int32), meta)
+        assert torch.equal(out, q)
+        impl.prefill_padding = 64
+        q = torch.ones(1, 64, 4)
+        out, _ = impl._bf16_flash_mla_kernel(q, torch.zeros(2, 64, 4),
+            torch.zeros(1, 2, dtype=torch.int32), actual_num_heads=24)
+        assert torch.equal(out, q[:, :24])
+        assert calls == ['fp8', 'bf16']
+        assert 'vllm._flashmla_C' not in sys.modules
+        print('missing-native-extension HCU import/scheduler/FP8/BF16 dispatch PASS')
+    ''')
+    env = {**os.environ, 'VLLM_PLUGINS': '__disabled__',
+           'VLLM_HCU_HISPARSE_ALIGNMENT': '1', 'HIP_VISIBLE_DEVICES': '',
+           'CUDA_VISIBLE_DEVICES': '', 'ROCR_VISIBLE_DEVICES': ''}
+    result = subprocess.run([sys.executable, '-c', script], env=env,
+                            capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'dispatch PASS' in result.stdout

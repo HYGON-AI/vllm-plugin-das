@@ -501,6 +501,12 @@ def _init_hcu_kv_cache(
 
     bound = inspect.signature(official_init_kv_cache).bind(*args, **kwargs)
     values = bound.arguments
+    from vllm_hcu.hisparse.upstream.interface import KVCacheConfig as HiSparseKVCacheConfig
+    config = values.get('kv_cache_config', values.get('config'))
+    if isinstance(config, HiSparseKVCacheConfig):
+        # The aligned initializer owns raw host/resident/hot backing layouts;
+        # the ordinary HCU Flash reshape cannot allocate those descriptors.
+        return official_init_kv_cache(*args, **kwargs)
     if "attn_backends" in values:
         return _init_modern_hcu_kv_cache(
             runner,

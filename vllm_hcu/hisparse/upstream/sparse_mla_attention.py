@@ -288,6 +288,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
     # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
+    # The deployed wheel's MLACommonMetadata predates the upstream field.
+    shardq: ShardQMetadata | None = None
 
 
 T = TypeVar("T", bound=SparseMLACommonMetadata)

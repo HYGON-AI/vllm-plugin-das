@@ -446,6 +446,7 @@ def bind_kv_caches(
     bindable_caches = map_kv_caches_to_kernel_blocks(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,
+        forward_context,
     )
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches

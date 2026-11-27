@@ -130,3 +130,56 @@ dp2tp4/EP → 固定 4 GiB KV 的 X/Y 容量判据 → graph/性能”顺序记�
 源码 manifest 现覆盖 42 个模块，包含原始固定 SHA/哈希、插件哈希/行数和本地适配来源。
 已有五项 core callback 曾未列入旧 inventory 测试，现补全显式预期；最终两项 inventory 检查均通过。
 所有修正均在当前分支即时提交，没有用 skip 隐藏失败。
+
+## nmz22 continuation: packed dense FlashMLA writer (2026-11-26)
+
+Round 11 failed while binding the DSpark dense draft: its packed manager pages
+hold 1024 tokens, but FlashMLA accepts 64-token kernel pages. A dense writer's
+manager slots cannot directly address the holes between packed layer pages.
+
+The aligned binder now pairs the existing kernel view/block-table mapping with
+an impl-level `do_kv_cache_update` adapter for dense FlashMLA. For manager slot
+`b * manager_block_size + row`, the writer receives
+`b * kernel_block_stride * kernel_block_size + row`. Both native MLA update
+entry points call that method. Negative padding slots and `None` stay intact;
+rebinding unwraps the old adapter before installing the new mapping. Cache
+storage, manager block sizes and the configured GPU KV budget are unchanged.
+The mapping guard still rejects a missing writer or an invalid physical stride.
+
+CPU regression uses actual HCU backend declarations, the aligned resolver,
+planner, device descriptors allocated on CPU, and the production layer binder.
+It covers 256/1024-token packed managers, 64-token boundaries, manager-block
+boundaries, block-table reads matching writer bytes, preservation of the other
+layer in the same packed descriptor, negative slots and repeated binding.
+Other manager groups deliberately overlay the shared pool and must not be
+mistaken for disjoint layer storage.
+
+Device validation and the 160000+32 request remain pending: nmz22's initial
+preflight found no VLLM processes in this container, but eight external KFD
+processes (`vpid=0`) each held about 90.8 GiB. Full preflight and CPU logs are in
+`/pod/workspace/kimi31pro/hisparse_handoff/logs/`; the authoritative round record
+is `LOOPDEBUG_STATUS.md` in that handoff directory.
+
+Round 12 passed packed KV binding and reserved 4 GiB/rank, then warmup exposed
+another provider boundary: aligned class methods kept the defining upstream
+module's wheel CUDA scheduler globals even though the facade module had been
+patched. The aligned implementation and prefill output-buffer adapter now
+import HCU FlashMLA providers directly. CPU regression constructs real lazy HCU
+schedulers through both mixed and separate decode metadata paths, without
+replacing source globals or initializing a device. GPU and Y remain pending
+until the next round.
+
+The explicit missing-extension regression runs in a fresh Python process with
+a meta-path finder refusing `vllm._flashmla_C`. It imports the aligned attention
+utilities/common implementation, installs the real aligned classes and HCU
+adapter in production order, constructs real HCU scheduler metadata, and sends
+FP8 and BF16 calls to CPU spies at the HCU kernel boundary. No wheel/CUDA
+scheduler globals are replaced to make this pass. The HCU provider's similarly
+named `_flashmla_C_AVAILABLE` flag checks `flash_mla.flash_mla_interface` and its
+HCU extension; it does not import the wheel's missing `vllm._flashmla_C`.
+
+Round 13 reached metadata construction with the HCU provider and then exposed
+the old wheel's missing `MLACommonMetadata.shardq`. The plugin common metadata
+dataclass now owns this optional field with a `None` default; the regression
+no longer injects it into test metadata instances. Full import audit output is
+`hisparse_handoff/logs/round12_flashmla_import_audit.txt`.

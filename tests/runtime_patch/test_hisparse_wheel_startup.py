@@ -206,3 +206,46 @@ def test_hisparse_runner_installs_group_bridge_in_fresh_worker(monkeypatch):
     assert widths == [g.max_num_blocks_per_req(vllm_config, 64)
                       for g in manager.kv_cache_config.kv_cache_groups]
     assert alignment.RUNNER.get() is None
+
+
+@pytest.mark.parametrize('config_name', ['config', 'kv_cache_config'])
+def test_hisparse_hcu_allocator_preserves_aligned_owner(monkeypatch, config_name):
+    from vllm_hcu.v1 import kv_cache
+    from test_hisparse_alignment import make_manager
+    manager, _ = make_manager()
+    sentinel = object()
+    calls = []
+    def aligned(**kwargs):
+        calls.append(kwargs[config_name])
+        return sentinel
+    import inspect
+    aligned.__signature__ = inspect.Signature([
+        inspect.Parameter(config_name, inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+    def forbidden(*args, **kwargs):
+        raise AssertionError('aligned config reached ordinary HCU allocator')
+    monkeypatch.setattr(kv_cache, '_init_legacy_hcu_kv_cache', forbidden)
+    monkeypatch.setattr(kv_cache, '_init_modern_hcu_kv_cache', forbidden)
+    result = kv_cache._init_hcu_kv_cache(NS(), aligned, (), {config_name: manager.kv_cache_config})
+    assert result is sentinel and calls == [manager.kv_cache_config]
+
+
+def test_hisparse_runner_scopes_explicit_dummy_flag_and_restores_on_error():
+    from types import ModuleType
+    from vllm_hcu.hisparse import alignment
+    seen = []
+    class Runner:
+        def initialize_kv_cache(self): pass
+        def prepare_inputs(self): pass
+        def execute_model(self, scheduler, intermediate_tensors=None, dummy_run=False):
+            seen.append((alignment.RUNNER.get() is self, alignment.DUMMY_RUN.get()))
+            if scheduler == 'fail':
+                raise ValueError('injected runner failure')
+    module = ModuleType('test.hisparse_dummy_runner'); module.GPUModelRunner = Runner
+    alignment.install_runner(module)
+    runner = Runner()
+    runner.execute_model('dummy', dummy_run=True)
+    runner.execute_model('real')
+    with pytest.raises(ValueError, match='injected runner'):
+        runner.execute_model('fail', None, True)
+    assert seen == [(True, True), (True, False), (True, True)]
+    assert alignment.RUNNER.get() is None and not alignment.DUMMY_RUN.get()

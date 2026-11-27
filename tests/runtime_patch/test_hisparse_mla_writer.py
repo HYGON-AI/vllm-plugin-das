@@ -133,3 +133,38 @@ def test_hisparse_forward_consumes_writer_preparation_once(writer):
     # A forward without an update still prepares its metadata normally.
     layer.forward_impl(None, writer.metadata)
     assert writer.calls == ['prepare']
+
+
+def test_hisparse_dp_dummy_with_metadata_never_writes_null_resident_slots(writer):
+    writer.handle.slot_mapping.zero_()
+    token = alignment.DUMMY_RUN.set(True)
+    try:
+        writer.layer.impl.do_kv_cache_update(torch.ones(2, 4), torch.ones(2, 1, 2),
+            writer.source, torch.tensor([-1, -1]), 'fp8_ds_mla', torch.ones(1))
+    finally:
+        alignment.DUMMY_RUN.reset(token)
+    assert writer.calls == ['prepare']
+    assert writer.handle.dummy_batch and writer.handle.num_actual_tokens == 0
+    assert writer.resident.eq(0).all()
+    assert not writer.layer._hcu_hisparse_writer_prepared
+
+
+def test_hisparse_dp_dummy_forward_uses_native_zero_output_path(writer):
+    class Layer:
+        def __init__(self): pass
+        def forward_impl(self, q, attn_metadata, output):
+            assert attn_metadata is None
+            return output.zero_()
+    module = ModuleType('test.hisparse_dummy_forward'); module.MLAAttention = Layer
+    alignment.install_mla_layer(module)
+    layer = object.__new__(Layer)
+    vars(layer).update(vars(writer.layer))
+    output = torch.full((2, 4), 7.)
+    token = alignment.DUMMY_RUN.set(True)
+    try:
+        result = layer.forward_impl(None, writer.metadata, output=output)
+    finally:
+        alignment.DUMMY_RUN.reset(token)
+    assert result is output and result.eq(0).all()
+    assert writer.handle.dummy_batch
+    assert writer.calls == ['prepare']

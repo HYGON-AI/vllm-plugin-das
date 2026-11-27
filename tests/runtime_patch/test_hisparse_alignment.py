@@ -622,6 +622,118 @@ def test_kimi_self_addressed_indexer_keeps_packed_manager_blocks(monkeypatch):
     assert resolved['attn.hisparse_resident'].spec.block_size == 256
 
 
+@pytest.mark.parametrize('packed_size', [256, 1024])
+def test_hisparse_packed_hybrid_dense_draft_maps_read_and_write_pages(monkeypatch, packed_size):
+    from dataclasses import replace
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm_hcu.hisparse.upstream import kv_cache_planning as planner
+    from vllm_hcu.hisparse.upstream.binding import resolve_hisparse_specs
+    from vllm_hcu.hisparse.upstream.attn_utils import bind_kv_caches
+    from vllm_hcu.hisparse.upstream.dsa_cache import SelfAddressedMLASpec, KimiK3IndexerBackend
+    from vllm_hcu.hisparse.upstream.worker_utils import (
+        AttentionGroup, allocate_kv_cache, map_kv_caches_to_kernel_blocks,
+        prepare_kernel_block_sizes, select_common_block_size,
+    )
+    from vllm_hcu.v1.attention.backends.mla.flashmla import HcuFlashMLABackend
+    from vllm_hcu.v1.attention.backends.mla.flashmla_sparse import HcuFlashMLASparseBackend
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, original = planning_case()
+    config.compilation_config = NS(static_forward_context={})
+    config.cache_config.block_size = config.cache_config.mamba_block_size = packed_size
+    alignment.prepare_config(config)
+    source = api.MLAAttentionSpec(block_size=packed_size, num_kv_heads=1,
+        head_size=576, dtype=torch.uint8, cache_dtype_str='fp8_ds_mla',
+        kv_quant_mode=api.KVQuantMode.FP8_PER_TENSOR, state_content_bytes=656,
+        cache_role=api.SparseCacheRole.SPARSE, topk_buffer_width=4)
+    indexer = SelfAddressedMLASpec(block_size=packed_size, num_kv_heads=1,
+        head_size=132, dtype=torch.uint8, cache_role=api.SparseCacheRole.INDEXER)
+    dense = replace(source, cache_role=None, topk_buffer_width=None,
+                    block_stride_alignment=MultipleOf(64))
+    layers = {'attn': managers.FullAttentionManager.layer_config(source),
+              'indexer': managers.FullAttentionManager.layer_config(indexer),
+              'draft': replace(managers.FullAttentionManager.layer_config(dense), is_draft=True),
+              'kda': replace(original['kda'], spec=replace(original['kda'].spec, block_size=packed_size))}
+    backends = {'attn': HcuFlashMLASparseBackend, 'indexer': KimiK3IndexerBackend,
+                'draft': HcuFlashMLABackend}
+    modules = {name: NS(get_attn_backend=lambda b=backend: b)
+               for name, backend in backends.items()}
+    resolved = resolve_hisparse_specs(config, layers, modules)
+    assert resolved['draft'].is_draft and resolved['draft'].spec.uses_slot_mapping
+    assert all(resolved[name].spec.block_size == packed_size
+               for name in ('draft', 'kda', 'attn', 'indexer', 'attn.hisparse_resident'))
+    resolved['draft2'] = resolved['draft']
+    backends['draft2'] = HcuFlashMLABackend
+    groups = planner.get_global_kv_cache_groups(config, [resolved])
+    budget = 32 * 1024 * 1024
+    planned, = planner.get_kv_cache_configs(config, [resolved], [budget], groups)
+    assert max(t.size for t in planned.kv_cache_tensors if not t.host_resident) <= budget
+    draft_gid, draft_group = next((i, g) for i, g in enumerate(planned.kv_cache_groups)
+                                 if 'draft' in g.layer_names)
+    draft_spec = draft_group.kv_cache_specs['draft']
+    assert draft_spec.block_size == packed_size
+    attn_groups = [[AttentionGroup(backends[name], [name], spec, gid)
+                   for name, spec in group.kv_cache_specs.items() if name in backends]
+                  for gid, group in enumerate(planned.kv_cache_groups)]
+    kernel_sizes = prepare_kernel_block_sizes(planned, attn_groups)
+    assert kernel_sizes[draft_gid] == packed_size
+    draft_attn = next(g for g in attn_groups[draft_gid] if 'draft' in g.layer_names)
+    # create_metadata_builders selects a per-backend size inside the packed group.
+    draft_attn.kernel_block_size = select_common_block_size(
+        packed_size, [HcuFlashMLABackend], [draft_spec])
+    assert draft_attn.kernel_block_size == 64
+    ratio = packed_size // 64
+    draft_attn.kernel_block_offsets = torch.arange(ratio, dtype=torch.int32)
+    draft_attn.kernel_block_table = torch.empty((1, 1, 2 * ratio), dtype=torch.int32)
+    monkeypatch.setattr('vllm_hcu.hisparse.upstream.worker_utils.current_platform.is_rocm', lambda: False)
+    device_plan = replace(planned, kv_cache_tensors=[t for t in planned.kv_cache_tensors
+                                                   if not t.host_resident])
+    caches = allocate_kv_cache(device_plan, torch.device('cpu'), api.KVCacheLayout.BLHNC,
+                              kernel_sizes, allocate=lambda size: torch.zeros(size, dtype=torch.int8))
+    seen = []
+    def writer(kv, pe, cache, slots, dtype, scale):
+        seen.append(slots)
+        if slots is not None:
+            valid = slots >= 0
+            cache[slots[valid] // 64, 0, slots[valid] % 64] = kv[valid]
+    layer = NS(impl=NS(do_kv_cache_update=writer))
+    # The original guard stays active unless both the view and writer are wired.
+    with pytest.raises(ValueError, match='cannot be split'):
+        map_kv_caches_to_kernel_blocks({'draft': caches['draft']}, [draft_attn])
+    # Invalid physical strides must still fail with a connected writer.
+    cache = caches['draft']
+    bad = cache.as_strided((2, *cache.shape[1:]), (cache.stride(0) + 1, *cache.stride()[1:]))
+    with pytest.raises(ValueError, match='cannot be split'):
+        map_kv_caches_to_kernel_blocks({'draft': bad}, [draft_attn], {'draft': layer})
+    layer.bind_kv_cache = lambda cache: setattr(layer, 'kv_cache', cache)
+    manager_caches = {'draft': caches['draft']}
+    for _ in range(2):  # production bind path; rebind must not double-remap
+        assert bind_kv_caches(manager_caches, {'draft': layer}, planned, config,
+                              [draft_attn]) is manager_caches
+        bound = layer.kv_cache
+    assert bound.shape[1:3] == (1, 64)
+    assert bound.untyped_storage().data_ptr() == caches['draft'].untyped_storage().data_ptr()
+    # Manager slots straddle a 64-token page and a packed manager block.
+    slots = torch.tensor([packed_size + 63, packed_size + 64, 2 * packed_size, -1, -7])
+    values = torch.tensor([17, 29, 43, 0, 0], dtype=torch.uint8)[:, None].expand(-1, 656)
+    layer.impl.do_kv_cache_update(values, None, bound, slots, 'fp8_ds_mla', None)
+    stride = draft_attn.kernel_block_stride
+    assert seen[-1].tolist() == [stride * 64 + 63, stride * 64 + 64, 2 * stride * 64, -1, -7]
+    assert slots.tolist() == [packed_size + 63, packed_size + 64, 2 * packed_size, -1, -7]
+    table = draft_attn.map_to_kernel_block_table(torch.tensor([[1, 2]], dtype=torch.int32))
+    for i, logical in enumerate(slots[:3].tolist()):
+        block, row = divmod(logical, packed_size)
+        assert caches['draft'][block, 0, row].eq(values[i]).all()
+        page = table[0, (block - 1) * ratio + row // 64]
+        assert bound[page, 0, row % 64].eq(values[i]).all()
+    assert caches['draft'][1, 0, 62].eq(0).all()
+    # Other groups deliberately overlay the pool; the neighbouring layer
+    # within this group's packed descriptor must stay untouched.
+    assert caches['draft2'].eq(0).all()
+    layer.impl.do_kv_cache_update(None, None, bound, None, 'fp8_ds_mla', None)
+    assert seen[-1] is None
+
+
+
 def test_factory_initialization_takes_speculative_margins_from_real_connector(monkeypatch):
     from vllm_hcu.hisparse.upstream.conn_connector import HiSparseConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole

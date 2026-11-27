@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -36,6 +37,7 @@ from vllm_hcu.hisparse.upstream.interface import (
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
+    MLAAttentionSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
@@ -388,7 +390,9 @@ class AttentionGroup:
         )
         return out
 
-    def map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
+    def map_kv_cache_to_kernel_blocks(
+        self, kv_cache: torch.Tensor, *, remap_writer_slots: bool = False
+    ) -> torch.Tensor:
         """Views a packed cache in manager blocks as kernel blocks."""
         assert self.kernel_block_size is not None
         spec = self.kv_cache_spec
@@ -404,10 +408,11 @@ class AttentionGroup:
             // (spec.num_states * row_bytes)
         )
         # Token and pooled caches are written through manager-block slot
-        # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped.
+        # mappings unless self-addressed. Splitting these requires a connected
+        # writer slot translation; compressed caches use their block table.
         if (
-            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
+            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping
+             and not remap_writer_slots)
             or kv_cache.shape[1] != 1
             or kv_cache.stride(0) % page_stride
         ):
@@ -473,19 +478,55 @@ def groups_with_metadata_builders(
 
 
 def map_kv_caches_to_kernel_blocks(
-    kv_caches: dict[str, torch.Tensor], attn_groups: Iterable[AttentionGroup]
+    kv_caches: dict[str, torch.Tensor], attn_groups: Iterable[AttentionGroup],
+    forward_context: Mapping[str, Any] | None = None,
 ) -> dict[str, torch.Tensor]:
     """The views to bind to layers. The manager views in `kv_caches` stay for
     KV connectors."""
     mapped = dict(kv_caches)
     for group in attn_groups:
         if group.kernel_block_size is not None:
-            mapped.update(
-                (name, group.map_kv_cache_to_kernel_blocks(kv_caches[name]))
-                for name in group.layer_names
-                if name in kv_caches
-            )
+            for name in group.layer_names:
+                if name not in kv_caches:
+                    continue
+                spec = group.kv_cache_spec
+                layer = forward_context.get(name) if forward_context is not None else None
+                writer = getattr(getattr(layer, 'impl', None), 'do_kv_cache_update', None)
+                # Dense FlashMLA drafts use the wheel's two MLA writer entry
+                # points. Both dispatch through this impl method, so pair the
+                # packed kernel view with a per-layer writer slot translation.
+                remap = (isinstance(spec, MLAAttentionSpec)
+                         and spec.cache_role is None and spec.uses_slot_mapping
+                         and spec.tokens_per_state == 1
+                         and group.backend.get_name() == 'FLASHMLA'
+                         and callable(writer))
+                mapped[name] = group.map_kv_cache_to_kernel_blocks(
+                    kv_caches[name], remap_writer_slots=remap
+                )
+                if remap and group.kernel_block_stride:
+                    _bind_packed_mla_writer(layer, group)
     return mapped
+
+
+def _bind_packed_mla_writer(layer: Any, group: AttentionGroup) -> None:
+    """Translate manager slots to the same physical pages as the block table."""
+    original = layer.impl.do_kv_cache_update
+    # Reinitialization must not translate an already translated slot twice.
+    original = getattr(original, '_hcu_kernel_slot_original', original)
+    manager_size = group.kv_cache_spec.block_size
+    physical_rows = group.kernel_block_stride * group.kernel_block_size
+
+    @functools.wraps(original)
+    def update(kv_c_normed, k_pe, kv_cache, slot_mapping, kv_cache_dtype, k_scale):
+        if slot_mapping is not None:
+            slot_mapping = torch.where(
+                slot_mapping < 0, slot_mapping,
+                (slot_mapping // manager_size) * physical_rows + slot_mapping % manager_size,
+            )
+        return original(kv_c_normed, k_pe, kv_cache, slot_mapping, kv_cache_dtype, k_scale)
+
+    update._hcu_kernel_slot_original = original
+    layer.impl.do_kv_cache_update = update
 
 
 def customize_attention_spec(
