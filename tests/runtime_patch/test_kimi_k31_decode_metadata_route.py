@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the optional metadata adapter and its upstream fallbacks."""
+"""CPU checks for the metadata adapter's default and upstream fallbacks."""
 from types import ModuleType, SimpleNamespace as NS
 
 import pytest
@@ -11,7 +11,7 @@ from vllm_hcu.patch.worker.op_opt import (
 
 
 @pytest.mark.parametrize("case", [
-    "positional", "keyword", "disabled", "prefix", "rejected", "unknown_keyword",
+    "default", "positional", "keyword", "disabled", "master_off", "prefix", "rejected", "unknown_keyword",
 ])
 def test_metadata_adapter_preserves_native_fallback(monkeypatch, case):
     calls = []
@@ -32,9 +32,16 @@ def test_metadata_adapter_preserves_native_fallback(monkeypatch, case):
 
     target = ModuleType(patch.TARGET_MODULE)
     target.KimiK3ROCmKDAMetadataBuilder = Builder
-    monkeypatch.setattr(fused, "try_build", try_build)
-    monkeypatch.setenv("VLLM_HCU_K3_FUSED_DECODE_METADATA",
-                       "0" if case == "disabled" else "1")
+    if case == "master_off":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        monkeypatch.setattr(fused, "decode_shape", lambda *a: pytest.fail("fused path entered"))
+    else:
+        monkeypatch.setattr(fused, "try_build", try_build)
+    if case in ("default", "master_off"):
+        monkeypatch.delenv("VLLM_HCU_K3_FUSED_DECODE_METADATA", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_K3_FUSED_DECODE_METADATA",
+                           "0" if case == "disabled" else "1")
     assert patch.apply_to_module(target)
     assert not patch.apply_to_module(target)
     common, accepted, drafts = object(), object(), object()
@@ -45,7 +52,7 @@ def test_metadata_adapter_preserves_native_fallback(monkeypatch, case):
     else:
         kwargs = {"future_argument": True} if case == "unknown_keyword" else {}
         result = Builder().build(prefix, common, accepted, drafts, **kwargs)
-    if case in ("positional", "keyword"):
+    if case in ("default", "positional", "keyword"):
         assert result is fused_result
         assert calls == [("fused", common, accepted, drafts)]
     else:

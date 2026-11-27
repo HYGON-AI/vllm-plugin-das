@@ -23,7 +23,7 @@ def apply_to_module(module: ModuleType) -> bool:
     original_build = builder.build
 
     def build_metadata(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
-        if (os.environ.get("VLLM_HCU_K3_FUSED_DECODE_METADATA", "0") == "1"
+        if (os.environ.get("VLLM_HCU_K3_FUSED_DECODE_METADATA", "1") == "1"
                 and common_prefix_len == 0 and len(args) <= 3
                 and not (set(kwargs) - {"num_accepted_tokens",
                                        "num_decode_draft_tokens_cpu", "fast_build"})):

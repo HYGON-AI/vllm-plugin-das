@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use the same external Conv1D kernels as the 0251 Kimi KDA path."""
+"""Kimi KDA Conv1D routes and a default-on tuned TP4 recurrent provider."""
 from __future__ import annotations
 import os
 from functools import wraps
@@ -13,7 +13,8 @@ from vllm_hcu.model_executor.layers.kimi_k3_prefill import (
 TARGET_MODULE = "vllm.models.kimi_k3.amd.kda"
 PATCH_ID = "worker.op_opt.kimi_k3.kda_reference_conv"
 TARGETS = (f"{TARGET_MODULE}.causal_conv1d_fn", f"{TARGET_MODULE}.causal_conv1d_update",
-           f"{TARGET_MODULE}.chunk_kda_with_fused_gate")
+           f"{TARGET_MODULE}.chunk_kda_with_fused_gate",
+           f"{TARGET_MODULE}.fused_recurrent_kda")
 _MARKER = "_vllm_hcu_kimi_reference_conv_applied"
 
 
@@ -107,6 +108,9 @@ def apply_to_module(module: ModuleType) -> bool:
 
     target.KimiK3DeltaAttention._forward = forward
     target.chunk_kda_with_fused_gate = hcu_chunk
+    from ._kimi_k3_recurrent import install as install_recurrent
+
+    install_recurrent(target)
     setattr(target, _MARKER, True)
     return True
 

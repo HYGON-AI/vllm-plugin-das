@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in, single-launch staging for K3's all-speculative decode metadata.
+"""Single-launch staging for K3's all-speculative decode metadata.
 
 Refresh the builder's own capture-stable buffers. Mixed batches, capture,
 and unsupported layouts continue through the upstream metadata builder.

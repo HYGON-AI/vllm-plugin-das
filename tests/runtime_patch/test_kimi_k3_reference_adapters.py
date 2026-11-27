@@ -125,6 +125,8 @@ def test_main_loader_scope_restores_after_constructor_failure(monkeypatch):
 def test_cpu_metadata_owns_decode_first_lengths(monkeypatch):
     patch = patch_kimi_k3_cpu_metadata
     class Builder:
+        use_spec_decode = False
+
         def build(self, *args):
             return SimpleNamespace(num_prefills=2, num_decodes=1,
                                    spec_sequence_masks=None, nums_dict={})
@@ -143,6 +145,9 @@ def test_cpu_metadata_owns_decode_first_lengths(monkeypatch):
 
 
 def test_kda_adapter_preserves_v_and_resets_length_scope(monkeypatch):
+    # This regression isolates the existing prefill path. Default-on recurrent
+    # installation is covered by test_kimi_k31_recurrent_route.py.
+    monkeypatch.setenv("VLLM_HCU_K3_KDA_RECURRENT_BACKEND", "native")
     patch = patch_kimi_k3_kda_reference_paths
     calls = []
     target = ModuleType(patch.TARGET_MODULE)
@@ -190,6 +195,7 @@ def test_kda_adapter_preserves_v_and_resets_length_scope(monkeypatch):
 
 @pytest.mark.parametrize("rows,stride", [(1, 7), (3, 7), (3, 1)])
 def test_kda_conv_update_normalizes_speculative_index_column(monkeypatch, rows, stride):
+    monkeypatch.setenv("VLLM_HCU_K3_KDA_RECURRENT_BACKEND", "native")
     patch = patch_kimi_k3_kda_reference_paths
     target = ModuleType(patch.TARGET_MODULE)
     target.causal_conv1d_fn = target.causal_conv1d_update = lambda *a, **kw: None
