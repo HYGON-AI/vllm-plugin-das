@@ -232,6 +232,33 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         cache = self.cache(layer_index)
         num_tokens = logical_topk_indices.shape[0]
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
+        if (cache.all_context_pages_resident
+                and cache.num_decode_tokens == cache.num_actual_tokens
+                and num_tokens <= self.physical_topk_indices.shape[0]):
+            # Scheduler/connector already published the current page->slot
+            # table. Resident decode needs neither hot LRU resolution nor a
+            # gather plan. Followers reuse the leader's result/event, while
+            # every step re-reads the table and masks device-side padding.
+            from vllm_hcu.hisparse.triton.resident_lookup import resident_lookup
+            leader = self.cache(0)
+            assert leader.view is not None and leader.block_table is not None
+            physical = self.physical_topk_indices[:num_tokens]
+            counts = self.valid_topk_counts[:num_tokens]
+            compute = self._current_stream()
+            if layer_index == 0:
+                if self.has_indexer and not in_piecewise_cudagraph():
+                    self.side_stream.wait_event(self.logical_topk_ready)
+                else:
+                    self.side_stream.wait_stream(compute)
+                with self.side_stream:
+                    resident_lookup(logical_topk_indices, req_id_per_token,
+                        leader.runtime.request_state_indices, leader.block_table,
+                        attn_metadata.query_start_loc[-1:], leader.view.block_size,
+                        leader.runtime.hot.attention_block_stride, physical,
+                        counts if return_valid_counts else None)
+                    self.physical_topk_ready.record(self.side_stream)
+            compute.wait_event(self.physical_topk_ready)
+            return (physical, counts) if return_valid_counts else physical
         if num_tokens > cache.runtime.max_swap_rows or (
             cache.all_context_pages_resident
             and cache.num_decode_tokens < cache.num_actual_tokens

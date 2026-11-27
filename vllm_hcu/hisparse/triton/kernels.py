@@ -63,6 +63,39 @@ if triton is not None:
         return tl.where(g<HOST,g,-1),resident
 
     @triton.jit
+    def _resident_only(IN, OUT, SRC, RES, ATT, VALID, SC,
+                       first, end, req, state, K:tl.constexpr,
+                       HOST:tl.constexpr, SOURCE:tl.constexpr,
+                       SR:tl.constexpr, SP:tl.constexpr, SB:tl.constexpr,
+                       RESIDENT:tl.constexpr, RR:tl.constexpr, RP:tl.constexpr, RB:tl.constexpr,
+                       BS:tl.constexpr, ASTRIDE:tl.constexpr,
+                       HAS_ATT:tl.constexpr, HAS_VALID:tl.constexpr, HAS_SWAPS:tl.constexpr):
+        # A resident-only union does not read or update hot tags or LRU.
+        # Translate the whole top-k vector in parallel before taking the
+        # serial, reference-order hot-cache path for requests that need it.
+        eligible=tl.full((),False,tl.int1)
+        if RESIDENT:
+            col=tl.arange(0,triton.next_power_of_2(K))
+            eligible=tl.full((),True,tl.int1)
+            for q in range(first,end):
+                token=tl.load(IN+q*K+col,mask=col<K,other=-1)
+                g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
+                eligible=eligible&(tl.sum(((col<K)&(g>=0)&(r<0)).to(tl.int32),0)==0)
+            if eligible:
+                for q in range(first,end):
+                    token=tl.load(IN+q*K+col,mask=col<K,other=-1)
+                    g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
+                    tl.store(OUT+q*K+col,r,mask=col<K)
+                    if HAS_ATT:
+                        att=tl.where(r>=0,r//BS*ASTRIDE+r%BS,-1)
+                        tl.store(ATT+q*K+col,att,mask=col<K)
+                    if HAS_VALID:
+                        tl.store(VALID+q,tl.sum(((col<K)&((g>=0)|(r>=0))).to(tl.int32),0))
+                    if HAS_SWAPS:
+                        tl.store(SC+q,0)
+        return eligible
+
+    @triton.jit
     def _resolve(IN, OUT, DGI, LRU, IDX, REQ, HBT, SRC, RES, ATT, VALID,
                  SH, SD, SC, STATS, NV, N:tl.constexpr, K:tl.constexpr,
                  STATES:tl.constexpr, REGION:tl.constexpr, SLOTS:tl.constexpr,
@@ -97,65 +130,69 @@ if triton is not None:
                 pos=tl.arange(0,BLOCK)
                 order=tl.load(LRU+state*SLOTS+pos,mask=pos<SLOTS,other=0).to(tl.int32)
                 tl.device_assert(tl.sum(((order<0)|(order>=SLOTS))&(pos<SLOTS),0)==0,'corrupt hot LRU')
-                values=tl.load(DGI+state*REGION+order,mask=pos<SLOTS,other=-1)
-                protected=tl.full((BLOCK,),False,tl.int1)
-                # Protect all original hot hits before assigning any miss.
-                for q in range(first,end):
-                    count=tl.full((),0,tl.int32)
-                    for col in range(K):
-                        token=tl.load(IN+q*K+col)
-                        g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
-                        count+=((g>=0)|(r>=0)).to(tl.int32)
-                        protected=protected|((pos<SLOTS)&(r<0)&(g>=0)&(values==g))
-                    if HAS_VALID: tl.store(VALID+q,count)
-                original_hits=protected
-                loaded=tl.full((BLOCK,),-1,tl.int32)
-                misses=tl.full((),0,tl.int32); hits=tl.full((),0,tl.int32)
-                for q in range(first,end):
-                    for col in range(K):
-                        token=tl.load(IN+q*K+col)
-                        g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
-                        physical=r
-                        if r<0 and g>=0:
-                            match=tl.min(tl.where((pos<SLOTS)&(values==g),pos,2147483647),0)
-                            if match==2147483647:
-                                chosen=tl.min(tl.where((pos<SLOTS)&(~protected),pos,2147483647),0)
-                                tl.device_assert(chosen<SLOTS,'host union exceeds hot capacity')
-                                slot=tl.sum(tl.where(pos==chosen,order,0),0)
-                                block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
-                                tl.device_assert(block>0,'NULL hot block on residency miss')
-                                physical=block*BS+slot%BS
-                                if HAS_SWAPS:
-                                    tl.store(SH+first*K+misses,g)
-                                    tl.store(SD+first*K+misses,physical)
-                                values=tl.where(pos==chosen,g,values)
-                                protected=protected|(pos==chosen)
-                                loaded=tl.where(pos==chosen,misses,loaded)
-                                misses+=1
-                                tl.device_assert(misses+tl.sum(original_hits.to(tl.int32),0)<=MAX_UNION,'union bound exceeded')
-                            else:
-                                slot=tl.sum(tl.where(pos==match,order,0),0)
-                                block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
-                                tl.device_assert(block>0,'NULL hot block on residency hit')
-                                physical=block*BS+slot%BS
-                                hits+=1
-                        tl.store(OUT+q*K+col,physical)
-                        if HAS_ATT:
-                            att=tl.where(physical>=0,physical//BS*ASTRIDE+physical%BS,-1)
-                            tl.store(ATT+q*K+col,att)
-                if HAS_SWAPS:
+                resident_only=_resident_only(IN,OUT,SRC,RES,ATT,VALID,SC,
+                    first,end,req,state,K,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB,
+                    BS,ASTRIDE,HAS_ATT,HAS_VALID,HAS_SWAPS)
+                if not resident_only:
+                    values=tl.load(DGI+state*REGION+order,mask=pos<SLOTS,other=-1)
+                    protected=tl.full((BLOCK,),False,tl.int1)
+                    # Protect all original hot hits before assigning any miss.
                     for q in range(first,end):
-                        tl.store(SC+q,tl.minimum(K,tl.maximum(0,misses-(q-first)*K)))
-                if HAS_STATS:
-                    tl.atomic_add(STATS,hits); tl.atomic_add(STATS+1,misses)
-                if misses+tl.sum(original_hits.to(tl.int32),0)>0:
-                    remaining=(pos<SLOTS)&(~original_hits)&(loaded<0)
-                    remain_count=tl.sum(remaining.to(tl.int32),0)
-                    remain_rank=tl.cumsum(remaining.to(tl.int32),0)-1
-                    hit_rank=tl.cumsum(original_hits.to(tl.int32),0)-1
-                    rank=tl.where(remaining,remain_rank,tl.where(loaded>=0,remain_count+loaded,remain_count+misses+hit_rank))
-                    tl.store(LRU+state*SLOTS+rank,order,mask=pos<SLOTS)
-                    tl.store(DGI+state*REGION+order,values,mask=pos<SLOTS)
+                        count=tl.full((),0,tl.int32)
+                        for col in range(K):
+                            token=tl.load(IN+q*K+col)
+                            g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
+                            count+=((g>=0)|(r>=0)).to(tl.int32)
+                            protected=protected|((pos<SLOTS)&(r<0)&(g>=0)&(values==g))
+                        if HAS_VALID: tl.store(VALID+q,count)
+                    original_hits=protected
+                    loaded=tl.full((BLOCK,),-1,tl.int32)
+                    misses=tl.full((),0,tl.int32); hits=tl.full((),0,tl.int32)
+                    for q in range(first,end):
+                        for col in range(K):
+                            token=tl.load(IN+q*K+col)
+                            g,r=_translate(token,req,state,SRC,RES,HOST,SOURCE,SR,SP,SB,RESIDENT,RR,RP,RB)
+                            physical=r
+                            if r<0 and g>=0:
+                                match=tl.min(tl.where((pos<SLOTS)&(values==g),pos,2147483647),0)
+                                if match==2147483647:
+                                    chosen=tl.min(tl.where((pos<SLOTS)&(~protected),pos,2147483647),0)
+                                    tl.device_assert(chosen<SLOTS,'host union exceeds hot capacity')
+                                    slot=tl.sum(tl.where(pos==chosen,order,0),0)
+                                    block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
+                                    tl.device_assert(block>0,'NULL hot block on residency miss')
+                                    physical=block*BS+slot%BS
+                                    if HAS_SWAPS:
+                                        tl.store(SH+first*K+misses,g)
+                                        tl.store(SD+first*K+misses,physical)
+                                    values=tl.where(pos==chosen,g,values)
+                                    protected=protected|(pos==chosen)
+                                    loaded=tl.where(pos==chosen,misses,loaded)
+                                    misses+=1
+                                    tl.device_assert(misses+tl.sum(original_hits.to(tl.int32),0)<=MAX_UNION,'union bound exceeded')
+                                else:
+                                    slot=tl.sum(tl.where(pos==match,order,0),0)
+                                    block=tl.load(HBT+req*HBP+slot//BS,mask=slot//BS<HBP,other=0)
+                                    tl.device_assert(block>0,'NULL hot block on residency hit')
+                                    physical=block*BS+slot%BS
+                                    hits+=1
+                            tl.store(OUT+q*K+col,physical)
+                            if HAS_ATT:
+                                att=tl.where(physical>=0,physical//BS*ASTRIDE+physical%BS,-1)
+                                tl.store(ATT+q*K+col,att)
+                    if HAS_SWAPS:
+                        for q in range(first,end):
+                            tl.store(SC+q,tl.minimum(K,tl.maximum(0,misses-(q-first)*K)))
+                    if HAS_STATS:
+                        tl.atomic_add(STATS,hits); tl.atomic_add(STATS+1,misses)
+                    if misses+tl.sum(original_hits.to(tl.int32),0)>0:
+                        remaining=(pos<SLOTS)&(~original_hits)&(loaded<0)
+                        remain_count=tl.sum(remaining.to(tl.int32),0)
+                        remain_rank=tl.cumsum(remaining.to(tl.int32),0)-1
+                        hit_rank=tl.cumsum(original_hits.to(tl.int32),0)-1
+                        rank=tl.where(remaining,remain_rank,tl.where(loaded>=0,remain_count+loaded,remain_count+misses+hit_rank))
+                        tl.store(LRU+state*SLOTS+rank,order,mask=pos<SLOTS)
+                        tl.store(DGI+state*REGION+order,values,mask=pos<SLOTS)
 
 
 def _cpu_tree(value):

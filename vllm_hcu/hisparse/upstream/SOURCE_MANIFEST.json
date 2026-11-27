@@ -171,12 +171,12 @@
     },
     "index_group": {
       "plugin_file": "vllm_hcu/hisparse/upstream/index_group.py",
-      "plugin_sha256": "bcd51bd2445712d38c0b3900a427cb6b55710f7d5e1fa8d4d3254613b86e85bd",
-      "plugin_lines": 392,
+      "plugin_sha256": "ff97dd3aea3d7dc46077d07b2e8b6c794ad32585c040daca0053d9b58f8b2be7",
+      "plugin_lines": 419,
       "url": "https://raw.githubusercontent.com/vllm-project/vllm/88fb108cbf826876a845fc8d182b3195a847743f/vllm/v1/attention/backends/mla/index_group.py",
       "sha256": "ebe5353525c6caf6a5f9a972f88bbee370d64b735d000de8b51f160fa1f6637a",
       "original_lines": 389,
-      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False"
+      "adaptations": "Plugin namespace imports; deployed Python/wheel ABI adaptations documented in HISPARSE_ALIGNMENT.md; aligned config sidecar reads / absent extensible-cache flag defaults to False; direct scheduler page-table lookup eliminates hot resolution/staging for resident decode, with device padding mask and leader/follower events"
     },
     "interface": {
       "plugin_file": "vllm_hcu/hisparse/upstream/interface.py",

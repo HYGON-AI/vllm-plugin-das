@@ -7,6 +7,7 @@ assumption changes inside their capacity-check call.
 """
 import functools
 import inspect
+import os
 from contextvars import ContextVar
 
 from ._common import load_exact_module, require_callable
@@ -29,6 +30,12 @@ def apply_to_module(module=None):
 
     @functools.wraps(check)
     def resident_check(available_memory, get_needed_memory, max_model_len, estimate_max_model_len):
+        # The legacy opt-in module is imported but not registered by this
+        # wheel's core dispatcher. Honor its explicit benchmark/startup switch
+        # here as well, without changing allocation or scheduler admission.
+        if (os.environ.get('VLLM_HCU_HISPARSE_SKIP_MAXLEN_CHECK') == '1'
+                and os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') != '1'):
+            return None
         context = _CONTEXT.get()
         if context is None:
             return check(available_memory, get_needed_memory, max_model_len, estimate_max_model_len)

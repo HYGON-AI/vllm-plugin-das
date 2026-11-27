@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owned host blocks over the wheel BlockPool API; no wheel manager mutation."""
+import logging
 from contextlib import contextmanager
 
 import torch
@@ -8,6 +9,8 @@ from ..decode_step import residency_enabled
 from ..lease import LeaseError
 from ..manager_glue import SlotCapacityError
 from ..residency import PageState
+
+logger = logging.getLogger(__name__)
 
 
 class HostBlockPool:
@@ -117,8 +120,21 @@ def bind_resident_blocks(coordinator, request_id, block_ids):
     planner = coordinator.planners[request_id]
     groups = tuple(tuple(g) for g in block_ids)
     count = len(planner.tracker.pages)
-    if len(groups) != coordinator.num_resident_groups or any(len(g) < count for g in groups):
+    supplied_groups = len(groups)
+    expected_groups = coordinator.num_resident_groups
+    if supplied_groups > expected_groups:
         raise ValueError('incomplete group block lists')
+    missing_groups = expected_groups - supplied_groups
+    padded_groups = missing_groups + sum(len(g) < count for g in groups)
+    padded_pages = missing_groups * count + sum(max(0, count - len(g)) for g in groups)
+    # Zero denotes HOST; omitted groups/pages do not invent resident bindings.
+    groups += ((0,) * count,) * missing_groups
+    groups = tuple(g + (0,) * max(0, count - len(g)) for g in groups)
+    if padded_groups:
+        logger.warning(
+            'HiSparse padded resident block lists: request_id=%s supplied_groups=%d '
+            'expected_groups=%d padded_groups=%d padded_pages=%d',
+            request_id, supplied_groups, expected_groups, padded_groups, padded_pages)
     changes = []
     for group, (pool, blocks) in enumerate(zip(coordinator.manager.resident_groups, groups)):
         for page in range(count):

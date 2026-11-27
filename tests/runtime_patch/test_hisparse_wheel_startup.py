@@ -249,3 +249,24 @@ def test_hisparse_runner_scopes_explicit_dummy_flag_and_restores_on_error():
         runner.execute_model('fail', None, True)
     assert seen == [(True, True), (True, False), (True, True)]
     assert alignment.RUNNER.get() is None and not alignment.DUMMY_RUN.get()
+
+
+def test_hisparse_decode_bench_worker_installs_bridge_before_runner(monkeypatch):
+    from vllm.config import KVTransferConfig
+    from vllm_hcu.hisparse.upstream.interface import KVCacheGroup
+    from test_hisparse_alignment import make_manager, planning_case
+    from vllm_hcu.patch.platform.core_fix import patch_decode_bench_connector as patch
+    import importlib
+    module = importlib.import_module(patch.TARGET_MODULE)
+    patch.apply_to_module(module)
+    manager, _ = make_manager()
+    config, _ = planning_case()
+    config.kv_transfer_config = KVTransferConfig(kv_connector='DecodeBenchConnector',
+        kv_role='kv_both', kv_connector_extra_config={'fill_mean': .015, 'fill_std': 0.0})
+    monkeypatch.delattr(KVCacheGroup, 'kv_cache_spec', raising=False)
+    monkeypatch.delattr(KVCacheGroup, 'is_eagle_group', raising=False)
+    worker = module.DecodeBenchConnectorWorker(config, manager.kv_cache_config)
+    assert worker.fill_mean == .015 and worker.fill_std == 0
+    assert worker.group_to_layers[0] == ['layer']
+    assert len(worker.group_to_layers) == len(manager.kv_cache_config.kv_cache_groups)
+    assert all(hasattr(g, 'kv_cache_spec') for g in manager.kv_cache_config.kv_cache_groups)

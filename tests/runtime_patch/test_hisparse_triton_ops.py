@@ -51,6 +51,34 @@ def test_existing_union_hits_survive_misses_and_lru_matches_hand_loop():
     assert a['stats'].tolist()==[2,1]
 
 
+def resident_resolver(case='resident'):
+    a=resolver([[0,1,2,-1],[3,2,0,-1]])
+    a['resident_block_table']=torch.tensor([[0,0,0],[3,4,5]],dtype=torch.int32)
+    a['resident_block_size']=2
+    a['device_global_indices'][1]=torch.tensor([2,3,4,5],dtype=torch.int32)
+    a['lru_slots'][1]=torch.tensor([2,0,3,1],dtype=torch.int16)
+    a['stats'][:]=torch.tensor([7,11],dtype=torch.uint64)
+    if case=='host_hole':a['resident_block_table'][1,1]=0
+    elif case=='padding':a['num_valid_rows'][0]=1
+    elif case=='missing_state':a['request_state_indices'][0]=-1
+    return a
+
+
+@pytest.mark.parametrize('case',['resident','padding'])
+def test_resident_only_union_preserves_hot_state_and_counts(case):
+    a=resident_resolver(case)
+    tags=a['device_global_indices'].clone(); lru=a['lru_slots'].clone()
+    reference.resolve_residency(**a)
+    assert a['hot_indices'][0].tolist()==[6,7,8,-1]
+    assert a['hot_indices'][1].tolist()==([9,8,6,-1] if case=='resident' else [-1]*4)
+    assert a['attention_indices'][0].tolist()==[12,13,16,-1]
+    assert a['valid_counts'].tolist()==([3,3] if case=='resident' else [3,0])
+    assert a['swap_counts'].tolist()==[0,0]
+    assert a['stats'].tolist()==[7,11]
+    assert torch.equal(a['device_global_indices'],tags)
+    assert torch.equal(a['lru_slots'],lru)
+
+
 @pytest.mark.parametrize('case',['resident','missing_state','padding_rows','invalid_positions','no_tables'])
 def test_resolver_residency_and_invalid_masking(case):
     a=resolver([[0,1,-1,-1]])

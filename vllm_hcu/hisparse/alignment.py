@@ -45,9 +45,11 @@ def connector_extra(config):
     extra = transfer.kv_connector_extra_config or {}
     if transfer.kv_connector == 'MultiConnector':
         children = extra.get('connectors', ())
-        if len(children) != 1 or children[0].get('kv_connector') != 'HiSparseConnector':
-            raise ValueError('aligned HiSparse supports a direct connector or a single HiSparse MultiConnector child')
-        return children[0].get('kv_connector_extra_config', {})
+        hisparse = [c for c in children if c.get('kv_connector') == 'HiSparseConnector']
+        bench = [c for c in children if c.get('kv_connector') == 'DecodeBenchConnector']
+        if len(hisparse) != 1 or len(bench) > 1 or len(hisparse) + len(bench) != len(children):
+            raise ValueError('aligned HiSparse requires a single HiSparse MultiConnector child and at most one DecodeBench sibling')
+        return hisparse[0].get('kv_connector_extra_config', {})
     if transfer.kv_connector != 'HiSparseConnector':
         raise ValueError('aligned HiSparse requires HiSparseConnector')
     return extra
@@ -102,8 +104,9 @@ def aligned_connector(connector):
     if isinstance(connector, HiSparseConnector):
         return connector
     children = getattr(connector, '_connectors', ())
-    if len(children) == 1 and isinstance(children[0], HiSparseConnector):
-        return children[0]
+    matches = [child for child in children if isinstance(child, HiSparseConnector)]
+    if len(matches) == 1:
+        return matches[0]
     raise ValueError('aligned runtime requires exactly one HiSparse connector')
 
 
@@ -477,6 +480,28 @@ def install_connector_metadata(module):
     cls = module.HiSparseConnector
     if getattr(cls, '_hcu_alignment', False):
         return
+    native_stats = cls.build_kv_connector_stats
+    native_prom_metrics = cls.build_prom_metrics
+
+    @classmethod
+    def build_stats(owner, data=None):
+        if enabled():
+            from .upstream.conn_connector import HiSparseConnector
+            return HiSparseConnector.build_kv_connector_stats(data)
+        return native_stats(data)
+
+    @classmethod
+    def build_prom_metrics(owner, vllm_config, metric_types, labelnames,
+                           per_engine_labelvalues):
+        # API loggers use the registered facade class, not the instance
+        # returned by __new__. Keep the class-level metrics ABI aligned too.
+        if enabled(vllm_config):
+            from .upstream.conn_connector import HiSparseConnector
+            return HiSparseConnector.build_prom_metrics(
+                vllm_config, metric_types, labelnames, per_engine_labelvalues)
+        return native_prom_metrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues)
+
     def construct(owner, vllm_config, role, kv_cache_config):
         if enabled(vllm_config):
             from .upstream.conn_connector import HiSparseConnector
@@ -488,6 +513,8 @@ def install_connector_metadata(module):
             return connector
         return object.__new__(owner)
     cls.__new__ = staticmethod(construct)
+    cls.build_kv_connector_stats = build_stats
+    cls.build_prom_metrics = build_prom_metrics
     cls._hcu_alignment = True
 
 

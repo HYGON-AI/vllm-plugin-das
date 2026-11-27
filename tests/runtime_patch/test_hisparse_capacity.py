@@ -97,3 +97,46 @@ def test_reclaim_off_keeps_native_check(monkeypatch):
     monkeypatch.setenv('VLLM_HCU_HISPARSE_GPU_BLOCK_RECLAIM', '0')
     with pytest.raises(ValueError, match='native'):
         module.check_enough_kv_cache_memory(config(), specs(), 8)
+
+
+def test_hisparse_explicit_startup_skip_keeps_allocation_budget_and_length(monkeypatch):
+    module = wheel(); patch.apply_to_module(module)
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_GPU_BLOCK_RECLAIM', '0')
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_SKIP_MAXLEN_CHECK', '1')
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '0')
+    cfg = config()
+    module.check_enough_kv_cache_memory(cfg, specs(), 8)
+    assert cfg.model_config.max_model_len == 12
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_SKIP_MAXLEN_CHECK', '0')
+    with pytest.raises(ValueError, match='native'):
+        module.check_enough_kv_cache_memory(cfg, specs(), 8)
+
+
+@pytest.mark.parametrize('size', [None, '0', '0.0', '2'])
+def test_hisparse_zero_host_offload_preserves_user_multi_connector(monkeypatch, size):
+    import functools
+    from test_platform_hcu_config import _make_arg_utils_module
+    from vllm_hcu.patch.platform.core_fix import patch_engine_args
+    for name in tuple(__import__('os').environ):
+        if name.startswith('VLLM_HCU_HISPARSE_'):
+            monkeypatch.delenv(name, raising=False)
+    if size is not None:
+        monkeypatch.setenv('VLLM_HCU_HISPARSE_HOST_OFFLOAD_GIB', size)
+    module = _make_arg_utils_module()
+    original = module.EngineArgs.create_engine_config
+    children = [{'kv_connector': 'DecodeBenchConnector'}, {'kv_connector': 'HiSparseConnector'}]
+    @functools.wraps(original)
+    def create(self, *args, **kwargs):
+        config = original(self, *args, **kwargs)
+        config.kv_transfer_config = NS(kv_connector='MultiConnector', kv_role='kv_both',
+                                       kv_connector_extra_config={'connectors': children.copy()})
+        return config
+    module.EngineArgs.create_engine_config = create
+    patch_engine_args.apply_to_module(module)
+    config = module.EngineArgs().create_engine_config()
+    result = config.kv_transfer_config.kv_connector_extra_config['connectors']
+    if size == '2':
+        assert result[0]['kv_connector'] == 'OffloadingConnector'
+        assert result[0]['kv_connector_extra_config']['cpu_bytes_to_use'] == 2 * 2**30
+        result = result[1:]
+    assert result == children

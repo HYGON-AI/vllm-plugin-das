@@ -166,6 +166,54 @@ _PATTERN_CACHE: dict[tuple, Any] = {}
 _FILL_FAST_ENV = "VLLM_HCU_DECODE_BENCH_FILL_FAST"
 
 
+def _arm_aligned_group_selection(module):
+    """Leave self-managed residency slabs to HiSparse's import/restore path."""
+    if os.environ.get('VLLM_HCU_HISPARSE_ALIGNMENT') != '1':
+        return
+    cls = module.DecodeBenchConnectorScheduler
+    original = cls.update_state_after_alloc
+    if getattr(original, '_hcu_aligned_groups', False):
+        return
+
+    @functools.wraps(original)
+    def update(self, request, blocks, num_external_tokens):
+        raw = [bool(getattr(group, 'kv_cache_specs', None)) and all(
+            not spec.has_layer_views for spec in group.kv_cache_specs.values())
+            for group in self.kv_cache_groups]
+        if not any(raw):
+            return original(self, request, blocks, num_external_tokens)
+        if num_external_tokens == 0:
+            return
+        from vllm.v1.kv_cache_interface import CircularBufferSpec, iter_layer_specs
+        from vllm.utils.math_utils import cdiv
+        computed = request.num_tokens - 1
+        local = computed - num_external_tokens
+        selected = []
+        for group, group_blocks, size, self_managed in zip(
+                self.kv_cache_groups, blocks.blocks, self.group_block_sizes, raw, strict=True):
+            if self_managed:
+                # These are allocator-owned resident/hot pages, not logical
+                # prefix blocks. NULL placeholders and bounded hot regions do
+                # not have one block for every token of the synthetic prefix.
+                selected.append([])
+                continue
+            circular = all(isinstance(spec, CircularBufferSpec)
+                           for spec in iter_layer_specs(group.kv_cache_spec))
+            if circular:
+                chosen = group_blocks
+            else:
+                first, last = local // size, cdiv(computed, size)
+                if not 0 <= first <= last <= len(group_blocks):
+                    raise RuntimeError('DecodeBench logical prefix exceeds allocated blocks')
+                chosen = group_blocks[first:last]
+            selected.append([block.block_id for block in chosen if not block.is_null])
+        self._pending_fills[request.request_id] = (tuple(selected), num_external_tokens)
+        self._filled_requests.add(request.request_id)
+
+    update._hcu_aligned_groups = True
+    cls.update_state_after_alloc = update
+
+
 def _fast_fill_requested() -> bool:
     return os.environ.get(_FILL_FAST_ENV, "0").strip().lower() in (
         "1",
@@ -648,6 +696,7 @@ def _apply(module: ModuleType) -> bool:
     # upstream shapes drifted, we want the raise to leave the worker
     # completely un-armed (fail clean, arm order = reverse of teardown).
     _arm_async_gate_if_requested(module)
+    _arm_aligned_group_selection(module)
 
     if getattr(worker_cls, _PATCHED_FLAG, False):
         return False  # already armed in a previous callback run
@@ -673,6 +722,11 @@ def _apply(module: ModuleType) -> bool:
         self._hcu_vllm_config = vllm_config
         global_mode = _global_fill_mode(vllm_config)
         groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+        if any(hasattr(group, 'manager_cls') for group in groups):
+            # Worker connectors are created before runner.initialize_kv_cache,
+            # where the same native group bridge is normally installed.
+            from vllm_hcu.hisparse.alignment import install_legacy_group_access
+            install_legacy_group_access()
         mamba_specs = {}
         modes = {}
         for group_idx, group in enumerate(groups):

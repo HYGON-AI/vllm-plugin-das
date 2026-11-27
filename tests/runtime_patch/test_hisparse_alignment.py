@@ -756,3 +756,90 @@ def test_factory_initialization_takes_speculative_margins_from_real_connector(mo
     assert runtime.coordinator.import_step_tokens == 8
     assert runtime.coordinator.num_reprefillable_tokens == 0
     assert runtime.install() is runtime
+
+
+@pytest.mark.parametrize('order', [('bench', 'sparse'), ('sparse', 'bench'), ('sparse',)])
+def test_hisparse_alignment_ignores_decode_bench_sibling_options(monkeypatch, order):
+    from copy import deepcopy
+    from vllm_hcu.hisparse.upstream import conn_connector
+    from vllm_hcu.hisparse.upstream.compat import hisparse_host_pool_gib
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    config, _ = planning_case()
+    child = {'kv_connector': 'HiSparseConnector', 'kv_role': 'kv_both',
+             'kv_connector_extra_config': {'implementation': 'upstream', 'host_pool_gib': 2,
+                                           'device_buffer_size': 16384}}
+    bench = {'kv_connector': 'DecodeBenchConnector', 'kv_role': 'kv_both',
+             'kv_connector_extra_config': {'fill_mean': .015, 'fill_std': 0.0,
+                                           'host_pool_gib': 99, 'device_buffer_size': 1}}
+    children = [dict(bench=bench, sparse=child)[name] for name in order]
+    original = deepcopy(children)
+    config.kv_transfer_config = NS(kv_connector='MultiConnector',
+                                  kv_connector_extra_config={'connectors': children})
+    assert alignment.connector_extra(config) is child['kv_connector_extra_config']
+    alignment.prepare_config(config)
+    assert alignment.get_hisparse_config(config).device_buffer_size == 16384
+    assert hisparse_host_pool_gib(config.kv_transfer_config) == 2
+    assert children == original
+    class Sparse: pass
+    monkeypatch.setattr(conn_connector, 'HiSparseConnector', Sparse)
+    sparse = Sparse()
+    runtime = NS(_connectors=[dict(bench=object(), sparse=sparse)[name] for name in order])
+    assert alignment.aligned_connector(runtime) is sparse
+    with pytest.raises(ValueError, match='exactly one'):
+        alignment.aligned_connector(NS(_connectors=[sparse, Sparse()]))
+
+
+@pytest.mark.parametrize('names', [[], ['DecodeBenchConnector'],
+    ['HiSparseConnector', 'HiSparseConnector'],
+    ['HiSparseConnector', 'DecodeBenchConnector', 'DecodeBenchConnector'],
+    ['HiSparseConnector', 'OffloadingConnector']])
+def test_hisparse_alignment_rejects_ambiguous_or_unhandled_siblings(names):
+    config, _ = planning_case()
+    config.kv_transfer_config = NS(kv_connector='MultiConnector',
+        kv_connector_extra_config={'connectors': [{'kv_connector': name} for name in names]})
+    with pytest.raises(ValueError, match='single HiSparse'):
+        alignment.connector_extra(config)
+
+
+def test_hisparse_decode_bench_keeps_raw_pages_out_of_fake_prefix_fill(monkeypatch):
+    import importlib
+    from vllm_hcu.patch.platform.core_fix import patch_decode_bench_connector as patch
+    from vllm_hcu.hisparse.upstream import single_type_kv_cache_manager as policy
+    monkeypatch.setenv('VLLM_HCU_HISPARSE_ALIGNMENT', '1')
+    alignment.install_legacy_group_access()
+    module = importlib.import_module(patch.TARGET_MODULE)
+    cls = module.DecodeBenchConnectorScheduler
+    monkeypatch.setattr(cls, 'update_state_after_alloc', cls.update_state_after_alloc)
+    patch._arm_aligned_group_selection(module)
+    config, _ = planning_case()
+    manager, coordinator = make_manager()
+    scheduler = cls(config, manager.kv_cache_config)
+    # Four source pages; bounded resident/hot groups have fewer real blocks.
+    block = lambda i: NS(block_id=i, is_null=i == 0)
+    blocks = NS(blocks=[[block(i) for i in (1, 2, 3, 4)],
+                        [block(0), block(0), block(5)], [block(6)]])
+    request = NS(request_id='fake', num_tokens=8)
+    scheduler.update_state_after_alloc(request, blocks, 7)
+    assert scheduler._pending_fills == {'fake': (([1, 2, 3, 4], [], []), 7)}
+    assert scheduler._filled_requests == {'fake'}
+    # Still reject a genuine source-cache shortage rather than masking it.
+    blocks.blocks[0] = blocks.blocks[0][:1]
+    with pytest.raises(RuntimeError, match='logical prefix exceeds'):
+        scheduler.update_state_after_alloc(NS(request_id='bad', num_tokens=8), blocks, 7)
+    assert 'bad' not in scheduler._pending_fills
+
+
+def test_hisparse_import_ack_uses_real_wheel_invalid_block_ids():
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm_hcu.hisparse.upstream.conn_connector import HiSparseConnectorScheduler
+    scheduler = HiSparseConnectorScheduler(async_speculative=False)
+    calls = {}
+    scheduler.coordinator = NS(host_manager=NS(req_to_blocks={
+        'good': [NS(block_id=3)], 'bad': [NS(block_id=7)]}),
+        finish_host_import=lambda request_id, **kwargs: calls.update({request_id: kwargs}))
+    scheduler.requests = {'good': object(), 'bad': object()}
+    output = KVConnectorOutput(finished_recving={'good','bad'}, invalid_block_ids={7})
+    assert not hasattr(output, 'failed_recving')
+    scheduler.update_connector_output(output)
+    assert calls == {'good': {'failed': False, 'restore': True},
+                     'bad': {'failed': True, 'restore': True}}

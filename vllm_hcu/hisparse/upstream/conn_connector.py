@@ -205,9 +205,15 @@ class HiSparseConnectorScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.coordinator is not None
         for request_id in connector_output.finished_recving or ():
+            # This wheel reports failed block IDs instead of failed request
+            # IDs. Do not publish a host prefix whose receive failed.
+            failed_requests = getattr(connector_output, 'failed_recving', ()) or ()
+            invalid_blocks = getattr(connector_output, 'invalid_block_ids', ()) or ()
+            host_blocks = self.coordinator.host_manager.req_to_blocks.get(request_id, ())
             self.coordinator.finish_host_import(
                 request_id,
-                failed=request_id in connector_output.failed_recving,
+                failed=(request_id in failed_requests or any(
+                    block.block_id in invalid_blocks for block in host_blocks)),
                 restore=request_id in self.requests,
             )
         metadata = connector_output.kv_connector_worker_meta

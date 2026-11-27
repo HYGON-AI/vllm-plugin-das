@@ -7,6 +7,40 @@ pytestmark=pytest.mark.skipif(os.environ.get('VLLM_HCU_TEST_HISPARSE_GPU')!='1',
                              reason='requires separately authorized device verification')
 
 
+@pytest.mark.parametrize('valid',[0,1,2])
+@pytest.mark.parametrize('with_counts',[False,True])
+def test_hisparse_resident_lookup_direct_device(valid,with_counts):
+    from vllm_hcu.hisparse.triton.resident_lookup import resident_lookup
+    indices=torch.tensor([[0,1,2,-1,99],[3,2,0,-1,99]],dtype=torch.int32)
+    args=[indices,torch.tensor([0,0]),torch.tensor([1]),
+          torch.tensor([[0,0],[3,4]],dtype=torch.int32),torch.tensor([valid])]
+    expected=torch.full_like(indices,-99);counts=torch.full((2,),-99,dtype=torch.int32)
+    resident_lookup(*args,2,4,expected,counts if with_counts else None)
+    device=[x.to('cuda') for x in args]
+    output=torch.full_like(indices,-99,device='cuda')
+    dc=torch.full((2,),-99,dtype=torch.int32,device='cuda')
+    resident_lookup(*device,2,4,output,dc if with_counts else None)
+    assert torch.equal(output.cpu(),expected)
+    if with_counts:assert torch.equal(dc.cpu(),counts)
+
+
+@pytest.mark.parametrize('case',['resident','host_hole','padding','missing_state'])
+def test_hisparse_resident_only_fast_path_matches_reference(case):
+    from test_hisparse_triton_ops import resident_resolver
+    from vllm_hcu.hisparse.triton import get_impl
+    a=resident_resolver(case)
+    expected={k:v.clone() if isinstance(v,torch.Tensor) else v for k,v in a.items()}
+    get_impl('resolve_residency',implementation='torch')(**expected)
+    device={k:v.to('cuda') if isinstance(v,torch.Tensor) and k!='host_cache' else v for k,v in a.items()}
+    get_impl('resolve_residency',implementation='triton')(**device)
+    for name in ('hot_indices','attention_indices','device_global_indices','lru_slots',
+                 'valid_counts','swap_counts','stats'):
+        assert torch.equal(device[name].cpu(),expected[name]),name
+    for row,count in enumerate(expected['swap_counts'].tolist()):
+        for name in ('swap_host_physical_rows','swap_device_physical_rows'):
+            assert torch.equal(device[name][row,:count].cpu(),expected[name][row,:count]),name
+
+
 @pytest.mark.parametrize('name',['resolve_residency','invalidate_written_slots','gather_plan','gather_compact'])
 def test_hisparse_triton_device_matches_cpu_twin(name):
     from test_hisparse_triton_ops import resolver

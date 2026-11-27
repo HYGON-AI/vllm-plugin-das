@@ -729,7 +729,7 @@ def apply_to_module(module: ModuleType) -> bool:
         if _hisparse_mns:
             config.scheduler_config.max_num_seqs = int(_hisparse_mns)
         _hisparse_offload = os.environ.get("VLLM_HCU_HISPARSE_HOST_OFFLOAD_GIB")
-        if _hisparse_offload:
+        if _hisparse_offload and float(_hisparse_offload) > 0:
             # Compose OffloadingConnector directly as a MultiConnector child and
             # leave cache_config.kv_offloading_size unset: the wheel's
             # VllmConfig._post_init_kv_transfer_config would otherwise overwrite
