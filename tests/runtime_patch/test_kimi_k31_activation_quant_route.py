@@ -187,10 +187,12 @@ def test_routed_transform_consumes_the_same_pair_as_shared_branch(monkeypatch):
     assert runner.original_calls == 1
 
 
-def test_sp_forward_threads_prepared_pairs_without_repeating_norm(monkeypatch):
+@pytest.mark.parametrize("local_views", ["0", "1"])
+def test_sp_forward_threads_prepared_pairs_without_repeating_norm(monkeypatch, local_views):
     from tests.runtime_patch.test_kimi_k3_sp_moe import _make_layer, _stub_attn_res
     from vllm_hcu.patch.worker.op_opt import patch_kimi_k3_sp_moe as sp
 
+    monkeypatch.setenv("VLLM_HCU_K3_SP_LOCAL_VIEWS", local_views)
     layer = _make_layer(tp_rank=0, tp_size=1, block_write=False, prev_blocks=0)
     x = torch.arange(18, dtype=torch.float32).reshape(3, 6)
     pair, moe_pair = (object(), object()), (object(), object())

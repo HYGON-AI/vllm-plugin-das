@@ -939,10 +939,14 @@ def _sp_forward_attn_residual(
     # onto the last real row (always defined for N >= 1) and zeroed through
     # the multiplicative mask after every row-wise kernel. No slice is ever
     # taken past N, so no guard depends on the token count.
-    idx = torch.arange(start, start + shard, device=hidden_states.device)
-    keep = (idx < num_tokens).unsqueeze(-1).to(hidden_states.dtype)
-    # Padding rows alias the last real row (always defined for N >= 1).
-    idx = idx.clamp(max=num_tokens - 1)
+    from ._kimi_k3_sp_views import try_local_views
+    local_views = try_local_views(hidden_states, block_residual,
+                                  tp_size=tp_size, tp_rank=state.tp_rank)
+    if local_views is None:
+        idx = torch.arange(start, start + shard, device=hidden_states.device)
+        keep = (idx < num_tokens).unsqueeze(-1).to(hidden_states.dtype)
+        # Padding rows alias the last real row (always defined for N >= 1).
+        idx = idx.clamp(max=num_tokens - 1)
 
     # Full (replicated) domain: identical to the reference path.
     prefix_sum = hidden_states
@@ -991,6 +995,8 @@ def _sp_forward_attn_residual(
     # gather aliased.
     if prefix_sum is None:
         prefix_local = attn_local
+    elif local_views is not None:
+        prefix_local = local_views[0] + attn_local
     else:
         prefix_local = prefix_sum.index_select(0, idx) * keep + attn_local
 
@@ -999,6 +1005,11 @@ def _sp_forward_attn_residual(
     )
     if mlp_valid_blocks <= 0:
         hidden_local = prefix_local
+    elif local_views is not None:
+        hidden_local = _attn_res(
+            prefix_local, local_views[1], self.mlp_res_proj,
+            self.mlp_res_norm, mlp_valid_blocks,
+        )
     else:
         # The kernel sees exactly `shard` finite rows (padding rows enter as
         # zero prefix + a real row's residual and are zeroed by `keep`
