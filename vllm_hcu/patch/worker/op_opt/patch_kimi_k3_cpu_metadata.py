@@ -23,6 +23,18 @@ def apply_to_module(module: ModuleType) -> bool:
     original_build = builder.build
 
     def build_metadata(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
+        if (os.environ.get("VLLM_HCU_K3_FUSED_DECODE_METADATA", "0") == "1"
+                and common_prefix_len == 0 and len(args) <= 3
+                and not (set(kwargs) - {"num_accepted_tokens",
+                                       "num_decode_draft_tokens_cpu", "fast_build"})):
+            from ._kimi_k3_decode_metadata import try_build
+
+            accepted = args[0] if args else kwargs.get("num_accepted_tokens")
+            drafts = (args[1] if len(args) > 1
+                      else kwargs.get("num_decode_draft_tokens_cpu"))
+            result = try_build(self, common_attn_metadata, accepted, drafts)
+            if result is not None:
+                return result
         result = original_build(self, common_prefix_len, common_attn_metadata,
                                 *args, **kwargs)
         from vllm_hcu.model_executor.layers.kimi_k3_prefill import (
