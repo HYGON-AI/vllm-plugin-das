@@ -33,12 +33,16 @@ from . import (
     patch_hy_v3_tool_parser,
     patch_import_utils,
     patch_kv_connector_fallback,
+    patch_hisparse_kv_limits,
+    patch_hisparse_sparse_gather,
+    patch_hisparse_kv_limits,
+    patch_hisparse_sparse_gather,
+    patch_hisparse_wheel_bridge,
     patch_kimi_k31_kv_groups,
     patch_kimi_tiktoken_encode,
     patch_gdn_conv_probe,
     patch_smoke_layer_filter,
     patch_decode_bench_connector,
-    patch_lightop_indexer_clean_logits,
     patch_layer_name,
     patch_nixl_utils,
     patch_qwen4_exp_pp,
@@ -74,10 +78,6 @@ _ORDERED_ADAPTERS = (
     patch_smoke_layer_filter,
     patch_gdn_conv_probe,
     patch_decode_bench_connector,
-    # The DSA indexer decode scorer is imported when the attention backends
-    # load; arm before the first decode step so the redundant full-logits
-    # clamp pass never runs (2026-11-21 trace: 648 x 1.097 ms).
-    patch_lightop_indexer_clean_logits,
     patch_kimi_k31_kv_groups,
     patch_kimi_tiktoken_encode,
 )
@@ -106,6 +106,16 @@ def register_platform_core_callbacks(
                 targets=adapter.TARGETS,
             )
         )
+    # HiSparseConnector must be registered before VllmConfig validates the
+    # connector name; importing the wheel factory here would re-enter vllm while
+    # this platform patch is still running, so arm it on the factory import
+    # boundary instead (the coordinator runs it after the module loads).
+    try:
+        registrations.append(
+            patch_hisparse_wheel_bridge.arm_factory_callback(coordinator)
+        )
+    except Exception:  # pragma: no cover - wheel without connector framework
+        pass
     return tuple(registrations)
 
 

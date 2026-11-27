@@ -8,6 +8,7 @@ stores their normalized representation under ``additional_config['hcu']``.
 """
 
 from __future__ import annotations
+import os
 
 import functools
 import inspect
@@ -661,6 +662,105 @@ def apply_to_module(module: ModuleType) -> bool:
     def hcu_create_engine_config(self, *args: Any, **kwargs: Any):
         feature_config = _normalise_existing_engine_args(self)
         config = create_engine_config(self, *args, **kwargs)
+        # Host synchronisation and dynamic compact KV cannot be CUDA-captured.
+        # Explicit EAGER also makes a residency-off comparison use the same mode.
+        if (os.environ.get('VLLM_HCU_HISPARSE_EAGER') == '1' or
+            (os.environ.get('VLLM_HCU_HISPARSE_RESIDENCY') == '1' and
+             os.environ.get('VLLM_HCU_HISPARSE_DEVICE') == '1')):
+            from vllm.config.compilation import CUDAGraphMode
+            config.model_config.enforce_eager = True
+            config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            if config.speculative_config is not None:
+                config.speculative_config.enforce_eager = True
+        _hisparse_blocks = os.environ.get("VLLM_HCU_HISPARSE_GPU_BLOCKS")
+        if _hisparse_blocks:
+            config.cache_config.num_gpu_blocks_override = int(_hisparse_blocks)
+        # Compose native CPU KV offloading *under* MultiConnector: the wheel's
+        # VllmConfig._post_init_kv_transfer_config would otherwise overwrite
+        # kv_connector with OffloadingConnector and drop the other children.
+        try:
+            from vllm.config.vllm import VllmConfig as _VC
+
+            if not getattr(_VC, "_hcu_hisparse_offload_wrapped", False):
+                _orig_post = _VC._post_init_kv_transfer_config
+
+                def _post(self):
+                    ktc = getattr(self, "kv_transfer_config", None)
+                    cache = getattr(self, "cache_config", None)
+                    size = getattr(cache, "kv_offloading_size", None)
+                    if size and ktc is not None and ktc.kv_connector == "MultiConnector":
+                        connectors = ktc.kv_connector_extra_config.setdefault(
+                            "connectors", []
+                        )
+                        if not any(
+                            c.get("kv_connector") == "OffloadingConnector"
+                            for c in connectors
+                        ):
+                            connectors.append(
+                                {
+                                    "kv_connector": "OffloadingConnector",
+                                    "kv_role": "kv_both",
+                                    "kv_connector_extra_config": {
+                                        "cpu_bytes_to_use": int(size * (1 << 30))
+                                    },
+                                }
+                            )
+                        ktc.kv_role = "kv_both"
+                        return
+                    return _orig_post(self)
+
+                _VC._post_init_kv_transfer_config = _post
+                _VC._hcu_hisparse_offload_wrapped = True
+        except Exception:
+            pass
+        _all2all = os.environ.get("VLLM_HCU_ALL2ALL_BACKEND")
+        if _all2all:
+            try:
+                config.parallel_config.all2all_backend = _all2all
+            except Exception:
+                pass
+        _hisparse_kvbytes = os.environ.get("VLLM_HCU_HISPARSE_KV_CACHE_BYTES")
+        if _hisparse_kvbytes:
+            config.cache_config.kv_cache_memory_bytes = int(_hisparse_kvbytes)
+        _hisparse_mbt = os.environ.get("VLLM_HCU_HISPARSE_MAX_BATCHED_TOKENS")
+        if _hisparse_mbt:
+            config.scheduler_config.max_num_batched_tokens = int(_hisparse_mbt)
+        _hisparse_mns = os.environ.get("VLLM_HCU_HISPARSE_MAX_NUM_SEQS")
+        if _hisparse_mns:
+            config.scheduler_config.max_num_seqs = int(_hisparse_mns)
+        _hisparse_offload = os.environ.get("VLLM_HCU_HISPARSE_HOST_OFFLOAD_GIB")
+        if _hisparse_offload:
+            # Compose OffloadingConnector directly as a MultiConnector child and
+            # leave cache_config.kv_offloading_size unset: the wheel's
+            # VllmConfig._post_init_kv_transfer_config would otherwise overwrite
+            # the top-level connector with OffloadingConnector in some processes
+            # but not others, causing scheduler/worker metadata mismatch.
+            _ktc = getattr(config, "kv_transfer_config", None)
+            if _ktc is not None and _ktc.kv_connector == "MultiConnector":
+                _conns = _ktc.kv_connector_extra_config.setdefault("connectors", [])
+                if not any(
+                    c.get("kv_connector") == "OffloadingConnector" for c in _conns
+                ):
+                    # MultiConnector loads from the FIRST child that advertises
+                    # matched tokens; put the CPU offload tier first so a prefix
+                    # already evicted from GPU is reloaded (CPU_to_GPU) instead of
+                    # being shadowed by DecodeBench's synthetic fills.
+                    _conns.insert(0, 
+                        {
+                            "kv_connector": "OffloadingConnector",
+                            "kv_role": "kv_both",
+                            "kv_connector_extra_config": {
+                                "cpu_bytes_to_use": int(
+                                    float(_hisparse_offload) * (1 << 30)
+                                )
+                            },
+                        }
+                    )
+                _ktc.kv_role = "kv_both"
+        _hisparse_mml = os.environ.get("VLLM_HCU_HISPARSE_MAX_MODEL_LEN")
+        if _hisparse_mml:
+            config.model_config.max_model_len = int(_hisparse_mml)
+
         resolved_config = get_hcu_config(config)
         # VllmConfig.__post_init__ calls the platform hook before returning
         # here. That hook resolves graph-affecting values (for example the

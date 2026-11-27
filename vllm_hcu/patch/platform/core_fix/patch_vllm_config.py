@@ -551,6 +551,18 @@ def _validate_dspark_pd_scope(vllm_config: object) -> None:
         and os.environ.get("VLLM_HCU_DSPARK_ALLOW_DECODE_BENCH", "0") == "1"
     ):
         return
+    if connector == "HiSparseConnector":
+        return
+    if connector == "MultiConnector":
+        # MultiConnector's children are validated by their own connector
+        # classes (HiSparseConnector / DecodeBenchConnector); the wrapper must
+        # pass the DSpark P/D gate so bench composites can start.
+        return
+
+    if connector == "OffloadingConnector":
+        # native CPU KV offloading registers this internal connector; it is
+        # a local host-tier buffer, not a P/D peer.
+        return
     architectures = getattr(
         getattr(vllm_config, "model_config", None), "architectures", ()
     )

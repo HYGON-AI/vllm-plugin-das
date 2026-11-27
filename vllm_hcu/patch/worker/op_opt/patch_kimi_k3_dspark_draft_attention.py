@@ -66,6 +66,36 @@ def _load_mla_module(target: ModuleType) -> ModuleType:
     return mla_module
 
 
+def _draft_layer_causal(config, layer_idx):
+    """Match the audited DFlash runtime resolver; unknown means no override."""
+    explicit = getattr(config, "is_causal", None)
+    if explicit is not None:
+        return bool(explicit)
+    override = (getattr(config, "dflash_config", None) or {}).get("causal")
+    if override is not None:
+        return bool(override)
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types and isinstance(layer_idx, int) and 0 <= layer_idx < len(layer_types):
+        return layer_types[layer_idx] == "sliding_attention"
+    return None
+
+
+def _restrict_causal_draft_capability(layer, arguments):
+    config = arguments.get("config")
+    if config is None:
+        vconfig = arguments.get("vllm_config")
+        spec = getattr(vconfig, "speculative_config", None)
+        model = getattr(spec, "draft_model_config", None)
+        if model is None:
+            model = getattr(vconfig, "model_config", None)
+        config = getattr(model, "hf_config", None)
+    if (getattr(config, "model_type", None) == "k3_dspark"
+            and _draft_layer_causal(config, arguments.get("layer_idx")) is True):
+        # K3 owns this AttentionLayerBase and publishes its flag directly in
+        # get_kv_cache_spec(). Set it before cache specs/builders are collected.
+        layer.self_attn.non_causal_multi_token_decode = False
+
+
 def apply_to_module(module: ModuleType) -> bool:
     target = load_exact_module(TARGET_MODULE, module)
     if getattr(target, _MARKER, False):
@@ -106,6 +136,7 @@ def apply_to_module(module: ModuleType) -> bool:
         backend = henvs.VLLM_HCU_K3_DSPARK_DRAFT_MLA_BACKEND
         if draft_dtype is None and backend == "auto":
             original_init(self, *args, **kwargs)
+            _restrict_causal_draft_capability(self, bound.arguments)
             return
         logger.info_once(
             "Kimi-K3 DSpark draft attention: KV dtype %s (run %s), dense MLA "
@@ -116,6 +147,7 @@ def apply_to_module(module: ModuleType) -> bool:
         )
         with draft_attention_scope(cache_config, draft_dtype, mla_module, backend):
             original_init(self, *args, **kwargs)
+        _restrict_causal_draft_capability(self, bound.arguments)
 
     layer_cls.__init__ = layer_init
     setattr(target, _MARKER, True)

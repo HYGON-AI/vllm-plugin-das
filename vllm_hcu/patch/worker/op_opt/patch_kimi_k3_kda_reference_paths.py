@@ -56,9 +56,15 @@ def apply_to_module(module: ModuleType) -> bool:
         from causal_conv1d import causal_conv1d_update
         # The external op returns its own dense output, like 0251. KDA uses
         # this return value, so do not add a copy into Triton's scratch buffer.
+        indices = kwargs.get("conv_state_indices")
+        if indices is not None and indices.stride(0) != 1:
+            # DSpark selects a column of the speculative state table. The
+            # native Conv1D ABI requires stride(0)==1 even for a single row,
+            # where contiguous() would otherwise return the original view.
+            indices = indices.clone(memory_format=torch.contiguous_format)
         return causal_conv1d_update(
             x, conv_state, weight, bias, activation=kwargs.get("activation"),
-            conv_state_indices=kwargs.get("conv_state_indices"))
+            conv_state_indices=indices)
 
     target.causal_conv1d_fn, target.causal_conv1d_update = hcu_fn, hcu_update
 

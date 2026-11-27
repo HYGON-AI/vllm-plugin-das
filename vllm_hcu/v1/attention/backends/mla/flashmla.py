@@ -121,6 +121,31 @@ def _is_flash_nc_kv_dtype(kv_cache_dtype) -> bool:
 
 
 
+def _nc_decode_query_len(num_decode_tokens, num_decodes, query_start_loc_cpu):
+    # CPU metadata only: never read device sequence lengths to infer layout.
+    starts = query_start_loc_cpu.tolist()
+    lengths = [b - a for a, b in zip(starts, starts[1:])]
+    def reject():
+        raise RuntimeError(
+            f"nc scheduler shape mismatch: {num_decode_tokens} tokens "
+            f"over {num_decodes} decode rows; query_lengths={lengths}"
+        )
+    if (num_decodes <= 0 or num_decode_tokens <= 0
+            or num_decode_tokens % num_decodes
+            or len(starts) != num_decodes + 1 or starts[0] != 0):
+        reject()
+    query_len = num_decode_tokens // num_decodes
+    padding = False
+    for length in lengths:
+        if length == 0:
+            padding = True
+        elif length != query_len or padding:
+            reject()
+    # Zero-length rows are trailing graph/DP padding, never shorter real
+    # requests. Their physical Q slots still occupy query_len entries each.
+    return query_len
+
+
 class HcuFlashMLABackend(MLACommonBackend):
     # TASK2: flattened non-causal DSpark draft groups (uniform query_len>1)
     # are served on the vendor fp8 kernel through registry-stable expanded
@@ -296,6 +321,19 @@ class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
                 dtype=torch.int32,
             )
 
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        # Group capability can be shared by causal and NC layers. Runtime
+        # causality must select the NC builder for each call, including capture.
+        previous = getattr(self, "_nc_runtime_enabled", None)
+        self._nc_runtime_enabled = common_attn_metadata.causal is False
+        try:
+            return super().build(common_prefix_len, common_attn_metadata, fast_build)
+        finally:
+            if previous is None:
+                del self._nc_runtime_enabled
+            else:
+                self._nc_runtime_enabled = previous
+
     def _build_decode(
         self,
         block_table_tensor: torch.Tensor,
@@ -312,9 +350,9 @@ class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
         # into a registry-persistent buffer (FIX13 contract: rebuilds
         # rebind the SAME storage; captured graphs keep stable
         # addresses) with an unconditional in-pool clamp.
-        if getattr(self, "_nc_ready", False) and (
-            self.non_causal_multi_token_decode
-        ):
+        if (getattr(self, "_nc_ready", False)
+                and self.non_causal_multi_token_decode
+                and getattr(self, "_nc_runtime_enabled", False)):
             return self._build_nc_decode(
                 block_table_tensor,
                 seq_lens_device,
@@ -417,14 +455,13 @@ class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
         dcp_tot_seq_lens_device: torch.Tensor | None,
     ) -> FlashMLADecodeMetadata:
         num_decodes = int(seq_lens_device.shape[0])
-        if num_decodes <= 0 or num_decode_tokens % num_decodes != 0:
-            raise RuntimeError(
-                f"nc scheduler shape mismatch: {num_decode_tokens} tokens "
-                f"over {num_decodes} decode rows"
-            )
-        query_len = num_decode_tokens // num_decodes
+        query_len = _nc_decode_query_len(
+            num_decode_tokens, num_decodes, query_start_loc_cpu
+        )
         subpage = self._nc_subpage
         rows, cols = block_table_tensor.shape
+        if rows != num_decodes:
+            raise RuntimeError("nc block table/sequence row count mismatch")
         if rows > self._nc_bt_buf.shape[0]:
             raise RuntimeError(
                 f"nc block table rows {rows} exceed flash buffer "

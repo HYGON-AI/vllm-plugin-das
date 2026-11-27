@@ -319,6 +319,8 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     # run -> BF16 draft pages) and FLASHMLA/TRITON_MLA pin. Exact hook on
     # nvidia.dspark_mla; the target model's layers are not touched.
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_dspark_draft_attention")),
+    # Exact DSpark hook: DP-padded tokens also require padded request rows.
+    _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_dspark_batch_shape")),
     # Must be applied after reference_paths: it wraps the
     # forward_attn_residual that adapter installs and captures it as the
     # non-SP chain. Opt-in: armed only with VLLM_HCU_K3_SP_MOE=1.

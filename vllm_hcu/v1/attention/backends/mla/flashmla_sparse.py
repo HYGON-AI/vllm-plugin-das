@@ -5,12 +5,72 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
+
+
+# Opt-in decode gather; prefill staging is unchanged (TODO: HiSparse prefill).
+def _install_hisparse_decode_gather() -> bool:
+    if (os.environ.get("VLLM_HCU_HISPARSE_RESIDENCY") != "1"
+            and os.environ.get("VLLM_HCU_HISPARSE_GATHER") != "1"):
+        return False
+    from vllm_hcu.hisparse import sparse_gather
+
+    return sparse_gather.install_from_env()
+
+
+try:
+    _install_hisparse_decode_gather()
+except Exception:  # pragma: no cover - optional experiment path
+    pass
+
+def _sparse_prefill_dispatch_enabled() -> bool:
+    """Switch for the upstream separate-prefill/decode FP8 route (default ON).
+
+    K3.1 DSA gfx938: 96 heads / TP4 leaves 24 local heads, so the upstream
+    builder picks the fp8 mixed-batch route and prefill tokens run on the
+    fp8 *decode* splitkv kernel (h padded to 64, decode tile schedule) --
+    the dominant prefill-step cost. The separate route instead runs prefill
+    chunks on flash_mla_cuda.sparse_prefill_fwd (DSA h64 prefill kernels,
+    incl. the topk2048 fast variant matching dsa_config.index_topk).
+
+    Enabled by default for the stock mixed forms the builder gate admits
+    (fp8 KV cache, per-rank heads below the bf16 prefill threshold, DCP==1).
+
+    Kill switches, in priority order:
+      * env VLLM_HCU_SPARSE_PREFILL_DISPATCH / KIMI3_SPARSE_PREFILL_DISPATCH
+        set to 0/false/off/no -> disabled; 1/true/on/yes -> enabled;
+      * an empty file ``.sparse_prefill_dispatch.off`` next to this module ->
+        disabled.  Preferred for turning it off: worker procs on this stack
+        drop non-allowlisted env vars through the spawn chain, so a disk
+        marker is the rank-agnostic off-ramp.
+    """
+    for _name in (
+        "VLLM_HCU_SPARSE_PREFILL_DISPATCH",
+        "KIMI3_SPARSE_PREFILL_DISPATCH",
+    ):
+        _value = os.environ.get(_name, "").strip().lower()
+        if _value in ("0", "false", "off", "no"):
+            return False
+        if _value in ("1", "true", "on", "yes"):
+            return True
+    _marker = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        ".sparse_prefill_dispatch.off",
+    )
+    if os.path.exists(_marker):
+        return False
+    return True
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
+    MIN_HEADS_FOR_BF16_PREFILL,
     FlashMLASparseBackend,
     FlashMLASparseImpl,
     FlashMLASparseMetadataBuilder,
 )
+
+logger = init_logger(__name__)
 from vllm.v1.kv_cache_interface import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -32,6 +92,58 @@ class HcuFlashMLASparseMetadataBuilder(FlashMLASparseMetadataBuilder):
             # GLM5Next has no RoPE. Use the packed FP8 path for both prefill
             # and decode so both phases use the kernel's 576-wide contract.
             self.fp8_use_mixed_batch = True
+        else:
+            # One-shot evidence line: this branch is only reached when the
+            # packed GLM5Next form does not apply, i.e. exactly at the
+            # decision point for the opt-in route below.  info_once() requires
+            # hashable args, so render the env snapshot to a single string.
+            logger.info_once(
+                "[DISPATCH-DBG] kv=%s heads=%s dcp=%s marker_fn=%s env=%s",
+                self.use_fp8_kv_cache,
+                self.num_heads,
+                getattr(
+                    vllm_config.parallel_config,
+                    "decode_context_parallel_size",
+                    1,
+                ),
+                _sparse_prefill_dispatch_enabled(),
+                ",".join(
+                    f"{k}={os.environ.get(k)}"
+                    for k in (
+                        "VLLM_HCU_SPARSE_PREFILL_DISPATCH",
+                        "KIMI3_SPARSE_PREFILL_DISPATCH",
+                    )
+                ),
+            )
+            if (
+                self.use_fp8_kv_cache
+                and self.num_heads < MIN_HEADS_FOR_BF16_PREFILL
+                and getattr(
+                    vllm_config.parallel_config,
+                    "decode_context_parallel_size",
+                    1,
+                )
+                == 1
+                and _sparse_prefill_dispatch_enabled()
+            ):
+                # Default ON for the stock mixed forms only (fp8 KV cache,
+                # heads < MIN_HEADS_FOR_BF16_PREFILL, DCP==1; see the kill
+                # switches in _sparse_prefill_dispatch_enabled). Prefill
+                # chunks run the upstream separate route over the native
+                # sparse-prefill kernels; the decode leg switches from the
+                # mixed call to the equivalent _fp8_decode kernel_metadata
+                # call (same fp8 h64 kernel family). GLM5Next is exempt
+                # (branch order above); heads>=32 deployments already run
+                # separate on stock and are untouched; DCP>1 keeps the
+                # upstream init-time guard because this branch never fires
+                # there.
+                self.fp8_use_mixed_batch = False
+                logger.info_once(
+                    "HCU sparse MLA: separate prefill route enabled (default); "
+                    "prefill chunks run the native sparse-prefill kernels. "
+                    "Kill switch: VLLM_HCU_SPARSE_PREFILL_DISPATCH=0 or an "
+                    "empty .sparse_prefill_dispatch.off next to this module"
+                )
 
 class HcuFlashMLASparseImpl(FlashMLASparseImpl):
     supports_pcp: bool = True
@@ -54,6 +166,13 @@ class HcuFlashMLASparseImpl(FlashMLASparseImpl):
                 self._fp8_nope_query_spec
             )
             self._fp8_nope_pe_buffer = self.q_concat_buffer.new_zeros((shape[0], 64))
+
+    def _fp8_flash_mla_kernel(self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata):
+        if os.environ.get('VLLM_HCU_HISPARSE_RESIDENCY') == '1':
+            from vllm_hcu.hisparse.integration.attention_patch import prepare_paged_decode
+            prepared=prepare_paged_decode(kv_c_and_k_pe_cache,topk_indices)
+            kv_c_and_k_pe_cache,topk_indices=prepared.cache,prepared.indices
+        return super()._fp8_flash_mla_kernel(q,kv_c_and_k_pe_cache,topk_indices,kernel_metadata)
 
     def forward_mqa(
         self,

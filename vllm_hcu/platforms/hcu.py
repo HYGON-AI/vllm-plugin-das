@@ -505,6 +505,28 @@ class HCUPlatform(Platform):
         # We only enable custom allreduce for MI300 series
         # return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
         return True
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        """Qualname of the HiSparse device backend for this platform.
+
+        Upstream vLLM asks the current platform for this hook when the
+        ``HiSparseConnector`` is configured.  The backend lives in
+        :mod:`vllm_hcu.hisparse.backend`; it is only offered when the wheel
+        carries the upstream HiSparse core pieces the connector needs
+        (``HiSparseHotManager`` / ``HiSparseMLAIndexGroup``).  On wheels
+        without them we return ``None`` so vLLM reports "platform does not
+        support HiSparse" instead of failing deep inside the connector.
+        """
+        from vllm_hcu.hisparse import compat
+
+        if (
+            compat.hi_sparse_hot_manager_cls() is None
+            or compat.hi_sparse_mla_index_group_cls() is None
+        ):
+            return None
+        return "vllm_hcu.hisparse.backend.HCUHiSparseBackend"
+
     
     @classmethod
     def device_count(cls) -> int:
