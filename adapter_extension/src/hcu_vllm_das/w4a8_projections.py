@@ -55,6 +55,15 @@ def _project_wo_a(self, attn_out, positions):
     rows = attn_out.shape[0]
     if rows == 0:
         return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
+    grouped = getattr(self, "_wo_a_grouped_int8", None)
+    if grouped is not None:
+        from hcu_adapter.kernels.grouped_int8_wo_a import supported
+
+        live = attn_out[:, :self.n_local_heads]
+        if supported(live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank):
+            return self._wo_b_after_wo_a(grouped(
+                live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank,
+            ))
     width = self.n_local_heads * self.head_dim // groups
     x = attn_out[:, :self.n_local_heads].reshape(rows, groups, width)
     q, scale, _ = ops.scaled_int8_quant(
@@ -75,6 +84,29 @@ def _project_wo_a(self, attn_out, positions):
     return self._wo_b_after_wo_a(torch.stack(out, dim=1).flatten(1))
 
 
+def _project_checkpoint_wo_a(self, attn_out, positions):
+    # The upstream load method retains [G*R, K]. Its transpose is the exact
+    # [K, G*R] view consumed by our decode kernel; no weight copy is required.
+    from .dsa_prefill_pages import active_prefill_pages
+
+    fallback = self._wo_a_checkpoint_projection
+    if active_prefill_pages() is not None:
+        return fallback(attn_out, positions)
+    groups, rank = self.n_local_groups, self.o_lora_rank
+    if attn_out.shape[0] == 0:
+        return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
+    from hcu_adapter.kernels.grouped_int8_wo_a import supported
+
+    weight = self.wo_a.weight
+    live = attn_out[:, :self.n_local_heads]
+    if (isinstance(weight, torch.Tensor) and weight.ndim == 2
+            and supported(live, weight.T, self.wo_a.weight_scale, groups, rank)):
+        return self._wo_b_after_wo_a(self._wo_a_grouped_int8(
+            live, weight.T, self.wo_a.weight_scale, groups, rank,
+        ))
+    return fallback(attn_out, positions)
+
+
 def bind_wo_a(layers, quant_config=None):
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
@@ -83,10 +115,23 @@ def bind_wo_a(layers, quant_config=None):
         attn = getattr(layer, "attn", None)
         if (isinstance(attn, DeepseekV41ROCMAiterMLAAttention)
                 and _is_dynamic_channel_int8(getattr(attn.wo_a, "scheme", None))):
-            if quant_config is not None and attn.wo_a.weight.device.type == "cuda":
+            # Qualify the owned instance before compilation/capture. Other
+            # devices and unsupported metadata retain the original INT8 path.
+            attn._wo_a_grouped_int8 = None
+            weight = attn.wo_a.weight
+            if weight.is_cuda and torch.version.hip is not None:
+                arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
+                if arch == "gfx938":
+                    from hcu_adapter.kernels.grouped_int8_wo_a import grouped_int8_wo_a
+
+                    attn._wo_a_grouped_int8 = grouped_int8_wo_a
+            if quant_config is not None and weight.device.type == "cuda":
                 from .quantization.v41_int8_projections import try_bind_grouped_wo_a
 
                 if try_bind_grouped_wo_a(attn, quant_config):
+                    if attn._wo_a_grouped_int8 is not None:
+                        attn._wo_a_checkpoint_projection = attn._o_proj
+                        attn._o_proj = MethodType(_project_checkpoint_wo_a, attn)
                     bound += 1
                     continue
             attn._o_proj = MethodType(_project_wo_a, attn)
