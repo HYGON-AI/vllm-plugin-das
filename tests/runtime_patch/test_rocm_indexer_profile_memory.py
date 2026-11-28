@@ -16,8 +16,8 @@ REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "vllm_hcu/v1/attention/ops/rocm_aiter_mla_sparse.py"
 
 
-def _load_contract(*, rocm=True, gfx938=True, logits_mb=1):
-    names = {"_indexer_prefill_k_dtype", "_allocate_indexer_prefill_k",
+def _load_contract(*, rocm=True, gfx938=True, logits_mb=1, max_seqs=16, pcp=1, dcp=1, speculative=7):
+    names = {"_indexer_prefill_profile_tokens", "_indexer_prefill_k_dtype", "_allocate_indexer_prefill_k",
              "rocm_aiter_sparse_attn_indexer_fake",
              "rocm_aiter_sparse_attn_indexer_native"}
     tree = ast.parse(SOURCE.read_text())
@@ -28,7 +28,12 @@ def _load_contract(*, rocm=True, gfx938=True, logits_mb=1):
                  "envs": SimpleNamespace(VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=logits_mb),
                  "current_platform": SimpleNamespace(is_rocm=lambda: rocm,
                      fp8_dtype=lambda: torch.float8_e4m3fn),
-                 "on_gfx938": lambda: gfx938}
+                 "on_gfx938": lambda: gfx938,
+                 "get_current_vllm_config": lambda: SimpleNamespace(
+                     parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp,
+                         decode_context_parallel_size=dcp),
+                     scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
+                     num_speculative_tokens=speculative)}
     exec(compile(module, str(SOURCE), "exec"), namespace)
     return SimpleNamespace(**namespace)
 
@@ -154,3 +159,46 @@ def test_prefill_chunks_do_not_overlap_logit_lifetimes(monkeypatch, empty_first)
     assert all(ref() is None for ref in previous)
     assert torch.equal(indices[:2], torch.full_like(indices[:2], -1 if empty_first else 0))
     assert not indices[2:].any()
+
+
+@pytest.mark.parametrize("max_seqs", [1, 8, 16, 40, 64])
+@pytest.mark.parametrize("max_len", [127, 1025, 131072, 1048576])
+@pytest.mark.parametrize("speculative", [0, 7])
+def test_profile_request_bound_includes_lookahead_and_rounding(max_seqs, max_len, speculative):
+    impl = _load_contract(max_seqs=max_seqs, speculative=speculative)
+    original = 40 * max_len
+    result = impl._indexer_prefill_profile_tokens(original, max_len)
+    expected = min(original, max_seqs * ((max_len + speculative + 127) // 128 * 128))
+    assert result == expected
+    assert result <= original
+    if expected != original:
+        assert result >= max_seqs * (max_len + speculative)
+
+
+@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
+def test_profile_request_bound_preserves_context_parallel_budget(pcp, dcp):
+    impl = _load_contract(pcp=pcp, dcp=dcp)
+    assert impl._indexer_prefill_profile_tokens(40 * 1048576, 1048576) == 40 * 1048576
+
+
+def test_fake_allocator_uses_request_bound_without_changing_runtime_contract():
+    impl = _load_contract(max_seqs=2, speculative=7)
+    hidden = torch.empty(8, 4)
+    cache = torch.empty(0, dtype=torch.uint8)
+    indices = torch.empty(8, 2048, dtype=torch.int32)
+    with AllocationRecorder() as recorder:
+        result = impl.rocm_aiter_sparse_attn_indexer_fake(
+            hidden, "layer", cache, hidden, None, hidden, 128, "ue8m0",
+            2048, 128, 128, 4096, indices)
+    assert result is indices
+    storage = {t.untyped_storage().data_ptr(): t for t in recorder.allocations}
+    values = list(storage.values())
+    assert values[0].shape == (512, 128)
+    assert values[1].shape == (512, 4)
+    assert sum(t.untyped_storage().nbytes() for t in values) == 512 * 132 + 1024**2 + 8 * 2048 * 4
+    # Real prefill allocates from the real metadata, not the profiling bound.
+    tree = ast.parse(SOURCE.read_text())
+    native = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "rocm_aiter_sparse_attn_indexer_native")
+    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id == "_indexer_prefill_profile_tokens" for n in ast.walk(native))

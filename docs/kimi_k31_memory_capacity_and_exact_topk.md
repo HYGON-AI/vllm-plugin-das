@@ -208,29 +208,70 @@ That capture remains in `exact_service_logits_*` for traceability.
 The exact-core gate now covers K=1024 and K=2048. GPU tests parameterize both
 values, rather than inferring K from the GPU kernel name. The consolidated
 native-length, exact-core, grouped-scorer, graph-replay, API and profile-memory
-suite passed 73 checks (`exact_top2048_regression.log`). Production K=2048
-correctness and timing remain unconfirmed until the restarted service returns
-32 correct real-row captures and the matched scorer A/B traces.
+suite passed 73 checks (`exact_top2048_regression.log`).
 
-The first eager profiler A/B recorded 32 short traces, then stopped making
-progress. All eight sampled DP workers were blocked in the GPU scalar read
-in `_effective_paged_mqa_logits_width`, after the profiler had exported its
-traces. This is the observed blocking location, not proof of the underlying
-communication failure. The optional validation worker now forces the same
-grouped scorer as graph execution and disables the eager GPU-to-host width
-read for A/B, restoring the prior scorer settings afterward. This adjustment
-is diagnostic-only and does not change the regular launch configuration.
+The third full service became healthy at 17:10:57 on November 28. All 32
+workers captured a real grouped-scorer row at actual length 131,072, calling
+Top2048. Every worker selected 2,048 distinct indices and exactly matched the
+reference selected-score multiset (`selected_score_mismatches=0`). These are
+`exact_service2048_logits_dp*_rank*.json` and the accompanying CPU `.pt` files.
+The rank-0 row had only 34 distinct scores and a largest tie of 4,096; its
+storage width was 1,048,576 but the exact selector receives the actual device
+length, 131,072. Storage width does not require scanning its padded tail.
+The 12-per-DP boundary run also completed all 96 requests with 512 output
+tokens, 12 simultaneously running on every DP and zero preemptions:
+`top2048_boundary_12perdp/summary.json`.
 
-The corrected full 8-pod service started at 16:52:59 on November 28. The
-watcher `watch_top2048_ready.py` waits for health, audits the workers, runs a
-12-per-DP 512-output boundary check, then requires correct unique Top2048
-selections on all 32 workers before running legacy/exact eager and exact
-graph profiles. Its log is `top2048_ready_and_validation.log`; the TopK suite
-log is `service_topk_validation_v3.log`. Existing graphs retain their original
-kernels, so backend A/B is performed only in eager mode.
+Two captured real-service eager profiles contain no `launch_clamp_scalar`
+kernels: `legacy_eager_profile_rank0_summary.json` and
+`legacy2048_eager_profile_rank0_summary.json`. The latter still uses the
+explicitly selected legacy TopK for the A/B diagnostic and records 96 such
+kernels, mean 387.8 us and median 385.5 us. It is not a profile of the final
+exact-Top2048 graph path.
 
-A further candidate is the fixed `40 * max_model_len` profile gather bound:
-with max_num_seqs=16 and no context parallelism, a tighter request-count bound
-could avoid another approximately 3.09 GiB of overestimation. This has not been
-implemented or measured here. Context-parallel batching, speculative lookahead
-and page rounding must be included before changing that bound.
+Both attempts at the eager-plus-profiler A/B stopped making progress after
+exporting short traces. The first sampled all eight DP workers at the GPU
+scalar read in `_effective_paged_mqa_logits_width`. The diagnostic worker
+then forced grouped scoring and disabled that eager scalar read. The next
+attempt still stopped, with a sampled worker at the asynchronous DeepEP
+prepare `hook()`. These are observed blocking locations, not a proven root
+cause. Normal graph capacity runs succeeded. The final validation therefore
+profiles normal graph dispatch only; do not use the incomplete eager A/B to
+claim a production speedup or that the scalar-read adjustment fixed the hang.
+
+## Scheduler-bounded prefill profile reservation
+
+The fixed `40 * max_model_len` gather reservation is a legacy workspace cap.
+Without prefill or decode context parallelism, a batch has at most
+`max_num_seqs` requests; each gathered context is bounded by model length
+plus speculative lookahead. The fake indexer now reserves at most
+`max_num_seqs * round_up(max_model_len + num_speculative_tokens, 128)` rows,
+capped by the existing workspace limit. Context-parallel configurations keep
+the old reservation. Native prefill continues to allocate from the real chunk
+metadata and retains its configured logits headroom; this change does not
+truncate a runtime gather, change model length, or lower numeric precision.
+
+At max_num_seqs=16, model length 1,048,576 and seven speculative tokens,
+reservation changes from 41,943,040 to 16,779,264 rows. At 132 bytes/row this
+removes 3.09350 GiB of excess dummy allocation before graph/profile effects.
+This is an allocation estimate, not a measured capacity increase. The related
+profile-memory and sparse-indexer loading suites passed 103 tests
+(`request_bound_compat_tests.log`), including dtype, allocator lifetime,
+lookahead, rounding, larger sequence limits and context-parallel fallbacks.
+
+The fourth full service launched on all eight pods at 17:23:00 on November
+28 to validate this reservation. `watch_request_bound_ready.py` waits for
+health, snapshots all workers, measures 13/14/15 requests per DP, checks
+13-per-DP at 512 output tokens, and profiles normal graph dispatch. It
+requires a graph trace without clamp or legacy TopK and with the exact
+selector present before writing `request_bound_full_validation.exit=0`.
+Results remain pending until those artifacts exist.
+
+After that success marker, `watch_tpot_sweep_5.py` runs the user's unprofiled
+HTTP benchmark at BS 1, 2, 4, 8, 16, 32, 64, 80, 96 and 128, with random
+128K input and 1024 output. It writes new results only to
+`/pod/workspace/bench_k31_1128_128k_5`, samples per-DP running/waiting and
+preemptions, and compares matching files in the existing directory `4`.
+Raw JSON, logs, a CSV and `comparison_4_vs_5.md` are retained. A missing
+baseline is reported rather than recreated with changed code. The benchmark
+retains the existing synthetic-KV and synthetic-acceptance settings.
