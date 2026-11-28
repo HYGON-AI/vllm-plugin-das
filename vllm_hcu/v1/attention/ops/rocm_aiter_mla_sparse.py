@@ -11,6 +11,7 @@ from inspect import Parameter, signature
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -1803,6 +1804,18 @@ def _lightop_topk_indices_prefill(
         topk_indices.copy_(topk_out)
 
 
+@functools.lru_cache(maxsize=1)
+def _get_exact_decode_topk():
+    try:
+        from lightop.fuse_topk_transform import topk_transform_ragged_v2
+    except ImportError:
+        logger.warning_once(
+            "LightOp exact ragged decode TopK is unavailable; using legacy decode TopK."
+        )
+        return None
+    return topk_transform_ragged_v2
+
+
 def _lightop_topk_indices_decode(
     logits: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -1817,15 +1830,43 @@ def _lightop_topk_indices_decode(
         row_ends = seq_lens.reshape(-1)[:logits.shape[0]]
     else:
         row_ends = _decode_row_ends_from_seq_lens(seq_lens, next_n, logits.shape[0])
+    row_ends = row_ends.to(device=logits.device, dtype=torch.int32).contiguous()
+    if topk_tokens in (1024, 2048) and henvs.indexer_decode_topk() == "exact":
+        exact_topk = _get_exact_decode_topk()
+        if exact_topk is not None:
+            # Legacy radix selection repeatedly refines tied score buckets:
+            # 128K equal scores take ~1 ms and can lose the rare larger scores.
+            # This exact core handles ties and underfilled/empty rows on device,
+            # using actual row lengths with no host sync or full-width clamp.
+            exact_topk(logits, row_ends, out_offsets=torch.zeros_like(row_ends),
+                       out_indices=topk_indices)
+            return
     _get_lightop_attention().top_k_per_row_decode(
         logits,
         1,
-        row_ends.to(device=logits.device, dtype=torch.int32).contiguous(),
+        row_ends,
         topk_indices,
         logits.shape[0],
         logits.stride(0),
         logits.stride(1),
         topk_tokens,
+    )
+
+
+def _indexer_prefill_k_dtype(kv_cache: torch.Tensor, k: torch.Tensor | None):
+    return (
+        current_platform.fp8_dtype()
+        if not current_platform.is_rocm() or on_gfx938()
+        else kv_cache.dtype if k is None else k.dtype
+    )
+
+
+def _allocate_indexer_prefill_k(total_seq_lens, head_dim, device, dtype):
+    # Gather writes directly into separate contiguous K and scale buffers.
+    # Keep profiling and inference on the same allocation contract.
+    return (
+        torch.empty((total_seq_lens, head_dim), device=device, dtype=dtype),
+        torch.empty((total_seq_lens, 4), device=device, dtype=torch.uint8),
     )
 
 
@@ -1844,16 +1885,17 @@ def rocm_aiter_sparse_attn_indexer_fake(
     total_seq_lens: int,
     topk_indices_buffer: torch.Tensor | None,
 ) -> torch.Tensor:
-    # profile run
-    # NOTE(Chen): create the max possible flattened_kv. So that
-    # profile_run can get correct memory usage.
     device = hidden_states.device if k is None else k.device
-    _flattened_kv = torch.empty(
-        [total_seq_lens, head_dim + 4], device=device, dtype=torch.uint8
+    _k, _k_scale = _allocate_indexer_prefill_k(
+        total_seq_lens, head_dim, device, _indexer_prefill_k_dtype(kv_cache, k)
     )
-    fp8_dtype = current_platform.fp8_dtype()
-    _k_fp8 = _flattened_kv[..., :head_dim].view(fp8_dtype).contiguous()
-    _k_scale = _flattened_kv[..., head_dim:].view(torch.float32).contiguous()
+    # The prefill chunk builder bounds FP32 logits by this byte budget.
+    # Reserve it alongside gathered K, as in the actual prefill path.
+    _logits = torch.empty(
+        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+        device=device,
+        dtype=torch.uint8,
+    )
     # Account for the maximum padded Top-K staging allocation during memory
     # profiling.  The runtime scratch is allocated only for variable-length
     # decode batches, but its peak size is bounded by max_num_batched_tokens.
@@ -1966,11 +2008,7 @@ def rocm_aiter_sparse_attn_indexer_native(
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     attn_metadata = get_forward_context().attn_metadata
-    fp8_dtype = (
-        current_platform.fp8_dtype()
-        if not current_platform.is_rocm() or on_gfx938()
-        else kv_cache.dtype if k is None else k.dtype
-    )
+    fp8_dtype = _indexer_prefill_k_dtype(kv_cache, k)
     from vllm import _custom_ops as ops
     from vllm.utils.torch_utils import _resolve_layer_name
 
@@ -2065,15 +2103,8 @@ def rocm_aiter_sparse_attn_indexer_native(
             )
             for chunk in prefill_metadata.chunks
         )
-        k_fp8_full = torch.empty(
-            [max_local_total_seq_lens, head_dim],
-            device=device,
-            dtype=fp8_dtype,
-        )
-        k_scale_full = torch.empty(
-            [max_local_total_seq_lens, 4],
-            device=device,
-            dtype=torch.uint8,
+        k_fp8_full, k_scale_full = _allocate_indexer_prefill_k(
+            max_local_total_seq_lens, head_dim, device, fp8_dtype
         )
         from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_pcp import (
             current_pcp_batch, local_queries_enabled,
@@ -2205,6 +2236,9 @@ def rocm_aiter_sparse_attn_indexer_native(
                     cp_kv_cache_interleave_size,
                     row_starts=chunk.cu_seqlen_ks,
                 )
+            # Do not retain the previous chunk's logits while allocating the
+            # next one; the profiler reserves one bounded chunk at a time.
+            del logits
 
     if has_decode:
         decode_metadata = layer_attn_metadata.decode

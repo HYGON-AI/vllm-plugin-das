@@ -9,7 +9,8 @@ pytestmark = pytest.mark.hcu
 
 @pytest.mark.parametrize("next_n", [1])
 @pytest.mark.parametrize("layout", ["request", "row", "matrix", "strided"])
-def test_native_lengths_match_legacy_without_clamp(next_n, layout):
+def test_native_lengths_match_legacy_without_clamp(next_n, layout, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "legacy")
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip("HCU required")
     from vllm_hcu.v1.attention.ops import rocm_aiter_mla_sparse as M
@@ -60,7 +61,8 @@ def test_native_lengths_match_legacy_without_clamp(next_n, layout):
 
 
 @pytest.mark.parametrize("batch", [1, 4, 16])
-def test_sparse_scorer_128k_to_topk_capture_and_replay(batch, tmp_path):
+def test_sparse_scorer_128k_to_topk_capture_and_replay(batch, tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "legacy")
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip("HCU required")
     from vllm_hcu.v1.attention.ops import rocm_aiter_mla_sparse as M
@@ -142,3 +144,75 @@ def test_sparse_scorer_128k_to_topk_capture_and_replay(batch, tmp_path):
         assert report["fixed"]["clamp"] == 0
         (tmp_path / "clamp_comparison.json").write_text(json.dumps(report, indent=2))
         print("GPU_TRACE_EVIDENCE", json.dumps(report), flush=True)
+
+
+@pytest.mark.parametrize("topk", [1024, 2048])
+@pytest.mark.parametrize("distribution", ["constant", "plateau", "random"])
+def test_exact_decode_topk_scores_and_replay(distribution, topk, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("HCU required")
+    from vllm_hcu.v1.attention.ops import rocm_aiter_mla_sparse as M
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "exact")
+    torch.manual_seed(1128)
+    width = 1048576
+    lengths = torch.tensor([0, 17, 1024, 131072, 131065, 65536, 4096, 131072],
+                           dtype=torch.int32, device="cuda")
+    scores = torch.rand(8, width, device="cuda")
+    if distribution != "random":
+        scores.fill_(0.125)
+        if distribution == "plateau":
+            scores[:, 2048:2112] = torch.linspace(0.25, 1.0, 64, device="cuda")
+    output = torch.empty(8, topk, dtype=torch.int32, device="cuda")
+    def run():
+        M._lightop_topk_indices_decode(scores, lengths, 1, output, topk)
+    def check():
+        for row, length in enumerate(lengths.tolist()):
+            n = min(topk, length)
+            ids = output[row][output[row] >= 0].long()
+            assert ids.numel() == n and ids.unique().numel() == n
+            assert bool((ids < length).all())
+            expected = scores[row, :length].topk(n).values.sort().values
+            actual = scores[row, ids].sort().values
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    run();check()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):run()
+    assert not any("aten::clamp" in e.key for e in prof.key_averages())
+    for length in (131072, 32768):
+        lengths[3:].fill_(length)
+        graph.replay();torch.cuda.synchronize();check()
+
+
+@pytest.mark.parametrize("batch", [4, 8, 16])
+@pytest.mark.parametrize("topk", [1024, 2048])
+@pytest.mark.parametrize("constant_kv", [False, True])
+def test_exact_topk_after_grouped_sparse_scorer(batch, constant_kv, topk, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("HCU required")
+    from vllm_hcu.v1.attention.ops import rocm_aiter_mla_sparse as M
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "exact")
+    torch.manual_seed(1128)
+    heads, pages, block, width = 32, 128, 64, 1048576
+    q = (torch.randn(batch, 1, heads, 128, device="cuda") * .2).to(torch.float8_e4m3fn)
+    kv = torch.empty(pages, block, 1, 132, device="cuda", dtype=torch.uint8)
+    keys = torch.randn(pages, block, 1, 128, device="cuda") * .2
+    if constant_kv:keys.fill_(.015625)
+    kv[..., :128] = keys.to(torch.float8_e4m3fn).view(torch.uint8)
+    kv[..., 128:] = torch.ones(pages, block, 1, 1, device="cuda").view(torch.uint8)
+    weights = torch.rand(batch, heads, device="cuda")
+    lengths = torch.full((batch,), 131072, device="cuda", dtype=torch.int32)
+    table = torch.arange(width // block, device="cuda", dtype=torch.int32).remainder(pages).repeat(batch, 1)
+    output = torch.empty(batch, topk, device="cuda", dtype=torch.int32)
+    def pipeline():
+        scores = M._sparse_mask_decode_logits(q, kv, weights, lengths, table)
+        M._lightop_topk_indices_decode(scores, lengths, 1, output, topk)
+        return scores
+    def check(scores, length):
+        assert bool(((output >= 0) & (output < length)).all())
+        expected = scores[:, :length].topk(topk, dim=1).values.sort().values
+        selected = scores.gather(1, output.long()).sort().values
+        torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+    check(pipeline(), 131072)
+    with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):scores = pipeline()
+    for length in [131072, 65536]:
+        lengths.fill_(length);graph.replay();torch.cuda.synchronize();check(scores, length)

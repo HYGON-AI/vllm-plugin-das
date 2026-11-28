@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_LIGHTOP_AWQ: bool = False
     VLLM_HCU_INDEXER_KCACHE_LAYOUT: str = "preshuffle"
     VLLM_HCU_INDEXER_SCORER: str = "lightop"
+    VLLM_HCU_INDEXER_DECODE_TOPK: str = "exact"
     VLLM_HCU_INDEXER_DECODE_CLEAN_LOGITS: bool = False
     VLLM_HCU_INDEXER_EFF_LOGITS_WIDTH: bool = True
     VLLM_HCU_INDEXER_SPARSE_MASK_SCORER: str = "auto"
@@ -394,6 +395,17 @@ def indexer_kcache_layout() -> str:
     if not custom_ops_enabled():
         return "preshuffle"
     return raw
+
+
+INDEXER_DECODE_TOPK_ENV = "VLLM_HCU_INDEXER_DECODE_TOPK"
+
+
+def indexer_decode_topk() -> str:
+    """Use exact native Top1024/2048; retain legacy for diagnosis/older wheels."""
+    value = os.environ.get(INDEXER_DECODE_TOPK_ENV, "exact").strip().lower()
+    if value not in ("exact", "legacy"):
+        raise ValueError(f"{INDEXER_DECODE_TOPK_ENV} must be exact or legacy, got {value!r}")
+    return value if custom_ops_enabled() else "legacy"
 
 
 INDEXER_SCORER_ENV = "VLLM_HCU_INDEXER_SCORER"
@@ -991,6 +1003,7 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # gfx938 sparse-indexer decode scorer inside the "normal" K-cache
     # layout: "lightop" (default), "deepgemm" (paged MQA accepting
     # block-padded pages), or "aiter" (fp8 MMAC, dense pages only).
+    "VLLM_HCU_INDEXER_DECODE_TOPK": indexer_decode_topk,
     "VLLM_HCU_INDEXER_SCORER":
         indexer_scorer,
 

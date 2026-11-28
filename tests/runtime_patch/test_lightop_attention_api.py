@@ -1033,3 +1033,38 @@ def test_sparse_decode_topk_only_skips_clamp_for_single_token(monkeypatch, next_
         lengths[:, None] - next_n + 1 + torch.arange(next_n, dtype=torch.int32)
     ).flatten().clamp(min=0)
     torch.testing.assert_close(calls[0][2], expected)
+
+
+def test_decode_exact_top1024_reuses_actual_row_lengths(monkeypatch):
+    runtime = _runtime()
+    calls = []
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "exact")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(runtime, "_get_exact_decode_topk",
+                        lambda: lambda *args, **kwargs: calls.append((args, kwargs)))
+    lengths = torch.tensor([131072, 65536], dtype=torch.int32)
+    scores = torch.empty(2, 131072)
+    output = torch.empty(2, 1024, dtype=torch.int32)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        runtime._lightop_topk_indices_decode(scores, lengths, 1, output, 1024)
+    (positional, keywords), = calls
+    assert positional[0] is scores
+    assert positional[1].data_ptr() == lengths.data_ptr()
+    assert keywords["out_indices"] is output
+    torch.testing.assert_close(keywords["out_offsets"], torch.zeros_like(lengths))
+    assert not any("aten::clamp" in e.key for e in prof.key_averages())
+
+
+def test_decode_topk_backend_default_and_master_switch(monkeypatch):
+    from vllm_hcu.platforms import envs
+    monkeypatch.delenv("VLLM_HCU_INDEXER_DECODE_TOPK", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert envs.indexer_decode_topk() == "exact"
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "legacy")
+    assert envs.indexer_decode_topk() == "legacy"
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "exact")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert envs.indexer_decode_topk() == "legacy"
+    monkeypatch.setenv("VLLM_HCU_INDEXER_DECODE_TOPK", "invalid")
+    with pytest.raises(ValueError, match="must be exact or legacy"):
+        envs.indexer_decode_topk()

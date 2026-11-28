@@ -1,0 +1,236 @@
+# Kimi K3.1 KV capacity and tied-score decode TopK
+
+Validation date: 2026-11-28, host `sj`.
+
+## Reproduction and scope
+
+Full target and draft weights on 8 pods, DP8 x TP4 / EP32, DSpark 7,
+`max_num_seqs=16`, `max_num_batched_tokens=256`, max model length 1,048,576,
+GPU utilization 0.95, target/draft KV `fp8_e4m3`, SP-MoE enabled,
+DeepEP low latency and breakable CUDA graphs. DecodeBenchConnector uses
+constant synthetic KV (`fill_mean=0.015`, `fill_std=0`). This validates decode
+capacity and performance, not end-to-end prefill or model accuracy.
+
+Original launch scripts are unchanged. The adjacent explicit diagnostic variant
+is `/pod/workspace/start_dpep_iLB_pod2_kimi31_so_api1_memcheck.sh`.
+It uses the same sizing parameters, keeps compilation caches, and loads the
+optional capacity audit worker. Its development RPC endpoint must be enabled
+explicitly; ordinary launches do not load the extension.
+
+Artifacts: `/pod/workspace/topk_investigation_20261128/`.
+
+## Confirmed baseline constraints
+
+The available KV budget was 35.42 GiB/GPU. The startup figure called
+"peak activation" (15.06 GiB) already includes the 4.69 GiB graph estimate;
+its transient activation component is approximately 10.37 GiB. Do not add
+the estimate a second time. The measured graph pool was 2.97 GiB, leaving
+about 1.72 GiB of graph overestimation in this run.
+ The shared pool had 21,497 blocks
+(21,496 usable); every block cost 1,769,472 bytes. Attention content occupied
+1,394,688 bytes/block, so its alignment to a KDA state wasted 374,784 bytes
+(21.18% of the physical block). A KDA state contains 1,757,184 bytes before
+alignment. There are 69 KDA state groups.
+
+At the previous balanced 128K decode peak, one request held 2,049 attention
+blocks plus 69 x 8 KDA state blocks = 2,601 blocks. Eight requests use 96.80%
+of the pool, matching the observed usage plateau. Align-mode checkpointing
+can additionally reserve a state, and attention grows during generation;
+use runtime admission measurements rather than the startup token estimate.
+The latter is an equivalent capacity evaluated at max model length, and must
+not be interpreted as a pure attention-token capacity.
+
+At 128K + 128 output tokens, the current layout needs approximately 4.29 GiB
+per request, or 64.34 GiB for 15. An ideal split without attention-page padding
+would need approximately 3.57 GiB/request or 53.51 GiB for 15 (eight-state
+example). These are geometry estimates, not a claim that an independent pool
+or RecoverSSM implementation is available on this AMD backend.
+
+## Memory changes
+
+1. `KimiK3MixedKDAProjection._merge_qkv_weights` now redirects the original Q,
+   K and V Parameters to row views of the fused operands. Parameter identity,
+   weight-loader attributes, branch fallback values and reload invalidation
+   remain intact. This removes approximately 4.25 GiB/GPU of duplicate storage
+   for 69 layers at TP4. It does not reduce weight precision.
+2. SP-MoE marks a layer only after successful compatibility checks. Kimi LL
+   construction copies that layer's MoE config and reduces the private LL
+   bound from 256 to ceil(256/4)=64 rows. The RDMA handle, prepare/finalize and
+   expert workspaces all receive the same bound. The runner's scheduling and
+   chunking config is unchanged. Unsharded/draft/dense layers retain their
+   existing capacity.
+
+The installed native DeepEP size hint reports 6,679,443,584 bytes at cap256
+and 1,669,871,744 bytes at cap64: about 4.66 GiB less RDMA storage/GPU, before
+workspace and activation effects. Runtime audit must establish whether all
+production LL layers actually use this smaller handle.
+
+Do not count the generic W4A8 experts' clone path as another memory saving:
+production selects `KimiK3LLExperts`, whose overridden weight processing
+already packs in place and retains views of canonical Parameter storage.
+The disabled vision tower is likewise skipped by `_mark_tower_model`.
+
+## Decode Top1024 and Top2048
+
+The legacy LightOp decode TopK has a data-dependent tied-score problem.
+GPU-event microbenchmarks at a true row length of 131,072 show about
+0.07-0.10 ms on random scores but 1.07-1.09 ms on constant/plateau scores.
+Changing storage width from 131,072 to 1,048,576 does not explain that gap.
+For a plateau plus rare higher scores, selected score multisets also differ
+from `torch.topk`; this is not merely a different order among ties.
+
+The installed `topk_transform_ragged_v2` is exact and takes actual device
+lengths. It produces matching selected score multisets in random, constant,
+plateau, empty and underfilled tests, including graph replay with changed
+lengths. Constant/plateau cases take approximately 0.066-0.109 ms. Random
+large batches can cost 0.40-0.45 ms versus the legacy core's approximately
+0.08-0.10 ms; do not describe this as a universal speedup.
+
+Decode Top1024 and Top2048 now default to this exact core. `VLLM_HCU_INDEXER_DECODE_TOPK=legacy`
+retains the previous core for diagnosis or older wheels; a missing exact API
+falls back with a warning. Other K values keep their previous implementation.
+The custom-op master switch remains authoritative. The single-token metadata
+path still aliases the actual lengths and launches no clamp.
+
+Microbenchmarks alone do not establish the production trace's timing
+attribution. The explicit audit worker can capture one real row in eager
+mode and compare selected scores against a mathematical reference. Existing
+captured graphs keep their kernels when switching the environment; use eager
+mode for backend A/B, then restore graph dispatch.
+
+## Checks completed before full service validation
+
+- QKV storage/loader identity, reload and GPU W8A8 checks: 14 passed.
+- SP compatibility marker, capacity bounds and consistent LL consumers:
+  145 passed.
+- Native lengths, categorized API, exact TopK mathematical references and
+  real grouped sparse scorer graph/replay checks: 55 passed.
+- The two mixed-precision constructor tests that failed in an expanded suite
+  also fail after substituting the HEAD implementation of `_merge_qkv_weights`;
+  the failure is recorded separately and predates the storage change.
+
+Full service measurements are recorded below once available. A successful
+HTTP request batch alone does not prove all requests fit concurrently: the
+capacity driver records per-DP running/waiting counts, KV usage and preemptions,
+and uses explicit DP routing to exclude load-balancing skew.
+
+
+## Full-service round 1: confirmed 11 resident requests per DP
+
+The fixed full 8-pod service became healthy at 16:16:36 on November 28.
+All 32 workers reported 29,072 pool blocks and 47.91 GiB available KV memory,
+versus 35.42 GiB before these changes. All 69 QKV layers per worker now have
+physical storage equal to the fused operands (4.2475 GiB total, two storages
+per layer). All 92 LL expert layers per worker report capacity 64 and 32
+senders. No original launch script was modified.
+
+| Offered requests per DP | Global offered | Simultaneously resident per DP | Global running | Capacity waiting per DP at peak | Preemptions |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 64 | 8 | 64 | 0 | 0 |
+| 10 | 80 | 10 | 80 | 0 | 0 |
+| 12 | 96 | 11 | 88 | 1 | 0 |
+| 15 | 120 | 11 | 88 | 4 | 0 |
+
+All offered requests completed with 128 generated tokens. The separate
+11-per-DP boundary test generated 512 tokens: all 88 requests were resident
+simultaneously and completed with no preemption. Per-DP peak allocation was
+2,603 blocks/request for 128 output tokens and 2,609 for 512, confirming the
+attention-page growth above the initial 2,601-block snapshot. Explicit rank
+routing excludes LB imbalance as a cause of this capacity limit.
+
+Evidence: `fixed_{8,10,12,15}perdp/`, `fixed_boundary_11perdp/`, and the 32
+immutable audit snapshots in `phase1_audits/` under the artifact directory.
+
+### Remaining shared-pool cost at 128K
+
+For 131,072 input tokens, 128 output tokens and speculative lookahead, one
+request needs 2,051 attention pages and 552 KDA pages (69 x 8). At the audited
+page sizes this is:
+
+| Component | GiB per request |
+| --- | --- |
+| Attention payload | 2.66405 |
+| KDA state payload | 0.90335 |
+| Shared-block padding | 0.72221 |
+| Total allocated | 4.28961 |
+
+Fifteen requests therefore require about 64.34 GiB with the current layout.
+An ideal allocator without padding would require about 53.51 GiB; this is
+only an accounting lower bound. The installed scheduler uses one BlockPool
+and one `KVCacheConfig.num_blocks`, so changing physical tensor strides alone
+would alias live states. Independent pools or supported larger logical pages
+need changes to allocation and metadata, not just the page-byte estimate.
+SGLang's actual state precision/checkpoint policy has not been audited in this
+environment, so this document does not claim a measured SGLang breakdown.
+
+## Profiling allocation correction
+
+The ROCm dummy indexer still allocated packed K+scale and then two contiguous
+copies. Actual prefill had already switched to gathering directly into
+separate K and scale arrays. At max model length 1,048,576, the dummy's
+40 x max_model_len rows cost 10.3125 GiB rather than 5.15625 GiB for the actual
+FP8 gather arrays.
+
+Profiling and real prefill now call the same allocator and choose the same
+K dtype, including BF16 ROCm fallback and k=None. Profiling also explicitly
+reserves the prefill builder's configured logits budget (512 MiB by default),
+so the net reduction is 4.65625 GiB, not the entire 5.15625 GiB copy. Each
+prefill chunk releases its logits before the following scorer allocates a
+new output. Otherwise the previous chunk could remain live on the assignment
+RHS and defeat a one-chunk peak budget.
+
+Nine allocation/dtype/lifetime checks pass. The associated prefill, cache
+view and API regression suite passed 110 checks before the additional two
+lifetime cases were added. The full 8-pod service was restarted at 16:23:40
+to establish the real KV budget and admission limit after this correction.
+The second service became healthy at 16:41:45. All 32 workers report 32,599
+shared-pool blocks and 53.72 GiB available KV memory. All QKV aliases and LL
+capacity-64 settings remain correct. Immutable audits are in `phase2_audits/`.
+The 12-per-DP test completed all 96 requests with 12 running simultaneously
+on every DP and zero preemptions. Offering 13 or 15 per DP still admitted 12;
+one or three requests per DP waited for capacity. All 104/120 offered
+requests eventually completed, with zero preemptions. Thus the measured
+capacity improvement is 8 to 12 resident requests per DP (50%), not 15.
+Fifteen requests still need about 64.34 GiB under this allocation geometry,
+10.62 GiB beyond the second service's KV budget.
+
+
+## Production K-value correction and validation status
+
+The target model config explicitly sets `text_config.dsa_config.index_topk=2048`.
+The old GPU symbol `topKPerRowDecode<1024,...>` must not be interpreted as
+K=1024 at the caller. The initial exact-core gate covered only K=1024, so
+K3.1 still used the legacy core even when the environment selected `exact`.
+The first real-row capture's one-score mismatch was consequently on the
+legacy K=2048 path; it is not evidence that the exact K=2048 core failed.
+That capture remains in `exact_service_logits_*` for traceability.
+
+The exact-core gate now covers K=1024 and K=2048. GPU tests parameterize both
+values, rather than inferring K from the GPU kernel name. The consolidated
+native-length, exact-core, grouped-scorer, graph-replay, API and profile-memory
+suite passed 73 checks (`exact_top2048_regression.log`). Production K=2048
+correctness and timing remain unconfirmed until the restarted service returns
+32 correct real-row captures and the matched scorer A/B traces.
+
+The first eager profiler A/B recorded 32 short traces, then stopped making
+progress. All eight sampled DP workers were blocked in the GPU scalar read
+in `_effective_paged_mqa_logits_width`, after the profiler had exported its
+traces. This is the observed blocking location, not proof of the underlying
+communication failure. The optional validation worker now forces the same
+grouped scorer as graph execution and disables the eager GPU-to-host width
+read for A/B, restoring the prior scorer settings afterward. This adjustment
+is diagnostic-only and does not change the regular launch configuration.
+
+The corrected full 8-pod service started at 16:52:59 on November 28. The
+watcher `watch_top2048_ready.py` waits for health, audits the workers, runs a
+12-per-DP 512-output boundary check, then requires correct unique Top2048
+selections on all 32 workers before running legacy/exact eager and exact
+graph profiles. Its log is `top2048_ready_and_validation.log`; the TopK suite
+log is `service_topk_validation_v3.log`. Existing graphs retain their original
+kernels, so backend A/B is performed only in eager mode.
+
+A further candidate is the fixed `40 * max_model_len` profile gather bound:
+with max_num_seqs=16 and no context parallelism, a tighter request-count bound
+could avoid another approximately 3.09 GiB of overestimation. This has not been
+implemented or measured here. Context-parallel batching, speculative lookahead
+and page rounding must be included before changing that bound.
