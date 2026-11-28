@@ -38,6 +38,12 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_groups, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from .long_prefill_mqa_lightop import (
+    LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
+)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 class FlashCompressedIndexer(nn.Module):
@@ -93,6 +99,10 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
+        self._lightop_prefill_scorer = (
+            resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
+            if is_hcu_platform() and not self.use_mx_scales else None
+        )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -204,28 +214,40 @@ class FlashCompressedIndexer(nn.Module):
         if self.logits_budget < width:
             raise ValueError("IndexPool logits budget cannot hold a single scoring row")
         chunk = max(1, self.logits_budget // width)
+        scorer = self._lightop_prefill_scorer
+        use_lightop = use_lightop_scorer(
+            scorer, get_forward_context().cudagraph_runtime_mode, cache,
+            km.block_table, tokens, width,
+        )
+        if use_lightop:
+            chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
+            logger.info_once("HYV4 long prefill uses LightOp paged MQA (chunk=%d)", chunk)
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = bounds.clamp_min(1).int()[:, None].contiguous()
-            indices = owner[begin:end].int().contiguous() if self.varlen else None
-            schedule = self._paged_metadata(
-                lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
-            )
             table = km.block_table[owner[begin:end]]
-            logits = self._paged_logits(
-                (
-                    quant_q[begin:end],
-                    mx_scales[begin:end] if mx_scales is not None else None,
-                ),
-                cache.unsqueeze(2),
-                weights[begin:end],
-                lengths,
-                table,
-                schedule,
-                max_model_len=width,
-                indices=indices,
-            )
+            if use_lightop:
+                logits = scorer(quant_q[begin:end], cache.unsqueeze(2), weights[begin:end],
+                                lengths, table, width)
+            else:
+                indices = owner[begin:end].int().contiguous() if self.varlen else None
+                schedule = self._paged_metadata(
+                    lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
+                )
+                logits = self._paged_logits(
+                    (
+                        quant_q[begin:end],
+                        mx_scales[begin:end] if mx_scales is not None else None,
+                    ),
+                    cache.unsqueeze(2),
+                    weights[begin:end],
+                    lengths,
+                    table,
+                    schedule,
+                    max_model_len=width,
+                    indices=indices,
+                )
             recalled = select_groups(logits, bounds, self.group_budget)
             output[begin:end].copy_(
                 expand_groups(
