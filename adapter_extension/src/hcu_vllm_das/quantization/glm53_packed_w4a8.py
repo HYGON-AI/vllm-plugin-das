@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed DeepGEMM W4A8 experts for the GLM-5.3 native IPC consumer."""
 
+import os
+
 import torch
 
 from vllm.config import get_current_vllm_config
@@ -90,6 +92,23 @@ class Glm53PackedW4A8Experts(FusedMoEMethodBase):
             prepare = maybe_make_prepare_finalize(
                 self.moe, descriptor, routing, allow_new_interface=True,
             )
+            pack_mode = os.environ.get("GLM53_DP8_PACKED_AG", "0")
+            if pack_mode != "0":
+                from .glm53_packed_ag import (
+                    Glm53PackedAgPrepare,
+                    MoEPrepareAndFinalizeNaiveDPEPModular,
+                )
+
+                parallel = self.moe.moe_parallel_config
+                if (type(prepare) is not MoEPrepareAndFinalizeNaiveDPEPModular
+                        or parallel.dp_size != 8 or prepare.is_sequence_parallel
+                        or prepare.num_dispatchers() != 8):
+                    raise RuntimeError("GLM-5.3 packed all-gather requires native DP8 AG/RS")
+                if pack_mode == "2":
+                    from .glm53_packed_ag_triton import Glm53TritonPackedAgPrepare
+                    prepare = Glm53TritonPackedAgPrepare(num_dispatchers=8)
+                else:
+                    prepare = Glm53PackedAgPrepare(num_dispatchers=8)
         if prepare is None or prepare.activation_format != FusedMoEActivationFormat.Standard:
             raise RuntimeError("GLM-5.3 HIPC requires standard expert activation preparation")
 
