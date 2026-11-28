@@ -107,7 +107,8 @@ class FlashCompressedIndexer(nn.Module):
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
         output.fill_(-1)
-        metadata = get_forward_context().attn_metadata
+        context = get_forward_context()
+        metadata = context.attn_metadata
         if metadata is None:
             return output
         if not isinstance(metadata, dict):
@@ -221,6 +222,11 @@ class FlashCompressedIndexer(nn.Module):
         )
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
+            # Core shares the IndexPool metadata across the layers of this group.
+            # The schedule depends on its lengths and row bounds, not layer KV.
+            schedules = context.additional_kwargs.setdefault("hcu_hyv4_lightop_mqa_schedules", {})
+            stream = torch.cuda.current_stream(quant_q.device)
+            schedule_prefix = (id(km), quant_q.device, stream.cuda_stream, self.ratio)
             logger.info_once("HYV4 long prefill uses LightOp paged MQA (chunk=%d)", chunk)
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
@@ -229,7 +235,8 @@ class FlashCompressedIndexer(nn.Module):
             table = km.block_table[owner[begin:end]]
             if use_lightop:
                 logits = scorer(quant_q[begin:end], cache.unsqueeze(2), weights[begin:end],
-                                lengths, table, width)
+                                lengths, table, width, schedules,
+                                (*schedule_prefix, begin, end))
             else:
                 indices = owner[begin:end].int().contiguous() if self.varlen else None
                 schedule = self._paged_metadata(

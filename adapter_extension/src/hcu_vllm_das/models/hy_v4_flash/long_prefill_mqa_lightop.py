@@ -22,10 +22,13 @@ def resolve_lightop_scorer(config, num_heads, ratio):
     except ImportError:
         return None
 
-    def score(query, cache, weights, lengths, table, width):
+    def score(query, cache, weights, lengths, table, width, schedules, key):
         rows = lengths.reshape(-1).contiguous()
         pages = table[:, :width // 64].contiguous()
-        schedule = get_paged_mqa_logits_metadata(rows, 64, 80)
+        schedule = schedules.get(key)
+        if schedule is None:
+            schedule = get_paged_mqa_logits_metadata(rows, 64, 80)
+            schedules[key] = schedule
         return paged_mqa_logits(query, cache, weights, rows, pages, schedule, width,
                                 clean_logits=True, is_prefill=False)
 
