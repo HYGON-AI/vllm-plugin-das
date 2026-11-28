@@ -188,6 +188,20 @@ class KimiK3MixedKDAProjection(nn.Module):
         scale = torch.cat(
             (q.weight_scale, k.weight_scale, v.weight_scale), dim=0
         ).contiguous()
+        # Keep the loader-facing Parameters, including their weight_loader
+        # attributes, but let each branch own a view of the merged storage.
+        # Keeping the old allocations as well doubles the persistent QKV
+        # weights (about 4.25 GiB per GPU for K3.1 TP4's 69 KDA layers).
+        # The branch fallback reads exactly the same rows; a pre-capture
+        # load_branch still writes through the original Parameter object.
+        with torch.no_grad():
+            for name, merged in (("weight", weight), ("weight_scale", scale)):
+                offset = 0
+                for branch in (q, k, v):
+                    parameter = getattr(branch, name)
+                    rows = parameter.shape[0]
+                    parameter.data = merged.narrow(0, offset, rows)
+                    offset += rows
         self._hcu_fused_qkv = (weight, scale)
         # Armed == the fused in_proj really engaged for this layer: the merge
         # only runs on the eager first forward, never inside a capture, so

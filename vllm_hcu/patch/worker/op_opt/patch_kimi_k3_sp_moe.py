@@ -1398,6 +1398,10 @@ def _maybe_enable_layer(layer, decoder_cls, logger) -> _SpState | None:
         tp_size,
     )
     _verify_latent_width(runner, logger)
+    # Only layers whose entire MoE call is in the sharded row domain get
+    # this bound. Draft/dense layers return above and retain full capacity.
+    # Post-load LL construction consumes it before allocating the handle.
+    runner.moe_config._hcu_kimi_sp_dispatch_tp_size = tp_size
     return _SpState(tp_size, tp_rank, runner, shared_replicate)
 
 

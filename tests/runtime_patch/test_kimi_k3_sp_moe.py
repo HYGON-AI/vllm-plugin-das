@@ -1194,3 +1194,13 @@ def test_module_imports_and_compiles_clean():
     )
     assert result.returncode == 0, result.stderr[-4000:]
     assert "IMPORT_OK" in result.stdout
+
+
+def test_sp_layer_publishes_dispatch_bound_only_after_enablement(sp_shared_layer):
+    layer, decoder, runner, _, _, _ = sp_shared_layer(False, _NumericShared(torch.eye(3)))
+    sp._maybe_enable_layer(layer, decoder, None)
+    assert runner.moe_config._hcu_kimi_sp_dispatch_tp_size == 2
+    layer, decoder, runner, _, _, _ = sp_shared_layer(False, _NumericShared(torch.eye(3)))
+    layer.use_attn_residuals = False
+    assert sp._maybe_enable_layer(layer, decoder, None) is None
+    assert not hasattr(runner.moe_config, "_hcu_kimi_sp_dispatch_tp_size")

@@ -672,6 +672,26 @@ class KimiK3LLExperts(DeepEPDeepGemmW4A8BatchedExperts):
         self._deepgemm_w13, self._deepgemm_w2 = views
 
 
+def _kimi_ll_dispatch_config(moe_config: FusedMoEConfig) -> FusedMoEConfig:
+    """Size LL storage for the row domain actually dispatched by this layer."""
+    tp_size = getattr(moe_config, "_hcu_kimi_sp_dispatch_tp_size", 1)
+    if tp_size <= 1:
+        return moe_config
+    # Keep the runner's scheduler/chunk bound unchanged. All LL consumers
+    # (RDMA handle, prepare/finalize and expert workspaces) use this same
+    # private config so their capacity and row strides cannot diverge.
+    import copy
+
+    sharded = copy.copy(moe_config)
+    sharded.max_num_tokens = (moe_config.max_num_tokens + tp_size - 1) // tp_size
+    _kimi_ll_logger.info_once(
+        "Kimi-K3 SP DeepEP LL capacity: %d -> %d tokens/rank (TP%d); "
+        "RDMA buffers and expert workspaces use the sharded bound.",
+        moe_config.max_num_tokens, sharded.max_num_tokens, tp_size,
+    )
+    return sharded
+
+
 def make_kimi_k3_deepep_ll_w4a8_moe_kernel(
     moe_quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
@@ -684,6 +704,7 @@ def make_kimi_k3_deepep_ll_w4a8_moe_kernel(
 
     if not moe_config.moe_parallel_config.use_deepep_ll_kernels:
         raise RuntimeError("Kimi-K3 LL requires the fixed DeepEP LL backend")
+    moe_config = _kimi_ll_dispatch_config(moe_config)
     prepare_finalize = maybe_make_prepare_finalize(
         moe=moe_config,
         quant_config=moe_quant_config,

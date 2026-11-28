@@ -159,6 +159,55 @@ def test_merge_concatenates_operands_rank_local(fused_on):
         (proj.k_proj.weight, proj.v_proj.weight), dim=0))
 
 
+def test_merge_reuses_storage_and_preserves_loader_parameters(fused_on):
+    proj = _stub()
+    branches = (proj.q_proj, proj.k_proj, proj.v_proj)
+    originals = {}
+    identities = {}
+    for index, branch in enumerate(branches):
+        for name in ("weight", "weight_scale"):
+            parameter = torch.nn.Parameter(getattr(branch, name), requires_grad=False)
+            parameter.weight_loader = lambda target, source: target.data.copy_(source)
+            parameter.loader_tag = (index, name)
+            setattr(branch, name, parameter)
+            originals[index, name] = parameter.detach().clone()
+            identities[index, name] = id(parameter)
+
+    proj._merge_qkv_weights()
+    weight, scale = proj._hcu_fused_qkv
+    for name, merged in (("weight", weight), ("weight_scale", scale)):
+        for index, branch in enumerate(branches):
+            parameter = getattr(branch, name)
+            assert id(parameter) == identities[index, name]
+            assert parameter.loader_tag == (index, name)
+            assert callable(parameter.weight_loader)
+            assert parameter.is_contiguous()
+            assert parameter.untyped_storage().data_ptr() == merged.untyped_storage().data_ptr()
+            torch.testing.assert_close(parameter, originals[index, name], rtol=0, atol=0)
+        # Parameter views and the fast-path operand have one physical owner.
+        storages = {tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes()
+                    for tensor in [merged, *(getattr(b, name) for b in branches)]}
+        assert sum(storages.values()) == merged.numel() * merged.element_size()
+
+    # A loader update before capture must survive invalidation and a re-merge.
+    replacement = torch.full_like(proj.k_proj.weight, 7)
+    proj.load_branch("k_proj", "weight", replacement)
+    assert proj._hcu_fused_qkv is None
+    proj._merge_qkv_weights()
+    rebuilt, _ = proj._hcu_fused_qkv
+    torch.testing.assert_close(rebuilt[_ROWS:2 * _ROWS], replacement, rtol=0, atol=0)
+    for index in (0, 2):
+        torch.testing.assert_close(branches[index].weight, originals[index, "weight"],
+                                   rtol=0, atol=0)
+
+    # Disabling the fused path still sees the same branch operands.
+    x = torch.randint(-4, 5, (2, _COLS)).float()
+    expected = torch.cat([x @ branches[i].weight.float().T * branches[i].weight_scale.T
+                          for i in range(3)], dim=-1)
+    actual = x @ rebuilt.float().T * proj._hcu_fused_qkv[1].T
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_fused_path_shares_one_quant(monkeypatch, fused_on):
     """The merged GEMM must consume exactly one pre-quantized activation."""
     proj = _stub()

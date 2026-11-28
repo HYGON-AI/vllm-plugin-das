@@ -266,3 +266,56 @@ def test_kimi_situ_aiter_call_receives_native_beta_parameters(monkeypatch):
     assert captured["activation"] == "situ"
     assert captured["gemm1_alpha"] == 1.25
     assert captured["gemm1_limit"] == 2.0
+
+
+@pytest.mark.parametrize(("limit", "tp"), [(256, 4), (257, 4), (1, 4), (256, 2)])
+def test_kimi_ll_sp_dispatch_capacity_covers_all_padded_rows(limit, tp):
+    from vllm_hcu.model_executor.layers.quantization.slimquant_w4a8_deepgemm_runtime import (
+        _kimi_ll_dispatch_config,
+    )
+    original = SimpleNamespace(max_num_tokens=limit, _hcu_kimi_sp_dispatch_tp_size=tp,
+                               _hcu_kimi_k3=True, activation_situ_beta=4.0)
+    reduced = _kimi_ll_dispatch_config(original)
+    assert original.max_num_tokens == limit
+    assert reduced is not original
+    assert reduced._hcu_kimi_k3 is True
+    assert reduced.activation_situ_beta == 4.0
+    for rows in range(1, limit + 1):
+        assert (rows + tp - 1) // tp <= reduced.max_num_tokens
+
+
+def test_kimi_ll_unsharded_layers_retain_full_dispatch_capacity():
+    from vllm_hcu.model_executor.layers.quantization.slimquant_w4a8_deepgemm_runtime import (
+        _kimi_ll_dispatch_config,
+    )
+    original = SimpleNamespace(max_num_tokens=256)
+    assert _kimi_ll_dispatch_config(original) is original
+
+
+def test_kimi_ll_sp_prepare_and_workspaces_share_capacity(monkeypatch):
+    import vllm.model_executor.layers.fused_moe.all2all_utils as a2a
+    from vllm_hcu.model_executor.layers.quantization import slimquant_w4a8_deepgemm_runtime as runtime
+    original = SimpleNamespace(max_num_tokens=256, _hcu_kimi_sp_dispatch_tp_size=4,
+                               moe_parallel_config=SimpleNamespace(use_deepep_ll_kernels=True))
+    seen = {}
+    prepare = object.__new__(DeepEPLLPrepareAndFinalize)
+    prepare.num_dispatchers_ = 32
+
+    def make_prepare(**kwargs):
+        seen["handle_config"] = kwargs["moe"]
+        prepare.max_tokens_per_rank = kwargs["moe"].max_num_tokens
+        return prepare
+
+    def make_experts(**kwargs):
+        seen["expert_config"] = kwargs
+        return object()
+
+    monkeypatch.setattr(a2a, "maybe_make_prepare_finalize", make_prepare)
+    monkeypatch.setattr(runtime, "KimiK3LLExperts", make_experts)
+    monkeypatch.setattr(runtime.mk, "FusedMoEKernel", lambda *args: args)
+    runtime.make_kimi_k3_deepep_ll_w4a8_moe_kernel(object(), original)
+    assert seen["handle_config"].max_num_tokens == 64
+    assert prepare.max_num_tokens_per_rank() == 64
+    assert seen["expert_config"]["max_num_tokens"] == 64
+    assert seen["expert_config"]["num_dispatchers"] == 32
+    assert original.max_num_tokens == 256
