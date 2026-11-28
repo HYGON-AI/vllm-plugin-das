@@ -31,6 +31,14 @@ class _ReadySendAsyncio:
         return getattr(asyncio, name)
 
 
+class _SenderListenerAsyncio:
+    def __init__(self, gather):
+        self.gather = gather
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+
 def _validate(config):
     if is_standard_vl_target(config.model_config.hf_config):
         classify_standard_hy4_role(config)
@@ -175,13 +183,29 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
         if not getattr(self, '_ready_sends_enabled', False):
             return await super()._mooncake_sender_listener(ready_event)
         self._ready_send_slots = asyncio.Semaphore(self.num_sender_tasks)
+
+        async def gather_dispatchers(*tasks, **kwargs):
+            try:
+                return await asyncio.gather(*tasks, **kwargs)
+            finally:
+                # Core closes the socket immediately after this gather. Drain
+                # sends first: close unblocks Context.term(), whose shutdown
+                # thread can then stop the sender loop without another turn.
+                await self._cancel_native_send_tasks()
+
+        listen = bind_native(native.MooncakeConnectorWorker._mooncake_sender_listener,
+                             {'asyncio': _SenderListenerAsyncio(gather_dispatchers)})
         try:
-            return await super()._mooncake_sender_listener(ready_event)
+            return await listen(self, ready_event)
         finally:
-            # Core has stopped its queue dispatchers before returning here.
-            tasks = tuple(self._native_send_tasks)
-            for task in tasks:
-                task.cancel()
+            # Also cover errors/cancellation before Core reaches its gather.
+            await self._cancel_native_send_tasks()
+
+    async def _cancel_native_send_tasks(self):
+        tasks = tuple(self._native_send_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def send_kv_to_decode(self, identity, sock, meta):

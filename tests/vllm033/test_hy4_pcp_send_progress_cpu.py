@@ -235,6 +235,71 @@ def test_listener_shutdown_cancels_native_readiness_children(monkeypatch):
     asyncio.run(replay())
 
 
+def test_native_listener_drains_sends_before_socket_close_unblocks_loop_stop():
+    # Core shutdown waits for Context.term(), then posts sender_loop.stop().
+    # Closing the listener socket unblocks that term: cancellation must finish
+    # before close, rather than relying on asyncio.run() to drain the loop.
+    loop = asyncio.new_event_loop()
+    state = {}
+
+    async def replay():
+        obj = make_worker()
+        state["worker"] = obj
+        closing = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def receive():
+            await closing.wait()
+            raise native.zmq.ContextTerminated()
+
+        def close():
+            state["closed"] = True
+            loop.call_soon(loop.stop)
+
+        async def register():
+            pass
+
+        sock = NS(
+            bind_to_random_port=lambda _: 12345,
+            recv_multipart=receive,
+            close=close,
+        )
+        obj.async_zmq_ctx = NS(socket=lambda _: sock)
+        obj.hostname = "127.0.0.1"
+        obj.register_worker_with_bootstrap = register
+        meta = envelope(obj, "waiting", ready=False)
+        await obj.sender_worker_queue.put((b"peer", meta))
+
+        async def terminate_context():
+            await ready.wait()
+            await obj.reqs_need_send["waiting"].ready.wait_started.wait()
+            closing.set()
+
+        terminator = asyncio.create_task(terminate_context())
+        # Execute the real Core listener, including its dispatcher gather and
+        # socket close. Only socket/bootstrap/device operations are doubles.
+        await obj._mooncake_sender_listener(ready)
+        await terminator
+
+    root = loop.create_task(replay())
+    watchdog = loop.call_later(2, loop.stop)
+    try:
+        loop.run_forever()
+        assert state.get("closed")
+        assert root.done(), "Core loop stopped before owned send cleanup finished"
+        root.result()
+        assert not state["worker"]._native_send_tasks
+        assert not asyncio.all_tasks(loop)
+    finally:
+        watchdog.cancel()
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+
+
 def test_other_roles_keep_native_send(monkeypatch):
     calls = []
 
