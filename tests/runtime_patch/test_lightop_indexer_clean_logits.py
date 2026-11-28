@@ -68,6 +68,35 @@ def test_decode_call_without_flag_injects_false(monkeypatch):
     assert recorder.calls[-1]["is_prefill"] is False
 
 
+def test_platform_dispatch_registers_and_applies_decode_cleaning_patch(monkeypatch):
+    """A patch file alone is insufficient: the startup dispatcher must arm it."""
+    from vllm_hcu.patch.platform import core_fix
+
+    recorder = _Recorder()
+    fake = types.ModuleType(patch.TARGET_MODULE)
+    fake.paged_mqa_logits = recorder
+    monkeypatch.setitem(sys.modules, patch.TARGET_MODULE, fake)
+    monkeypatch.delenv(patch._ENV, raising=False)
+    monkeypatch.setattr(core_fix.patch_layer_name, "arm_partial_import_bridge", lambda: None)
+    monkeypatch.setattr(core_fix.patch_engine_args, "arm_partial_import_bridge", lambda: None)
+    monkeypatch.setattr(
+        core_fix.patch_hisparse_wheel_bridge, "arm_factory_callback", lambda _: None
+    )
+    callbacks = {}
+
+    class Coordinator:
+        def register_callback(self, patch_id, module_name, callback, *, targets):
+            callbacks[patch_id] = (module_name, callback)
+
+    core_fix.register_platform_core_callbacks(Coordinator())
+    module_name, callback = callbacks[patch.PATCH_ID]
+    assert module_name == patch.TARGET_MODULE
+    assert callback(fake) is True
+    assert getattr(fake.paged_mqa_logits, patch._WRAPPER, False)
+    fake.paged_mqa_logits(*_decode_call_args())
+    assert recorder.calls[-1]["clean_logits"] is False
+
+
 def test_explicit_flag_is_never_overwritten(monkeypatch):
     fake, recorder = _install(monkeypatch)
     fake.paged_mqa_logits(*_decode_call_args(), clean_logits=True)

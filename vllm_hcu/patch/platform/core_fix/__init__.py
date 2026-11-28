@@ -44,6 +44,7 @@ from . import (
     patch_smoke_layer_filter,
     patch_decode_bench_connector,
     patch_layer_name,
+    patch_lightop_indexer_clean_logits,
     patch_nixl_utils,
     patch_qwen4_exp_pp,
     patch_slimquant_registry,
@@ -78,6 +79,7 @@ _ORDERED_ADAPTERS = (
     patch_smoke_layer_filter,
     patch_gdn_conv_probe,
     patch_decode_bench_connector,
+    patch_lightop_indexer_clean_logits,
     patch_kimi_k31_kv_groups,
     patch_kimi_tiktoken_encode,
 )

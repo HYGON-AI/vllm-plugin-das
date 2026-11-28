@@ -612,9 +612,11 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             )
             clamp_limit = self.quant_config.gemm1_clamp_limit
             if is_situ:
-                from lightop.activation import fuse_situ_mul_quant_ep
+                from vllm_hcu.model_executor.layers.fused_moe.experts.masked_situ_quant import (
+                    masked_situ_mul_quant,
+                )
 
-                a2q, a2q_scale = fuse_situ_mul_quant_ep(
+                a2q, a2q_scale = masked_situ_mul_quant(
                     workspace1,
                     masked_m=expert_num_tokens,
                     situ_beta=self._hcu_situ_beta,

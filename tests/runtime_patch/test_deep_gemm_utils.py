@@ -13,6 +13,14 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def _cpu_capture_state(monkeypatch):
+    # apply's host policy queries capture state. These CPU contract tests
+    # must not initialize the accelerator runtime to answer that query.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setenv("VLLM_HCU_K3_MOE_TIGHTEN_EXPECTED_M", "0")
+
+
 def _install_categorized_lightop(
     monkeypatch,
     *,
@@ -282,6 +290,11 @@ def test_w8a8_apply_uses_deepgemm_contiguous_api(
 
 
 def _load_batched_deep_gemm_apply():
+    from vllm_hcu.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
+        _call_w4a8_masked_hipc,
+        tighten_expected_m,
+    )
+
     source_path = (
         Path(__file__).parents[2]
         / "vllm_hcu/model_executor/layers/fused_moe/experts/"
@@ -313,6 +326,8 @@ def _load_batched_deep_gemm_apply():
         "torch": torch,
         "mk": SimpleNamespace(ExpertTokensMetadata=object),
         "MoEActivation": SimpleNamespace(SILU="silu", SITU="situ"),
+        "_call_w4a8_masked_hipc": _call_w4a8_masked_hipc,
+        "tighten_expected_m": tighten_expected_m,
         "_resize_cache": lambda tensor, shape: torch.zeros(
             shape, dtype=tensor.dtype
         ),
@@ -369,7 +384,8 @@ def test_w8a8_batched_apply_uses_deepgemm_masked_api(
         workspace13=torch.empty(128),
         workspace2=torch.empty(128),
         expert_tokens_meta=SimpleNamespace(
-            expert_num_tokens=torch.ones(1, dtype=torch.int32)
+            expert_num_tokens=torch.ones(1, dtype=torch.int32),
+            expert_num_tokens_cpu=None,
         ),
         apply_router_weight_on_input=False,
     )
@@ -845,7 +861,8 @@ def test_w4a8_masked_batched_apply_propagates_scales_and_token_counts(
         workspace13=torch.empty(256, dtype=torch.bfloat16),
         workspace2=torch.empty(256, dtype=torch.bfloat16),
         expert_tokens_meta=SimpleNamespace(
-            expert_num_tokens=expert_num_tokens
+            expert_num_tokens=expert_num_tokens,
+            expert_num_tokens_cpu=None,
         ),
         apply_router_weight_on_input=False,
     )
@@ -917,7 +934,8 @@ def test_w4a8_masked_empty_dispatch_skips_all_kernels(
         workspace13=torch.empty(0, dtype=torch.bfloat16),
         workspace2=torch.empty(0, dtype=torch.bfloat16),
         expert_tokens_meta=SimpleNamespace(
-            expert_num_tokens=torch.zeros(1, dtype=torch.int32)
+            expert_num_tokens=torch.zeros(1, dtype=torch.int32),
+            expert_num_tokens_cpu=None,
         ),
         apply_router_weight_on_input=False,
     )
@@ -925,9 +943,19 @@ def test_w4a8_masked_empty_dispatch_skips_all_kernels(
     assert output.shape == (1, 0, 64)
 
 
+@pytest.mark.parametrize("skip_fill,master,uses_empty_scales", [
+    (None, "1", True), ("1", "1", True),
+    ("0", "1", False), ("1", "0", False),
+])
 def test_kimi_ll_masked_apply_uses_situ_activation_and_eplb_token_mask(
     monkeypatch: pytest.MonkeyPatch,
+    skip_fill, master, uses_empty_scales,
 ):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    if skip_fill is None:
+        monkeypatch.delenv("VLLM_HCU_K3_MOE_SKIP_SCALE_FILL", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_K3_MOE_SKIP_SCALE_FILL", skip_fill)
     activation_call: dict[str, object] = {}
     gemm_calls: list[tuple[object, ...]] = []
 
@@ -935,6 +963,7 @@ def test_kimi_ll_masked_apply_uses_situ_activation_and_eplb_token_mask(
         activation_call.update(kwargs)
         return (
             torch.zeros((1, 2, 64), dtype=torch.int8),
+            kwargs["scales"] if "scales" in kwargs else
             torch.ones((1, 2, 1), dtype=torch.float32),
         )
 
@@ -994,7 +1023,8 @@ def test_kimi_ll_masked_apply_uses_situ_activation_and_eplb_token_mask(
         a2_scale=None,
         workspace13=torch.empty(256, dtype=torch.bfloat16),
         workspace2=torch.empty(256, dtype=torch.bfloat16),
-        expert_tokens_meta=SimpleNamespace(expert_num_tokens=mask),
+        expert_tokens_meta=SimpleNamespace(
+            expert_num_tokens=mask, expert_num_tokens_cpu=None),
         apply_router_weight_on_input=False,
     )
     assert len(gemm_calls) == 2
@@ -1006,6 +1036,11 @@ def test_kimi_ll_masked_apply_uses_situ_activation_and_eplb_token_mask(
     assert activation_call["expect_m"] == 160
     assert gemm_calls[0][4] == 160
     assert gemm_calls[1][4] == 160
+    assert ("scales" in activation_call) is uses_empty_scales
+    if uses_empty_scales:
+        scales = activation_call["scales"]
+        assert scales.shape == (1, 2, 1) and scales.dtype == torch.float32
+        assert gemm_calls[1][0][1] is scales
 
 
 # ---------------------------------------------------------------------------
@@ -1176,7 +1211,8 @@ def test_apply_sets_and_clears_the_hint_channel(monkeypatch):
             a2_scale=None,
             workspace13=torch.empty(256, dtype=torch.bfloat16),
             workspace2=torch.empty(256, dtype=torch.bfloat16),
-            expert_tokens_meta=SimpleNamespace(expert_num_tokens=None),
+            expert_tokens_meta=SimpleNamespace(
+                expert_num_tokens=None, expert_num_tokens_cpu=None),
             apply_router_weight_on_input=False,
         )
     assert seen["channel_at_call"] == 2  # topk_ids.size(0): 2 rows, topk 1
