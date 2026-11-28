@@ -81,6 +81,14 @@ def _draft_layer_causal(config, layer_idx):
 
 
 def _restrict_causal_draft_capability(layer, arguments):
+    import os
+
+    # Preserve the c5 draft-group capability unless HiSparse is opted in.
+    if not any(
+        os.environ.get(f"VLLM_HCU_HISPARSE_{mode}") == "1"
+        for mode in ("ALIGNMENT", "RESIDENCY", "GATHER", "DEVICE", "EAGER")
+    ):
+        return
     config = arguments.get("config")
     if config is None:
         vconfig = arguments.get("vllm_config")
