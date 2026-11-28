@@ -94,7 +94,10 @@ class HcuFlashMLASparseMetadataBuilder(FlashMLASparseMetadataBuilder):
             # GLM5Next has no RoPE. Use the packed FP8 path for both prefill
             # and decode so both phases use the kernel's 576-wide contract.
             self.fp8_use_mixed_batch = True
-        else:
+        elif any(
+            os.environ.get(f"VLLM_HCU_HISPARSE_{mode}") == "1"
+            for mode in ("ALIGNMENT", "RESIDENCY", "GATHER", "DEVICE", "EAGER")
+        ):
             # One-shot evidence line: this branch is only reached when the
             # packed GLM5Next form does not apply, i.e. exactly at the
             # decision point for the opt-in route below.  info_once() requires
