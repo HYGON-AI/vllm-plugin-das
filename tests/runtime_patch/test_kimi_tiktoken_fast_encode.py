@@ -454,5 +454,82 @@ class TiktokenFastEncodeTest(unittest.TestCase):
             patch_mod._pool_executor = old_pool
 
 
+class NativeWhitespaceScanTest(unittest.TestCase):
+    @staticmethod
+    def reference(text, limit):
+        run = 0
+        is_space = text[0].isspace() if text else False
+        start = 0
+        for i, ch in enumerate(text):
+            now_space = ch.isspace()
+            if is_space != now_space:
+                run = 1
+                is_space = now_space
+            else:
+                run += 1
+                if run > limit:
+                    yield text[start:i]
+                    start = i
+                    run = 1
+        yield text[start:]
+
+    def test_gate_preserves_other_wrapper_chunking(self):
+        self.assertTrue(patch_mod._supports_unsplit_fastpath(self.reference))
+        other = make_fake_class()._split_whitespaces_or_nonwhitespaces
+        self.assertFalse(patch_mod._supports_unsplit_fastpath(other))
+
+    def test_exact_outer_and_run_boundaries(self):
+        whitespace = " \t\n\r\v\f\x1c\x1d\x1e\x1f\u0085\u00a0\u1680\u2003\u2028\u2029\u202f\u205f\u3000"
+        texts = ["", "abc def", "abcd efgh", whitespace,
+                 "a" * 25001, " " * 50001,
+                 "prefix " + "\u2003" * 25001 + " suffix",
+                 "????\u200b " * 90000]
+        for text in texts:
+            for outer, inner in [(7, 3), (400000, 25000)]:
+                expected = patch_mod._split_chunks(
+                    text, self.reference, outer, inner)
+                actual = patch_mod._split_chunks(
+                    text, self.reference, outer, inner,
+                    unsplit_fastpath=True)
+                self.assertEqual(actual, expected, (len(text), outer, inner))
+                self.assertEqual("".join(actual), text)
+
+    def test_random_chunks_preserve_exact_cuts(self):
+        import random
+
+        rng = random.Random(1128)
+        alphabet = "abc???\u200b \t\n\x1c\u00a0\u2003"
+        for _ in range(150):
+            text = "".join(rng.choices(alphabet, k=rng.randrange(300)))
+            outer, inner = rng.randrange(1, 40), rng.randrange(1, 15)
+            self.assertEqual(
+                patch_mod._split_chunks(text, self.reference, outer, inner),
+                patch_mod._split_chunks(text, self.reference, outer, inner,
+                                       unsplit_fastpath=True))
+
+    def test_unicode_whitespace_matches_isspace(self):
+        import re
+
+        # Include every Unicode whitespace codepoint, plus non-whitespace
+        # lookalikes, in both whitespace and mixed runs.
+        spaces = "".join(chr(i) for i in range(0x110000)
+                         if chr(i).isspace())
+        self.assertTrue(all(re.fullmatch(r"\s", ch) for ch in spaces))
+        for text in [spaces, "x" + spaces + "y", "\u200b\ufeff\u180e"]:
+            for limit in [1, 3, 100]:
+                self.assertEqual(
+                    patch_mod._has_short_runs(text, limit),
+                    list(self.reference(text, limit)) == [text])
+
+    def test_original_splitter_used_for_long_runs(self):
+        splitter = mock.Mock(side_effect=self.reference)
+        text = "ab " + "x" * 10
+        expected = list(self.reference(text, 3))
+        self.assertEqual(
+            patch_mod._split_chunks(text, splitter, 100, 3,
+                                   unsplit_fastpath=True), expected)
+        splitter.assert_called_once_with(text, 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

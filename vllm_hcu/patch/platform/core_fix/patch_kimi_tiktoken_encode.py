@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 import threading
 from types import ModuleType
 from typing import Any
@@ -267,12 +268,50 @@ def _chunk_limits(cls: type) -> tuple[int, int]:
     return int(outer), int(inner)
 
 
-def _split_chunks(text: str, splitter, outer: int, inner: int) -> list[str]:
-    """Exactly the wrapper's own chunking, materialised."""
+_NONSPACE_RUNS = re.compile(r"\S+")
+
+
+def _supports_unsplit_fastpath(splitter) -> bool:
+    """Keep unfamiliar wrappers on their own chunking implementation."""
+
+    probes = (
+        ("", 3, [""]),
+        ("abc def", 3, ["abc def"]),
+        ("abcd efgh", 3, ["abc", "d efg", "h"]),
+        (" \t\n\r\v", 3, [" \t\n", "\r\v"]),
+        ("\x1c\u00a0\u2003\u202fXabcd", 3,
+         ["\x1c\u00a0\u2003", "\u202fXab", "cd"]),
+    )
+    try:
+        return all(list(splitter(text, limit)) == expected
+                   for text, limit, expected in probes)
+    except Exception:
+        return False
+
+
+def _has_short_runs(text: str, limit: int) -> bool:
+    """Check both run types in native code instead of a Python char loop.
+
+    str.split uses the same Unicode whitespace definition as str.isspace.
+    The regex split returns the intervening whitespace runs. Long runs
+    retain the wrapper's original splitting, including its exact cuts.
+    """
+
+    return (max(map(len, text.split()), default=0) <= limit
+            and max(map(len, _NONSPACE_RUNS.split(text)), default=0) <= limit)
+
+
+def _split_chunks(text: str, splitter, outer: int, inner: int,
+                  *, unsplit_fastpath: bool = False) -> list[str]:
+    """Exactly the wrapper's chunk boundaries, with a native common path."""
 
     pieces: list[str] = []
     for i in range(0, len(text), outer):
-        pieces.extend(splitter(text[i:i + outer], inner))
+        chunk = text[i:i + outer]
+        if unsplit_fastpath and _has_short_runs(chunk, inner):
+            pieces.append(chunk)
+        else:
+            pieces.extend(splitter(chunk, inner))
     return pieces or [""]
 
 
@@ -302,6 +341,7 @@ def _arm_tokenizer(tokenizer: Any, log: logging.Logger) -> bool:
             return False
 
         outer_chars, inner_chars = _chunk_limits(cls)
+        unsplit_fastpath = _supports_unsplit_fastpath(split_ws)
 
         def fast_rows(inst, texts: list[str], allow: bool) -> list:
             """Token-exact ids for every text, pool-parallel, in order.
@@ -313,7 +353,9 @@ def _arm_tokenizer(tokenizer: Any, log: logging.Logger) -> bool:
 
             splitter = inst._split_whitespaces_or_nonwhitespaces
             chunk_lists = [
-                _split_chunks(t, splitter, outer_chars, inner_chars)
+                _split_chunks(
+                    t, splitter, outer_chars, inner_chars,
+                    unsplit_fastpath=unsplit_fastpath and splitter is split_ws)
                 for t in texts
             ]
             owners: list[int] = []
@@ -428,8 +470,8 @@ def _arm_tokenizer(tokenizer: Any, log: logging.Logger) -> bool:
         setattr(cls, _MARKER, True)
         log.info(
             "[tiktoken-fast] class upgraded: %s from %s (flat pool, "
-            "<=%d threads, no nested submits)",
-            cls.__name__, cls.__module__, _POOL_MAX)
+            "<=%d threads, no nested submits, native whitespace scan=%s)",
+            cls.__name__, cls.__module__, _POOL_MAX, unsplit_fastpath)
         return True
 
 
