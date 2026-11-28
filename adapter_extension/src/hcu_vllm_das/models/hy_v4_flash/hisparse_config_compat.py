@@ -501,7 +501,6 @@ def _validate_result(config, bindings):
         from .quantization import validate_flash_quant_config
         if (not is_qualified_config(config, breakable=is_breakable_cudagraph_enabled())
                 or config.model_config.max_model_len < 65792
-                or not attention.hisparse_config.eager_host_mirror
                 or attention.hisparse_config.device_buffer_size is not None
                 or getattr(config.quant_config, "config", None) is None
                 or validate_flash_quant_config(config.quant_config.config) != "channel_w4a8"):

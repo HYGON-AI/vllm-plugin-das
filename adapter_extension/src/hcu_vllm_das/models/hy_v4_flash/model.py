@@ -15,7 +15,6 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
-from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 
 from vllm.sequence import IntermediateTensors
@@ -197,10 +196,12 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         mlp_cls = HYV4FlashFeedForward if dense else HYV4FlashMoE
         self.mlp = mlp_cls(config, quant_config, f"{prefix}.mlp")
         self.block_type = "feedforward" if dense else "moe"
-        self.hc_attn_layer = HYV4HCLayer(
+        from .flash_ihc_backend import make_flash_hc_layer
+
+        self.hc_attn_layer = make_flash_hc_layer(
             config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer"
         )
-        self.hc_mlp_layer = HYV4HCLayer(
+        self.hc_mlp_layer = make_flash_hc_layer(
             config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer"
         )
 

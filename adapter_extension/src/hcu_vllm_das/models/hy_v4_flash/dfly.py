@@ -46,7 +46,6 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
-from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader import weight_utils
@@ -383,8 +382,10 @@ class HYV4DFlyDecoderLayer(HYV4DecoderLayer):
         self.mlp = HYV4DFlyFeedForward(config.hidden_size, config.intermediate_size,
                                      config.hidden_act, quant_config, prefix=f"{prefix}.mlp")
         self.block_type = "feedforward"
-        self.hc_attn_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
-        self.hc_mlp_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
+        from .flash_ihc_backend import make_flash_hc_layer
+
+        self.hc_attn_layer = make_flash_hc_layer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
+        self.hc_mlp_layer = make_flash_hc_layer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
 
 
 # The pinned Core HYV4 backbone is not compile-decorated. Own this

@@ -133,6 +133,10 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 params_dtype=torch.float32,
                 prefix=f"{prefix}.gate",
             )
+            if (config.hidden_size, config.num_experts) == (3072, 512) and quant_config is not None:
+                from hcu_vllm_das.models.hy_v4_flash.router_blaslt import bind_flash_gate
+
+                bind_flash_gate(self.gate, quant_config)
             self.expert_bias = nn.Parameter(
                 torch.empty(config.num_experts, dtype=torch.float32)
             )

@@ -221,8 +221,7 @@ def _make_residency_check(original, resolved_type):
         construction_config, draft = active
         expected = (2176, 15232, 13056) if draft else (2048, 14336, 12288)
         if (get_current_vllm_config_or_none() is not construction_config
-                or (config.top_k, config.device_buffer_size, config.max_union_rows) != expected
-                or config.eager_host_mirror is not True):
+                or (config.top_k, config.device_buffer_size, config.max_union_rows) != expected):
             return original(device, config)
 
         import torch
@@ -498,6 +497,31 @@ def _make_types(planning, layout, native_connector):
             super().__init__(vllm_config, role, kv_cache_config)
             if role is native_connector.KVConnectorRole.SCHEDULER:
                 arm_hisparse_engine_handshake(vllm_config)
+
+                self._defer_hy4_draft_rows = (
+                    vllm_config.attention_config.hisparse_config.eager_host_mirror is False
+                )
+
+        def build_connector_meta(self, scheduler_output):
+            metadata = super().build_connector_meta(scheduler_output)
+            if (not self._defer_hy4_draft_rows or not metadata.all_context_pages_resident
+                    or metadata.host_block_copies or scheduler_output.scheduled_new_reqs):
+                return metadata
+            cached = scheduler_output.scheduled_cached_reqs
+            drafts = scheduler_output.scheduled_spec_decode_tokens
+            scheduled = scheduler_output.num_scheduled_tokens
+            if (cached.resumed_req_ids or not scheduled or drafts.keys() != scheduled.keys()
+                    or len(cached.num_computed_tokens) != len(scheduled)
+                    or set(cached.req_ids) != scheduled.keys()):
+                return metadata
+            requests = self.connector_scheduler.requests
+            if all(drafts[request_id] and scheduled[request_id] == 1 + len(drafts[request_id])
+                   and computed >= requests[request_id].num_prompt_tokens
+                   for request_id, computed in zip(cached.req_ids, cached.num_computed_tokens)):
+                # Core still publishes sealed pages via its whole-page transfers.
+                # Keep the per-step cache invalidation and drop only redundant DMA descriptors.
+                metadata.row_mirrors.clear()
+            return metadata
 
     class HCUHiSparsePlanner(planning.DefaultKVCacheConfigBuilder):
         def get_kv_cache_groups(self, vllm_config, kv_cache_spec):

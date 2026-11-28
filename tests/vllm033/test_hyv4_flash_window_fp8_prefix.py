@@ -32,6 +32,12 @@ class Tensor:
         assert axis == -1
         return 1
 
+    def is_contiguous(self):
+        return True
+
+    def contiguous(self):
+        return self
+
     def clone(self):
         return Tensor(self.shape, self.dtype, self.device, self)
 
@@ -154,7 +160,8 @@ def setup(monkeypatch):
     # Keep these original H64/window-width contracts on the rollback path.
     parallel = NS(tensor_parallel_size=4, prefill_context_parallel_size=1,
                   decode_context_parallel_size=1)
-    namespace = {'fp8_fusions_enabled':lambda:False, '__package__':package, 'CoreSinkImpl':Core, 'torch':NS(cuda=cuda,device=Device,bfloat16='bfloat16',uint8='uint8',int32='int32'), 'F':NS(pad=pad), 'get_current_vllm_config':lambda:NS(parallel_config=parallel), 'get_flashmla_ops':lambda:provider, 'is_hcu_platform':lambda:True}
+    attention = NS(hisparse_config=None)
+    namespace = {'fp8_fusions_enabled':lambda:False, '__package__':package, 'CoreSinkImpl':Core, 'torch':NS(cuda=cuda,device=Device,bfloat16='bfloat16',uint8='uint8',int32='int32'), 'F':NS(pad=pad), 'get_current_vllm_config':lambda:NS(parallel_config=parallel,attention_config=attention), 'get_flashmla_ops':lambda:provider, 'is_hcu_platform':lambda:True}
     module = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),node],type_ignores=[])
     exec(compile(ast.fix_missing_locations(module),str(source)+'::<actual-class-control-test>','exec'),namespace)
     cls = namespace['FlashSparseImpl']
@@ -170,7 +177,7 @@ def setup(monkeypatch):
         indices = Tensor((1,384,2048),'int32')
         metadata = NS(scheduler_metadata=Scheduler(2048),dummy_block_table=object(),cache_lens=object())
         return obj,q,cache,indices,metadata
-    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace)
+    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace,attention=attention)
 
 
 def invoke(values):
@@ -230,6 +237,29 @@ def test_constructor_qualifies_current_device_not_zero(setup):
     assert setup.cuda.property_reads == [2,0]
     invoke(values)
     assert setup.provider.calls[-1]['indices'].shape[-1] == 2048
+
+
+@pytest.mark.parametrize('shared_pages', [False, True])
+def test_gfx936_hisparse_draft_uses_real_heads_and_window_prefix(setup,shared_pages):
+    setup.cuda.current = 0
+    setup.attention.hisparse_config = NS()
+    setup.namespace['fp8_fusions_enabled'] = lambda: True
+    device = Device('cuda',0)
+    obj, _, _, _, metadata = setup.make(owner=WindowProducer(device=device))
+    q = Tensor((4,6,16,576),device=device)
+    cache = Tensor((64,64,656),'uint8',device)
+    if shared_pages:
+        cache.is_contiguous = lambda: False
+        cache.stride = lambda axis: (1385472,656,1)[axis]
+        cache.storage_offset = lambda: 4096
+    indices = Tensor((4,6,2048),'int32',device)
+    result, lse = invoke((obj,q,cache,indices,metadata))
+    call = setup.provider.calls[-1]
+    assert call['q'].shape == (4,6,16,576)
+    assert call['indices'].shape == (4,6,512)
+    assert call['tile_scheduler_metadata'] is not metadata.scheduler_metadata
+    assert call['cache_seqlens'] is None
+    assert result.shape == (4,6,16,512) and lse.shape == (4,16,6)
 
 
 def test_hidden_gpu_does_not_add_an_architecture_query(setup):
