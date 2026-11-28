@@ -66,6 +66,10 @@ def _activate(context, capability):
                 from .glm53_decode_router import bind_decode_router
 
                 register_post_model_load("glm53-hipc-experts.decode-router", bind_decode_router)
+            if capability == PACKED_CAPABILITY and os.environ.get("GLM53_DP8_SKINNY_HEAD") == "1":
+                from .glm53_decode_lm_head import bind_skinny_heads
+
+                register_post_model_load("glm53-hipc-experts.skinny-head", bind_skinny_heads)
             _owner = (os.getpid(), quantization, config)
             check_health()
         except BaseException as error:
