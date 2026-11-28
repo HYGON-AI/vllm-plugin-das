@@ -62,6 +62,10 @@ def _activate(context, capability):
         try:
             quantization.register_quantization_config(METHOD)(config)
             register_post_model_load("glm53-int8-reference.router-bias", restore_ipc_router_biases)
+            if capability == PACKED_CAPABILITY and os.environ.get("GLM53_DP8_ROUTER_GEMV") == "1":
+                from .glm53_decode_router import bind_decode_router
+
+                register_post_model_load("glm53-hipc-experts.decode-router", bind_decode_router)
             _owner = (os.getpid(), quantization, config)
             check_health()
         except BaseException as error:
