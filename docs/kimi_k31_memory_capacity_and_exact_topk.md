@@ -317,8 +317,8 @@ those mislabeled durations, or the large Fill label, as proven operation
 costs. Raw traces are retained without editing.
 
 The user's first priority is BS64 TPOT below 40 ms, ahead of KDA block-layout
-work. Idle-only probes found group-four scorer reuse about 21% faster at
-64 rows, but capture/replay grouping must be proven before integration.
+work. Initial idle-only probes motivated group-four scorer reuse; the corrected
+production-layout validation and full-service measurements are recorded below.
 Independent-row persistent-CTA tuning did not help. MLA schedule changes
 and a Triton prototype did not beat the existing FP8 native path.
 
@@ -386,7 +386,7 @@ writing output, so the helper returns its allocated output explicitly.
 GPU graph tests changed inputs after capture and verified exact integer
 reductions and arbitrary INT8 payload bits. Fractional BF16/FP16 RS agrees
 within the expected reduction-order rounding (RMS relative difference
-0.41%/0.04% versus RCCL); no dtype or accumulation policy is changed. At 64 total rows, BF16 RS measured
+0.41%/0.04% versus RCCL); inputs and outputs keep their original dtype. At 64 total rows, BF16 RS measured
 39.17 -> 19.58 us, BF16 AG 42.28 -> 18.45 us and packed INT8 AG
 32.78 -> 16.06 us. These are isolated measurements, not a TPOT prediction.
 Read-only worker audits expose per-kind/dtype capture counts.
@@ -397,7 +397,94 @@ manager's replay compatibility check preserves that uniform request shape;
 four consecutive queries share the same request block table. Eager, mixed,
 PIECEWISE and varlen descriptors keep group one. The descriptor scope wraps
 the returned capture callback, including warmup, and always resets.
-`VLLM_HCU_INDEXER_GROUPED_REUSE=0` disables reuse. GPU tests used distinct
-per-request tables, page padding and changing causal lengths (including
-zero); three phases had zero valid-logit mismatches. Full-service performance
-of these two changes still requires validation.
+`VLLM_HCU_INDEXER_GROUPED_REUSE=0` disables reuse. The corrected GPU fixture uses the actual indexer page format: a plane of
+64 x 128 FP8 key bytes followed by 64 FP32 scales, with physical page padding.
+The earlier token-interleaved fixture did not represent the production indexer
+layout and is not used as correctness evidence. The production-helper replay
+test changes Q, distinct per-request tables and causal lengths (including
+zero). All three phases match independent-row scoring exactly over about
+3.35 million valid, nondegenerate logits per phase, with nonunit scales
+(`grouped_scorer_production_layout_gpu.json`).
+
+Full 8-pod validation at `e00892a1` completed 64 requests with 128K input,
+1024 output and synthetic acceptance length five. Mean TPOT was
+40.005169 ms, versus 47.319811 ms in baseline directory 5 (15.46% lower),
+47.576543 ms in directory 4 (15.91% lower), and 45.329480 ms after the draft
+query change alone (11.75% lower). This is still above the user's 40-ms
+target. Every DP reached eight running requests, with zero failures or
+preemptions. Results and all 32 immutable worker audits are under
+`bench_k31_1128_128k_5/experiments/sp_aiter_group4_e00892a1/`.
+All workers reported 34,458 KV blocks. The service captured BF16 RS and BF16
+AG; the generic packed INT8 transport was tested separately but was not
+engaged by this actual serving path.
+
+The subsequent normal graph trace completed and contains group-four scorer,
+AITER RS/AG and draft FP8 query kernels, with zero `launch_clamp_scalar`
+or legacy `topKPerRowDecode` kernels. Existing service trace duration/name
+association limitations still apply. After this profile and standalone
+probes, the next unprofiled repeat stalled. At 19:55 on November 28,
+all four DP2 workers were sampled at the fill block-ID device copy; all
+other DPs were waiting in CPU DP synchronization. This establishes observed
+blocking locations, not a root cause or proof against profiler/collective
+interactions. The interrupted repeat has no completed performance result
+and retains its logs and an interruption record. A controlled 8-pod restart
+at 19:57 preserves the same source/configuration and runs consecutive
+unprofiled validation before further profiling.
+
+Other idle-only prototypes were screened without deployment: Triton MMA
+scoring and sparse attention were slower than native kernels; KDA gate
+BF16 GEMM layout changes made negligible difference. Gathering selected
+FP8 KV into a BF16 dense-attention input showed a small isolated gain but
+has not passed the required dynamic-length and invalid-index validation,
+and is not part of the deployed result.
+
+## User-requested full sweep 6 and final trace
+
+The user identified profiler-then-reuse as an existing service restriction and
+requested no further hang investigation. The recovered service retained runtime
+revision `e00892a1` and the same configuration. All ten independent user CLI
+cases ran first; profiling was deliberately the final GPU operation.
+
+Directory `/pod/workspace/bench_k31_1128_128k_6` contains every raw JSON,
+CLI command/log, per-DP metrics, immutable 32-worker audit and 4/5/6 comparison.
+All 431 measured requests completed, producing 441,344 output tokens, with
+zero failed requests, zero preemptions and acceptance length five in each case.
+Baseline 4 and 5 raw JSON SHA256 manifests match before and after the sweep.
+
+| BS | 4 mean TPOT ms | 5 mean TPOT ms | 6 mean TPOT ms | Reduction vs 5 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 23.12 | 22.26 | 19.12 | 14.10% |
+| 2 | 23.55 | 22.72 | 19.43 | 14.46% |
+| 4 | 24.26 | 23.45 | 20.23 | 13.74% |
+| 8 | 24.80 | 24.13 | 20.80 | 13.80% |
+| 16 | 28.03 | 27.45 | 23.61 | 14.00% |
+| 32 | 34.88 | 34.38 | 29.52 | 14.14% |
+| 64 | 47.58 | 47.32 | 40.08 | 15.31% |
+| 80 | 45.83 | 56.17 | 47.60 | 15.27% |
+| 96 | - | 62.04 | 53.46 | 13.83% |
+| 128 | - | 61.44 | 52.22 | 15.01% |
+
+BS64 mean TPOT is **40.076634 ms**, 15.76% below directory 4 and 15.31%
+below directory 5, with eight requests resident on every DP. It remains
+above 40 ms; the earlier standalone 40.005169-ms result is also above 40.
+BS80 improves over 5 but remains 3.85% slower than directory 4. Directory 4
+has no BS96/128 baselines. BS96 placement peaked at 11-13 requests per DP,
+rather than a strict twelve on each. BS128 reached 104 resident requests
+(13/DP), with 24 waiting, so its mean TPOT is not a fully resident BS128 result.
+
+All 32 audits retain 34,458 KV blocks, QKV aliases and capacity-64 LL handles.
+The minimum raw free device memory was 3.6738 GiB. Captured SP transport
+is BF16 RS/AG; the generic INT8 helper was not engaged by this service.
+
+The final trace uses 64 requests, 128K input and 128 output, explicitly eight
+requests per DP. All 64 completed and both worker profiler RPCs succeeded.
+All 32 compressed traces are listed in `trace_manifest.json`; rank zero is:
+
+`/pod/workspace/vllm_prof/bench6_final_bs64_dp0_pp0_tp0_dcp0_ep0_rank0.1795869216037529956.pt.trace.json.gz`
+
+Rank zero contains 127,426 kernels across five streams. It has zero clamp
+and zero legacy TopK kernels, 624 exact Top2048 calls, 624 group-four scorer
+calls, 4,784 AITER RS and 4,784 AITER AG calls, and 130 draft query casts
+with the corresponding native FP8 attention calls. Raw traces are unfiltered.
+The previously documented graph duration/name association limits still apply.
+No benchmark or microprobe was run after this final profiling operation.
