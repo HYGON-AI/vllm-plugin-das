@@ -1810,11 +1810,17 @@ def _lightop_topk_indices_decode(
     topk_indices: torch.Tensor,
     topk_tokens: int,
 ) -> None:
-    row_ends = _decode_row_ends_from_seq_lens(seq_lens, next_n, logits.shape[0])
+    if next_n == 1:
+        # Decode metadata contains nonnegative context lengths. Native top-k
+        # handles empty rows, so this path needs no separate clamp kernel.
+        # In particular this is the grouped sparse-mask scorer's decode path.
+        row_ends = seq_lens.reshape(-1)[:logits.shape[0]]
+    else:
+        row_ends = _decode_row_ends_from_seq_lens(seq_lens, next_n, logits.shape[0])
     _get_lightop_attention().top_k_per_row_decode(
         logits,
         1,
-        row_ends.to(device=logits.device, dtype=torch.int32),
+        row_ends.to(device=logits.device, dtype=torch.int32).contiguous(),
         topk_indices,
         logits.shape[0],
         logits.stride(0),

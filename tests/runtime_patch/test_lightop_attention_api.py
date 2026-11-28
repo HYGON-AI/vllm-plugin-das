@@ -1013,3 +1013,23 @@ def test_sparse_mla_topk_helpers_use_categorized_attention_kernels(
 
     assert len(prefill_calls) == 1
     assert len(decode_calls) == 1
+
+
+@pytest.mark.parametrize("next_n", [1, 2, 8])
+def test_sparse_decode_topk_only_skips_clamp_for_single_token(monkeypatch, next_n):
+    runtime = _runtime()
+    calls = []
+    monkeypatch.setattr(runtime, "lightop_attention", SimpleNamespace(
+        top_k_per_row_decode=lambda *args: calls.append(args)))
+    lengths = torch.tensor([7, 13], dtype=torch.int32)
+    rows = 2 * next_n
+    logits = torch.ones(rows, 32)
+    output = torch.empty(rows, 4, dtype=torch.int32)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        runtime._lightop_topk_indices_decode(logits, lengths, next_n, output, 4)
+    has_clamp = any("aten::clamp" in e.key for e in prof.key_averages())
+    assert has_clamp == (next_n != 1)
+    expected = torch.tensor([7, 13], dtype=torch.int32) if next_n == 1 else (
+        lengths[:, None] - next_n + 1 + torch.arange(next_n, dtype=torch.int32)
+    ).flatten().clamp(min=0)
+    torch.testing.assert_close(calls[0][2], expected)
