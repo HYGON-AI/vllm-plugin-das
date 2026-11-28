@@ -674,6 +674,43 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
             and self.kv_cache_dtype == "fp8_e4m3"
         ):
             num_decodes = attn_metadata.num_decodes
+            if (
+                on_gfx938()
+                and self.kv_lora_rank == 512
+                and q.shape[-2:] == (24, 576)
+                and _env_flag("VLLM_HCU_K3_DSPARK_FP8_QUERY", "1")
+            ):
+                from vllm_hcu.v1.attention.ops.mla_fp8_query import (
+                    cast_cat_query_fp8,
+                )
+
+                # CAT already converts BF16 Q to e4m3 internally. Moving that
+                # same conversion ahead of attention selects the vendor's
+                # 64-row FP8 kernel instead of its 16-row CAT kernel. Preserve
+                # its conversion and scales, including nonsaturating overflow.
+                q_fp8 = reshape_query_for_spec_decode(
+                    cast_cat_query_fp8(q), num_decodes
+                )
+                scheduler_metadata = attn_metadata.decode.scheduler_metadata
+                o, lse = flash_mla_with_kvcache_fp8(
+                    q=q_fp8,
+                    k_cache=kv_c_and_k_pe_cache.unsqueeze(-2).view(
+                        torch.float8_e4m3fn
+                    ),
+                    block_table=attn_metadata.decode.block_table,
+                    cache_seqlens=attn_metadata.decode.seq_lens,
+                    head_dim_v=self.kv_lora_rank,
+                    tile_scheduler_metadata=(
+                        scheduler_metadata.tile_scheduler_metadata
+                    ),
+                    num_splits=scheduler_metadata.num_splits,
+                    softmax_scale=self.scale,
+                    causal=True,
+                    descale_q=layer._q_scale.reshape(1),
+                    descale_k=layer._k_scale.reshape(1),
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                return reshape_attn_output_for_spec_decode(o), lse
             q_nope, q_pe = q.split(
                 [self.kv_lora_rank, q.shape[-1] - self.kv_lora_rank], dim=-1
             )

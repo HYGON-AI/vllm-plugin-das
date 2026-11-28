@@ -259,22 +259,84 @@ profile-memory and sparse-indexer loading suites passed 103 tests
 (`request_bound_compat_tests.log`), including dtype, allocator lifetime,
 lookahead, rounding, larger sequence limits and context-parallel fallbacks.
 
-The fourth full service launched on all eight pods at 17:23:00 on November
-28 to validate this reservation. `watch_request_bound_ready.py` waits for
-health, snapshots all workers, measures 13/14/15 requests per DP, checks
-13-per-DP at 512 output tokens, and profiles normal graph dispatch. It
-requires a graph trace without clamp or legacy TopK and with the exact
-selector present before writing `request_bound_full_validation.exit=0`.
-Results remain pending until those artifacts exist.
+The initial fourth-service attempt failed in the metadata-free profiling
+context; the correction and its regression check are recorded below. The
+corrected service at `c6dd294736988bbe0f9dfb784d57b38834e728e2` launched on
+all eight pods at 17:42:40 on November 28 and became healthy at 18:00:39.
+All 32 workers report 34,475 shared-pool blocks and 56.81-56.82 GiB of KV
+budget. QKV storage aliases and capacity-64 LL handles remain correct on
+all workers (`request_bound_audits/`).
 
-After that success marker, `watch_tpot_sweep_5.py` runs the user's unprofiled
-HTTP benchmark at BS 1, 2, 4, 8, 16, 32, 64, 80, 96 and 128, with random
-128K input and 1024 output. It writes new results only to
-`/pod/workspace/bench_k31_1128_128k_5`, samples per-DP running/waiting and
-preemptions, and compares matching files in the existing directory `4`.
-Raw JSON, logs, a CSV and `comparison_4_vs_5.md` are retained. A missing
-baseline is reported rather than recreated with changed code. The benchmark
-retains the existing synthetic-KV and synthetic-acceptance settings.
+| Offered per DP | Global offered | Resident per DP | Capacity waiting per DP | Preemptions |
+| --- | --- | --- | --- | --- |
+| 13 | 104 | 13 | 0 | 0 |
+| 14 | 112 | 13 | 1 | 0 |
+| 15 | 120 | 13 | 2 | 0 |
+
+All capacity requests eventually completed. The separate 512-output boundary
+run completed 104 requests, with all 13 resident on every DP and no
+preemptions (`request_bound_boundary_13perdp/summary.json`). Relative to the
+original eight requests/DP, the measured residency improvement is 62.5%.
+The subsequent 1024-output boundary diagnostic was interrupted to prioritize
+the requested TPOT benchmark. It does not establish a successful 1024-token
+boundary result; see `boundary1024_interrupted_for_tpot.json`.
+
+The user's unprofiled sweep writes only to
+`/pod/workspace/bench_k31_1128_128k_5`. BS64 ran first, followed by
+1, 2, 4, 8, 16, 32, 80, 96 and 128. Every case retains the user's random
+128K input and 1024-output CLI, the existing synthetic KV connector and
+synthetic acceptance length five. These measure complete HTTP decode
+serving, not real prefill latency or model accuracy. The existing directory
+`4` is read only. Raw results, CLI arguments, sampled per-DP residency,
+preemptions and comparisons are retained in directory `5`.
+
+All ten cases completed with zero failed requests or preemptions. Mean TPOT
+in directory `5` is 22.26, 22.72, 23.45, 24.13, 27.45, 34.38, 47.32, 56.17,
+62.04 and 61.44 ms for BS1/2/4/8/16/32/64/80/96/128 respectively. BS128 had
+104 simultaneously resident requests (13/DP) and peak waiting 24, so its
+mean TPOT does not represent 16 resident requests/DP. The directory `4`
+SHA256 manifest was verified unchanged after the sweep (eight files).
+
+BS64 mean TPOT is 47.31981 ms versus 47.57654 ms in directory `4` (0.54%
+lower), despite throughput increasing from 822.28 to 1144.40 output tokens/s.
+Throughput improvement is not a 15% TPOT improvement. BS80 mean TPOT is
+56.17375 ms versus 45.83038 ms (22.57% slower), with all 10 requests resident
+on each DP. Old per-DP residency was not recorded, so that regression cannot
+yet be attributed to a specific batching difference. Directory `4` has no
+BS96 or BS128 baseline. Full comparisons are in `comparison_4_vs_5.md/csv/json`.
+
+The final normal-graph profile completed at 18:29:04, with no
+`launch_clamp_scalar` or `topKPerRowDecode` kernels. The exact selector is
+`adaptive_topk_kernel<2048, false>` (624 calls). See
+`exact2048_graph_final_rank0_summary.json`. The profile does not support
+literal timing attribution: service graphs label ~5.2 ms as MLA combine,
+whereas an isolated graph and eager profile show ~4.9 ms for the attention
+main kernel and ~0.012-0.018 ms for combine. Likewise, the service scorer's
+~9 us label contradicts its isolated ~0.85 ms GPU-event time. Do not treat
+those mislabeled durations, or the large Fill label, as proven operation
+costs. Raw traces are retained without editing.
+
+The user's first priority is BS64 TPOT below 40 ms, ahead of KDA block-layout
+work. Idle-only probes found group-four scorer reuse about 21% faster at
+64 rows, but capture/replay grouping must be proven before integration.
+Independent-row persistent-CTA tuning did not help. MLA schedule changes
+and a Triton prototype did not beat the existing FP8 native path.
+
+The draft's BF16 CAT input is converted to e4m3 inside the vendor kernel;
+`descale_q` is applied afterward. Predividing Q by q_scale is therefore
+incorrect. The new `VLLM_HCU_K3_DSPARK_FP8_QUERY=1` path moves the same cast
+ahead of attention and selects the 64-row native FP8 kernel. A small Triton
+cast preserves CAT's nonsaturating overflow (>464 -> NaN, 464 -> 448),
+which differs from this torch build's saturating Tensor.to conversion.
+The default gate covers gfx938 with 24 local heads and a 512+64 query,
+matching K3.1 TP4. Other shapes retain CAT. The original CAT path remains
+available with the flag set to zero. Eight
+real-backend GPU checks passed, covering nonunit Q/K scales, padded physical
+pages, overflow and graph replay after changing Q, lengths, tables and
+scales. At eight requests and 128K context, the isolated full call including
+conversion is ~3.426 ms versus ~4.960 ms for CAT. This is not an end-to-end
+TPOT result; full-service validation of this change is still pending.
+
 
 
 ### Request-bound startup context correction
@@ -292,7 +354,15 @@ and metadata=None, successfully reserving the bounded gather and returning
 the same TopK buffer (`request_bound_real_dummy_context.log`). This catches
 the startup failure without loading weights or running a GPU kernel.
 
-Validation order is now capacity checks, a 1024-output KDA-boundary check,
-the user's unprofiled sweep, then the final graph trace. This protects the
-benchmark from profiler interference or an incomplete diagnostic session.
-The original `4` directory is read only throughout.
+The completed capacity and 512-output boundary checks preceded the user's
+unprofiled sweep. The 1024-output boundary diagnostic was interrupted and
+its requests were drained before benchmarking. Idle-only microbenchmarks
+and the final normal-graph trace follow the sweep. The original `4`
+directory is read only throughout.
+
+The extra CPU MLA ownership/clamp suite reports 38 passed and four failures.
+An isolated extraction of the original `c6dd294` sources and the same full
+test selection reproduces the identical four failures: two old sparse
+backend stub imports, a missing `causal` fixture attribute and the old test
+expecting post-capture metadata growth. They are not introduced by the new
+query path (`draft_query_baseline_full_compat_fixed.log`).
