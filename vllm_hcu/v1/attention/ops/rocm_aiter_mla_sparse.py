@@ -12,7 +12,6 @@ import torch
 import torch.nn.functional as F
 
 from vllm import envs
-from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -1871,7 +1870,9 @@ def _allocate_indexer_prefill_k(total_seq_lens, head_dim, device, dtype):
     )
 
 
-def _indexer_prefill_profile_tokens(total_seq_lens: int, max_model_len: int) -> int:
+def _indexer_prefill_profile_tokens(
+    config, total_seq_lens: int, max_model_len: int
+) -> int:
     """Bound unsharded gather rows by the configured resident requests.
 
     The legacy 40-context workspace limit can exceed the entire scheduler
@@ -1879,7 +1880,6 @@ def _indexer_prefill_profile_tokens(total_seq_lens: int, max_model_len: int) -> 
     requests from peers; otherwise include speculative lookahead and generous
     128-token per-request rounding in the scheduler bound.
     """
-    config = get_current_vllm_config()
     parallel = config.parallel_config
     if (
         parallel.prefill_context_parallel_size != 1
@@ -1907,9 +1907,8 @@ def rocm_aiter_sparse_attn_indexer_fake(
     topk_indices_buffer: torch.Tensor | None,
 ) -> torch.Tensor:
     device = hidden_states.device if k is None else k.device
-    profile_tokens = _indexer_prefill_profile_tokens(total_seq_lens, max_model_len)
     _k, _k_scale = _allocate_indexer_prefill_k(
-        profile_tokens, head_dim, device, _indexer_prefill_k_dtype(kv_cache, k)
+        total_seq_lens, head_dim, device, _indexer_prefill_k_dtype(kv_cache, k)
     )
     # The prefill chunk builder bounds FP32 logits by this byte budget.
     # Reserve it alongside gathered K, as in the actual prefill path.

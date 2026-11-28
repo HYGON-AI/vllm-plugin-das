@@ -276,7 +276,17 @@ class KimiK31Indexer(nn.Module):
             cache_config=cache_config,
         )
         self.max_model_len = vllm_config.model_config.max_model_len
-        self.max_total_seq_len = get_max_prefill_buffer_size(vllm_config)
+        # The dummy forward runs without a current-config context. Resolve
+        # its scalar workspace bound here from the explicit construction config.
+        from vllm_hcu.v1.attention.ops.rocm_aiter_mla_sparse import (
+            _indexer_prefill_profile_tokens,
+        )
+
+        self.max_total_seq_len = _indexer_prefill_profile_tokens(
+            vllm_config,
+            get_max_prefill_buffer_size(vllm_config),
+            self.max_model_len,
+        )
         self.indexer_op = SparseAttnIndexer(
             self.k_cache,
             self.quant_block_size,

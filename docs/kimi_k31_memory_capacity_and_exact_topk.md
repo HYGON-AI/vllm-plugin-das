@@ -244,7 +244,7 @@ claim a production speedup or that the scalar-read adjustment fixed the hang.
 The fixed `40 * max_model_len` gather reservation is a legacy workspace cap.
 Without prefill or decode context parallelism, a batch has at most
 `max_num_seqs` requests; each gathered context is bounded by model length
-plus speculative lookahead. The fake indexer now reserves at most
+plus speculative lookahead. The Kimi K3.1 constructor now passes a scalar profile reservation of at most
 `max_num_seqs * round_up(max_model_len + num_speculative_tokens, 128)` rows,
 capped by the existing workspace limit. Context-parallel configurations keep
 the old reservation. Native prefill continues to allocate from the real chunk
@@ -275,3 +275,24 @@ preemptions, and compares matching files in the existing directory `4`.
 Raw JSON, logs, a CSV and `comparison_4_vs_5.md` are retained. A missing
 baseline is reported rather than recreated with changed code. The benchmark
 retains the existing synthetic-KV and synthetic-acceptance settings.
+
+
+### Request-bound startup context correction
+
+The first request-bound service failed during `determine_available_memory` at
+17:36:53: this installed worker calls the metadata-free dummy forward without
+setting a current VllmConfig context. The first implementation incorrectly
+looked up that context in the fake op. Kimi K3.1 now resolves the bound from
+its explicit construction config, and the fake op only consumes the scalar
+argument. Other model constructors keep their old bound. The expanded suite
+had 112 passing checks; the one new assertion was corrected to exclude its
+own empty-cache allocation, and both focused context checks pass. The real
+installed native function was also called on CPU with `CURRENT_CONFIG=None`
+and metadata=None, successfully reserving the bounded gather and returning
+the same TopK buffer (`request_bound_real_dummy_context.log`). This catches
+the startup failure without loading weights or running a GPU kernel.
+
+Validation order is now capacity checks, a 1024-output KDA-boundary check,
+the user's unprofiled sweep, then the final graph trace. This protects the
+benchmark from profiler interference or an incomplete diagnostic session.
+The original `4` directory is read only throughout.

@@ -35,6 +35,7 @@ def _load_contract(*, rocm=True, gfx938=True, logits_mb=1, max_seqs=16, pcp=1, d
                      scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
                      num_speculative_tokens=speculative)}
     exec(compile(module, str(SOURCE), "exec"), namespace)
+    namespace["config"] = namespace["get_current_vllm_config"]()
     return SimpleNamespace(**namespace)
 
 
@@ -167,7 +168,7 @@ def test_prefill_chunks_do_not_overlap_logit_lifetimes(monkeypatch, empty_first)
 def test_profile_request_bound_includes_lookahead_and_rounding(max_seqs, max_len, speculative):
     impl = _load_contract(max_seqs=max_seqs, speculative=speculative)
     original = 40 * max_len
-    result = impl._indexer_prefill_profile_tokens(original, max_len)
+    result = impl._indexer_prefill_profile_tokens(impl.config, original, max_len)
     expected = min(original, max_seqs * ((max_len + speculative + 127) // 128 * 128))
     assert result == expected
     assert result <= original
@@ -178,7 +179,7 @@ def test_profile_request_bound_includes_lookahead_and_rounding(max_seqs, max_len
 @pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
 def test_profile_request_bound_preserves_context_parallel_budget(pcp, dcp):
     impl = _load_contract(pcp=pcp, dcp=dcp)
-    assert impl._indexer_prefill_profile_tokens(40 * 1048576, 1048576) == 40 * 1048576
+    assert impl._indexer_prefill_profile_tokens(impl.config, 40 * 1048576, 1048576) == 40 * 1048576
 
 
 def test_fake_allocator_uses_request_bound_without_changing_runtime_contract():
@@ -189,7 +190,8 @@ def test_fake_allocator_uses_request_bound_without_changing_runtime_contract():
     with AllocationRecorder() as recorder:
         result = impl.rocm_aiter_sparse_attn_indexer_fake(
             hidden, "layer", cache, hidden, None, hidden, 128, "ue8m0",
-            2048, 128, 128, 4096, indices)
+            2048, 128, 128,
+            impl._indexer_prefill_profile_tokens(impl.config, 4096, 128), indices)
     assert result is indices
     storage = {t.untyped_storage().data_ptr(): t for t in recorder.allocations}
     values = list(storage.values())
@@ -202,3 +204,43 @@ def test_fake_allocator_uses_request_bound_without_changing_runtime_contract():
                   and n.name == "rocm_aiter_sparse_attn_indexer_native")
     assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                    and n.func.id == "_indexer_prefill_profile_tokens" for n in ast.walk(native))
+
+
+def test_native_dummy_forward_needs_no_current_config(monkeypatch):
+    """Match Worker.determine_available_memory's metadata-free forward."""
+    impl = _load_contract(max_seqs=2, speculative=7)
+    native = impl.rocm_aiter_sparse_attn_indexer_native
+    def no_current_config():
+        raise AssertionError("Current vLLM config is not set")
+    native.__globals__["get_current_vllm_config"] = no_current_config
+    native.__globals__["get_forward_context"] = lambda: SimpleNamespace(attn_metadata=None)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(_custom_ops=SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", SimpleNamespace(
+        _resolve_layer_name=lambda name: name))
+    hidden = torch.empty(8, 4)
+    indices = torch.empty(8, 2048, dtype=torch.int32)
+    # Bound configuration is resolved by KimiK31Indexer.__init__, not forward.
+    rows = impl._indexer_prefill_profile_tokens(impl.config, 4096, 128)
+    cache = torch.empty(0, dtype=torch.uint8)
+    with AllocationRecorder() as recorder:
+        result = native(hidden, "layer", cache,
+                        hidden, None, hidden, 128, "ue8m0", 2048, 128, 128,
+                        rows, indices, skip_k_cache_insert=True)
+    assert result is indices
+    assert recorder.allocations[0].shape == (512, 128)
+
+
+def test_kimi_constructor_passes_explicit_config_bound_to_indexer():
+    source = (REPO / "vllm_hcu/models/kimi_k31.py").read_text()
+    tree = ast.parse(source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name)
+             and node.func.id == "_indexer_prefill_profile_tokens"]
+    assert len(calls) == 1
+    assert isinstance(calls[0].args[0], ast.Name)
+    assert calls[0].args[0].id == "vllm_config"
+    fake_tree = ast.parse(SOURCE.read_text())
+    fake = next(n for n in fake_tree.body if isinstance(n, ast.FunctionDef)
+                and n.name == "rocm_aiter_sparse_attn_indexer_fake")
+    assert not any(isinstance(n, ast.Name) and n.id == "get_current_vllm_config"
+                   for n in ast.walk(fake))
