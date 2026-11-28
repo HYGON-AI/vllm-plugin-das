@@ -782,6 +782,12 @@ def _warn_fallback(phase: str) -> None:
 
 def _sp_reduce_scatter(x: torch.Tensor, tp_size: int) -> torch.Tensor:
     x = x.contiguous()
+    from ._kimi_k3_sp_collectives import try_sp_collective
+
+    out = try_sp_collective(x, tp_size, "reduce_scatter")
+    if out is not None:
+        assert out.data_ptr() != x.data_ptr()
+        return out
     comm = _phase_comm()
     if comm is None:
         _warn_fallback("reduce_scatter")
@@ -798,6 +804,12 @@ def _sp_reduce_scatter(x: torch.Tensor, tp_size: int) -> torch.Tensor:
 
 def _sp_all_gather(x: torch.Tensor, tp_size: int) -> torch.Tensor:
     x = x.contiguous()
+    from ._kimi_k3_sp_collectives import try_sp_collective
+
+    out = try_sp_collective(x, tp_size, "all_gather")
+    if out is not None:
+        assert out.data_ptr() != x.data_ptr()
+        return out
     comm = _phase_comm()
     if comm is None:
         _warn_fallback("all_gather")

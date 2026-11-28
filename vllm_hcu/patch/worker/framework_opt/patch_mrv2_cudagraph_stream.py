@@ -126,12 +126,19 @@ def apply_to_module(module: ModuleType) -> bool:
                 deepep_auto_capture_mode_scope,
             )
 
+            from vllm_hcu.v1.attention.ops.decode_scorer_group import (
+                uniform_decode_scorer_scope,
+            )
+
             forward = create_forward_fn(desc, warmup)
             capture_mode = getattr(desc, "cg_mode", None)
 
             @functools.wraps(forward)
             def forward_with_capture_mode(*forward_args, **forward_kwargs):
-                with deepep_auto_capture_mode_scope(capture_mode):
+                with (
+                    deepep_auto_capture_mode_scope(capture_mode),
+                    uniform_decode_scorer_scope(desc),
+                ):
                     return forward(*forward_args, **forward_kwargs)
 
             if not warmup:
@@ -141,6 +148,7 @@ def apply_to_module(module: ModuleType) -> bool:
             def eager_forward(*forward_args, **forward_kwargs):
                 with (
                     deepep_auto_capture_mode_scope(capture_mode),
+                    uniform_decode_scorer_scope(desc),
                     use_torch_collectives_for_warmup(),
                 ):
                     return forward(*forward_args, **forward_kwargs)

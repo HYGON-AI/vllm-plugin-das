@@ -334,8 +334,13 @@ available with the flag set to zero. Eight
 real-backend GPU checks passed, covering nonunit Q/K scales, padded physical
 pages, overflow and graph replay after changing Q, lengths, tables and
 scales. At eight requests and 128K context, the isolated full call including
-conversion is ~3.426 ms versus ~4.960 ms for CAT. This is not an end-to-end
-TPOT result; full-service validation of this change is still pending.
+conversion is ~3.426 ms versus ~4.960 ms for CAT. Full-service validation at `ea049464` completed all 64 requests with 1024
+output tokens and acceptance length five. Mean TPOT fell from 47.31981 to
+45.32948 ms (4.21%); the below-40-ms target remains unmet. All eight DPs
+reached eight resident requests with zero preemptions. The normal graph
+trace contains 130 query casts and 130 native FP8 attention kernels, with
+zero clamp or legacy TopK kernels. Results are retained under
+`bench_k31_1128_128k_5/experiments/draft_fp8_ea049464/`.
 
 
 
@@ -366,3 +371,33 @@ test selection reproduces the identical four failures: two old sparse
 backend stub imports, a missing `causal` fixture attribute and the old test
 expecting post-capture metadata growth. They are not introduced by the new
 query path (`draft_query_baseline_full_compat_fixed.log`).
+
+
+## Captured SP collectives and uniform scorer reuse
+
+Captured gfx938 TP4 SP calls can reuse the existing AITER IPC communicator
+and copy-in pool, without allocating another communicator. BF16/FP16
+reduce-scatter and BF16/FP32 all-gather use the native path; aligned packed
+INT8 all-gather reinterprets words as FP32 for a byte copy, with no numeric
+conversion. Unsupported sizes, eager execution and missing communicators
+retain phase-routed collectives. `VLLM_HCU_K3_SP_MOE_AITER_COLLECTIVES=0`
+restores the prior capture path. Native reduce-scatter returns None after
+writing output, so the helper returns its allocated output explicitly.
+GPU graph tests changed inputs after capture and verified exact integer
+reductions and arbitrary INT8 payload bits. Fractional BF16/FP16 RS agrees
+within the expected reduction-order rounding (RMS relative difference
+0.41%/0.04% versus RCCL); no dtype or accumulation policy is changed. At 64 total rows, BF16 RS measured
+39.17 -> 19.58 us, BF16 AG 42.28 -> 18.45 us and packed INT8 AG
+32.78 -> 16.06 us. These are isolated measurements, not a TPOT prediction.
+Read-only worker audits expose per-kind/dtype capture counts.
+
+The sparse scorer uses group four only under a FULL graph descriptor with
+uniform_token_count=8, 32 indexer heads and rows divisible by eight. The
+manager's replay compatibility check preserves that uniform request shape;
+four consecutive queries share the same request block table. Eager, mixed,
+PIECEWISE and varlen descriptors keep group one. The descriptor scope wraps
+the returned capture callback, including warmup, and always resets.
+`VLLM_HCU_INDEXER_GROUPED_REUSE=0` disables reuse. GPU tests used distinct
+per-request tables, page padding and changing causal lengths (including
+zero); three phases had zero valid-logit mismatches. Full-service performance
+of these two changes still requires validation.

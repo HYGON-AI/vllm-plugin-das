@@ -35,6 +35,13 @@ class KimiCapacityAuditWorker:
             for g in runner.kv_cache_config.kv_cache_groups]
         result["profile"] = {name: getattr(self, name, None) for name in
                              ("total_consumed", "peak_activation_memory", "cudagraph_memory_estimate")}
+        from vllm.distributed import get_tp_group
+
+        comm = get_tp_group().device_communicator
+        native = getattr(getattr(comm, "aiter_ar_comm", None), "aiter_ca", None)
+        result["sp_aiter_capture_counts"] = dict(
+            getattr(native, "_hcu_sp_collective_captures", {})
+        )
         result["topk_backend"] = os.environ.get("VLLM_HCU_INDEXER_DECODE_TOPK", "exact")
         result["profiled_kv_bytes"] = getattr(self, "available_kv_cache_memory_bytes", None)
         storage_groups = collections.defaultdict(dict)

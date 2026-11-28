@@ -1042,13 +1042,19 @@ def _sparse_mask_decode_logits(
 ) -> torch.Tensor:
     """Run the grouped sparse-mask scorer and return its values view.
 
-    Rows are independent (group_size=1), so this is equivalent to the ungrouped
-    API while accepting a block-interleaved K-cache (page padding allowed).
+    Rows stay independent unless a uniform FULL graph descriptor guarantees
+    eight consecutive queries per request across every compatible replay.
+    Groups of four can then reuse KV; mixed, varlen and eager calls keep one.
+    The API accepts a block-interleaved K-cache (page padding allowed).
     ``max_context_len`` must equal the block-table capacity in tokens.
     """
     fn = _get_sparse_mask_paged_mqa_logits()
     if fn is None:
         raise RuntimeError("sparse-mask paged MQA is unavailable")
+    from vllm_hcu.v1.attention.ops.decode_scorer_group import (
+        decode_scorer_group_size,
+    )
+
     rows = int(q_fp8.shape[0])
     # The sparse API validates its inputs strictly: context_lens must be a
     # contiguous 1-D int32 [batch] tensor and the block table rows contiguous.
@@ -1070,7 +1076,7 @@ def _sparse_mask_decode_logits(
         max_context_len,
         clean_logits=True,
         num_warps=4,
-        group_size=1,
+        group_size=decode_scorer_group_size(rows, int(q_fp8.shape[2])),
     )
     # Valid logits live in [0, context_lens[b]) and every consumer is bounded
     # by row_end derived from the same lens, so the values buffer is consumed
