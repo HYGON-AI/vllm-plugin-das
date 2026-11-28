@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional GLM-5.3 preload-only quantization and loader registration."""
+
+from threading import RLock
+import os
+
+from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
+
+from .extension import _require_vllm_033_release_line
+
+CAPABILITY = "glm53-slimquant-preload"
+_lock = RLock()
+_publication = None
+_failed = False
+
+
+def _after_fork():
+    global _lock
+    _lock = RLock()
+
+
+os.register_at_fork(after_in_child=_after_fork)
+
+
+def check_health():
+    with _lock:
+        if _failed or _publication is None:
+            raise ExtensionCommitError("GLM-5.3 preload provider is not healthy")
+        pid, quant_registry, loader_registry, config, loader = _publication
+        if (pid != os.getpid()
+                or quant_registry.get_quantization_config(config.get_name()) is not config
+                or loader_registry._LOAD_FORMAT_TO_MODEL_LOADER.get(
+                    "hcu_glm53_slimquant_preload") is not loader):
+            raise ExtensionCommitError("GLM-5.3 preload registration changed owner")
+
+
+def activate(context):
+    global _publication, _failed
+    _require_vllm_033_release_line(context.vllm_version)
+    if CAPABILITY not in context.requested_capabilities:
+        raise RuntimeError("GLM-5.3 preload requires explicit capability selection")
+
+    from vllm.model_executor import model_loader
+    from vllm.model_executor.layers import quantization
+
+    from .quantization.glm53_preload import (
+        LOAD_FORMAT,
+        METHOD,
+        Glm53PreloadConfig,
+        Glm53PreloadLoader,
+    )
+
+    with _lock:
+        if _failed:
+            raise ExtensionCommitError("GLM-5.3 preload registration failed; restart the process")
+        if _publication is not None:
+            check_health()
+            return
+        if (METHOD in quantization.QUANTIZATION_METHODS
+                or LOAD_FORMAT in model_loader._LOAD_FORMAT_TO_MODEL_LOADER):
+            raise RuntimeError("foreign GLM-5.3 preload registry owner")
+        try:
+            quantization.register_quantization_config(METHOD)(Glm53PreloadConfig)
+            model_loader.register_model_loader(LOAD_FORMAT)(Glm53PreloadLoader)
+            _publication = (os.getpid(), quantization, model_loader,
+                            Glm53PreloadConfig, Glm53PreloadLoader)
+            check_health()
+        except BaseException as error:
+            _failed = True
+            raise ExtensionCommitError("GLM-5.3 preload registry publication failed") from error
+
+
+def extension_spec():
+    return ExtensionSpec(
+        name="glm53_slimquant_preload",
+        api_version=1,
+        priority=60,
+        capabilities=frozenset({CAPABILITY}),
+        activate=activate,
+        check_health=check_health,
+    )
