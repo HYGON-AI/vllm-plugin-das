@@ -4,9 +4,9 @@
 
 Prefill is selected by ``--gdn-prefill-backend`` and decode by
 ``VLLM_HCU_GDN_DECODE_BACKEND``; both accept ``triton`` (the vLLM FLA kernel,
-no HCU replacement), ``hcu-boltops`` and ``hcu-aiter``.  The HCU default for
-both stages is ``hcu-aiter``.  ``VLLM_HCU_USE_CUSTOM_OPS=0`` forces
-``hcu-boltops``.
+no HCU replacement), or the optional HCU providers. Both stages default to
+Triton on gfx946 and AITER on the other HCU targets. The custom-op master
+switch forces Triton on gfx946 and BoltOPs elsewhere.
 
 A provider that cannot run an operator (package not installed or no such
 kernel) falls back with a warning: ``hcu-aiter -> hcu-boltops -> triton`` and
@@ -50,6 +50,12 @@ _UPSTREAM_AUTO = "auto"
 _prefill_requested: str | None = None
 
 
+def _default_backend() -> str:
+    from vllm_hcu.platforms.hcu import _get_gcn_arch_name
+
+    return TRITON if _get_gcn_arch_name() == "gfx946" else DEFAULT_BACKEND
+
+
 def requested_prefill_backend(vllm_config: object) -> str:
     """Map the public ``--gdn-prefill-backend`` value to an HCU backend."""
 
@@ -68,9 +74,9 @@ def requested_prefill_backend(vllm_config: object) -> str:
         logger.warning_once(
             "GDN prefill backend %r is not available on HCU; using %s.",
             upstream,
-            DEFAULT_BACKEND,
+            _default_backend(),
         )
-    return DEFAULT_BACKEND
+    return _default_backend()
 
 
 def record_prefill_backend(vllm_config: object) -> str:
@@ -89,12 +95,14 @@ def _prefill_backend() -> str:
     vllm_config = get_current_vllm_config_or_none()
     if vllm_config is not None:
         return record_prefill_backend(vllm_config)
-    return DEFAULT_BACKEND
+    return _default_backend()
 
 
 def _decode_backend() -> str:
     from vllm_hcu.platforms import envs as henvs
 
+    if "VLLM_HCU_GDN_DECODE_BACKEND" not in os.environ:
+        return _default_backend()
     backend = henvs.VLLM_HCU_GDN_DECODE_BACKEND
     if backend in BACKENDS:
         return backend
@@ -103,9 +111,9 @@ def _decode_backend() -> str:
         "using %s.",
         backend,
         ", ".join(BACKENDS),
-        DEFAULT_BACKEND,
+        _default_backend(),
     )
-    return DEFAULT_BACKEND
+    return _default_backend()
 
 
 def requested_backend(stage: Stage) -> str:
@@ -120,7 +128,7 @@ def requested_backend(stage: Stage) -> str:
             _LEGACY_ENV,
         )
     if not henvs.custom_ops_enabled():
-        return BOLTOPS
+        return TRITON if _default_backend() == TRITON else BOLTOPS
     if stage == "prefill":
         return _prefill_backend()
     return _decode_backend()

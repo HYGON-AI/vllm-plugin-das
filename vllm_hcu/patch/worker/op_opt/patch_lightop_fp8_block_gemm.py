@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Use LightOp for qualified gfx938 block FP8 projections."""
+"""Use LightOp for selected Qwen block FP8 projections on HCU."""
 
 from __future__ import annotations
 
@@ -39,10 +39,18 @@ _PROJECTIONS = frozenset({
 _PREFILL_ROWS = frozenset({512, 1024, 2048, 4096, 4148, 8192, 12676, 16384})
 
 
-@functools.lru_cache(maxsize=1)
-def _backend():
+@functools.lru_cache(maxsize=2)
+def _backend(architecture: str):
     try:
         from lightop.gemm_ops import BlockSize, hipblaslt_w8a8_blockwise_gemm
+
+        if architecture == "gfx946":
+            # The updated LightOp wrapper exposes its reference fallback.
+            # Older bindings could return uninitialized output on failure.
+            from lightop._lmslim_native.quantize import quant_ops
+
+            if not callable(getattr(quant_ops, "_blockwise_gemm_torch", None)):
+                return None
 
         block = BlockSize.block_128x128
         torch.ops.lmslim.hipblaslt_gemm_blockwise
@@ -58,13 +66,10 @@ def _backend():
 
 
 @functools.lru_cache(maxsize=None)
-def _is_gfx938(device: torch.device) -> bool:
-    return (
-        device.type == "cuda"
-        and torch.version.hip is not None
-        and torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
-        == "gfx938"
-    )
+def _device_architecture(device: torch.device) -> str:
+    if device.type != "cuda" or torch.version.hip is None:
+        return ""
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
 
 
 def _eligible_weights(weight, scale) -> bool:
@@ -78,7 +83,10 @@ def _eligible_weights(weight, scale) -> bool:
     ):
         return False
     n, k = weight.shape
-    return tuple(scale.shape) == (n // _BLOCK, k // _BLOCK) and _is_gfx938(weight.device)
+    return (
+        tuple(scale.shape) == (n // _BLOCK, k // _BLOCK)
+        and _device_architecture(weight.device) in ("gfx938", "gfx946")
+    )
 
 
 def _dispatch(
@@ -111,7 +119,7 @@ def _dispatch(
     ):
         return fallback(A, B, As, Bs, [_BLOCK, _BLOCK], out_dtype)
 
-    provider = _backend()
+    provider = _backend(_device_architecture(B.device))
     if provider is None:
         return fallback(A, B, As, Bs, [_BLOCK, _BLOCK], out_dtype)
     gemm, block = provider
@@ -171,7 +179,10 @@ def apply_to_module(module: ModuleType) -> bool:
         )
         weight = params.weight
         scale = getattr(layer, scale_name)
-        if not _eligible_weights(weight, scale) or _backend() is None:
+        if (
+            not _eligible_weights(weight, scale)
+            or _backend(_device_architecture(weight.device)) is None
+        ):
             return
         # Keep vLLM logical shapes and give both consumers valid strides.
         # Pack only at load time; never copy the weights in a decode step.

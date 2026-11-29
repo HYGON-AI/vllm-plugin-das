@@ -153,6 +153,7 @@ def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
     prefer_triton_mla: bool = False,
+    prefer_triton_attn: bool = False,
 ) -> list[AttentionBackendEnum]:
     """Get HCU backend priorities; validation filters unavailable kernels."""
     if use_sparse:
@@ -171,10 +172,9 @@ def _get_backend_priorities(
             AttentionBackendEnum.FLASHMLA,
             AttentionBackendEnum.TRITON_MLA,
         ]
-    return [
-        AttentionBackendEnum.FLASH_ATTN,
-        AttentionBackendEnum.TRITON_ATTN,
-    ]
+    if prefer_triton_attn:
+        return [AttentionBackendEnum.TRITON_ATTN, AttentionBackendEnum.FLASH_ATTN]
+    return [AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TRITON_ATTN]
 
 
 def register_attention_backends() -> None:
@@ -326,6 +326,7 @@ class HCUPlatform(Platform):
             attn_selector_config.use_mla,
             attn_selector_config.use_sparse,
             prefer_triton_mla,
+            prefer_triton_attn=_get_gcn_arch_name() == "gfx946",
         )
         for priority, backend in enumerate(backend_priorities):
             try:
@@ -465,7 +466,9 @@ class HCUPlatform(Platform):
             logger.info_once(f"Using backend {backend} for vit attention")
             return backend
 
-        if ( flash_attn_triton_available()
+        if (
+            _get_gcn_arch_name() != "gfx946"
+            and flash_attn_triton_available()
             and (dtype == torch.float16 or dtype == torch.bfloat16)
         ):
             logger.info_once("Using Flash Attention backend for ViT model.")
