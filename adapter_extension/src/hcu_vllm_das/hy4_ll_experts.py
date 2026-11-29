@@ -93,11 +93,57 @@ class TunedMaskedExperts(HcuCTMaskedExperts):
         return min(capacity, max(32, estimate))
 
 
+def _standard_target_supported(cfg, moe, quant, prepare):
+    from .models.hy4_standard.decode_graph import enabled as standard_graph_enabled
+
+    if not standard_graph_enabled(cfg):
+        return False
+    actual = moe.moe_parallel_config
+    capacity = prepare.max_num_tokens_per_rank()
+    limit = quant.gemm1_clamp_limit
+    return (
+        cfg.model_config.dtype == torch.bfloat16
+        and (actual.tp_size, actual.dp_size, actual.pcp_size, actual.ep_size)
+        == (1, 16, 1, 16)
+        and actual.use_ep and actual.all2all_backend == 'deepep_low_latency'
+        and (moe.num_experts, moe.num_logical_experts, moe.num_local_experts,
+             moe.experts_per_token, moe.hidden_dim,
+             moe.intermediate_size_per_partition) == (256, 256, 16, 8, 6144, 2048)
+        and moe.in_dtype == torch.bfloat16 and moe.activation == MoEActivation.SILU
+        and not moe.has_bias and not moe.is_lora_enabled
+        and not moe.apply_router_weight_on_input
+        and type(capacity) is int and capacity > 0
+        and capacity == cfg.scheduler_config.max_num_batched_tokens
+        and prepare.num_dispatchers() == 16
+        and type(limit) in (int, float) and math.isfinite(limit) and limit > 0
+        and _device_arch() == 'gfx938'
+    )
+
+
+class NativeExpectedMMaskedExperts(HcuCTMaskedExperts):
+    """Change only the native CPU scheduling hint; preserve activation math."""
+
+    def expected_m(self, global_num_experts, capacity, topk):
+        from vllm.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
+            BatchedDeepGemmExperts,
+        )
+        estimate = BatchedDeepGemmExperts.estimate_expected_m(
+            self, global_num_experts, capacity, topk)
+        # Avoid undersized HIPC tiles under skew while keeping the native
+        # CPU estimate and capacity fallback. Device counts remain authoritative.
+        return min(capacity, max(64, estimate))
+
+
 def make_ll_experts(moe, quant, weights, ops, prepare):
     capacity, dispatchers = prepare.max_num_tokens_per_rank(), prepare.num_dispatchers()
     if not _requested():
         return HcuCTMaskedExperts(moe, quant, weights, ops, capacity, dispatchers)
     cfg = get_current_vllm_config()
+    if _standard_target_supported(cfg, moe, quant, prepare):
+        logger.info_once('Standard HY4 LL native expected-M floor64 enabled; '
+                         'device counts, capacity and activation unchanged')
+        return NativeExpectedMMaskedExperts(
+            moe, quant, weights, ops, capacity, dispatchers)
     if not _supported(cfg, moe, quant, prepare):
         return HcuCTMaskedExperts(moe, quant, weights, ops, capacity, dispatchers)
     private_ops = tuned_ops(ops)
