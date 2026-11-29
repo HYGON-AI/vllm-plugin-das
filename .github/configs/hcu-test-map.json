@@ -657,6 +657,16 @@
         "accuracy-gfx938"
       ]
     },
+    "qwen27b-gdn-accuracy": {
+      "patterns": [
+        "tests/accuracy/test_qwen27b_gdn_accuracy.py",
+        "vllm_hcu/ops/qwen27b_gdn_verify.py",
+        "vllm_hcu/patch/worker/op_opt/patch_fla_chunk_o.py"
+      ],
+      "jobs": [
+        "accuracy-gfx938"
+      ]
+    },
     "platform-runtime": {
       "patterns": [
         "vllm_hcu/__init__.py",

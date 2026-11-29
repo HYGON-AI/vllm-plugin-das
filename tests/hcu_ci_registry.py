@@ -116,6 +116,11 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx938",
+    target="tests/accuracy/test_qwen27b_gdn_accuracy.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx938",
     target="tests/accuracy/test_lightop_autoawq_accuracy.py",
     est_time=60,
 )

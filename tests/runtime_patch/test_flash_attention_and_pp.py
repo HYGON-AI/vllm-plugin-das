@@ -1052,6 +1052,50 @@ def test_flash_cache_writer_loads_hcu_extension_before_native_dispatch(
     assert len(calls) == 1
 
 
+def test_qwen27b_fp8_prefill_cache_writer_preserves_native_fallback(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QWEN27B_PREFILL_KV_TRITON", "1")
+    graph = SimpleNamespace(capturing=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: graph.capturing)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName="gfx938"),
+    )
+    calls = []
+    triton = ModuleType("vllm.v1.attention.ops.triton_reshape_and_cache_flash")
+    triton.triton_reshape_and_cache_flash = lambda *_: calls.append("triton")
+    monkeypatch.setitem(sys.modules, triton.__name__, triton)
+    monkeypatch.setattr(
+        torch.ops.hcu_ops, "reshape_and_cache_flash", lambda *_: calls.append("native"),
+        raising=False,
+    )
+
+    with FakeTensorMode():
+        key = torch.empty((4096, 4, 256), dtype=torch.bfloat16, device="cuda:0")
+        cache = torch.empty((64, 4, 64, 256), dtype=torch.uint8, device=key.device)
+        cache = cache.transpose(1, 2)
+        slots = torch.empty((4096,), dtype=torch.int64, device=key.device)
+        scale = torch.empty((), dtype=torch.float32, device=key.device)
+
+        def run(mapping, value_scale=scale):
+            fa_utils.reshape_and_cache_flash(
+                key, key, cache, cache, mapping, "fp8_e4m3", scale, value_scale,
+            )
+
+        run(slots)
+        run(torch.empty_strided(slots.shape, (2,), dtype=torch.int64, device=key.device))
+        run(slots.to(torch.int32))
+        run(slots.view(-1, 1))
+        run(torch.empty_like(slots, device="cpu"))
+        run(slots, scale.view(1))
+        graph.capturing = True
+        run(slots)
+
+    assert calls == ["triton"] + ["native"] * 6
+
+
 def test_flash_cache_writer_reports_missing_native_operator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
