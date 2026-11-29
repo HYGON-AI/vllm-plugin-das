@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from functools import cache
 from inspect import signature
@@ -227,6 +228,14 @@ def _validate_target_output(
     return output
 
 
+@cache
+def _supports_qwen27b_small_m_fp8(device: torch.device) -> bool:
+    return (
+        torch.version.hip is not None
+        and torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx938")
+    )
+
+
 def _channel_fp8_target_triton_impl(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -243,6 +252,27 @@ def _channel_fp8_target_triton_impl(
     # piecewise graph inputs.  Repeat them here because the fake implementation
     # is the only custom-op body observed during compilation.
     _validate_scale_shapes(As, Bs, A.shape[0], B.shape[1])
+    use_gate = (
+        os.environ.get("VLLM_HCU_QWEN27B_DECODE_FP8_GATE") == "1"
+        and B.shape[1] == 34816
+    )
+    use_qkv = (
+        os.environ.get("VLLM_HCU_QWEN27B_DECODE_FP8_QKV") == "1"
+        and B.shape[1] in (14336, 16384)
+    )
+    if (
+        (use_gate or use_qkv) and A.shape == (32, 5120)
+        and A.is_cuda and A.is_contiguous() and B.stride() == (1, 5120)
+        and A.dtype == B.dtype == torch.float8_e4m3fn
+        and As.dtype == Bs.dtype == torch.float32
+        and As.is_contiguous() and Bs.is_contiguous()
+        and As.numel() == A.shape[0] and Bs.numel() == B.shape[1]
+        and out_dtype == torch.bfloat16 and bias is None
+        and _supports_qwen27b_small_m_fp8(A.device)
+    ):
+        from vllm_hcu.ops.qwen27b_small_m_fp8 import row_major_fp8
+
+        return row_major_fp8(A, B.t(), As, Bs, out_dtype)
     output = backend(
         A,
         B,

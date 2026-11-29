@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import functools
+import logging
+import os
 from types import ModuleType
 
 import torch
@@ -30,6 +32,17 @@ TARGETS = (f"{TARGET_MODULE}.chunk_fwd_o",)
 _MARKER = "_vllm_hcu_fla_chunk_o_applied"
 _WRAPPER = "_vllm_hcu_fla_chunk_o_wrapper"
 _OP = "chunk_fwd_o"
+_LOGGER = logging.getLogger(__name__)
+
+
+@functools.cache
+def _resolve_aiter_triton_chunk_o():
+    try:
+        from aiter.ops.triton.fla.vllm.chunk_o import chunk_fwd_o
+    except (ImportError, OSError) as exc:
+        _LOGGER.warning("Qwen 27B Triton chunk_o unavailable, using AITER HIP: %s", exc)
+        return None
+    return chunk_fwd_o
 
 
 def _output_buffer(v, core_attn_out):
@@ -108,7 +121,24 @@ def apply_to_module(module: ModuleType) -> bool:
                 chunk_size, core_attn_out,
             )
 
-        # aiter HIP and BoltOPs share this contract and return a fresh output.
+        if (
+            provider == AITER
+            and os.environ.get("VLLM_HCU_QWEN27B_GDN_TRITON") == "1"
+            and q.ndim == 4 and q.shape[0] == 1 and q.shape[1] >= 1024
+            and q.shape[2:] == (16, 128) and v.shape == (*q.shape[:2], 48, 128)
+            and k.shape == q.shape and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and cu_seqlens is not None and chunk_indices is not None and chunk_size == 64
+            and q.is_cuda
+            and all(
+                tensor is None or (tensor.device == q.device and tensor.is_contiguous())
+                for tensor in (q, k, v, h, g, cu_seqlens, chunk_indices)
+            )
+        ):
+            triton_kernel = _resolve_aiter_triton_chunk_o()
+            if triton_kernel is not None:
+                kernel = triton_kernel
+
+        # aiter HIP, its Triton counterpart and BoltOPs return fresh output.
         output = kernel(
             q=q,
             k=k,

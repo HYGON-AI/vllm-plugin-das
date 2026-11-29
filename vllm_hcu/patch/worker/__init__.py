@@ -39,6 +39,10 @@ from vllm_hcu.patch.runtime_state import (
     PatchStatus,
     set_process_role,
 )
+from vllm_hcu.patch.worker.qwen27b_callbacks import (
+    QWEN27B_PATCH_IDS,
+    register_qwen27b_callbacks,
+)
 
 
 _DISPATCH_LOCK = threading.RLock()
@@ -680,7 +684,7 @@ def _register_callbacks(
 
 
 def _known_patch_ids() -> set[str]:
-    values = {_CUDA_VALIDATION_ID}
+    values = {_CUDA_VALIDATION_ID, *QWEN27B_PATCH_IDS}
     values.update(spec.patch_id for spec in _COLD_REPLACEMENTS)
     for group in _ALL_CALLBACK_GROUPS:
         for spec in group:
@@ -755,6 +759,7 @@ def prepare_worker_patches(
     with _DISPATCH_LOCK:
         registrations = list(_prepare_worker_cold_replacements(coordinator))
         registrations.extend(_register_callbacks(coordinator))
+        registrations.extend(register_qwen27b_callbacks(coordinator))
         _raise_latched_or_required_failures(coordinator)
         return tuple(registrations)
 

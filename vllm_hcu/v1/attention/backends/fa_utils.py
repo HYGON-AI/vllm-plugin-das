@@ -5,6 +5,7 @@
 import functools
 import importlib
 import inspect
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +17,7 @@ from flash_attn import (
     varlen_fwd_unified as _varlen_fwd_unified,
 )
 from torch import Tensor
+from vllm_hcu.patch.worker.qwen27b_callbacks import adapt_flash_attn_varlen, enabled
 from vllm_hcu.platforms import envs as hcu_envs
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
 from vllm_hcu.v1.attention._flash_attn_compat import (
@@ -23,6 +25,9 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 )
 
 _require_compatible_flash_attn()
+
+if enabled("FA_STAGING"):
+    _flash_attn_varlen_func = adapt_flash_attn_varlen(_flash_attn_varlen_func)
 
 
 def _flash_attn_layout() -> str:
@@ -426,7 +431,39 @@ def reshape_and_cache_flash(
         if kv_cache_dtype in {"bfloat16", "float16"}
         else kv_cache_dtype
     )
-    if hcu_envs.custom_ops_enabled():
+    # The Triton path is faster on BW1100 for large FP8 prefill writes.
+    # Preserve the native writer for decode, Graph capture, and other layouts.
+    use_triton_prefill = (
+        os.environ.get("VLLM_HCU_QWEN27B_PREFILL_KV_TRITON", "0") == "1"
+        and operator_kv_cache_dtype in {"fp8", "fp8_e4m3"}
+        and key.ndim == 3
+        and key.shape[0] >= 4096
+        and key.shape[1:] == (4, 256)
+        and value.shape == key.shape
+        and key.dtype == value.dtype == torch.bfloat16
+        and key.stride()[1:] == value.stride()[1:] == (256, 1)
+        and key_cache.shape[1:] == value_cache.shape[1:] == (64, 4, 256)
+        and key_cache.shape == value_cache.shape
+        and key_cache.stride() == value_cache.stride()
+        and key_cache.stride()[3] == 1
+        and key_cache.dtype == value_cache.dtype
+        and key_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and key.is_cuda
+        and value.device == key_cache.device == value_cache.device == key.device
+        and slot_mapping.shape == (key.shape[0],)
+        and slot_mapping.dtype == torch.int64
+        and slot_mapping.is_contiguous()
+        and slot_mapping.device == key.device
+        and k_scale.shape == v_scale.shape
+        and k_scale.numel() == v_scale.numel() == 1
+        and k_scale.dtype == v_scale.dtype == torch.float32
+        and k_scale.is_contiguous()
+        and v_scale.is_contiguous()
+        and k_scale.device == v_scale.device == key.device
+        and torch.cuda.get_device_properties(key.device).gcnArchName.startswith("gfx938")
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if hcu_envs.custom_ops_enabled() and not use_triton_prefill:
         try:
             importlib.import_module("vllm_hcu.hcu_ops")
         except (ImportError, OSError) as exc:

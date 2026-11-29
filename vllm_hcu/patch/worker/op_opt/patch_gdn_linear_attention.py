@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import inspect
 from types import ModuleType
 
@@ -287,6 +288,33 @@ def apply_to_module(module: ModuleType) -> bool:
         bound = sigmoid_signature.bind(*args, **kwargs)
         bound.apply_defaults()
         provider, kernel = select_sigmoid()
+        if provider == AITER and os.environ.get("VLLM_HCU_QWEN27B_DECODE_BOLTOPS") == "1":
+            params = bound.arguments
+            q, k, v = params["q"], params["k"], params["v"]
+            indices = params["ssm_state_indices"]
+            state = params["initial_state"]
+            accepted = params["num_accepted_tokens"]
+            if (
+                indices is not None
+                and indices.ndim == 2 and indices.shape[0] in (4, 8)
+                and indices.shape[1] == 4 and indices.dtype == torch.int32
+                and accepted is not None and accepted.dtype == torch.int32
+                and params["cu_seqlens"] is not None
+                and params["cu_seqlens"].dtype == torch.int32
+                and state is not None and state.dtype == torch.float32
+                and state.shape[1:] == (48, 128, 128)
+                and state.stride()[1:] == (16384, 128, 1)
+                and q.shape == k.shape == (1, indices.numel(), 16, 128)
+                and v.shape == (1, indices.numel(), 48, 128)
+                and q.dtype == k.dtype == v.dtype == torch.bfloat16
+                and q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+                and params["inplace_final_state"]
+                and params["use_qk_l2norm_in_kernel"]
+                and not params["is_kda"]
+            ):
+                candidate = resolve_boltops_sigmoid()
+                if candidate is not None:
+                    return candidate(*bound.args, **bound.kwargs, null_state_index=0)
         if provider == AITER:
             reason = _aiter_sigmoid_unsupported(bound.arguments)
             if reason is not None:

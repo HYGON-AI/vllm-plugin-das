@@ -8,6 +8,7 @@ import functools
 import inspect
 from types import ModuleType
 
+from ..qwen27b_callbacks import adapt_causal_conv1d, enabled
 from ._common import already_applied, load_exact_module, require_callable
 from ._gdn_common import (
     normalize_nn_conv_weight,
@@ -84,6 +85,9 @@ def apply_to_module(module: ModuleType) -> bool:
             "out",
         ),
     )
+
+    if enabled("PREFILL_CONV_TILE"):
+        causal = adapt_causal_conv1d(causal)
 
     @functools.wraps(causal)
     def hcu_causal_conv(*args, **kwargs):
