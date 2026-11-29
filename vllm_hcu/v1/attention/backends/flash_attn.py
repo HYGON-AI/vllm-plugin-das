@@ -713,14 +713,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         def schedule(
             batch_size, cu_query_lens, max_query_len, seqlens, max_seq_len, causal
         ):
-            cache_dtype = self.cache_config.cache_dtype
-            if is_quantized_kv_cache(cache_dtype):
-                qkv_dtype = HcuFlashAttentionBackend.get_fp8_dtype_for_flashattn(
-                    cache_dtype
-                )
-            else:
-                qkv_dtype = self.kv_cache_dtype
             if aot_schedule:
+                cache_dtype = self.cache_config.cache_dtype
+                if is_quantized_kv_cache(cache_dtype):
+                    qkv_dtype = HcuFlashAttentionBackend.get_fp8_dtype_for_flashattn(
+                        cache_dtype
+                    )
+                else:
+                    qkv_dtype = self.kv_cache_dtype
                 return get_scheduler_metadata(
                     batch_size=batch_size,
                     max_seqlen_q=max_query_len,

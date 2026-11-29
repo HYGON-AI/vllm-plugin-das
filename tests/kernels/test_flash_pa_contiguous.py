@@ -203,3 +203,96 @@ def test_e4m3_shared_mtp_prefix_uses_non_cascade_attention(
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(output.float(), reference(264), atol=0.003, rtol=0.04)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("max_q", [1, 4, 32])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("quantized_query", [False, True])
+@pytest.mark.parametrize("page", [64, 128])
+def test_large_d128_kv2_lse_and_changed_graph_replay(
+    monkeypatch, layout, max_q, causal, quantized_query, page,
+):
+    """Actual >2-GiB virtual cache, high physical IDs, and LSE consumers."""
+    from vllm_hcu.v1.attention import kv_cache_layout
+    from vllm_hcu.v1.attention.backends import fa_utils, flash_attn
+
+    monkeypatch.setattr(kv_cache_layout, "_worker_kv_cache_layout", layout)
+    monkeypatch.setattr(flash_attn, "_get_flash_attn_mode", lambda: "varlen")
+    monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func",
+                        lambda: fa_utils.flash_attn_varlen_func)
+    torch.manual_seed(553)
+    blocks, batch, heads, qheads, dim = 65540, 2, 2, 4, 128
+    shape = (heads, page, dim) if layout == "HND" else (page, heads, dim)
+    storage = torch.empty(blocks, 2, *shape, device="cuda", dtype=torch.float8_e4m3fn)
+    ids = torch.tensor([0, 65536, 65537, 65538, 65539], device="cuda")
+    values = (torch.randn(5, 2, *shape, device="cuda") * 0.3).to(torch.float8_e4m3fn)
+    storage.view(torch.uint8).index_copy_(0, ids, values.view(torch.uint8))
+    logical = storage.permute(0, 1, 3, 2, 4) if layout == "HND" else storage
+    key, value = logical.unbind(1)
+    native_key = key.transpose(1, 2) if layout == "HND" else key
+    assert fa_utils._page_view(native_key)[0].numel() > torch.iinfo(torch.int32).max
+    table = torch.tensor([[65539, -1234, -1234], [65538, 65537, 65536]],
+                         device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([0, 129], device="cuda", dtype=torch.int32)
+    cuq = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * max_q
+    dtype = torch.float8_e4m3fn if quantized_query else torch.bfloat16
+    query = (torch.randn(batch * max_q, qheads, dim, device="cuda") * 0.2).to(dtype)
+    output = torch.empty(batch * max_q, qheads, dim * 2, device="cuda",
+                         dtype=torch.bfloat16)[..., ::2]
+    qscale = torch.tensor([0.75 if quantized_query else 1.0], device="cuda")
+    kscale, vscale = torch.tensor([0.5], device="cuda"), torch.tensor([0.25], device="cuda")
+
+    def run():
+        return flash_attn._call_select_flash_attn_with_lse(
+            q=query, k=key, v=value, out=output, cu_seqlens_q=cuq,
+            seqused_k=lengths, block_table=table, max_seqlen_q=max_q,
+            max_seqlen_k=192, causal=causal, window_size=[-1, -1],
+            softmax_scale=dim ** -0.5, return_softmax_lse=True,
+            q_descale=qscale if quantized_query else None,
+            k_descale=kscale.expand(batch, heads),
+            v_descale=vscale.expand(batch, heads),
+        )
+
+    def check(actual_lse, sequence_lengths):
+        for b, length in enumerate(sequence_lengths):
+            begin, end = b * max_q, (b + 1) * max_q
+            if not length:
+                assert torch.count_nonzero(output[begin:end]) == 0
+                assert torch.isneginf(actual_lse[:, begin:end]).all()
+                continue
+            pages = table[b, :(length + page - 1) // page].long()
+            k = key.index_select(0, pages).float().flatten(0, 1)[:length] * kscale
+            v = value.index_select(0, pages).float().flatten(0, 1)[:length] * vscale
+            k, v = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+            q = query[begin:end].float() * qscale
+            logits = torch.einsum("qhd,khd->hqk", q, k) * dim ** -0.5
+            if causal:
+                mask = torch.arange(length, device="cuda")[None, :] > (
+                    length - max_q + torch.arange(max_q, device="cuda")
+                )[:, None]
+                logits.masked_fill_(mask[None], float("-inf"))
+            expected = torch.einsum("hqk,khd->qhd", logits.softmax(-1), v)
+            torch.testing.assert_close(output[begin:end].float(), expected, atol=0.003, rtol=0.04)
+            torch.testing.assert_close(actual_lse[:, begin:end], logits.logsumexp(-1),
+                                       atol=0.003, rtol=0.003)
+
+    produced, lse = run()
+    assert produced is output
+    check(lse, [0, 129])
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, captured_lse = run()
+    table.copy_(torch.tensor([[65536, -1234, -1234], [65539, 65538, 65537]],
+                             device="cuda", dtype=torch.int32))
+    lengths.copy_(torch.tensor([59, 183], device="cuda", dtype=torch.int32))
+    query.copy_((query.float() + 0.05).to(dtype))
+    graph.replay()
+    torch.cuda.synchronize()
+    check(captured_lse, [59, 183])

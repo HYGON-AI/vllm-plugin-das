@@ -1,6 +1,6 @@
 # vLLM 0.28.1 Qwen3.6 FP8 paged-attention validation
 
-Date: 2026-11-28. Hardware: one BW1100 / gfx938 HCU (147440 MiB).
+Initial validation: 2026-11-28; updated 2026-11-29. Hardware: one BW1100 / gfx938 HCU (147440 MiB).
 
 ## Scope and failures reproduced
 
@@ -24,17 +24,19 @@ remapped PA outputs are byte-identical: page remapping is not the cause.
 - Fold scalar K descales into the small query tensor and V descales into
   the output. Dequantize FP8 queries to BF16 and clear native descales to
   prevent ignored scales or future double application.
-- For D256/KV4 E4M3 and oversized/non-integral virtual page spans, use Core's
-  stride-aware unified-attention kernel with FP8-per-tensor KV quantization.
-  Preserve physical cache pages, scalar descales, output aliases, and device
-  metadata; do not copy or gather the whole allocated KV cache.
+- For D256/KV4 E4M3 and output-only oversized/non-integral virtual page
+  spans, use Core's stride-aware unified-attention kernel with FP8-per-tensor
+  KV quantization. Oversized/non-integral paged LSE calls instead gather one
+  active context at a time and call the native B16 varlen LSE implementation.
+  Preserve scalar descales, output aliases and device metadata; neither path
+  copies or dequantizes the whole allocated KV cache.
 - Preserve the existing B16 strided-prefix and softcap fallbacks from the
   updated `v0.28.1-dev` base.
 
 This is a correctness/compatibility fallback, not a throughput optimization
 claim. It follows PR 551's geometry qualification and small-tensor scale
-adaptation, but uses the Core stride-aware kernel instead of a gathered-KV
-composition on this 0.28.1 runtime.
+adaptation. Output-only fallbacks use the Core stride-aware kernel; paged
+LSE consumers use a bounded gathered-KV composition on this 0.28.1 runtime.
 
 ## Runtime
 
@@ -98,8 +100,10 @@ exercise decode, MTP and prefill. Oracle tolerance is atol=0.003, rtol=0.04.
   for this geometry at both selector and metadata construction; ordinary
   prefix caching remains enabled. DCP is rejected during implementation and
   metadata-builder initialization with an actionable LSE capability error.
-- No numerical claims are made for DCP, attention-probability/LSE output,
-  dropout, per-sequence/per-head non-scalar descales, or other HCU architectures.
+- D128/KV2 oversized-cache local-shard output/LSE numerics and CPU DCP
+  routing are qualified below, not real distributed multi-rank DCP collectives.
+  No qualification is claimed for attention probabilities, dropout,
+  per-sequence/per-head non-scalar descales, or other HCU architectures.
 
 ## Recorded results before the LSE-routing correction (e04c502c)
 
@@ -178,3 +182,96 @@ The first expanded local CI-selector invocation encountered CRLF in unchanged
 Bash scripts transferred from the Windows checkout (six failures). Converting
 only the remote snapshot's shell scripts to LF, matching Git contents, yielded
 the passing 494-test result; repository Bash scripts were not changed.
+
+## Oversized-cache LSE and CPU-only CI correction (2026-11-29)
+
+Two further review findings against `1bd80fed` are reproduced and corrected:
+
+1. D128/KV2 paged DCP/LSE calls above the native signed-32-bit address span
+   still reached the output-only Core fallback. The fix checks physical K/V
+   spans before the short-query admission heuristic, including shared-prefix
+   Q32 and 128-token pages. LSE consumers gather/dequantize only one context
+   at a time, with 64-bit page indices, and use native B16 varlen to produce
+   both output and natural-log LSE. Full allocated caches stay quantized.
+   Non-integral page-stride LSE fallback uses the same implementation.
+2. `schedule()` resolved the FP8 native dtype even with AOT scheduling off,
+   triggering a CUDA device query on CPU-only CI. Dtype resolution is now
+   inside the AOT-enabled branch. CPU metadata tests explicitly forbid
+   `torch.cuda.get_device_properties` and run with all HCU devices hidden.
+
+The existing D256/KV4 E4M3 cascade/DCP restrictions remain unchanged. This
+revision does not re-enable its numerically unqualified native geometry.
+
+### Regression evidence
+
+Environment: 10.16.1.30 (`nmz30`), `zb_028_faban_torch_1129`, HCU1 / gfx938.
+Source snapshot and raw logs: `/tmp/mr553-review2-20261129`.
+
+- Previous `1bd80fed` backend + current route tests: **9 failed, 7 passed**
+  (8.20 s). Four failures reproduce the forbidden CUDA device query; the
+  remaining five reproduce the oversized DCP/LSE output-only route or an
+  unadapted vendor route. Low-span/unaffected controls pass. New-helper
+  monkeypatches use `raising=False`, so these are route failures, not missing
+  symbol failures. No baseline GPU-numerical claim is made by these probes.
+- Corrected runtime, dtype and CI-selector suites with
+  `HIP_VISIBLE_DEVICES=''` and CUDA/ROCR overrides unset:
+  **519 passed, 14 warnings** (11.19 s).
+- Corrected hardware suite: **66 passed, 14 warnings** (29.79 s), including
+  48 actual >2-GiB D128/KV2 cases: HND/NHD, page64/128, Q1/Q4/Q32,
+  causal/noncausal, BF16/FP8 Q, non-unit scalar descales, physical page IDs
+  above 65535, invalid unused table entries and noncontiguous caller output.
+  Independent FP32 references verify output and LSE. Graph replay changes
+  Q, page IDs and lengths, including empty-to-nonempty local context.
+- The first expanded hardware run exposed the native empty-context `+inf`
+  LSE sentinel. The helper now normalizes fully masked rows to output zero
+  and LSE `-inf`, so empty DCP shards contribute zero mass when merged.
+  The failing log is retained as `hcu-empty-sentinel-failure.log`; the
+  corrected 34-case intermediate and final 66-case runs both pass.
+- An additional native hardware probe checks all-empty `max_k=0` and causal
+  Q4/K1 and Q4/K3: zero outputs and the expected `-inf` fully masked LSE /
+  finite visible-row LSE are observed (`empty-edge-probe.log`).
+
+Reproduction from the source snapshot:
+
+```bash
+env -u CUDA_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES \
+  HIP_VISIBLE_DEVICES= VLLM_PLUGINS=__disabled__ PYTHONPATH=$PWD \
+  python -m pytest tests/runtime_patch/test_flash_attention_and_pp.py \
+    tests/runtime_patch/test_flash_attention_e4m3_dtype.py \
+    tests/patch/test_hcu_ci_selector.py -q
+
+VLLM_PLUGINS=hcu HIP_VISIBLE_DEVICES=1 PYTHONPATH=$PWD \
+  python -m pytest tests/kernels/test_flash_pa_contiguous.py -q
+```
+
+Scratch KV storage is O(one maximum context), not O(allocated cache) or
+O(batch times maximum context). It introduces per-context gather/dequantize
+and native launches; no throughput improvement is claimed. Multi-rank DCP
+collectives, arbitrary per-head scales and maximum-length stress remain
+outside this qualification. The former head's remote HCU CI run 46154746896
+failed on the four CPU device-query cases; the local passing suites do not
+by themselves establish a passing complete remote CI run for the new head.
+
+### Original-config service rerun
+
+Both backend files were overlaid into the installed wheel after backing up
+`1bd80fed`. The final revision again completes full Qwen3.6-27B loading and
+Graph capture with the original TP1/HND/E4M3/MTP3/prefix/mamba configuration,
+16384 batched tokens and 64 sequences. The local model path is
+`/llm-models/qwen3.6/Qwen3.6-27B`; this run binds `127.0.0.1:18555`.
+All **15 HTTP chat checks pass**: arithmetic, long decode, repeated long
+prefixes, eight concurrent requests, reasoning and automatic tool parsing.
+Final smoke counters are 741 draft tokens, 669 accepted tokens and 23040
+prefix-cache hits; these are not benchmark results or multi-rank DCP tests.
+
+Validated installed file SHA256 (identical to the source snapshot):
+
+- `fa_utils.py`: `168f5e13fcc8dc634aac8bf507771417cfaa74a677446e15b468b59a76737fe1`
+- `flash_attn.py`: `37c6907e67485062c8d833cbfe8e92763836464872a23d2953867649ddb1cae4`
+
+The owned server group was stopped after validation and HCU1 returned to 0%
+VRAM. The raw log retains the output handler's `EngineDeadError` emitted
+*during intentional SIGTERM teardown*, after all HTTP checks completed;
+there is no such error during startup or request validation. No unrelated
+service or process was stopped. Patched installed files and their backups
+remain in the requested container for further verification.

@@ -454,6 +454,116 @@ def _run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
     return native_output
 
 
+def _run_gathered_paged_attention_with_lse(
+    vendor: Callable[..., Any], arguments: dict[str, Any],
+) -> Any:
+    """Gather one active context at a time for the native B16 varlen LSE ABI.
+
+    The cache stays quantized and strided. Scratch is bounded by one context,
+    not by the allocated cache or batch size. Offsets/lengths remain on device
+    so graph replay can change queries, sequence lengths and physical pages.
+    """
+    if (
+        arguments.get("dropout_p", 0.0) != 0.0
+        or arguments.get("return_attn_probs", False)
+        or arguments.get("q_v") is not None
+        or arguments.get("cp_world_size", 1) != 1
+    ):
+        raise NotImplementedError("HCU gathered PA supports inference LSE only")
+    query, key, value = (arguments[name] for name in ("q", "k", "v"))
+    if arguments.get("layout", "bshd") == "bhsd":
+        key, value = key.transpose(1, 2), value.transpose(1, 2)
+    quantized = key.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    scales = {}
+    for name in ("q_descale", "k_descale", "v_descale"):
+        scale = arguments.get(name)
+        if scale is not None and scale.numel() != 1:
+            raise NotImplementedError("HCU gathered PA requires scalar descales")
+        scales[name] = scale
+    if query.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        query = query.float()
+        if scales["q_descale"] is not None:
+            query = query * scales["q_descale"]
+        query = query.to(torch.bfloat16)
+    output = arguments.get("out")
+    if output is None:
+        output = torch.empty_like(query, memory_format=torch.contiguous_format)
+    cuq = arguments["cu_seqlens_q"]
+    max_k = arguments["max_seqlen_k"]
+    # Native varlen V tiles may read masked lanes up to the next 256-token
+    # boundary. Initialize them (including the changed-length replay tail).
+    padded_k = (max_k + 255) // 256 * 256
+    page_size = key.shape[1]
+    pages = min(arguments["block_table"].shape[1], (max_k + page_size - 1) // page_size)
+    positions = torch.arange(query.shape[0], device=query.device)
+    kv_positions = torch.arange(padded_k, device=query.device)
+    page_positions = torch.arange(pages, device=query.device)
+    lse = torch.empty((query.shape[1], query.shape[0]),
+                      dtype=torch.float32, device=query.device)
+    auxiliary = ()
+    capacity = min(query.shape[0], arguments["max_seqlen_q"])
+    compact_positions = torch.arange(capacity, device=query.device)
+    for sequence in range(cuq.shape[0] - 1):
+        length = arguments["seqused_k"][sequence]
+        # Unused table entries need not contain valid page IDs.
+        table = arguments["block_table"][sequence, :pages]
+        table = torch.where(page_positions * page_size < length, table, 0).long()
+        gathered = []
+        for cache, name in ((key, "k_descale"), (value, "v_descale")):
+            # Preserve FP8 encodings: do not ask a mixed-dtype native gather
+            # to convert them. Index only active context pages, never all KV.
+            data = cache.view(torch.uint8).index_select(0, table).view(cache.dtype)
+            data = data.flatten(0, 1)[:max_k]
+            if quantized:
+                data = data.float()
+                if scales[name] is not None:
+                    data = data * scales[name]
+            dense = torch.zeros((padded_k, *cache.shape[2:]),
+                                dtype=query.dtype, device=query.device)
+            dense[:data.shape[0]].copy_(data)
+            dense.masked_fill_((kv_positions >= length)[:, None, None], 0)
+            gathered.append(dense)
+        indices = (compact_positions + cuq[sequence]).clamp(
+            max=query.shape[0] - 1)
+        compact_q = query.index_select(0, indices)
+        native_out = torch.empty_like(compact_q)
+        cu_k = torch.zeros(2, dtype=cuq.dtype, device=cuq.device)
+        cu_k[1:2].copy_(length.reshape(1))
+        native = dict(arguments, q=compact_q, k=gathered[0], v=gathered[1],
+                      out=native_out, layout="bshd",
+                      cu_seqlens_q=(cuq[sequence:sequence + 2] - cuq[sequence]).contiguous(),
+                      cu_seqlens_k=cu_k, return_attn_probs=True,
+                      q_descale=None, k_descale=None, v_descale=None)
+        for name in ("block_table", "seqused_k", "return_softmax_lse", "scheduler_metadata"):
+            native.pop(name, None)
+        slopes = native.get("alibi_slopes")
+        if slopes is not None and slopes.ndim == 2:
+            native["alibi_slopes"] = slopes[sequence:sequence + 1]
+        result = vendor(**native)
+        if not isinstance(result, tuple) or len(result) < 2:
+            raise RuntimeError("HCU gathered varlen did not return the requested LSE")
+        produced, native_lse = result[:2]
+        if arguments.get("s_aux") is None:
+            # Native varlen uses +inf for fully masked rows. A DCP/cascade
+            # merge needs log(0)=-inf, so an empty shard contributes no mass.
+            empty = (length == 0).expand(capacity)
+            if arguments.get("causal", False):
+                qlength = cuq[sequence + 1] - cuq[sequence]
+                empty = empty | (compact_positions < qlength - length)
+            produced = produced.masked_fill(empty[:, None, None], 0)
+            native_lse = native_lse.masked_fill(empty[None, :], float("-inf"))
+        belongs = (positions >= cuq[sequence]) & (positions < cuq[sequence + 1])
+        relative = (positions - cuq[sequence]).clamp(0, capacity - 1)
+        torch.where(belongs[:, None, None], produced.index_select(0, relative),
+                    output, out=output)
+        torch.where(belongs[None, :], native_lse.index_select(1, relative), lse, out=lse)
+        auxiliary = result[2:]
+        if any(isinstance(tail, torch.Tensor) and tail.numel() for tail in auxiliary):
+            raise NotImplementedError("HCU gathered PA requires empty probability output")
+        del native, gathered, data, dense
+    return output, lse, *auxiliary
+
+
 def requires_e4m3_stride_aware_paged_attention(
     kv_cache_dtype: str | torch.dtype, head_size: int, num_kv_heads: int,
 ) -> bool:
@@ -479,6 +589,18 @@ def run_paged_attention(
             key_cache.dtype, key_cache.shape[-1], kv_heads,
         ):
             return _run_stride_aware_paged_attention(kwargs)
+    if kwargs.get("return_softmax_lse", False) and kwargs.get("block_table") is not None:
+        # Check physical spans before the short-query heuristic. A cascade
+        # shared prefix can have max_q >= 16 even though its suffix/DCP calls
+        # are decode-shaped; both must keep 64-bit addressing and correct LSE.
+        caches = (kwargs.get("k"), kwargs.get("v"))
+        if all(isinstance(cache, torch.Tensor) and cache.ndim == 4 for cache in caches):
+            if any(
+                (1 + sum((size - 1) * stride for size, stride in zip(cache.shape, cache.stride())))
+                * cache.element_size() > torch.iinfo(torch.int32).max
+                for cache in caches
+            ):
+                return _run_gathered_paged_attention_with_lse(vendor, kwargs)
     # Match the vendor's 64-token direct-PA admission, including uniform MTP.
     if not _uses_direct_paged_attention(kwargs):
         return vendor(**kwargs)
@@ -493,7 +615,10 @@ def run_paged_attention(
     ) > torch.iinfo(torch.int32).max:
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
-        # full cache. Core uses stride-aware 64-bit cache addressing instead.
+        # full cache. LSE consumers need the bounded B16 varlen composition;
+        # Core's stride-aware 64-bit kernel only returns attention output.
+        if kwargs.get("return_softmax_lse", False):
+            return _run_gathered_paged_attention_with_lse(vendor, kwargs)
         return _run_stride_aware_paged_attention(kwargs)
     arguments.update(k=key, v=value)
 
