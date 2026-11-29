@@ -81,6 +81,7 @@ def _hcu_device() -> torch.device:
     return torch.device("cuda", 0)
 
 
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
 @pytest.mark.parametrize(
     ("query_len", "causal"),
     [(8, True), (7, False)],
@@ -89,13 +90,13 @@ def _hcu_device() -> torch.device:
 def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
     query_len: int,
     causal: bool,
+    layout: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep the Qwen3 DSpark vendor paged-KV kernel graph-safe."""
-    from flash_attn import flash_attn_varlen_func as vendor_varlen
+    """Check DSpark's causal/noncausal semantics independently of vendor PA."""
     from vllm_hcu.v1.attention.backends import fa_utils
 
-    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: layout)
     hcu_varlen = fa_utils.flash_attn_varlen_func
 
     device = _hcu_device()
@@ -106,12 +107,10 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         device=device,
         dtype=torch.bfloat16,
     )
-    kv = torch.randn(
-        (4, 2, 64, kv_heads, head_dim),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    k, v = kv.unbind(1)
+    shape = (64, kv_heads, head_dim) if layout == "NHD" else (kv_heads, 64, head_dim)
+    kv = torch.randn((4, 2, *shape), device=device, dtype=torch.bfloat16)
+    logical = kv if layout == "NHD" else kv.transpose(2, 3)
+    k, v = logical.unbind(1)
     cu_seqlens_q = torch.arange(
         0,
         (batch_size + 1) * query_len,
@@ -119,19 +118,13 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         device=device,
         dtype=torch.int32,
     )
-    seqused_k = torch.tensor(
-        [query_len, 128], device=device, dtype=torch.int32
-    )
-    block_table = torch.tensor(
-        [[0, 1], [2, 3]], device=device, dtype=torch.int32
-    )
+    seqused_k = torch.tensor([query_len, 128], device=device, dtype=torch.int32)
+    block_table = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int32)
     scalar_descales = tuple(
         torch.tensor(1.0, device=device, dtype=torch.float32)
         for _ in range(3)
     )
-    descales = tuple(
-        scale.expand(batch_size, kv_heads) for scale in scalar_descales
-    )
+    descales = tuple(scale.expand(batch_size, kv_heads) for scale in scalar_descales)
     common = {
         "q": q,
         "k": k,
@@ -148,46 +141,48 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         "k_descale": descales[1],
         "v_descale": descales[2],
     }
-    # The native paged ABI requires scalar FP32 scales. Keep expanded views
-    # on the HCU path to exercise its broadcast-to-scalar adapter, including
-    # graph capture and replay, against the same backing values.
-    reference_kwargs = {
-        **common,
-        # The vendor's direct PA ABI requires dense K/V. Keep the original
-        # interleaved views on the plugin path to exercise its stride adapter.
-        "k": k.contiguous(),
-        "v": v.contiguous(),
-        "q_descale": scalar_descales[0],
-        "k_descale": scalar_descales[1],
-        "v_descale": scalar_descales[2],
-    }
-    reference_out = torch.empty_like(q)
-    actual_out = torch.empty_like(q)
 
-    reference = vendor_varlen(
-        out=reference_out, layout="bshd", **reference_kwargs
-    ).clone()
-    actual = hcu_varlen(out=actual_out, **common).clone()
-    torch.cuda.synchronize(device)
-    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
+    def reference() -> torch.Tensor:
+        # Native direct PA on this runtime ignores causal=False. Comparing
+        # against it would reject the correct noncausal strided-prefix path.
+        # Gather logical pages and apply GQA/masking explicitly in FP32.
+        outputs = []
+        for batch in range(batch_size):
+            length = int(seqused_k[batch])
+            pages = block_table[batch, : (length + 63) // 64].long()
+            key = k.index_select(0, pages).flatten(0, 1)[:length].float()
+            value = v.index_select(0, pages).flatten(0, 1)[:length].float()
+            key = key.repeat_interleave(q_heads // kv_heads, dim=1)
+            value = value.repeat_interleave(q_heads // kv_heads, dim=1)
+            query = q[batch * query_len : (batch + 1) * query_len].float()
+            scores = torch.einsum("qhd,khd->hqk", query, key) * head_dim**-0.5
+            if causal:
+                positions = torch.arange(length, device=device)[None, :]
+                end = length - query_len + torch.arange(query_len, device=device)[:, None]
+                scores.masked_fill_((positions > end)[None], float("-inf"))
+            outputs.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), value))
+        return torch.cat(outputs)
 
-    hcu_varlen(out=actual_out, **common)
+    backing = torch.full((*q.shape[:-1], head_dim * 2), -7, device=device, dtype=q.dtype)
+    actual_out = backing[..., ::2]
+    assert hcu_varlen(out=actual_out, **common) is actual_out
+    torch.testing.assert_close(actual_out.float(), reference(), rtol=1e-2, atol=1e-2)
+    for _ in range(3):
+        hcu_varlen(out=actual_out, **common)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         hcu_varlen(out=actual_out, **common)
 
     q.neg_()
+    v.add_(0.125)
+    block_table.copy_(block_table.flip(1))
+    seqused_k[0] = query_len + 3
     actual_out.fill_(float("nan"))
     graph.replay()
-    replay_reference = vendor_varlen(
-        out=reference_out, layout="bshd", **reference_kwargs
-    ).clone()
     torch.cuda.synchronize(device)
-
     assert not torch.isnan(actual_out).any().item()
-    torch.testing.assert_close(
-        actual_out, replay_reference, rtol=1e-2, atol=1e-2
-    )
+    torch.testing.assert_close(actual_out.float(), reference(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(backing[..., 1::2], torch.full_like(actual_out, -7))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

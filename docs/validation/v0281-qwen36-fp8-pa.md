@@ -275,3 +275,14 @@ VRAM. The raw log retains the output handler's `EngineDeadError` emitted
 there is no such error during startup or request validation. No unrelated
 service or process was stopped. Patched installed files and their backups
 remain in the requested container for further verification.
+
+## Subsequent accuracy CI result
+
+The complete `0de15e56` accuracy jobs subsequently failed: gfx938 reports
+the DSpark noncausal vendor-reference discrepancy and two native masked
+FP8 DeepGEMM numerical failures; gfx936 reports the DSpark discrepancy.
+All 66 PR553 PA regressions pass on gfx938. A same-environment run of the
+original target base reproduces all three failures. See
+`v0281-ci-dspark-deepgemm.md` for the corrected independent DSpark oracle,
+strict replay validation and the still-unresolved native DeepGEMM failures.
+This does not claim a green complete CI.
