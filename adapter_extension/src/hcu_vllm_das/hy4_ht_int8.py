@@ -24,12 +24,37 @@ def _requested():
     return custom_ops_enabled() and _flag('HCU_VLLM_HY4_HT_INT8_DISPATCH', default=False)
 
 
+def _text_target_supported(cfg):
+    model = cfg.model_config
+    if not model.is_multimodal_model:
+        return is_hy4(model.hf_config)
+    # Standard VL retains its multimodal config even when both modalities are
+    # disabled. Admit only that sealed text producer; no image/video transport
+    # or independent draft is qualified by the legacy per-token wire policy.
+    from .models.hy4_standard.pd_policy import (
+        DIRECT_MOONCAKE_MODULE, is_standard_vl_target,
+    )
+    mm = getattr(model, 'multimodal_config', None)
+    transfer = getattr(cfg, 'kv_transfer_config', None)
+    return (
+        is_standard_vl_target(model.hf_config)
+        and mm is not None
+        and all(mm.get_limit_per_prompt(kind) == 0 for kind in ('image', 'video'))
+        and transfer is not None
+        and transfer.kv_connector == 'MooncakeConnector'
+        and transfer.kv_connector_module_path == DIRECT_MOONCAKE_MODULE
+        and transfer.kv_role == 'kv_producer'
+        and getattr(getattr(cfg, 'speculative_config', None), 'method', None) == 'dfly'
+        and cfg.attention_config.hisparse_config is None
+    )
+
+
 def _supported(cfg, moe, prepare):
     if cfg is None:
         return False
     model, p = cfg.model_config, cfg.parallel_config
     actual = moe.moe_parallel_config
-    return (is_hy4(model.hf_config) and not model.is_multimodal_model
+    return (_text_target_supported(cfg)
         and model.dtype == torch.bfloat16 and model.enforce_eager
         and cfg.use_v2_model_runner and cfg.compilation_config.mode == 0
         and not cfg.scheduler_config.async_scheduling

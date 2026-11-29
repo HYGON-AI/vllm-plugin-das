@@ -155,7 +155,12 @@ def validate_config(cfg) -> bool:
     # EP width is the flattened TP/PCP width; reject an unusable redundancy here
     # rather than at the first proposal, which would kill one rank mid-run.
     ep_size = p.prefill_context_parallel_size * p.tensor_parallel_size
-    physical = cfg.model_config.hf_config.n_routed_experts + options.num_redundant_experts
+    hf = cfg.model_config.hf_config
+    if is_hy4_static(cfg):
+        from .hy4_static_scope import text_config
+
+        hf = text_config(cfg)
+    physical = hf.n_routed_experts + options.num_redundant_experts
     if physical % ep_size:
         errors.append(
             f'num_redundant_experts={options.num_redundant_experts} gives '

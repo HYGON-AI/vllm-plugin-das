@@ -109,8 +109,28 @@ class HYV4PCPProducerRunner(_ProducerRunner, GPUModelRunner):
     """Stock profiling when the master/profile gate is disabled."""
 
 
+def producer_profile_tokens(config):
+    """Bound local prefill rows; the sealed producer never schedules decode.
+
+    Each request contributes at most two rounded zigzag segments per rank.
+    Keep the scheduler and persistent attention capacities unchanged.
+    """
+    scheduler = config.scheduler_config
+    budget, requests = scheduler.max_num_batched_tokens, scheduler.max_num_seqs
+    width = config.parallel_config.prefill_context_parallel_size
+    if (type(width) is not int or width != 16
+            or any(type(n) is not int or n <= 0 for n in (budget, requests))):
+        raise ValueError("Producer profile requires PCP16 and positive integer limits")
+    return min(budget, (budget + width - 1) // width + 2 * min(requests, budget))
+
+
 class HYV4PCPProducerProfileRunner(_ProducerRunner, _PROFILE_BASE):
-    """Retain Adapter's local profile bound only when explicitly enabled."""
+    """Profile the owned prefill-only role under the existing profile gate."""
+
+    def _dummy_run(self, num_tokens, *args, **kwargs):
+        if kwargs.get("is_profile", False):
+            num_tokens = min(num_tokens, producer_profile_tokens(self.vllm_config))
+        return super()._dummy_run(num_tokens, *args, **kwargs)
 
 
 def matches(config):

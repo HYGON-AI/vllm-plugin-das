@@ -1,0 +1,53 @@
+"""Calibration publishes measured logical counts separately from estimated balance."""
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from hcu_vllm_das import static_eplb_record as record
+
+
+def test_load_summary_keeps_per_layer_skew_when_rank_totals_look_balanced():
+    load = torch.tensor([[10, 0, 0, 0], [0, 0, 6, 6]], dtype=torch.int32)
+    rows = ((0, 1, 2, 0, 3, 1), (0, 2, 3, 1, 2, 3))
+    summary = record.summarize_load(load, rows, num_ranks=2)
+    assert summary['logical_expert_load'] == [[10, 0, 0, 0], [0, 0, 6, 6]]
+    assert summary['identity_rank_load'] == [[10., 0.], [0., 12.]]
+    assert summary['proposed_rank_load_estimate'] == [[5., 5.], [6., 6.]]
+    assert summary['identity_max_over_mean_by_layer'] == [2., 2.]
+    assert summary['proposed_max_over_mean_estimate_by_layer'] == [1., 1.]
+    assert summary['proposed_load_is_measured'] is False
+    assert torch.equal(load, torch.tensor([[10, 0, 0, 0], [0, 0, 6, 6]], dtype=torch.int32))
+
+
+def test_empty_layer_has_finite_balance_summary():
+    summary = record.summarize_load(torch.zeros(1, 4), ((0, 1, 2, 3),), num_ranks=2)
+    assert summary['identity_max_over_mean_by_layer'] == [0.]
+    assert summary['proposed_max_over_mean_estimate_by_layer'] == [0.]
+    json.dumps(summary, allow_nan=False)
+
+
+def test_standard_calibration_flush_writes_observed_load_sidecar(tmp_path, monkeypatch):
+    from vllm import distributed
+
+    output = tmp_path/'map.json'
+    cfg = NS(model_config=NS(model='/models/current', hf_config=NS(
+        model_type='hy_v4', hy4_standard_vl=True)))
+    opts = NS(expert_map_record_path=str(output), num_redundant_experts=2,
+              record_step_interval=1)
+    session = record.RecordSession(model=object(), cfg=cfg, options=opts,
+        load=torch.tensor([[10, 0, 0, 0]], dtype=torch.int32),
+        unpadded=[torch.tensor(0)], num_logical=4, num_groups=1,
+        model_key='HYV4ForCausalLM')
+    group = NS(device_group=NS(rank=lambda: 0, size=lambda: 2))
+    monkeypatch.setattr(distributed, 'get_ep_group', lambda: group)
+    monkeypatch.setattr(distributed, 'get_node_count', lambda: 1)
+    monkeypatch.setattr(record, 'propose_rows', lambda *a, **kw: ((0, 1, 2, 0, 3, 1),))
+    session.step()
+    assert session.writes == 1
+    data = json.loads((tmp_path/'map.json.load.json').read_text())
+    assert data['map_sha256'] == session.last_sha256
+    assert data['steps'] == 1
+    assert data['logical_expert_load'] == [[10, 0, 0, 0]]
+    assert data['proposed_load_is_measured'] is False

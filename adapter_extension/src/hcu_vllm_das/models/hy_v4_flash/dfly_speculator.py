@@ -167,6 +167,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
         self._hy4_pd_role = None
+        from ..hy4_standard.decode_graph import enabled as standard_decode_graph
+        self._allows_graph_target = standard_decode_graph(vllm_config)
         if vllm_config.kv_transfer_config is not None and not hisparse:
             from ..hy4_standard.pd_policy import classify_standard_hy4_role
             self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
@@ -726,7 +728,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         from .dfly_topology import validate_rank_local_dfly_step
         validate_rank_local_dfly_step(
             self.dp_size, self.dp_rank, dp_sync_state,
-            local_reqs=input_batch.num_reqs, dummy_run=dummy_run)
+            local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+            allow_graph_target=getattr(self, "_allows_graph_target", False))
         query_width = self.num_query_per_req
         count = batch * query_width
         if batch > self.max_num_reqs or count > self.max_num_tokens:

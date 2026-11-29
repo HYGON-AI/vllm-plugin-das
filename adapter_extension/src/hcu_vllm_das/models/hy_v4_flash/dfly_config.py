@@ -173,14 +173,16 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if target.dtype != torch.bfloat16:
             raise ValueError("DFly requires bfloat16 compute")
         if family == "hy_v4":
-            if not target.enforce_eager:
+            from ..hy4_standard.decode_graph import requested
+            decode_graph = requested(target, parallel)
+            if not target.enforce_eager and not (decode_graph and self.enforce_eager is True):
                 raise ValueError("Standard HY4 DFly on stock Core requires explicit eager execution")
             from ..hy4_standard.pd_policy import is_standard_vl_target
             from .dfly_topology import validate_standard_dfly_parallel
             producer = (is_standard_vl_target(target.hf_config)
                         and parallel.prefill_context_parallel_size == 16)
             validate_standard_dfly_parallel(parallel, enforce_eager=target.enforce_eager,
-                allow_pcp_producer=producer)
+                allow_pcp_producer=producer, allow_decode_graph=decode_graph)
         else:
             for name in ("data_parallel_size", "pipeline_parallel_size",
                          "prefill_context_parallel_size", "decode_context_parallel_size"):

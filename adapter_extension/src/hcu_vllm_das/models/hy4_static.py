@@ -14,6 +14,7 @@ from vllm.models.hy_v4.nvidia import model as nvidia, moe, mtp, attention
 from .. import static_eplb_runtime as runtime
 from ..hy4_constructor import bind_constructor
 from ..hy4_static_plan import load_hy4_plan
+from ..hy4_static_scope import text_config, is_standard
 from ..hy4_prefill_workspace import make_attention
 from ..hy4_indexer_workspace import make_indexer
 from .. import hy4_ihc_launch as ihc_launch
@@ -83,8 +84,17 @@ class HcuHY4StaticLaunchBackbone(HcuHY4StaticBackbone):
 
 
 def make_static_backbone(*, vllm_config, prefix=''):
+    if getattr(vllm_config.speculative_config, 'method', None) == 'dfly':
+        from .hy_v4_flash.dfly_compat import validate_dfly_runtime
+
+        validate_dfly_runtime(vllm_config)
     hy4_dp_metadata.prepare(vllm_config)
-    cls = HcuHY4StaticLaunchBackbone if ihc_launch.selected(vllm_config) else HcuHY4StaticBackbone
+    if is_standard(vllm_config):
+        from .hy4_standard.static import HYV4StandardStaticModel
+
+        cls = HYV4StandardStaticModel
+    else:
+        cls = HcuHY4StaticLaunchBackbone if ihc_launch.selected(vllm_config) else HcuHY4StaticBackbone
     return fused_routing.attach(
         dense_fusion.attach(ihc_launch.attach_vendor(
             cls(vllm_config=vllm_config, prefix=prefix), vllm_config), vllm_config), vllm_config)
@@ -118,7 +128,7 @@ def _preflight(cfg, *, draft):
     from ..hy4_pcp_mtp import prepare
     prepare(cfg)
     options = runtime.read_options(cfg)
-    hf = cfg.model_config.hf_config
+    hf = text_config(cfg)
     if draft:
         layers = getattr(hf, 'num_nextn_predict_layers', 0)
         if type(layers) is not int or layers < 1:
@@ -130,6 +140,8 @@ def _preflight(cfg, *, draft):
             raise ValueError('HY4 static MLP layer list must cover the backbone')
         layers = sum(kind != 'dense' for kind in kinds)
         key = 'HYV4ForCausalLM'
+    if options.recording:
+        return None
     return load_hy4_plan(options.expert_map_path, model_key=key,
         expected_model_name=cfg.model_config.model,
         expected_shape=(layers, hf.n_routed_experts + options.num_redundant_experts),
@@ -150,7 +162,7 @@ def _publish_protocol(model, layers, cfg):
     model.num_local_physical_experts = layers[0].n_local_physical_experts
     model.num_routed_experts = layers[0].n_routed_experts
     model.num_redundant_experts = layers[0].n_redundant_experts
-    model.num_shared_experts = cfg.model_config.hf_config.n_shared_experts
+    model.num_shared_experts = text_config(cfg).n_shared_experts
 
 
 class _StaticProtocol:
@@ -165,6 +177,10 @@ class _StaticProtocol:
     def _bind_static(self, *, bind_weight_loaders=True):
         plan = runtime.bind_placement(self, self._hcu_static_cfg,
                                      bind_weight_loaders=bind_weight_loaders)
+        if plan is None and self._hcu_static_expected_plan is None:
+            return None
+        if plan is None or self._hcu_static_expected_plan is None:
+            raise ValueError('HY4 static placement mode changed during model startup')
         if plan.source_sha256 != self._hcu_static_expected_plan.source_sha256:
             raise ValueError('HY4 static placement file changed during model startup')
         return plan
@@ -181,12 +197,18 @@ class HcuHY4StaticForCausalLM(_StaticProtocol, native.HYV4ForCausalLM):
 
     def load_weights(self, weights):
         self._bind_static()
+        if is_standard(self._hcu_static_cfg):
+            from .hy4_standard.weight_utils import filter_target_weights
+
+            weights = filter_target_weights(weights)
         return super().load_weights(weights)
 
     def process_weights_after_loading(self):
         super().process_weights_after_loading()
         self._bind_static(bind_weight_loaders=False)
         runtime.install_routing(self, self._hcu_static_cfg)
+        if is_standard(self._hcu_static_cfg):
+            self.model._hcu_static_eplb_session = runtime.record_session(self)
 
 
 class HcuHY4StaticMTP(_StaticProtocol, HcuHY4CTMTP):

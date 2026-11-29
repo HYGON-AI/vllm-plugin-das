@@ -178,6 +178,34 @@ def test_adjacent_native_chunks_merge_only_within_one_real_request():
     assert_equivalent(old, new)
 
 
+def test_85k_trace_derived_segments_keep_all_causal_widths(monkeypatch):
+    from vllm import envs
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
+    )
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', 128)
+    b, c, old = case((7, 7, 9, 9), (79227, 85000, 79227, 85000), (187, 163, 187, 163))
+    b.max_prefill_buffer_size = 262144
+    specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu),
+        b.max_prefill_buffer_size, 128*1024**2)
+    old.prefill.chunks = [build_prefill_chunk_metadata(
+        req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
+        c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
+        1, query_slice=query) for req, query in specs]
+    new = apply(b, c, old)
+    assert len(old.prefill.chunks) == 4 and len(new.prefill.chunks) == 2
+    assert sum(x.total_seq_lens for x in old.prefill.chunks) == 328454
+    assert sum(x.total_seq_lens for x in new.prefill.chunks) == 170000
+    widths = lambda meta: torch.cat([x.cu_seqlen_ke-x.cu_seqlen_ks for x in meta.prefill.chunks])
+    assert torch.equal(widths(old), widths(new))
+    for token in (0, 186, 187, 349, 350, 536, 537, 699):
+        before = next(x for x in old.prefill.chunks if x.token_start <= token < x.token_end)
+        after = next(x for x in new.prefill.chunks if x.token_start <= token < x.token_end)
+        assert torch.equal(visible_pages(before, token-before.token_start),
+                           visible_pages(after, token-after.token_start))
+
+
 @pytest.mark.parametrize('partial_fit', [False, True])
 def test_three_adjacent_segments_respect_greedy_budget(partial_fit, monkeypatch):
     from vllm import envs

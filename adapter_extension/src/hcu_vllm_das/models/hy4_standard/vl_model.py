@@ -42,13 +42,13 @@ from .vl_cudagraph import HYV4VLEncoderCudaGraphMixin
 
 
 def validate_vl_runtime(vllm_config):
-    """Admit only the owned eager TP path before constructing either tower."""
+    """Validate the owned target execution policy before constructing either tower."""
     from vllm.model_executor.models import ModelRegistry
 
-    from .model import require_eager
+    from .model import require_execution_mode
     from .pd_runtime import runtime_role
 
-    require_eager(vllm_config)
+    require_execution_mode(vllm_config)
     parallel = vllm_config.parallel_config
     role = runtime_role(vllm_config)
     if (
@@ -65,10 +65,19 @@ def validate_vl_runtime(vllm_config):
     if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
         raise ValueError("Standard HY4 VL does not admit HiSparse")
     entry = ModelRegistry.models.get("HYV4ForCausalLM")
-    if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != (
+    expected = (
         "hcu_vllm_das.models.hy4_ct",
         "HcuHY4CTForCausalLM",
-    ):
+    )
+    from ... import static_eplb_runtime
+
+    if static_eplb_runtime.enabled(vllm_config):
+        static_eplb_runtime.validate_config(vllm_config)
+        expected = (
+            "hcu_vllm_das.models.hy4_static",
+            "HcuHY4StaticForCausalLM",
+        )
+    if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != expected:
         raise ValueError("Standard HY4 VL requires the owned HY4 CT model factory")
     return role
 
@@ -281,6 +290,14 @@ class HYV4VLForConditionalGeneration(
             connector="visual.perceive",
             tower_model=["visual.embeddings", "visual.layers"],
         )
+
+    def process_weights_after_loading(self) -> None:
+        # Core invokes a model-level post-load hook only on this root wrapper.
+        # Static routing must be published after all inner expert packing.
+        from ..hy4_static import HcuHY4StaticForCausalLM
+
+        if isinstance(self.language_model, HcuHY4StaticForCausalLM):
+            self.language_model.process_weights_after_loading()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(

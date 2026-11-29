@@ -197,6 +197,7 @@ def validate_dfly_runtime(vllm_config) -> None:
     target = vllm_config.speculative_config.target_model_config
     if target.hf_text_config.model_type == "hy_v4":
         from ..hy4_standard.pd_policy import is_standard_vl_target
+        from ..hy4_standard.decode_graph import requested
         from .dfly_topology import validate_standard_dfly_runtime_parallel
         producer = (is_standard_vl_target(target.hf_config)
                     and vllm_config.speculative_config.target_parallel_config.prefill_context_parallel_size == 16)
@@ -214,7 +215,9 @@ def validate_dfly_runtime(vllm_config) -> None:
         # owner rather than treating the dense draft as an expert participant.
         validate_standard_dfly_runtime_parallel(
             p, vllm_config.speculative_config.target_parallel_config,
-            enforce_eager=target.enforce_eager, allow_pcp_producer=producer)
+            enforce_eager=target.enforce_eager, allow_pcp_producer=producer,
+            allow_decode_graph=(requested(target, vllm_config.speculative_config.target_parallel_config)
+                                and vllm_config.speculative_config.enforce_eager is True))
     elif any(getattr(p, field, 1) != 1 for field in (
         "data_parallel_size", "pipeline_parallel_size",
         "prefill_context_parallel_size", "decode_context_parallel_size")):

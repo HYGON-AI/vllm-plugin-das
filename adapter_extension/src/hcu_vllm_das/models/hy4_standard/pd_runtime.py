@@ -24,6 +24,14 @@ def runtime_role(config):
     from ..hy_v4_flash.dfly_topology import validate_standard_hy4_parallel
 
     validate_standard_hy4_parallel(
-        parallel, enforce_eager=config.model_config.enforce_eager
+        parallel, enforce_eager=config.model_config.enforce_eager,
+        allow_decode_graph=_allows_graph(config),
     )
     return "decode"
+
+
+def _allows_graph(config):
+    if config.model_config.enforce_eager:
+        return False
+    from .decode_graph import enabled
+    return enabled(config)

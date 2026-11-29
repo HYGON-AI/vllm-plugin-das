@@ -33,7 +33,8 @@ def is_standard_dfly_pd(config):
     )
 
 
-def validate_standard_pd_parallel(parallel, *, kv_role, enforce_eager):
+def validate_standard_pd_parallel(parallel, *, kv_role, enforce_eager,
+                                  allow_decode_graph=False):
     producer = kv_role == "kv_producer"
     if kv_role not in ("kv_producer", "kv_consumer"):
         raise ValueError("Standard VL PD requires a producer or consumer role")
@@ -57,7 +58,9 @@ def validate_standard_pd_parallel(parallel, *, kv_role, enforce_eager):
         )
         or not getattr(parallel, "enable_expert_parallel", False)
         or getattr(parallel, "all2all_backend", None) not in backends
-        or not enforce_eager
+        or (not enforce_eager and (
+            not allow_decode_graph or producer
+            or parallel.all2all_backend != "deepep_low_latency"))
         or any(
             getattr(parallel, field, False)
             for field in ("enable_dbo", "enable_eplb", "enable_elastic_ep")
@@ -96,8 +99,16 @@ def classify_standard_hy4_role(config):
         config.parallel_config,
         kv_role=role,
         enforce_eager=getattr(config.model_config, "enforce_eager", False),
+        allow_decode_graph=_allows_decode_graph(config),
     )
     return "producer" if role == "kv_producer" else "decode"
+
+
+def _allows_decode_graph(config):
+    if getattr(config.model_config, "enforce_eager", False):
+        return False
+    from .decode_graph import enabled
+    return enabled(config)
 
 
 def requires_last_prompt_replay(config):
