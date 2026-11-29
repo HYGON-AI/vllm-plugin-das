@@ -27,6 +27,8 @@ def pack_glm53_hipc(raw, scale, pack):
             or scale.shape != (*raw.shape[:2], 1) or scale.device != raw.device):
         raise ValueError("GLM-5.3 HIPC requires its native packed INT4 and FP16 channel scales")
     experts, channels, width_half = raw.shape
+    if not all(raw.shape) or channels % 32:
+        raise ValueError("GLM-5.3 HIPC requires nonempty expert tiles with 32 aligned channels")
     # Only the nibble order changes. The raw checkpoint already stores signed
     # values, whereas CT's usual biased encoding also needs XOR 0x88.
     private = ((raw << 4) | (raw >> 4)).view(torch.int8).contiguous()
@@ -43,7 +45,7 @@ def pack_glm53_hipc(raw, scale, pack):
 
 def reuse_glm53_hipc(weight, scale):
     if (weight.dtype != torch.uint8 or weight.ndim != 3 or not weight.is_contiguous()
-            or weight.shape[1] % 32 or scale.dtype != torch.float32
+            or not all(weight.shape) or weight.shape[1] % 32 or scale.dtype != torch.float32
             or scale.shape != (*weight.shape[:2], 1) or scale.device != weight.device
             or not scale.is_contiguous()
             or scale.untyped_storage().nbytes() - scale.storage_offset() * scale.element_size()
@@ -93,7 +95,13 @@ class Glm53PackedW4A8Experts(FusedMoEMethodBase):
                 self.moe, descriptor, routing, allow_new_interface=True,
             )
             pack_mode = os.environ.get("GLM53_DP8_PACKED_AG", "0")
+            if pack_mode not in ("0", "1", "2"):
+                raise ValueError("GLM53_DP8_PACKED_AG must be 0, 1 or 2")
             if pack_mode != "0":
+                # LoRA request state can differ by rank. Select the collective
+                # from process-wide configuration before any rank dispatches.
+                if get_current_vllm_config().lora_config is not None:
+                    raise ValueError("GLM-5.3 packed all-gather does not support LoRA")
                 from .glm53_packed_ag import (
                     Glm53PackedAgPrepare,
                     MoEPrepareAndFinalizeNaiveDPEPModular,

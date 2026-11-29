@@ -45,6 +45,8 @@ def skinny_logits(hidden, weight):
 
 
 def _bind_processor(processor):
+    if getattr(processor, "_hcu_glm53_skinny_head", False):
+        return
     original = processor._apply_head
 
     @wraps(original)
@@ -62,6 +64,7 @@ def _bind_processor(processor):
         return original(head, hidden_states, embedding_bias)
 
     processor._apply_head = apply_head
+    processor._hcu_glm53_skinny_head = True
 
 
 def bind_skinny_heads(context):

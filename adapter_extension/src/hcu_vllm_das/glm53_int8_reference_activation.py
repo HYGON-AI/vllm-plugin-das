@@ -7,6 +7,7 @@ from threading import RLock
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
 from .extension import _require_vllm_033_release_line
+from .glm53_preload_activation import CAPABILITY as PRELOAD_CAPABILITY
 
 CAPABILITY = "glm53-int8-reference"
 PACKED_CAPABILITY = "glm53-hipc-experts"
@@ -36,7 +37,7 @@ def _activate(context, capability):
     global _owner, _failure
     _require_vllm_033_release_line(context.vllm_version)
     choices = context.requested_capabilities & {CAPABILITY, PACKED_CAPABILITY}
-    if choices != {capability}:
+    if choices != {capability} or PRELOAD_CAPABILITY in context.requested_capabilities:
         raise RuntimeError("GLM-5.3 serving requires exactly one explicit expert provider")
     from hcu_adapter.bridges.vllm_model_load import register_post_model_load
     from vllm.model_executor.layers import quantization
@@ -56,6 +57,8 @@ def _activate(context, capability):
             raise ExtensionCommitError("GLM-5.3 INT8 reference publication previously failed")
         if _owner is not None:
             check_health()
+            if _owner[2] is not config:
+                raise RuntimeError("GLM-5.3 expert provider is already fixed for this process")
             return
         if METHOD in quantization.QUANTIZATION_METHODS:
             raise RuntimeError("foreign GLM-5.3 quantization registry owner")

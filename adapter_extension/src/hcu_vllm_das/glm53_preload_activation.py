@@ -40,6 +40,14 @@ def activate(context):
     if CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("GLM-5.3 preload requires explicit capability selection")
 
+    from .glm53_int8_reference_activation import (
+        CAPABILITY as REFERENCE_CAPABILITY,
+        PACKED_CAPABILITY,
+    )
+
+    if context.requested_capabilities & {REFERENCE_CAPABILITY, PACKED_CAPABILITY}:
+        raise RuntimeError("GLM-5.3 preload and serving expert providers require separate processes")
+
     from vllm.model_executor import model_loader
     from vllm.model_executor.layers import quantization
 

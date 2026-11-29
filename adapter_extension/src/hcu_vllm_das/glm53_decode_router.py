@@ -39,9 +39,10 @@ def glm53_router_logits(x, weight):
 
 
 def _bind_gate(gate):
+    if getattr(gate, "_hcu_glm53_decode_router", False):
+        return True
     weight = gate.weight
-    if (getattr(gate, "_hcu_glm53_decode_router", False)
-            or not gate.allow_cublas_router_gemm or gate.bias is not None
+    if (not gate.allow_cublas_router_gemm or gate.bias is not None
             or weight.device.type != "cuda" or weight.dtype != torch.bfloat16
             or weight.shape != (EXPERTS, HIDDEN) or not weight.is_contiguous()):
         return False

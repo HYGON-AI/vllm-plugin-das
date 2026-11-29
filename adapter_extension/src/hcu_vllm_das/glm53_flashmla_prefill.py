@@ -41,6 +41,9 @@ class Glm53FlashMLAPrefill(ROCMAiterMLASparseImpl):
     def _forward_mla(self, layer, q, cache, metadata):
         if not self._use_flashmla(q, cache, metadata):
             return super()._forward_mla(layer, q, cache, metadata)
+        compare = os.environ.get("GLM53_FLASHMLA_COMPARE") == "1"
+        if compare and torch.cuda.is_current_stream_capturing():
+            return super()._forward_mla(layer, q, cache, metadata)
         sink = self.sinks
         if sink is not None:
             sink = AiterMLAHelper.get_mla_padded_q(
@@ -51,9 +54,10 @@ class Glm53FlashMLAPrefill(ROCMAiterMLASparseImpl):
             metadata.paged_kv_indptr, metadata.topk_tokens, self.scale, sink,
         )
         result = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
-        if os.environ.get("GLM53_FLASHMLA_COMPARE") == "1":
+        if compare:
             reference, lse = super()._forward_mla(layer, q, cache, metadata)
-            if torch.distributed.get_rank() == 0 and not getattr(self, "_glm53_flashmla_compared", False):
+            if (not getattr(self, "_glm53_flashmla_compared", False)
+                    and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
                 delta = result.float() - reference.float()
                 nrmse = (delta.norm() / reference.float().norm().clamp_min(1e-12)).item()
                 print("GLM53 FlashMLA layer comparison", getattr(layer, "prefix", None),

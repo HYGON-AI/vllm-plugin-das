@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run the pinned vLLM preload CLI with general plugins in each spawned rank."""
+
+import os
+
+
+def _run_with_plugins(*args, **kwargs):
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    from vllm.model_executor.model_loader.weight_cache import daemon
+
+    if os.environ.get("GLM53_PRELOAD_PCP8") != "1":
+        return daemon._run_daemon(*args, **kwargs)
+
+    from dataclasses import replace
+
+    from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
+    from vllm.logger import init_logger
+
+    logger = init_logger(__name__)
+
+    class Glm53PCP8Producer(daemon.WeightCacheDaemon):
+        """Load EP shards on DP8 and publish them to the matching PCP8 GPUs."""
+
+        def get_model(self):
+            config = self.vllm_config
+            parallel = config.parallel_config
+            architectures = config.model_config.hf_config.architectures or ()
+            if (
+                "Glm5NextForConditionalGeneration" not in architectures
+                or self.tp_size != 1 or self.pp_size != 1 or self.dp_size != 8
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or not parallel.enable_expert_parallel
+                or parallel.enable_eplb
+                or self.global_rank != self.local_rank
+                or get_pcp_group().world_size != 1
+                or get_dp_group().world_size != 8
+                or get_dp_group().rank_in_group != self.global_rank
+                or get_ep_group().world_size != 8
+                or get_ep_group().rank_in_group != self.global_rank
+                or (self.cache_key.dp_size, self.cache_key.dp_rank) != (8, self.global_rank)
+            ):
+                raise RuntimeError("GLM-5.3 PCP8 preload requires colocated TP1/DP8/EP8")
+            # DP8 and PCP8 select the same expert shard on each local GPU.
+            # The stock IPC consumer connects by device UUID and fingerprints DP1.
+            model = super().get_model()
+            self.cache_key = replace(self.cache_key, dp_size=1, dp_rank=0)
+            logger.info(
+                "GLM53_PCP8_EXPORT role=%s gpu=%d ep_rank=%d key_dp=1:0",
+                self.role, self.local_rank, self.global_rank,
+            )
+            return model
+
+    original = daemon.WeightCacheDaemon
+    daemon.WeightCacheDaemon = Glm53PCP8Producer
+    try:
+        return daemon._run_daemon(*args, **kwargs)
+    finally:
+        daemon.WeightCacheDaemon = original
+
+
+def run_cli():
+    from importlib.metadata import version
+    from inspect import signature
+
+    from vllm.entrypoints.cli.main import main
+    from vllm.model_executor.model_loader.weight_cache import daemon
+
+    expected_version = "0.33.0+dtk2610.torch2130.2611101131.g7364da"
+    expected_parameters = (
+        "global_rank", "local_rank", "vllm_config", "distributed_init_method",
+        "socket_dir", "ready_queue", "is_draft", "dp_rank", "pp_rank", "seed_config",
+    )
+    native = daemon._run_daemon
+    if version("vllm") != expected_version or tuple(signature(native).parameters) != expected_parameters:
+        raise RuntimeError("Unverified vLLM preload daemon ABI")
+    # The official command resolves this callable when spawning ranks.
+    # Keep the import and plugin initialization in the child target so the
+    # fresh interpreter can first finish unpickling the process and config.
+    daemon._run_daemon = _run_with_plugins
+    try:
+        main()
+    finally:
+        daemon._run_daemon = native
+
+
+if __name__ == "__main__":
+    run_cli()

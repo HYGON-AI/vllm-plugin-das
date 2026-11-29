@@ -33,7 +33,9 @@ def test_glm53_decode_router_matches_native_in_graph(rows):
                            forward=original, allow_cublas_router_gemm=True,
                            _return=lambda logits: (logits, None))
     assert _bind_gate(gate)
-    assert not _bind_gate(gate)
+    bound_forward = gate.forward
+    assert _bind_gate(gate)
+    assert gate.forward is bound_forward
     for _ in range(2):
         gate.forward(x[:rows])
     torch.cuda.synchronize()
@@ -55,3 +57,19 @@ def test_glm53_decode_router_matches_native_in_graph(rows):
     gate.weight = weight.clone()
     gate.forward(x[:rows])
     assert seen == [MAX_ROWS + 1, rows]
+
+
+def test_skinny_head_binding_is_idempotent_and_preserves_fallback():
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.glm53_decode_lm_head import _bind_processor
+
+    original = Mock()
+    processor = SimpleNamespace(_apply_head=original)
+    _bind_processor(processor)
+    bound = processor._apply_head
+    _bind_processor(processor)
+    assert processor._apply_head is bound
+    head, hidden = SimpleNamespace(), torch.ones(1, 4)
+    assert bound(head, hidden) is original.return_value
+    original.assert_called_once_with(head, hidden, None)

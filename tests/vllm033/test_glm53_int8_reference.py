@@ -106,3 +106,25 @@ def test_glm53_pcp_mtp_bounds_large_swiglu_launch(monkeypatch):
     expert.activation(MoEActivation.SILU, output, source)
     assert calls == [(limit, 0, 0), (limit, limit * 32, limit * 16),
                      (1, 2 * limit * 32, 2 * limit * 16)]
+
+
+def test_int8_reference_validates_both_weights_before_rebinding(monkeypatch):
+    from types import SimpleNamespace
+
+    from hcu_vllm_das.quantization import glm53_int8_reference as reference
+
+    monkeypatch.setattr(reference, "is_weights_pre_processed", lambda: True)
+    provider = object.__new__(reference.Glm53Int8ReferenceExperts)
+    provider.raw = SimpleNamespace(mtp=False)
+    w13 = torch.nn.Parameter(torch.ones((1, 1, 1), dtype=torch.uint8), requires_grad=False)
+    scale = torch.nn.Parameter(torch.ones((1, 1, 1), dtype=torch.float16), requires_grad=False)
+    layer = SimpleNamespace(
+        w13_weight=w13, w13_weight_scale=scale,
+        w2_weight=w13.clone(), w2_weight_scale=scale.float(),
+    )
+    original = w13.data_ptr()
+    with pytest.raises(ValueError, match="raw expert weight"):
+        provider.process_weights_after_loading(layer)
+    assert layer.w13_weight.data_ptr() == original
+    assert layer.w13_weight.dtype == torch.uint8
+    assert layer.w13_weight_scale.dtype == torch.float16

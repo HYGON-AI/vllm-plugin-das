@@ -82,10 +82,15 @@ def translate_weights(
     """Retain expert bytes and materialize the preload probe's BF16 linears."""
     pending = {}
     seen = set()
+    seen_experts = set()
     for name, tensor in weights:
         expert = _EXPERT.fullmatch(name)
         if expert is not None:
-            yield _expert_weight(name, tensor, expert)
+            target, value = _expert_weight(name, tensor, expert)
+            if target in seen_experts:
+                raise ValueError(f"duplicate GLM-5.3 expert tensor {target}")
+            seen_experts.add(target)
+            yield target, value
             continue
 
         linear = _LINEAR.fullmatch(name)

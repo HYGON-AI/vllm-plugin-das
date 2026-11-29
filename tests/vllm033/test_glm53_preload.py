@@ -188,3 +188,37 @@ def test_mtp_rejects_missing_or_separately_saved_embeddings():
         list(_draft_checkpoint_weights([
             (f"{PREFIX}45.embed_tokens.weight", torch.empty(1)),
         ], 5))
+
+
+def test_duplicate_expert_tensor_is_rejected():
+    name = f"{PREFIX}3.mlp.experts.0.gate_proj.qweight"
+    weight = torch.empty((2048, 2048), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="duplicate GLM-5.3 expert tensor"):
+        list(translate_weights([(name, weight), (name, weight)]))
+
+
+@pytest.mark.parametrize("shape", [(1, 31, 16), (1, 32, 0)])
+def test_hipc_rejects_invalid_tiles_before_the_vendor_call(shape):
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.quantization.glm53_packed_w4a8 import pack_glm53_hipc
+
+    weight = torch.empty(shape, dtype=torch.uint8)
+    scale = torch.empty((*shape[:2], 1), dtype=torch.float16)
+    pack = Mock()
+    with pytest.raises(ValueError, match="32 aligned channels"):
+        pack_glm53_hipc(weight, scale, pack)
+    pack.assert_not_called()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_preload_and_serving_reject_shared_quantization_registry(packed):
+    from hcu_vllm_das import glm53_int8_reference_activation as serving
+    from hcu_vllm_das import glm53_preload_activation as preload
+
+    capability = serving.PACKED_CAPABILITY if packed else serving.CAPABILITY
+    cfg = SimpleNamespace(vllm_version="0.33.0", requested_capabilities={preload.CAPABILITY, capability})
+    with pytest.raises(RuntimeError, match="separate processes"):
+        preload.activate(cfg)
+    with pytest.raises(RuntimeError, match="exactly one"):
+        (serving.activate_packed if packed else serving.activate)(cfg)

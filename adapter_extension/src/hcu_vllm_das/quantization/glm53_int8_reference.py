@@ -102,17 +102,21 @@ class Glm53Int8ReferenceExperts(CompressedTensorsW8A8Int8MoEMethod):
     def process_weights_after_loading(self, layer):
         if not is_weights_pre_processed():
             raise RuntimeError("GLM-5.3 INT8 reference provider requires a raw IPC producer")
-        for prefix in ("w13", "w2"):
-            weight = getattr(layer, f"{prefix}_weight")
-            scale = getattr(layer, f"{prefix}_weight_scale")
+        entries = [
+            (getattr(layer, f"{prefix}_weight"), getattr(layer, f"{prefix}_weight_scale"))
+            for prefix in ("w13", "w2")
+        ]
+        weight_dtype, scale_dtype = ((torch.int8, torch.float32) if self.raw.mtp
+                                     else (torch.uint8, torch.float16))
+        if any(weight.dtype != weight_dtype or weight.ndim != 3
+               or scale.dtype != scale_dtype or scale.shape != (*weight.shape[:2], 1)
+               or scale.device != weight.device for weight, scale in entries):
+            raise ValueError("Unexpected GLM-5.3 raw expert weight or scale")
+        for weight, scale in entries:
             if self.raw.mtp:
-                if weight.dtype != torch.int8 or scale.dtype != torch.float32:
-                    raise ValueError("Unexpected GLM-5.3 MTP raw expert dtype")
                 private_weight = weight.detach().clone()
                 private_scale = scale.detach().clone()
             else:
-                if scale.dtype != torch.float16:
-                    raise ValueError("Unexpected GLM-5.3 target raw expert scale dtype")
                 private_weight = unpack_low_nibble_first(weight.detach())
                 private_scale = scale.detach().float()
             # Native expert preparation may transform parameters in place.
