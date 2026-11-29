@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_LIGHTOP_MOE_ALIGN: bool = False
     VLLM_HCU_USE_LIGHTOP_EP_SCATTER: bool = True
     VLLM_HCU_USE_LIGHTOP_PER_TOKEN_QUANT_FP8: bool = False
+    VLLM_HCU_USE_LIGHTOP_FP8_BLOCK_GEMM: bool = True
     VLLM_HCU_FUSED_MOE_CHUNK_SIZE: Optional[int] = None
     VLLM_HCU_USE_GLOBAL_MOE_CACHE: bool = False
     VLLM_HCU_USE_FUSED_RMS_QUANT: bool = False
@@ -207,6 +208,13 @@ def custom_quantization_gemm_enabled() -> bool:
         _environment_flag(
             os.environ.get("VLLM_HCU_USE_CUSTOM_QUANTIZATION_GEMM", "True")
         )
+    )
+
+
+def lightop_fp8_block_gemm_enabled() -> bool:
+    """Resolve the default LightOp block FP8 route under the GEMM switches."""
+    return custom_quantization_gemm_enabled() and _environment_flag(
+        os.environ.get("VLLM_HCU_USE_LIGHTOP_FP8_BLOCK_GEMM", "True")
     )
 
 
@@ -571,6 +579,10 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HCU_USE_LIGHTOP_EP_SCATTER":
         lambda: (os.environ.get("VLLM_HCU_USE_LIGHTOP_EP_SCATTER", "True").lower() in
                  ("true", "1")),
+
+    "VLLM_HCU_USE_LIGHTOP_FP8_BLOCK_GEMM": lambda: _environment_flag(
+        os.environ.get("VLLM_HCU_USE_LIGHTOP_FP8_BLOCK_GEMM", "True")
+    ),
 
     # If set, use LightOp per-token fp8 quant for dynamic PER_TOKEN QuantFP8.
     "VLLM_HCU_USE_LIGHTOP_PER_TOKEN_QUANT_FP8":
