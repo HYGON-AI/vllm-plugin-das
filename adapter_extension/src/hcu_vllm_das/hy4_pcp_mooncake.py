@@ -18,6 +18,7 @@ from vllm.distributed.parallel_state import get_pcp_group
 from .models.hy4_standard.pd_policy import (
     classify_standard_hy4_role,
     committed_remote_prompt_tokens,
+    is_standard_dfly_pd,
     is_standard_vl_target,
     requires_last_prompt_replay,
 )
@@ -68,14 +69,36 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         _validate(vllm_config)
         self._standard_dfly_replay = requires_last_prompt_replay(vllm_config)
+        self._standard_dfly_sender = (
+            is_standard_dfly_pd(vllm_config)
+            and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
+        )
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        if self._standard_dfly_replay and (self._has_mamba or self._bounded_replay):
+        if ((self._standard_dfly_replay or self._standard_dfly_sender)
+                and (self._has_mamba or self._bounded_replay)):
             raise ValueError('Standard VL DFly PD requires full attention KV without bounded replay')
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens):
         if self._standard_dfly_replay:
             return committed_remote_prompt_tokens(num_prompt_tokens)
         return super()._get_remote_prefill_token_count(num_prompt_tokens)
+
+    def request_finished(self, request, block_ids):
+        result = super().request_finished(request, block_ids)
+        if self._standard_dfly_sender and self.is_kv_producer and result[0]:
+            pending_request, groups = self._reqs_need_send[request.request_id]
+            committed = committed_remote_prompt_tokens(request.num_prompt_tokens)
+            count = (committed + self.block_size - 1) // self.block_size
+            if any(len(group) > count for group in groups):
+                # P computed all N tokens, but D replays token N. When N-1
+                # ends a block, exclude P's extra tail before Core selects a
+                # source suffix for an actual partial prefix hit on D.
+                # Keep the groups (including [[]] for N=1) and native lease:
+                # the nonempty outer list is Core's completed-send marker.
+                self._reqs_need_send[request.request_id] = (
+                    pending_request, [group[:count] for group in groups]
+                )
+        return result
 
 
 def _should_launch_bootstrap_server(config):

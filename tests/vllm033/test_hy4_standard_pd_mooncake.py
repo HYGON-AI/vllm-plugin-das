@@ -113,7 +113,7 @@ def test_native_allocation_full_cache_ack_and_producer_lease_unchanged():
     assert req.num_prompt_tokens == 65 and req.prompt_token_ids[-1] == 64
     req.status = RequestStatus.FINISHED_LENGTH_CAPPED
     assert producer.request_finished(req, ([7, 8],)) == (True, None)
-    assert producer._reqs_need_send[req.request_id][1] == [[7, 8]]
+    assert producer._reqs_need_send[req.request_id][1] == [[7]]
 
 
 @pytest.mark.parametrize("method", [None, "mtp", "dfly"])
