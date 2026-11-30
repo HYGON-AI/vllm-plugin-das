@@ -349,3 +349,24 @@ def test_noncanonical_profile_reuses_frozen_decode_pool(chain, monkeypatch):
     assert reader._reserved_pools[32] is reserved
     assert len(transient) == 2 and all(ref() is None for ref in transient)
     assert not torch.cuda.is_initialized()
+
+
+def test_fp4_gather_reuses_only_core_continuation_slices(chain):
+    from copy import copy
+
+    layer = make_attention(chain).indexer.indexer_op
+    bind_cache(layer.k_cache)
+    meta = metadata(chain, layer.k_cache, prefill=True)
+    chunk = meta.prefill.chunks[0]
+    for continuation in (True, False):
+        other = copy(chunk)
+        other.token_start = meta.prefill.chunks[-1].token_end
+        other.token_end = other.token_start + 2
+        other.skip_kv_gather = continuation
+        meta.prefill.chunks.append(other)
+    meta.num_prefill_tokens = 6
+    reader.execute(layer, torch.empty(6, 128), query(6), torch.ones(6, 32))
+    gathers = [call for call in chain.calls if call[0] == 'gather']
+    inputs = [call[2] for call in chain.calls if call[0] == 'prefill']
+    assert len(gathers) == 2
+    assert len(inputs) == 3 and inputs[0] is inputs[1] and inputs[2] is not inputs[1]

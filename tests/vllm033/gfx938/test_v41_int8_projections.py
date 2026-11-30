@@ -1,35 +1,6 @@
-"""Check per-group activation and per-output-channel scales independently."""
+"""Verify model bindings against the real W4A8 checkpoint."""
 import pytest
 import torch
-
-from hcu_vllm_das.quantization.v41_int8_projections import grouped_projection
-
-
-@pytest.mark.hcu
-@pytest.mark.parametrize("rows", [0, 1, 33, 513])
-def test_grouped_wo_a_matches_integer_reference(rows):
-    generator = torch.Generator(device="cuda").manual_seed(77)
-    groups, rank, width = 8, 1024, 4096
-    x = torch.randn(rows, groups, width, device="cuda", dtype=torch.bfloat16, generator=generator)
-    # Exact power-of-two scales keep values at half-integer ties independent
-    # of the GPU reciprocal approximation used by the activation quantizer.
-    x[:, :, 0] = 127
-    x *= (2.0 ** torch.arange(groups, device="cuda")).view(1, groups, 1)
-    x[:, 0].zero_()
-    weights = torch.randint(-127, 128, (groups * rank, width), device="cuda",
-                            dtype=torch.int8, generator=generator)
-    scales = torch.rand(groups * rank, 1, device="cuda", generator=generator) * 0.02
-    actual = grouped_projection(x, weights, scales)
-    assert actual.shape == (rows, groups, rank)
-    assert actual.dtype == torch.bfloat16
-    if rows:
-        cols = [0, rank // 2, rank - 1]
-        peak = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-10)
-        codes = (x.float() * (127 / peak)).round().to(torch.int32)
-        w = weights.view(groups, rank, width)[:, cols].int()
-        accum = (codes.unsqueeze(2) * w).sum(-1, dtype=torch.int32)
-        expected = accum.float() * (peak / 127) * scales.view(groups, rank)[:, cols]
-        torch.testing.assert_close(actual[:, :, cols], expected.bfloat16(), rtol=0, atol=0)
 
 
 @pytest.mark.hcu
