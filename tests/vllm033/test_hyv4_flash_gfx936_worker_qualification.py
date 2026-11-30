@@ -96,11 +96,14 @@ class WorkerQualificationTests(unittest.TestCase):
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                       and n.name == '_use_fp8_small_heads')
         namespace = {'torch': SimpleNamespace(bfloat16='bf16', uint8='u8', int32='i32')}
-        exec(compile(ast.Module(body=[method], type_ignores=[]), '<actual-head-guard>', 'exec'),
+        batch_guard = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                           and n.name == '_qualified_sparse_fp8_query_batch')
+        exec(compile(ast.Module(body=[method,batch_guard], type_ignores=[]), '<actual-head-guard>', 'exec'),
              namespace)
         predicate = namespace[method.name]
         owner = SimpleNamespace(_hcu_small_head_device='cuda:0',
                                 _hcu_small_head_counts=(4, 8), fp8_decode_padded_heads=64)
+        owner._qualified_sparse_fp8_query_batch = lambda q: namespace[batch_guard.name](owner,q)
         cache = SimpleNamespace(device='cuda:0', dtype='u8', ndim=3,
                                 shape=(2, 64, 656), is_contiguous=lambda: True)
         indices = SimpleNamespace(device='cuda:0', dtype='i32', ndim=3,

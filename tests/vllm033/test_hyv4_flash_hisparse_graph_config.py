@@ -64,6 +64,21 @@ class EngineProc:
 
 
 class TestHiSparseGraphConfig(unittest.TestCase):
+    def test_runner_admission_allows_core_auto_selection(self):
+        model = SimpleNamespace(
+            enforce_eager=False, dtype="bfloat16",
+            hf_text_config=SimpleNamespace(index_topk=512),
+        )
+        envs = SimpleNamespace(VLLM_USE_V2_MODEL_RUNNER=None)
+        bindings = [None] * 5 + [envs, None, SimpleNamespace(bfloat16="bfloat16")]
+        with patch.object(OWNER, "_is_flash", return_value=True):
+            OWNER._require_model(model, bindings, graph=True)
+            envs.VLLM_USE_V2_MODEL_RUNNER = True
+            OWNER._require_model(model, bindings, graph=True)
+            envs.VLLM_USE_V2_MODEL_RUNNER = False
+            with self.assertRaisesRegex(ValueError, "VLLM_USE_V2_MODEL_RUNNER=0"):
+                OWNER._require_model(model, bindings, graph=True)
+
     def test_startup_keeps_the_cli_reasoning_parser_configuration(self):
         @dataclass
         class HiSparse:
@@ -90,9 +105,12 @@ class TestHiSparseGraphConfig(unittest.TestCase):
                          structured_outputs_config=namespace, block_size=64,
                          reasoning_parser="hy_v4", reasoning_parser_plugin="external.py")
 
+        native_v2 = True
+
         def native(clone, **kwargs):
             return GraphConfig(model_config=clone.create_model_config(),
                                attention_config=clone.attention_config,
+                               use_v2_model_runner=native_v2,
                                structured_outputs_config=clone.create_structured_outputs_config())
 
         bindings = [SimpleNamespace(EngineArgs=EngineArgs)]
@@ -107,17 +125,19 @@ class TestHiSparseGraphConfig(unittest.TestCase):
               patch.object(OWNER, "_record"),
               patch.object(OWNER, "validate_hisparse_config")):
             config = OWNER._construct(native, args, None, False, bindings)
+            native_v2 = False
+            with self.assertRaisesRegex(ValueError, "Core selected Model Runner V1"):
+                OWNER._construct(native, args, None, False, bindings)
 
         self.assertIs(args.structured_outputs_config, namespace)
         self.assertEqual(namespace.reasoning_parser, "hy_v4")
         self.assertEqual(namespace.reasoning_parser_plugin, "external.py")
         self.assertEqual(config.structured_outputs_config, namespace)
 
-    def test_graph_opt_in_requires_environment_connector_and_cache_dtype(self):
+    def test_graph_opt_in_uses_the_exact_connector_and_cache_dtype(self):
         cfg = candidate()
-        with patch.dict(os.environ, {"HCU_VLLM_HY4_HISPARSE": "0"}):
-            self.assertFalse(OWNER._graph_requested(cfg, final=True))
-        with patch.dict(os.environ, {"HCU_VLLM_HY4_HISPARSE": "1"}):
+        with patch.dict(os.environ):
+            os.environ.pop("HCU_VLLM_HY4_HISPARSE", None)
             self.assertTrue(OWNER._graph_requested(cfg, final=True))
             cfg.kv_transfer_config.kv_connector_module_path = "other.module"
             self.assertFalse(OWNER._graph_requested(cfg, final=True))

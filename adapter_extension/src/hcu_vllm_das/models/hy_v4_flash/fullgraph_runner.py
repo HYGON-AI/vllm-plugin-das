@@ -45,8 +45,7 @@ def _uses_hisparse_graph(cfg):
 
 
 def _admits_hisparse_graph(cfg):
-    return (os.environ.get("HCU_VLLM_HY4_HISPARSE") == "1"
-            and _uses_hisparse_graph(cfg) and is_qualified_config(cfg, breakable=False))
+    return _uses_hisparse_graph(cfg) and is_qualified_config(cfg, breakable=False)
 
 
 def is_qualified_config(cfg, *, breakable):

@@ -114,7 +114,8 @@ def harness(tp=8, arch='gfx936', cu=80, master=True, provider='native', availabl
         Core=Core, torch=torch, is_hcu_platform=lambda: True, get_flashmla_ops=lambda: object(),
         fp8_fusions_enabled=lambda: master,
         get_current_vllm_config=lambda: SimpleNamespace(parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1, decode_context_parallel_size=1, tensor_parallel_size=tp)),
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, tensor_parallel_size=tp),
+            attention_config=SimpleNamespace(hisparse_config=None)),
         install_hisparse_prewrite_hook=lambda *args: calls.append(('hisparse_hook', args)),
         current_workspace_manager=lambda: SimpleNamespace(get_simultaneous=lambda *specs: tuple(workspace)))
     with patch.dict('sys.modules', modules):
