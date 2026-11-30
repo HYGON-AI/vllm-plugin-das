@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Plan Mooncake objects for the persistent portions of LayerSplit KV.
+
+Object keys describe logical prefix pages. Physical block IDs and GPU addresses
+belong to a particular request and can differ when that prefix is restored.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StoreOptions:
+    config_path: str
+    namespace: str
+
+    @classmethod
+    def from_transfer(cls, transfer):
+        value = transfer.get_from_extra_config('hcu_l3_store', None)
+        if value is None:
+            return None
+        if (not isinstance(value, dict) or set(value) != {'config_path', 'namespace'}
+                or any(type(item) is not str or not item.strip() for item in value.values())):
+            raise ValueError('hcu_l3_store requires nonempty config_path and namespace strings')
+        return cls(**value)
+
+
+def open_l3_store(config_path, local_hostname):
+    """Connect a requester to an external Mooncake Store using vLLM's SDK setup."""
+    from mooncake.store import MooncakeDistributedStore
+    from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
+
+    config = MooncakeStoreConfig.from_file(config_path)
+    if config.mode != 'standalone-store' or config.protocol != 'rdma':
+        raise ValueError('DSV41 Mooncake L3 requires a standalone RDMA Store')
+    store = MooncakeDistributedStore()
+    try:
+        setup_mooncake_store(store, config, local_hostname)
+    except BaseException:
+        with suppress(Exception):
+            store.close()
+        raise
+    return store
+
+
+@dataclass(frozen=True)
+class PageComponent:
+    group_id: int
+    block_size: int
+    owner_rank: int
+    layer_names: tuple[str, ...]
+    window_tokens: int = 0
+    replicated: bool = False
+
+
+@dataclass(frozen=True)
+class StorePage:
+    component: PageComponent
+    index: int
+    key: str
+
+
+class PrefixLayout:
+    @classmethod
+    def from_cache_config(cls, namespace, kv_cache_config, source_ids, pcp_size):
+        from ..dsa_cache_layout import _owner, _specs
+
+        layers_by_owner = defaultdict(list)
+        layout_identity = {}
+        for group_id in kv_cache_config.prefix_cacheable_group_ids:
+            group = kv_cache_config.kv_cache_groups[group_id]
+            for name, spec in _specs(group):
+                window = getattr(spec, 'sliding_window', 0) or 0
+                replicated = spec.is_draft and window > 0
+                rank = 0 if replicated else _owner(name, source_ids, pcp_size)
+                if (rank is None or not spec.prefix_cacheable
+                        or (window and not name.endswith('.swa_cache'))
+                        or (spec.is_draft and not replicated)
+                        or spec.block_size != group.kv_cache_spec.block_size):
+                    raise ValueError(f'Unsupported Mooncake L3 prefix component: {name}')
+                window = window - 1 + spec.extra_retained_tokens if window else 0
+                layers_by_owner[group_id, spec.block_size, rank, window, replicated].append(name)
+                layout_identity[name] = [type(spec).__name__, asdict(spec)]
+        components = [PageComponent(group, size, rank, tuple(sorted(layers)), window, replicated)
+                      for (group, size, rank, window, replicated), layers in layers_by_owner.items()]
+        return cls(namespace, pcp_size, components, layout_identity)
+
+    def __init__(self, namespace, pcp_size, components, layout_identity):
+        self.components = tuple(sorted(components, key=lambda component: (
+            component.group_id, component.owner_rank)))
+        if not namespace or not self.components or pcp_size < 1:
+            raise ValueError('Mooncake L3 requires a namespace and a PCP cache layout')
+        component_ids = set()
+        block_sizes = {}
+        for component in self.components:
+            component_id = (component.group_id, component.owner_rank)
+            if (component_id in component_ids or component.group_id < 0
+                    or not 0 <= component.owner_rank < pcp_size
+                    or not component.layer_names or component.block_size < 1):
+                raise ValueError('Invalid Mooncake L3 page component')
+            component_ids.add(component_id)
+            size = block_sizes.setdefault(component.group_id, component.block_size)
+            if size != component.block_size:
+                raise ValueError('Owners disagree on the logical block size')
+        self.block_sizes = block_sizes
+        self.alignment = math.lcm(*block_sizes.values())
+        schema = [namespace, pcp_size, layout_identity, [
+            [c.group_id, c.block_size, c.owner_rank, c.layer_names, c.window_tokens, c.replicated]
+            for c in self.components
+        ]]
+        digest = hashlib.sha256(json.dumps(schema, sort_keys=True, default=str).encode()).hexdigest()
+        self.key_prefix = f'hcu-dsv41-l3-v1:{digest}'
+
+    def pages(self, block_hashes: list[bytes], hash_block_size: int,
+              start: int, stop: int, *, lookup: bool = False) -> list[StorePage]:
+        """Return all complete pages within a common, aligned token interval."""
+        if (hash_block_size < 1 or start < 0 or stop < start
+                or start % self.alignment or stop % self.alignment
+                or stop > len(block_hashes) * hash_block_size
+                or any(size % hash_block_size for size in self.block_sizes.values())):
+            raise ValueError('Unaligned Mooncake L3 prefix range')
+        pages = []
+        for component in self.components:
+            first = start
+            if component.window_tokens and not lookup:
+                first = max(first, stop - component.window_tokens)
+            for index in range(first // component.block_size, stop // component.block_size):
+                end = (index + 1) * component.block_size
+                block_hash = block_hashes[end // hash_block_size - 1].hex()
+                key = f'{self.key_prefix}:{component.group_id}:{component.owner_rank}:{block_hash}'
+                pages.append(StorePage(component, index, key))
+        return pages
+
+    def longest_hit(self, store, block_hashes: list[bytes], hash_block_size: int,
+                    start: int, limit: int) -> int:
+        stop = min(limit, len(block_hashes) * hash_block_size)
+        stop -= stop % self.alignment
+        if start % self.alignment or stop <= start:
+            return start
+        pages = self.pages(block_hashes, hash_block_size, start, stop, lookup=True)
+        results = store.batch_is_exist([page.key for page in pages])
+        if not isinstance(results, (list, tuple)) or len(results) != len(pages):
+            return start
+        missing_window_pages = defaultdict(set)
+        for page, status in zip(pages, results):
+            if status == 1:
+                continue
+            if page.component.window_tokens:
+                missing_window_pages[page.component].add(page.index)
+            else:
+                stop = min(stop, page.index * page.component.block_size)
+        stop -= stop % self.alignment
+        while stop > start:
+            for component, missing in missing_window_pages.items():
+                first = max(start, stop - component.window_tokens) // component.block_size
+                if any(i in missing for i in range(first, stop // component.block_size)):
+                    break
+            else:
+                return stop
+            stop -= self.alignment
+        return start
+
+
+class OwnerBuffers:
+    """Bind an owner's actual GPU rows to the logical pages in a Store plan.
+
+    The caller owns memory registration and must retain the blocks until each
+    transfer completes. A short read is a failed restore even if a key existed.
+    """
+
+    def __init__(self, rank, regions, block_counts):
+        self.rank = rank
+        self.regions = {region.layer_name: region for region in regions}
+        self.block_counts = block_counts
+
+    @classmethod
+    def register(cls, store, layout, rank, regions, kv_caches):
+        """Register GPU allocations once per storage for this owner's L3 pages."""
+        names = {name for component in layout.components if component.owner_rank == rank or component.replicated
+                 for name in component.layer_names}
+        owned = {region.layer_name: region for region in regions if region.layer_name in names}
+        if owned.keys() != names:
+            raise ValueError('Mooncake L3 owner is missing a persistent KV region')
+        allocations = {}
+        counts = {}
+        for name in sorted(names):
+            cache = kv_caches[name]
+            storage = cache.untyped_storage()
+            allocations[storage.data_ptr()] = storage.nbytes()
+            counts[name] = cache.shape[0]
+        for address, size in allocations.items():
+            if store.register_buffer(address, size) != 0:
+                raise RuntimeError('Mooncake L3 could not register the GPU KV allocation')
+        return cls(rank, owned.values(), counts)
+
+    def _transfer_buffers(self, pages, block_ids, *, load):
+        keys, addresses, sizes = [], [], []
+        for page in pages:
+            component = page.component
+            if component.owner_rank != self.rank and not (load and component.replicated):
+                continue
+            ids = block_ids[component.group_id]
+            if page.index >= len(ids):
+                raise ValueError('Mooncake L3 page is missing its allocated block')
+            block_id = ids[page.index]
+            regions = [self.regions[name] for name in component.layer_names]
+            for region in regions:
+                if not 0 < block_id < self.block_counts[region.layer_name]:
+                    raise ValueError('Mooncake L3 cannot transfer a null or out-of-range block')
+            keys.append(page.key)
+            addresses.append([region.base_addr + block_id * region.block_len for region in regions])
+            sizes.append([region.kv_block_len for region in regions])
+        return keys, addresses, sizes
+
+    def load(self, store, pages, block_ids):
+        keys, addresses, sizes = self._transfer_buffers(pages, block_ids, load=True)
+        if not keys:
+            return True
+        result = store.batch_get_into_multi_buffers(keys, addresses, sizes)
+        return isinstance(result, (list, tuple)) and list(result) == [sum(row) for row in sizes]
+
+    def save(self, store, pages, block_ids, replicate_config):
+        keys, addresses, sizes = self._transfer_buffers(pages, block_ids, load=False)
+        if not keys:
+            return True
+        result = store.batch_put_from_multi_buffers(keys, addresses, sizes, replicate_config)
+        return isinstance(result, (list, tuple)) and list(result) == [0] * len(keys)
+
+
+@dataclass(frozen=True)
+class TransferJob:
+    pages: list[StorePage]
+    block_ids: tuple[list[int], ...]
+    wait_for_pd: bool = False
+
+
+class SchedulerStore:
+    def __init__(self, layout, hash_block_size, store):
+        self.layout = layout
+        self.hash_block_size = hash_block_size
+        self.store = store
+        self.hits = {}
+        self.failed = set()
+        self.pending_loads = {}
+        self.loads = {}
+        self.saves = {}
+
+    def lookup(self, request, local_tokens):
+        req_id = request.request_id
+        self.hits.pop(req_id, None)
+        if request.skip_reading_prefix_cache or req_id in self.failed:
+            return 0, False
+        try:
+            hit = self.layout.longest_hit(self.store, request.block_hashes,
+                    self.hash_block_size, local_tokens, request.num_prompt_tokens - 1)
+        except Exception:
+            logger.warning('Mooncake L3 lookup failed for %s', req_id, exc_info=True)
+            return 0, False
+        if hit <= local_tokens:
+            return 0, False
+        self.hits[req_id] = local_tokens
+        return hit - local_tokens, True
+
+    def load_after_alloc(self, request, blocks, num_external_tokens):
+        start = self.hits.pop(request.request_id, None)
+        if start is None or num_external_tokens <= 0:
+            return
+        try:
+            pages = self.layout.pages(request.block_hashes, self.hash_block_size,
+                                      start, start + num_external_tokens)
+        except ValueError:
+            # A scheduler-side cap can shorten the matched interval. Let the
+            # normal async failure path requeue it without publishing KV.
+            pages = []
+        self.pending_loads[request.request_id] = num_external_tokens
+        self.loads[request.request_id] = TransferJob(pages, blocks.get_block_ids())
+
+    def save_finished(self, request, block_ids, wait_for_pd):
+        computed = request.num_computed_tokens - getattr(request, 'num_in_flight_tokens', 0)
+        stop = min(computed, request.num_prompt_tokens,
+                   len(request.block_hashes) * self.hash_block_size)
+        stop -= stop % self.layout.alignment
+        if stop <= 0:
+            return False
+        pages = self.layout.pages(request.block_hashes, self.hash_block_size, 0, stop)
+        # Sliding-window pools intentionally release older blocks. Persist the
+        # live tail and every complete full-attention page still available.
+        pages = [page for page in pages if page.index < len(block_ids[page.component.group_id])
+                 and block_ids[page.component.group_id][page.index] != 0]
+        if not pages:
+            return False
+        self.saves[request.request_id] = TransferJob(pages, block_ids, wait_for_pd)
+        return True
+
+    def update_load_results(self, results):
+        failed = results.failed_recving or ()
+        self.failed.update(req_id for req_id in failed if req_id in self.pending_loads)
+        for req_id in results.finished_recving or ():
+            tokens = self.pending_loads.pop(req_id, None)
+            if tokens is not None and req_id not in self.failed:
+                logger.info('Mooncake L3 restored %d prefix tokens for %s', tokens, req_id)
+
+    def forget(self, request_id):
+        self.hits.pop(request_id, None)
+        self.pending_loads.pop(request_id, None)
+        self.failed.discard(request_id)
+
+    def add_metadata(self, metadata):
+        metadata.hcu_l3_loads, self.loads = self.loads, {}
+        metadata.hcu_l3_saves, self.saves = self.saves, {}
+
+    def close(self):
+        self.store.close()
+
+
+class WorkerStore:
+    """Keep cached pages pinned until both the Store and P/D have finished."""
+
+    def __init__(self, store, owner, replicate_config):
+        self.store = store
+        self.owner = owner
+        self.replicate_config = replicate_config
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dsv41-l3')
+        self.loads = {}
+        self.saves = {}
+        self.pd_finished = set()
+
+    def _transfer(self, request_id, job, ready, load):
+        try:
+            if not job.pages:
+                return False
+            ready.synchronize()
+            if load:
+                success = self.owner.load(self.store, job.pages, job.block_ids)
+            else:
+                success = self.owner.save(self.store, job.pages, job.block_ids,
+                                          self.replicate_config)
+            if not success:
+                logger.warning('Mooncake L3 %s incomplete for %s', 'load' if load else 'save',
+                               request_id)
+            return success
+        except Exception:
+            logger.warning('Mooncake L3 %s failed for %s', 'load' if load else 'save',
+                           request_id, exc_info=True)
+            return False
+
+    def submit(self, loads, saves, ready):
+        for request_id, job in loads.items():
+            self.loads[request_id] = self.executor.submit(self._transfer, request_id, job, ready, True)
+        for request_id, job in saves.items():
+            future = self.executor.submit(self._transfer, request_id, job, ready, False)
+            self.saves[request_id] = (future, job.wait_for_pd)
+
+    def collect(self, results):
+        for request_id, future in list(self.loads.items()):
+            if future.done():
+                results.finished_recving.add(request_id)
+                if not future.result():
+                    results.failed_recving.add(request_id)
+                del self.loads[request_id]
+        for request_id, (future, wait_for_pd) in list(self.saves.items()):
+            if request_id in results.finished_sending:
+                self.pd_finished.add(request_id)
+                results.finished_sending.remove(request_id)
+            if future.done():
+                if not wait_for_pd or request_id in self.pd_finished:
+                    results.finished_sending.add(request_id)
+                    self.pd_finished.discard(request_id)
+                del self.saves[request_id]
+        return results
+
+    def close(self):
+        self.executor.shutdown(wait=True)
+        self.store.close()

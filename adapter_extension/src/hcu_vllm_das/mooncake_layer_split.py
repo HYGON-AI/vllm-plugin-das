@@ -32,11 +32,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     EngineEntry, MooncakeBootstrapServer,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.utils.network_utils import make_zmq_path
+from vllm.utils.network_utils import get_ip, make_zmq_path
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 
 from .layer_split_config import layer_split_enabled
 from .dsa_cache_layout import _owner, _specs
+from .dsv41.mooncake_l3 import (
+    OwnerBuffers, PrefixLayout, SchedulerStore, StoreOptions, WorkerStore, open_l3_store,
+)
 
 PROTOCOL = 'hcu-v41-pcp-owners-v3'
 CONNECTOR = 'HcuLayerSplitMooncakeConnector'
@@ -70,6 +74,13 @@ def validate_config(config):
         raise ValueError('PCP Mooncake requires ordered V41 KV source layers')
     spec = config.speculative_config
     draft_context = draft_context_enabled(config)
+    l3 = StoreOptions.from_transfer(transfer)
+    if l3 and (transfer.kv_role != 'kv_producer' or not layer_split_enabled(config)
+               or not config.cache_config.enable_prefix_caching
+               or not config.cache_config.swa_bounded_replay
+               or transfer.kv_load_failure_policy != 'recompute'):
+        raise ValueError('Mooncake L3 requires a LayerSplit producer with prefix caching, '
+                         'SWA bounded replay, and recompute-on-load-error')
     if spec is not None and not draft_context:
         raise ValueError('PCP Mooncake speculation requires explicit DSpark context transfer')
     if draft_context:
@@ -82,9 +93,9 @@ def validate_config(config):
                 or draft.hf_config.model_type not in ('deepseek_v41', 'deepseek_v41_text')
                 or not config.use_v2_model_runner
                 or config.scheduler_config.disable_hybrid_kv_cache_manager
-                or transfer.kv_load_failure_policy != 'fail'):
+                or (not l3 and transfer.kv_load_failure_policy != 'fail')):
             raise ValueError('PCP Mooncake draft context requires V41 DSpark, V2, '
-                             'hybrid KV and fail-on-load-error')
+                             'hybrid KV and the role-specific load failure policy')
     if transfer.kv_role == 'kv_producer':
         if p.data_parallel_size != 1:
             raise ValueError('PCP Mooncake producer requires DP=1')
@@ -286,14 +297,27 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap.start()
 
     def shutdown(self):
+        self.close_l3_store()
         if getattr(self, '_owner_bootstrap', None) is not None:
             self._owner_bootstrap.shutdown()
             self._owner_bootstrap = None
         if hasattr(self, 'async_zmq_ctx'):
             super().shutdown()
 
+    def close_l3_store(self):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            self._l3_store = None
+            l3.close()
+
+    def unregister_kv_caches(self):
+        self.close_l3_store()
+        super().unregister_kv_caches()
+
     def register_kv_caches(self, kv_caches):
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
+        if getattr(self, '_l3_layout', None) is not None:
+            self._l3_regions = all_regions
         self._regions = [r for r in all_regions if not self.is_kv_producer or transfer_owner(
             r.layer_name, self.source_ids, self.pcp_size, self.split,
             is_draft=self._manifest[r.layer_name].get('is_draft', False)) == self.pcp_rank]
@@ -395,6 +419,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
     def start_load_kv(self, metadata):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None and (metadata.hcu_l3_loads or metadata.hcu_l3_saves):
+            ready = torch.cuda.Event()
+            ready.record()
+            l3.submit(metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready)
         if self.is_kv_producer and any(ids for _, ids in metadata.reqs_to_send.values()):
             # Publishing before the next forward must still wait for stores
             # from the completed request on every owner. This also covers
@@ -403,6 +432,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             written.record()
             written.synchronize()
         return super().start_load_kv(metadata)
+
+    def get_transfer_results(self):
+        results = super().get_transfer_results()
+        l3 = getattr(self, '_l3_store', None)
+        return l3.collect(results) if l3 is not None else results
 
     def _validate_destination_ids(self, block_ids):
         # Core uses [] for a release notification with no destination pages.
@@ -542,6 +576,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
     """
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._l3_store = None
         self._has_compressor_state = any(isinstance(spec, CircularBufferSpec)
             for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
         self._draft_context = draft_context_enabled(vllm_config)
@@ -593,6 +628,9 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            l3.load_after_alloc(request, blocks, num_external_tokens)
         if self._draft_context and self.is_kv_consumer and num_external_tokens > 0:
             pending = self._reqs_need_recv.get(request.request_id)
             if pending is not None:
@@ -630,7 +668,26 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             if result[0] and pending is not None:
                 raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
                 self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            l3.forget(request.request_id)
+            if request.status in (core.RequestStatus.FINISHED_STOPPED,
+                                  core.RequestStatus.FINISHED_LENGTH_CAPPED):
+                return l3.save_finished(request, block_ids, result[0]) or result[0], result[1]
         return result
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            return l3.lookup(request, num_computed_tokens)
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def build_connector_meta(self, scheduler_output):
+        metadata = super().build_connector_meta(scheduler_output)
+        l3 = getattr(self, '_l3_store', None)
+        if l3 is not None:
+            l3.add_metadata(metadata)
+        return metadata
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens):
         if self._draft_context:
@@ -642,15 +699,27 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
 
 class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
-        validate_config(vllm_config)
+        source_ids = validate_config(vllm_config)
         KVConnectorBase_V1.__init__(self, vllm_config, role, kv_cache_config)
-        self.engine_id = vllm_config.kv_transfer_config.engine_id
+        transfer = vllm_config.kv_transfer_config
+        self.engine_id = transfer.engine_id
+        self._l3_options = StoreOptions.from_transfer(transfer)
+        self._l3_layout = None
+        if self._l3_options is not None:
+            self._l3_layout = PrefixLayout.from_cache_config(
+                self._l3_options.namespace, kv_cache_config, source_ids,
+                vllm_config.parallel_config.prefill_context_parallel_size)
         self.connector_scheduler = self.connector_worker = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OwnerScheduler(
                 vllm_config, self.engine_id, kv_cache_config)
+            if self._l3_layout is not None:
+                _, hash_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+                self.connector_scheduler._l3_store = SchedulerStore(
+                    self._l3_layout, hash_size, open_l3_store(self._l3_options.config_path, get_ip()))
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OwnerWorker(vllm_config, self.engine_id, kv_cache_config)
+            self.connector_worker._l3_layout = self._l3_layout
         else:
             raise ValueError(f'Unknown connector role {role}')
 
@@ -675,3 +744,44 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
     def clear_connector_metadata(self):
         super().clear_connector_metadata()
         self._early_send_metadata = None
+
+    def register_kv_caches(self, kv_caches):
+        super().register_kv_caches(kv_caches)
+        if self._l3_layout is not None:
+            from mooncake.store import ReplicateConfig
+
+            worker = self.connector_worker
+            store = open_l3_store(self._l3_options.config_path, get_ip())
+            try:
+                owner = OwnerBuffers.register(store, self._l3_layout, worker.pcp_rank,
+                                              worker._l3_regions, kv_caches)
+                worker._l3_store = WorkerStore(store, owner, ReplicateConfig())
+            except BaseException:
+                store.close()
+                raise
+
+    def get_loaded_kv_cache_group_ids(self, request):
+        if self._l3_layout is not None:
+            # Core replays the SWA tail when these IDs omit the replay groups.
+            return tuple(self._l3_layout.block_sizes)
+        return super().get_loaded_kv_cache_group_ids(request)
+
+    def update_connector_output(self, connector_output):
+        super().update_connector_output(connector_output)
+        if self._l3_layout is not None:
+            self.connector_scheduler._l3_store.update_load_results(connector_output)
+
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config):
+        return (StoreOptions.from_transfer(kv_transfer_config) is None
+                and super().supports_sleep_mode(kv_transfer_config))
+
+    def shutdown(self):
+        if self.connector_scheduler is not None:
+            store = self.connector_scheduler._l3_store
+            if store is not None:
+                self.connector_scheduler._l3_store = None
+                store.close()
+        if self.connector_worker is not None:
+            self.connector_worker.close_l3_store()
+        super().shutdown()

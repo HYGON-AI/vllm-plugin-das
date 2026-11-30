@@ -118,6 +118,30 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
 
 
+def test_early_pd_publication_submits_l3_jobs_once():
+    worker = bare_worker()
+    worker.is_kv_producer = True
+    calls = []
+    ready = NS(record=lambda: calls.append('record L3'))
+    written = NS(record=lambda: calls.append('record P/D'),
+                 synchronize=lambda: calls.append('wait P/D'))
+    worker._l3_store = NS(submit=lambda loads, saves, event: calls.append((loads, saves, event)),
+                          close=lambda: None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = worker
+    metadata = m.core.MooncakeConnectorMetadata()
+    metadata.reqs_to_send['finished'] = ('transfer', [[1]])
+    metadata.hcu_l3_loads = {'hit': object()}
+    metadata.hcu_l3_saves = {'finished': object()}
+
+    with patch.object(m.torch.cuda, 'Event', side_effect=[ready, written]), patch.object(
+            m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
+        connector.bind_connector_metadata(metadata)
+        connector.start_load_kv(None)
+    assert calls == ['record L3', (metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready),
+                     'record P/D', 'wait P/D', 'publish']
+
+
 def registrations(split=True):
     plan, caches = allocated(0, split)
     _, manifest = m.describe_caches(plan, caches)
@@ -277,6 +301,21 @@ def test_public_connector_factory_resolves_hma_plugin():
         kv_connector_module_path=m.MODULE, kv_role='kv_producer')
     assert KVConnectorFactory.get_connector_class(transfer) is m.HcuLayerSplitMooncakeConnector
     assert KVConnectorFactory.supports_hma_config(transfer)
+
+
+def test_l3_layout_uses_native_prefix_group_indices_and_owner_cache_regions():
+    from dataclasses import replace
+
+    cfg, gs = config(), hybrid_groups()
+    gs[1] = replace(gs[1], kv_cache_spec=replace(gs[1].kv_cache_spec, bounded_replay=True))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 7)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+
+    assert tuple(layout.block_sizes) == plan.prefix_cacheable_group_ids == (0,)
+    assert [component.owner_rank for component in layout.components] == [0, 1, 2, 3]
+    for component, layer in zip(layout.components, (2, 8, 14, 20)):
+        source = f'model.layers.{layer}.attn'
+        assert component.layer_names == (source, source + '.indexer.k_cache')
 
 
 def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
