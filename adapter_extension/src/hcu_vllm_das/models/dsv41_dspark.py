@@ -67,9 +67,6 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
         else:
             constructor(vllm_config=vllm_config, prefix=prefix)
 
-        from ..quantization.v41_int8_projections import configure_draft
-        configure_draft(self, constructor_config)
-
         # Draft decoder layers use the native constructor, so the target's
         # HcuV41Fp4DecoderLayer activation binding never visits them. Reuse the
         # same guarded consumer contract with the actual construction config;
@@ -86,7 +83,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
         if quant_kind == "ct_w4a8":
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
 
-            bind_wo_a(self.model.layers)
+            bind_wo_a(self.model.layers, constructor_config.quant_config)
             self._hcu_int8_markov = bind_vocab_head(
                 self.model.markov_head.markov_w2, constructor_config.quant_config,
                 "model.markov_head.markov_w2",

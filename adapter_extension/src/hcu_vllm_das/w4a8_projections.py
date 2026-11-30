@@ -75,7 +75,7 @@ def _project_wo_a(self, attn_out, positions):
     return self._wo_b_after_wo_a(torch.stack(out, dim=1).flatten(1))
 
 
-def bind_wo_a(layers):
+def bind_wo_a(layers, quant_config=None):
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
     bound = 0
@@ -83,6 +83,12 @@ def bind_wo_a(layers):
         attn = getattr(layer, "attn", None)
         if (isinstance(attn, DeepseekV41ROCMAiterMLAAttention)
                 and _is_dynamic_channel_int8(getattr(attn.wo_a, "scheme", None))):
+            if quant_config is not None and attn.wo_a.weight.device.type == "cuda":
+                from .quantization.v41_int8_projections import try_bind_grouped_wo_a
+
+                if try_bind_grouped_wo_a(attn, quant_config):
+                    bound += 1
+                    continue
             attn._o_proj = MethodType(_project_wo_a, attn)
             bound += 1
     if bound:

@@ -291,9 +291,6 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 # PCP1 without the explicit host route remains fully native.
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        from ..quantization.v41_int8_projections import configure_target
-        configure_target(self, vllm_config)
-
         if uses_pcp:
             from ..inverse_rope_pcp import prepare_worker_model
 
@@ -309,7 +306,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
 
-            bind_wo_a(self.language_model.model.layers)
+            bind_wo_a(self.language_model.model.layers, quant_config)
             self._hcu_int8_lm_head = bind_vocab_head(
                 self.language_model.lm_head, quant_config, "language_model.lm_head",
             )

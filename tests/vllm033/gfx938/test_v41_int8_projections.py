@@ -39,6 +39,7 @@ def test_checkpoint_output_projections(tmp_path):
     import os
     from pathlib import Path
     from types import SimpleNamespace as NS
+    from unittest.mock import Mock
 
     from safetensors import safe_open
     from vllm.config import set_current_vllm_config
@@ -51,9 +52,8 @@ def test_checkpoint_output_projections(tmp_path):
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
-    from vllm.models.deepseek_v41.amd.vl_model import _make_deepseek_v4_vl_weights_mapper
     from vllm.utils.torch_utils import set_default_torch_dtype
-    from hcu_vllm_das.quantization.v41_int8_projections import configure_draft, configure_target
+    from hcu_vllm_das.w4a8_projections import bind_vocab_head, bind_wo_a
 
     model_dir = os.environ.get("DSV41_W4A8_CHECKPOINT")
     if not model_dir:
@@ -81,7 +81,7 @@ def test_checkpoint_output_projections(tmp_path):
     def make_attention(prefix):
         wo_a = ColumnParallelLinear(4096, 8192, bias=False, quant_config=cfg.quant_config,
                                     prefix=prefix + ".wo_a")
-        a = NS(wo_a=wo_a, n_local_heads=64, n_local_groups=8, o_lora_rank=1024,
+        a = Mock(spec=DeepseekV41ROCMAiterMLAAttention, head_dim=512, wo_a=wo_a, n_local_heads=64, n_local_groups=8, o_lora_rank=1024,
                rope_head_dim=64, rotary_emb=None, _wo_b_after_wo_a=lambda z: z)
         a._o_proj = DeepseekV41ROCMAiterMLAAttention._o_proj.__get__(a)
         return a
@@ -96,21 +96,10 @@ def test_checkpoint_output_projections(tmp_path):
                 lm = ParallelLMHead(129280, 5120, prefix="language_model.lm_head")
                 mk = ParallelLMHead(129280, 256, prefix="model.markov_head.markov_w2", disable_tp=True)
                 mk._retain_weight_for_gather = False
-                mapper = _make_deepseek_v4_vl_weights_mapper("fp4", "weight_scale_inv")
-                target = NS(language_model=NS(lm_head=lm, model=NS(layers=[NS(attn=a)])),
-                            hf_to_vllm_mapper=mapper)
-                draft = NS(model=NS(layers=[NS(attn=d)], markov_head=NS(markov_w2=mk)))
-                configure_target(target, cfg)
-                configure_draft(draft, cfg)
-
-                if "head.weight_scale" in index:
-                    assert mapper.map_name("head.weight_scale") == "language_model.lm_head.weight_scale"
-                else:
-                    assert target.language_model.lm_head is lm
-                    assert draft.model.markov_head.markov_w2 is mk
-
-                for head, key in ((target.language_model.lm_head, "head"),
-                                  (draft.model.markov_head.markov_w2, "mtp.2.markov_head.head")):
+                bind_wo_a([NS(attn=a), NS(attn=d)], cfg.quant_config)
+                for head, key in ((lm, "head"), (mk, "mtp.2.markov_head.head")):
+                    bound = bind_vocab_head(head, cfg.quant_config, head.prefix)
+                    assert bound == (key + ".weight_scale" in index)
                     w, scale = load(head, key)
                     x = torch.randint(-62, 63, (3, w.shape[1])).bfloat16()
                     x[:, 0] = 127  # Unit activation scale for the independent reference.
