@@ -46,13 +46,28 @@ _V0251_BUILD_ATTN_METADATA_SOURCE_SHA256 = (
 class _PCPRequestPhaseMetadata:
     """Supply request phase and GQA PCP plan through the metadata hook."""
 
-    def __init__(self, is_prefilling, pcp_plan=None):
+    def __init__(self, is_prefilling, pcp_plan=None, num_computed_tokens_cpu=None):
         self.is_prefilling = is_prefilling
         self.pcp_plan = pcp_plan
+        self.num_computed_tokens_cpu = num_computed_tokens_cpu
 
     def get_extra_common_attn_kwargs(self, kv_cache_group_id, num_reqs):
         del kv_cache_group_id
-        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+        phase = self.is_prefilling[:num_reqs]
+        result = {"is_prefilling": phase}
+        prefix = self.num_computed_tokens_cpu
+        # MRV2's CPU counts are exact for prefill, but may be optimistic for
+        # async speculative decode. Never publish them for mixed/decode or
+        # padded rows as an exact host prefix.
+        if (
+            num_reqs > 0
+            and phase.numel() == num_reqs
+            and bool(phase.all())
+            and prefix is not None
+            and prefix.numel() >= num_reqs
+        ):
+            result["_num_computed_tokens_cpu"] = prefix[:num_reqs]
+        return result
 
     def get_extra_attn_kwargs(self, attn_metadata_builder, num_reqs):
         del num_reqs
@@ -262,6 +277,12 @@ def apply_to_module(module: ModuleType) -> bool:
         request_phase = _PCPRequestPhaseMetadata(
             torch.from_numpy(input_batch.is_prefilling_np),
             pcp_plan=getattr(input_batch, "_vllm_hcu_pcp_plan", None),
+            num_computed_tokens_cpu=(
+                torch.from_numpy(input_batch.num_computed_tokens_np.copy())
+                if not for_capture
+                and getattr(input_batch, "num_computed_tokens_np", None) is not None
+                else None
+            ),
         )
         return build_attn_metadata(
             attn_groups=attn_groups,
