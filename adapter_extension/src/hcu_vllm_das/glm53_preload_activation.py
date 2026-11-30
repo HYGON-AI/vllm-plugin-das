@@ -26,16 +26,15 @@ def check_health():
     with _lock:
         if _failed or _publication is None:
             raise ExtensionCommitError("GLM-5.3 preload provider is not healthy")
-        pid, quant_registry, loader_registry, config, loader = _publication
+        pid, quant_registry, loader_registry, config, loader, formats = _publication
         if (pid != os.getpid()
                 or quant_registry.get_quantization_config(config.get_name()) is not config
-                or loader_registry._LOAD_FORMAT_TO_MODEL_LOADER.get(
-                    "hcu_glm53_slimquant_preload") is not loader):
+                or any(loader_registry._LOAD_FORMAT_TO_MODEL_LOADER.get(fmt) is not loader
+                       for fmt in formats)):
             raise ExtensionCommitError("GLM-5.3 preload registration changed owner")
 
 
 def activate(context):
-    global _publication, _failed
     _require_vllm_033_release_line(context.vllm_version)
     if CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("GLM-5.3 preload requires explicit capability selection")
@@ -48,11 +47,16 @@ def activate(context):
     if context.requested_capabilities & {REFERENCE_CAPABILITY, PACKED_CAPABILITY}:
         raise RuntimeError("GLM-5.3 preload and serving expert providers require separate processes")
 
+    register_preload_provider()
+
+
+def register_preload_provider():
+    global _publication, _failed
     from vllm.model_executor import model_loader
     from vllm.model_executor.layers import quantization
 
     from .quantization.glm53_preload import (
-        LOAD_FORMAT,
+        PRELOAD_FORMATS,
         METHOD,
         Glm53PreloadConfig,
         Glm53PreloadLoader,
@@ -65,13 +69,15 @@ def activate(context):
             check_health()
             return
         if (METHOD in quantization.QUANTIZATION_METHODS
-                or LOAD_FORMAT in model_loader._LOAD_FORMAT_TO_MODEL_LOADER):
+                or any(fmt in model_loader._LOAD_FORMAT_TO_MODEL_LOADER
+                       for fmt in PRELOAD_FORMATS)):
             raise RuntimeError("foreign GLM-5.3 preload registry owner")
         try:
             quantization.register_quantization_config(METHOD)(Glm53PreloadConfig)
-            model_loader.register_model_loader(LOAD_FORMAT)(Glm53PreloadLoader)
+            for fmt in PRELOAD_FORMATS:
+                model_loader.register_model_loader(fmt)(Glm53PreloadLoader)
             _publication = (os.getpid(), quantization, model_loader,
-                            Glm53PreloadConfig, Glm53PreloadLoader)
+                            Glm53PreloadConfig, Glm53PreloadLoader, PRELOAD_FORMATS)
             check_health()
         except BaseException as error:
             _failed = True

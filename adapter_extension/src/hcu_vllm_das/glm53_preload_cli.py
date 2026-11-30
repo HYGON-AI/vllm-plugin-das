@@ -4,12 +4,22 @@
 import os
 
 
-def _run_with_plugins(*args, **kwargs):
+def _load_preload_plugins(load_format):
     from vllm.plugins import load_general_plugins
 
+    from .glm53_preload_activation import register_preload_provider
+    from .quantization.glm53_preload import PRELOAD_FORMATS
+
     load_general_plugins()
+    if load_format in PRELOAD_FORMATS:
+        register_preload_provider()
+
+
+def _run_with_plugins(global_rank, local_rank, vllm_config, *args, **kwargs):
     from vllm.model_executor.model_loader.weight_cache import daemon
 
+    _load_preload_plugins(vllm_config.load_config.load_format)
+    args = (global_rank, local_rank, vllm_config, *args)
     if os.environ.get("GLM53_PRELOAD_PCP8") != "1":
         return daemon._run_daemon(*args, **kwargs)
 
@@ -66,6 +76,7 @@ def run_cli():
     from inspect import signature
 
     from vllm.entrypoints.cli.main import main
+    from vllm.entrypoints.cli.preload import PreloadSubcommand
     from vllm.model_executor.model_loader.weight_cache import daemon
 
     expected_version = "0.33.0+dtk2610.torch2130.2611101131.g7364da"
@@ -76,14 +87,22 @@ def run_cli():
     native = daemon._run_daemon
     if version("vllm") != expected_version or tuple(signature(native).parameters) != expected_parameters:
         raise RuntimeError("Unverified vLLM preload daemon ABI")
+    native_cmd = PreloadSubcommand.cmd
+
+    def preload(args):
+        _load_preload_plugins(args.load_format)
+        return native_cmd(args)
+
     # The official command resolves this callable when spawning ranks.
     # Keep the import and plugin initialization in the child target so the
     # fresh interpreter can first finish unpickling the process and config.
+    PreloadSubcommand.cmd = staticmethod(preload)
     daemon._run_daemon = _run_with_plugins
     try:
         main()
     finally:
         daemon._run_daemon = native
+        PreloadSubcommand.cmd = staticmethod(native_cmd)
 
 
 if __name__ == "__main__":

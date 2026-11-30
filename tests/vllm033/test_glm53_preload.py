@@ -8,6 +8,8 @@ from torch import nn
 from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
 
 from hcu_vllm_das.quantization.glm53_preload import (
+    LOAD_FORMAT,
+    RAW_LOAD_FORMAT,
     Glm53PreloadConfig,
     Glm53RawExperts,
     translate_weights,
@@ -130,7 +132,8 @@ def test_preload_dense_linear_has_an_explicit_native_method():
     assert method.supports_pre_processed_weights
 
 
-def test_nested_text_and_mtp_resolve_separate_expert_storage(monkeypatch):
+@pytest.mark.parametrize("load_format,pack_hipc", [(LOAD_FORMAT, True), (RAW_LOAD_FORMAT, False)])
+def test_nested_text_and_mtp_resolve_separate_expert_storage(monkeypatch, load_format, pack_hipc):
     from hcu_vllm_das.quantization import glm53_preload
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
@@ -138,11 +141,15 @@ def test_nested_text_and_mtp_resolve_separate_expert_storage(monkeypatch):
     nn.Module.__init__(layer)
     layer.moe_config = SimpleNamespace()
     hf_config = SimpleNamespace(model_type="glm5_next_text")
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config),
+        load_config=SimpleNamespace(load_format=load_format),
+    )
     monkeypatch.setattr(glm53_preload, "get_current_vllm_config", lambda: vllm_config)
     config = Glm53PreloadConfig()
     target = config.get_quant_method(layer, "language_model.model.layers.3.mlp.experts")
     assert not target.mtp
+    assert target.pack_hipc is pack_hipc
     hf_config.model_type = "glm5_next_mtp"
     draft = config.get_quant_method(layer, "model.layers.45.mlp.experts")
     assert draft.mtp
@@ -222,3 +229,38 @@ def test_preload_and_serving_reject_shared_quantization_registry(packed):
         preload.activate(cfg)
     with pytest.raises(RuntimeError, match="exactly one"):
         (serving.activate_packed if packed else serving.activate)(cfg)
+
+
+@pytest.mark.parametrize("load_format", [LOAD_FORMAT, RAW_LOAD_FORMAT, "safetensors"])
+def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(monkeypatch, load_format):
+    from vllm.entrypoints.cli import main, preload
+    from vllm.model_executor.model_loader.weight_cache import daemon
+    from vllm import plugins
+
+    from hcu_vllm_das import glm53_preload_activation, glm53_preload_cli
+
+    events = []
+    monkeypatch.delenv("HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES", raising=False)
+    monkeypatch.delenv("GLM53_PRELOAD_PCP8", raising=False)
+    monkeypatch.setattr(plugins, "load_general_plugins", lambda: events.append("plugins"))
+    monkeypatch.setattr(glm53_preload_activation, "register_preload_provider",
+                        lambda: events.append("register"))
+
+    def native_cmd(args):
+        events.append(("parent", args.load_format))
+
+    def cli_main():
+        assert daemon._run_daemon is glm53_preload_cli._run_with_plugins
+        preload.PreloadSubcommand.cmd(SimpleNamespace(load_format=load_format))
+
+    monkeypatch.setattr(preload.PreloadSubcommand, "cmd", staticmethod(native_cmd))
+    monkeypatch.setattr(main, "main", cli_main)
+    glm53_preload_cli.run_cli()
+    assert preload.PreloadSubcommand.cmd is native_cmd
+
+    cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=load_format))
+    monkeypatch.setattr(daemon, "_run_daemon",
+                        lambda g, l, config: events.append(("rank", config.load_config.load_format)))
+    glm53_preload_cli._run_with_plugins(0, 0, cfg)
+    setup = ["plugins", "register"] if load_format in (LOAD_FORMAT, RAW_LOAD_FORMAT) else ["plugins"]
+    assert events == [*setup, ("parent", load_format), *setup, ("rank", load_format)]

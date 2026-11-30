@@ -5,8 +5,6 @@ from collections.abc import Iterable, Iterator
 from dataclasses import replace
 import re
 
-import os
-
 import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
@@ -22,6 +20,8 @@ from vllm.model_executor.utils import set_weight_attrs
 
 METHOD = "slimquant_w4a8"
 LOAD_FORMAT = "hcu_glm53_slimquant_preload"
+RAW_LOAD_FORMAT = "hcu_glm53_slimquant_preload_raw"
+PRELOAD_FORMATS = (LOAD_FORMAT, RAW_LOAD_FORMAT)
 MODEL_TYPES = ("glm5_next", "glm5_next_mtp")
 EXPERT_MODEL_TYPES = (*MODEL_TYPES, "glm5_next_text")
 MTP_LAYER = 45
@@ -129,13 +129,14 @@ def translate_weights(
 
 
 class Glm53RawExperts(FusedMoEMethodBase):
-    """IPC serializes the raw expert parameters without a packing transform."""
+    """Load raw checkpoint experts and optionally pack target weights for IPC."""
 
     supports_pre_processed_weights = True
 
-    def __init__(self, moe_config, *, mtp: bool):
+    def __init__(self, moe_config, *, mtp: bool, pack_hipc: bool = False):
         super().__init__(moe_config)
         self.mtp = mtp
+        self.pack_hipc = pack_hipc
 
     def create_weights(self, layer, num_experts, hidden_size,
                        intermediate_size_per_partition, params_dtype, **attrs):
@@ -166,7 +167,7 @@ class Glm53RawExperts(FusedMoEMethodBase):
 
     @torch.no_grad()
     def process_weights_after_loading(self, layer):
-        if self.mtp or os.environ.get("GLM53_PRELOAD_HIPC_PACK") != "1":
+        if self.mtp or not self.pack_hipc:
             return
         from .glm53_packed_w4a8 import get_ops, pack_glm53_hipc
 
@@ -216,14 +217,19 @@ class Glm53PreloadConfig(QuantizationConfig):
             return UnquantizedLinearMethod()
         if not isinstance(layer, RoutedExperts):
             return None
-        config = get_current_vllm_config().model_config.hf_config
+        vllm_config = get_current_vllm_config()
+        config = vllm_config.model_config.hf_config
         match = _LAYER.search(prefix)
         if getattr(config, "model_type", None) not in EXPERT_MODEL_TYPES or match is None:
             raise ValueError(f"unsupported GLM-5.3 expert path {prefix}")
         index = int(match.group(1))
         if not 3 <= index <= MTP_LAYER:
             raise ValueError(f"unsupported GLM-5.3 expert layer {index}")
-        return Glm53RawExperts(layer.moe_config, mtp=index == MTP_LAYER)
+        return Glm53RawExperts(
+            layer.moe_config,
+            mtp=index == MTP_LAYER,
+            pack_hipc=vllm_config.load_config.load_format == LOAD_FORMAT,
+        )
 
 
 def _draft_checkpoint_weights(

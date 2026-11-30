@@ -19,12 +19,12 @@ class Glm53DecodeBenchConnector(DecodeBenchConnector):
         if type(min_prompt) is not int or min_prompt < 0:
             raise ValueError("min_prompt_tokens must be a nonnegative integer")
         scheduler = self.connector_scheduler
+        self._computed_before_fill: dict[str, int] = {}
         if scheduler is None:
             return
         available_tokens = scheduler.get_num_new_matched_tokens
         allocate = scheduler.update_state_after_alloc
-        finished = scheduler.request_finished
-        computed_before_fill = {}
+        computed_before_fill = self._computed_before_fill
 
         def match_prefix(request, num_computed_tokens):
             if request.num_prompt_tokens < min_prompt:
@@ -50,10 +50,13 @@ class Glm53DecodeBenchConnector(DecodeBenchConnector):
             )
             return allocate(prefix, blocks, num_external_tokens)
 
-        def finish_request(request):
-            computed_before_fill.pop(request.request_id, None)
-            return finished(request)
-
         scheduler.get_num_new_matched_tokens = match_prefix
         scheduler.update_state_after_alloc = allocate_prefix
-        scheduler.request_finished = finish_request
+
+    def request_finished(self, request, block_ids):
+        self._computed_before_fill.pop(request.request_id, None)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(self, request, block_ids):
+        self._computed_before_fill.pop(request.request_id, None)
+        return super().request_finished_all_groups(request, block_ids)
