@@ -167,3 +167,57 @@ def test_apply_capture_uses_same_admission_without_changing_math(admitted):
         with pytest.raises(RuntimeError, match="eager configuration"):
             ns["apply"](owner, layer, tensor, 1, 2, None, None)
         assert seen == []
+
+class ImageLimits:
+    language_model_only = False
+
+    def __init__(self, image=1, video=0):
+        self.limits = {"image": image, "video": video}
+
+    def get_limit_per_prompt(self, modality):
+        return self.limits[modality]
+
+
+def image_prefix_config():
+    cfg = current()
+    cfg.model_config.architectures = ["HYV4FlashVLForConditionalGeneration"]
+    cfg.model_config.is_submodel_config = False
+    cfg.model_config.multimodal_config = ImageLimits()
+    cfg.attention_config = NS(hisparse_config=None)
+    cfg.speculative_config = None
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.kernel_config = NS(moe_backend="aiter")
+    cfg.compilation_config.cudagraph_mm_encoder = False
+    return cfg
+
+
+def test_image_prefix_uses_native_graph_runner(api):
+    cfg = image_prefix_config()
+    assert validate(api, cfg) is True
+    child = deepcopy(cfg)
+    child.model_config.architectures = ["HYV4FlashForCausalLM"]
+    child.model_config.is_submodel_config = True
+    assert validate(api, child) is True
+    from _flash_w4a8_contract.fullgraph_runner import is_qualified_config
+
+    assert is_qualified_config(cfg, breakable=False) is False
+
+
+@pytest.mark.parametrize("section,field,value", [
+    (None, "speculative_config", NS(method="dfly", num_speculative_tokens=5)),
+    (None, "kv_transfer_config", object()),
+    ("attention_config", "hisparse_config", object()),
+    ("model_config", "architectures", ["HYV4FlashForCausalLM"]),
+    ("model_config", "multimodal_config", None),
+    ("model_config", "multimodal_config", ImageLimits(image=2)),
+    ("model_config", "multimodal_config", ImageLimits(video=1)),
+    ("compilation_config", "cudagraph_mm_encoder", True),
+    ("parallel_config", "tensor_parallel_size", 8),
+    ("cache_config", "enable_prefix_caching", False),
+    ("kernel_config", "moe_backend", "auto"),
+])
+def test_image_prefix_graph_rejects_unverified_combinations(api, section, field, value):
+    cfg = image_prefix_config()
+    setattr(cfg if section is None else getattr(cfg, section), field, value)
+    with pytest.raises(NotImplementedError):
+        validate(api, cfg)

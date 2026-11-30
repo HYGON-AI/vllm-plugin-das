@@ -205,11 +205,49 @@ def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
         )
 
 
+def _admits_image_prefix_graph(cfg, *, breakable):
+    """Use the Core V2 decoder Graph manager for the single-image lane."""
+    if breakable:
+        return False
+    model, parallel, compilation = (
+        cfg.model_config, cfg.parallel_config, cfg.compilation_config
+    )
+    mm = model.multimodal_config
+    if (mm is None or mm.language_model_only
+            or mm.get_limit_per_prompt("image") != 1
+            or mm.get_limit_per_prompt("video") != 0):
+        return False
+    # Core's text-child config keeps the parent's multimodal request limits.
+    arch = (
+        "HYV4FlashForCausalLM"
+        if model.is_submodel_config
+        else "HYV4FlashVLForConditionalGeneration"
+    )
+    return (
+        model.architectures == [arch]
+        and cfg.use_v2_model_runner
+        and model.enforce_eager is False
+        and not model.enable_prompt_embeds
+        and model.hf_text_config.model_type == "hy_v4_flash"
+        and parallel.tensor_parallel_size == 4
+        and type(parallel.disable_custom_all_reduce) is bool
+        and cfg.kernel_config.moe_backend == "aiter"
+        and cfg.speculative_config is None
+        and cfg.kv_transfer_config is None
+        and cfg.attention_config.hisparse_config is None
+        and cfg.cache_config.cache_dtype == "fp8_ds_mla"
+        and cfg.cache_config.enable_prefix_caching is True
+        and compilation.mode.name == "VLLM_COMPILE"
+        and compilation.cudagraph_mode.name == "FULL_AND_PIECEWISE"
+        and not compilation.cudagraph_mm_encoder
+    )
+
+
 def validate_w4a8_execution(vllm_config):
     """Return Graph admission; preserve ordinary-TP eager execution.
 
-    Reuse the same scoped configuration predicate as the model Graph banks.
-    This is an admission check, not evidence of model numerical acceptance.
+    The text DFly runner has its own admission. The single-image prefix-cache
+    lane uses the native decoder Graph manager and the normal encoder path.
     """
     validate_flash_quant_parallelism(vllm_config)
     if vllm_config.model_config.enforce_eager:
@@ -219,12 +257,13 @@ def validate_w4a8_execution(vllm_config):
     )
     from .fullgraph_runner import is_qualified_config
 
-    if not is_qualified_config(
-        vllm_config, breakable=is_breakable_cudagraph_enabled()
-    ):
+    breakable = is_breakable_cudagraph_enabled()
+    if not (is_qualified_config(vllm_config, breakable=breakable)
+            or _admits_image_prefix_graph(vllm_config, breakable=breakable)):
         raise NotImplementedError(
-            "Channel W4A8 Graph execution requires the qualified Flash "
-            "V2 TP4 DFly5 FULL_AND_PIECEWISE configuration"
+            "Channel W4A8 Graph execution requires a qualified Flash V2 "
+            "FULL_AND_PIECEWISE configuration: text DFly5 or TP4 single-image "
+            "prefix caching with AITER MoE and without DFly or HiSparse"
         )
     return True
 
