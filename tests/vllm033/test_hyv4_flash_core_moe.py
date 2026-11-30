@@ -328,10 +328,17 @@ class _Harness:
             store_dtype = "fp8"
         class CompressedTensorsConfig:
             pass
+        class AiterW4A8Config:
+            pass
         self.fp8_config = Fp8Config
+        self.aiter_w4a8_config = AiterW4A8Config
         inject("vllm.model_executor.layers.quantization.fp8", Fp8Config=Fp8Config)
         inject("vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
                CompressedTensorsConfig=CompressedTensorsConfig)
+        inject(
+            "hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe",
+            HYV4FlashAiterW4A8Config=AiterW4A8Config,
+        )
         self.quantization = _load(monkeypatch,
             "hcu_vllm_das.models.hy_v4_flash.quantization",
             ACTIVE.with_name("quantization.py"))
@@ -583,6 +590,43 @@ def test_flash_w4a8_fails_before_factory(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "mode, expected",
+    [("aiter_w4a8", True), ("reference", True), ("fp8", False), ("unquantized", False)],
+)
+def test_flash_w4a8_router_binding(monkeypatch, mode, expected):
+    h = _Harness(monkeypatch)
+    path = "hcu_vllm_das.models.hy_v4_flash"
+    old_router, stable_router = object(), object()
+
+    def replace_router(router):
+        assert router is old_router
+        return stable_router
+
+    stable = ModuleType(path + ".router")
+    stable.HYV4FlashStableRouter = SimpleNamespace(from_router=replace_router)
+    monkeypatch.setitem(sys.modules, stable.__name__, stable)
+
+    factory = h.active.FusedMoEFactory
+
+    def make_experts(*args, **kwargs):
+        experts = factory(*args, **kwargs)
+        experts.router = old_router
+        return experts
+
+    prepared = {
+        "aiter_w4a8": h.aiter_w4a8_config(),
+        "reference": object(),
+        "fp8": h.fp8_config(),
+        "unquantized": None,
+    }[mode]
+    monkeypatch.setattr(h.active, "FusedMoEFactory", make_experts)
+    monkeypatch.setattr(h.active, "_check_quantization", lambda *a, **k: prepared)
+    backend = "adapter_reference" if mode == "reference" else "disabled"
+    model = h.active.HYV4FlashMoE(_config(flash_w4a8_backend=backend))
+    assert model.experts.router is (stable_router if expected else old_router)
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("enable_expert_parallel", True),
@@ -639,6 +683,7 @@ def test_production_imports_only_core_and_no_registration():
     ]
     assert all(
         module.startswith(("vllm.", "torch", "transformers",
+                           "hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe",
                            "hcu_vllm_das.models.hy_v4_flash.quantization",
                            "hcu_vllm_das.models.hy_v4_flash.router")) for module in imports
     )
@@ -695,8 +740,12 @@ def test_quant_config_is_prepared_for_dense_and_moe(monkeypatch):
 @pytest.mark.parametrize("eager", [False,True])
 def test_channel_w4a8_checks_execution_at_quantization_boundary(monkeypatch,eager):
     h = _Harness(monkeypatch)
-    current = SimpleNamespace(parallel_config=h.parallel,lora_config=None,
-                              model_config=SimpleNamespace(enforce_eager=eager))
+    current = SimpleNamespace(
+        parallel_config=h.parallel,
+        lora_config=None,
+        model_config=SimpleNamespace(enforce_eager=eager, multimodal_config=None),
+        compilation_config=None,
+    )
     monkeypatch.setattr(sys.modules["vllm.config"],"get_current_vllm_config",lambda:current)
     ct_type = sys.modules["vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"].CompressedTensorsConfig
     quant = ct_type()

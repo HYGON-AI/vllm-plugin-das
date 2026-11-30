@@ -188,9 +188,17 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 reduce_results=True,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
             )
-        # W4A8's eager reference combines router slots in deterministic score
-        # order. This is an instance-local Core router, not a global patch.
-        if getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference":
+        # Normalize W4A8 weights in a deterministic expert slot order.
+        use_stable_router = (
+            getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference"
+        )
+        if not use_stable_router and latent is not None and quant_config is not None:
+            from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import (
+                HYV4FlashAiterW4A8Config,
+            )
+
+            use_stable_router = isinstance(quant_config, HYV4FlashAiterW4A8Config)
+        if use_stable_router:
             from hcu_vllm_das.models.hy_v4_flash.router import HYV4FlashStableRouter
 
             self.experts.router = HYV4FlashStableRouter.from_router(self.experts.router)
