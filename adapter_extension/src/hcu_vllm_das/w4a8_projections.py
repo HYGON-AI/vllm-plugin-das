@@ -95,7 +95,7 @@ def _project_checkpoint_wo_a(self, attn_out, positions):
     groups, rank = self.n_local_groups, self.o_lora_rank
     if attn_out.shape[0] == 0:
         return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
-    from hcu_adapter.kernels.grouped_int8_wo_a import supported
+    from hcu_adapter.kernels.grouped_int8_wo_a_triton import supported
 
     weight = self.wo_a.weight
     live = attn_out[:, :self.n_local_heads]
