@@ -15,10 +15,10 @@ DFly5. The graph runner qualifies the actual worker device. Direct VllmConfig
 construction keeps Core's CUDA guard.
 
 The reviewed Core has three HiSparse-dependent sites: runner selection, the
-inline constraints, and late HMA validation. Explicit V2 makes runner selection
-identical while the private field is hidden. The original post-init performs ALL
-other normalization/platform/MM/runner/HMA effects; we replay the constraints
-against its final result. No post-init or platform hook is run a second time.
+inline constraints, and late HMA validation. We require Core to select V2 while
+the private field is hidden. The original post-init performs ALL other
+normalization/platform/MM/runner/HMA effects; we replay the constraints against
+its final result. No post-init or platform hook is run a second time.
 """
 
 import ast
@@ -98,6 +98,30 @@ _state = None
 _failure = None
 _publishing = False
 _constructed = {}
+
+
+def extension_spec():
+    from hcu_adapter.extensions import ExtensionSpec
+
+    def activate(context):
+        if (context.vllm_version or "").partition("+")[0] != "0.33.0":
+            return
+        if not _is_hcu(_load_bindings()):
+            return
+        # Install before the first EngineArgs call. The wrappers select using
+        # the parsed config, including its serialized form in the workers.
+        install_compat()
+
+    return ExtensionSpec(
+        name="das-hcu-hyv4-flash-hisparse", api_version=1, priority=73,
+        capabilities=frozenset(), activate=activate,
+    )
+
+
+def is_installed() -> bool:
+    """Report whether the startup extension installed the config factory."""
+    with _lock:
+        return _state is not None and _state["pid"] == os.getpid()
 
 
 def _after_fork():
@@ -274,8 +298,8 @@ def _require_model(model, bindings, *, graph=False):
         raise ValueError(
             "HiSparse requires a full language model, not an encoder/submodel view"
         )
-    if bindings[5].VLLM_USE_V2_MODEL_RUNNER is not True:
-        raise ValueError("HCU HiSparse requires explicit VLLM_USE_V2_MODEL_RUNNER=1")
+    if bindings[5].VLLM_USE_V2_MODEL_RUNNER is False:
+        raise ValueError("HiSparse requires Model Runner V2; remove VLLM_USE_V2_MODEL_RUNNER=0")
     if (model.enforce_eager is not (not graph) or model.dtype != bindings[7].bfloat16):
         raise ValueError(
             "HCU HiSparse requires BF16 model dtype and matching eager or graph execution"
@@ -291,8 +315,7 @@ def _require_model(model, bindings, *, graph=False):
 def _graph_requested(value, *, final):
     kv = value.kv_transfer_config
     dtype = (value.cache_config.cache_dtype if final else getattr(value, "kv_cache_dtype", "auto"))
-    return (os.environ.get("HCU_VLLM_HY4_HISPARSE") == "1"
-            and getattr(kv, "kv_connector", None) == "HCUHiSparseConnector"
+    return (getattr(kv, "kv_connector", None) == "HCUHiSparseConnector"
             and getattr(kv, "kv_connector_module_path", None) == _PLANNER_MODULE
             and dtype == "fp8_ds_mla")
 
@@ -749,6 +772,8 @@ def _construct(original, args, usage_context, headless, bindings):
         raise RuntimeError(
             "HiSparse Core factory output identity/attention state drift"
         )
+    if not config.use_v2_model_runner:
+        raise ValueError("Core selected Model Runner V1; HCU HiSparse requires V2")
     if args.attention_config.hisparse_config is not requested_hisparse or requested_hisparse != snapshot:
         raise ValueError("HiSparse caller input mutated during Core construction")
     graph = _graph_requested(config, final=True)
@@ -859,7 +884,6 @@ def install_compat() -> bool:
 
             @wraps(original)
             def wrapper(self, usage_context=None, headless=False):
-                check_health()
                 attention = getattr(self, "attention_config", None)
                 if (
                     not _is_hcu(bindings)
@@ -869,6 +893,7 @@ def install_compat() -> bool:
                     return original(
                         self, usage_context=usage_context, headless=headless
                     )
+                check_health()
                 return _construct(original, self, usage_context, headless, bindings)
 
             owners = (

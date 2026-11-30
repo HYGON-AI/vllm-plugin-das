@@ -5,7 +5,6 @@ from pathlib import Path
 import runpy
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
 
 
 SOURCE = (Path(__file__).resolve().parents[2] / 'adapter_extension/src/hcu_vllm_das'
@@ -121,13 +120,10 @@ class TestResidentReader(unittest.TestCase):
                                   kv_connector_module_path='hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat'),
         )
         self.assertTrue(runner['is_qualified_config'](cfg, breakable=False))
-        with patch.dict('os.environ', {'HCU_VLLM_HY4_HISPARSE': '0'}):
-            self.assertFalse(runner['_admits_hisparse_graph'](cfg))
-        with patch.dict('os.environ', {'HCU_VLLM_HY4_HISPARSE': '1'}):
-            self.assertTrue(runner['_admits_hisparse_graph'](cfg))
-            cfg.attention_config.hisparse_config = None
-            self.assertFalse(runner['_admits_hisparse_graph'](cfg))
-            cfg.attention_config.hisparse_config = object()
+        self.assertTrue(runner['_admits_hisparse_graph'](cfg))
+        cfg.attention_config.hisparse_config = None
+        self.assertFalse(runner['_admits_hisparse_graph'](cfg))
+        cfg.attention_config.hisparse_config = object()
         cfg.parallel_config.tensor_parallel_size = 8
         self.assertFalse(runner['is_qualified_config'](cfg, breakable=False))
         cfg.parallel_config.tensor_parallel_size = 4

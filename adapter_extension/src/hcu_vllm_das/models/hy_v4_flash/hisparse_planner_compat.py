@@ -477,10 +477,10 @@ def _resolve_indexpool_specs(config, specs, attn_layers):
 
 def resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers):
     """Owned worker entry point. Native non-target delegation is exact once."""
+    if _state is not None and not _is_connector(vllm_config.kv_transfer_config):
+        return _state['spec_original'](vllm_config, kv_cache_spec, attn_layers)
     check_health()
     original = _state['spec_original']
-    if not _is_connector(vllm_config.kv_transfer_config):
-        return original(vllm_config, kv_cache_spec, attn_layers)
     _validate_owned(vllm_config)
     if not any(_is_indexpool_spec(v) for v in kv_cache_spec.values()):
         return original(vllm_config, kv_cache_spec, attn_layers)
@@ -618,9 +618,9 @@ def install_compat() -> bool:
 
             @wraps(original)
             def resolve(vllm_config):
-                check_health()
                 if not _is_connector(vllm_config.kv_transfer_config):
                     return original(vllm_config)
+                check_health()
                 _validate_owned(vllm_config)
                 native = original(vllm_config)
                 if type(native) is not planning.DefaultKVCacheConfigBuilder:

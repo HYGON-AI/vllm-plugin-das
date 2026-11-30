@@ -189,8 +189,7 @@ def validate_dfly_runtime(vllm_config) -> None:
     from .fullgraph_runner import _is_hisparse_connector
 
     # EngineArgs temporarily holds the connector before its resolved HiSparse config.
-    hisparse = (os.environ.get("HCU_VLLM_HY4_HISPARSE") == "1"
-                and _is_hisparse_connector(vllm_config))
+    hisparse = _is_hisparse_connector(vllm_config)
     if getattr(vllm_config.attention_config, "hisparse_config", None) is not None and not hisparse:
         raise NotImplementedError("HiSparse + DFly joint runtime remains unqualified")
     p = vllm_config.parallel_config
