@@ -79,10 +79,7 @@ class WindowBalancedPCPManager(PCPManager):
             # Both the complete and trimmed row counts now agree on all ranks.
             local._hcu_equal_replay_window = self.window
         elif self._rotate_cached(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
-            requests = len(input_batch.num_scheduled_tokens)
-            peers = self.pcp_world_size
-            local._hcu_rotated_replay = (requests * self.window,
-                                         ((requests + peers - 1) // peers) * self.window)
+            local._hcu_rotated_replay = self.pcp_world_size * self.window
         return local
 
 
@@ -94,13 +91,13 @@ class WindowBalancedModelState(DeepseekV41ModelState):
             # is also equal on all peers. No extra collective is necessary.
             num_padded = int(kept_lens.sum())
         rotated = getattr(input_batch, '_hcu_rotated_replay', None)
-        if rotated is not None and rotated[0] == num_padded:
+        if rotated is not None and rotated == num_padded:
             # The global total is exactly one window per prompt. Prompt
             # logprobs can keep longer rows and use Core padding instead.
             # One 128-row window is live on each of eight gfx938 ranks. The
             # first width above the 256-row short dispatch was checked against
             # the full replay; input projections keep their native extent.
-            num_padded = min(num_padded, max(257, rotated[1]))
+            num_padded = min(num_padded, 257)
             input_batch._hcu_replay_padding = num_padded
         return super()._kept_input_batch(input_batch, slot_mappings, replay_start,
                                          kept_lens, num_padded)
