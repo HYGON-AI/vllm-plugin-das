@@ -2,7 +2,7 @@
 import asyncio
 import copy
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import queue
 from collections import OrderedDict
 from types import SimpleNamespace as NS
@@ -140,6 +140,43 @@ def test_early_pd_publication_submits_l3_jobs_once():
         connector.start_load_kv(None)
     assert calls == ['record L3', (metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready),
                      'record P/D', 'wait P/D', 'publish']
+
+
+@pytest.mark.parametrize(('status', 'read_succeeded'), [
+    (m.core.RequestStatus.FINISHED_ABORTED, True),
+    (m.core.RequestStatus.FINISHED_ERROR, False),
+])
+def test_finished_request_retains_blocks_while_l3_read_is_running(status, read_succeeded):
+    scheduler = bare_scheduler()
+    scheduler._has_compressor_state = False
+    scheduler._l3_store = m.SchedulerStore(None, 64, None)
+    request = NS(request_id='req', kv_transfer_params=None, status=status)
+    scheduler._l3_store.pending_loads['req'] = 64
+
+    worker = m.WorkerStore(NS(close=lambda: None), None, None)
+    read = Future()
+    assert read.set_running_or_notify_cancel()
+    worker.loads['req'] = read
+
+    def poll():
+        return worker.collect(NS(finished_sending=set(), finished_recving=set(),
+                                 failed_recving=set()))
+
+    try:
+        assert scheduler.request_finished(request, ([1],)) == (True, None)
+        assert 'req' in scheduler._l3_store.pending_loads
+        assert not poll().finished_recving
+        assert not scheduler._l3_store.saves
+
+        read.set_result(read_succeeded)
+        results = poll()
+        assert results.finished_recving == {'req'}
+        assert results.failed_recving == (set() if read_succeeded else {'req'})
+        scheduler._l3_store.update_load_results(results)
+        assert not scheduler._l3_store.pending_loads
+        assert not scheduler._l3_store.failed
+    finally:
+        worker.close()
 
 
 def registrations(split=True):

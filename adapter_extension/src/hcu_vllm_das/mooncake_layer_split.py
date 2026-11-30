@@ -670,7 +670,10 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
                 self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
-            l3.forget(request.request_id)
+            if l3.finish_request(request.request_id):
+                # A read can still write directly to these blocks. Core
+                # releases finished requests on aggregated finished_recving.
+                return True, result[1]
             if request.status in (core.RequestStatus.FINISHED_STOPPED,
                                   core.RequestStatus.FINISHED_LENGTH_CAPPED):
                 return l3.save_finished(request, block_ids, result[0]) or result[0], result[1]

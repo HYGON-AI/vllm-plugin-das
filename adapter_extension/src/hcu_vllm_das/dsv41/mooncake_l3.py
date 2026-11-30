@@ -250,7 +250,7 @@ class SchedulerStore:
         self.store = store
         self.hits = {}
         self.failed = set()
-        self.pending_loads = {}
+        self.pending_loads: dict[str, int | None] = {}
         self.loads = {}
         self.saves = {}
 
@@ -303,16 +303,23 @@ class SchedulerStore:
 
     def update_load_results(self, results):
         failed = results.failed_recving or ()
-        self.failed.update(req_id for req_id in failed if req_id in self.pending_loads)
+        self.failed.update(req_id for req_id in failed
+                           if self.pending_loads.get(req_id) is not None)
         for req_id in results.finished_recving or ():
             tokens = self.pending_loads.pop(req_id, None)
             if tokens is not None and req_id not in self.failed:
                 logger.info('Mooncake L3 restored %d prefix tokens for %s', tokens, req_id)
 
-    def forget(self, request_id):
+    def finish_request(self, request_id):
+        """Return whether to lease the blocks until the read completion arrives."""
         self.hits.pop(request_id, None)
-        self.pending_loads.pop(request_id, None)
         self.failed.discard(request_id)
+        if request_id not in self.pending_loads:
+            return False
+        # Retain the lease for the already planned read, but drop retry and
+        # restore-reporting state for the finished request.
+        self.pending_loads[request_id] = None
+        return True
 
     def add_metadata(self, metadata):
         metadata.hcu_l3_loads, self.loads = self.loads, {}
