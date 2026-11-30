@@ -79,7 +79,7 @@ def run_hy4_mega_experts(provider, hidden, physical_ids, weights, packed, buffer
     if rows and eplb is not None:
         from .megamoe_eplb import stage_logical
 
-        stage_logical(hidden, physical_ids, weights, buffer, eplb, offset)
+        stage_logical(hidden, physical_ids, weights, staging, eplb, offset)
         if not getattr(buffer, "_hy4_logical_stage_seen", False):
             buffer._hy4_logical_stage_seen = True
             if buffer.group.rank() == 0:
@@ -308,14 +308,15 @@ def install_hy4_w4a8_mega_kernel(method, layer):
         raise ValueError("HY4 W4A8 MegaMoE does not support DBO or LoRA")
     ep = get_ep_group()
     hang_fix = os.getenv("W4A8_HANG_FIX") == "1"
-    if hang_fix:
-        if parallel.enable_eplb or layer.global_num_experts != 256:
-            raise ValueError("HY4 W4A8 hang_fix requires 256 experts with EPLB disabled")
-        if not hasattr(mega._C, "w4a8_mega_moe_hang_fix"):
-            raise RuntimeError("Install the DeepGEMM W4A8 hang_fix extension")
-    elif not (method.supports_eplb and layer.global_num_experts == 272
-              and getattr(layer, "_vllm_hcu_static_eplb_row", None) is not None):
-        raise ValueError("HY4 W4A8 MegaMoE requires static R16 routing")
+    static_r16 = (parallel.enable_eplb and method.supports_eplb
+                  and layer.global_num_experts == 272
+                  and getattr(layer, "_vllm_hcu_static_eplb_row", None) is not None)
+    if not static_r16 and not (hang_fix and not parallel.enable_eplb
+                               and layer.global_num_experts == 256):
+        raise ValueError("HY4 W4A8 MegaMoE requires static R16 routing or "
+                         "256 experts with EPLB disabled and W4A8_HANG_FIX=1")
+    if hang_fix and not hasattr(getattr(mega, "_C", None), "w4a8_mega_moe_hang_fix"):
+        raise RuntimeError("Install the DeepGEMM W4A8 hang_fix extension")
     experts = layer.global_num_experts
     local_experts = experts // 16
     if not (config.model_config.enforce_eager and config.model_config.dtype == torch.bfloat16
@@ -346,7 +347,8 @@ def install_hy4_w4a8_mega_kernel(method, layer):
     buffer = _group_buffer(mega, ep, experts, capacity, w4a8=True)
     method.moe_quant_config = method.get_fused_moe_quant_config(layer)
     method.moe_kernel = Hy4MegaKernel(mega, packed, buffer, ep, layer.swiglu_limit)
-    method._hy4_static_route = method.moe_kernel.route_static if not hang_fix and os.getenv("HY4_MEGA_FUSE_EPLB") == "1" else None
+    method._hy4_static_route = (method.moe_kernel.route_static
+                                if static_r16 and os.getenv("HY4_MEGA_FUSE_EPLB") == "1" else None)
     if ep.rank_in_group == 0:
         init_logger("vllm.hy4.megamoe").info(
             "Installed HY4 W4A8 MegaMoE: layer=%s revision=%s capacity=%d",

@@ -167,3 +167,27 @@ def test_w4a8_hang_fix_stages_selected_slot_and_launches_once(rows):
     control.begin.assert_called_once_with()
     control.launch.assert_called_once_with(output, w1, w2, s1, s2, 10., True)
     provider._C.w4a8_mega_moe.assert_not_called()
+
+
+def test_fused_r16_hang_fix_writes_each_selected_slot():
+    run = _load_megamoe()["run_hy4_mega_experts"]
+    control = Mock()
+    buf = SimpleNamespace(mode="w4a8", _w4a8_hang_fix=control, num_max_tokens_per_rank=64,
+                          _hy4_logical_stage_seen=True, _hy4_w4a8_launched=True)
+    slots = [buf, object()]
+    control.begin.side_effect = slots
+    hidden = torch.empty(2, 6144, dtype=torch.bfloat16)
+    ids = torch.empty(2, 8, dtype=torch.long)
+    weights = torch.empty(2, 8)
+    packed = ((object(), object()), (object(), object()))
+    eplb = object()
+    stage = Mock()
+    with patch.dict(run.__globals__, __package__="vllm_hcu.models.hy_v4"), patch.dict(
+        "sys.modules", {"vllm_hcu.models.hy_v4.megamoe_eplb": SimpleNamespace(stage_logical=stage)}
+    ):
+        for offset, slot in enumerate(slots):
+            output = run(Mock(), hidden, ids, weights, packed, buf, 10., eplb=eplb, offset=offset)
+            stage.assert_called_with(hidden, ids, weights, slot, eplb, offset)
+            control.launch.assert_called_with(output, packed[0][0], packed[1][0],
+                                              packed[0][1], packed[1][1], 10., True)
+    assert control.launch.call_count == 2
