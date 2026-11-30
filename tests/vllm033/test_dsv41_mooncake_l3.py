@@ -135,9 +135,15 @@ class MooncakeL3Tests(unittest.TestCase):
         expected[24:27], expected[28:31] = source[8:11], source[12:15]
         expected[8:11], expected[12:15] = source[16:19], source[20:23]
         self.assertEqual(target[:32], bytes(expected))
-        first_key = next(iter(store.objects))
-        store.objects[first_key][0] = b'\x00'
+        store.objects[pages[0].key][0] = b'\x00'
         self.assertFalse(bind(target).load(store, pages, ([3, 1], [], [])))
+        self.assertTrue(bind(source).save(store, pages, ([1, 2], [], []), None))
+        # The second page disappears after lookup while the first still copies.
+        del store.objects[pages[1].key]
+        ctypes.memset(ctypes.addressof(target), 0, 32)
+        self.assertFalse(bind(target).load(store, pages, ([3, 1], [], [])))
+        self.assertEqual(target[24:32], bytes(expected[24:32]))
+        self.assertEqual(target[8:16], bytes(8))
         with self.assertRaisesRegex(ValueError, 'null or out-of-range'):
             bind(target).load(store, pages, ([0, 1], [], []))
 

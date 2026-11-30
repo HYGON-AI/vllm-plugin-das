@@ -245,6 +245,57 @@ def test_native_scheduler_rewinds_swa_after_main_prefix_hit(asynchronous):
     assert output.num_scheduled_tokens[req.request_id] == 512 - hit_tokens + 128
 
 
+@pytest.mark.parametrize('load_failed', [True, False], ids=['failed', 'succeeded'])
+def test_async_l3_pages_publish_only_after_successful_load(load_failed):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import RequestStatus
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(8, sha256)
+    scheduler = scheduler_for(False, True, caching=True)
+    manager = scheduler.kv_cache_manager
+    scheduler.recompute_kv_load_failures = True
+    scheduler.connector = NS(
+        update_connector_output=lambda _: None,
+        get_loaded_kv_cache_group_ids=lambda _: scheduler.prefix_replay_group_ids,
+    )
+    initial_free = manager.block_pool.get_num_free_blocks()
+
+    req = request('l3-restore', 513)
+    probe = request('same-prefix', 513)
+    req.block_hashes = hasher(req)
+    probe.block_hashes = hasher(probe)
+    scheduler.requests[req.request_id] = req
+
+    # The scheduler uses this allocation mode for an asynchronous L3 hit.
+    assert manager.allocate_slots(
+        req, 0, num_external_computed_tokens=512, delay_cache_blocks=True,
+    ) is not None
+    req.num_computed_tokens = 512
+    req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert manager.block_pool.get_num_free_blocks() < initial_free
+    assert not scheduler._handle_blocked_waiting_request(req)
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+    # Model the aggregate acknowledgment when any worker's L3 read failed.
+    output = KVConnectorOutput(
+        finished_recving={req.request_id},
+        failed_recving={req.request_id} if load_failed else set(),
+    )
+    assert not scheduler._handle_failed_recving(output.failed_recving)
+    scheduler._update_from_kv_xfer_finished(output)
+    assert scheduler._handle_blocked_waiting_request(req)
+    if load_failed:
+        assert req.num_computed_tokens == 0
+        assert manager.block_pool.get_num_free_blocks() == initial_free
+        assert manager.get_computed_blocks(probe)[1] == 0
+    else:
+        assert req.num_computed_tokens == 512
+        assert manager.get_computed_blocks(probe)[1] == 512
+
+
 def test_prefix_cache_hit_uses_each_pool_and_reset():
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.utils.hashing import sha256
