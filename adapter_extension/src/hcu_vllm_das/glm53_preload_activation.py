@@ -11,6 +11,7 @@ from .extension import _require_vllm_033_release_line
 CAPABILITY = "glm53-slimquant-preload"
 _lock = RLock()
 _publication = None
+_native_cli_active = False
 _failed = False
 
 
@@ -24,7 +25,17 @@ os.register_at_fork(after_in_child=_after_fork)
 
 def check_health():
     with _lock:
-        if _failed or _publication is None:
+        if _failed:
+            raise ExtensionCommitError("GLM-5.3 preload provider is not healthy")
+        if _native_cli_active:
+            from .glm53_preload_cli import native_preload_cli_is_healthy
+
+            if not native_preload_cli_is_healthy():
+                raise ExtensionCommitError("GLM-5.3 native preload command changed owner")
+            if _publication is None:
+                # The parser hook is live; loader registration follows model selection.
+                return
+        if _publication is None:
             raise ExtensionCommitError("GLM-5.3 preload provider is not healthy")
         pid, quant_registry, loader_registry, config, loader, formats = _publication
         if (pid != os.getpid()
@@ -35,9 +46,14 @@ def check_health():
 
 
 def activate(context):
+    global _native_cli_active
     _require_vllm_033_release_line(context.vllm_version)
-    if CAPABILITY not in context.requested_capabilities:
-        raise RuntimeError("GLM-5.3 preload requires explicit capability selection")
+
+    from .glm53_preload_cli import install_native_preload_cli, is_native_preload_parent
+
+    native_cli = is_native_preload_parent()
+    if not native_cli and CAPABILITY not in context.requested_capabilities:
+        raise RuntimeError("GLM-5.3 preload is inactive outside the preload command")
 
     from .glm53_int8_reference_activation import (
         CAPABILITY as REFERENCE_CAPABILITY,
@@ -47,6 +63,11 @@ def activate(context):
     if context.requested_capabilities & {REFERENCE_CAPABILITY, PACKED_CAPABILITY}:
         raise RuntimeError("GLM-5.3 preload and serving expert providers require separate processes")
 
+    if native_cli:
+        with _lock:
+            install_native_preload_cli()
+            _native_cli_active = True
+        return
     register_preload_provider()
 
 

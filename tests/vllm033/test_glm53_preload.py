@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint and native IPC admission contracts for GLM-5.3 preload."""
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -266,7 +267,8 @@ def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(
         },
     }))
     args = SimpleNamespace(
-        model=str(tmp_path), revision=None, config_format="auto", load_format=load_format,
+        model=str(tmp_path), revision=None, config_format="auto",
+        load_format=load_format, prefill_context_parallel_size=1,
     )
     events = []
     monkeypatch.delenv("HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES", raising=False)
@@ -275,22 +277,86 @@ def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(
     monkeypatch.setattr(glm53_preload_activation, "register_preload_provider",
                         lambda: events.append("register"))
 
+    stock_worker = daemon._run_daemon
+    uses_glm53_loader = expected_format in (LOAD_FORMAT, RAW_LOAD_FORMAT)
+
     def native_cmd(args):
+        worker = glm53_preload_cli._run_with_plugins if uses_glm53_loader else stock_worker
+        assert daemon._run_daemon is worker
         events.append(("parent", args.load_format))
 
     def cli_main():
-        assert daemon._run_daemon is glm53_preload_cli._run_with_plugins
         preload.PreloadSubcommand.cmd(args)
 
     monkeypatch.setattr(preload.PreloadSubcommand, "cmd", staticmethod(native_cmd))
     monkeypatch.setattr(main, "main", cli_main)
     glm53_preload_cli.run_cli()
     assert preload.PreloadSubcommand.cmd is native_cmd
+    assert daemon._run_daemon is stock_worker
+    assert args.load_format == load_format
 
-    cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=args.load_format))
-    monkeypatch.setattr(daemon, "_run_daemon",
-                        lambda g, l, config: events.append(("rank", config.load_config.load_format)))
-    glm53_preload_cli._run_with_plugins(0, 0, cfg)
-    setup = (["plugins", "register"] if expected_format in (LOAD_FORMAT, RAW_LOAD_FORMAT)
-             else ["plugins"])
-    assert events == [*setup, ("parent", expected_format), *setup, ("rank", expected_format)]
+    setup = ["plugins", "register"] if uses_glm53_loader else []
+    assert events == [*setup, ("parent", expected_format)]
+    if uses_glm53_loader:
+        cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=expected_format))
+        monkeypatch.setattr(daemon, "_run_daemon",
+                            lambda g, l, config: events.append(("rank", config.load_config.load_format)))
+        glm53_preload_cli._run_with_plugins(0, 0, cfg)
+        assert events[-3:] == [*setup, ("rank", expected_format)]
+
+
+@pytest.mark.parametrize("pcp", [1, 8])
+def test_stock_cli_activates_glm53_preload_before_native_dispatch(monkeypatch, tmp_path, pcp):
+    from vllm import plugins
+    from vllm.entrypoints.cli import main, preload
+    from vllm.model_executor.model_loader.weight_cache import daemon
+
+    from hcu_vllm_das import glm53_preload_activation as activation, glm53_preload_cli as cli
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next",
+        "quantization_config": {
+            "quant_method": "slimquant_w4a8", "weight_bits": 4, "group_size": -1,
+            "sym": True, "w4_dir": True, "moe_int8_layers": [45],
+        },
+    }))
+    argv = ["vllm", "preload", "--model", str(tmp_path), "--enable-expert-parallel"]
+    if pcp == 8:
+        argv += ["--prefill-context-parallel-size", "8"]
+    else:
+        argv += ["--data-parallel-size", "8", "--data-parallel-size-local", "8"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.delenv("GLM53_PRELOAD_PCP8", raising=False)
+    monkeypatch.setattr(plugins, "plugins_loaded", False)
+    monkeypatch.setattr(cli, "_native_cli", None)
+    monkeypatch.setattr(activation, "_native_cli_active", False)
+    stock_worker = daemon._run_daemon
+    seen = []
+
+    def adapter_callback():
+        spec = activation.extension_spec()
+        spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+        spec.check_health()
+        seen.append("cli")
+
+    discover = plugins.load_plugins_by_group
+
+    def discover_plugins(group):
+        if group == plugins.DEFAULT_PLUGINS_GROUP:
+            return {"hcu_adapter": adapter_callback}
+        return discover(group)
+
+    def native_cmd(args):
+        assert args.load_format == LOAD_FORMAT
+        assert args.prefill_context_parallel_size == 1
+        assert args.data_parallel_size == args.data_parallel_size_local == 8
+        worker = cli._run_pcp8_with_plugins if pcp == 8 else cli._run_with_plugins
+        assert daemon._run_daemon is worker
+        seen.append("dispatch")
+
+    monkeypatch.setattr(plugins, "load_plugins_by_group", discover_plugins)
+    monkeypatch.setattr(activation, "register_preload_provider", lambda: seen.append("register"))
+    monkeypatch.setattr(preload.PreloadSubcommand, "cmd", staticmethod(native_cmd))
+    main.main()
+    assert seen == ["cli", "register", "dispatch"]
+    assert daemon._run_daemon is stock_worker

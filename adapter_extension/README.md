@@ -372,6 +372,24 @@ this directory for vLLM 0.33:
 python3 -m pip wheel --no-deps --wheel-dir ./dist ./adapter_extension
 ```
 
+### GLM-5.3 weight preloading
+
+With the HCU Adapter and Plugin installed in the pinned vLLM 0.33 image,
+use the stock vLLM console command for the SlimQuant producer. The
+Plugin reads the model's checkpoint config to select its loader.
+
+| Producer topology | Parallel options for `vllm preload --model "$MODEL_PATH"` |
+| --- | --- |
+| TP1 / DP8 / EP8 | `--tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel` |
+| TP1 / PCP8 / EP8 | `--tensor-parallel-size 1 --prefill-context-parallel-size 8 --enable-expert-parallel` |
+
+Use a separate weight cache socket directory for each topology. For
+PCP8, the Plugin loads the corresponding eight EP shards through native
+DP8 rank placement and publishes the matching PCP8 IPC keys. Keep the
+producer and consumer model, precision, cache settings and MTP settings
+consistent. Set `--load-format ipc_cache` on `vllm serve`
+when consuming the preloaded weights.
+
 ## Production installation
 
 Start with a fresh virtual environment or image containing the matching HCU

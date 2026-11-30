@@ -1,7 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run the pinned vLLM preload CLI with general plugins in each spawned rank."""
+"""GLM-5.3 integration for the pinned native vLLM preload command."""
 
+from copy import copy
+from functools import wraps
+from multiprocessing import current_process
 import os
+from pathlib import Path
+import sys
+
+_native_cli = None
+
+
+def is_native_preload_parent():
+    return (sys.argv[1:2] == ["preload"] and Path(sys.argv[0]).name == "vllm"
+            and current_process().name == "MainProcess")
 
 
 def _resolve_load_format(args):
@@ -40,15 +52,18 @@ def _run_with_plugins(global_rank, local_rank, vllm_config, *args, **kwargs):
     from vllm.model_executor.model_loader.weight_cache import daemon
 
     _load_preload_plugins(vllm_config.load_config.load_format)
-    args = (global_rank, local_rank, vllm_config, *args)
-    if os.environ.get("GLM53_PRELOAD_PCP8") != "1":
-        return daemon._run_daemon(*args, **kwargs)
+    return daemon._run_daemon(global_rank, local_rank, vllm_config, *args, **kwargs)
 
+
+def _run_pcp8_with_plugins(global_rank, local_rank, vllm_config, *args, **kwargs):
     from dataclasses import replace
+
+    from vllm.model_executor.model_loader.weight_cache import daemon
 
     from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
     from vllm.logger import init_logger
 
+    _load_preload_plugins(vllm_config.load_config.load_format)
     logger = init_logger(__name__)
 
     class Glm53PCP8Producer(daemon.WeightCacheDaemon):
@@ -87,16 +102,15 @@ def _run_with_plugins(global_rank, local_rank, vllm_config, *args, **kwargs):
     original = daemon.WeightCacheDaemon
     daemon.WeightCacheDaemon = Glm53PCP8Producer
     try:
-        return daemon._run_daemon(*args, **kwargs)
+        return daemon._run_daemon(global_rank, local_rank, vllm_config, *args, **kwargs)
     finally:
         daemon.WeightCacheDaemon = original
 
 
-def run_cli():
+def _native_interfaces():
     from importlib.metadata import version
     from inspect import signature
 
-    from vllm.entrypoints.cli.main import main
     from vllm.entrypoints.cli.preload import PreloadSubcommand
     from vllm.model_executor.model_loader.weight_cache import daemon
 
@@ -108,25 +122,86 @@ def run_cli():
     native = daemon._run_daemon
     if version("vllm") != expected_version or tuple(signature(native).parameters) != expected_parameters:
         raise RuntimeError("Unverified vLLM preload daemon ABI")
-    native_cmd = PreloadSubcommand.cmd
+    return PreloadSubcommand, daemon
 
+
+def _preload_command(native_cmd, daemon):
+    @wraps(native_cmd)
     def preload(args):
-        # Native preload serializes this load format into both target and
-        # draft rank configs, so workers inherit the parent's decision.
-        args.load_format = _resolve_load_format(args)
-        _load_preload_plugins(args.load_format)
-        return native_cmd(args)
+        from .quantization.glm53_preload import PRELOAD_FORMATS
 
-    # The official command resolves this callable when spawning ranks.
-    # Keep the import and plugin initialization in the child target so the
-    # fresh interpreter can first finish unpickling the process and config.
-    PreloadSubcommand.cmd = staticmethod(preload)
-    daemon._run_daemon = _run_with_plugins
+        load_format = _resolve_load_format(args)
+        if load_format not in PRELOAD_FORMATS:
+            return native_cmd(args)
+
+        args = copy(args)
+        args.load_format = load_format
+        worker = _run_with_plugins
+        if args.prefill_context_parallel_size != 1:
+            if (
+                args.prefill_context_parallel_size != 8
+                or args.tensor_parallel_size != 1 or args.pipeline_parallel_size != 1
+                or args.decode_context_parallel_size != 1
+                or args.data_parallel_size != 1
+                or args.data_parallel_size_local not in (None, 1)
+                or args.data_parallel_rank is not None
+                or args.data_parallel_start_rank is not None
+                or args.nnodes != 1 or args.node_rank != 0
+                or not args.enable_expert_parallel or args.enable_eplb
+            ):
+                raise ValueError("GLM-5.3 PCP preload requires single-node TP1/PCP8/EP8")
+            # Stock vLLM preload plans ranks over TP/PP/DP only. Use DP8 to
+            # load the same EP shards, then publish the matching PCP cache key.
+            args.prefill_context_parallel_size = 1
+            args.data_parallel_size = 8
+            args.data_parallel_size_local = 8
+            worker = _run_pcp8_with_plugins
+        elif os.environ.get("GLM53_PRELOAD_PCP8") == "1":
+            worker = _run_pcp8_with_plugins
+
+        _load_preload_plugins(load_format)
+        native_worker = daemon._run_daemon
+        daemon._run_daemon = worker
+        try:
+            return native_cmd(args)
+        finally:
+            daemon._run_daemon = native_worker
+
+    return preload
+
+
+def install_native_preload_cli():
+    global _native_cli
+    if _native_cli is not None:
+        if not native_preload_cli_is_healthy():
+            raise RuntimeError("GLM-5.3 preload command binding changed")
+        return
+    subcommand, daemon = _native_interfaces()
+    preload = _preload_command(subcommand.cmd, daemon)
+    # vLLM initializes general plugins while constructing its CLI parsers,
+    # before it captures this subcommand's callback for dispatch.
+    subcommand.cmd = staticmethod(preload)
+    _native_cli = os.getpid(), subcommand, preload
+
+
+def native_preload_cli_is_healthy():
+    if _native_cli is None:
+        return False
+    pid, subcommand, preload = _native_cli
+    return pid == os.getpid() and subcommand.cmd is preload
+
+
+def run_cli():
+    """Compatibility entry point for callers using the previous command."""
+    from vllm.entrypoints.cli.main import main
+
+    subcommand, daemon = _native_interfaces()
+    native_cmd = subcommand.cmd
+    subcommand.cmd = staticmethod(_preload_command(native_cmd, daemon))
     try:
         main()
     finally:
-        daemon._run_daemon = native
-        PreloadSubcommand.cmd = staticmethod(native_cmd)
+        subcommand.cmd = staticmethod(native_cmd)
 
 
 if __name__ == "__main__":
