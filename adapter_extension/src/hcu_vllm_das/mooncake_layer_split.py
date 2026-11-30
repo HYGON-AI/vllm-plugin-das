@@ -395,11 +395,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
     def start_load_kv(self, metadata):
-        if (self._draft_context and self.is_kv_producer and self.pcp_rank == 0
-                and any(ids for _, ids in metadata.reqs_to_send.values())):
-            # Finished tables arrive on a later runner step, after sample_tokens
-            # has enqueued the draft stores. Fence the producer stream before
-            # Core publishes ready to the RDMA thread.
+        if self.is_kv_producer and any(ids for _, ids in metadata.reqs_to_send.values()):
+            # Publishing before the next forward must still wait for stores
+            # from the completed request on every owner. This also covers
+            # the draft stores enqueued by sample_tokens on rank 0.
             written = torch.cuda.Event()
             written.record()
             written.synchronize()
@@ -654,3 +653,25 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
             self.connector_worker = OwnerWorker(vllm_config, self.engine_id, kv_cache_config)
         else:
             raise ValueError(f'Unknown connector role {role}')
+
+    def bind_connector_metadata(self, connector_metadata):
+        self._early_send_metadata = None
+        super().bind_connector_metadata(connector_metadata)
+        worker = self.connector_worker
+        if (worker is not None and worker.is_kv_producer
+                and any(blocks for _, blocks in connector_metadata.reqs_to_send.values())):
+            # These tables belong to requests that already finished. Publish
+            # them before MRV2 launches the next forward. The worker fences
+            # its preceding cache stores before publishing.
+            worker.start_load_kv(connector_metadata)
+            self._early_send_metadata = connector_metadata
+
+    def start_load_kv(self, forward_context, **kwargs):
+        metadata = self._connector_metadata
+        if metadata is not None and metadata is getattr(self, '_early_send_metadata', None):
+            return
+        return super().start_load_kv(forward_context, **kwargs)
+
+    def clear_connector_metadata(self):
+        super().clear_connector_metadata()
+        self._early_send_metadata = None
