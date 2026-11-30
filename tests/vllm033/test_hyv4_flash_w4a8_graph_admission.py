@@ -204,7 +204,8 @@ def test_image_prefix_uses_native_graph_runner(api):
 
 
 @pytest.mark.parametrize("section,field,value", [
-    (None, "speculative_config", NS(method="dfly", num_speculative_tokens=5)),
+    (None, "speculative_config", NS(method="dfly", num_speculative_tokens=3)),
+    (None, "speculative_config", NS(method="mtp", num_speculative_tokens=5)),
     (None, "kv_transfer_config", object()),
     ("attention_config", "hisparse_config", object()),
     ("model_config", "architectures", ["HYV4FlashForCausalLM"]),
@@ -219,5 +220,29 @@ def test_image_prefix_uses_native_graph_runner(api):
 def test_image_prefix_graph_rejects_unverified_combinations(api, section, field, value):
     cfg = image_prefix_config()
     setattr(cfg if section is None else getattr(cfg, section), field, value)
+    with pytest.raises(NotImplementedError):
+        validate(api, cfg)
+
+def test_image_prefix_graph_with_dfly5_keeps_the_native_runner(api):
+    cfg = image_prefix_config()
+    cfg.speculative_config = NS(method="dfly", num_speculative_tokens=5,
+                                enforce_eager=False, kv_cache_dtype="fp8_ds_mla")
+    before = deepcopy(cfg.speculative_config)
+    assert validate(api, cfg) is True
+    assert cfg.speculative_config == before
+    from _flash_w4a8_contract.fullgraph_runner import is_qualified_config
+
+    assert is_qualified_config(cfg, breakable=False) is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("enforce_eager", True),
+    ("kv_cache_dtype", "bfloat16"),
+])
+def test_image_prefix_graph_rejects_unqualified_dfly(api, field, value):
+    cfg = image_prefix_config()
+    cfg.speculative_config = NS(method="dfly", num_speculative_tokens=5,
+                                enforce_eager=False, kv_cache_dtype="fp8_ds_mla")
+    setattr(cfg.speculative_config, field, value)
     with pytest.raises(NotImplementedError):
         validate(api, cfg)

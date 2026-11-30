@@ -223,6 +223,7 @@ def _admits_image_prefix_graph(cfg, *, breakable):
         if model.is_submodel_config
         else "HYV4FlashVLForConditionalGeneration"
     )
+    spec = cfg.speculative_config
     return (
         model.architectures == [arch]
         and cfg.use_v2_model_runner
@@ -232,7 +233,12 @@ def _admits_image_prefix_graph(cfg, *, breakable):
         and parallel.tensor_parallel_size == 4
         and type(parallel.disable_custom_all_reduce) is bool
         and cfg.kernel_config.moe_backend == "aiter"
-        and cfg.speculative_config is None
+        and (spec is None or (
+            spec.method == "dfly"
+            and spec.num_speculative_tokens == 5
+            and not spec.enforce_eager
+            and spec.kv_cache_dtype in (None, "fp8_ds_mla")
+        ))
         and cfg.kv_transfer_config is None
         and cfg.attention_config.hisparse_config is None
         and cfg.cache_config.cache_dtype == "fp8_ds_mla"
