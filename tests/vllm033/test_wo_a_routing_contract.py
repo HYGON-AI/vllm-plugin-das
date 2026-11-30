@@ -123,6 +123,36 @@ def test_checkpoint_weights_use_live_transpose_view(routing):
     assert owner._wo_a_checkpoint_projection.call_count == 2
 
 
+def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(monkeypatch, routing):
+    from contextvars import ContextVar
+
+    pages = ContextVar('test_wo_a_prefill', default=None)
+    module(monkeypatch, 'hcu_vllm_das.dsa_prefill_pages',
+           active_prefill_pages=lambda: pages.get())
+    monkeypatch.setattr(routing.kernel, 'supported', lambda *args: True)
+    fallback = Mock(side_effect=lambda value, positions: value.flatten(1))
+    owner = NS(n_local_heads=2, n_local_groups=2, o_lora_rank=6,
+               wo_a=NS(weight=torch.ones(12, 6, dtype=torch.int8),
+                       weight_scale=torch.ones(12, 1)),
+               _wo_b_after_wo_a=lambda value: value,
+               _wo_a_grouped_int8=lambda value, *args: value.flatten(1),
+               _wo_a_checkpoint_projection=fallback)
+    project = routing.code._project_checkpoint_wo_a
+    compiled = torch.compile(lambda value: project(owner, value, None),
+                             backend='eager', fullgraph=True, dynamic=True)
+    x = torch.randn(3, 2, 6)
+    torch.testing.assert_close(compiled(x), x.flatten(1))
+    token = pages.set(object())
+    try:
+        y = torch.randn(7, 2, 6)
+        torch.testing.assert_close(compiled(y), y.flatten(1))
+        fallback.assert_not_called()
+        torch.testing.assert_close(project(owner, y, None), y.flatten(1))
+        fallback.assert_called_once()
+    finally:
+        pages.reset(token)
+
+
 @pytest.mark.parametrize('upstream_binds', [True, False])
 def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, routing, upstream_binds):
     attention = type('Attention', (), {})

@@ -90,7 +90,9 @@ def _project_checkpoint_wo_a(self, attn_out, positions):
     from .dsa_prefill_pages import active_prefill_pages
 
     fallback = self._wo_a_checkpoint_projection
-    if active_prefill_pages() is not None:
+    # Page plans are host-side state for eager LayerSplit prefills. Do not
+    # trace ContextVar.get or freeze its value into a reusable decode graph.
+    if not torch.compiler.is_compiling() and active_prefill_pages() is not None:
         return fallback(attn_out, positions)
     groups, rank = self.n_local_groups, self.o_lora_rank
     if attn_out.shape[0] == 0:
