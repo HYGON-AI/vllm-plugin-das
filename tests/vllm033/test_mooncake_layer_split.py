@@ -76,6 +76,48 @@ def bare_scheduler():
     return scheduler
 
 
+@pytest.mark.parametrize(('producer', 'blocks', 'early'), [
+    (True, [[1]], True),
+    (True, [], False),
+    (False, [], False),
+])
+def test_only_finished_producer_tables_are_submitted_before_forward(producer, blocks, early):
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    submissions = []
+    connector.connector_worker = NS(is_kv_producer=producer, start_load_kv=submissions.append)
+    metadata = m.core.MooncakeConnectorMetadata()
+    if producer:
+        metadata.reqs_to_send['p'] = ('transfer', blocks)
+
+    connector.bind_connector_metadata(metadata)
+    assert submissions == ([metadata] if early else [])
+    connector.start_load_kv(None)
+    assert submissions == [metadata]
+    connector.clear_connector_metadata()
+    assert connector._connector_metadata is None
+    assert connector._early_send_metadata is None
+
+
+@pytest.mark.parametrize(('producer', 'blocks', 'should_fence'), [
+    (True, [[1]], True),
+    (True, [], False),
+    (False, [], False),
+])
+def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, should_fence):
+    worker = bare_worker()
+    worker.is_kv_producer = producer
+    worker.pcp_rank = 3
+    metadata = m.core.MooncakeConnectorMetadata()
+    if producer:
+        metadata.reqs_to_send['p'] = ('transfer', blocks)
+    calls = []
+    event = NS(record=lambda: calls.append('record'), synchronize=lambda: calls.append('wait'))
+    with patch.object(m.torch.cuda, 'Event', return_value=event), patch.object(
+            m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
+        worker.start_load_kv(metadata)
+    assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
+
+
 def registrations(split=True):
     plan, caches = allocated(0, split)
     _, manifest = m.describe_caches(plan, caches)
