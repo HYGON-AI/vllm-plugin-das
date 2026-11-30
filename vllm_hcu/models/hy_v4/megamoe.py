@@ -73,6 +73,9 @@ def run_hy4_mega_experts(provider, hidden, physical_ids, weights, packed, buffer
     if rows > buffer.num_max_tokens_per_rank:
         raise ValueError("HY4 MegaMoE per-rank token capacity exceeded")
     w4a8 = getattr(buffer, "mode", None) == "w4a8"
+    hang_fix = getattr(buffer, "_w4a8_hang_fix", None) if w4a8 else None
+    # Prepare the slot even on an empty rank so every peer advances one epoch.
+    staging = hang_fix.begin() if hang_fix is not None else buffer
     if rows and eplb is not None:
         from .megamoe_eplb import stage_logical
 
@@ -84,13 +87,16 @@ def run_hy4_mega_experts(provider, hidden, physical_ids, weights, packed, buffer
 
                 init_logger("vllm.hy4.megamoe").info("HY4 fused R16 mapping and W4A8 input staging active")
     elif rows and w4a8:
-        _stage_w4a8(hidden, physical_ids, weights, buffer)
+        _stage_w4a8(hidden, physical_ids, weights, staging)
     elif rows:
         provider.mega_moe_preprocess(hidden.contiguous(), physical_ids.long().contiguous(),
                                      weights.float().contiguous(), buffer, rows)
     # Empty ranks must also participate in dispatch and combine.
     output = torch.empty_like(hidden)
-    if w4a8:
+    if hang_fix is not None:
+        (gate_up, gate_up_div16), (down, down_div16) = packed
+        hang_fix.launch(output, gate_up, down, gate_up_div16, down_div16, clamp, True)
+    elif w4a8:
         (gate_up, gate_up_div16), (down, down_div16) = packed
         provider._C.w4a8_mega_moe(
             output, gate_up, down, gate_up_div16, down_div16,
@@ -107,7 +113,8 @@ def run_hy4_mega_experts(provider, hidden, physical_ids, weights, packed, buffer
             from vllm.logger import init_logger
 
             init_logger("vllm.hy4.megamoe").info(
-                "Launched HY4 _C.w4a8_mega_moe via %s, rows=%d, clamp=%g",
+                "Launched HY4 W4A8 MegaMoE (hang_fix=%s) via %s, rows=%d, clamp=%g",
+                hang_fix is not None,
                 provider._C.__file__, rows, clamp,
             )
     return output
@@ -156,8 +163,8 @@ class Hy4MegaKernel:
                 self.provider, hidden_states, topk_ids, topk_weights, self.packed,
                 self.buffer, self.clamp,
             )
-        if global_num_experts != 272 or apply_router_weight_on_input:
-            raise ValueError("HY4 MegaMoE requires output-weighted physical R16 routing")
+        if global_num_experts != self.buffer.num_experts or apply_router_weight_on_input:
+            raise ValueError("HY4 MegaMoE requires output-weighted routing matching the EP buffer")
         return self._prefill(hidden_states, topk_ids, topk_weights)
 
     def _prefill(self, hidden_states, topk_ids, topk_weights, eplb=None):
@@ -300,36 +307,46 @@ def install_hy4_w4a8_mega_kernel(method, layer):
     if parallel.enable_dbo or config.lora_config is not None:
         raise ValueError("HY4 W4A8 MegaMoE does not support DBO or LoRA")
     ep = get_ep_group()
+    hang_fix = os.getenv("W4A8_HANG_FIX") == "1"
+    if hang_fix:
+        if parallel.enable_eplb or layer.global_num_experts != 256:
+            raise ValueError("HY4 W4A8 hang_fix requires 256 experts with EPLB disabled")
+        if not hasattr(mega._C, "w4a8_mega_moe_hang_fix"):
+            raise RuntimeError("Install the DeepGEMM W4A8 hang_fix extension")
+    elif not (method.supports_eplb and layer.global_num_experts == 272
+              and getattr(layer, "_vllm_hcu_static_eplb_row", None) is not None):
+        raise ValueError("HY4 W4A8 MegaMoE requires static R16 routing")
+    experts = layer.global_num_experts
+    local_experts = experts // 16
     if not (config.model_config.enforce_eager and config.model_config.dtype == torch.bfloat16
             and parallel.enable_expert_parallel and parallel.prefill_context_parallel_size == ep.world_size == 16
             and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
-            and parallel.expert_placement_strategy == "linear" and method.supports_eplb
-            and getattr(layer, "_vllm_hcu_static_eplb_row", None) is not None
-            and layer.global_num_experts == 272 and not layer.apply_router_weight_on_input
+            and parallel.expert_placement_strategy == "linear"
+            and not layer.apply_router_weight_on_input
             and layer.swiglu_limit == 10):
-        raise ValueError("HY4 W4A8 MegaMoE requires eager BF16 PCP16/EP16 static R16 and clamp=10")
+        raise ValueError("HY4 W4A8 MegaMoE requires eager BF16 PCP16/EP16 and clamp=10")
     if not hasattr(getattr(mega, "_C", None), "w4a8_mega_moe"):
         raise RuntimeError("HY4 W4A8 MegaMoE requires the DeepGEMM MegaMoe_w4a8 extension")
     if isinstance(method.moe_kernel, Hy4MegaKernel):
         raise RuntimeError("Restart HY4 MegaMoE before reloading routed expert weights")
     w1, w2 = layer.w13_weight, layer.w2_weight
     s1, s2 = layer.w13_weight_scale, layer.w2_weight_scale
-    if (w1.shape != (17, 4096, 3072) or w2.shape != (17, 6144, 1024)
+    if (w1.shape != (local_experts, 4096, 3072) or w2.shape != (local_experts, 6144, 1024)
             or w1.dtype != torch.int8 or w2.dtype != torch.int8):
         raise ValueError("Unexpected HY4 W4A8 packed INT4 layout")
-    if any(scale.dtype != torch.float32 or scale.shape not in ((17, width), (17, width, 1))
+    if any(scale.dtype != torch.float32 or scale.shape not in ((local_experts, width), (local_experts, width, 1))
            for scale, width in ((s1, 4096), (s2, 6144))):
         raise ValueError("HY4 W4A8 MegaMoE requires FP32 output-channel scales")
     w1.data = pack_w4a8_moe_hipc_weight(mega.tile256_gate_up(w1))
     w2.data = pack_w4a8_moe_hipc_weight(w2)
     s1.data = mega.tile256_gate_up(s1)
-    packed = ((w1.data, s1.reshape(17, 4096)), (w2.data, s2.reshape(17, 6144)))
+    packed = ((w1.data, s1.reshape(local_experts, 4096)), (w2.data, s2.reshape(local_experts, 6144)))
     shard_rows = (config.scheduler_config.max_num_batched_tokens + ep.world_size - 1) // ep.world_size
     capacity = min(4096, ((shard_rows + 63) // 64) * 64)
-    buffer = _group_buffer(mega, ep, 272, capacity, w4a8=True)
+    buffer = _group_buffer(mega, ep, experts, capacity, w4a8=True)
     method.moe_quant_config = method.get_fused_moe_quant_config(layer)
     method.moe_kernel = Hy4MegaKernel(mega, packed, buffer, ep, layer.swiglu_limit)
-    method._hy4_static_route = method.moe_kernel.route_static if os.getenv("HY4_MEGA_FUSE_EPLB") == "1" else None
+    method._hy4_static_route = method.moe_kernel.route_static if not hang_fix and os.getenv("HY4_MEGA_FUSE_EPLB") == "1" else None
     if ep.rank_in_group == 0:
         init_logger("vllm.hy4.megamoe").info(
             "Installed HY4 W4A8 MegaMoE: layer=%s revision=%s capacity=%d",
