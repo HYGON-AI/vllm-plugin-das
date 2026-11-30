@@ -43,7 +43,7 @@ def install_compressed_prefill_gather():
     original = rocm.dequantize_and_gather_k_cache
     if getattr(original, '_hcu_tiled_prefill', False):
         return
-    module = optional_adapter_module('hcu_adapter.kernels.dsv41_prefill_kv_gather')
+    module = optional_adapter_module('hcu_adapter.kernels.dsv41_prefill_kv_gather_triton')
     if module is None:
         return
 

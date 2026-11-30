@@ -35,7 +35,7 @@ def _int8_o_proj(self, attn_out, positions):
 
 
 def try_bind_grouped_wo_a(attn, quant_config):
-    kernel = optional_adapter_module('hcu_adapter.kernels.dsv41_grouped_int8')
+    kernel = optional_adapter_module('hcu_adapter.kernels.dsv41_grouped_int8_triton')
     if (kernel is None or not hasattr(kernel, 'grouped_projection')
             or not kernel.supports_grouped_projection(attn.wo_a.weight.device)):
         return False

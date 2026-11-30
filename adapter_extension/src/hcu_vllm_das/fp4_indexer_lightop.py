@@ -508,11 +508,11 @@ def execute(layer, hidden, query, weights):
                 compact = False
                 if (bank is not None and not layer.candidate_write and
                         pages is not None and pages.has_cached_prefix):
-                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_candidates')
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_candidates_triton')
                     compact = kernel is not None and kernel.select_masked_prefill_topk(
                         logits, lengths, bank, selected, layer.candidate_block_size)
                 if bank is None and pages is not None and pages.has_cached_prefix:
-                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_wide_topk')
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
                     compact = kernel is not None and kernel.select_wide_prefill_topk(logits, starts, lengths, selected)
                 if not compact:
                     _select(logits, starts, lengths, selected, bank,
