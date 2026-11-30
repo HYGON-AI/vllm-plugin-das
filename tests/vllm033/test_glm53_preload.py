@@ -16,7 +16,6 @@ from hcu_vllm_das.quantization.glm53_preload import (
 )
 
 PREFIX = "model.language_model.layers."
-Q = f"{PREFIX}0.self_attn.q_proj"
 
 
 def test_target_and_mtp_expert_bytes_retained():
@@ -36,19 +35,29 @@ def test_target_and_mtp_expert_bytes_retained():
     assert out[f"{mtp}.weight_scale"] is scale
 
 
-def test_dense_linear_translation_with_reversed_pair():
+@pytest.mark.parametrize("projection", ["q_proj", "kv_b_proj"])
+def test_dense_linear_translation_with_reversed_pair(projection):
+    prefix = f"{PREFIX}0.self_attn.{projection}"
     packed = torch.tensor([[2, -3], [4, -6]], dtype=torch.int8)
     scale = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
-    output = list(translate_weights([(f"{Q}.weight_scale", scale), (f"{Q}.weight", packed)]))
+    output = list(translate_weights([(f"{prefix}.weight_scale", scale), (f"{prefix}.weight", packed)]))
     assert len(output) == 1
-    assert output[0][0] == f"{Q}.weight"
+    assert output[0][0] == f"{prefix}.weight"
     torch.testing.assert_close(
         output[0][1], torch.tensor([[1, -1.5], [1, -1.5]], dtype=torch.bfloat16)
     )
     with pytest.raises(ValueError, match="unpaired"):
-        list(translate_weights([(f"{Q}.weight", packed)]))
+        list(translate_weights([(f"{prefix}.weight", packed)]))
     with pytest.raises(ValueError, match="per-channel"):
-        list(translate_weights([(f"{Q}.weight", packed), (f"{Q}.weight_scale", scale.T)]))
+        list(translate_weights([(f"{prefix}.weight", packed), (f"{prefix}.weight_scale", scale.T)]))
+
+
+def test_bf16_kv_b_projection_is_preserved():
+    name = f"{PREFIX}0.self_attn.kv_b_proj.weight"
+    weight = torch.empty((2, 2), dtype=torch.bfloat16)
+    [(loaded_name, loaded_weight)] = translate_weights([(name, weight)])
+    assert loaded_name == name
+    assert loaded_weight is weight
 
 
 @pytest.mark.parametrize("mtp", [False, True])

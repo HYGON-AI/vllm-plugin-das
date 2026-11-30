@@ -37,7 +37,7 @@ _LINEAR = re.compile(
     r"model\.language_model\.layers\.\d+\."
     r"(?:mlp\.(?:shared_experts\.)?(?:gate_proj|up_proj|down_proj)"
     r"|self_attn\.(?:q_proj|k_proj|v_proj|o_proj|q_a_proj|q_b_proj"
-    r"|kv_a_proj_with_mqa|indexer\.(?:wk|wq_b)))\.(weight|weight_scale)"
+    r"|kv_a_proj_with_mqa|kv_b_proj|indexer\.(?:wk|wq_b)))\.(weight|weight_scale)"
 )
 
 
