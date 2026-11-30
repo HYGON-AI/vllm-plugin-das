@@ -390,6 +390,27 @@ producer and consumer model, precision, cache settings and MTP settings
 consistent. Set `--load-format ipc_cache` on `vllm serve`
 when consuming the preloaded weights.
 
+### GLM-5.3 online benchmarks
+
+The matching HCU Adapter automatically selects HIPC experts and gfx938
+sparse attention for the supported GLM-5.3 SlimQuant W4A8 BF16 IPC
+service with expert parallelism. PCP and FlashMLA remain separately
+selectable. The production command uses real KV cache.
+
+Use upstream `vllm bench serve` against the running service:
+
+~~~bash
+vllm bench serve \
+  --backend vllm --model "$MODEL_PATH" --served-model-name glm53 \
+  --host 127.0.0.1 --port 18753 --dataset-name random \
+  --random-input-len 8192 --random-output-len 1024 \
+  --max-concurrency 16 --num-prompts 64 --save-result --result-filename glm53-e2e.json
+~~~
+
+For decode-only profiling, append `--kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both"}'` to a separate benchmark
+server. Its synthetic KV results use a different workload from the
+historical 95% cached, fixed-rank GLM-5.3 measurements.
+
 ## Production installation
 
 Start with a fresh virtual environment or image containing the matching HCU
