@@ -613,6 +613,24 @@ class HYV4DFlyForCausalLM(nn.Module):
             )
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def greedy_draft_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self.lm_head
+        processor = self.logits_processor
+        reduce_top_tokens = getattr(processor, "get_top_tokens", None)
+        if (
+            callable(reduce_top_tokens)
+            and is_hcu_platform()
+            and hidden_states.dtype == torch.bfloat16
+            and 8 <= hidden_states.shape[0] <= 16
+            and head is not None and head.tp_size == 4
+            and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size
+            and head.num_embeddings == 4 * head.num_embeddings_per_partition
+            and processor.use_all_gather and processor.scale == 1.0
+            and processor.soft_cap is None and not processor.logits_as_input
+        ):
+            return reduce_top_tokens(head, hidden_states)
+        return self.compute_logits(hidden_states).argmax(dim=-1)
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.mla_attn.layer_name for layer in self.model.layers]
 
