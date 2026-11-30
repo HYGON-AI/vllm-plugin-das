@@ -3,8 +3,9 @@
 """Model-scoped publication of the active Core033 Flash implementation.
 
 The registered Flash config requests this runtime when parsed or restored in a
-worker. Explicit required capabilities and extensions still assert startup
-availability. Unselected discovery imports no model.
+worker. The HiSparse opt-in selects it during Adapter startup. Explicit required
+capabilities and extensions still assert availability. Unselected discovery
+imports no model.
 ACTIVE certifies owner/import compatibility only, never checkpoint, HIP,
 DFly generation, HiSparse or performance acceptance.
 """
@@ -363,15 +364,17 @@ def extension_spec():
         selection = _environment_selection()
 
     def activate_discovered(context):
-        model_selected = _model_activation.requested
+        # HiSparse wraps EngineArgs.create_engine_config. Config parsing inside
+        # that method is too late to wrap the first call.
+        hisparse_requested = os.environ.get("HCU_VLLM_HY4_HISPARSE") == "1"
+        model_selected = hisparse_requested or _model_activation.requested
         try:
             _activate(context, selection, model_selected=model_selected)
             _model_activation.bind(context)
         except Exception as error:
-            if (_model_activation.requested and not any(selection)
+            if ((hisparse_requested or _model_activation.requested) and not any(selection)
                     and not is_fatal_extension_error(error)):
-                # This process already received a Flash model configuration.
-                # The usual optional-extension recovery cannot serve that model.
+                # An opted-in HiSparse or Flash config needs this runtime.
                 _fatal(f"selected Flash runtime activation failed: {error}")
             raise
 
