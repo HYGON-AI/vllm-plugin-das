@@ -10,6 +10,7 @@ from functools import cache
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from hcu_adapter.kernels import pcp_fork
+from .dsa_prefill_pages import active_prefill_pages
 from .dsa_cache_layer_split import (
     _prefix_owner_rank, broadcast_kv_source_cache,
     layer_split_state, record_layer_split_state, swa_cache_owner_rank,
@@ -46,8 +47,43 @@ class LayerSplitAttentionMixin:
 
     _compressed_kv_cache = DeepseekV4Attention._compressed_kv_cache
 
+    def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
+                         attn_metadata, swa_metadata, mxfp8_out=None):
+        from .dsv41.prefill_workspace import try_prepared_prefill
+
+        if try_prepared_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
+                                attn_metadata, swa_metadata, mxfp8_out):
+            return
+        return super()._forward_prefill(q, positions, compressed_k_cache, swa_k_cache, output,
+                                        attn_metadata, swa_metadata, mxfp8_out)
+
+    def _run_parallel_input_projections(self, hidden_states):
+        pages = active_prefill_pages()
+        replay = (pages.replay_layers.replay_batch
+                  if pages is not None and pages.replay_layers is not None else None)
+        projection_rows = getattr(replay, 'hcu_projection_rows', None)
+        rows = hidden_states.shape[0]
+        if (projection_rows is None or rows >= projection_rows
+                or get_forward_context().attn_metadata is not replay.forward_context.attn_metadata):
+            return super()._run_parallel_input_projections(hidden_states)
+        # Preserve the native projection's reduction order while exchanging
+        # only the replay batch's shorter KV and hidden-state buffers.
+        wide = hidden_states.new_zeros((projection_rows, hidden_states.shape[1]))
+        wide[:rows].copy_(hidden_states)
+        projected = super()._run_parallel_input_projections(wide)
+        return tuple(v[:rows] if v is not None else None for v in projected)
+
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
-        metadata = owner_swa_write_metadata(attn_metadata, self.swa_cache_layer.prefix)
+        prefix = self.swa_cache_layer.prefix
+        pages = active_prefill_pages()
+        if pages is not None and pages.can_fill_swa(prefix, attn_metadata):
+            # Native PCP gathers every input KV on each rank. Insert those
+            # same rows into the owner's cache and the peers' SWA scratch
+            # before attention consumes them, avoiding a second collective.
+            query = super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            pages.local_swa_write = (prefix, attn_metadata)
+            return query
+        metadata = owner_swa_write_metadata(attn_metadata, prefix)
         return super()._fused_qnorm_rope_kv_insert(q, kv, positions, metadata)
 
     def forward_kv(self, positions, hidden_states):
@@ -55,7 +91,18 @@ class LayerSplitAttentionMixin:
         # the bounded sub-batch. Guard BOTH insertion routes with the same
         # ownership, retaining native gather/compressor/indexer ordering.
         context = get_forward_context()
-        metadata = owner_swa_write_metadata(context.attn_metadata, self.swa_cache_layer.prefix)
+        prefix = self.swa_cache_layer.prefix
+        pages = active_prefill_pages()
+        if (pages is not None and pages.has_cached_prefix and pages.complete_prompts
+                and pages.replay_layers is not None and prefix == pages.replay_layers.first_swa_prefix
+                and pages.replay_layers.replay_batch is not None and self.use_pcp
+                and pages.can_fill_swa(prefix, context.attn_metadata)):
+            # Core gathers every scheduled KV row before inserting it. At the
+            # cut the full pass also covers the replay rows' in-suffix halo.
+            result = super().forward_kv(positions, hidden_states)
+            pages.mirrored_cut = (prefix, pages.replay_layers.replay_batch)
+            return result
+        metadata = owner_swa_write_metadata(context.attn_metadata, prefix)
         if metadata is context.attn_metadata:
             return super().forward_kv(positions, hidden_states)
         local = copy.copy(context)
@@ -67,8 +114,25 @@ class LayerSplitAttentionMixin:
         state = layer_split_state()
         if state is not None:
             prefix = self.swa_cache_layer.prefix
-            broadcast_kv_source_cache(prefix, swa_cache_owner_rank(prefix, state[0]),
-                                      self.swa_cache_layer.kv_cache)
+            pages = active_prefill_pages()
+            owner = swa_cache_owner_rank(prefix, state[0])
+            if pages is not None:
+                metadata = get_forward_context().attn_metadata
+                if pages.mirrored_first_replay(prefix, metadata):
+                    pages.take_local_swa(prefix, metadata)
+                    pages.mirrored_cut = None
+                    history = pages.swa_history_by_prefix.get(prefix)
+                    if history is not None:
+                        broadcast_kv_source_cache(prefix, owner, self.swa_cache_layer.kv_cache,
+                                                  page_ids=history)
+                    return
+                if pages.take_local_swa(prefix, metadata):
+                    history = pages.local_write_history(prefix, metadata)
+                    if history is not None:
+                        broadcast_kv_source_cache(prefix, owner, self.swa_cache_layer.kv_cache,
+                                                  page_ids=history)
+                    return
+            broadcast_kv_source_cache(prefix, owner, self.swa_cache_layer.kv_cache)
 
     def _broadcast_compressed_cache(self):
         state = layer_split_state()

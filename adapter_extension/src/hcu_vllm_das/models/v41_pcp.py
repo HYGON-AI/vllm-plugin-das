@@ -238,12 +238,21 @@ _EPLB_OUTER_INIT = _constructor(_OUTER_NATIVE, _REVIEWED[2],
 
 
 class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
+    def get_model_state_cls(self):
+        from ..dsv41.pcp_replay import WindowBalancedModelState, supports_balanced_replay
+
+        if supports_balanced_replay(self._hcu_pcp_config):
+            return WindowBalancedModelState
+        return super().get_model_state_cls()
+
     def __init__(self, *, vllm_config, prefix=''):
+        self._hcu_pcp_config = vllm_config
         self._hcu_static_eplb_config = None
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         if uses_pcp:
-            from ..dsv41.kv_gather import install as install_kv_gather
+            from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
 
+            install_compressed_prefill_gather()
             if install_kv_gather():
                 native.logger.info('DSV4.1 ROCm KV gather uses 64-bit page offsets')
         if static_eplb.enabled(vllm_config):
@@ -297,7 +306,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
 
-            bind_wo_a(self.language_model.model.layers)
+            bind_wo_a(self.language_model.model.layers, quant_config)
             self._hcu_int8_lm_head = bind_vocab_head(
                 self.language_model.lm_head, quant_config, "language_model.lm_head",
             )

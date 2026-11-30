@@ -15,6 +15,8 @@ from importlib import import_module
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from .adapter_api import optional_adapter_module
+from .dsa_prefill_pages import active_prefill_pages
 from .fp4_workspace import prefill_chunk_rows, workspace_bytes
 
 
@@ -411,6 +413,19 @@ def _validate(layer, meta, hidden, cache, query, weights):
     return actual
 
 
+def _gather_prefill_chunk(flat, chunk, page_records, gather):
+    total = chunk.total_seq_lens
+    positions = torch.arange(total, dtype=torch.int64, device=flat.device)
+    requests = chunk.token_to_seq[:total].long()
+    local = positions - chunk.cu_seq_lens[requests]
+    slots = (
+        chunk.block_table[requests, local // page_records].long()
+        * page_records + local % page_records
+    ).contiguous()
+    del positions, requests, local
+    return gather(flat, slots, page_records)
+
+
 def execute(layer, hidden, query, weights):
     context = get_forward_context()
     if not isinstance(context.attn_metadata, dict):
@@ -446,7 +461,13 @@ def execute(layer, hidden, query, weights):
         flat = cache.as_strided(
             (cache.shape[0], page_records * 68), (cache.stride(0), 1)
         )
+        pages = active_prefill_pages()
+        gathered = None
         for chunk in meta.prefill.chunks:
+            # Core marks additional query slices over the same gathered KV.
+            # Release the old tensors before allocating the next independent group.
+            if not getattr(chunk, 'skip_kv_gather', False):
+                gathered = None
             start, end = chunk.token_start, chunk.token_end
             total = chunk.total_seq_lens
             if not total or start == end:
@@ -460,34 +481,44 @@ def execute(layer, hidden, query, weights):
                 prefill_width = min(width, (total + 3) // 4 * 4)
                 rows = prefill_chunk_rows(
                     layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
-            positions = torch.arange(total, dtype=torch.int64, device=cache.device)
-            requests = chunk.token_to_seq[:total].long()
-            local = positions - chunk.cu_seq_lens[requests]
-            slots = (
-                chunk.block_table[requests, local // page_records].long()
-                * page_records + local % page_records
-            ).contiguous()
-            del positions, requests, local
-            k, sf = p.gather(flat, slots, page_records)
-            del slots
+            if not layer.candidate_write:
+                live = getattr(chunk, 'max_seqlen_k', 0)
+                if pages is not None and pages.has_cached_prefix and live > 0:
+                    # Keep both the provider's query tiling and the top-k
+                    # implementation selected for this layer's original width.
+                    aligned = (live + 3) // 4 * 4
+                    if prefill_width > 32768:
+                        aligned = max(aligned, 32772)
+                    prefill_width = min(prefill_width, aligned)
+            if gathered is None:
+                gathered = _gather_prefill_chunk(flat, chunk, page_records, p.gather)
             for row_start in range(start, end, rows):
                 row_end = min(end, row_start + rows)
                 lo, hi = row_start - start, row_end - start
                 ks, ke = chunk.cu_seqlen_ks[lo:hi], chunk.cu_seqlen_ke[lo:hi]
                 logits = p.prefill(
-                    (query.bf16[row_start:row_end].contiguous(), None), (k, sf),
+                    (query.bf16[row_start:row_end].contiguous(), None), gathered,
                     weights[row_start:row_end].contiguous(), ks, ke,
                     False, prefill_width, None, None)
                 # LightOp columns are relative to each query's K window.
                 lengths = ke - ks
                 starts = torch.zeros_like(lengths)
-                _select(logits, starts, lengths, out[row_start:row_end],
-                        None if candidates is None else candidates[row_start:row_end],
-                        layer.candidate_block_size, layer.candidate_write)
+                bank = None if candidates is None else candidates[row_start:row_end]
+                selected = out[row_start:row_end]
+                compact = False
+                if (bank is not None and not layer.candidate_write and
+                        pages is not None and pages.has_cached_prefix):
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_candidates_triton')
+                    compact = kernel is not None and kernel.select_masked_prefill_topk(
+                        logits, lengths, bank, selected, layer.candidate_block_size)
+                if bank is None and pages is not None and pages.has_cached_prefix:
+                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
+                    compact = kernel is not None and kernel.select_wide_prefill_topk(logits, starts, lengths, selected)
+                if not compact:
+                    _select(logits, starts, lengths, selected, bank,
+                            layer.candidate_block_size, layer.candidate_write)
                 del logits, lengths, starts
-            # Also release the previous chunk's gather before the next gather
-            # or decode-staging allocation (assignment alone releases too late).
-            del k, sf
+        del gathered
     if meta.num_decode_tokens:
         n = meta.num_decode_tokens
         d = meta.decode

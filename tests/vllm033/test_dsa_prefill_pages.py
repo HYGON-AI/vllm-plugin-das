@@ -49,7 +49,7 @@ def test_fresh_prefill_unions_request_pages_at_the_scheduler_group_index():
 
 
 @pytest.mark.parametrize('attr,value', [
-    ('num_computed_tokens', 1), ('replay_start', 1), ('mm_features', [object()]),
+    ('num_computed_tokens', -1), ('num_computed_tokens', 32), ('replay_start', 1), ('mm_features', [object()]),
     ('scheduled', 97), ('block_ids', ([1], [1], [5, 0])),
     ('block_ids', ([1], [1], [5, 16])), ('block_ids', ([1], [1], [5])),
 ])
@@ -316,3 +316,127 @@ def test_swa_plan_selects_actual_replay_context():
                    state, torch.device('cpu'))
     assert mixed.ids(cut, replay_meta) is None
     assert mixed.ids(later, replay_meta).tolist() == [1, 2, 3, 21]
+
+
+def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
+    from types import SimpleNamespace
+    from hcu_vllm_das.dsa_prefill_pages import PrefillPages
+
+    cut, later = 'model.layers.20.attn.swa_cache', 'model.layers.21.attn.swa_cache'
+    full_meta, replay_meta = {}, {}
+    replay = SimpleNamespace(forward_context=SimpleNamespace(attn_metadata=replay_meta))
+    plan = PrefillPages({cut: (1,), later: (2,)}, {},
+                        swa_replay_by_prefix={cut: (1,), later: (2,)},
+                        replay_layers=SimpleNamespace(first_swa_prefix=cut, replay_batch=replay),
+                        complete_prompts=True)
+    assert plan.can_fill_swa(cut, full_meta)
+    assert not plan.can_fill_swa(cut, replay_meta)
+    assert plan.can_fill_swa(later, replay_meta)
+    assert not plan.can_fill_swa('unplanned.swa_cache', full_meta)
+    plan.complete_prompts = False
+    assert not plan.can_fill_swa(cut, full_meta)
+    assert not plan.can_fill_swa(later, replay_meta)
+    for prefix, meta in ((cut, replay_meta), (later, full_meta)):
+        plan.local_swa_write = (later, replay_meta)
+        assert not plan.take_local_swa(prefix, meta)
+    plan.local_swa_write = (later, replay_meta)
+    assert plan.take_local_swa(later, replay_meta)
+    assert not plan.take_local_swa(later, replay_meta)
+
+
+@pytest.mark.parametrize('count,keep', [(320, False), (64, False), (320, True)])
+def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
+    import torch
+    from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
+
+    cut, later = (main(i) + '.swa_cache' for i in (20, 21))
+    window, start, size = 128, 513, 64
+    req = swa_request('hit', start + count, 0, prompt_logprobs=keep)
+    req.num_computed_tokens, req.scheduled = start, count
+    ids = req.block_ids[2]
+    batch = output(req)
+    group = PageGroup(2, size, 64, (cut, later), window)
+    assert set(fresh_prefill_page_ids(batch, (group,))[2]) == set(ids)
+    # Old SWA pages may have been freed. The planner must never transfer them.
+    ids[:(start-window+1)//size] = [0] * ((start-window+1)//size)
+    plan = PrefillPages({}, {}, complete_prompts=True)
+    layers = NS(window=window, first_swa_prefix=cut, replay_batch=None)
+    state = NS(decoder_replay_layers=layers,
+               vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
+    _add_swa_pages(plan, (group,), batch, state, torch.device('cpu'))
+    meta = {}
+    def blocks(first, stop):
+        return {ids[pos // size] for pos in range(first, stop)}
+    assert set(plan.ids(cut, meta).tolist()) == blocks(start-window+1, start+count)
+    assert plan.can_fill_swa(cut, meta)
+    assert set(plan.local_write_history(cut, meta).tolist()) == blocks(start-window+1, start)
+    layers.replay_batch = NS(forward_context=NS(attn_metadata=meta))
+    trimmed = count > window and not keep
+    assert plan.can_fill_swa(later, meta) == trimmed
+    assert not plan.can_fill_swa(cut, meta)
+    floor = start + count - window if trimmed else start-window+1
+    assert set(plan.ids(later, meta).tolist()) == blocks(floor, start+count)
+
+
+def test_mirrored_cut_is_scoped_to_the_exact_replay_metadata():
+    cut = main(20) + '.swa_cache'
+    later = main(21) + '.swa_cache'
+    replay_meta = {}
+    replay = NS(forward_context=NS(attn_metadata=replay_meta))
+    plan = PrefillPages({cut: (), later: ()}, {}, complete_prompts=True,
+                        replay_layers=NS(first_swa_prefix=cut, replay_batch=replay))
+    assert not plan.can_fill_swa(cut, replay_meta)
+    plan.mirrored_cut = (cut, replay)
+    assert plan.mirrored_first_replay(cut, replay_meta)
+    assert plan.can_fill_swa(cut, replay_meta)
+    assert not plan.mirrored_first_replay(cut, {})
+    assert not plan.mirrored_first_replay(later, replay_meta)
+    plan.mirrored_cut = None
+    assert not plan.can_fill_swa(cut, replay_meta)
+
+
+def test_empty_replay_edges_preserve_each_live_kernel_query_extent():
+    from hcu_vllm_das.dsv41.prefill_workspace import trim_empty_edges
+
+    plan = [(0, 3, 960, 1100), (3, 5, 2048, 2240), (5, 8, 1920, 2130)]
+    offsets = [30, 30, 48, 48, 48, 48, 59, 59, 64]
+    assert trim_empty_edges(plan, offsets) == [(1, 2, 960, 1100), (5, 8, 1920, 2130)]
+
+
+def test_prepared_kv_reuses_only_same_table_and_lengths(monkeypatch):
+    import torch
+    from hcu_vllm_das.dsv41 import prefill_workspace as workspace
+
+    calls = []
+    def gather(out, cache, lengths, counts, table, block, offset, fnuz, maximum):
+        calls.append((tuple(lengths.tolist()), counts is None))
+        if counts is None:
+            out[:, :maximum].fill_(len(calls))
+        else:
+            out[:, offset:].fill_(15)
+
+    monkeypatch.setattr(workspace.rocm, 'dequantize_and_gather_k_cache', gather)
+    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    cache = torch.empty(1)
+    source = workspace._Source('layer', cache, {})
+    output = torch.zeros(1, 18, 512, dtype=torch.bfloat16)
+
+    def read(length, current_table):
+        state = workspace._ChunkReads(source, (length,), 1)
+        state.chunks = [(0, 1, length, 18)]
+        token = workspace._scope.set(state)
+        try:
+            seq = torch.tensor([length], dtype=torch.int32)
+            workspace._gather(output, cache, seq, None, current_table, 8, 0, False, length)
+            workspace._gather(output, cache, seq, seq, current_table, 8, length)
+            return state.buffer
+        finally:
+            workspace._scope.reset(token)
+
+    first = read(16, table)
+    assert read(16, table) is first
+    assert torch.all(first[:, :16] == 1) and torch.all(first[:, 16:] == 15)
+    assert read(16, table.clone()) is not first
+    assert read(8, table) is not first
+    assert sum(compressed for _, compressed in calls) == 3
+    assert not output.any()

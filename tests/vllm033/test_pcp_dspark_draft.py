@@ -86,12 +86,16 @@ def test_owned_model_binds_private_config_and_restores_parent():
 
     def native_init(self, *, vllm_config, prefix=''):
         torch.nn.Module.__init__(self)
+        self.model = NS(layers=[], markov_head=NS(markov_w2=None))
         assert vllm_config is get_current_vllm_config()
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
         seen.append(moe_pcp_size(vllm_config))
 
     with set_current_vllm_config(cfg):
-        with patch.object(DSparkDeepseekV4ForCausalLM, '__init__', native_init):
+        with (
+            patch.object(DSparkDeepseekV4ForCausalLM, '__init__', native_init),
+            patch.object(HcuDSV41CTW4A8Config, 'get_scheme_dict', return_value=None),
+        ):
             HcuDSparkDeepseekV41ForCausalLM(vllm_config=cfg)
         assert get_current_vllm_config() is cfg
     assert seen == [8]
