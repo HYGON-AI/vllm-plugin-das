@@ -14,12 +14,13 @@ class PageGroup:
     sliding_window: int | None = None
 
 
-def _fresh_prefill_requests(output):
+def _fresh_prefill_requests(output, *, send_only_mooncake=False):
     scheduled = output.num_scheduled_tokens
     if (not scheduled or output.scheduled_cached_reqs.req_ids
             or output.scheduled_spec_decode_tokens or output.scheduled_encoder_inputs
             or getattr(output, 'has_sync_kv_loads', False)
-            or getattr(output, 'kv_connector_metadata', None) is not None
+            or (getattr(output, 'kv_connector_metadata', None) is not None
+                and not send_only_mooncake)
             or len(output.scheduled_new_reqs) != len(scheduled)):
         return None
     requests = {req.req_id: req for req in output.scheduled_new_reqs}
@@ -47,9 +48,9 @@ def _request_pages(req, group, start, end):
     return active
 
 
-def fresh_prefill_page_ids(output, groups):
+def fresh_prefill_page_ids(output, groups, *, send_only_mooncake=False):
     """Exact global page union for newly admitted text prefills, including prefix hits."""
-    requests = _fresh_prefill_requests(output)
+    requests = _fresh_prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -65,7 +66,8 @@ def fresh_prefill_page_ids(output, groups):
     return result
 
 
-def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False):
+def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False,
+                               send_only_mooncake=False):
     """Global SWA page unions for full, first replay and later replay views.
 
     PCP partitions scheduled rows into contiguous segments. Together they read
@@ -73,7 +75,7 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     the full KV and reads the kept tail plus its history. Later layers only
     wrote the tail, and Core floors their reads at the replay boundary.
     """
-    requests = _fresh_prefill_requests(output)
+    requests = _fresh_prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -123,8 +125,8 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
 @dataclass
 class PrefillPages:
     by_prefix: dict
-    group_by_prefix: dict[str, int]
-    received: dict[int, str] = field(default_factory=dict)
+    receive_slot_by_prefix: dict[str, tuple[int, bool]]
+    received: dict[tuple[int, bool], str] = field(default_factory=dict)
     swa_replay_by_prefix: dict = field(default_factory=dict)
     replay_layers: object | None = None
 
@@ -174,20 +176,20 @@ class PrefillPages:
         return self.by_prefix.get(prefix)
 
     def ready(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        return group is not None and self.received.get(group) == prefix
+        slot = self.receive_slot_by_prefix.get(prefix)
+        return slot is not None and self.received.get(slot) == prefix
 
     def finish_transfer(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        if group is not None:
-            # Remote main KV and index K can share the same receive area on
-            # some ranks. All ranks must make the SAME collective decision.
-            self.received[group] = prefix
+        slot = self.receive_slot_by_prefix.get(prefix)
+        if slot is not None:
+            # All ranks use the same logical slot keys. An owner may keep
+            # its own page, but it must match the peers' collective decision.
+            self.received[slot] = prefix
 
     def source_written(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        if group is not None and self.received.get(group) == prefix:
-            del self.received[group]
+        slot = self.receive_slot_by_prefix.get(prefix)
+        if slot is not None and self.received.get(slot) == prefix:
+            del self.received[slot]
 
 
 _active = ContextVar('hcu_layer_split_prefill_pages', default=None)

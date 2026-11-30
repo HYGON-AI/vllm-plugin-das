@@ -4,6 +4,7 @@ from functools import cache
 
 import torch
 
+from .dsa_cache_pools import indexer_receive_slot
 from .dsa_prefill_pages import (
     PageGroup,
     PrefillPages,
@@ -24,8 +25,8 @@ def _page_groups(cache_config, block_sizes):
 
     from .dsa_cache_layer_split import _source_block_sizes, _transport_regions
 
-    # The independent planner assigns a disjoint page range to each group,
-    # and offsets/owners within a group can alias in a rank-dependent way.
+    # The independent planner assigns a disjoint page range to each group
+    # and separates main and indexer receive slots within the group.
     # Only use this shortcut with the registered independent layout.
     groups = []
     if not _transport_regions:
@@ -55,7 +56,20 @@ def _upload(ids, device):
         device, non_blocking=True)
 
 
-def _add_swa_pages(pages, groups, batch, model_state, device):
+def _send_only_mooncake(config, metadata):
+    transfer = getattr(config, 'kv_transfer_config', None)
+    if (transfer is None or transfer.kv_role != 'kv_producer'
+            or transfer.kv_connector_module_path != 'hcu_vllm_das.mooncake_layer_split'):
+        return False
+    from .mooncake_layer_split import CONNECTOR, core
+
+    # Outbound Mooncake work does not change this batch's local block tables.
+    return (transfer.kv_connector == CONNECTOR
+            and type(metadata) is core.MooncakeConnectorMetadata
+            and not metadata.reqs_to_recv)
+
+
+def _add_swa_pages(pages, groups, batch, model_state, device, *, send_only_mooncake=False):
     if not groups:
         return
     if model_state is None or not hasattr(model_state, 'decoder_replay_layers'):
@@ -66,6 +80,7 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
         return
     plan = fresh_swa_prefill_page_ids(
         batch, groups,
+        send_only_mooncake=send_only_mooncake,
         replay_window=replay.window if replay is not None else None,
         keep_prompt_rows=(replay is not None and
                           model_state.vllm_config.aux_output_config.enable_return_routed_experts),
@@ -131,25 +146,31 @@ class LayerSplitPrefillRunnerMixin:
                 self._hcu_layer_split_page_groups = groups
             main_groups = tuple(group for group in groups if group.sliding_window is None)
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
-            plan = fresh_prefill_page_ids(scheduler_output, main_groups) if groups else None
+            metadata = getattr(scheduler_output, 'kv_connector_metadata', None)
+            send_only_mooncake = metadata is not None and _send_only_mooncake(
+                self.vllm_config, metadata)
+            plan = (fresh_prefill_page_ids(scheduler_output, main_groups,
+                                           send_only_mooncake=send_only_mooncake)
+                    if groups else None)
             if plan is not None:
-                by_prefix, group_by_prefix = {}, {}
+                by_prefix, receive_slots = {}, {}
                 for group in main_groups:
                     ids = _upload(plan[group.slot], self.device)
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
-                        group_by_prefix[prefix] = group.slot
+                        receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))
                 # A partial first chunk has fresh pages too. Preserve Core's
                 # partition and KV transport when a later step must resume it.
                 complete = all(req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id]
                                == len(req.prompt_token_ids)
                                for req in scheduler_output.scheduled_new_reqs)
                 pages = PrefillPages(
-                    by_prefix, group_by_prefix, complete_prompts=complete,
+                    by_prefix, receive_slots, complete_prompts=complete,
                     has_cached_prefix=any(req.num_computed_tokens > 0
                                           for req in scheduler_output.scheduled_new_reqs))
                 _add_swa_pages(pages, swa_groups, scheduler_output,
-                               getattr(self, 'model_state', None), self.device)
+                               getattr(self, 'model_state', None), self.device,
+                               send_only_mooncake=send_only_mooncake)
         # The native replay view is rebuilt from the same physical block
         # tables and retains a subset of the original queries. Its global
         # main/index reads use the full plan; SWA uses its narrower read extent.
