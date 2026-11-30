@@ -727,26 +727,29 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
             raise ValueError(f'Unknown connector role {role}')
 
     def bind_connector_metadata(self, connector_metadata):
-        self._early_send_metadata = None
+        self._early_transfer_metadata = None
         super().bind_connector_metadata(connector_metadata)
         worker = self.connector_worker
-        if (worker is not None and worker.is_kv_producer
-                and any(blocks for _, blocks in connector_metadata.reqs_to_send.values())):
-            # These tables belong to requests that already finished. Publish
-            # them before MRV2 launches the next forward. The worker fences
-            # its preceding cache stores before publishing.
+        if worker is None or not worker.is_kv_producer:
+            return
+        has_pd_send = any(blocks for _, blocks in connector_metadata.reqs_to_send.values())
+        if (has_pd_send or getattr(connector_metadata, 'hcu_l3_loads', None)
+                or getattr(connector_metadata, 'hcu_l3_saves', None)):
+            # Start Store jobs and publish completed P/D tables before MRV2
+            # launches the next forward. The worker orders both paths after
+            # preceding cache stores.
             worker.start_load_kv(connector_metadata)
-            self._early_send_metadata = connector_metadata
+            self._early_transfer_metadata = connector_metadata
 
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._connector_metadata
-        if metadata is not None and metadata is getattr(self, '_early_send_metadata', None):
+        if metadata is not None and metadata is getattr(self, '_early_transfer_metadata', None):
             return
         return super().start_load_kv(forward_context, **kwargs)
 
     def clear_connector_metadata(self):
         super().clear_connector_metadata()
-        self._early_send_metadata = None
+        self._early_transfer_metadata = None
 
     def register_kv_caches(self, kv_caches):
         super().register_kv_caches(kv_caches)

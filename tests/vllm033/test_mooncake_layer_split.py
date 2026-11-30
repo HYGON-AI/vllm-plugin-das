@@ -95,7 +95,7 @@ def test_only_finished_producer_tables_are_submitted_before_forward(producer, bl
     assert submissions == [metadata]
     connector.clear_connector_metadata()
     assert connector._connector_metadata is None
-    assert connector._early_send_metadata is None
+    assert connector._early_transfer_metadata is None
 
 
 @pytest.mark.parametrize(('producer', 'blocks', 'should_fence'), [
@@ -118,7 +118,13 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
 
 
-def test_early_pd_publication_submits_l3_jobs_once():
+@pytest.mark.parametrize(('load', 'save', 'publish_pd'), [
+    (True, False, False),
+    (False, True, False),
+    (True, True, False),
+    (True, True, True),
+])
+def test_l3_jobs_are_submitted_once_before_forward(load, save, publish_pd):
     worker = bare_worker()
     worker.is_kv_producer = True
     calls = []
@@ -130,16 +136,21 @@ def test_early_pd_publication_submits_l3_jobs_once():
     connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
     connector.connector_worker = worker
     metadata = m.core.MooncakeConnectorMetadata()
-    metadata.reqs_to_send['finished'] = ('transfer', [[1]])
-    metadata.hcu_l3_loads = {'hit': object()}
-    metadata.hcu_l3_saves = {'finished': object()}
+    if publish_pd:
+        metadata.reqs_to_send['finished'] = ('transfer', [[1]])
+    metadata.hcu_l3_loads = {'hit': object()} if load else {}
+    metadata.hcu_l3_saves = {'finished': object()} if save else {}
+    expected = ['record L3', (metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready)]
+    if publish_pd:
+        expected += ['record P/D', 'wait P/D']
+    expected.append('publish')
 
     with patch.object(m.torch.cuda, 'Event', side_effect=[ready, written]), patch.object(
             m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
         connector.bind_connector_metadata(metadata)
+        assert calls == expected
         connector.start_load_kv(None)
-    assert calls == ['record L3', (metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready),
-                     'record P/D', 'wait P/D', 'publish']
+    assert calls == expected
 
 
 @pytest.mark.parametrize(('status', 'read_succeeded'), [
