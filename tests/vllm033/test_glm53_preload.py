@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint and native IPC admission contracts for GLM-5.3 preload."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -240,14 +241,33 @@ def test_preload_and_serving_reject_shared_quantization_registry(packed):
         (serving.activate_packed if packed else serving.activate)(cfg)
 
 
-@pytest.mark.parametrize("load_format", [LOAD_FORMAT, RAW_LOAD_FORMAT, "safetensors"])
-def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(monkeypatch, load_format):
+@pytest.mark.parametrize(("load_format", "model_type", "quant_method", "expected_format"), [
+    ("auto", "glm5_next", "slimquant_w4a8", LOAD_FORMAT),
+    ("auto", "glm5_next", "fp8", "auto"),
+    ("auto", "llama", "slimquant_w4a8", "auto"),
+    (LOAD_FORMAT, "glm5_next", "slimquant_w4a8", LOAD_FORMAT),
+    (RAW_LOAD_FORMAT, "glm5_next", "slimquant_w4a8", RAW_LOAD_FORMAT),
+    ("ipc_cache", "glm5_next", "slimquant_w4a8", "ipc_cache"),
+])
+def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(
+    monkeypatch, tmp_path, load_format, model_type, quant_method, expected_format,
+):
     from vllm.entrypoints.cli import main, preload
     from vllm.model_executor.model_loader.weight_cache import daemon
     from vllm import plugins
 
     from hcu_vllm_das import glm53_preload_activation, glm53_preload_cli
 
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": model_type,
+        "quantization_config": {
+            "quant_method": quant_method, "weight_bits": 4, "group_size": -1,
+            "sym": True, "w4_dir": True, "moe_int8_layers": [45],
+        },
+    }))
+    args = SimpleNamespace(
+        model=str(tmp_path), revision=None, config_format="auto", load_format=load_format,
+    )
     events = []
     monkeypatch.delenv("HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES", raising=False)
     monkeypatch.delenv("GLM53_PRELOAD_PCP8", raising=False)
@@ -260,16 +280,17 @@ def test_native_preload_registers_only_glm53_formats_in_parent_and_rank(monkeypa
 
     def cli_main():
         assert daemon._run_daemon is glm53_preload_cli._run_with_plugins
-        preload.PreloadSubcommand.cmd(SimpleNamespace(load_format=load_format))
+        preload.PreloadSubcommand.cmd(args)
 
     monkeypatch.setattr(preload.PreloadSubcommand, "cmd", staticmethod(native_cmd))
     monkeypatch.setattr(main, "main", cli_main)
     glm53_preload_cli.run_cli()
     assert preload.PreloadSubcommand.cmd is native_cmd
 
-    cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=load_format))
+    cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=args.load_format))
     monkeypatch.setattr(daemon, "_run_daemon",
                         lambda g, l, config: events.append(("rank", config.load_config.load_format)))
     glm53_preload_cli._run_with_plugins(0, 0, cfg)
-    setup = ["plugins", "register"] if load_format in (LOAD_FORMAT, RAW_LOAD_FORMAT) else ["plugins"]
-    assert events == [*setup, ("parent", load_format), *setup, ("rank", load_format)]
+    setup = (["plugins", "register"] if expected_format in (LOAD_FORMAT, RAW_LOAD_FORMAT)
+             else ["plugins"])
+    assert events == [*setup, ("parent", expected_format), *setup, ("rank", expected_format)]

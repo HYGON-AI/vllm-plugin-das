@@ -4,6 +4,27 @@
 import os
 
 
+def _resolve_load_format(args):
+    if args.load_format != "auto" or args.config_format not in ("auto", "hf"):
+        return args.load_format
+
+    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+    from vllm.transformers_utils.utils import maybe_model_redirect
+
+    from .quantization.glm53_preload import LOAD_FORMAT, METHOD, validate_format
+
+    # Use the weight repository itself to identify its checkpoint layout.
+    model = maybe_model_redirect(args.model)
+    config = get_hf_file_to_dict("config.json", model, revision=args.revision)
+    if not isinstance(config, dict) or config.get("model_type") != "glm5_next":
+        return args.load_format
+    quant = config.get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("quant_method") != METHOD:
+        return args.load_format
+    validate_format(quant)
+    return LOAD_FORMAT
+
+
 def _load_preload_plugins(load_format):
     from vllm.plugins import load_general_plugins
 
@@ -90,6 +111,9 @@ def run_cli():
     native_cmd = PreloadSubcommand.cmd
 
     def preload(args):
+        # Native preload serializes this load format into both target and
+        # draft rank configs, so workers inherit the parent's decision.
+        args.load_format = _resolve_load_format(args)
         _load_preload_plugins(args.load_format)
         return native_cmd(args)
 
