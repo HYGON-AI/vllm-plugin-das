@@ -119,7 +119,7 @@ def _lightop_mapping_reuse_group_size(
 _d576_prefill_impl = ContextVar("hyv4_d576_prefill_impl", default=None)
 
 
-def _long_context_prefill(metadata, common) -> bool:
+def _long_context_prefill(metadata, common, pcp_actual_tokens_cpu=None) -> bool:
     """Conservative CPU estimate of TopK occupancy, never a GPU count readback."""
     extra = metadata.fp8_extra_metadata
     if (
@@ -134,19 +134,44 @@ def _long_context_prefill(metadata, common) -> bool:
     # Use the authoritative host prefix, not an optimistic upper bound or
     # total sequence length (which includes every query in this step).
     prefix = getattr(common, "_num_computed_tokens_cpu", None)
-    if prefix is None or prefix.device.type != "cpu" or prefix.numel() < metadata.num_reqs:
+    if (
+        prefix is None
+        or prefix.device.type != "cpu"
+        or prefix.ndim != 1
+        or prefix.numel() < metadata.num_reqs
+    ):
         return False
-    return bool((prefix[: metadata.num_reqs] >= metadata.topk_tokens).all())
+    prefix = prefix[:metadata.num_reqs]
+    if pcp_actual_tokens_cpu is not None:
+        actual = pcp_actual_tokens_cpu
+        if (
+            actual.device.type != "cpu"
+            or actual.ndim != 1
+            or actual.dtype not in (torch.int32, torch.int64)
+            or actual.numel() != metadata.num_reqs
+            or bool((actual < 0).any())
+        ):
+            return False
+        real_rows = actual > 0
+        if not bool(real_rows.any()):
+            return False
+        # Only the PCP partitioner's authoritative occupancy can exclude a
+        # row. A real cold request with prefix zero must still fail this gate.
+        prefix = prefix[real_rows]
+    return bool((prefix >= metadata.topk_tokens).all())
 
 
 class HYV4FlashMLASparseMetadataBuilder(HcuFlashMLASparseMetadataBuilder):
     """Mark only pure multi-token decode batches as LightOp reuse groups."""
+
+    supports_pcp_actual_tokens = True
 
     def build(
         self,
         common_prefix_len,
         common_attn_metadata,
         fast_build: bool = False,
+        pcp_actual_tokens_cpu: torch.Tensor | None = None,
     ) -> FlashMLASparseMetadata:
         metadata = super().build(
             common_prefix_len,
@@ -157,7 +182,9 @@ class HYV4FlashMLASparseMetadataBuilder(HcuFlashMLASparseMetadataBuilder):
             metadata.hyv4_long_d576_prefill = (
                 self.vllm_config.model_config.enforce_eager
                 and self.vllm_config.parallel_config.decode_context_parallel_size == 1
-                and _long_context_prefill(metadata, common_attn_metadata)
+                and _long_context_prefill(
+                    metadata, common_attn_metadata, pcp_actual_tokens_cpu
+                )
             )
         metadata.lightop_kv_group_size = _lightop_mapping_reuse_group_size(
             metadata,

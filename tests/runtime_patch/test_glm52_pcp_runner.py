@@ -1084,6 +1084,7 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
 
     class Builder:
         supports_pcp_plan = True
+        supports_pcp_actual_tokens = True
 
         def build(
             self,
@@ -1091,9 +1092,11 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
             common_prefix_len,
             common_attn_metadata,
             pcp_plan=None,
+            pcp_actual_tokens_cpu=None,
         ):
             assert common_prefix_len == 0
             common_attn_metadata.pcp_plan = pcp_plan
+            common_attn_metadata.pcp_actual_tokens_cpu = pcp_actual_tokens_cpu
             return common_attn_metadata
 
     class Group:
@@ -1126,6 +1129,7 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
         ),
         prompt_lens=None,
         _vllm_hcu_pcp_plan="gqa-plan",
+        _vllm_hcu_pcp_actual_tokens_np=np.array([1, 2, 0, 0], dtype=np.int32),
     )
     metadata = state.prepare_attn(
         input_batch,
@@ -1138,6 +1142,9 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
     common = metadata["mla.layer"]
     if input_batch.num_computed_tokens_np is not None:
         input_batch.num_computed_tokens_np.fill(0)
+
+    input_batch._vllm_hcu_pcp_actual_tokens_np.fill(0)
+    assert common.pcp_actual_tokens_cpu.tolist() == [1, 2]
 
     captured: dict[str, object] = {}
 
