@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_hcu.models.hy_v4 import hcu_sparse
+from vllm_hcu.models.hy_v4.d576_mls import resident_d576_with_sink
 from vllm_hcu.models.hy_v4.hcu_sparse import HYV4FlashMLASparseImpl
 from vllm_hcu.v1.attention.backends.mla.flashmla_sparse import HcuFlashMLASparseImpl
 
@@ -110,3 +112,44 @@ def test_builder_propagates_d576_decision(monkeypatch, eager, dcp, enabled, expe
                         lambda *args, **kwargs: metadata)
     built = builder.build(0, common)
     assert getattr(built, "hyv4_long_d576_prefill", False) is expected
+
+
+@pytest.mark.parametrize("with_lengths", [False, True])
+@pytest.mark.parametrize(
+    "sink_values",
+    [None, [-0.7, 2.0], [-torch.inf, torch.inf]],
+)
+def test_native_sink_is_applied_once_and_lse_includes_sink(
+    monkeypatch, with_lengths, sink_values
+):
+    q = torch.zeros(2, 2, 576, dtype=torch.bfloat16)
+    kv = torch.zeros(8, 1, 576, dtype=torch.bfloat16)
+    indices = torch.arange(8, dtype=torch.int32).view(1, 1, 8).expand(2, 1, 8).contiguous()
+    lengths = torch.tensor([5, 0], dtype=torch.int32) if with_lengths else None
+    sink = None if sink_values is None else torch.tensor(sink_values, dtype=torch.float32)
+    # Model the native API: output already contains sink scaling, whereas
+    # returned LSE excludes the sink and uses +inf for empty rows.
+    native_output = torch.arange(2 * 2 * 512, dtype=torch.bfloat16).view(2, 2, 512)
+    if sink is not None and torch.isposinf(sink[1]):
+        native_output[:, 1] = 0
+    raw_lse = torch.tensor([[1.0, 2.0], [torch.inf, torch.inf]], dtype=torch.float32)
+    maximum = torch.tensor([[0.5, 1.5], [-torch.inf, -torch.inf]], dtype=torch.float32)
+
+    def native(query, cache, slots, scale, d_v, *, attn_sink=None):
+        assert d_v == 512
+        assert attn_sink is sink
+        assert scale == 0.5
+        return native_output.clone(), maximum.clone(), raw_lse.clone()
+
+    monkeypatch.setitem(
+        sys.modules, "flash_mla", SimpleNamespace(flash_mla_sparse_fwd=native)
+    )
+    output, lse = resident_d576_with_sink(q, kv, indices, 0.5, sink, lengths)
+    # A second output *= sigmoid(lse - sink) would fail this comparison.
+    torch.testing.assert_close(output, native_output, rtol=0, atol=0)
+    plain_lse = raw_lse.masked_fill(torch.isneginf(maximum), -torch.inf)
+    if sink is not None:
+        expected_lse = torch.logaddexp(plain_lse, sink.view(1, -1))
+    else:
+        expected_lse = plain_lse
+    torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)

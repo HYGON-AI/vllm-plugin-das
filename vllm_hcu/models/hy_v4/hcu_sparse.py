@@ -548,7 +548,7 @@ class HYV4FlashMLASparseImpl(HcuFlashMLASparseImpl):
                 q, kv_c_and_k_pe_cache, topk_indices, self.softmax_scale,
                 attn_sink, topk_length,
             )
-            logger.info_once("HY4 D576 MLS consumed flat BF16 KV")
+            logger.info_once("HY4 D576 MLS consumed flat BF16 KV with native sink")
             return output[:, :query_heads, :], lse[:, :query_heads]
 
         output, _, lse = flash_mla_sparse_fwd(
