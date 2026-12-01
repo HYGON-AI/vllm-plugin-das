@@ -11,6 +11,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from hcu_vllm_das.adapter_api import optional_adapter_module
+
 SOURCE = Path(__file__).resolve().parents[2] / 'adapter_extension/src/hcu_vllm_das'
 
 
@@ -68,16 +70,19 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
 
 @pytest.fixture
 def routing(monkeypatch):
-    import hcu_adapter.kernels.grouped_int8_wo_a_triton as kernel
-
+    # Install the companion kernel as a controlled collaborator. Importing the
+    # real one would make every case here unrunnable on an adapter at the
+    # declared floor, which is the environment the fallback exists for.
+    supported = Mock(return_value=True)
+    kernel = module(monkeypatch, 'hcu_adapter.kernels.grouped_int8_wo_a_triton',
+                    supported=supported, grouped_int8_wo_a=Mock())
     pages = Mock(return_value=None)
     module(monkeypatch, 'hcu_vllm_das.dsa_prefill_pages', active_prefill_pages=pages)
-    supported = Mock(return_value=True)
-    monkeypatch.setattr(kernel, 'supported', supported)
     warning = Mock()
     code = functions('w4a8_projections.py',
                      ['_project_checkpoint_wo_a', '_project_wo_a', 'bind_wo_a'],
                      _is_dynamic_channel_int8=lambda scheme: scheme == 'int8',
+                     optional_adapter_module=optional_adapter_module,
                      logger=NS(info_once=Mock(), warning_once=warning))
     return NS(code=code, pages=pages, supported=supported, kernel=kernel, warning=warning)
 
@@ -228,3 +233,27 @@ def test_missing_paired_kernel_retains_the_existing_int8_projection(
     else:
         assert owner._o_proj.__func__ is routing.code._project_wo_a
     routing.warning.assert_called_once()
+
+
+def test_failure_inside_an_installed_paired_kernel_is_not_swallowed(monkeypatch, routing):
+    # An installed kernel whose own dependency is missing must not be mistaken
+    # for an absent companion module and silently downgraded.
+    import importlib
+
+    attention = type('Attention', (), {})
+    module(monkeypatch, 'vllm.models.deepseek_v41.amd.rocm',
+           DeepseekV41ROCMAiterMLAAttention=attention)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(gcnArchName='gfx938'))
+    monkeypatch.setattr(torch.version, 'hip', 'test')
+
+    def broken(name, *args, **kwargs):
+        raise ModuleNotFoundError("No module named 'lightop'", name='lightop')
+
+    monkeypatch.setattr(importlib, 'import_module', broken)
+    module(monkeypatch, 'hcu_vllm_das.quantization.v41_int8_projections',
+           try_bind_grouped_wo_a=Mock(return_value=True))
+    owner = attention()
+    owner.wo_a = NS(scheme='int8', weight=NS(is_cuda=True, device=torch.device('cuda:0')))
+    with pytest.raises(ModuleNotFoundError, match='lightop'):
+        routing.code.bind_wo_a([NS(attn=owner)], object())
+    routing.warning.assert_not_called()

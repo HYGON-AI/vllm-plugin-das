@@ -10,6 +10,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     CompressedTensorsW8A8Int8,
 )
 
+from .adapter_api import optional_adapter_module
+
 logger = init_logger(f"vllm.{__name__}")
 
 
@@ -127,18 +129,18 @@ def bind_wo_a(layers, quant_config=None):
                     # The paired kernel ships in a later adapter build than the
                     # declared hcu-adapter floor. Retain the existing channel
                     # INT8 projection instead of failing model construction.
-                    try:
-                        from hcu_adapter.kernels.grouped_int8_wo_a_triton import (
-                            grouped_int8_wo_a,
-                        )
-                    except ImportError:
+                    # An import failure inside an installed module propagates.
+                    kernel = optional_adapter_module(
+                        "hcu_adapter.kernels.grouped_int8_wo_a_triton"
+                    )
+                    if kernel is None:
                         logger.warning_once(
                             "DSV4.1 grouped channel INT8 WO-A skipped because this "
                             "adapter build has no "
                             "hcu_adapter.kernels.grouped_int8_wo_a_triton"
                         )
                     else:
-                        attn._wo_a_grouped_int8 = grouped_int8_wo_a
+                        attn._wo_a_grouped_int8 = kernel.grouped_int8_wo_a
             if quant_config is not None and weight.device.type == "cuda":
                 from .quantization.v41_int8_projections import try_bind_grouped_wo_a
 
