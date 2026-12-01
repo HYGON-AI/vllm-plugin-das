@@ -137,11 +137,23 @@ def _project_wo_a(self, attn_out, positions, *, try_projection=None):
         _STATS["zero_row_native"] += 1
         return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
     width = self.n_local_heads * self.head_dim // groups
-    x = attn_out[:, :self.n_local_heads].reshape(rows, groups, width)
+    live = attn_out[:, :self.n_local_heads]
+    # The packaged provider is an explicit opt-in with a different rounding
+    # contract. Offer it the rows before the default grouped implementation.
     if try_projection is not None and self.wo_a.weight.shape == (width, groups * rank):
-        result = try_projection(x, self.wo_a.weight.t(), self.wo_a.weight_scale)
+        result = try_projection(live.reshape(rows, groups, width),
+                                self.wo_a.weight.t(), self.wo_a.weight_scale)
         if result is not None:
             return self._wo_b_after_wo_a(result.flatten(1))
+    grouped = getattr(self, "_wo_a_grouped_int8", None)
+    if grouped is not None:
+        from hcu_adapter.kernels.grouped_int8_wo_a_triton import supported
+
+        if supported(live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank):
+            return self._wo_b_after_wo_a(grouped(
+                live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank,
+            ))
+    x = live.reshape(rows, groups, width)
     q, scale, _ = ops.scaled_int8_quant(
         x.transpose(0, 1).reshape(groups * rows, width).contiguous(),
         symmetric=True,
@@ -158,6 +170,37 @@ def _project_wo_a(self, attn_out, positions, *, try_projection=None):
         for g in range(groups)
     ]
     return self._wo_b_after_wo_a(torch.stack(out, dim=1).flatten(1))
+
+
+def _project_checkpoint_wo_a(self, attn_out, positions):
+    # The upstream load method retains [G*R, K]. Its transpose is the exact
+    # [K, G*R] view consumed by our decode kernel; no weight copy is required.
+    from .dsa_prefill_pages import active_prefill_pages
+
+    fallback = self._wo_a_checkpoint_projection
+    # Page plans are host-side state for eager LayerSplit prefills. Do not
+    # trace ContextVar.get or freeze its value into a reusable decode graph.
+    if not torch.compiler.is_compiling() and active_prefill_pages() is not None:
+        return fallback(attn_out, positions)
+    # Keep the explicitly selected eager provider and its preflight fallback
+    # together under their checkpoint owner. Compiled decode skips this eager
+    # provider, so it must also skip the owner's host-side page-plan lookup.
+    if (not torch.compiler.is_compiling()
+            and getattr(self, "_hcu_grouped_int8_candidate", None) is not None):
+        return fallback(attn_out, positions)
+    groups, rank = self.n_local_groups, self.o_lora_rank
+    if attn_out.shape[0] == 0:
+        return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
+    from hcu_adapter.kernels.grouped_int8_wo_a_triton import supported
+
+    weight = self.wo_a.weight
+    live = attn_out[:, :self.n_local_heads]
+    if (isinstance(weight, torch.Tensor) and weight.ndim == 2
+            and supported(live, weight.T, self.wo_a.weight_scale, groups, rank)):
+        return self._wo_b_after_wo_a(self._wo_a_grouped_int8(
+            live, weight.T, self.wo_a.weight_scale, groups, rank,
+        ))
+    return fallback(attn_out, positions)
 
 
 def _is_sglang_int8_scaled_mm_contract(input, weight, scale_a, scale_b):
@@ -223,10 +266,35 @@ def bind_wo_a(layers, quant_config=None):
         attn = getattr(layer, "attn", None)
         if (isinstance(attn, DeepseekV41ROCMAiterMLAAttention)
                 and _is_dynamic_channel_int8(getattr(attn.wo_a, "scheme", None))):
-            if quant_config is not None and attn.wo_a.weight.device.type == "cuda":
+            # Qualify the owned instance before compilation/capture. Other
+            # devices and unsupported metadata retain the original INT8 path.
+            attn._wo_a_grouped_int8 = None
+            weight = attn.wo_a.weight
+            if weight.device.type == "cuda" and torch.version.hip is not None:
+                arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
+                if arch == "gfx938":
+                    # The paired kernel ships in a later adapter build than the
+                    # declared hcu-adapter floor. Retain the existing channel
+                    # INT8 projection instead of failing model construction.
+                    # An import failure inside an installed module propagates.
+                    kernel = optional_adapter_module(
+                        "hcu_adapter.kernels.grouped_int8_wo_a_triton"
+                    )
+                    if kernel is None:
+                        logger.warning_once(
+                            "DSV4.1 grouped channel INT8 WO-A skipped because this "
+                            "adapter build has no "
+                            "hcu_adapter.kernels.grouped_int8_wo_a_triton"
+                        )
+                    else:
+                        attn._wo_a_grouped_int8 = kernel.grouped_int8_wo_a
+            if quant_config is not None and weight.device.type == "cuda":
                 from .quantization.v41_int8_projections import try_bind_grouped_wo_a
 
                 if try_bind_grouped_wo_a(attn, quant_config, try_projection=try_projection):
+                    if attn._wo_a_grouped_int8 is not None:
+                        attn._wo_a_checkpoint_projection = attn._o_proj
+                        attn._o_proj = MethodType(_project_checkpoint_wo_a, attn)
                     bound += 1
                     continue
             project = MethodType(_project_wo_a, attn)

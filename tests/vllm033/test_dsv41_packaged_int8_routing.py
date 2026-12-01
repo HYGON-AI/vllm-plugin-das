@@ -22,6 +22,9 @@ def test_wo_a_preserves_grouped_loader_and_page_selection(monkeypatch, requested
     monkeypatch.setattr(routes, '_is_dynamic_channel_int8', lambda scheme: True)
     monkeypatch.setattr(routes, 'install_sglang_triton_scaled_mm', lambda: False)
     monkeypatch.setattr(routes, '_hip_requested', lambda: requested)
+    # This case covers the packaged provider on a device without the gfx938
+    # grouped WO-A kernel, so no additional projection owner is installed.
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(gcnArchName='gfx942'))
     monkeypatch.setattr(grouped, '_GroupedInt8Method', lambda cfg: 'grouped loader')
     monkeypatch.setattr(grouped, 'active_prefill_pages',
                         lambda: NS(complete_prompts=True, has_cached_prefix=True))
