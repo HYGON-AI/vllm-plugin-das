@@ -20,6 +20,7 @@ from typing import Any
 
 from vllm_hcu.patch.config import (
     HCU_GDN_PREFILL_BACKENDS,
+    HCU_GEMM_BACKENDS,
     HcuFeatureConfig,
     bind_hcu_eplb_config,
     get_hcu_config,
@@ -597,6 +598,8 @@ def apply_to_module(module: ModuleType) -> bool:
             for name in _HCU_BOOLEAN_KWARGS
             if hasattr(args, name)
         }
+        if getattr(args, "gemm_backend", None) is not None:
+            updates["gemm_backend"] = args.gemm_backend
         if updates:
             feature_config = feature_config.with_updates(**updates)
             set_hcu_config(engine_args_instance, feature_config)
@@ -608,6 +611,11 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(add_cli_args)
     def hcu_add_cli_args(parser):
         result = add_cli_args(parser)
+        result.add_argument(
+            "--gemm-backend",
+            choices=HCU_GEMM_BACKENDS,
+            help="HCU unquantized linear GEMM backend. AUTO uses the default dispatch.",
+        )
         actions = {
             getattr(action, "dest", None): action
             for action in getattr(result, "_actions", ())

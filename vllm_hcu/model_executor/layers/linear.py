@@ -49,6 +49,8 @@ from vllm.model_executor.parameter import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
+from vllm_hcu.patch.worker.op_opt.patch_layers_utils import select_bolt_gemm
+
 logger = init_logger(__name__)
 
 WEIGHT_LOADER_V2_SUPPORTED = [
@@ -212,6 +214,10 @@ class LinearMethodBase(QuantizeMethodBase):
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
+    def __init__(self):
+        super().__init__()
+        self._bolt_gemm = select_bolt_gemm(current_platform)
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -270,8 +276,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
-        # if henvs.VLLM_USE_NN and x.shape[-1] == layer.weight.shape[0]:
-        #     return dispatch_unquantized_gemm()(layer, x, layer.weight.t(), bias)
+        if self._bolt_gemm is not None:
+            weight = layer.weight.t() if henvs.VLLM_USE_NN else layer.weight
+            return self._bolt_gemm(layer, x, weight, bias)
         if henvs.VLLM_USE_NN:
             if bias is not None:
                 if len(x.shape) == 2: 

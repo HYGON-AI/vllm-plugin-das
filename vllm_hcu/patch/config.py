@@ -29,6 +29,7 @@ _FEATURE_FIELDS = (
     "glm53_pcp_mtp_sync",
     "dp_int8_allgather",
     "moe_backend",
+    "gemm_backend",
     "hcu_flash_attn_mode",
     "hcu_gdn_prefill_backend",
     "expert_map_path",
@@ -50,6 +51,8 @@ _BOOLEAN_FIELDS = (
     "k3_sp_moe",
     "dp_int8_allgather",
 )
+BOLT_GEEM = "BOLT_GEEM"
+HCU_GEMM_BACKENDS = ("AUTO", BOLT_GEEM)
 _SUPPORTED_MOE_BACKENDS = frozenset({"auto", "deep_gemm"})
 _LEGACY_DEEP_GEMM_BACKEND = "dpsk_deep_gemm"
 _DEEP_GEMM_BACKEND = "deep_gemm"
@@ -129,6 +132,7 @@ class HcuFeatureConfig:
     # inherit arbitrary VLLM_HCU_* variables from the API process.
     dp_int8_allgather: bool = False
     moe_backend: str = "auto"
+    gemm_backend: str = "AUTO"
     hcu_flash_attn_mode: str | None = None
     # HCU provider requested through --gdn-prefill-backend (hcu-boltops or
     # hcu-aiter). None means the official value decides; see
@@ -164,6 +168,8 @@ class HcuFeatureConfig:
             raise ValueError(
                 f"unsupported HCU moe_backend {self.moe_backend!r}; expected one of {supported}"
             )
+        if self.gemm_backend not in HCU_GEMM_BACKENDS:
+            raise ValueError("gemm_backend must be AUTO or BOLT_GEEM")
         if self.hcu_flash_attn_mode is not None:
             if not isinstance(self.hcu_flash_attn_mode, str):
                 raise TypeError(
