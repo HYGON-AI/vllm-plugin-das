@@ -351,7 +351,7 @@ def test_public_connector_factory_resolves_hma_plugin():
     assert KVConnectorFactory.supports_hma_config(transfer)
 
 
-def test_l3_layout_uses_native_prefix_group_indices_and_owner_cache_regions():
+def test_l3_layout_includes_bounded_replay_swa_and_excludes_compressor_state():
     from dataclasses import replace
 
     cfg, gs = config(), hybrid_groups()
@@ -359,11 +359,19 @@ def test_l3_layout_uses_native_prefix_group_indices_and_owner_cache_regions():
     plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 7)
     layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
 
-    assert tuple(layout.block_sizes) == plan.prefix_cacheable_group_ids == (0,)
-    assert [component.owner_rank for component in layout.components] == [0, 1, 2, 3]
-    for component, layer in zip(layout.components, (2, 8, 14, 20)):
+    assert plan.prefix_cacheable_group_ids == (0,)
+    assert tuple(layout.block_sizes) == (0, 1)
+    main = [component for component in layout.components if component.group_id == 0]
+    assert [component.owner_rank for component in main] == [0, 1, 2, 3]
+    for component, layer in zip(main, (2, 8, 14, 20)):
         source = f'model.layers.{layer}.attn'
         assert component.layer_names == (source, source + '.indexer.k_cache')
+    swa = [component for component in layout.components if component.group_id == 1]
+    assert len(swa) == 2
+    assert {name for component in swa for name in component.layer_names} == {
+        'model.layers.0.attn.swa_cache', 'model.layers.7.attn.swa_cache',
+    }
+    assert all(component.window_tokens == 63 for component in swa)
 
 
 def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):

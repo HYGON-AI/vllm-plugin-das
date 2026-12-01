@@ -60,6 +60,13 @@ class PageComponent:
     layer_names: tuple[str, ...]
     window_tokens: int = 0
     replicated: bool = False
+    bounded_replay: bool = False
+
+    def first_page(self, start: int, stop: int) -> int:
+        if self.window_tokens:
+            # Bounded replay keeps no SWA pages in the local prefix cache.
+            start = max(0 if self.bounded_replay else start, stop - self.window_tokens)
+        return start // self.block_size
 
 
 @dataclass(frozen=True)
@@ -72,26 +79,33 @@ class StorePage:
 class PrefixLayout:
     @classmethod
     def from_cache_config(cls, namespace, kv_cache_config, source_ids, pcp_size):
+        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
         from ..dsa_cache_layout import _owner, _specs
 
         layers_by_owner = defaultdict(list)
         layout_identity = {}
-        for group_id in kv_cache_config.prefix_cacheable_group_ids:
+        for group_id in kv_cache_config.transfer_group_ids:
             group = kv_cache_config.kv_cache_groups[group_id]
+            if not (group.kv_cache_spec.prefix_cacheable or group.kv_cache_spec.prefix_replay_tokens):
+                continue
             for name, spec in _specs(group):
                 window = getattr(spec, 'sliding_window', 0) or 0
+                bounded_replay = isinstance(spec, SlidingWindowMLASpec) and spec.prefix_replay_tokens > 0
                 replicated = spec.is_draft and window > 0
                 rank = 0 if replicated else _owner(name, source_ids, pcp_size)
-                if (rank is None or not spec.prefix_cacheable
+                if (rank is None or not (spec.prefix_cacheable or bounded_replay)
                         or (window and not name.endswith('.swa_cache'))
                         or (spec.is_draft and not replicated)
                         or spec.block_size != group.kv_cache_spec.block_size):
                     raise ValueError(f'Unsupported Mooncake L3 prefix component: {name}')
                 window = window - 1 + spec.extra_retained_tokens if window else 0
-                layers_by_owner[group_id, spec.block_size, rank, window, replicated].append(name)
+                layers_by_owner[group_id, spec.block_size, rank, window, replicated, bounded_replay].append(name)
                 layout_identity[name] = [type(spec).__name__, asdict(spec)]
-        components = [PageComponent(group, size, rank, tuple(sorted(layers)), window, replicated)
-                      for (group, size, rank, window, replicated), layers in layers_by_owner.items()]
+        components = [
+            PageComponent(group, size, rank, tuple(sorted(layers)), window, replicated, bounded_replay)
+            for (group, size, rank, window, replicated, bounded_replay), layers in layers_by_owner.items()
+        ]
         return cls(namespace, pcp_size, components, layout_identity)
 
     def __init__(self, namespace, pcp_size, components, layout_identity):
@@ -122,7 +136,7 @@ class PrefixLayout:
 
     def pages(self, block_hashes: list[bytes], hash_block_size: int,
               start: int, stop: int, *, lookup: bool = False) -> list[StorePage]:
-        """Return all complete pages within a common, aligned token interval."""
+        """Return prefix pages and the SWA window needed at an aligned boundary."""
         if (hash_block_size < 1 or start < 0 or stop < start
                 or start % self.alignment or stop % self.alignment
                 or stop > len(block_hashes) * hash_block_size
@@ -130,10 +144,13 @@ class PrefixLayout:
             raise ValueError('Unaligned Mooncake L3 prefix range')
         pages = []
         for component in self.components:
-            first = start
-            if component.window_tokens and not lookup:
-                first = max(first, stop - component.window_tokens)
-            for index in range(first // component.block_size, stop // component.block_size):
+            if not lookup:
+                first = component.first_page(start, stop)
+            elif component.bounded_replay:
+                first = component.first_page(start, min(stop, start + self.alignment))
+            else:
+                first = start // component.block_size
+            for index in range(first, stop // component.block_size):
                 end = (index + 1) * component.block_size
                 block_hash = block_hashes[end // hash_block_size - 1].hex()
                 key = f'{self.key_prefix}:{component.group_id}:{component.owner_rank}:{block_hash}'
@@ -161,7 +178,7 @@ class PrefixLayout:
         stop -= stop % self.alignment
         while stop > start:
             for component, missing in missing_window_pages.items():
-                first = max(start, stop - component.window_tokens) // component.block_size
+                first = component.first_page(start, stop)
                 if any(i in missing for i in range(first, stop // component.block_size)):
                     break
             else:
