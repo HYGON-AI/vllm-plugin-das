@@ -138,9 +138,35 @@ def test_w4a8_requires_loaded_state_before_packing(state):
     assert not method._processed
 
 
-def test_actual_provider_has_standalone_w4a8_entry():
-    assert w4.w4a8_provider().__name__ == "megamoe"
-    assert not torch.cuda.is_initialized()
+@pytest.mark.parametrize("method_name", [
+    "HcuDSV41PCP4W4A8MegaMoEMethod", "HcuDSV41W4A8MegaMoEMethod",
+])
+def test_deepgemm_provider_selected_without_standalone(monkeypatch, method_name):
+    import sys
+    from deepgemm import mega
+
+    monkeypatch.setitem(sys.modules, "megamoe", None)
+    monkeypatch.setattr(w4.DSV41MegaMoEMethodMixin, "__init__", lambda *args: None)
+    cuda_initialized = torch.cuda.is_initialized()
+    method = getattr(w4, method_name)(None, None, None, "experts")
+
+    assert method.mega is mega
+    assert method.experts_cls is w4._NativeW4A8Experts
+    assert torch.cuda.is_initialized() == cuda_initialized
+
+
+def test_native_scales_support_vendor_versioned_cache():
+    from deepgemm import mega
+
+    with torch.inference_mode():
+        gate_up = torch.arange(1024, dtype=torch.float32).view(1, -1)
+        down = torch.ones((1, 512))
+        tiled, down_for_launch = w4._native_w4a8_scales(mega, gate_up, down)
+
+    torch.testing.assert_close(tiled, mega.tile256_gate_up(gate_up))
+    torch.testing.assert_close(down_for_launch, down)
+    assert not tiled.is_inference()
+    assert not down_for_launch.is_inference()
 
 @pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
 def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):

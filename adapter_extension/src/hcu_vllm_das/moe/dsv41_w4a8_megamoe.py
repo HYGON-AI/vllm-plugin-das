@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed CT INT4 weights and token-INT8 activations for DSV4.1 MegaMoE."""
 from functools import cache, wraps
+from inspect import signature
 
 import torch
 
@@ -30,6 +31,39 @@ def w4a8_provider():
     if not callable(getattr(w4a8, "w4a8_mega_moe", None)):
         raise RuntimeError("The standalone MegaMoE wheel must support W4A8")
     return megamoe
+
+
+@cache
+def native_w4a8_provider():
+    from deepgemm import mega
+
+    native = getattr(mega, "_C", None)
+    for name in ("w4a8_mega_moe", "get_symm_buffer_size_for_w4a8_mega_moe"):
+        if not callable(getattr(native, name, None)):
+            raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega._C.{name}")
+
+    for name, num_args, kwargs in (
+        ("get_symm_buffer_for_mega_moe", 6, {"quant_mode": "w4a8"}),
+        ("fp8_mega_moe", 4, {"mode": "w4a8", "activation_clamp": 10.0}),
+        ("tile256_gate_up", 1, {}),
+    ):
+        fn = getattr(mega, name, None)
+        if not callable(fn):
+            raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega.{name}")
+        try:
+            signature(fn).bind(*([None] * num_args), **kwargs)
+        except TypeError as error:
+            raise RuntimeError(f"Incompatible DeepGEMM W4A8 interface: {name}") from error
+    return mega
+
+
+def _native_w4a8_scales(mega, gate_up, down):
+    # The DeepGEMM scale cache reads Tensor._version on older builds.
+    with torch.inference_mode(False):
+        gate_up = mega.tile256_gate_up(gate_up)
+        if down.is_inference():
+            down = down.clone()
+    return gate_up, down
 
 
 def pack_ct_hipc(words):
@@ -218,13 +252,19 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
         super().__init__(weight_quant, input_quant, moe, prefix)
-        if self.uses_native_w4a8:
-            import deepgemm.mega as mega
-            self.mega = mega
-            self.experts_cls = _NativeW4A8Experts
-        else:
-            self.mega = w4a8_provider()
-            self.experts_cls = W4A8MegaExperts
+        if not self.uses_native_w4a8:
+            try:
+                self.mega = w4a8_provider()
+            except ModuleNotFoundError as error:
+                if error.name != "megamoe":
+                    raise
+                self.uses_native_w4a8 = True
+            else:
+                self.experts_cls = W4A8MegaExperts
+                return
+
+        self.mega = native_w4a8_provider()
+        self.experts_cls = _NativeW4A8Experts
 
     def create_weights(self, layer, num_experts, hidden_size,
                        intermediate_size_per_partition, params_dtype, **extra_weight_attrs):
@@ -276,7 +316,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             p1[row].copy_(pack_ct_hipc(gate_up))
             p2[row].copy_(pack_ct_hipc(w2[row]))
         if self.uses_native_w4a8:
-            s1 = self.mega.tile256_gate_up(s1)
+            s1, s2 = _native_w4a8_scales(self.mega, s1, s2)
         # Each provider consumes true per-channel scales in its gate/up layout.
         # Keep the registered parameters used by Core's native CT W4A8 apply.
         w1.data, w2.data = p1, p2
