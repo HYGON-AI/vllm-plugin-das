@@ -326,6 +326,255 @@ def test_hcu_fa_boundary_exposes_native_page_axes_without_copy(
     assert key.stride() == original_stride
 
 
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("max_q", [1, 2, 4, 8, 15])
+def test_hcu_fa_paged_decode_materializes_contiguous_pa_views(
+    monkeypatch, layout, max_q,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(
+        monkeypatch, kv_cache_layout=layout,
+    )
+    blocks, heads, page_size, head_size = 3, 2, 64, 8
+    native_shape = (
+        (heads, page_size, head_size) if layout == "HND"
+        else (page_size, heads, head_size)
+    )
+    backing = torch.arange(
+        blocks * 2 * heads * page_size * head_size, dtype=torch.float32,
+    ).reshape(blocks, 2, *native_shape)
+    logical = backing.permute(0, 1, 3, 2, 4) if layout == "HND" else backing
+    key, value = logical.unbind(1)
+    output_backing = torch.full(
+        (blocks * max_q, heads * 2, head_size), -1.0,
+    )
+    output = output_backing[:, ::2]
+    table_backing = torch.tensor(
+        [[0, 0, 1, 0], [1, 0, 2, 0], [2, 0, 0, 0]], dtype=torch.int32,
+    )
+    block_table = table_backing[:, ::2]
+    cuq_backing = torch.arange(2 * (blocks + 1), dtype=torch.int32) * max_q // 2
+    cu_seqlens_q = cuq_backing[::2]
+    lens_backing = torch.tensor(
+        [page_size, 0, 2 * page_size, 0, 2 * page_size], dtype=torch.int32,
+    )
+    seqused_k = lens_backing[::2]
+    seen = {}
+
+    def vendor(
+        *, q, k, v, out=None, block_table=None, max_seqlen_q=None,
+        layout="bshd", **kwargs,
+    ):
+        seen.update(
+            dict(
+                q=q, k=k, v=v, out=out, block_table=block_table,
+                max_seqlen_q=max_seqlen_q, layout=layout, **kwargs,
+            )
+        )
+        for tensor in (q, k, v, out, block_table, kwargs["cu_seqlens_q"],
+                       kwargs["seqused_k"]):
+            assert tensor.is_contiguous()
+        out.fill_(7.0)
+        return out, torch.zeros(1)
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=torch.zeros(blocks * max_q, heads * 2, head_size)[:, ::2],
+        k=key, v=value, out=output,
+        cu_seqlens_q=cu_seqlens_q, seqused_k=seqused_k,
+        block_table=block_table, max_seqlen_q=max_q,
+    )
+
+    assert isinstance(result, tuple)
+    assert result[0] is output
+    assert len(result) == 2
+    torch.testing.assert_close(output, torch.full_like(output, 7.0))
+    assert seen["layout"] == ("bhsd" if layout == "HND" else "bshd")
+    assert seen["max_seqlen_q"] == max_q
+    torch.testing.assert_close(seen["block_table"], block_table.contiguous() * 2)
+    assert seen["k"].shape == (blocks * 2 - 1, *native_shape)
+    assert seen["v"].shape == seen["k"].shape
+    assert seen["k"].data_ptr() == key.data_ptr()
+    assert seen["v"].data_ptr() == value.data_ptr()
+    native_key = key.transpose(1, 2) if layout == "HND" else key
+    native_value = value.transpose(1, 2) if layout == "HND" else value
+    torch.testing.assert_close(seen["k"][::2], native_key)
+    torch.testing.assert_close(seen["v"][::2], native_value)
+
+
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize(
+    "max_q,page_size,qheads,total_q,value_dim,expected",
+    [
+        (1, 64, 16, 2, 8, True),
+        (4, 64, 16, 8, 8, True),
+        (8, 64, 16, 16, 8, True),
+        (9, 64, 16, 18, 8, False),  # exceeds PA's per-KV-head query limit
+        (4, 64, 16, 7, 8, False),  # nonuniform/ragged batch
+        (16, 64, 2, 32, 8, False),  # native prefill boundary
+        (4, 128, 16, 8, 8, False),
+        (1, 128, 16, 2, 8, False),
+        (4, 64, 16, 8, 4, False),  # mixed head dimensions use another path
+    ],
+)
+def test_hcu_fa_direct_pa_admission_matches_vendor(
+    monkeypatch, layout, max_q, page_size, qheads, total_q, value_dim, expected,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    native_shape = (2, page_size) if layout == "bhsd" else (page_size, 2)
+    kwargs = dict(
+        q=torch.zeros(total_q, qheads, 8),
+        k=torch.zeros(3, *native_shape, 8),
+        v=torch.zeros(3, *native_shape, value_dim),
+        cu_seqlens_q=torch.tensor([0, max_q, total_q], dtype=torch.int32),
+        max_seqlen_q=max_q,
+        block_table=torch.zeros(2, 2, dtype=torch.int32), layout=layout,
+    )
+    assert fa_utils._uses_direct_paged_attention(kwargs) is expected
+    if not expected:
+        seen = {}
+
+        def vendor(**arguments):
+            seen.update(arguments)
+            return "native"
+
+        assert fa_utils.run_paged_attention(vendor, kwargs) == "native"
+        for name, value in kwargs.items():
+            assert seen[name] is value
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("max_q", [1, 4, 32])
+@pytest.mark.parametrize("quantized_query", [False, True])
+@pytest.mark.parametrize("with_out", [False, True])
+def test_hcu_fa_e4m3_d256_keeps_strided_cache_and_applies_descales(
+    monkeypatch, layout, max_q, quantized_query, with_out,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    blocks, heads, page, dim, batch = 3, 4, 64, 256, 2
+    native_shape = (heads, page, dim) if layout == "HND" else (page, heads, dim)
+    backing = torch.zeros(blocks, 2, *native_shape).to(torch.float8_e4m3fn)
+    logical = backing.permute(0, 1, 3, 2, 4) if layout == "HND" else backing
+    key, value = logical.unbind(1)
+    qdtype = torch.float8_e4m3fn if quantized_query else torch.bfloat16
+    query = torch.zeros(batch * max_q, 24, dim).to(qdtype)
+    output = torch.empty(batch * max_q, 24, dim * 2, dtype=torch.bfloat16)[..., ::2]
+    if not with_out:
+        output = None
+    cuq = torch.arange(batch + 1, dtype=torch.int32) * max_q
+    lengths = torch.tensor([64, 128], dtype=torch.int32)
+    table = torch.tensor([[2, 1], [0, 2]], dtype=torch.int32)
+    kscale = torch.tensor([0.5])
+    vscale = torch.tensor([0.25])
+    seen = {}
+
+    def unified_attention(**arguments):
+        seen.update(arguments)
+        arguments["out"].fill_(7)
+
+    stub = ModuleType("vllm.v1.attention.ops.triton_unified_attention")
+    stub.unified_attention = unified_attention
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        raise AssertionError("unqualified D256/KV4 E4M3 geometry reached native PA")
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=query, k=key, v=value, out=output,
+        cu_seqlens_q=cuq, seqused_k=lengths, block_table=table,
+        max_seqlen_q=max_q, max_seqlen_k=128, causal=True,
+        q_descale=torch.tensor([1.0]) if quantized_query else None,
+        k_descale=kscale.expand(batch, heads),
+        v_descale=vscale.expand(batch, heads),
+    )
+    if with_out:
+        assert result is output
+    assert result.dtype == torch.bfloat16
+    torch.testing.assert_close(result, torch.full_like(result, 7))
+    assert seen["k"].stride() == key.stride()
+    assert seen["v"].stride() == value.stride()
+    assert seen["k"].data_ptr() == key.data_ptr()
+    assert seen["v"].data_ptr() == value.data_ptr()
+    assert seen["block_table"] is table
+    assert seen["max_seqlen_q"] == max_q
+    assert seen["kv_quant_mode"] == 1  # FP8_PER_TENSOR
+    assert seen["k_descale"].data_ptr() == kscale.data_ptr()
+    assert seen["v_descale"].data_ptr() == vscale.data_ptr()
+    assert seen["q"].dtype == torch.bfloat16
+    if quantized_query:
+        assert seen["q_descale"] is None
+    assert seen["out"].dtype == torch.bfloat16
+    assert seen["out"].is_contiguous()
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("query_dtype", [
+    torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2,
+])
+def test_hcu_fa_native_pa_folds_scalar_descales_without_cache_copy(
+    monkeypatch, cache_dtype, query_dtype,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    storage = torch.zeros(3, 2, 2, 64, 128).to(cache_dtype)
+    key, value = storage.unbind(1)
+    query = torch.full((2, 4, 128), 0.5).to(query_dtype)
+    output = torch.empty(2, 4, 256, dtype=torch.bfloat16)[..., ::2]
+    quantized_q = query_dtype != torch.bfloat16
+    qscale = torch.tensor([0.75]) if quantized_q else None
+    kscale, vscale = torch.tensor([0.5]), torch.tensor([0.25])
+    tail = torch.ones(1)
+
+    def vendor(**arguments):
+        expected = 0.5 * (0.75 if quantized_q else 1.0) * 0.5
+        assert arguments["q"].dtype == torch.bfloat16
+        torch.testing.assert_close(arguments["q"],
+                                   torch.full_like(arguments["q"], expected))
+        for name in ("q_descale", "k_descale", "v_descale"):
+            assert arguments[name] is None
+        assert arguments["k"].data_ptr() == key.data_ptr()
+        assert arguments["v"].data_ptr() == value.data_ptr()
+        arguments["out"].fill_(4)
+        return arguments["out"], tail
+
+    result = fa_utils.run_paged_attention(vendor, dict(
+        q=query, k=key, v=value, out=output,
+        block_table=torch.tensor([[2, 1], [1, 0]], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_seqlen_q=1, layout="bhsd",
+        q_descale=qscale, k_descale=kscale, v_descale=vscale,
+    ))
+    assert result[0] is output
+    assert result[1] is tail
+    torch.testing.assert_close(output, torch.ones_like(output))
+
+
+def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    # Meta tensors exercise the real >2-GiB span without allocating GPU/CPU RAM.
+    storage = torch.empty(65540, 2, 2, 64, 128, device="meta",
+                          dtype=torch.float8_e4m3fn)
+    key, value = storage.unbind(1)
+    kwargs = dict(
+        q=torch.empty(1, 2, 128, device="meta"), k=key, v=value,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        max_seqlen_q=1, layout="bhsd",
+    )
+    seen = {}
+
+    def fallback(arguments):
+        seen.update(arguments)
+        return "stride-aware"
+
+    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", fallback)
+
+    def vendor(**arguments):
+        raise AssertionError("oversized virtual cache reached signed-32-bit PA")
+
+    assert fa_utils.run_paged_attention(vendor, kwargs) == "stride-aware"
+    assert seen["k"] is key
+    assert seen["v"] is value
+    assert seen["block_table"] is kwargs["block_table"]
+
+
 def test_hcu_fa_boundary_uses_bshd_compat_view_for_hnd_128_pages(monkeypatch):
     fa_utils, _ = _load_hcu_fa_utils_module(
         monkeypatch, kv_cache_layout="HND",
@@ -1479,8 +1728,9 @@ def test_hcu_varlen_cascade_consumes_two_value_lse_result(
     assert len(merge_calls) == 1
 
 
+@pytest.mark.parametrize("oversized_cache", [False, True])
 def test_hcu_varlen_dcp_requests_lse_from_paged_and_nonpaged_calls(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, oversized_cache: bool,
 ) -> None:
     flash_attn = _load_hcu_flash_attention_module(monkeypatch)
     native_calls: list[dict[str, object]] = []
@@ -1528,17 +1778,33 @@ def test_hcu_varlen_dcp_requests_lse_from_paged_and_nonpaged_calls(
     )
     impl = object.__new__(flash_attn.FlashAttentionImpl)
     impl.vllm_flash_attn_version = 3
-    impl.num_heads = 1
+    impl.num_heads = 2 if oversized_cache else 1
     impl.dcp_world_size = 1
-    impl.head_size = 64
+    impl.head_size = 128 if oversized_cache else 64
     impl._dcp_dtype = torch.float32
     impl.scale = 1.0
     impl.alibi_slopes = None
     impl.sliding_window = (-1, -1)
     impl.logits_soft_cap = 0.0
     impl.dcp_combine = lambda out, lse, group, return_lse: (out, lse)
-    query = torch.zeros(1, 1, 64)
+    query = torch.zeros(1, impl.num_heads, impl.head_size)
     cache = torch.zeros(2, 64, 1, 64)
+    gathered_calls = []
+    if oversized_cache:
+        fa_utils = sys.modules[flash_attn.__package__ + ".fa_utils"]
+        storage = torch.empty(65540, 2, 64, 2, 128, device="meta",
+                              dtype=torch.float8_e4m3fn)
+        cache = storage.unbind(1)[0]
+
+        def gathered(vendor, arguments):
+            gathered_calls.append(arguments)
+            return native(**arguments)
+
+        monkeypatch.setattr(fa_utils, "_run_gathered_paged_attention_with_lse", gathered, raising=False)
+        monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention",
+                            lambda kwargs: pytest.fail("DCP reached output-only fallback"))
+        monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func",
+                            lambda: lambda **kwargs: fa_utils.run_paged_attention(native, kwargs))
     metadata = SimpleNamespace(
         query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
         max_query_len=1,
@@ -1564,6 +1830,7 @@ def test_hcu_varlen_dcp_requests_lse_from_paged_and_nonpaged_calls(
     assert native_calls[0]["block_table"] is metadata.block_table
     assert native_calls[1].get("block_table") is None
     assert len(merge_calls) == 1
+    assert len(gathered_calls) == int(oversized_cache)
 
 
 def test_block_first_kv_update_passes_axis_one_views_to_hcu_writer(
@@ -1774,6 +2041,7 @@ def test_unified_attention_proxy_forces_single_stage_and_preserves_other_kwargs(
     assert kernel.launches == [
         ((3, 7), ("q",), {"num_stages": 1, "num_warps": 8})
     ]
+
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
@@ -2163,3 +2431,630 @@ def test_build_leaves_split_metadata_empty_when_the_switch_is_off(
         metadata.decode_query_len,
         metadata.prefill_max_query_len,
     ) == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize("batch", [1, 4, 64])
+def test_hcu_fa_paged_descales_are_zero_copy_scalars(
+    monkeypatch, layout, page_size, positional, batch,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    # Nonzero offset verifies that the layer's value, not storage[0], is used.
+    base = torch.tensor([-99.0, 0.25, 0.5, 0.75])
+    scales = [base[i : i + 1].expand(batch, 2) for i in range(1, 4)]
+    key = torch.zeros(2, page_size, 2, 8)
+
+    def vendor(
+        q, k, v, q_descale=None, k_descale=None, v_descale=None, *, layout="bshd",
+    ):
+        return q_descale, k_descale, v_descale
+
+    wrapped = fa_utils._with_kv_cache_layout(vendor, "probe")
+    if positional:
+        actual = wrapped(None, key, key, *scales)
+    else:
+        actual = wrapped(
+            q=None, k=key, v=key, q_descale=scales[0],
+            k_descale=scales[1], v_descale=scales[2],
+        )
+    for source, scalar in zip(scales, actual):
+        assert scalar.numel() == 1
+        assert scalar.data_ptr() == source.data_ptr()
+        assert scalar.storage_offset() == source.storage_offset()
+        assert scalar.dtype == source.dtype
+        torch.testing.assert_close(scalar, source[0, 0].view(1))
+    base[1:].add_(1.0)
+    for index, scalar in enumerate(actual, 1):
+        torch.testing.assert_close(scalar, base[index].view(1))
+
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("kind", ["per_head", "per_sequence", "dense", "empty", "none"])
+def test_hcu_fa_boundary_does_not_discard_independent_descales(
+    monkeypatch, layout, page_size, kind,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    scale = {
+        "per_head": lambda: torch.tensor([0.25, 0.75]).expand(4, 2),
+        "per_sequence": lambda: torch.arange(4.0).view(4, 1).expand(4, 2),
+        "dense": lambda: torch.ones(4, 2),
+        "empty": lambda: torch.empty(0, 2),
+        "none": lambda: None,
+    }[kind]()
+    key = torch.zeros(2, page_size, 2, 8)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        return kwargs["k_descale"]
+
+    assert fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=None, k=key, v=key, k_descale=scale,
+    ) is scale
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "flash_attn_varlen_func", "hg_flash_attn_varlen_func", "varlen_fwd_unified",
+])
+def test_hcu_fa_all_paged_entrypoints_receive_scalar_broadcasts(monkeypatch, entrypoint):
+    fa_utils, calls = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    scale = torch.tensor(0.5).expand(64, 1)
+    key = torch.zeros(2, 64, 1, 8)
+    getattr(fa_utils, entrypoint)(q=None, k=key, v=key, k_descale=scale)
+    actual = calls[entrypoint][0]["k_descale"]
+    assert actual.numel() == 1
+    assert actual.data_ptr() == scale.data_ptr()
+
+
+def test_hcu_fa_nonpaged_descales_keep_original_shape(monkeypatch):
+    fa_utils, calls = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    scale = torch.tensor(0.5).expand(4, 2)
+    fa_utils.flash_attn_varlen_func(k=torch.zeros(8, 2, 8), k_descale=scale)
+    assert calls["flash_attn_varlen_func"][0]["k_descale"] is scale
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("query_len", [1, 3])
+@pytest.mark.parametrize("with_lse", [False, True])
+@pytest.mark.parametrize("scale", [0.0, 0.125])
+def test_strided_b16_decode_uses_native_paged_varlen(
+    monkeypatch, layout, query_len, with_lse, scale,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    physical = torch.zeros(
+        (3, 2, 64, 2, 128) if layout == "NHD" else (3, 2, 2, 64, 128),
+        dtype=torch.bfloat16,
+    )
+    cache = physical if layout == "NHD" else physical.transpose(2, 3)
+    key, value = cache.unbind(1)
+    query = torch.zeros(2 * query_len, 4, 256, dtype=torch.bfloat16)[..., ::2]
+    backing = torch.full_like(query, -7).repeat_interleave(2, dim=-1)
+    output = backing[..., ::2]
+    cu = torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32)
+    seq = torch.tensor([11, 13], dtype=torch.int32)
+    table = torch.tensor([[0], [2]], dtype=torch.int32)
+    sink = torch.ones(4, dtype=torch.bfloat16)
+    slopes = torch.ones(4)
+    native_calls = []
+    lse = torch.tensor([19.0])
+    probabilities = torch.tensor([23.0])
+
+    def native(*args):
+        native_calls.append(args)
+        assert args[0].is_contiguous()
+        assert args[1] is key
+        assert args[2] is value
+        assert args[3].is_contiguous()
+        assert args[3] is not output
+        assert args[4] is cu
+        assert args[6] is seq
+        assert args[8] is table
+        assert args[9] is slopes
+        assert args[10:20] == (
+            query_len, 13, 0.0, scale, False, True, 7, 0, 0.0, False,
+        )
+        assert args[24] is sink
+        args[3].fill_(5)
+        return args[3], None, None, None, None, lse, probabilities, None
+
+    monkeypatch.setattr(fa_utils.flash_attn_2_cuda, "varlen_fwd", native)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("strided K/V must not reach the direct PA ABI")
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=query, k=key, v=value, out=output, cu_seqlens_q=cu,
+        max_seqlen_q=query_len, max_seqlen_k=13, seqused_k=seq,
+        block_table=table, softmax_scale=scale, causal=True,
+        window_size=[7, 0], softcap=0.0, alibi_slopes=slopes,
+        s_aux=sink, return_softmax_lse=with_lse,
+    )
+    assert len(native_calls) == 1
+    assert (result[0] if with_lse else result) is output
+    if with_lse:
+        assert result[1] is lse
+        assert result[2] is probabilities
+    torch.testing.assert_close(output, torch.full_like(output, 5))
+    torch.testing.assert_close(backing[..., 1::2], torch.full_like(output, -7))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("query_len", [1, 3])
+@pytest.mark.parametrize("softcap", [0.0, 2.0])
+def test_strided_b16_paged_softcap_respects_native_abi(
+    monkeypatch, dtype, layout, query_len, softcap,
+):
+    from vllm.v1.attention.ops import triton_unified_attention
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    physical = torch.zeros(
+        (3, 2, 64, 2, 128) if layout == "NHD" else (3, 2, 2, 64, 128),
+        dtype=dtype,
+    )
+    key, value = (physical if layout == "NHD" else physical.transpose(2, 3)).unbind(1)
+    query = torch.zeros(2 * query_len, 4, 128, dtype=dtype)
+    backing = torch.full((2 * query_len, 4, 256), -7, dtype=dtype)
+    output = backing[..., ::2]
+    cu = torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32)
+    seq = torch.tensor([11, 13], dtype=torch.int32)
+    table = torch.tensor([[0], [2]], dtype=torch.int32)
+    calls = []
+
+    def native(*args):
+        # Preserve flash_api.cpp's real paged softcap admission constraint.
+        if args[8] is not None and args[18] > 0:
+            raise RuntimeError("mha_varlen_fwd: page attention (block_table) does not support softcap")
+        calls.append("native")
+        args[3].fill_(5)
+        return args[3], None, None, None, None, None, None, None
+
+    def triton(**kwargs):
+        calls.append("triton")
+        assert kwargs["softcap"] == 2.0
+        assert kwargs["softmax_scale"] == 0.125
+        assert kwargs["causal"] is True
+        assert kwargs["window_size"] == (-1, -1)
+        assert kwargs["k"] is key and kwargs["v"] is value
+        assert kwargs["block_table"] is table
+        assert kwargs["seqused_k"] is seq
+        kwargs["out"].fill_(7)
+
+    monkeypatch.setattr(fa_utils.flash_attn_2_cuda, "varlen_fwd", native)
+    monkeypatch.setattr(triton_unified_attention, "unified_attention", triton)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("direct PA ignores softcap and rejects strided caches")
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=query, k=key, v=value, out=output, cu_seqlens_q=cu,
+        max_seqlen_q=query_len, max_seqlen_k=13, seqused_k=seq,
+        block_table=table, softmax_scale=0.125, causal=True,
+        window_size=(-1, -1), softcap=softcap,
+    )
+    assert result is output
+    assert calls == (["triton"] if softcap > 0 else ["native"])
+    torch.testing.assert_close(output, torch.full_like(output, 7 if softcap > 0 else 5))
+    torch.testing.assert_close(backing[..., 1::2], torch.full_like(output, -7))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_len", [1, 3])
+def test_positive_softcap_does_not_reach_direct_pa_with_contiguous_inputs(
+    monkeypatch, dtype, query_len,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    q = torch.zeros(query_len, 4, 128, dtype=dtype)
+    k = torch.zeros(1, 64, 2, 128, dtype=dtype)
+    out = torch.empty_like(q)
+    calls = []
+    monkeypatch.setattr(
+        fa_utils, "_softcap_b16_paged_fwd",
+        lambda params: calls.append(params["softcap"]) or params["out"],
+    )
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("direct PA silently ignores positive softcap")
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=q, k=k, v=k, out=out, cu_seqlens_q=torch.tensor([0, query_len]),
+        max_seqlen_q=query_len, max_seqlen_k=13, seqused_k=torch.tensor([13]),
+        block_table=torch.tensor([[0]]), causal=True, softcap=2.0,
+    )
+    assert result is out and calls == [2.0]
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("query_len", [1, 3])
+def test_strided_d256_decode_uses_stride_aware_triton(monkeypatch, layout, query_len):
+    from vllm.v1.attention.ops import triton_unified_attention
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    physical = torch.zeros(
+        (3, 2, 64, 2, 256) if layout == "NHD" else (3, 2, 2, 64, 256),
+        dtype=torch.bfloat16,
+    )
+    key, value = (physical if layout == "NHD" else physical.transpose(2, 3)).unbind(1)
+    query = torch.zeros(2 * query_len, 4, 256, dtype=torch.bfloat16)
+    backing = torch.zeros(2 * query_len, 4, 512, dtype=torch.bfloat16)
+    output = backing[..., ::2]
+    calls = []
+
+    def triton(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["k"] is key and kwargs["v"] is value
+        assert kwargs["softcap"] == 0.0
+        kwargs["out"].fill_(7)
+
+    monkeypatch.setattr(triton_unified_attention, "unified_attention", triton)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("D256 strided cache must not reach the contiguous PA ABI")
+
+    result = fa_utils._with_kv_cache_layout(vendor, "probe")(
+        q=query, k=key, v=value, out=output,
+        cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len]),
+        max_seqlen_q=query_len, max_seqlen_k=13, seqused_k=torch.tensor([11, 13]),
+        block_table=torch.tensor([[0], [2]]), causal=True,
+    )
+    assert result is output and len(calls) == 1
+    torch.testing.assert_close(output, torch.full_like(output, 7))
+    assert torch.count_nonzero(backing[..., 1::2]) == 0
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"dropout_p": 0.1}, "dropout"),
+    ({"return_softmax_lse": True}, "LSE"),
+    ({"causal": False, "window_size": (7, 2)}, "right window"),
+])
+def test_paged_softcap_fallback_rejects_unsupported_semantics(
+    monkeypatch, options, message,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    with pytest.raises(NotImplementedError, match=message):
+        fa_utils._softcap_b16_paged_fwd({"softcap": 2.0, **options})
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"return_attn_probs": True}, "probabilities"),
+    ({"cp_world_size": 2}, "context parallel"),
+    ({"q_v": object()}, "q_v"),
+])
+def test_positive_softcap_rejects_unsupported_options_before_vendor_dispatch(
+    monkeypatch, options, message,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    q = torch.zeros(1, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 64, 2, 128, dtype=torch.bfloat16)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("positive softcap must not bypass explicit admission")
+
+    with pytest.raises(NotImplementedError, match=message):
+        fa_utils._with_kv_cache_layout(vendor, "probe")(
+            q=q, k=k, v=k, out=torch.empty_like(q),
+            cu_seqlens_q=torch.tensor([0, 1]), max_seqlen_q=1,
+            max_seqlen_k=13, seqused_k=torch.tensor([13]),
+            block_table=torch.tensor([[0]]), causal=True, softcap=2.0, **options,
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_len", [1, 3])
+@pytest.mark.parametrize("causal,window,allowed", [
+    (False, (0, -1), False),
+    (False, (3, -1), False),
+    (False, (-1, 0), False),
+    (False, (-1, 3), False),
+    (False, (0, 0), False),
+    (False, (3, 3), False),
+    (False, (2, 5), False),
+    (False, (-1, -1), True),
+    (True, (0, -1), True),
+    (True, (3, 0), True),
+])
+def test_paged_softcap_window_admission_preserves_mask_semantics(
+    monkeypatch, dtype, query_len, causal, window, allowed,
+):
+    from vllm.v1.attention.ops import triton_unified_attention
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    q = torch.zeros(query_len, 4, 128, dtype=dtype)
+    k = torch.zeros(1, 64, 2, 128, dtype=dtype)
+    out = torch.empty_like(q)
+    calls = []
+
+    def triton(**kwargs):
+        assert allowed, "unsupported window reached a kernel with different mask semantics"
+        assert kwargs["window_size"] == window
+        assert kwargs["causal"] == causal
+        calls.append(True)
+        kwargs["out"].fill_(7)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("positive softcap must not reach the vendor direct PA path")
+
+    monkeypatch.setattr(triton_unified_attention, "unified_attention", triton)
+    wrapped = fa_utils._with_kv_cache_layout(vendor, "probe")
+    kwargs = dict(
+        q=q, k=k, v=k, out=out,
+        cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32),
+        max_seqlen_q=query_len, max_seqlen_k=13,
+        seqused_k=torch.tensor([13], dtype=torch.int32),
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        causal=causal, window_size=window, softcap=2.0,
+    )
+    if allowed:
+        assert wrapped(**kwargs) is out
+        assert calls == [True]
+    else:
+        with pytest.raises(NotImplementedError, match="noncausal.*window"):
+            wrapped(**kwargs)
+        assert not calls
+
+
+@pytest.mark.parametrize("cache_dtype,dim,kv_heads,allowed", [
+    ("fp8_e4m3", 256, 4, False),
+    ("fp8", 256, 4, False),
+    ("fp8_e5m2", 256, 4, True),
+    ("auto", 256, 4, True),
+    ("fp8_e4m3", 128, 4, True),
+    ("fp8_e4m3", 256, 8, True),
+])
+def test_fp8_cascade_admission_and_metadata_for_shared_mtp_prefix(
+    monkeypatch, cache_dtype, dim, kv_heads, allowed,
+):
+    """The heuristic accepts 8 x Q4 / prefix256, but LSE capability wins."""
+    import numpy as np
+
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+
+    def forbidden_device_query(*args, **kwargs):
+        pytest.fail("AOT-disabled CPU metadata must not query CUDA devices")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", forbidden_device_query)
+    builder = _bare_flash_attention_builder(flash_attn)
+    builder.aot_schedule = False
+    builder.cache_config.cache_dtype = cache_dtype
+    builder.headdim = dim
+    builder.num_heads_q = 24
+    builder.num_heads_kv = kv_heads
+    builder.kv_cache_spec = SimpleNamespace(sliding_window=None)
+    query_lens = np.full(8, 4, dtype=np.int32)
+    selection = dict(
+        common_prefix_len=256, query_lens=query_lens,
+        num_query_heads=24, num_kv_heads=kv_heads,
+        use_alibi=False, use_sliding_window=False,
+        use_local_attention=False, num_sms=120, dcp_world_size=1,
+    )
+    assert flash_attn.use_cascade_attention(**selection)
+    assert builder.use_cascade_attention(**selection) is allowed
+    assert builder.use_cascade_attention(*selection.values()) is allowed
+    cuq = torch.arange(9, dtype=torch.int32) * 4
+    common = SimpleNamespace(
+        num_reqs=8, num_actual_tokens=32, max_query_len=4, max_seq_len=260,
+        query_start_loc=cuq, query_start_loc_cpu=cuq,
+        seq_lens=torch.full((8,), 260, dtype=torch.int32),
+        block_table_tensor=torch.zeros((8, 5), dtype=torch.int32),
+        slot_mapping=torch.arange(32), causal=True,
+    )
+    # A caller supplying a nonzero prefix directly cannot bypass admission.
+    metadata = builder.build(256, common)
+    assert metadata.use_cascade is allowed
+    assert metadata.common_prefix_len == (256 if allowed else 0)
+    assert (metadata.prefix_kv_lens is not None) is allowed
+    if not allowed:
+        assert metadata.cu_prefix_query_lens is None
+        assert metadata.suffix_kv_lens is None
+        torch.testing.assert_close(metadata.seq_lens, common.seq_lens)
+        assert metadata.block_table is common.block_table_tensor
+
+
+@pytest.mark.parametrize("cache_dtype,dim,kv_heads,allowed", [
+    ("fp8_e4m3", 256, 4, False),
+    ("fp8", 256, 4, False),
+    ("fp8_e5m2", 256, 4, True),
+    ("auto", 256, 4, True),
+    ("fp8_e4m3", 128, 4, True),
+    ("fp8_e4m3", 256, 8, True),
+])
+@pytest.mark.parametrize("backend", ["a2a", "ag_rs"])
+@pytest.mark.parametrize("group_size", [1, 2])
+def test_fp8_dcp_lse_admission_before_forward(
+    monkeypatch, cache_dtype, dim, kv_heads, allowed, backend, group_size,
+):
+    from vllm.distributed import parallel_state
+
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(parallel_state, "get_dcp_group", lambda: SimpleNamespace(
+        world_size=group_size, rank_in_group=0,
+    ))
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: SimpleNamespace(
+        world_size=1, rank_in_group=0,
+    ))
+    monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_quant_query_input", lambda: False)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=2, dcp_comm_backend=backend,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: config)
+    arguments = dict(
+        num_heads=24, head_size=dim, scale=dim ** -0.5, num_kv_heads=kv_heads,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype=cache_dtype,
+    )
+    if allowed:
+        impl = flash_attn.FlashAttentionImpl(**arguments)
+        assert impl.can_return_lse_for_decode
+    else:
+        with pytest.raises(ValueError, match="D256/KV4 E4M3.*DCP.*LSE"):
+            flash_attn.FlashAttentionImpl(**arguments)
+        # Metadata construction must reject before allocating DCP buffers too.
+        config.cache_config = SimpleNamespace(cache_dtype=cache_dtype)
+        with pytest.raises(ValueError, match="D256/KV4 E4M3.*DCP.*LSE"):
+            flash_attn.FlashAttentionMetadataBuilder(
+                SimpleNamespace(head_size=dim, num_kv_heads=kv_heads),
+                ["layer"], config, torch.device("cpu"),
+            )
+
+
+def test_fp8_dcp_group_cannot_bypass_lse_admission(monkeypatch):
+    from vllm.distributed import parallel_state
+
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(parallel_state, "get_dcp_group", lambda: SimpleNamespace(
+        world_size=2, rank_in_group=0,
+    ))
+    monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_quant_query_input", lambda: False)
+    with pytest.raises(ValueError, match="D256/KV4 E4M3.*DCP.*LSE"):
+        flash_attn.FlashAttentionImpl(
+            num_heads=24, head_size=256, scale=256 ** -0.5, num_kv_heads=4,
+            alibi_slopes=None, sliding_window=None, kv_cache_dtype="fp8_e4m3",
+        )
+
+
+@pytest.mark.parametrize("cache_dtype,expected", [
+    ("fp8_e4m3", False), ("fp8", False), ("fp8_e5m2", True), ("auto", True),
+])
+def test_fp8_local_decode_lse_capability(monkeypatch, cache_dtype, expected):
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
+    monkeypatch.setattr(flash_attn, "flash_attn_supports_quant_query_input", lambda: False)
+    impl = flash_attn.FlashAttentionImpl(
+        num_heads=24, head_size=256, scale=256 ** -0.5, num_kv_heads=4,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype=cache_dtype,
+    )
+    assert impl.dcp_world_size == 1
+    assert impl.can_return_lse_for_decode is expected
+
+
+@pytest.mark.parametrize("blocks,needs_gather", [(65536, False), (65537, True)])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("max_q", [1, 32])
+def test_hcu_pa_lse_virtual_span_boundary(monkeypatch, blocks, needs_gather, layout, max_q):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    shape = (2, 64, 128) if layout == "bhsd" else (64, 2, 128)
+    key, value = torch.empty(blocks, 2, *shape, device="meta",
+                             dtype=torch.float8_e4m3fn).unbind(1)
+    arguments = dict(
+        q=torch.empty(max_q, 4, 128, device="meta"), k=key, v=value,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, max_q], dtype=torch.int32),
+        max_seqlen_q=max_q, max_seqlen_k=64, layout=layout,
+        return_softmax_lse=True,
+    )
+    seen = []
+
+    def gather(vendor, kwargs):
+        assert kwargs is arguments
+        assert kwargs["k"] is key and kwargs["v"] is value
+        seen.append("gather")
+        return "output", "lse"
+
+    monkeypatch.setattr(fa_utils, "_run_gathered_paged_attention_with_lse", gather, raising=False)
+    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention",
+                        lambda kwargs: pytest.fail("LSE reached output-only fallback"))
+
+    def vendor(**kwargs):
+        seen.append("vendor")
+        return "output", "lse"
+
+    assert fa_utils.run_paged_attention(vendor, arguments) == ("output", "lse")
+    assert seen == (["gather"] if needs_gather else ["vendor"])
+
+
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("quantized_query", [False, True])
+@pytest.mark.parametrize("empty_context", [False, True])
+def test_hcu_gathered_lse_scales_padding_and_aliases(
+    monkeypatch, layout, causal, quantized_query, empty_context,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    torch.manual_seed(553)
+    shape = (2, 64, 128) if layout == "bhsd" else (64, 2, 128)
+    storage = (torch.randn(8, 2, *shape) * 0.3).to(torch.float8_e4m3fn)
+    key, value = storage.unbind(1)
+    qdtype = torch.float8_e4m3fn if quantized_query else torch.bfloat16
+    q = (torch.randn(8, 4, 128) * 0.2).to(qdtype)
+    output = torch.full((8, 4, 256), 9.0, dtype=torch.bfloat16)[..., ::2]
+    # Query compaction must use device offsets, not static per-request slices.
+    cuq = torch.tensor([0, 2, 6], dtype=torch.int32)
+    lengths = torch.tensor([0 if empty_context else 63, 129], dtype=torch.int32)
+    table = torch.tensor([[7, -1234, -1234], [6, 4, 3]], dtype=torch.int32)
+    qscale = torch.tensor([0.75 if quantized_query else 1.0])
+    kscale, vscale = torch.tensor([0.5]), torch.tensor([0.25])
+    native_calls = []
+
+    def native(**kwargs):
+        native_calls.append(kwargs)
+        assert "block_table" not in kwargs and "seqused_k" not in kwargs
+        assert "return_softmax_lse" not in kwargs
+        assert kwargs["return_attn_probs"] is True
+        assert kwargs["layout"] == "bshd"
+        assert kwargs["k_descale"] is None and kwargs["v_descale"] is None
+        length = int(kwargs["cu_seqlens_k"][-1])
+        qlength = int(kwargs["cu_seqlens_q"][-1])
+        # Includes initialized masked V lanes, including unused FP8 pages.
+        assert torch.count_nonzero(kwargs["v"][length:]) == 0
+        assert kwargs["k"].shape[0] == 256
+        nq = kwargs["q"][:qlength].float()
+        nk = kwargs["k"][:length].float().repeat_interleave(2, dim=1)
+        nv = kwargs["v"][:length].float().repeat_interleave(2, dim=1)
+        logits = torch.einsum("qhd,khd->hqk", nq, nk) * 128 ** -0.5
+        if causal:
+            mask = torch.arange(length)[None, :] > (
+                length - qlength + torch.arange(qlength)
+            )[:, None]
+            logits.masked_fill_(mask[None], float("-inf"))
+        out = torch.zeros_like(kwargs["q"])
+        lse = torch.full((4, kwargs["q"].shape[0]), float("-inf"))
+        if length:
+            out[:qlength] = torch.einsum("hqk,khd->qhd", logits.softmax(-1), nv).to(out.dtype)
+            lse[:, :qlength] = logits.logsumexp(-1)
+        else:
+            lse.fill_(float("inf"))  # native fully-masked-row sentinel
+        return out, lse, torch.empty(0)
+
+    result = fa_utils._run_gathered_paged_attention_with_lse(native, dict(
+        q=q, k=key, v=value, out=output, layout=layout,
+        cu_seqlens_q=cuq, seqused_k=lengths, block_table=table,
+        max_seqlen_q=4, max_seqlen_k=192, causal=causal,
+        return_softmax_lse=True, q_descale=qscale if quantized_query else None,
+        k_descale=kscale, v_descale=vscale, softmax_scale=128 ** -0.5,
+    ))
+    assert result[0] is output and result[2].numel() == 0
+    assert len(native_calls) == 2
+    logical_key = key.transpose(1, 2) if layout == "bhsd" else key
+    logical_value = value.transpose(1, 2) if layout == "bhsd" else value
+    for sequence in range(2):
+        begin, end = int(cuq[sequence]), int(cuq[sequence + 1])
+        length = int(lengths[sequence])
+        if not length:
+            assert torch.count_nonzero(output[begin:end]) == 0
+            assert torch.isneginf(result[1][:, begin:end]).all()
+            continue
+        ids = table[sequence, : (length + 63) // 64].long()
+        k = logical_key.index_select(0, ids).float().flatten(0, 1)[:length] * kscale
+        v = logical_value.index_select(0, ids).float().flatten(0, 1)[:length] * vscale
+        k, v = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+        logits = torch.einsum("qhd,khd->hqk", q[begin:end].float() * qscale, k) * 128 ** -0.5
+        if causal:
+            mask = torch.arange(length)[None, :] > (
+                length - (end - begin) + torch.arange(end - begin)
+            )[:, None]
+            logits.masked_fill_(mask[None], float("-inf"))
+        expected = torch.einsum("hqk,khd->qhd", logits.softmax(-1), v)
+        torch.testing.assert_close(output[begin:end].float(), expected, atol=0.002, rtol=0.04)
+        torch.testing.assert_close(result[1][:, begin:end], logits.logsumexp(-1), atol=0.003, rtol=0.003)
+    assert torch.all(output[6:] == 9)  # caller-owned padded tail is untouched

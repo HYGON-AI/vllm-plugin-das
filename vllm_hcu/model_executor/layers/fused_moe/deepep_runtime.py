@@ -246,7 +246,7 @@ def slimquant_w4a8_uses_deepep_auto(moe_config: object) -> bool:
             "incompatible all-to-all "
             f"backend {all2all_backend!r} is unsupported "
             "(fixed deepep_high_throughput/deepep_low_latency are "
-            "supported only for Qwen4Exp)"
+            "supported only for Qwen4Exp or the HYV4 CT adapter)"
         )
 
     if all2all_backend != "deepep_auto":
@@ -345,7 +345,7 @@ def slimquant_w4a8_fixed_deepep_use_low_latency(
 
     Returns ``False`` for ``deepep_high_throughput`` and ``True`` for
     ``deepep_low_latency`` when the model is a supported SiLU architecture
-    (Qwen4Exp), and ``None`` for every other combination so the caller keeps
+    (Qwen4Exp or CT HYV4), and ``None`` for every other combination so the caller keeps
     its existing routing.  Both fixed layouts reuse the role-fixed SiLU
     HIPC experts of ``deepep_auto``, which already pad Qwen's 640-wide
     intermediate dimension to the HIPC contract.
@@ -356,12 +356,29 @@ def slimquant_w4a8_fixed_deepep_use_low_latency(
     if all2all_backend not in ("deepep_high_throughput", "deepep_low_latency"):
         return None
     architectures = _slimquant_w4a8_deepep_architectures(moe_config)
-    if _FIXED_DEEPEP_W4A8_ARCHITECTURES.isdisjoint(architectures):
+    is_hyv4_ct = (
+        getattr(moe_config, "_hcu_ct_w4a8", False)
+        and not {"HYV4ForCausalLM", "HYV4MTPModel"}.isdisjoint(architectures)
+    )
+    if (
+        _FIXED_DEEPEP_W4A8_ARCHITECTURES.isdisjoint(architectures)
+        and not is_hyv4_ct
+    ):
         return None
 
     route = f"fixed {all2all_backend}"
+    if is_hyv4_ct and (
+        getattr(parallel_config, "tp_size", 1) != 1
+        or (
+            all2all_backend == "deepep_low_latency"
+            and getattr(parallel_config, "pcp_size", 1) != 1
+        )
+    ):
+        raise ValueError("HYV4 CT W4A8 fixed DeepEP requires TP1 and LL requires PCP1")
     if not (
-        getattr(parallel_config, "dp_size", 1) > 1
+        (getattr(parallel_config, "dp_size", 1) > 1 or (
+            is_hyv4_ct and getattr(parallel_config, "pcp_size", 1) > 1
+        ))
         and getattr(parallel_config, "use_ep", False)
     ):
         raise ValueError(
@@ -412,6 +429,16 @@ def _has_hcu_low_latency_dispatch_abi(buffer) -> bool:
         }.issubset(parameters)
         and "use_fp8" not in parameters
     )
+
+
+def _has_topk_low_latency_cleanup_abi(buffer) -> bool:
+    cleanup = getattr(buffer, "clean_low_latency_buffer", None)
+    if not callable(cleanup):
+        return False
+    try:
+        return "num_topk" in inspect.signature(cleanup).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _claim_ll_buffer_cleanup(buffer) -> bool:
@@ -905,6 +932,7 @@ def ll_init(
     self.use_int8_dispatch = bool(use_int8_dispatch)
     self._vllm_hcu_clean_low_latency_buffer = False
     self._hcu_low_latency_dispatch_abi = _has_hcu_low_latency_dispatch_abi(buffer)
+    self._hcu_low_latency_cleanup_topk = _has_topk_low_latency_cleanup_abi(buffer)
 
 
 def ll_do_quant(module, self, x, a1_dtype, quant_config, expert_num_tokens=None):
@@ -1097,11 +1125,19 @@ def ll_prepare_async(
             raise RuntimeError(
                 "HCU DeepEP LL buffer does not expose clean_low_latency_buffer"
             )
+        # Layered LL cleanup must use the following dispatch's router width.
+        # Older DeepEP wheels have a four-argument cleanup without this layout.
+        cleanup_kwargs = (
+            {"num_topk": dispatch_topk_ids.size(1)}
+            if self._hcu_low_latency_cleanup_topk
+            else {}
+        )
         cleanup(
             self.max_tokens_per_rank,
             hidden_size,
             num_experts,
             quant_group_size,
+            **cleanup_kwargs,
         )
     try:
         if use_hcu_api:
