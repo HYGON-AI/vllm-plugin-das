@@ -19,7 +19,7 @@ def supports_balanced_replay(cfg):
     return (os.environ.get('VLLM_HCU_DSV41_BALANCED_PCP_REPLAY', '1') == '1'
             and getattr(cfg.kernel_config, 'moe_backend', None) == 'deep_gemm_mega_moe'
             and cfg.model_config.enforce_eager and cfg.cache_config.swa_bounded_replay
-            and parallel.prefill_context_parallel_size == 8
+            and parallel.prefill_context_parallel_size in (4, 8)
             and parallel.data_parallel_size == parallel.decode_context_parallel_size == 1
             and cfg.model_config.quantization == 'hcu_dsv41_ct_w4a8'
             and getattr(cfg.model_config.hf_text_config, 'sliding_window', None) == 128)
@@ -32,14 +32,25 @@ class WindowBalancedPCPManager(PCPManager):
     def _balanced(self, lengths, prefilling):
         peers = self.pcp_world_size
         pages = active_prefill_pages()
-        return (pages is not None and pages.complete_prompts and not pages.has_cached_prefix
+        return (peers == 8 and pages is not None and pages.complete_prompts and not pages.has_cached_prefix
                 and len(lengths) > 0 and prefilling.all()
                 and (lengths >= 2 * peers * self.window).all()
                 and (lengths % peers == 0).all())
 
-    def _rotate_cached(self, lengths, prefilling):
+    def _rotate_replay(self, lengths, prefilling):
         pages = active_prefill_pages()
         pieces = 2 * self.pcp_world_size
+        if self.pcp_world_size == 4:
+            # Core uses ceil(query_len / pieces) for each chunk. Rotate only
+            # if the final chunk owns the complete replay window.
+            chunk_rows = (lengths + pieces - 1) // pieces
+            tail_rows = lengths - (pieces - 1) * chunk_rows
+            if pages is None or not pages.complete_prompts or not prefilling.all():
+                return False
+            # Cold prefill can assign up to two tail windows per rank while
+            # still fitting in the existing 257-row replay extent.
+            limit = self.pcp_world_size if pages.has_cached_prefix else 2 * self.pcp_world_size
+            return 1 < len(lengths) <= limit and (tail_rows >= self.window).all()
         return (pages is not None and pages.complete_prompts and pages.has_cached_prefix
                 and len(lengths) == self.pcp_world_size and prefilling.all()
                 and (lengths == lengths[0]).all()
@@ -47,7 +58,7 @@ class WindowBalancedPCPManager(PCPManager):
                 and (lengths % pieces == 0).all())
 
     def _iter_rank_chunks(self, rank, num_scheduled_tokens, is_prefilling):
-        if self._rotate_cached(num_scheduled_tokens, is_prefilling):
+        if self._rotate_replay(num_scheduled_tokens, is_prefilling):
             # Preserve both Core chunk boundaries and their order for each
             # prompt. Distribute ownership of the final chunks across peers.
             for request in range(len(num_scheduled_tokens)):
@@ -78,8 +89,8 @@ class WindowBalancedPCPManager(PCPManager):
             # Core creates a fresh local InputBatch for each real forward.
             # Both the complete and trimmed row counts now agree on all ranks.
             local._hcu_equal_replay_window = self.window
-        elif self._rotate_cached(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
-            local._hcu_rotated_replay = self.pcp_world_size * self.window
+        elif self._rotate_replay(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
+            local._hcu_rotated_replay = len(input_batch.num_scheduled_tokens) * self.window
         return local
 
 
@@ -94,7 +105,7 @@ class WindowBalancedModelState(DeepseekV41ModelState):
         if rotated is not None and rotated == num_padded:
             # The global total is exactly one window per prompt. Prompt
             # logprobs can keep longer rows and use Core padding instead.
-            # One 128-row window is live on each of eight gfx938 ranks. The
+            # PCP4 can place two 128-row windows on a rank for cold prefills. The
             # first width above the 256-row short dispatch was checked against
             # the full replay; input projections keep their native extent.
             num_padded = min(num_padded, 257)
