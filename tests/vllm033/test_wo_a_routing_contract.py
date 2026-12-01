@@ -74,11 +74,12 @@ def routing(monkeypatch):
     module(monkeypatch, 'hcu_vllm_das.dsa_prefill_pages', active_prefill_pages=pages)
     supported = Mock(return_value=True)
     monkeypatch.setattr(kernel, 'supported', supported)
+    warning = Mock()
     code = functions('w4a8_projections.py',
                      ['_project_checkpoint_wo_a', '_project_wo_a', 'bind_wo_a'],
                      _is_dynamic_channel_int8=lambda scheme: scheme == 'int8',
-                     logger=NS(info_once=Mock()))
-    return NS(code=code, pages=pages, supported=supported, kernel=kernel)
+                     logger=NS(info_once=Mock(), warning_once=warning))
+    return NS(code=code, pages=pages, supported=supported, kernel=kernel, warning=warning)
 
 
 def test_checkpoint_weights_use_live_transpose_view(routing):
@@ -187,3 +188,43 @@ def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, ro
             assert owner._o_proj.__func__ is routing.code._project_wo_a
     assert binder.call_count == 2
     assert all(call.args == (owner, config) for call in binder.call_args_list)
+
+
+@pytest.mark.parametrize('upstream_binds', [True, False])
+def test_missing_paired_kernel_retains_the_existing_int8_projection(
+        monkeypatch, routing, upstream_binds):
+    # An adapter build that satisfies the declared hcu-adapter floor can
+    # predate the paired kernel. gfx938 construction must keep the existing
+    # channel INT8 projection rather than raise ModuleNotFoundError.
+    import sys
+
+    attention = type('Attention', (), {})
+    module(monkeypatch, 'vllm.models.deepseek_v41.amd.rocm',
+           DeepseekV41ROCMAiterMLAAttention=attention)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(gcnArchName='gfx938'))
+    monkeypatch.setattr(torch.version, 'hip', 'test')
+    monkeypatch.setitem(sys.modules, 'hcu_adapter.kernels.grouped_int8_wo_a_triton', None)
+    loader = object()
+
+    def upstream_bind(owner, config):
+        if upstream_binds:
+            owner.wo_a.quant_method = loader
+            owner._o_proj = Mock()
+        return upstream_binds
+
+    binder = Mock(side_effect=upstream_bind)
+    module(monkeypatch, 'hcu_vllm_das.quantization.v41_int8_projections',
+           try_bind_grouped_wo_a=binder)
+    owner = attention()
+    owner.wo_a = NS(scheme='int8', weight=NS(is_cuda=True, device=torch.device('cuda:0')))
+    layer, config = NS(attn=owner), object()
+    routing.code.bind_wo_a([layer], config)
+    assert owner._wo_a_grouped_int8 is None
+    assert not hasattr(owner, '_wo_a_checkpoint_projection')
+    if upstream_binds:
+        # The upstream loader binding stays in place and is not wrapped.
+        assert owner.wo_a.quant_method is loader
+        assert isinstance(owner._o_proj, Mock)
+    else:
+        assert owner._o_proj.__func__ is routing.code._project_wo_a
+    routing.warning.assert_called_once()

@@ -124,9 +124,21 @@ def bind_wo_a(layers, quant_config=None):
             if weight.is_cuda and torch.version.hip is not None:
                 arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
                 if arch == "gfx938":
-                    from hcu_adapter.kernels.grouped_int8_wo_a_triton import grouped_int8_wo_a
-
-                    attn._wo_a_grouped_int8 = grouped_int8_wo_a
+                    # The paired kernel ships in a later adapter build than the
+                    # declared hcu-adapter floor. Retain the existing channel
+                    # INT8 projection instead of failing model construction.
+                    try:
+                        from hcu_adapter.kernels.grouped_int8_wo_a_triton import (
+                            grouped_int8_wo_a,
+                        )
+                    except ImportError:
+                        logger.warning_once(
+                            "DSV4.1 grouped channel INT8 WO-A skipped because this "
+                            "adapter build has no "
+                            "hcu_adapter.kernels.grouped_int8_wo_a_triton"
+                        )
+                    else:
+                        attn._wo_a_grouped_int8 = grouped_int8_wo_a
             if quant_config is not None and weight.device.type == "cuda":
                 from .quantization.v41_int8_projections import try_bind_grouped_wo_a
 
