@@ -24,12 +24,13 @@ from ..dsv41.profile_worker import profile_token_capacity
 
 
 def validate_config(config, moe, *, supports_swa_bounded_replay=False,
-                    supports_static_eplb=False, supports_dspark=False):
+                    supports_static_eplb=False, supports_dspark=False, pcp_size=8):
     p = config.parallel_config
     if (p.tensor_parallel_size != 1 or p.data_parallel_size != 1
-            or p.pipeline_parallel_size != 1 or moe.pcp_size != 8
-            or moe.ep_size != 8 or not p.enable_expert_parallel):
-        raise ValueError("V41 MegaMoE requires TP1/DP1/PP1/PCP8/EP8")
+            or p.pipeline_parallel_size != 1 or p.prefill_context_parallel_size != pcp_size
+            or moe.pcp_size != pcp_size
+            or moe.ep_size != pcp_size or not p.enable_expert_parallel):
+        raise ValueError(f"V41 MegaMoE requires TP1/DP1/PP1/PCP{pcp_size}/EP{pcp_size}")
     if not config.model_config.enforce_eager or p.enable_dbo:
         raise ValueError("V41 MegaMoE currently requires eager execution without DBO")
     spec = config.speculative_config
@@ -299,6 +300,7 @@ class MegaKernel(mk.FusedMoEKernel):
 
 
 class DSV41MegaMoEMethodMixin:
+    pcp_size = 8
     supports_swa_bounded_replay = False
     supports_static_eplb = False
     supports_dspark = False
@@ -309,7 +311,7 @@ class DSV41MegaMoEMethodMixin:
         validate_config(config, moe,
                         supports_swa_bounded_replay=self.supports_swa_bounded_replay,
                         supports_static_eplb=self.supports_static_eplb,
-                        supports_dspark=self.supports_dspark)
+                        supports_dspark=self.supports_dspark, pcp_size=self.pcp_size)
         self.buffer_capacity = self._buffer_capacity(config, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self._prefix = prefix

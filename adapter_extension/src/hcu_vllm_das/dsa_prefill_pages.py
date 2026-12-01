@@ -14,12 +14,28 @@ class PageGroup:
     sliding_window: int | None = None
 
 
+def _has_pending_kv_transfer(output):
+    metadata = getattr(output, 'kv_connector_metadata', None)
+    if metadata is None:
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorMetadata,
+    )
+
+    # Mooncake attaches an empty metadata record to every scheduler step.
+    # Empty send lists only register producer events; no pages are published.
+    return (type(metadata) is not MooncakeConnectorMetadata
+            or bool(metadata.reqs_to_recv
+                    or any(blocks for _, blocks in metadata.reqs_to_send.values())
+                    or metadata.reqs_not_processed))
+
+
 def _fresh_prefill_requests(output):
     scheduled = output.num_scheduled_tokens
     if (not scheduled or output.scheduled_cached_reqs.req_ids
             or output.scheduled_spec_decode_tokens or output.scheduled_encoder_inputs
             or getattr(output, 'has_sync_kv_loads', False)
-            or getattr(output, 'kv_connector_metadata', None) is not None
+            or _has_pending_kv_transfer(output)
             or len(output.scheduled_new_reqs) != len(scheduled)):
         return None
     requests = {req.req_id: req for req in output.scheduled_new_reqs}
