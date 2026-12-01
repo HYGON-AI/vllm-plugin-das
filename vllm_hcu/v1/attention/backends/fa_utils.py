@@ -72,6 +72,92 @@ def _strided_b16_paged_fwd(parameters: dict[str, Any]):
     return output
 
 
+def _gfx946_paged_b16_fwd(parameters: dict[str, Any]):
+    """Adapt 64-token KV pages to the gfx946 wheel's native FlashAttention."""
+    if (
+        parameters.get("q_v") is not None
+        or parameters.get("s_aux") is not None
+        or parameters.get("cp_world_size", 1) != 1
+        or parameters.get("return_attn_probs", False)
+        or parameters.get("dropout_p", 0.0) != 0.0
+    ):
+        raise NotImplementedError("gfx946 FlashAttention adapter requires local B16 inference")
+    if torch.cuda.is_current_stream_capturing():
+        raise NotImplementedError("gfx946 FlashAttention adapter requires eager execution")
+
+    query = parameters["q"]
+    key, value = parameters["k"], parameters["v"]
+    output = parameters.get("out")
+    if output is None:
+        output = torch.empty_like(query, memory_format=torch.contiguous_format)
+    need_lse = parameters.get("return_softmax_lse", False)
+    lse = (
+        torch.empty((query.shape[1], query.shape[0]), device=query.device, dtype=torch.float32)
+        if need_lse else None
+    )
+    softcap = parameters.get("softcap", 0.0)
+    window = parameters.get("window_size") or (-1, -1)
+    causal = parameters.get("causal", False)
+    slopes = parameters.get("alibi_slopes")
+    scale = parameters.get("softmax_scale")
+    if scale is None:
+        scale = query.shape[-1] ** -0.5
+
+    cu_q = parameters["cu_seqlens_q"]
+    kv_lengths = parameters["seqused_k"]
+    offsets, lengths = cu_q.tolist(), kv_lengths.tolist()
+    for row, kv_length in enumerate(lengths):
+        start, end = offsets[row:row + 2]
+        query_length = end - start
+        if query_length == 0:
+            continue
+        if kv_length == 0:
+            output[start:end].zero_()
+            if lse is not None:
+                lse[:, start:end].fill_(float("-inf"))
+            continue
+
+        pages = parameters["block_table"][row, :(kv_length + 63) // 64].long()
+        k = key.index_select(0, pages).flatten(0, 1)
+        v = value.index_select(0, pages).flatten(0, 1)
+        q = query[start:end].contiguous()
+        row_slopes = slopes[row:row + 1] if slopes is not None and slopes.ndim == 2 else slopes
+
+        if query_length > 16 and query_length == kv_length and not need_lse:
+            from flash_attn import flash_attn_func
+
+            result = flash_attn_func(
+                q.unsqueeze(0), k[:kv_length].unsqueeze(0), v[:kv_length].unsqueeze(0),
+                softmax_scale=scale, causal=causal, window_size=window, softcap=softcap,
+                alibi_slopes=row_slopes, layout="bshd",
+            )
+            output[start:end].copy_(result[0])
+            continue
+
+        # The wheel's native prefix-decode kernel takes contiguous, 128-token
+        # BSHD pages. Repack only this request's pages. Each short causal
+        # query chunk sees the KV prefix ending at its own final query token.
+        if k.shape[0] % 128:
+            k = torch.cat((k, torch.zeros_like(k[:64])))
+            v = torch.cat((v, torch.zeros_like(v[:64])))
+        k, v = (tensor.unflatten(0, (-1, 128)) for tensor in (k, v))
+        page_table = torch.arange(k.shape[0], device=cu_q.device, dtype=cu_q.dtype)[None]
+        for lo in range(0, query_length, 16):
+            hi = min(query_length, lo + 16)
+            remaining = query_length - hi if causal else 0
+            cu_chunk = cu_q.new_tensor([0, hi - lo])
+            valid_k = kv_lengths[row:row + 1] - remaining
+            result = flash_attn_2_cuda.prefix_decode_varlen_fwd(
+                q[lo:hi], k, v, None, cu_chunk, None, valid_k, row_slopes,
+                page_table, hi - lo, kv_length - remaining, 0.0, scale, False,
+                causal, window[0], 0 if causal else window[1], softcap, need_lse, 1,
+            )
+            output[start + lo:start + hi].copy_(result[0])
+            if lse is not None:
+                lse[:, start + lo:start + hi].copy_(result[1].reshape(query.shape[1], hi - lo))
+    return (output, lse) if need_lse else output
+
+
 def _softcap_b16_paged_fwd(parameters: dict[str, Any]):
     """Stride-aware Triton path for softcap and D256 paged attention."""
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
@@ -218,6 +304,17 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
             q, v = parameters.get("q"), parameters.get("v")
             cu = parameters.get("cu_seqlens_q")
             max_q = parameters.get("max_seqlen_q", 0)
+            native_signature = flash_attn_2_cuda.varlen_fwd.__doc__ or ""
+            prefix_decode = getattr(flash_attn_2_cuda, "prefix_decode_varlen_fwd", None)
+            prefix_signature = getattr(prefix_decode, "__doc__", "") or ""
+            if (
+                "seqused_k:" in native_signature
+                and "block_table:" not in native_signature
+                and "block_table:" in prefix_signature
+                and "layout:" in prefix_signature
+                and isinstance(parameters.get("block_table"), torch.Tensor)
+            ):
+                return _gfx946_paged_b16_fwd(parameters)
             if (
                 isinstance(q, torch.Tensor) and q.ndim == 3
                 and isinstance(v, torch.Tensor) and v.shape == key_cache.shape
