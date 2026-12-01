@@ -427,6 +427,75 @@ def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length,
         assert [page.index for page in late_pages] == [13, 14, 15]
 
 
+def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
+    from test_dsv41_mooncake_l3 import MemoryStore
+
+    cfg, gs = config(), groups()
+    for layer, is_draft in ((21, False), (40, True)):
+        name = f'model.layers.{layer}.attn.swa_cache'
+        gs.append(KVCacheGroupSpec([name], SlidingWindowMLASpec(
+            block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+            sliding_window=128, is_draft=is_draft, bounded_replay=not is_draft,
+        )))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 17)]
+    block_ids = (list(range(1, 9)), list(range(1, 18)), list(range(1, 18)))
+
+    def save(length):
+        writer = NS(request_id=str(length), block_hashes=hashes,
+                    num_prompt_tokens=length, num_computed_tokens=length)
+        assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+        job = scheduler.saves[writer.request_id]
+        store.objects.update({page.key: [] for page in job.pages})
+        return job.pages
+
+    initial = save(512)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    evicted = next(page for page in initial if page.component.replicated and page.index == 12)
+    del store.objects[evicted.key]
+    assert evicted not in save(520)
+    assert scheduler.lookup(reader, 0) == (0, False)
+
+
+def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
+    from test_dsv41_mooncake_l3 import MemoryStore
+    from vllm.config import CacheConfig
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    cfg, gs = config(), groups()
+    cfg.cache_config = CacheConfig(block_size=64, enable_prefix_caching=True)
+    cfg.kv_transfer_config = None
+    gs.append(KVCacheGroupSpec(['model.layers.21.attn.swa_cache'], SlidingWindowMLASpec(
+        block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+        sliding_window=128, bounded_replay=True,
+    )))
+    plan = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=gs)
+    _, hash_unit = resolve_kv_cache_block_sizes(plan, cfg)
+    assert hash_unit == 64
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, hash_unit, store)
+    hashes = [bytes([i]) for i in range(1, 9)]
+    writer = NS(request_id='writer', block_hashes=hashes,
+                num_prompt_tokens=512, num_computed_tokens=512)
+    block_ids = (list(range(1, 9)), list(range(1, 17)))
+    assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+    saved = scheduler.saves[writer.request_id].pages
+    store.objects = {page.key: [] for page in saved}
+    assert len(store.objects) == len(saved)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+    assert scheduler.loads[reader.request_id].pages == saved
+
+
 def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
     cfg = config()
     cfg.model_config.use_mla = True

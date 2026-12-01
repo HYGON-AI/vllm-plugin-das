@@ -296,8 +296,9 @@ def test_async_l3_pages_publish_only_after_successful_load(load_failed):
         assert manager.get_computed_blocks(probe)[1] == 512
 
 
+@pytest.mark.parametrize('prompt_len', [512, 513], ids=['same-prompt', 'one-new-token'])
 @pytest.mark.parametrize('local_tokens', [0, 448], ids=['cold-gpu', 'mixed-local-and-l3'])
-def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local_tokens):
+def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local_tokens, prompt_len):
     from hcu_vllm_das.dsv41.mooncake_l3 import PrefixLayout, SchedulerStore
     from hcu_vllm_das.mooncake_layer_split import HcuLayerSplitMooncakeConnector
     from test_dsv41_mooncake_l3 import MemoryStore
@@ -332,7 +333,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
         assert manager.allocate_slots(local, local_tokens) is not None
         manager.free(local)
 
-    req = request('restore', 513)
+    req = request('restore', prompt_len)
     req.block_hashes = hasher(req)
     assert manager.get_computed_blocks(req)[1] == local_tokens
     # Even a short L3 extension must restore SWA pages before the local
@@ -354,6 +355,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
     scheduler.add_request(req)
     scheduler.schedule()
     assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req.num_computed_tokens == prompt_len - 1
     job = l3.loads[req.request_id]
     assert {page.index for page in job.pages if page.component.group_id == swa_group} == {12, 13, 14, 15}
     assert all(job.block_ids[swa_group][index] > 0 for index in (12, 13, 14, 15))

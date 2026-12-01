@@ -17,6 +17,15 @@ from dataclasses import asdict, dataclass
 
 logger = logging.getLogger(__name__)
 
+MAX_LOOKUP_BOUNDARIES = 128
+
+
+def _existing_keys(store, keys):
+    status = store.batch_is_exist(keys)
+    if not isinstance(status, (tuple, list)) or len(status) != len(keys):
+        return None
+    return {key for key, present in zip(keys, status) if present == 1}
+
 
 @dataclass(frozen=True)
 class StoreOptions:
@@ -111,12 +120,16 @@ class PrefixLayout:
                 if window and not spec.is_draft and extract_layer_index(name) > replay_cut:
                     replay_write_windows[key] = window
                 layout_identity[name] = [type(spec).__name__, asdict(spec)]
+        # dSpark context uses the target auxiliary outputs from the same
+        # replay batch. The draft's attention window can be different.
+        target_replay_window = min(replay_write_windows.values(), default=0)
         components = []
         for key, layers in layers_by_owner.items():
             group, size, rank, retained, replicated, bounded_replay = key
             components.append(PageComponent(
                 group, size, rank, tuple(sorted(layers)), retained, replicated, bounded_replay,
-                replay_write_window=replay_write_windows.get(key, 0),
+                replay_write_window=(target_replay_window if replicated
+                                     else replay_write_windows.get(key, 0)),
             ))
         return cls(namespace, pcp_size, components, layout_identity)
 
@@ -144,59 +157,79 @@ class PrefixLayout:
             for c in self.components
         ]]
         digest = hashlib.sha256(json.dumps(schema, sort_keys=True, default=str).encode()).hexdigest()
-        # v1 could publish unwritten rows in target SWA pages.
-        self.key_prefix = f'hcu-dsv41-l3-v2:{digest}'
+        # Old objects can contain draft rows outside the target replay window.
+        self.key_prefix = f'hcu-dsv41-l3-v3:{digest}'
+
+    def _page_key(self, component, index, block_hashes, hash_block_size):
+        last_token = (index + 1) * component.block_size - 1
+        hash_index, offset = divmod(last_token, hash_block_size)
+        block_hash = block_hashes[hash_index].hex()
+        return (f'{self.key_prefix}:{hash_block_size}:{component.group_id}:'
+                f'{component.owner_rank}:{offset}:{block_hash}')
 
     def pages(self, block_hashes: list[bytes], hash_block_size: int,
-              start: int, stop: int, *, lookup: bool = False) -> list[StorePage]:
+              start: int, stop: int) -> list[StorePage]:
         """Return prefix pages and the SWA window needed at an aligned boundary."""
         if (hash_block_size < 1 or start < 0 or stop < start
                 or start % self.alignment or stop % self.alignment
-                or stop > len(block_hashes) * hash_block_size
-                or any(size % hash_block_size for size in self.block_sizes.values())):
+                or stop % hash_block_size or stop > len(block_hashes) * hash_block_size):
             raise ValueError('Unaligned Mooncake L3 prefix range')
-        pages = []
-        for component in self.components:
-            if not lookup:
-                first = component.first_page(start, stop)
-            elif component.bounded_replay:
-                first = component.first_page(start, min(stop, start + self.alignment))
-            else:
-                first = start // component.block_size
-            for index in range(first, stop // component.block_size):
-                end = (index + 1) * component.block_size
-                block_hash = block_hashes[end // hash_block_size - 1].hex()
-                key = f'{self.key_prefix}:{component.group_id}:{component.owner_rank}:{block_hash}'
-                pages.append(StorePage(component, index, key))
-        return pages
+        return [
+            StorePage(component, index, self._page_key(component, index, block_hashes, hash_block_size))
+            for component in self.components
+            for index in range(component.first_page(start, stop), stop // component.block_size)
+        ]
 
     def longest_hit(self, store, block_hashes: list[bytes], hash_block_size: int,
                     start: int, limit: int) -> int:
+        alignment = math.lcm(self.alignment, hash_block_size)
         stop = min(limit, len(block_hashes) * hash_block_size)
-        stop -= stop % self.alignment
+        stop -= stop % alignment
         if start % self.alignment or stop <= start:
             return start
-        pages = self.pages(block_hashes, hash_block_size, start, stop, lookup=True)
-        results = store.batch_is_exist([page.key for page in pages])
-        if not isinstance(results, (list, tuple)) or len(results) != len(pages):
-            return start
-        missing_window_pages = defaultdict(set)
-        for page, status in zip(pages, results):
-            if status == 1:
-                continue
-            if page.component.window_tokens:
-                missing_window_pages[page.component].add(page.index)
-            else:
-                stop = min(stop, page.index * page.component.block_size)
-        stop -= stop % self.alignment
+        main = [component for component in self.components if not component.window_tokens]
+        windows = [component for component in self.components if component.window_tokens]
+
+        # A cold prefix needs one small probe. Widen subsequent batches for
+        # hot prefixes, without constructing keys out to the full prompt.
+        scanned, batch = start, 1
+        while main and scanned < stop:
+            end = min(stop, scanned + batch * alignment)
+            pages = [
+                (index * component.block_size,
+                 self._page_key(component, index, block_hashes, hash_block_size))
+                for component in main
+                for index in range(scanned // component.block_size, end // component.block_size)
+            ]
+            present = _existing_keys(store, [key for _, key in pages])
+            if present is None:
+                return start
+            missing = min((position for position, key in pages if key not in present), default=end)
+            if missing < end:
+                stop = missing - missing % alignment
+                break
+            scanned, batch = end, min(batch * 2, MAX_LOOKUP_BOUNDARIES)
+        if not windows:
+            return max(start, stop)
+
+        batch = 1
         while stop > start:
-            for component, missing in missing_window_pages.items():
-                first = component.first_page(start, stop)
-                if any(i in missing for i in range(first, stop // component.block_size)):
-                    break
-            else:
-                return stop
-            stop -= self.alignment
+            candidates = range(stop, max(start, stop - batch * alignment), -alignment)
+            required = [
+                [self._page_key(component, index, block_hashes, hash_block_size)
+                 for component in windows
+                 for index in range(component.first_page(start, boundary),
+                                    boundary // component.block_size)]
+                for boundary in candidates
+            ]
+            keys = list(dict.fromkeys(key for window in required for key in window))
+            present = _existing_keys(store, keys)
+            if present is None:
+                return start
+            for boundary, keys_at_boundary in zip(candidates, required):
+                if all(key in present for key in keys_at_boundary):
+                    return boundary
+            stop, batch = candidates[-1] - alignment, min(batch * 2, MAX_LOOKUP_BOUNDARIES)
         return start
 
 
@@ -289,24 +322,40 @@ class SchedulerStore:
         self.hits.pop(req_id, None)
         if request.skip_reading_prefix_cache or req_id in self.failed:
             return 0, False
+        prompt_end = request.num_prompt_tokens
+        limit = prompt_end - 1
+        # Load a complete aligned snapshot when its window also covers the
+        # final prompt token's query, which still needs to run for logits.
+        if (prompt_end % self.layout.alignment == 0
+                and prompt_end % self.hash_block_size == 0
+                and all(not component.window_tokens
+                        or component.first_page(local_tokens, prompt_end - 1)
+                        == component.first_page(local_tokens, prompt_end)
+                        for component in self.layout.components)):
+            limit = prompt_end
         try:
             hit = self.layout.longest_hit(self.store, request.block_hashes,
-                    self.hash_block_size, local_tokens, request.num_prompt_tokens - 1)
+                                          self.hash_block_size, local_tokens, limit)
         except Exception:
             logger.warning('Mooncake L3 lookup failed for %s', req_id, exc_info=True)
             return 0, False
-        if hit <= local_tokens:
+        computed = min(hit, prompt_end - 1)
+        if computed <= local_tokens:
             return 0, False
-        self.hits[req_id] = local_tokens
-        return hit - local_tokens, True
+        self.hits[req_id] = (local_tokens, computed, hit)
+        return computed - local_tokens, True
 
     def load_after_alloc(self, request, blocks, num_external_tokens):
-        start = self.hits.pop(request.request_id, None)
-        if start is None or num_external_tokens <= 0:
+        match = self.hits.pop(request.request_id, None)
+        if match is None or num_external_tokens <= 0:
             return
+        start, computed, hit = match
+        stop = start + num_external_tokens
+        if stop == computed:
+            stop = hit
         try:
             pages = self.layout.pages(request.block_hashes, self.hash_block_size,
-                                      start, start + num_external_tokens)
+                                      start, stop)
         except ValueError:
             # A scheduler-side cap can shorten the matched interval. Let the
             # normal async failure path requeue it without publishing KV.
@@ -318,7 +367,7 @@ class SchedulerStore:
         computed = request.num_computed_tokens - getattr(request, 'num_in_flight_tokens', 0)
         stop = min(computed, request.num_prompt_tokens,
                    len(request.block_hashes) * self.hash_block_size)
-        stop -= stop % self.layout.alignment
+        stop -= stop % math.lcm(self.layout.alignment, self.hash_block_size)
         if stop <= 0:
             return False
         pages = []

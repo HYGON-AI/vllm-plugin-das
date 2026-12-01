@@ -59,6 +59,28 @@ class MooncakeL3Tests(unittest.TestCase):
         store = SimpleNamespace(batch_is_exist=lambda keys: [1])
         self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), 0)
 
+    def test_long_cold_prompt_only_probes_first_main_boundary(self):
+        components = [
+            PageComponent(0, 64, rank, (f'main{rank}',)) for rank in range(4)
+        ] + [
+            PageComponent(1, 32, rank, (f'swa{rank}',), window_tokens=127)
+            for rank in range(4)
+        ]
+        layout = PrefixLayout('w4a8', 4, components, {})
+        calls = []
+
+        def miss(keys):
+            calls.append(keys)
+            return [0] * len(keys)
+
+        hashes = [i.to_bytes(4, 'little') for i in range(4096)]
+        self.assertEqual(layout.longest_hit(SimpleNamespace(batch_is_exist=miss),
+                                            hashes, 32, 0, 131072), 0)
+        first_main = [page.key for page in layout.pages(hashes, 32, 0, 64)
+                      if not page.component.window_tokens]
+        self.assertEqual(len(first_main), 4)
+        self.assertEqual(calls, [first_main])
+
     def test_sliding_window_only_needs_the_live_tail_at_the_hit(self):
         window = PageComponent(1, 32, 6, ('swa',), window_tokens=95)
         layout = PrefixLayout('w4a8', 8, (*self.components, window), {})
