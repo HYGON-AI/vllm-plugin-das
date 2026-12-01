@@ -38,7 +38,9 @@ def test_prepare_reuses_core_passthrough():
 
 
 def test_native_provider_signature():
-    assert provider().__name__=="deepgemm.mega"
+    from deepgemm import mega
+
+    assert provider() is mega
 
 
 @pytest.mark.parametrize("write_outputs",[False,True])
@@ -279,20 +281,23 @@ def test_group_owns_successful_buffers_and_rolls_back_failed_loads(monkeypatch):
         assert not ep._hcu_dsv41_mega_buffers
 
 
-@pytest.mark.parametrize("worker_cls, budget, expected", [
-    ("hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker", 32768, 4352),
-    ("hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker", 32769, 4480),
-    ("hcu_adapter.bridges.vllm_worker.Worker", 32768, 32768),
+@pytest.mark.parametrize("pcp, worker_cls, budget, expected", [
+    (4, "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker", 32768, 8448),
+    (8, "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker", 32768, 4352),
+    (8, "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker", 32769, 4480),
+    (8, "hcu_adapter.bridges.vllm_worker.Worker", 32768, 32768),
 ])
-def test_native_pool_capacity_matches_resolved_worker(monkeypatch, worker_cls, budget, expected):
+def test_native_pool_capacity_matches_resolved_worker(monkeypatch, pcp, worker_cls, budget, expected):
     from hcu_vllm_das.moe import dsv41_megamoe as module
 
     config, moe = mega_config()
+    config.parallel_config.prefill_context_parallel_size = moe.pcp_size = moe.ep_size = pcp
     config.parallel_config.worker_cls = worker_cls
     config.scheduler_config = NS(max_num_batched_tokens=budget, max_num_seqs=128)
     moe.max_num_tokens = budget
     monkeypatch.setattr(module, "get_current_vllm_config", lambda: config)
-    method = module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    method_cls = module.HcuDSV41PCP4MegaMoEMethod if pcp == 4 else module.HcuDSV41MegaMoEMethod
+    method = method_cls(None, None, moe, "experts")
     calls = []
 
     def allocate(group, experts, capacity, *args, **kwargs):

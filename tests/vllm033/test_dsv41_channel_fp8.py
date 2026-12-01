@@ -311,6 +311,7 @@ def test_matching_linear_delegates_to_official_ct_channel_scheme(contracts, monk
 
 
 @pytest.mark.parametrize("backend,pcp,expected", [
+    ("deep_gemm_mega_moe", 4, "mega-pcp4"),
     ("deep_gemm_mega_moe", 8, "mega"),
     ("deep_gemm", 8, "pcp-deepgemm"),
     ("deep_gemm", 1, "existing"),
@@ -327,10 +328,11 @@ def test_expert_schema_reaches_scoped_plugin_provider(contracts, monkeypatch, ba
         return create
     monkeypatch.setattr(existing, "HcuDSV41ChannelFP8MoEMethod", constructor("existing"))
     monkeypatch.setattr(dsv41_megamoe, "HcuDSV41MegaMoEMethod", constructor("mega"))
+    monkeypatch.setattr(dsv41_megamoe, "HcuDSV41PCP4MegaMoEMethod", constructor("mega-pcp4"))
     monkeypatch.setattr(dsv41_deepgemm, "HcuDSV41DeepGemmMethod", constructor("pcp-deepgemm"))
     obj = layer("experts")
     obj.ckpt_gate_proj_name, obj.ckpt_up_proj_name, obj.ckpt_down_proj_name = "w1", "w3", "w2"
-    obj.moe_config = SimpleNamespace(moe_backend=backend, pcp_size=pcp, ep_size=8,
+    obj.moe_config = SimpleNamespace(moe_backend=backend, pcp_size=pcp, ep_size=pcp if pcp > 1 else 8,
         moe_parallel_config=SimpleNamespace(tp_size=1, dp_size=1 if pcp > 1 else 8,
             use_deepep_ht_kernels=True, use_deepep_ll_kernels=False))
     assert c.cls.from_config(SCHEMA).get_quant_method(obj, "model.layers.0.ffn.experts") == expected

@@ -95,7 +95,7 @@ def provider():
 
 
 def make_buffer(mega, group, num_experts, capacity, topk, hidden, intermediate):
-    # With 384 experts and EP8, rounding local capacity aligns both HT tiles.
+    # Round the local capacity to the HT tile alignment.
     capacity = (capacity + 127) // 128 * 128
     buf = mega.get_symm_buffer_for_mega_moe(
         group, num_experts, capacity, topk, hidden, intermediate,
@@ -402,3 +402,7 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
                     mega.__file__, self.moe.num_experts,
                     self.moe.num_local_experts, self.moe.experts_per_token,
                     buffer.num_max_tokens_per_rank)
+
+
+class HcuDSV41PCP4MegaMoEMethod(HcuDSV41MegaMoEMethod):
+    pcp_size = 4

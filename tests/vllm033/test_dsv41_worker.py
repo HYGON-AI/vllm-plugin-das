@@ -14,6 +14,8 @@ def parallel_config(pcp=8, dp=1):
 
 
 @pytest.mark.parametrize("pcp,dp,backend,model,flag,expected", [
+    (4, 1, "deep_gemm_mega_moe", "deepseek_v41", False, True),
+    (4, 1, "deep_gemm", "deepseek_v41", False, False),
     (8, 1, "deep_gemm_mega_moe", "deepseek_v41", False, True),
     (8, 1, "deep_gemm_mega_moe", "deepseek_v41", True, True),
     (8, 1, "deep_gemm", "deepseek_v41", False, True),
@@ -153,6 +155,7 @@ def platform(monkeypatch):
     (True, 8, "deep_gemm_mega_moe", "deepseek_v41", "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"),
     (True, 8, "deep_gemm", "deepseek_v41", "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"),
     (False, 8, "deep_gemm_mega_moe", "deepseek_v41", "hcu_adapter.bridges.vllm_worker.Worker"),
+    (None, 4, "deep_gemm_mega_moe", "deepseek_v41", "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"),
     (None, 8, "deep_gemm_mega_moe", "deepseek_v41", "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"),
     (None, 8, "deep_gemm", "deepseek_v41", "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"),
     (None, 1, "deep_gemm_mega_moe", "deepseek_v41", "hcu_adapter.bridges.vllm_worker.Worker"),
