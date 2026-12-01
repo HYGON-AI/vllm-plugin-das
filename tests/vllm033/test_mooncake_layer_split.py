@@ -2,12 +2,13 @@
 import asyncio
 import copy
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import queue
 from collections import OrderedDict
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import msgspec
@@ -76,6 +77,45 @@ def bare_scheduler():
     return scheduler
 
 
+def run_prefill_callback(connector, scheduler_output, model_state, execute_state):
+    from hcu_vllm_das.dsa_prefill_runner import layer_split_prefill_runner_cls
+
+    class CpuRunner:
+        kv_cache_config = None
+
+        def execute_model(self, output, intermediate_tensors):
+            self.execute_model_state = execute_state
+            return torch.square(intermediate_tensors)
+
+    runner = layer_split_prefill_runner_cls(CpuRunner)()
+    runner.kv_connector = NS(kv_connector=connector)
+    runner.model_state = model_state
+    assert torch.equal(runner.execute_model(scheduler_output, torch.tensor([1, 2])),
+                       torch.tensor([1, 4]))
+
+
+@pytest.mark.parametrize(('role', 'width', 'split'), [('kv_producer', 4, True), ('kv_consumer', 1, False)])
+def test_pd_without_l3_runs_the_prefill_callback(role, width, split, monkeypatch):
+    cfg = config(width)
+    cfg.model_config.use_mla = True
+    cfg.additional_config = {'hcu_layer_split': {'enabled': split}}
+    cfg.kv_transfer_config = KVTransferConfig(kv_connector=m.CONNECTOR,
+        kv_connector_module_path=m.MODULE, kv_role=role)
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, hybrid_groups(), 7)
+
+    def start_native_worker(worker, config, engine_id, cache_config):
+        worker.is_kv_producer = config.kv_transfer_config.is_kv_producer
+        worker._physical_blocks_per_logical_kv_block = 1
+
+    monkeypatch.setattr(m.core.MooncakeConnectorWorker, '__init__', start_native_worker)
+    monkeypatch.setattr(m.core, 'get_mooncake_bootstrap_addr', lambda _: ('127.0.0.1', 18998))
+    monkeypatch.setattr(m, 'get_pcp_group', lambda: NS(rank_in_group=1))
+    connector = m.HcuLayerSplitMooncakeConnector(cfg, m.KVConnectorRole.WORKER, plan)
+
+    run_prefill_callback(connector, NS(), NS(decoder_replay_layers=None), NS(attn_metadata={}))
+    assert connector.connector_worker._l3_store is None
+
+
 @pytest.mark.parametrize(('producer', 'blocks', 'early'), [
     (True, [[1]], True),
     (True, [], False),
@@ -95,7 +135,7 @@ def test_only_finished_producer_tables_are_submitted_before_forward(producer, bl
     assert submissions == [metadata]
     connector.clear_connector_metadata()
     assert connector._connector_metadata is None
-    assert connector._early_send_metadata is None
+    assert connector._early_transfer_metadata is None
 
 
 @pytest.mark.parametrize(('producer', 'blocks', 'should_fence'), [
@@ -116,6 +156,78 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
             m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
         worker.start_load_kv(metadata)
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
+
+
+@pytest.mark.parametrize(('load', 'save', 'publish_pd'), [
+    (True, False, False),
+    (False, True, False),
+    (True, True, False),
+    (True, True, True),
+])
+def test_l3_jobs_are_submitted_once_before_forward(load, save, publish_pd):
+    worker = bare_worker()
+    worker.is_kv_producer = True
+    calls = []
+    ready = NS(record=lambda: calls.append('record L3'))
+    written = NS(record=lambda: calls.append('record P/D'),
+                 synchronize=lambda: calls.append('wait P/D'))
+    worker._l3_store = NS(submit=lambda loads, saves, event: calls.append((loads, saves, event)),
+                          close=lambda: None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = worker
+    metadata = m.core.MooncakeConnectorMetadata()
+    if publish_pd:
+        metadata.reqs_to_send['finished'] = ('transfer', [[1]])
+    metadata.hcu_l3_loads = {'hit': object()} if load else {}
+    metadata.hcu_l3_saves = {'finished': object()} if save else {}
+    expected = ['record L3', (metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready)]
+    if publish_pd:
+        expected += ['record P/D', 'wait P/D']
+    expected.append('publish')
+
+    with patch.object(m.torch.cuda, 'Event', side_effect=[ready, written]), patch.object(
+            m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
+        connector.bind_connector_metadata(metadata)
+        assert calls == expected
+        connector.start_load_kv(None)
+    assert calls == expected
+
+
+@pytest.mark.parametrize(('status', 'read_succeeded'), [
+    (m.core.RequestStatus.FINISHED_ABORTED, True),
+    (m.core.RequestStatus.FINISHED_ERROR, False),
+])
+def test_finished_request_retains_blocks_while_l3_read_is_running(status, read_succeeded):
+    scheduler = bare_scheduler()
+    scheduler._has_compressor_state = False
+    scheduler._l3_store = m.SchedulerStore(None, 64, None)
+    request = NS(request_id='req', kv_transfer_params=None, status=status)
+    scheduler._l3_store.pending_loads['req'] = 64
+
+    worker = m.WorkerStore(NS(close=lambda: None), None, None)
+    read = Future()
+    assert read.set_running_or_notify_cancel()
+    worker.loads['req'] = read
+
+    def poll():
+        return worker.collect(NS(finished_sending=set(), finished_recving=set(),
+                                 failed_recving=set()))
+
+    try:
+        assert scheduler.request_finished(request, ([1],)) == (True, None)
+        assert 'req' in scheduler._l3_store.pending_loads
+        assert not poll().finished_recving
+        assert not scheduler._l3_store.saves
+
+        read.set_result(read_succeeded)
+        results = poll()
+        assert results.finished_recving == {'req'}
+        assert results.failed_recving == (set() if read_succeeded else {'req'})
+        scheduler._l3_store.update_load_results(results)
+        assert not scheduler._l3_store.pending_loads
+        assert not scheduler._l3_store.failed
+    finally:
+        worker.close()
 
 
 def registrations(split=True):
@@ -277,6 +389,394 @@ def test_public_connector_factory_resolves_hma_plugin():
         kv_connector_module_path=m.MODULE, kv_role='kv_producer')
     assert KVConnectorFactory.get_connector_class(transfer) is m.HcuLayerSplitMooncakeConnector
     assert KVConnectorFactory.supports_hma_config(transfer)
+
+
+def test_l3_layout_includes_bounded_replay_swa_and_excludes_compressor_state():
+    from dataclasses import replace
+
+    cfg, gs = config(), hybrid_groups()
+    gs[1] = replace(gs[1], kv_cache_spec=replace(gs[1].kv_cache_spec, bounded_replay=True))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 7)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+
+    assert plan.prefix_cacheable_group_ids == (0,)
+    assert tuple(layout.block_sizes) == (0, 1)
+    main = [component for component in layout.components if component.group_id == 0]
+    assert [component.owner_rank for component in main] == [0, 1, 2, 3]
+    for component, layer in zip(main, (2, 8, 14, 20)):
+        source = f'model.layers.{layer}.attn'
+        assert component.layer_names == (source, source + '.indexer.k_cache')
+    swa = [component for component in layout.components if component.group_id == 1]
+    assert len(swa) == 2
+    assert {name for component in swa for name in component.layer_names} == {
+        'model.layers.0.attn.swa_cache', 'model.layers.7.attn.swa_cache',
+    }
+    assert all(component.window_tokens == 63 for component in swa)
+
+
+@pytest.mark.parametrize('bounded_replay', [False, True])
+@pytest.mark.parametrize(('writer_length', 'expected_hit'), [(512, 512), (514, 0)])
+def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length, expected_hit):
+    from hcu_vllm_das.dsv41.mooncake_l3 import SchedulerStore
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    cfg, gs = config(), groups()
+    cfg.cache_config.swa_bounded_replay = True
+    early = 'model.layers.20.attn.swa_cache'
+    late = 'model.layers.21.attn.swa_cache'
+    spec = SlidingWindowMLASpec(block_size=32, num_kv_heads=1, head_size=32,
+                                dtype=torch.uint8, sliding_window=128,
+                                bounded_replay=bounded_replay)
+    gs.append(KVCacheGroupSpec([early, late], spec))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 17)]
+    writer = NS(request_id='writer', block_hashes=hashes,
+                num_prompt_tokens=writer_length, num_computed_tokens=writer_length)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    # Allocate all pages, but leave the dropped rows of the late layer unwritten.
+    block_ids = (list(range(1, 9)), list(range(1, 18)))
+    source = ctypes.create_string_buffer(18 * 32)
+    written_start = writer_length - 128
+    ctypes.memset(ctypes.addressof(source) + 32 + written_start, 1, 128)
+    destination = ctypes.create_string_buffer(18 * 32)
+
+    record_prefill(scheduler, writer.request_id, writer_length)
+    assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+    job = scheduler.saves[writer.request_id].for_replay_mode('full')
+    late_pages = [page for page in job.pages if late in page.component.layer_names]
+    assert any(page.index == 12 and early in page.component.layer_names for page in job.pages)
+    store.objects = {page.key: [] for page in job.pages if page not in late_pages}
+    late_rank = next(component.owner_rank for component in layout.components
+                     if late in component.layer_names)
+
+    def bind(buffer):
+        region = NS(layer_name=late, base_addr=ctypes.addressof(buffer), block_len=32, kv_block_len=32)
+        return m.OwnerBuffers(late_rank, [region], {late: 18})
+
+    assert bind(source).save(store, late_pages, block_ids, None)
+    assert scheduler.lookup(reader, 0) == (expected_hit, bool(expected_hit))
+    if expected_hit:
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), expected_hit)
+        load = scheduler.loads[reader.request_id]
+        assert bind(destination).load(store, [page for page in load.pages
+                                             if late in page.component.layer_names], load.block_ids)
+        assert destination[32 + 384:32 + 512] == bytes([1]) * 128
+    else:
+        assert not late_pages
+
+
+def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    cfg, gs = config(), groups()
+    for layer, is_draft in ((21, False), (40, True)):
+        name = f'model.layers.{layer}.attn.swa_cache'
+        gs.append(KVCacheGroupSpec([name], SlidingWindowMLASpec(
+            block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+            sliding_window=128, is_draft=is_draft, bounded_replay=not is_draft,
+        )))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 17)]
+    block_ids = (list(range(1, 9)), list(range(1, 18)), list(range(1, 18)))
+
+    def save(length):
+        writer = NS(request_id=str(length), block_hashes=hashes,
+                    num_prompt_tokens=length, num_computed_tokens=length)
+        record_prefill(scheduler, writer.request_id, length)
+        assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+        job = scheduler.saves[writer.request_id].for_replay_mode('full')
+        store.objects.update({page.key: [] for page in job.pages})
+        return job.pages
+
+    initial = save(512)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    evicted = next(page for page in initial if page.component.replicated and page.index == 12)
+    del store.objects[evicted.key]
+    assert evicted not in save(520)
+    assert scheduler.lookup(reader, 0) == (0, False)
+
+
+@pytest.mark.parametrize('evicted_group', [1, 2], ids=['late-swa', 'draft'])
+def test_l3_replay_windows_cannot_mix_aligned_snapshots(evicted_group):
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    cfg, gs = config(), groups()
+    for layer, is_draft in ((21, False), (40, True)):
+        gs.append(KVCacheGroupSpec([f'model.layers.{layer}.attn.swa_cache'], SlidingWindowMLASpec(
+            block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+            sliding_window=128, is_draft=is_draft, bounded_replay=not is_draft,
+        )))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('snapshot', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 19)]
+    block_ids = (list(range(1, 10)), list(range(1, 19)), list(range(1, 19)))
+
+    def bind(component, buffer):
+        (name,) = component.layer_names
+        region = NS(layer_name=name, base_addr=ctypes.addressof(buffer), block_len=32, kv_block_len=32)
+        return m.OwnerBuffers(component.owner_rank, [region], {name: 19})
+
+    def save(request_id, stop, value, start=0):
+        writer = NS(request_id=request_id, block_hashes=hashes,
+                    num_prompt_tokens=stop, num_computed_tokens=stop)
+        record_prefill(scheduler, request_id, stop, start)
+        assert scheduler.save_finished(writer, block_ids, False)
+        job = scheduler.saves[request_id].for_replay_mode('full')
+        for component in layout.components:
+            pages = [page for page in job.pages if page.component == component]
+            if component.replay_write_window:
+                buffer = ctypes.create_string_buffer(19 * 32)
+                ctypes.memset(ctypes.addressof(buffer) + 32 + stop - 128, value, 128)
+                assert bind(component, buffer).save(store, pages, block_ids, None)
+            else:
+                store.objects.update({page.key: [] for page in pages})
+        return job.pages
+
+    first = save('first', 512, 1)
+    missing = next(page for page in first if page.component.group_id == evicted_group and page.index == 14)
+    valid = store.objects.pop(missing.key)
+    second = save('second', 576, 2)
+    overlap = next(page for page in second if page.component == missing.component and page.index == 14)
+    assert missing.key != overlap.key
+    assert store.objects[overlap.key] == [bytes([2]) * 32]
+    assert {page.key for page in first if not page.component.window_tokens}.issubset(
+        page.key for page in second if not page.component.window_tokens)
+    assert not any(page.component.replay_write_window
+                   for page in save('inherited', 576, 3, start=512))
+
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (0, False)
+    store.objects[missing.key] = valid
+    assert scheduler.lookup(reader, 448) == (0, False)
+    assert scheduler.lookup(reader, 384) == (128, True)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+    job = scheduler.loads[reader.request_id]
+    for component in (component for component in layout.components if component.replay_write_window):
+        pages = [page for page in job.pages if page.component == component]
+        assert {page.index for page in pages} == {12, 13, 14, 15}
+        buffer = ctypes.create_string_buffer(19 * 32)
+        assert bind(component, buffer).load(store, pages, job.block_ids)
+        assert buffer[32 + 384:32 + 512] == bytes([1]) * 128
+
+
+@pytest.mark.parametrize(('model_state', 'execute_state', 'expected_hit'), [
+    (NS(decoder_replay_layers=None), NS(attn_metadata={}), 512),
+    (NS(), NS(attn_metadata={}), 0),
+    (NS(decoder_replay_layers=NS()), NS(attn_metadata={}), 0),
+    (NS(decoder_replay_layers=None), NS(attn_metadata=None), 0),
+    (NS(decoder_replay_layers=None), None, 0),
+], ids=['explicitly-disabled', 'unreported', 'unknown-replay-object', 'no-metadata', 'no-forward'])
+def test_l3_publishes_full_window_only_when_forward_mode_is_confirmed(
+        model_state, execute_state, expected_hit):
+    from hcu_vllm_das.dsv41.mooncake_l3 import PageComponent
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    components = [PageComponent(0, 64, 0, ('main',)),
+                  PageComponent(1, 32, 0, ('late',), 127,
+                                bounded_replay=True, replay_write_window=128)]
+    layout = m.PrefixLayout('full-forward', 4, components, {})
+    store = MemoryStore()
+    store.close = lambda: None
+
+    def save(store, pages, block_ids, replicate_config):
+        store.objects.update({page.key: [] for page in pages})
+        return True
+
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([index]) for index in range(16)]
+    writer = NS(request_id='writer', block_hashes=hashes, num_prompt_tokens=512,
+                num_computed_tokens=512)
+    output = record_prefill(scheduler, writer.request_id, 512)
+    worker = m.WorkerStore(store, NS(save=save), None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = NS(_l3_store=worker)
+    try:
+        run_prefill_callback(connector, output, model_state, execute_state)
+        assert scheduler.save_finished(writer, (list(range(1, 9)), list(range(1, 17))), False)
+        worker.submit({}, scheduler.saves, NS(synchronize=lambda: None))
+        assert worker.saves[writer.request_id][0].result(timeout=5)
+        assert len(store.objects) == (12 if expected_hit else 8)
+        reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                    skip_reading_prefix_cache=False)
+        assert scheduler.lookup(reader, 0) == (expected_hit, bool(expected_hit))
+        if expected_hit:
+            assert {key for key in store.objects if ':window:' in key} == {
+                page.key for page in layout.pages(hashes, 32, 0, 512, 'full')
+                if page.component.window_tokens
+            }
+    finally:
+        worker.close()
+
+
+def test_l3_same_boundary_cannot_mix_actual_core_replay_modes(monkeypatch):
+    from hcu_vllm_das.dsa_prefill_runner import layer_split_prefill_runner_cls
+    from hcu_vllm_das.dsv41.mooncake_l3 import PageComponent
+    from test_dsv41_mooncake_l3 import MemoryStore
+    from vllm.models.deepseek_v41.nvidia import model_state as native
+
+    store = MemoryStore()
+    store.close = lambda: None
+    components = [
+        PageComponent(0, 64, 0, ('main',)),
+        PageComponent(1, 32, 0, ('late',), 127, bounded_replay=True, replay_write_window=128),
+        PageComponent(2, 32, 0, ('draft',), 127, replicated=True, replay_write_window=128),
+    ]
+    layout = m.PrefixLayout('replay-modes', 4, components, {})
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([index]) for index in range(16)]
+    block_ids = (list(range(1, 9)), list(range(1, 17)), list(range(1, 17)))
+
+    def buffers():
+        data = {name: ctypes.create_string_buffer(17 * 32) for name in ('main', 'late', 'draft')}
+        regions = [NS(layer_name=name, base_addr=ctypes.addressof(buf), block_len=32, kv_block_len=32)
+                   for name, buf in data.items()]
+        return data, m.OwnerBuffers(0, regions, dict.fromkeys(data, 17))
+
+    source, owner = buffers()
+    worker = m.WorkerStore(store, owner, None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = NS(_l3_store=worker)
+    state = native.DeepseekV41ModelState.__new__(native.DeepseekV41ModelState)
+    state.decoder_replay_layers = NS(window=128, first_swa_prefix='first', replay_batch=None)
+    state.vllm_config = NS(parallel_config=NS(data_parallel_size=1))
+    state.replay_cudagraphs = None
+    state.pcp_size = 4
+    state._keeps_rows_np = np.zeros(2, dtype=bool)
+    state._pcp_replay_start = NS(copy_to_gpu=torch.from_numpy)
+    state._kept_rows = torch.arange(384)
+    state._kept_kv_start = torch.zeros(2)
+    state._replay_attn_groups = (None, None)
+    state._kept_input_batch = lambda batch, slots, *args: (batch, slots)
+    # Keep Core's branch and replay batch construction. Stub only metadata
+    # and device work so both real outcomes can be exercised on the CPU.
+    monkeypatch.setattr(native.DefaultModelState, 'prepare_attn', lambda *a, **kw: {'first': None})
+    monkeypatch.setattr(native, 'create_forward_context', lambda *a, **kw: None)
+    monkeypatch.setattr(native, 'build_slot_mappings_by_layer', lambda *a: None)
+
+    class Runner:
+        kv_cache_config = None
+        kv_connector = NS(kv_connector=connector)
+        model_state = state
+
+        def execute_model(self, output, intermediate_tensors):
+            lengths = np.array(list(output.num_scheduled_tokens.values()))
+            local_lengths = lengths // 4
+            batch = NS(
+                num_reqs=len(lengths), idx_mapping_np=np.arange(len(lengths)),
+                query_start_loc_np=np.r_[0, local_lengths.cumsum()],
+                seq_lens_cpu_upper_bound=torch.from_numpy(lengths),
+                num_tokens_after_padding=int(local_lengths.sum()),
+                pcp=NS(global_query_lens_np=lengths, global_seq_lens_cpu_upper_bound_np=lengths,
+                       global_num_tokens=int(lengths.sum())), is_padding=None,
+            )
+            self.model_state._prepare_replay_batch(
+                batch, native.CUDAGraphMode.NONE, (), None, [], None,
+                torch.zeros(len(lengths), dtype=torch.int64))
+            self.execute_model_state = NS(attn_metadata={})
+
+    runner = layer_split_prefill_runner_cls(Runner)()
+
+    def save(request_id, batch_lengths, value, mode, *, report_mode=True):
+        writer = NS(request_id=request_id, block_hashes=hashes, num_prompt_tokens=512,
+                    num_computed_tokens=512)
+        lengths = {request_id: 512, **batch_lengths}
+        output = NS(
+            finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens=lengths,
+            scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
+            scheduled_new_reqs=[NS(req_id=rid, num_computed_tokens=0, replay_start=0)
+                                for rid in lengths],
+        )
+        scheduler.record_scheduled_forward(output)
+        if report_mode:
+            runner.execute_model(output)
+            assert (state.decoder_replay_layers.replay_batch is not None) == (mode == 'trimmed')
+        assert scheduler.save_finished(writer, block_ids, False)
+        for name in ('late', 'draft'):
+            ctypes.memset(ctypes.addressof(source[name]) + 13 * 32, value, 128)
+        job = scheduler.saves.pop(request_id)
+        worker.submit({}, {request_id: job}, NS(synchronize=lambda: None))
+        assert worker.saves.pop(request_id)[0].result(timeout=5)
+        return job.for_replay_mode(mode).pages
+
+    try:
+        full = save('solo', {}, 1, 'full')
+        missing = next(page for page in full if page.component.group_id == 1 and page.index == 14)
+        original = store.objects.pop(missing.key)
+        assert all(page.key in store.objects for page in save('unknown', {}, 3, None, report_mode=False))
+        assert missing.key not in store.objects
+        trimmed = save('co-batched', {'peer': 1024}, 2, 'trimmed')
+        assert missing.key not in store.objects
+        reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                    skip_reading_prefix_cache=False)
+        assert scheduler.lookup(reader, 0) == (512, True)
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+        load = scheduler.loads[reader.request_id]
+        assert load.pages == trimmed
+        destination, reader_owner = buffers()
+        assert reader_owner.load(store, load.pages, block_ids)
+        assert all(destination[name][13 * 32:17 * 32] == b'\x02' * 128 for name in ('late', 'draft'))
+
+        # Neither mode is usable if each has lost a different page.
+        del store.objects[next(page.key for page in trimmed if page.component.replicated
+                               and page.index == 13)]
+        assert scheduler.lookup(reader, 0) == (0, False)
+        store.objects[missing.key] = original
+        assert scheduler.lookup(reader, 0) == (512, True)
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+        load = scheduler.loads[reader.request_id]
+        assert load.pages == full
+        assert reader_owner.load(store, load.pages, block_ids)
+        assert all(destination[name][13 * 32:17 * 32] == b'\x01' * 128 for name in ('late', 'draft'))
+    finally:
+        worker.close()
+
+
+def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+    from vllm.config import CacheConfig
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    cfg, gs = config(), groups()
+    cfg.cache_config = CacheConfig(block_size=64, enable_prefix_caching=True)
+    cfg.kv_transfer_config = None
+    gs.append(KVCacheGroupSpec(['model.layers.21.attn.swa_cache'], SlidingWindowMLASpec(
+        block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+        sliding_window=128, bounded_replay=True,
+    )))
+    plan = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=gs)
+    _, hash_unit = resolve_kv_cache_block_sizes(plan, cfg)
+    assert hash_unit == 64
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, hash_unit, store)
+    hashes = [bytes([i]) for i in range(1, 9)]
+    writer = NS(request_id='writer', block_hashes=hashes,
+                num_prompt_tokens=512, num_computed_tokens=512)
+    block_ids = (list(range(1, 9)), list(range(1, 17)))
+    record_prefill(scheduler, writer.request_id, 512)
+    assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+    saved = scheduler.saves[writer.request_id].for_replay_mode('full').pages
+    store.objects = {page.key: [] for page in saved}
+    assert len(store.objects) == len(saved)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+    assert scheduler.loads[reader.request_id].pages == saved
 
 
 def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
