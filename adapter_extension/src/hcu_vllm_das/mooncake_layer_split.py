@@ -670,13 +670,10 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
                 self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
-            if l3.finish_request(request.request_id):
-                # A read can still write directly to these blocks. Core
-                # releases finished requests on aggregated finished_recving.
-                return True, result[1]
-            if request.status in (core.RequestStatus.FINISHED_STOPPED,
-                                  core.RequestStatus.FINISHED_LENGTH_CAPPED):
-                return l3.save_finished(request, block_ids, result[0]) or result[0], result[1]
+            save = request.status in (core.RequestStatus.FINISHED_STOPPED,
+                                      core.RequestStatus.FINISHED_LENGTH_CAPPED)
+            lease = l3.finish_request(request, block_ids, result[0], save=save)
+            return lease or result[0], result[1]
         return result
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
@@ -689,6 +686,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         metadata = super().build_connector_meta(scheduler_output)
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
+            l3.record_scheduled_forward(scheduler_output)
             l3.add_metadata(metadata)
         return metadata
 
@@ -719,7 +717,8 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
             if self._l3_layout is not None:
                 _, hash_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
                 self.connector_scheduler._l3_store = SchedulerStore(
-                    self._l3_layout, hash_size, open_l3_store(self._l3_options.config_path, get_ip()))
+                    self._l3_layout, hash_size, open_l3_store(self._l3_options.config_path, get_ip()),
+                    keep_prompt_rows=vllm_config.aux_output_config.enable_return_routed_experts)
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OwnerWorker(vllm_config, self.engine_id, kv_cache_config)
             self.connector_worker._l3_layout = self._l3_layout

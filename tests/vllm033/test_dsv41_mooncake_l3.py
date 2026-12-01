@@ -34,6 +34,15 @@ class MemoryStore:
         return result
 
 
+def record_prefill(scheduler, request_id, stop, start=0):
+    scheduler.record_scheduled_forward(SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[SimpleNamespace(req_id=request_id, num_computed_tokens=start)],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+        num_scheduled_tokens={request_id: stop - start},
+    ))
+
+
 class MooncakeL3Tests(unittest.TestCase):
     def setUp(self):
         self.components = (
@@ -188,6 +197,17 @@ class MooncakeL3Tests(unittest.TestCase):
         self.assertFalse(scheduler.loads or scheduler.saves)
         scheduler.failed.add('req')
         self.assertEqual(scheduler.lookup(request, 0), (0, False))
+
+    def test_aligned_prompt_can_reuse_the_last_page_without_a_compressor_ring(self):
+        store = MemoryStore()
+        pages = self.layout.pages(self.hashes, 32, 0, 256)
+        store.objects = {page.key: [] for page in pages}
+        scheduler = SchedulerStore(self.layout, 32, store)
+        request = SimpleNamespace(request_id='same-prompt', block_hashes=self.hashes,
+                                  num_prompt_tokens=256, skip_reading_prefix_cache=False)
+        self.assertEqual(scheduler.lookup(request, 0), (255, True))
+        scheduler.load_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ()), 255)
+        self.assertEqual(scheduler.loads[request.request_id].pages, pages)
 
     def test_blocks_remain_owned_until_both_store_and_pd_finish(self):
         worker = WorkerStore(SimpleNamespace(close=lambda: None), None, None)

@@ -301,7 +301,7 @@ def test_async_l3_pages_publish_only_after_successful_load(load_failed):
 def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local_tokens, prompt_len):
     from hcu_vllm_das.dsv41.mooncake_l3 import PrefixLayout, SchedulerStore
     from hcu_vllm_das.mooncake_layer_split import HcuLayerSplitMooncakeConnector
-    from test_dsv41_mooncake_l3 import MemoryStore
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.v1.outputs import KVConnectorOutput
@@ -322,6 +322,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
     seed.block_hashes = hasher(seed)
     assert manager.allocate_slots(seed, 512) is not None
     seed.num_computed_tokens = 512
+    record_prefill(l3, seed.request_id, 512)
     assert l3.save_finished(seed, manager.get_blocks(seed.request_id).get_block_ids(), False)
     pages = l3.saves[seed.request_id].pages
     store.objects = {page.key: [] for page in pages}
@@ -348,12 +349,20 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
     connector._l3_layout = layout
     connector.get_num_new_matched_tokens = l3.lookup
     connector.update_state_after_alloc = l3.load_after_alloc
-    connector.build_connector_meta = lambda _: None
+    connector.build_connector_meta = l3.record_scheduled_forward
     connector.update_connector_output = l3.update_load_results
     connector.on_new_request = lambda _: None
     scheduler.connector = connector
     scheduler.add_request(req)
-    scheduler.schedule()
+    output = scheduler.schedule()
+    assert layout.has_compressor_state
+    if prompt_len == 512:
+        # The stored prompt cannot be resumed at 511 without CR2's open row.
+        assert not l3.loads
+        (scheduled,) = output.scheduled_new_reqs
+        assert scheduled.num_computed_tokens == (320 if local_tokens else 0)
+        assert output.num_scheduled_tokens[req.request_id] == 512 - scheduled.num_computed_tokens
+        return
     assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert req.num_computed_tokens == prompt_len - 1
     job = l3.loads[req.request_id]
@@ -363,6 +372,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
     output = scheduler.schedule()
     assert output.num_scheduled_tokens[req.request_id] == 1
     assert req.replay_start == 0
+    assert l3.last_forward[req.request_id] == (512, 513)
 
 
 def test_prefix_cache_hit_uses_each_pool_and_reset():

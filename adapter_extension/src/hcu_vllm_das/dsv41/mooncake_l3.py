@@ -14,6 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from itertools import chain
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ class PrefixLayout:
     @classmethod
     def from_cache_config(cls, namespace, kv_cache_config, source_ids, pcp_size):
         from vllm.model_executor.models.utils import extract_layer_index
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+        from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 
         from ..dsa_cache_layout import _owner, _specs
 
@@ -131,9 +132,16 @@ class PrefixLayout:
                 replay_write_window=(target_replay_window if replicated
                                      else replay_write_windows.get(key, 0)),
             ))
-        return cls(namespace, pcp_size, components, layout_identity)
+        has_compressor_state = any(
+            isinstance(spec, CircularBufferSpec)
+            for group in kv_cache_config.kv_cache_groups
+            for _, spec in _specs(group)
+        )
+        return cls(namespace, pcp_size, components, layout_identity,
+                   has_compressor_state=has_compressor_state)
 
-    def __init__(self, namespace, pcp_size, components, layout_identity):
+    def __init__(self, namespace, pcp_size, components, layout_identity, *,
+                 has_compressor_state=False):
         self.components = tuple(sorted(components, key=lambda component: (
             component.group_id, component.owner_rank)))
         if not namespace or not self.components or pcp_size < 1:
@@ -151,21 +159,25 @@ class PrefixLayout:
             if size != component.block_size:
                 raise ValueError('Owners disagree on the logical block size')
         self.block_sizes = block_sizes
-        self.alignment = math.lcm(*block_sizes.values())
+        self.has_compressor_state = has_compressor_state
+        self.alignment = math.lcm(*block_sizes.values(), 2 if has_compressor_state else 1)
         schema = [namespace, pcp_size, layout_identity, [
             [c.group_id, c.block_size, c.owner_rank, c.layer_names, c.window_tokens, c.replicated]
             for c in self.components
         ]]
         digest = hashlib.sha256(json.dumps(schema, sort_keys=True, default=str).encode()).hexdigest()
-        # Old objects can contain draft rows outside the target replay window.
-        self.key_prefix = f'hcu-dsv41-l3-v3:{digest}'
+        # Older versions shared replay-dependent pages across distinct windows.
+        self.key_prefix = f'hcu-dsv41-l3-v4:{digest}'
 
-    def _page_key(self, component, index, block_hashes, hash_block_size):
+    def _page_key(self, component, index, block_hashes, hash_block_size, boundary):
+        prefix = f'{self.key_prefix}:{hash_block_size}:{component.group_id}:{component.owner_rank}'
+        if component.replay_write_window:
+            snapshot = block_hashes[boundary // hash_block_size - 1].hex()
+            return f'{prefix}:window:{snapshot}:{index}'
         last_token = (index + 1) * component.block_size - 1
         hash_index, offset = divmod(last_token, hash_block_size)
         block_hash = block_hashes[hash_index].hex()
-        return (f'{self.key_prefix}:{hash_block_size}:{component.group_id}:'
-                f'{component.owner_rank}:{offset}:{block_hash}')
+        return f'{prefix}:{offset}:{block_hash}'
 
     def pages(self, block_hashes: list[bytes], hash_block_size: int,
               start: int, stop: int) -> list[StorePage]:
@@ -175,7 +187,7 @@ class PrefixLayout:
                 or stop % hash_block_size or stop > len(block_hashes) * hash_block_size):
             raise ValueError('Unaligned Mooncake L3 prefix range')
         return [
-            StorePage(component, index, self._page_key(component, index, block_hashes, hash_block_size))
+            StorePage(component, index, self._page_key(component, index, block_hashes, hash_block_size, stop))
             for component in self.components
             for index in range(component.first_page(start, stop), stop // component.block_size)
         ]
@@ -197,7 +209,7 @@ class PrefixLayout:
             end = min(stop, scanned + batch * alignment)
             pages = [
                 (index * component.block_size,
-                 self._page_key(component, index, block_hashes, hash_block_size))
+                 self._page_key(component, index, block_hashes, hash_block_size, end))
                 for component in main
                 for index in range(scanned // component.block_size, end // component.block_size)
             ]
@@ -212,11 +224,18 @@ class PrefixLayout:
         if not windows:
             return max(start, stop)
 
+        # Prefix-cacheable windows can have GPU-resident pages below start.
+        # A replay-dependent window must be restored from a single snapshot.
+        minimum = start + 1
+        if start:
+            window_span = max((component.window_tokens for component in windows
+                               if component.replay_write_window and not component.bounded_replay), default=0)
+            minimum = start + max(1, window_span)
         batch = 1
-        while stop > start:
-            candidates = range(stop, max(start, stop - batch * alignment), -alignment)
+        while stop >= minimum:
+            candidates = range(stop, max(minimum - 1, stop - batch * alignment), -alignment)
             required = [
-                [self._page_key(component, index, block_hashes, hash_block_size)
+                [self._page_key(component, index, block_hashes, hash_block_size, boundary)
                  for component in windows
                  for index in range(component.first_page(start, boundary),
                                     boundary // component.block_size)]
@@ -307,10 +326,12 @@ class TransferJob:
 
 
 class SchedulerStore:
-    def __init__(self, layout, hash_block_size, store):
+    def __init__(self, layout, hash_block_size, store, *, keep_prompt_rows=False):
         self.layout = layout
         self.hash_block_size = hash_block_size
         self.store = store
+        self.keep_prompt_rows = keep_prompt_rows
+        self.last_forward = {}
         self.hits = {}
         self.failed = set()
         self.pending_loads: dict[str, int | None] = {}
@@ -324,13 +345,14 @@ class SchedulerStore:
             return 0, False
         prompt_end = request.num_prompt_tokens
         limit = prompt_end - 1
-        # Load a complete aligned snapshot when its window also covers the
-        # final prompt token's query, which still needs to run for logits.
-        if (prompt_end % self.layout.alignment == 0
+        # A CR2 ring is not persisted. Starting at N-1 would close a pair
+        # with its first raw row missing from the new request's ring.
+        if (not self.layout.has_compressor_state
+                and prompt_end % self.layout.alignment == 0
                 and prompt_end % self.hash_block_size == 0
                 and all(not component.window_tokens
-                        or component.first_page(local_tokens, prompt_end - 1)
-                        == component.first_page(local_tokens, prompt_end)
+                        or component.first_page(0, prompt_end - 1)
+                        == component.first_page(0, prompt_end)
                         for component in self.layout.components)):
             limit = prompt_end
         try:
@@ -350,38 +372,42 @@ class SchedulerStore:
         if match is None or num_external_tokens <= 0:
             return
         start, computed, hit = match
-        stop = start + num_external_tokens
-        if stop == computed:
-            stop = hit
-        try:
-            pages = self.layout.pages(request.block_hashes, self.hash_block_size,
-                                      start, stop)
-        except ValueError:
-            # A scheduler-side cap can shorten the matched interval. Let the
-            # normal async failure path requeue it without publishing KV.
-            pages = []
+        # A scheduler-side cap may shorten a match. The window at a different
+        # boundary was not validated; let the async failure path recompute.
+        pages = (self.layout.pages(request.block_hashes, self.hash_block_size, start, hit)
+                 if start + num_external_tokens == computed else [])
         self.pending_loads[request.request_id] = num_external_tokens
         self.loads[request.request_id] = TransferJob(pages, blocks.get_block_ids())
 
     def save_finished(self, request, block_ids, wait_for_pd):
+        forward = self.last_forward.pop(request.request_id, None)
         computed = request.num_computed_tokens - getattr(request, 'num_in_flight_tokens', 0)
         stop = min(computed, request.num_prompt_tokens,
                    len(request.block_hashes) * self.hash_block_size)
         stop -= stop % math.lcm(self.layout.alignment, self.hash_block_size)
         if stop <= 0:
             return False
+        params = getattr(request, 'sampling_params', None)
+        keeps_rows = (self.keep_prompt_rows
+                     or getattr(params, 'prompt_logprobs', None) is not None
+                     or getattr(params, 'prompt_logprob_token_ids', None) is not None)
         pages = []
         for page in self.layout.pages(request.block_hashes, self.hash_block_size, 0, stop):
             component = page.component
             ids = block_ids[component.group_id]
             if page.index >= len(ids) or ids[page.index] == 0:
                 continue
-            # Replay trims relative to the actual processed end, which can be
-            # past the aligned save boundary. Store keys are page-granular, so
-            # even a partly written page must be omitted.
             window = component.replay_write_window
-            if window and page.index * component.block_size < computed - window:
-                continue
+            if window:
+                # Publish only windows produced in a single confirmed forward
+                # at this boundary, using the common trim policy. Inherited
+                # pages and pages from a later window cannot be relabelled.
+                if keeps_rows or forward is None or forward[1] != computed or stop != computed:
+                    continue
+                forward_start = forward[0]
+                if (forward_start and forward_start >= stop - window
+                        or component.first_page(0, stop) * component.block_size < stop - window):
+                    continue
             pages.append(page)
         if not pages:
             return False
@@ -397,16 +423,30 @@ class SchedulerStore:
             if tokens is not None and req_id not in self.failed:
                 logger.info('Mooncake L3 restored %d prefix tokens for %s', tokens, req_id)
 
-    def finish_request(self, request_id):
-        """Return whether to lease the blocks until the read completion arrives."""
+    def finish_request(self, request, block_ids, wait_for_pd, *, save):
+        """Keep blocks leased through a pending read or a finished request's save."""
+        request_id = request.request_id
         self.hits.pop(request_id, None)
         self.failed.discard(request_id)
-        if request_id not in self.pending_loads:
-            return False
-        # Retain the lease for the already planned read, but drop retry and
-        # restore-reporting state for the finished request.
-        self.pending_loads[request_id] = None
-        return True
+        if request_id in self.pending_loads:
+            # Retain the lease but drop restore-reporting state.
+            self.pending_loads[request_id] = None
+            self.last_forward.pop(request_id, None)
+            return True
+        if save:
+            return self.save_finished(request, block_ids, wait_for_pd)
+        self.last_forward.pop(request_id, None)
+        return False
+
+    def record_scheduled_forward(self, output):
+        for request_id in output.preempted_req_ids or ():
+            self.last_forward.pop(request_id, None)
+        cached = output.scheduled_cached_reqs
+        for request_id, start in chain(
+            ((req.req_id, req.num_computed_tokens) for req in output.scheduled_new_reqs),
+            zip(cached.req_ids, cached.num_computed_tokens),
+        ):
+            self.last_forward[request_id] = (start, start + output.num_scheduled_tokens[request_id])
 
     def add_metadata(self, metadata):
         metadata.hcu_l3_loads, self.loads = self.loads, {}

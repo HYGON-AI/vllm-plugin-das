@@ -378,7 +378,7 @@ def test_l3_layout_includes_bounded_replay_swa_and_excludes_compressor_state():
 @pytest.mark.parametrize(('writer_length', 'expected_hit'), [(512, 512), (514, 0)])
 def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length, expected_hit):
     from hcu_vllm_das.dsv41.mooncake_l3 import SchedulerStore
-    from test_dsv41_mooncake_l3 import MemoryStore
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
 
     cfg, gs = config(), groups()
     cfg.cache_config.swa_bounded_replay = True
@@ -404,12 +404,14 @@ def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length,
     ctypes.memset(ctypes.addressof(source) + 32 + written_start, 1, 128)
     destination = ctypes.create_string_buffer(18 * 32)
 
+    record_prefill(scheduler, writer.request_id, writer_length)
     assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
     job = scheduler.saves[writer.request_id]
     late_pages = [page for page in job.pages if late in page.component.layer_names]
     assert any(page.index == 12 and early in page.component.layer_names for page in job.pages)
     store.objects = {page.key: [] for page in job.pages if page not in late_pages}
-    late_rank = late_pages[0].component.owner_rank
+    late_rank = next(component.owner_rank for component in layout.components
+                     if late in component.layer_names)
 
     def bind(buffer):
         region = NS(layer_name=late, base_addr=ctypes.addressof(buffer), block_len=32, kv_block_len=32)
@@ -424,11 +426,11 @@ def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length,
                                              if late in page.component.layer_names], load.block_ids)
         assert destination[32 + 384:32 + 512] == bytes([1]) * 128
     else:
-        assert [page.index for page in late_pages] == [13, 14, 15]
+        assert not late_pages
 
 
 def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
-    from test_dsv41_mooncake_l3 import MemoryStore
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
 
     cfg, gs = config(), groups()
     for layer, is_draft in ((21, False), (40, True)):
@@ -447,6 +449,7 @@ def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
     def save(length):
         writer = NS(request_id=str(length), block_hashes=hashes,
                     num_prompt_tokens=length, num_computed_tokens=length)
+        record_prefill(scheduler, writer.request_id, length)
         assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
         job = scheduler.saves[writer.request_id]
         store.objects.update({page.key: [] for page in job.pages})
@@ -462,8 +465,75 @@ def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
     assert scheduler.lookup(reader, 0) == (0, False)
 
 
+@pytest.mark.parametrize('evicted_group', [1, 2], ids=['late-swa', 'draft'])
+def test_l3_replay_windows_cannot_mix_aligned_snapshots(evicted_group):
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    cfg, gs = config(), groups()
+    for layer, is_draft in ((21, False), (40, True)):
+        gs.append(KVCacheGroupSpec([f'model.layers.{layer}.attn.swa_cache'], SlidingWindowMLASpec(
+            block_size=32, num_kv_heads=1, head_size=32, dtype=torch.uint8,
+            sliding_window=128, is_draft=is_draft, bounded_replay=not is_draft,
+        )))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('snapshot', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 19)]
+    block_ids = (list(range(1, 10)), list(range(1, 19)), list(range(1, 19)))
+
+    def bind(component, buffer):
+        (name,) = component.layer_names
+        region = NS(layer_name=name, base_addr=ctypes.addressof(buffer), block_len=32, kv_block_len=32)
+        return m.OwnerBuffers(component.owner_rank, [region], {name: 19})
+
+    def save(request_id, stop, value, start=0):
+        writer = NS(request_id=request_id, block_hashes=hashes,
+                    num_prompt_tokens=stop, num_computed_tokens=stop)
+        record_prefill(scheduler, request_id, stop, start)
+        assert scheduler.save_finished(writer, block_ids, False)
+        job = scheduler.saves[request_id]
+        for component in layout.components:
+            pages = [page for page in job.pages if page.component == component]
+            if component.replay_write_window:
+                buffer = ctypes.create_string_buffer(19 * 32)
+                ctypes.memset(ctypes.addressof(buffer) + 32 + stop - 128, value, 128)
+                assert bind(component, buffer).save(store, pages, block_ids, None)
+            else:
+                store.objects.update({page.key: [] for page in pages})
+        return job.pages
+
+    first = save('first', 512, 1)
+    missing = next(page for page in first if page.component.group_id == evicted_group and page.index == 14)
+    valid = store.objects.pop(missing.key)
+    second = save('second', 576, 2)
+    overlap = next(page for page in second if page.component == missing.component and page.index == 14)
+    assert missing.key != overlap.key
+    assert store.objects[overlap.key] == [bytes([2]) * 32]
+    assert {page.key for page in first if not page.component.window_tokens}.issubset(
+        page.key for page in second if not page.component.window_tokens)
+    assert not any(page.component.replay_write_window
+                   for page in save('inherited', 576, 3, start=512))
+
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    assert scheduler.lookup(reader, 0) == (0, False)
+    store.objects[missing.key] = valid
+    assert scheduler.lookup(reader, 448) == (0, False)
+    assert scheduler.lookup(reader, 384) == (128, True)
+    assert scheduler.lookup(reader, 0) == (512, True)
+    scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+    job = scheduler.loads[reader.request_id]
+    for component in (component for component in layout.components if component.replay_write_window):
+        pages = [page for page in job.pages if page.component == component]
+        assert {page.index for page in pages} == {12, 13, 14, 15}
+        buffer = ctypes.create_string_buffer(19 * 32)
+        assert bind(component, buffer).load(store, pages, job.block_ids)
+        assert buffer[32 + 384:32 + 512] == bytes([1]) * 128
+
+
 def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
-    from test_dsv41_mooncake_l3 import MemoryStore
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
     from vllm.config import CacheConfig
     from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -485,6 +555,7 @@ def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
     writer = NS(request_id='writer', block_hashes=hashes,
                 num_prompt_tokens=512, num_computed_tokens=512)
     block_ids = (list(range(1, 9)), list(range(1, 17)))
+    record_prefill(scheduler, writer.request_id, 512)
     assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
     saved = scheduler.saves[writer.request_id].pages
     store.objects = {page.key: [] for page in saved}
