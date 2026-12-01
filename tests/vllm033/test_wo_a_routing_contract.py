@@ -139,7 +139,9 @@ def test_checkpoint_weights_use_live_transpose_view(routing):
     assert owner._wo_a_checkpoint_projection.call_count == 2
 
 
-def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(monkeypatch, routing):
+@pytest.mark.parametrize('packaged_requested', [False, True])
+def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(
+        monkeypatch, routing, packaged_requested):
     from contextvars import ContextVar
 
     pages = ContextVar('test_wo_a_prefill', default=None)
@@ -153,6 +155,8 @@ def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(monkeypatch, 
                _wo_b_after_wo_a=lambda value: value,
                _wo_a_grouped_int8=lambda value, *args: value.flatten(1),
                _wo_a_checkpoint_projection=fallback)
+    if packaged_requested:
+        owner._hcu_grouped_int8_candidate = Mock(return_value=None)
     project = routing.code._project_checkpoint_wo_a
     compiled = torch.compile(lambda value: project(owner, value, None),
                              backend='eager', fullgraph=True, dynamic=True)
@@ -268,3 +272,76 @@ def test_failure_inside_an_installed_paired_kernel_is_not_swallowed(monkeypatch,
     with pytest.raises(ModuleNotFoundError, match='lightop'):
         routing.code.bind_wo_a([NS(attn=owner)], object())
     routing.warning.assert_not_called()
+
+
+@pytest.mark.parametrize('checkpoint_layout', [False, True])
+def test_explicit_packaged_provider_precedes_default_grouped_kernel(routing, checkpoint_layout):
+    groups, rank, width, rows = 2, 4, 6, 3
+    weight = torch.arange(groups * rank * width, dtype=torch.int8).reshape(groups * rank, width)
+    owner = NS(n_local_heads=groups, n_local_groups=groups, o_lora_rank=rank,
+               head_dim=width, wo_a=NS(weight=weight if checkpoint_layout else weight.T,
+                                     weight_scale=torch.ones(groups * rank, 1)),
+               _wo_b_after_wo_a=lambda value: value,
+               _wo_a_grouped_int8=Mock(return_value=torch.full((rows, groups * rank), 7.)))
+    # Spare head capacity leaves a strided view of the actual consumer input.
+    attn_out = torch.zeros(rows, groups + 1, width)
+    packaged = Mock(return_value=torch.full((rows, groups, rank), 5.))
+    baseline = Mock(return_value=torch.full((rows, groups, rank), 9.))
+    if checkpoint_layout:
+        # Exercise the existing checkpoint owner rather than a stand-in that
+        # always reports a hit. Its preflight miss must retain its own fallback.
+        upstream = functions('quantization/v41_int8_projections.py', ['_int8_o_proj'],
+                             active_prefill_pages=routing.pages)
+        owner._hcu_grouped_int8 = NS(grouped_projection=baseline)
+        owner._hcu_grouped_int8_candidate = packaged
+        owner._wo_a_checkpoint_projection = MethodType(upstream._int8_o_proj, owner)
+        project = partial(routing.code._project_checkpoint_wo_a, owner)
+    else:
+        project = partial(routing.code._project_wo_a, owner, try_projection=packaged)
+
+    assert torch.all(project(attn_out, None) == 5)
+    packaged.assert_called_once()
+    x, w, scale = packaged.call_args.args
+    assert x.shape == (rows, groups, width) and x.data_ptr() == attn_out.data_ptr()
+    assert w.shape == weight.shape and w.data_ptr() == weight.data_ptr()
+    assert scale is owner.wo_a.weight_scale
+    owner._wo_a_grouped_int8.assert_not_called()
+    baseline.assert_not_called()
+
+    packaged.return_value = None
+    assert torch.all(project(attn_out, None) == (9 if checkpoint_layout else 7))
+    assert packaged.call_count == 2
+    if checkpoint_layout:
+        baseline.assert_called_once()
+        owner._wo_a_grouped_int8.assert_not_called()
+    else:
+        owner._wo_a_grouped_int8.assert_called_once()
+
+    # A selected provider that fails after dispatch must surface the failure.
+    packaged.side_effect = RuntimeError('packaged launch failed')
+    with pytest.raises(RuntimeError, match='packaged launch failed'):
+        project(attn_out, None)
+
+
+def test_compiled_ct_layout_skips_eager_packaged_provider(monkeypatch, routing):
+    # Use the actual opt-in gate: compilation must skip the eager provider
+    # before either resolving its module or updating its host-side counters.
+    provider = Mock(side_effect=AssertionError('eager provider resolved during compilation'))
+    packaged = functions('w4a8_projections.py',
+                         ['_try_packaged_projection', '_try_packaged_wo_a'],
+                         _hip_provider=provider, _STATS=defaultdict(int), logger=Mock())
+    monkeypatch.setattr(routing.kernel, 'supported', lambda *args: True)
+    owner = NS(n_local_heads=2, n_local_groups=2, head_dim=6, o_lora_rank=6,
+               wo_a=NS(weight=torch.ones(6, 12, dtype=torch.int8),
+                       weight_scale=torch.ones(12, 1)),
+               _wo_b_after_wo_a=lambda value: value,
+               _wo_a_grouped_int8=lambda value, *args: value.flatten(1))
+    project = routing.code._project_wo_a
+    compiled = torch.compile(
+        lambda value: project(owner, value, None, try_projection=packaged._try_packaged_wo_a),
+        backend='eager', fullgraph=True, dynamic=True)
+    for rows in (3, 7):
+        x = torch.randn(rows, 3, 6)
+        torch.testing.assert_close(compiled(x), x[:, :2].flatten(1))
+    provider.assert_not_called()
+    assert not packaged._STATS

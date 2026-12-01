@@ -136,21 +136,24 @@ def _project_wo_a(self, attn_out, positions, *, try_projection=None):
     if rows == 0:
         _STATS["zero_row_native"] += 1
         return self._wo_b_after_wo_a(attn_out.new_empty((0, groups * rank)))
+    width = self.n_local_heads * self.head_dim // groups
+    live = attn_out[:, :self.n_local_heads]
+    # The packaged provider is an explicit opt-in with a different rounding
+    # contract. Offer it the rows before the default grouped implementation.
+    if try_projection is not None and self.wo_a.weight.shape == (width, groups * rank):
+        result = try_projection(live.reshape(rows, groups, width),
+                                self.wo_a.weight.t(), self.wo_a.weight_scale)
+        if result is not None:
+            return self._wo_b_after_wo_a(result.flatten(1))
     grouped = getattr(self, "_wo_a_grouped_int8", None)
     if grouped is not None:
         from hcu_adapter.kernels.grouped_int8_wo_a_triton import supported
 
-        live = attn_out[:, :self.n_local_heads]
         if supported(live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank):
             return self._wo_b_after_wo_a(grouped(
                 live, self.wo_a.weight, self.wo_a.weight_scale, groups, rank,
             ))
-    width = self.n_local_heads * self.head_dim // groups
-    x = attn_out[:, :self.n_local_heads].reshape(rows, groups, width)
-    if try_projection is not None and self.wo_a.weight.shape == (width, groups * rank):
-        result = try_projection(x, self.wo_a.weight.t(), self.wo_a.weight_scale)
-        if result is not None:
-            return self._wo_b_after_wo_a(result.flatten(1))
+    x = live.reshape(rows, groups, width)
     q, scale, _ = ops.scaled_int8_quant(
         x.transpose(0, 1).reshape(groups * rows, width).contiguous(),
         symmetric=True,
@@ -178,6 +181,12 @@ def _project_checkpoint_wo_a(self, attn_out, positions):
     # Page plans are host-side state for eager LayerSplit prefills. Do not
     # trace ContextVar.get or freeze its value into a reusable decode graph.
     if not torch.compiler.is_compiling() and active_prefill_pages() is not None:
+        return fallback(attn_out, positions)
+    # Keep the explicitly selected eager provider and its preflight fallback
+    # together under their checkpoint owner. Compiled decode skips this eager
+    # provider, so it must also skip the owner's host-side page-plan lookup.
+    if (not torch.compiler.is_compiling()
+            and getattr(self, "_hcu_grouped_int8_candidate", None) is not None):
         return fallback(attn_out, positions)
     groups, rank = self.n_local_groups, self.o_lora_rank
     if attn_out.shape[0] == 0:
