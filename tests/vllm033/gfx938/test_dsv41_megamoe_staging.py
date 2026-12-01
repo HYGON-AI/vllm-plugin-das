@@ -42,7 +42,7 @@ def test_standalone_expert_projections_with_lightop():
     from hcu_vllm_das.moe.dsv41_w4a8_megamoe import pack_ct_hipc
     from lightop import fuse_silu_mul_clamp_quant_ep
     from lightop.quant import per_token_quant_int8
-    from megamoe.w4a8 import grouped_gemm
+    grouped_gemm = pytest.importorskip("megamoe.w4a8").grouped_gemm
 
     device = "cuda"
     rows, h, i = 64, 5120, 2304

@@ -38,7 +38,9 @@ def test_prepare_reuses_core_passthrough():
 
 
 def test_native_provider_signature():
-    assert provider().__name__=="deepgemm.mega"
+    from deepgemm import mega
+
+    assert provider() is mega
 
 
 @pytest.mark.parametrize("write_outputs",[False,True])
