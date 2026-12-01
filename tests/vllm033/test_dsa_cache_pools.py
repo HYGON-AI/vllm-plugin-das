@@ -324,7 +324,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
     seed.num_computed_tokens = 512
     record_prefill(l3, seed.request_id, 512)
     assert l3.save_finished(seed, manager.get_blocks(seed.request_id).get_block_ids(), False)
-    pages = l3.saves[seed.request_id].pages
+    pages = l3.saves[seed.request_id].for_replay_mode('full').pages
     store.objects = {page.key: [] for page in pages}
     manager.free(seed)
     assert manager.reset_prefix_cache()

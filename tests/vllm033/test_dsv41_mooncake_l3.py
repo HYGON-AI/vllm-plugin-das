@@ -57,16 +57,16 @@ class MooncakeL3Tests(unittest.TestCase):
         store = MemoryStore()
         pages = self.layout.pages(self.hashes, 32, 0, 256)
         store.objects = {page.key: [] for page in pages}
-        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), 256)
+        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), (256, None))
         missing = next(page for page in pages if page.component.owner_rank == 4
                        and page.component.group_id == 0 and page.index == 3)
         del store.objects[missing.key]
-        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), 128)
-        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 128, 256), 128)
+        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), (128, None))
+        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 128, 256), (128, None))
 
     def test_malformed_lookup_is_a_miss(self):
         store = SimpleNamespace(batch_is_exist=lambda keys: [1])
-        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), 0)
+        self.assertEqual(self.layout.longest_hit(store, self.hashes, 32, 0, 256), (0, None))
 
     def test_long_cold_prompt_only_probes_first_main_boundary(self):
         components = [
@@ -84,11 +84,47 @@ class MooncakeL3Tests(unittest.TestCase):
 
         hashes = [i.to_bytes(4, 'little') for i in range(4096)]
         self.assertEqual(layout.longest_hit(SimpleNamespace(batch_is_exist=miss),
-                                            hashes, 32, 0, 131072), 0)
+                                            hashes, 32, 0, 131072), (0, None))
         first_main = [page.key for page in layout.pages(hashes, 32, 0, 64)
                       if not page.component.window_tokens]
         self.assertEqual(len(first_main), 4)
         self.assertEqual(calls, [first_main])
+
+    def test_long_main_only_prefix_probes_one_window_page_per_mode_and_boundary(self):
+        components = [PageComponent(0, 64, rank, (f'main{rank}',)) for rank in range(4)]
+        components += [
+            PageComponent(1, 32, rank, (f'swa{rank}',), window_tokens=127,
+                          bounded_replay=True, replay_write_window=128)
+            for rank in range(4)
+        ]
+        layout = PrefixLayout('w4a8', 4, components, {})
+
+        for boundary in (32768, 131072):
+            with self.subTest(boundary=boundary):
+                hashes = [i.to_bytes(4, 'little') for i in range(boundary // 32)]
+                store = MemoryStore()
+                scheduler = SchedulerStore(layout, 32, store)
+                length = boundary + 1
+                request = SimpleNamespace(request_id='writer', block_hashes=hashes,
+                                          num_prompt_tokens=length, num_computed_tokens=length,
+                                          skip_reading_prefix_cache=False)
+                blocks = (list(range(1, boundary // 64 + 1)), list(range(1, boundary // 32 + 1)))
+                record_prefill(scheduler, request.request_id, length)
+                self.assertTrue(scheduler.save_finished(request, blocks, False))
+                pages = scheduler.saves[request.request_id].pages
+                self.assertEqual(len(pages), 4 * (boundary // 64))
+                store.objects = {page.key: [] for page in pages}
+                calls = []
+
+                def probe(keys):
+                    calls.append(keys)
+                    return MemoryStore.batch_is_exist(store, keys)
+
+                store.batch_is_exist = probe
+                self.assertEqual(scheduler.lookup(request, 0), (0, False))
+                self.assertEqual(len(calls[0]), 4)
+                self.assertLessEqual(len(calls), 14)
+                self.assertEqual(sum(map(len, calls)), 4 + 2 * (boundary // 64))
 
     def test_sliding_window_only_needs_the_live_tail_at_the_hit(self):
         window = PageComponent(1, 32, 6, ('swa',), window_tokens=95)
@@ -98,9 +134,21 @@ class MooncakeL3Tests(unittest.TestCase):
         self.assertEqual([page.index for page in tail], [5, 6, 7])
         store = MemoryStore()
         store.objects = {page.key: [] for page in pages}
-        self.assertEqual(layout.longest_hit(store, self.hashes, 32, 0, 256), 256)
+        self.assertEqual(layout.longest_hit(store, self.hashes, 32, 0, 256), (256, None))
         del store.objects[tail[0].key]
-        self.assertEqual(layout.longest_hit(store, self.hashes, 32, 0, 256), 0)
+        self.assertEqual(layout.longest_hit(store, self.hashes, 32, 0, 256), (0, None))
+
+    def test_present_window_does_not_hide_a_gap_in_the_main_prefix(self):
+        window = PageComponent(1, 32, 6, ('swa',), window_tokens=95,
+                               bounded_replay=True, replay_write_window=96)
+        layout = PrefixLayout('w4a8', 8, (*self.components, window), {})
+        short = layout.pages(self.hashes, 32, 0, 128, 'trimmed')
+        long = layout.pages(self.hashes, 32, 0, 256, 'full')
+        store = MemoryStore()
+        store.objects = {page.key: [] for page in short + long}
+        missing = next(page for page in long if page.component.group_id == 0 and page.index == 2)
+        del store.objects[missing.key]
+        self.assertEqual(layout.longest_hit(store, self.hashes, 32, 0, 256), (128, 'trimmed'))
 
     def test_draft_window_is_written_once_and_restored_on_every_rank(self):
         component = PageComponent(0, 64, 0, ('draft',), window_tokens=63, replicated=True)

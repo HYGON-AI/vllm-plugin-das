@@ -8,6 +8,7 @@ from collections import OrderedDict
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import msgspec
@@ -406,7 +407,7 @@ def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length,
 
     record_prefill(scheduler, writer.request_id, writer_length)
     assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
-    job = scheduler.saves[writer.request_id]
+    job = scheduler.saves[writer.request_id].for_replay_mode('full')
     late_pages = [page for page in job.pages if late in page.component.layer_names]
     assert any(page.index == 12 and early in page.component.layer_names for page in job.pages)
     store.objects = {page.key: [] for page in job.pages if page not in late_pages}
@@ -451,7 +452,7 @@ def test_l3_draft_does_not_republish_evicted_page_outside_target_replay():
                     num_prompt_tokens=length, num_computed_tokens=length)
         record_prefill(scheduler, writer.request_id, length)
         assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
-        job = scheduler.saves[writer.request_id]
+        job = scheduler.saves[writer.request_id].for_replay_mode('full')
         store.objects.update({page.key: [] for page in job.pages})
         return job.pages
 
@@ -492,7 +493,7 @@ def test_l3_replay_windows_cannot_mix_aligned_snapshots(evicted_group):
                     num_prompt_tokens=stop, num_computed_tokens=stop)
         record_prefill(scheduler, request_id, stop, start)
         assert scheduler.save_finished(writer, block_ids, False)
-        job = scheduler.saves[request_id]
+        job = scheduler.saves[request_id].for_replay_mode('full')
         for component in layout.components:
             pages = [page for page in job.pages if page.component == component]
             if component.replay_write_window:
@@ -532,6 +533,129 @@ def test_l3_replay_windows_cannot_mix_aligned_snapshots(evicted_group):
         assert buffer[32 + 384:32 + 512] == bytes([1]) * 128
 
 
+def test_l3_same_boundary_cannot_mix_actual_core_replay_modes(monkeypatch):
+    from hcu_vllm_das.dsa_prefill_runner import layer_split_prefill_runner_cls
+    from hcu_vllm_das.dsv41.mooncake_l3 import PageComponent
+    from test_dsv41_mooncake_l3 import MemoryStore
+    from vllm.models.deepseek_v41.nvidia import model_state as native
+
+    store = MemoryStore()
+    store.close = lambda: None
+    components = [
+        PageComponent(0, 64, 0, ('main',)),
+        PageComponent(1, 32, 0, ('late',), 127, bounded_replay=True, replay_write_window=128),
+        PageComponent(2, 32, 0, ('draft',), 127, replicated=True, replay_write_window=128),
+    ]
+    layout = m.PrefixLayout('replay-modes', 4, components, {})
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([index]) for index in range(16)]
+    block_ids = (list(range(1, 9)), list(range(1, 17)), list(range(1, 17)))
+
+    def buffers():
+        data = {name: ctypes.create_string_buffer(17 * 32) for name in ('main', 'late', 'draft')}
+        regions = [NS(layer_name=name, base_addr=ctypes.addressof(buf), block_len=32, kv_block_len=32)
+                   for name, buf in data.items()]
+        return data, m.OwnerBuffers(0, regions, dict.fromkeys(data, 17))
+
+    source, owner = buffers()
+    worker = m.WorkerStore(store, owner, None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = NS(_l3_store=worker)
+    state = native.DeepseekV41ModelState.__new__(native.DeepseekV41ModelState)
+    state.decoder_replay_layers = NS(window=128, first_swa_prefix='first', replay_batch=None)
+    state.vllm_config = NS(parallel_config=NS(data_parallel_size=1))
+    state.replay_cudagraphs = None
+    state.pcp_size = 4
+    state._keeps_rows_np = np.zeros(2, dtype=bool)
+    state._pcp_replay_start = NS(copy_to_gpu=torch.from_numpy)
+    state._kept_rows = torch.arange(384)
+    state._kept_kv_start = torch.zeros(2)
+    state._replay_attn_groups = (None, None)
+    state._kept_input_batch = lambda batch, slots, *args: (batch, slots)
+    # Keep Core's branch and replay batch construction. Stub only metadata
+    # and device work so both real outcomes can be exercised on the CPU.
+    monkeypatch.setattr(native.DefaultModelState, 'prepare_attn', lambda *a, **kw: {'first': None})
+    monkeypatch.setattr(native, 'create_forward_context', lambda *a, **kw: None)
+    monkeypatch.setattr(native, 'build_slot_mappings_by_layer', lambda *a: None)
+
+    class Runner:
+        kv_cache_config = None
+        kv_connector = NS(kv_connector=connector)
+        model_state = state
+
+        def execute_model(self, output, intermediate_tensors):
+            lengths = np.array(list(output.num_scheduled_tokens.values()))
+            local_lengths = lengths // 4
+            batch = NS(
+                num_reqs=len(lengths), idx_mapping_np=np.arange(len(lengths)),
+                query_start_loc_np=np.r_[0, local_lengths.cumsum()],
+                seq_lens_cpu_upper_bound=torch.from_numpy(lengths),
+                num_tokens_after_padding=int(local_lengths.sum()),
+                pcp=NS(global_query_lens_np=lengths, global_seq_lens_cpu_upper_bound_np=lengths,
+                       global_num_tokens=int(lengths.sum())), is_padding=None,
+            )
+            self.model_state._prepare_replay_batch(
+                batch, native.CUDAGraphMode.NONE, (), None, [], None,
+                torch.zeros(len(lengths), dtype=torch.int64))
+            self.execute_model_state = NS(attn_metadata={})
+
+    runner = layer_split_prefill_runner_cls(Runner)()
+
+    def save(request_id, batch_lengths, value, mode, *, report_mode=True):
+        writer = NS(request_id=request_id, block_hashes=hashes, num_prompt_tokens=512,
+                    num_computed_tokens=512)
+        lengths = {request_id: 512, **batch_lengths}
+        output = NS(
+            finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens=lengths,
+            scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
+            scheduled_new_reqs=[NS(req_id=rid, num_computed_tokens=0, replay_start=0)
+                                for rid in lengths],
+        )
+        scheduler.record_scheduled_forward(output)
+        if report_mode:
+            runner.execute_model(output)
+            assert (state.decoder_replay_layers.replay_batch is not None) == (mode == 'trimmed')
+        assert scheduler.save_finished(writer, block_ids, False)
+        for name in ('late', 'draft'):
+            ctypes.memset(ctypes.addressof(source[name]) + 13 * 32, value, 128)
+        job = scheduler.saves.pop(request_id)
+        worker.submit({}, {request_id: job}, NS(synchronize=lambda: None))
+        assert worker.saves.pop(request_id)[0].result(timeout=5)
+        return job.for_replay_mode(mode).pages
+
+    try:
+        full = save('solo', {}, 1, 'full')
+        missing = next(page for page in full if page.component.group_id == 1 and page.index == 14)
+        original = store.objects.pop(missing.key)
+        assert all(page.key in store.objects for page in save('unknown', {}, 3, None, report_mode=False))
+        assert missing.key not in store.objects
+        trimmed = save('co-batched', {'peer': 1024}, 2, 'trimmed')
+        assert missing.key not in store.objects
+        reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                    skip_reading_prefix_cache=False)
+        assert scheduler.lookup(reader, 0) == (512, True)
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+        load = scheduler.loads[reader.request_id]
+        assert load.pages == trimmed
+        destination, reader_owner = buffers()
+        assert reader_owner.load(store, load.pages, block_ids)
+        assert all(destination[name][13 * 32:17 * 32] == b'\x02' * 128 for name in ('late', 'draft'))
+
+        # Neither mode is usable if each has lost a different page.
+        del store.objects[next(page.key for page in trimmed if page.component.replicated
+                               and page.index == 13)]
+        assert scheduler.lookup(reader, 0) == (0, False)
+        store.objects[missing.key] = original
+        assert scheduler.lookup(reader, 0) == (512, True)
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), 512)
+        load = scheduler.loads[reader.request_id]
+        assert load.pages == full
+        assert reader_owner.load(store, load.pages, block_ids)
+        assert all(destination[name][13 * 32:17 * 32] == b'\x01' * 128 for name in ('late', 'draft'))
+    finally:
+        worker.close()
+
+
 def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
     from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
     from vllm.config import CacheConfig
@@ -557,7 +681,7 @@ def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
     block_ids = (list(range(1, 9)), list(range(1, 17)))
     record_prefill(scheduler, writer.request_id, 512)
     assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
-    saved = scheduler.saves[writer.request_id].pages
+    saved = scheduler.saves[writer.request_id].for_replay_mode('full').pages
     store.objects = {page.key: [] for page in saved}
     assert len(store.objects) == len(saved)
     reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,

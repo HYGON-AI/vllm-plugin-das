@@ -121,7 +121,9 @@ class LayerSplitPrefillRunnerMixin:
         pages = None
         # Core passes dummy_run as a keyword. Positional optional arguments
         # are conservatively left to the normal transport path.
-        if (not args and not kwargs.get('dummy_run', False) and not kwargs.get('is_profile', False)
+        real_forward = (not args and not kwargs.get('dummy_run', False)
+                        and not kwargs.get('is_profile', False))
+        if (real_forward
                 and self.kv_cache_config is not None and self.pcp_manager is not None
                 and self.block_tables is not None
                 and not self.block_tables.redirect_writes_to_null_block):
@@ -155,7 +157,20 @@ class LayerSplitPrefillRunnerMixin:
         # main/index reads use the full plan; SWA uses its narrower read extent.
         # The scope never reaches sample_tokens()/dSpark draft execution.
         with prefill_pages_scope(pages):
-            return super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+            result = super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+        if real_forward:
+            connector = getattr(getattr(self, 'kv_connector', None), 'kv_connector', None)
+            record = getattr(connector, 'record_l3_forward', None)
+            if record is not None:
+                state = self.execute_model_state
+                replay = getattr(self.model_state, 'decoder_replay_layers', None)
+                mode = None
+                if state is not None and state.attn_metadata is not None and replay is not None:
+                    # Inspect Core's selected batch after it actually ran.
+                    # A long request alone does not imply that Core trimmed it.
+                    mode = 'full' if replay.replay_batch is None else 'trimmed'
+                record(scheduler_output, mode)
+        return result
 
 
 @cache

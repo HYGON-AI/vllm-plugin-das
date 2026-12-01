@@ -771,6 +771,11 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
             return tuple(self._l3_layout.block_sizes)
         return super().get_loaded_kv_cache_group_ids(request)
 
+    def record_l3_forward(self, scheduler_output, mode):
+        store = self.connector_worker._l3_store
+        if store is not None:
+            store.record_forward(scheduler_output, mode)
+
     def update_connector_output(self, connector_output):
         super().update_connector_output(connector_output)
         if self._l3_layout is not None:

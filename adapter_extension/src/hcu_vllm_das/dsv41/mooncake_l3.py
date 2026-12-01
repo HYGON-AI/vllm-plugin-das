@@ -13,12 +13,14 @@ import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import chain
 
 logger = logging.getLogger(__name__)
 
 MAX_LOOKUP_BOUNDARIES = 128
+MAX_WINDOW_PROBE_BOUNDARIES = 512
+REPLAY_MODES = ('full', 'trimmed')
 
 
 def _existing_keys(store, keys):
@@ -26,6 +28,10 @@ def _existing_keys(store, keys):
     if not isinstance(status, (tuple, list)) or len(status) != len(keys):
         return None
     return {key for key, present in zip(keys, status) if present == 1}
+
+
+def _replay_key(key, mode):
+    return f'{key}:{mode}' if mode is not None else key
 
 
 @dataclass(frozen=True)
@@ -159,6 +165,11 @@ class PrefixLayout:
             if size != component.block_size:
                 raise ValueError('Owners disagree on the logical block size')
         self.block_sizes = block_sizes
+        self.main = tuple(c for c in self.components if not c.window_tokens)
+        self.windows = tuple(c for c in self.components if c.window_tokens)
+        self.replay_component = next((c for c in self.windows if c.replay_write_window), None)
+        self.local_window_span = max((c.window_tokens for c in self.windows
+                                      if c.replay_write_window and not c.bounded_replay), default=0)
         self.has_compressor_state = has_compressor_state
         self.alignment = math.lcm(*block_sizes.values(), 2 if has_compressor_state else 1)
         schema = [namespace, pcp_size, layout_identity, [
@@ -166,90 +177,119 @@ class PrefixLayout:
             for c in self.components
         ]]
         digest = hashlib.sha256(json.dumps(schema, sort_keys=True, default=str).encode()).hexdigest()
-        # Older versions shared replay-dependent pages across distinct windows.
-        self.key_prefix = f'hcu-dsv41-l3-v4:{digest}'
+        # Older versions shared pages across different worker replay modes.
+        self.key_prefix = f'hcu-dsv41-l3-v5:{digest}'
 
-    def _page_key(self, component, index, block_hashes, hash_block_size, boundary):
+    def _page_key(self, component, index, block_hashes, hash_block_size, boundary, mode=None):
         prefix = f'{self.key_prefix}:{hash_block_size}:{component.group_id}:{component.owner_rank}'
         if component.replay_write_window:
             snapshot = block_hashes[boundary // hash_block_size - 1].hex()
-            return f'{prefix}:window:{snapshot}:{index}'
+            return _replay_key(f'{prefix}:window:{snapshot}:{index}', mode)
         last_token = (index + 1) * component.block_size - 1
         hash_index, offset = divmod(last_token, hash_block_size)
         block_hash = block_hashes[hash_index].hex()
         return f'{prefix}:{offset}:{block_hash}'
 
     def pages(self, block_hashes: list[bytes], hash_block_size: int,
-              start: int, stop: int) -> list[StorePage]:
+              start: int, stop: int, mode: str | None = None) -> list[StorePage]:
         """Return prefix pages and the SWA window needed at an aligned boundary."""
         if (hash_block_size < 1 or start < 0 or stop < start
                 or start % self.alignment or stop % self.alignment
                 or stop % hash_block_size or stop > len(block_hashes) * hash_block_size):
             raise ValueError('Unaligned Mooncake L3 prefix range')
         return [
-            StorePage(component, index, self._page_key(component, index, block_hashes, hash_block_size, stop))
+            StorePage(component, index,
+                      self._page_key(component, index, block_hashes, hash_block_size, stop, mode))
             for component in self.components
             for index in range(component.first_page(start, stop), stop // component.block_size)
         ]
 
-    def longest_hit(self, store, block_hashes: list[bytes], hash_block_size: int,
-                    start: int, limit: int) -> int:
-        alignment = math.lcm(self.alignment, hash_block_size)
-        stop = min(limit, len(block_hashes) * hash_block_size)
-        stop -= stop % alignment
-        if start % self.alignment or stop <= start:
-            return start
-        main = [component for component in self.components if not component.window_tokens]
-        windows = [component for component in self.components if component.window_tokens]
-
-        # A cold prefix needs one small probe. Widen subsequent batches for
-        # hot prefixes, without constructing keys out to the full prompt.
+    def _main_hit(self, store, block_hashes, hash_block_size, start, stop, alignment):
         scanned, batch = start, 1
-        while main and scanned < stop:
-            end = min(stop, scanned + batch * alignment)
+        while self.main and scanned < stop:
+            end = min(stop, (scanned // alignment + batch) * alignment)
             pages = [
                 (index * component.block_size,
                  self._page_key(component, index, block_hashes, hash_block_size, end))
-                for component in main
+                for component in self.main
                 for index in range(scanned // component.block_size, end // component.block_size)
             ]
             present = _existing_keys(store, [key for _, key in pages])
             if present is None:
-                return start
+                return None
             missing = min((position for position, key in pages if key not in present), default=end)
             if missing < end:
-                stop = missing - missing % alignment
-                break
+                return max(start, missing - missing % alignment)
             scanned, batch = end, min(batch * 2, MAX_LOOKUP_BOUNDARIES)
-        if not windows:
-            return max(start, stop)
+        return stop
 
+    def _window_hit(self, store, block_hashes, hash_block_size, start, stop, alignment):
+        # The last page of a replay component is present in every valid
+        # snapshot. Probe only that key until a candidate exists. As a real
+        # window page, it needs no independent publication or eviction policy.
+        anchor = self.replay_component or self.windows[0]
+        modes = REPLAY_MODES if self.replay_component else (None,)
         # Prefix-cacheable windows can have GPU-resident pages below start.
         # A replay-dependent window must be restored from a single snapshot.
-        minimum = start + 1
-        if start:
-            window_span = max((component.window_tokens for component in windows
-                               if component.replay_write_window and not component.bounded_replay), default=0)
-            minimum = start + max(1, window_span)
+        minimum = start + max(1, self.local_window_span if start else 0)
         batch = 1
         while stop >= minimum:
-            candidates = range(stop, max(minimum - 1, stop - batch * alignment), -alignment)
-            required = [
-                [self._page_key(component, index, block_hashes, hash_block_size, boundary)
-                 for component in windows
-                 for index in range(component.first_page(start, boundary),
-                                    boundary // component.block_size)]
-                for boundary in candidates
+            boundaries = range(stop, max(minimum - 1, stop - batch * alignment), -alignment)
+            candidates = [
+                (boundary, mode, self._page_key(anchor, boundary // anchor.block_size - 1,
+                                               block_hashes, hash_block_size, boundary, mode))
+                for boundary in boundaries for mode in modes
             ]
-            keys = list(dict.fromkeys(key for window in required for key in window))
-            present = _existing_keys(store, keys)
+            anchors = _existing_keys(store, [key for _, _, key in candidates])
+            if anchors is None:
+                break
+            required = [
+                (boundary, mode, [
+                    self._page_key(component, index, block_hashes, hash_block_size, boundary, mode)
+                    for component in self.windows
+                    for index in range(component.first_page(start, boundary),
+                                       boundary // component.block_size)
+                ])
+                for boundary, mode, key in candidates if key in anchors
+            ]
+            keys = list(dict.fromkeys(key for _, _, window in required for key in window
+                                      if key not in anchors))
+            present = _existing_keys(store, keys) if keys else set()
             if present is None:
-                return start
-            for boundary, keys_at_boundary in zip(candidates, required):
-                if all(key in present for key in keys_at_boundary):
-                    return boundary
-            stop, batch = candidates[-1] - alignment, min(batch * 2, MAX_LOOKUP_BOUNDARIES)
-        return start
+                break
+            present.update(anchors)
+            for boundary, mode, window in required:
+                if all(key in present for key in window):
+                    return boundary, mode
+            stop = boundaries[-1] - alignment
+            batch = min(batch * 2, MAX_WINDOW_PROBE_BOUNDARIES)
+        return start, None
+
+    def longest_hit(self, store, block_hashes: list[bytes], hash_block_size: int,
+                    start: int, limit: int) -> tuple[int, str | None]:
+        alignment = math.lcm(self.alignment, hash_block_size)
+        stop = min(limit, len(block_hashes) * hash_block_size)
+        stop -= stop % alignment
+        if start % self.alignment or stop <= start:
+            return start, None
+        if not self.windows:
+            hit = self._main_hit(store, block_hashes, hash_block_size, start, stop, alignment)
+            return (start if hit is None else hit), None
+
+        # Handle the common completely cold prompt with a single small probe.
+        # If there's no window snapshot, don't scan the remaining main pages.
+        first = (start // alignment + 1) * alignment
+        if self._main_hit(store, block_hashes, hash_block_size, start, first, alignment) != first:
+            return start, None
+        hit, mode = self._window_hit(store, block_hashes, hash_block_size, start, stop, alignment)
+        if hit <= start:
+            return start, None
+        main_hit = self._main_hit(store, block_hashes, hash_block_size, first, hit, alignment)
+        if main_hit is None:
+            return start, None
+        if main_hit == hit:
+            return hit, mode
+        return self._window_hit(store, block_hashes, hash_block_size, start, main_hit, alignment)
 
 
 class OwnerBuffers:
@@ -323,6 +363,16 @@ class TransferJob:
     pages: list[StorePage]
     block_ids: tuple[list[int], ...]
     wait_for_pd: bool = False
+    snapshot_end: int = 0
+
+    def for_replay_mode(self, mode):
+        pages = []
+        for page in self.pages:
+            if not page.component.replay_write_window:
+                pages.append(page)
+            elif mode is not None:
+                pages.append(replace(page, key=_replay_key(page.key, mode)))
+        return replace(self, pages=pages)
 
 
 class SchedulerStore:
@@ -356,25 +406,25 @@ class SchedulerStore:
                         for component in self.layout.components)):
             limit = prompt_end
         try:
-            hit = self.layout.longest_hit(self.store, request.block_hashes,
-                                          self.hash_block_size, local_tokens, limit)
+            hit, mode = self.layout.longest_hit(self.store, request.block_hashes,
+                                                self.hash_block_size, local_tokens, limit)
         except Exception:
             logger.warning('Mooncake L3 lookup failed for %s', req_id, exc_info=True)
             return 0, False
         computed = min(hit, prompt_end - 1)
         if computed <= local_tokens:
             return 0, False
-        self.hits[req_id] = (local_tokens, computed, hit)
+        self.hits[req_id] = (local_tokens, computed, hit, mode)
         return computed - local_tokens, True
 
     def load_after_alloc(self, request, blocks, num_external_tokens):
         match = self.hits.pop(request.request_id, None)
         if match is None or num_external_tokens <= 0:
             return
-        start, computed, hit = match
+        start, computed, hit, mode = match
         # A scheduler-side cap may shorten a match. The window at a different
         # boundary was not validated; let the async failure path recompute.
-        pages = (self.layout.pages(request.block_hashes, self.hash_block_size, start, hit)
+        pages = (self.layout.pages(request.block_hashes, self.hash_block_size, start, hit, mode)
                  if start + num_external_tokens == computed else [])
         self.pending_loads[request.request_id] = num_external_tokens
         self.loads[request.request_id] = TransferJob(pages, blocks.get_block_ids())
@@ -391,6 +441,11 @@ class SchedulerStore:
         keeps_rows = (self.keep_prompt_rows
                      or getattr(params, 'prompt_logprobs', None) is not None
                      or getattr(params, 'prompt_logprob_token_ids', None) is not None)
+        # Even identical replay modes can inherit different late-layer history
+        # from earlier chunks. Only a fresh, complete forward can publish a
+        # reusable window. Workers still have to confirm its actual mode.
+        publishes_window = (self.layout.replay_component is not None and not keeps_rows
+                            and forward == (0, stop) and stop == computed)
         pages = []
         for page in self.layout.pages(request.block_hashes, self.hash_block_size, 0, stop):
             component = page.component
@@ -399,19 +454,14 @@ class SchedulerStore:
                 continue
             window = component.replay_write_window
             if window:
-                # Publish only windows produced in a single confirmed forward
-                # at this boundary, using the common trim policy. Inherited
-                # pages and pages from a later window cannot be relabelled.
-                if keeps_rows or forward is None or forward[1] != computed or stop != computed:
-                    continue
-                forward_start = forward[0]
-                if (forward_start and forward_start >= stop - window
+                if (not publishes_window
                         or component.first_page(0, stop) * component.block_size < stop - window):
                     continue
             pages.append(page)
         if not pages:
             return False
-        self.saves[request.request_id] = TransferJob(pages, block_ids, wait_for_pd)
+        self.saves[request.request_id] = TransferJob(
+            pages, block_ids, wait_for_pd, snapshot_end=stop if publishes_window else 0)
         return True
 
     def update_load_results(self, results):
@@ -467,6 +517,17 @@ class WorkerStore:
         self.loads = {}
         self.saves = {}
         self.pd_finished = set()
+        self.replay_modes = {}
+
+    def record_forward(self, output, replay_mode):
+        for request_id in chain(output.finished_req_ids, output.preempted_req_ids or (),
+                                output.num_scheduled_tokens):
+            self.replay_modes.pop(request_id, None)
+        if replay_mode is None:
+            return
+        for req in output.scheduled_new_reqs:
+            if req.num_computed_tokens == 0 and req.replay_start == 0:
+                self.replay_modes[req.req_id] = (output.num_scheduled_tokens[req.req_id], replay_mode)
 
     def _transfer(self, request_id, job, ready, load):
         try:
@@ -491,6 +552,9 @@ class WorkerStore:
         for request_id, job in loads.items():
             self.loads[request_id] = self.executor.submit(self._transfer, request_id, job, ready, True)
         for request_id, job in saves.items():
+            end, mode = self.replay_modes.pop(request_id, (0, None))
+            if job.snapshot_end:
+                job = job.for_replay_mode(mode if end == job.snapshot_end else None)
             future = self.executor.submit(self._transfer, request_id, job, ready, False)
             self.saves[request_id] = (future, job.wait_for_pd)
 
