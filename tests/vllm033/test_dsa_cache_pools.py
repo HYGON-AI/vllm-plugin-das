@@ -267,6 +267,136 @@ def test_native_scheduler_rewinds_swa_after_main_prefix_hit(asynchronous):
     assert output.num_scheduled_tokens[req.request_id] == 512 - hit_tokens + 128
 
 
+@pytest.mark.parametrize('load_failed', [True, False], ids=['failed', 'succeeded'])
+def test_async_l3_pages_publish_only_after_successful_load(load_failed):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import RequestStatus
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(8, sha256)
+    scheduler = scheduler_for(False, True, caching=True)
+    manager = scheduler.kv_cache_manager
+    scheduler.recompute_kv_load_failures = True
+    scheduler.connector = NS(
+        update_connector_output=lambda _: None,
+        get_loaded_kv_cache_group_ids=lambda _: scheduler.prefix_replay_group_ids,
+    )
+    initial_free = manager.block_pool.get_num_free_blocks()
+
+    req = request('l3-restore', 513)
+    probe = request('same-prefix', 513)
+    req.block_hashes = hasher(req)
+    probe.block_hashes = hasher(probe)
+    scheduler.requests[req.request_id] = req
+
+    # The scheduler uses this allocation mode for an asynchronous L3 hit.
+    assert manager.allocate_slots(
+        req, 0, num_external_computed_tokens=512, delay_cache_blocks=True,
+    ) is not None
+    req.num_computed_tokens = 512
+    req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert manager.block_pool.get_num_free_blocks() < initial_free
+    assert not scheduler._handle_blocked_waiting_request(req)
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+    # Model the aggregate acknowledgment when any worker's L3 read failed.
+    output = KVConnectorOutput(
+        finished_recving={req.request_id},
+        failed_recving={req.request_id} if load_failed else set(),
+    )
+    assert not scheduler._handle_failed_recving(output.failed_recving)
+    scheduler._update_from_kv_xfer_finished(output)
+    assert scheduler._handle_blocked_waiting_request(req)
+    if load_failed:
+        assert req.num_computed_tokens == 0
+        assert manager.block_pool.get_num_free_blocks() == initial_free
+        assert manager.get_computed_blocks(probe)[1] == 0
+    else:
+        assert req.num_computed_tokens == 512
+        assert manager.get_computed_blocks(probe)[1] == 512
+
+
+@pytest.mark.parametrize('prompt_len', [512, 513], ids=['same-prompt', 'one-new-token'])
+@pytest.mark.parametrize('local_tokens', [0, 448], ids=['cold-gpu', 'mixed-local-and-l3'])
+def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local_tokens, prompt_len):
+    from hcu_vllm_das.dsv41.mooncake_l3 import PrefixLayout, SchedulerStore
+    from hcu_vllm_das.mooncake_layer_split import HcuLayerSplitMooncakeConnector
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import RequestStatus
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(8, sha256)
+    scheduler = scheduler_for(False, True, caching=True)
+    manager = scheduler.kv_cache_manager
+    plan = scheduler.kv_cache_config
+    layout = PrefixLayout.from_cache_config('bounded-replay', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    l3 = SchedulerStore(layout, 8, store)
+    (swa_group,) = scheduler.prefix_replay_group_ids
+    assert swa_group not in plan.prefix_cacheable_group_ids
+
+    seed = request('store-seed', 512)
+    seed.block_hashes = hasher(seed)
+    assert manager.allocate_slots(seed, 512) is not None
+    seed.num_computed_tokens = 512
+    record_prefill(l3, seed.request_id, 512)
+    assert l3.save_finished(seed, manager.get_blocks(seed.request_id).get_block_ids(), False)
+    pages = l3.saves[seed.request_id].for_replay_mode('full').pages
+    store.objects = {page.key: [] for page in pages}
+    manager.free(seed)
+    assert manager.reset_prefix_cache()
+    if local_tokens:
+        local = request('local-seed', local_tokens)
+        local.block_hashes = hasher(local)
+        assert manager.allocate_slots(local, local_tokens) is not None
+        manager.free(local)
+
+    req = request('restore', prompt_len)
+    req.block_hashes = hasher(req)
+    assert manager.get_computed_blocks(req)[1] == local_tokens
+    # Even a short L3 extension must restore SWA pages before the local
+    # boundary, since bounded replay does not cache those pages on the GPU.
+    missing = next(page for page in pages if page.component.group_id == swa_group)
+    del store.objects[missing.key]
+    assert missing.index * missing.component.block_size == 384
+    assert l3.lookup(req, local_tokens) == (0, False)
+    store.objects[missing.key] = []
+
+    connector = HcuLayerSplitMooncakeConnector.__new__(HcuLayerSplitMooncakeConnector)
+    connector._l3_layout = layout
+    connector.get_num_new_matched_tokens = l3.lookup
+    connector.update_state_after_alloc = l3.load_after_alloc
+    connector.build_connector_meta = l3.record_scheduled_forward
+    connector.update_connector_output = l3.update_load_results
+    connector.on_new_request = lambda _: None
+    scheduler.connector = connector
+    scheduler.add_request(req)
+    output = scheduler.schedule()
+    assert layout.has_compressor_state
+    if prompt_len == 512:
+        # The stored prompt cannot be resumed at 511 without CR2's open row.
+        assert not l3.loads
+        (scheduled,) = output.scheduled_new_reqs
+        assert scheduled.num_computed_tokens == (320 if local_tokens else 0)
+        assert output.num_scheduled_tokens[req.request_id] == 512 - scheduled.num_computed_tokens
+        return
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req.num_computed_tokens == prompt_len - 1
+    job = l3.loads[req.request_id]
+    assert {page.index for page in job.pages if page.component.group_id == swa_group} == {12, 13, 14, 15}
+    assert all(job.block_ids[swa_group][index] > 0 for index in (12, 13, 14, 15))
+    scheduler._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={req.request_id}))
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[req.request_id] == 1
+    assert req.replay_start == 0
+    assert l3.last_forward[req.request_id] == (512, 513)
+
+
 def test_prefix_cache_hit_uses_each_pool_and_reset():
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.utils.hashing import sha256

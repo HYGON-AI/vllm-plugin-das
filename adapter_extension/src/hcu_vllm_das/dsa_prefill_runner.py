@@ -13,6 +13,8 @@ from .dsa_prefill_pages import (
     prefill_pages_scope,
 )
 
+_UNKNOWN_REPLAY = object()
+
 
 def _matches(config):
     from .dsa_cache_layer_split import split_config
@@ -56,17 +58,14 @@ def _upload(ids, device):
         device, non_blocking=True)
 
 
-def _send_only_mooncake(config, metadata):
+def _is_mooncake_producer(config):
     transfer = getattr(config, 'kv_transfer_config', None)
     if (transfer is None or transfer.kv_role != 'kv_producer'
             or transfer.kv_connector_module_path != 'hcu_vllm_das.mooncake_layer_split'):
         return False
-    from .mooncake_layer_split import CONNECTOR, core
+    from .mooncake_layer_split import CONNECTOR
 
-    # Outbound Mooncake work does not change this batch's local block tables.
-    return (transfer.kv_connector == CONNECTOR
-            and type(metadata) is core.MooncakeConnectorMetadata
-            and not metadata.reqs_to_recv)
+    return transfer.kv_connector == CONNECTOR
 
 
 def _add_swa_pages(pages, groups, batch, model_state, device, *, send_only_mooncake=False):
@@ -136,7 +135,9 @@ class LayerSplitPrefillRunnerMixin:
         pages = None
         # Core passes dummy_run as a keyword. Positional optional arguments
         # are conservatively left to the normal transport path.
-        if (not args and not kwargs.get('dummy_run', False) and not kwargs.get('is_profile', False)
+        real_forward = (not args and not kwargs.get('dummy_run', False)
+                        and not kwargs.get('is_profile', False))
+        if (real_forward
                 and self.kv_cache_config is not None and self.pcp_manager is not None
                 and self.block_tables is not None
                 and not self.block_tables.redirect_writes_to_null_block):
@@ -147,11 +148,10 @@ class LayerSplitPrefillRunnerMixin:
             main_groups = tuple(group for group in groups if group.sliding_window is None)
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
             metadata = getattr(scheduler_output, 'kv_connector_metadata', None)
-            send_only_mooncake = metadata is not None and _send_only_mooncake(
-                self.vllm_config, metadata)
+            send_only_mooncake = metadata is not None and _is_mooncake_producer(self.vllm_config)
             plan = (fresh_prefill_page_ids(scheduler_output, main_groups,
                                            send_only_mooncake=send_only_mooncake)
-                    if groups else None)
+                    if groups and (metadata is None or send_only_mooncake) else None)
             if plan is not None:
                 by_prefix, receive_slots = {}, {}
                 for group in main_groups:
@@ -176,7 +176,22 @@ class LayerSplitPrefillRunnerMixin:
         # main/index reads use the full plan; SWA uses its narrower read extent.
         # The scope never reaches sample_tokens()/dSpark draft execution.
         with prefill_pages_scope(pages):
-            return super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+            result = super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+        if real_forward:
+            connector = getattr(getattr(self, 'kv_connector', None), 'kv_connector', None)
+            record = getattr(connector, 'record_l3_forward', None)
+            if record is not None:
+                state = self.execute_model_state
+                mode = None
+                if state is not None and state.attn_metadata is not None:
+                    # Core uses None for a model that explicitly disables
+                    # replay. A missing attribute cannot confirm the mode.
+                    replay = getattr(self.model_state, 'decoder_replay_layers', _UNKNOWN_REPLAY)
+                    batch = None if replay is None else getattr(replay, 'replay_batch', _UNKNOWN_REPLAY)
+                    if batch is not _UNKNOWN_REPLAY:
+                        mode = 'full' if batch is None else 'trimmed'
+                record(scheduler_output, mode)
+        return result
 
 
 @cache

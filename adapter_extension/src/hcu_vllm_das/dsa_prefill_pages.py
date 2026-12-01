@@ -14,13 +14,29 @@ class PageGroup:
     sliding_window: int | None = None
 
 
+def _has_pending_kv_transfer(output, *, send_only_mooncake):
+    metadata = getattr(output, 'kv_connector_metadata', None)
+    if metadata is None:
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorMetadata,
+    )
+
+    # Empty sends only register events. The Layer Split producer can also
+    # publish completed requests while planning fresh pages for this batch.
+    return (type(metadata) is not MooncakeConnectorMetadata
+            or bool(metadata.reqs_to_recv or metadata.reqs_not_processed
+                    or getattr(metadata, 'hcu_l3_loads', None))
+            or (not send_only_mooncake
+                and any(blocks for _, blocks in metadata.reqs_to_send.values())))
+
+
 def _fresh_prefill_requests(output, *, send_only_mooncake=False):
     scheduled = output.num_scheduled_tokens
     if (not scheduled or output.scheduled_cached_reqs.req_ids
             or output.scheduled_spec_decode_tokens or output.scheduled_encoder_inputs
             or getattr(output, 'has_sync_kv_loads', False)
-            or (getattr(output, 'kv_connector_metadata', None) is not None
-                and not send_only_mooncake)
+            or _has_pending_kv_transfer(output, send_only_mooncake=send_only_mooncake)
             or len(output.scheduled_new_reqs) != len(scheduled)):
         return None
     requests = {req.req_id: req for req in output.scheduled_new_reqs}
