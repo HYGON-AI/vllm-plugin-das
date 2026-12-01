@@ -136,6 +136,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
         self._hcu_small_head_counts = (8, 16)
+        self._hcu_fp8_grouped_batch = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
         if self._hcu_ops is not None and torch.cuda.is_available():
@@ -151,6 +152,12 @@ class FlashSparseImpl(CoreSinkImpl):
                     parallel.tensor_parallel_size, arch,
                     getattr(properties, "multi_processor_count", None))
             if qualified_worker:
+                self._hcu_fp8_grouped_batch = (
+                    arch == "gfx936" and parallel.tensor_parallel_size == 4
+                    and properties.multi_processor_count == 80
+                    and self.num_heads == 16 and self.kv_cache_dtype == "fp8_ds_mla"
+                    and get_current_vllm_config().attention_config.hisparse_config is not None
+                )
                 self._hcu_small_head_counts = (
                     (4, 8) if arch == "gfx936" and parallel.tensor_parallel_size == 8
                     else (8, 16))
@@ -181,7 +188,6 @@ class FlashSparseImpl(CoreSinkImpl):
         from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
         if isinstance(self.index_group, HiSparseMLAIndexGroup):
-            self._hcu_small_head_device = None
             from .fullgraph_runner import _uses_hisparse_graph
 
             if (self._hcu_fp8_ds_mla_writer and self.kv_cache_dtype == "fp8_ds_mla"
@@ -189,7 +195,10 @@ class FlashSparseImpl(CoreSinkImpl):
                 # This path uses the Core-resident slots wired before capture.
                 # The eager reader hook performs synchronous CPU validation.
                 self._hcu_use_resident_hisparse = True
+                if not self._hcu_fp8_grouped_batch:
+                    self._hcu_small_head_device = None
                 return
+            self._hcu_small_head_device = None
             self._hcu_query_concat_device = None
             install_hisparse_prewrite_hook(
                 self, self.index_group.cache(self.index_group_index)
@@ -509,6 +518,12 @@ class FlashSparseImpl(CoreSinkImpl):
             result = out
         return result[:, :heads], lse[:, :heads]
 
+    def _qualified_sparse_fp8_query_batch(self, q):
+        return (q.ndim == 4 and q.shape[1] > 0 and (
+            q.shape[0] == 1 or (getattr(self, "_hcu_fp8_grouped_batch", False)
+                                and 1 < q.shape[0] <= 4 and q.shape[1] <= 6)
+        ))
+
     def _use_window_fp8_prefix(self, q, cache, indices):
         # Both window and compressed attention inherit this implementation.
         # Classify the live producer: DFly may replace its shared buffer after
@@ -523,7 +538,7 @@ class FlashSparseImpl(CoreSinkImpl):
         source = owner.topk_indices_buffer
         return (
             q.device == self._hcu_window_device
-            and q.ndim == 4 and q.shape[0] == 1
+            and self._qualified_sparse_fp8_query_batch(q)
             and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
@@ -533,7 +548,7 @@ class FlashSparseImpl(CoreSinkImpl):
             and source.ndim == 2 and source.shape[-1] == 2048
             and source.dtype == torch.int32 and source.device == q.device
             and indices.ndim == 3
-            and indices.shape == (1, q.shape[1], 2048)
+            and indices.shape == (*q.shape[:2], 2048)
             and indices.dtype == torch.int32 and indices.device == q.device
             and indices.stride(-1) == 1
         )
@@ -545,14 +560,21 @@ class FlashSparseImpl(CoreSinkImpl):
         return (
             self._hcu_small_head_device is not None
             and q.device == self._hcu_small_head_device
-            and q.ndim == 4 and q.shape[0] == 1 and q.shape[1] > 0
+            and self._qualified_sparse_fp8_query_batch(q)
             and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64
             and cache.device == q.device and cache.dtype == torch.uint8
             and cache.ndim == 3 and cache.shape[1:] == (64, 656)
-            and cache.is_contiguous()
+            and (cache.is_contiguous() or (
+                getattr(self, "_hcu_fp8_grouped_batch", False)
+                and cache.shape[0] > 0
+                and cache.stride(0) >= 64 * 656
+                and cache.stride(0) % (64 * 656) == 0
+                and cache.stride(1) == 656 and cache.stride(2) == 1
+                and cache.storage_offset() % 16 == 0
+            ))
             and indices.ndim == 3
             and indices.shape[:2] == q.shape[:2]
             and indices.shape[-1] in (512, 2048)

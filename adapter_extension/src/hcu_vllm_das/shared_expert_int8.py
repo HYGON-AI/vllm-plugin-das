@@ -25,10 +25,17 @@ def bind_shared_expert(config, moe):
         return
     _LOG.warning_once('HCU DSV4.1 shared expert INT8 fusion requested')
     parallel = config.parallel_config
+    pcp = parallel.prefill_context_parallel_size
     if (parallel.tensor_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
+            or pcp not in (1, 4)
             or parallel.decode_context_parallel_size != 1
             or not torch.cuda.is_available()):
+        _LOG.warning_once('Shared expert INT8 fusion skipped for parallel or device configuration')
+        return
+    if pcp == 4 and (parallel.data_parallel_size != 1
+                     or not config.model_config.enforce_eager
+                     or not parallel.enable_expert_parallel
+                     or parallel.all2all_backend != 'deepep_high_throughput'):
         _LOG.warning_once('Shared expert INT8 fusion skipped for parallel or device configuration')
         return
     arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), 'gcnArchName', '')

@@ -4,13 +4,15 @@ Execute the production functions with controlled backend collaborators. GPU
 arithmetic and capture remain covered by the separate HCU kernel tests.
 """
 import ast
+from collections import defaultdict
+from functools import partial
 from pathlib import Path
-from types import MethodType, ModuleType, SimpleNamespace as NS
+from types import MethodType, ModuleType
+from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
 import torch
-
 from hcu_vllm_das.adapter_api import optional_adapter_module
 
 SOURCE = Path(__file__).resolve().parents[2] / 'adapter_extension/src/hcu_vllm_das'
@@ -79,12 +81,20 @@ def routing(monkeypatch):
     pages = Mock(return_value=None)
     module(monkeypatch, 'hcu_vllm_das.dsa_prefill_pages', active_prefill_pages=pages)
     warning = Mock()
+    # The packaged projection provider is a separate opt-in. Keep it off here
+    # and select it explicitly in the case that covers the exclusion.
+    packaged = NS(requested=False, projection=Mock(return_value=None))
     code = functions('w4a8_projections.py',
                      ['_project_checkpoint_wo_a', '_project_wo_a', 'bind_wo_a'],
                      _is_dynamic_channel_int8=lambda scheme: scheme == 'int8',
                      optional_adapter_module=optional_adapter_module,
-                     logger=NS(info_once=Mock(), warning_once=warning))
-    return NS(code=code, pages=pages, supported=supported, kernel=kernel, warning=warning)
+                     install_sglang_triton_scaled_mm=Mock(return_value=False),
+                     _hip_requested=lambda: packaged.requested,
+                     _try_packaged_wo_a=packaged.projection,
+                     _STATS=defaultdict(int), ops=Mock(), partial=partial,
+                     logger=NS(info=Mock(), info_once=Mock(), warning_once=warning))
+    return NS(code=code, pages=pages, supported=supported, kernel=kernel,
+              warning=warning, packaged=packaged)
 
 
 def test_checkpoint_weights_use_live_transpose_view(routing):
@@ -170,7 +180,7 @@ def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, ro
     monkeypatch.setattr(routing.kernel, 'grouped_int8_wo_a', grouped)
     loader = object()
 
-    def upstream_bind(owner, config):
+    def upstream_bind(owner, config, *, try_projection=None):
         if upstream_binds:
             owner.wo_a.quant_method = loader
             owner._o_proj = Mock()
@@ -192,7 +202,8 @@ def test_binding_preserves_loader_and_rebinding_is_not_recursive(monkeypatch, ro
         else:
             assert owner._o_proj.__func__ is routing.code._project_wo_a
     assert binder.call_count == 2
-    assert all(call.args == (owner, config) for call in binder.call_args_list)
+    assert all(call.args == (owner, config) and call.kwargs == {'try_projection': None}
+               for call in binder.call_args_list)
 
 
 @pytest.mark.parametrize('upstream_binds', [True, False])
@@ -211,7 +222,7 @@ def test_missing_paired_kernel_retains_the_existing_int8_projection(
     monkeypatch.setitem(sys.modules, 'hcu_adapter.kernels.grouped_int8_wo_a_triton', None)
     loader = object()
 
-    def upstream_bind(owner, config):
+    def upstream_bind(owner, config, *, try_projection=None):
         if upstream_binds:
             owner.wo_a.quant_method = loader
             owner._o_proj = Mock()

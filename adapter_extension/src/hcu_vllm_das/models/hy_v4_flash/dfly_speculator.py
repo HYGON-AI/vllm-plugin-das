@@ -532,7 +532,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
         if self.draft_logits is None:
-            return self.model.compute_logits(hidden).argmax(dim=-1)
+            return self.model.greedy_draft_tokens(hidden)
         batch = hidden.shape[0]
         # Draws are keyed by the position before the predicted token.
         pos = self.anchors[:batch] + step

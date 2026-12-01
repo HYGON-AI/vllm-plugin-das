@@ -46,7 +46,6 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
-from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader import weight_utils
@@ -383,8 +382,10 @@ class HYV4DFlyDecoderLayer(HYV4DecoderLayer):
         self.mlp = HYV4DFlyFeedForward(config.hidden_size, config.intermediate_size,
                                      config.hidden_act, quant_config, prefix=f"{prefix}.mlp")
         self.block_type = "feedforward"
-        self.hc_attn_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
-        self.hc_mlp_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
+        from .flash_ihc_backend import make_flash_hc_layer
+
+        self.hc_attn_layer = make_flash_hc_layer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
+        self.hc_mlp_layer = make_flash_hc_layer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
 
 
 # The pinned Core HYV4 backbone is not compile-decorated. Own this
@@ -611,6 +612,24 @@ class HYV4DFlyForCausalLM(nn.Module):
                 "DFly requires the target LM head before computing logits"
             )
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def greedy_draft_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self.lm_head
+        processor = self.logits_processor
+        reduce_top_tokens = getattr(processor, "get_top_tokens", None)
+        if (
+            callable(reduce_top_tokens)
+            and is_hcu_platform()
+            and hidden_states.dtype == torch.bfloat16
+            and 8 <= hidden_states.shape[0] <= 16
+            and head is not None and head.tp_size == 4
+            and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size
+            and head.num_embeddings == 4 * head.num_embeddings_per_partition
+            and processor.use_all_gather and processor.scale == 1.0
+            and processor.soft_cap is None and not processor.logits_as_input
+        ):
+            return reduce_top_tokens(head, hidden_states)
+        return self.compute_logits(hidden_states).argmax(dim=-1)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.mla_attn.layer_name for layer in self.model.layers]

@@ -183,7 +183,20 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                 if getattr(parallel, name) != 1:
                     raise ValueError(f"HCU v0.33 DFly requires {name}=1")
         if family == "hy_v4_flash" and target.supports_multimodal_inputs:
-            raise NotImplementedError("First qualify HCU DFly with image/video limits set to zero")
+            mm = target.multimodal_config
+            if (parallel.tensor_parallel_size != 4
+                    or target.enforce_eager
+                    or self.enforce_eager is True
+                    or target.architectures != ["HYV4FlashVLForConditionalGeneration"]
+                    or target.quantization != "compressed-tensors"
+                    or mm is None or mm.language_model_only
+                    or mm.get_limit_per_prompt("image") != 1
+                    or mm.get_limit_per_prompt("video") != 0
+                    or self.num_speculative_tokens != 5):
+                raise NotImplementedError(
+                    "HYV4 Flash multimodal DFly requires TP4, single-image "
+                    "W4A8 and a non-eager DFly5 draft"
+                )
         # None inherits the target policy; an explicitly eager draft is still
         # useful with target graphs. Never force target graphs off for DFly.
         draft_eager = (target.enforce_eager if self.enforce_eager is None
