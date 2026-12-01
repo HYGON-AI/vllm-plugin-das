@@ -61,6 +61,7 @@ class PageComponent:
     window_tokens: int = 0
     replicated: bool = False
     bounded_replay: bool = False
+    replay_write_window: int = 0
 
     def first_page(self, start: int, stop: int) -> int:
         if self.window_tokens:
@@ -79,12 +80,15 @@ class StorePage:
 class PrefixLayout:
     @classmethod
     def from_cache_config(cls, namespace, kv_cache_config, source_ids, pcp_size):
+        from vllm.model_executor.models.utils import extract_layer_index
         from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 
         from ..dsa_cache_layout import _owner, _specs
 
         layers_by_owner = defaultdict(list)
+        replay_write_windows = {}
         layout_identity = {}
+        replay_cut = source_ids[-1]
         for group_id in kv_cache_config.transfer_group_ids:
             group = kv_cache_config.kv_cache_groups[group_id]
             if not (group.kv_cache_spec.prefix_cacheable or group.kv_cache_spec.prefix_replay_tokens):
@@ -99,13 +103,21 @@ class PrefixLayout:
                         or (spec.is_draft and not replicated)
                         or spec.block_size != group.kv_cache_spec.block_size):
                     raise ValueError(f'Unsupported Mooncake L3 prefix component: {name}')
-                window = window - 1 + spec.extra_retained_tokens if window else 0
-                layers_by_owner[group_id, spec.block_size, rank, window, replicated, bounded_replay].append(name)
+                retained = window - 1 + spec.extra_retained_tokens if window else 0
+                key = (group_id, spec.block_size, rank, retained, replicated, bounded_replay)
+                layers_by_owner[key].append(name)
+                # The cut layer writes every row. Later target layers may only
+                # write the last window, even when ROCm keeps prefix_cacheable.
+                if window and not spec.is_draft and extract_layer_index(name) > replay_cut:
+                    replay_write_windows[key] = window
                 layout_identity[name] = [type(spec).__name__, asdict(spec)]
-        components = [
-            PageComponent(group, size, rank, tuple(sorted(layers)), window, replicated, bounded_replay)
-            for (group, size, rank, window, replicated, bounded_replay), layers in layers_by_owner.items()
-        ]
+        components = []
+        for key, layers in layers_by_owner.items():
+            group, size, rank, retained, replicated, bounded_replay = key
+            components.append(PageComponent(
+                group, size, rank, tuple(sorted(layers)), retained, replicated, bounded_replay,
+                replay_write_window=replay_write_windows.get(key, 0),
+            ))
         return cls(namespace, pcp_size, components, layout_identity)
 
     def __init__(self, namespace, pcp_size, components, layout_identity):
@@ -132,7 +144,8 @@ class PrefixLayout:
             for c in self.components
         ]]
         digest = hashlib.sha256(json.dumps(schema, sort_keys=True, default=str).encode()).hexdigest()
-        self.key_prefix = f'hcu-dsv41-l3-v1:{digest}'
+        # v1 could publish unwritten rows in target SWA pages.
+        self.key_prefix = f'hcu-dsv41-l3-v2:{digest}'
 
     def pages(self, block_hashes: list[bytes], hash_block_size: int,
               start: int, stop: int, *, lookup: bool = False) -> list[StorePage]:
@@ -308,11 +321,19 @@ class SchedulerStore:
         stop -= stop % self.layout.alignment
         if stop <= 0:
             return False
-        pages = self.layout.pages(request.block_hashes, self.hash_block_size, 0, stop)
-        # Sliding-window pools intentionally release older blocks. Persist the
-        # live tail and every complete full-attention page still available.
-        pages = [page for page in pages if page.index < len(block_ids[page.component.group_id])
-                 and block_ids[page.component.group_id][page.index] != 0]
+        pages = []
+        for page in self.layout.pages(request.block_hashes, self.hash_block_size, 0, stop):
+            component = page.component
+            ids = block_ids[component.group_id]
+            if page.index >= len(ids) or ids[page.index] == 0:
+                continue
+            # Replay trims relative to the actual processed end, which can be
+            # past the aligned save boundary. Store keys are page-granular, so
+            # even a partly written page must be omitted.
+            window = component.replay_write_window
+            if window and page.index * component.block_size < computed - window:
+                continue
+            pages.append(page)
         if not pages:
             return False
         self.saves[request.request_id] = TransferJob(pages, block_ids, wait_for_pd)

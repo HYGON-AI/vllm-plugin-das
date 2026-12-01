@@ -374,6 +374,59 @@ def test_l3_layout_includes_bounded_replay_swa_and_excludes_compressor_state():
     assert all(component.window_tokens == 63 for component in swa)
 
 
+@pytest.mark.parametrize('bounded_replay', [False, True])
+@pytest.mark.parametrize(('writer_length', 'expected_hit'), [(512, 512), (514, 0)])
+def test_l3_only_publishes_written_late_swa_pages(bounded_replay, writer_length, expected_hit):
+    from hcu_vllm_das.dsv41.mooncake_l3 import SchedulerStore
+    from test_dsv41_mooncake_l3 import MemoryStore
+
+    cfg, gs = config(), groups()
+    cfg.cache_config.swa_bounded_replay = True
+    early = 'model.layers.20.attn.swa_cache'
+    late = 'model.layers.21.attn.swa_cache'
+    spec = SlidingWindowMLASpec(block_size=32, num_kv_heads=1, head_size=32,
+                                dtype=torch.uint8, sliding_window=128,
+                                bounded_replay=bounded_replay)
+    gs.append(KVCacheGroupSpec([early, late], spec))
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, gs, 32)
+    layout = m.PrefixLayout.from_cache_config('weights-v1', plan, (2, 8, 14, 20), 8)
+    store = MemoryStore()
+    scheduler = SchedulerStore(layout, 32, store)
+    hashes = [bytes([i]) for i in range(1, 17)]
+    writer = NS(request_id='writer', block_hashes=hashes,
+                num_prompt_tokens=writer_length, num_computed_tokens=writer_length)
+    reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                skip_reading_prefix_cache=False)
+    # Allocate all pages, but leave the dropped rows of the late layer unwritten.
+    block_ids = (list(range(1, 9)), list(range(1, 18)))
+    source = ctypes.create_string_buffer(18 * 32)
+    written_start = writer_length - 128
+    ctypes.memset(ctypes.addressof(source) + 32 + written_start, 1, 128)
+    destination = ctypes.create_string_buffer(18 * 32)
+
+    assert scheduler.save_finished(writer, block_ids, wait_for_pd=False)
+    job = scheduler.saves[writer.request_id]
+    late_pages = [page for page in job.pages if late in page.component.layer_names]
+    assert any(page.index == 12 and early in page.component.layer_names for page in job.pages)
+    store.objects = {page.key: [] for page in job.pages if page not in late_pages}
+    late_rank = late_pages[0].component.owner_rank
+
+    def bind(buffer):
+        region = NS(layer_name=late, base_addr=ctypes.addressof(buffer), block_len=32, kv_block_len=32)
+        return m.OwnerBuffers(late_rank, [region], {late: 18})
+
+    assert bind(source).save(store, late_pages, block_ids, None)
+    assert scheduler.lookup(reader, 0) == (expected_hit, bool(expected_hit))
+    if expected_hit:
+        scheduler.load_after_alloc(reader, NS(get_block_ids=lambda: block_ids), expected_hit)
+        load = scheduler.loads[reader.request_id]
+        assert bind(destination).load(store, [page for page in load.pages
+                                             if late in page.component.layer_names], load.block_ids)
+        assert destination[32 + 384:32 + 512] == bytes([1]) * 128
+    else:
+        assert [page.index for page in late_pages] == [13, 14, 15]
+
+
 def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
     cfg = config()
     cfg.model_config.use_mla = True
