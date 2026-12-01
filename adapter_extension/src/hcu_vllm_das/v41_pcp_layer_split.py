@@ -93,12 +93,13 @@ class LayerSplitAttentionMixin:
         context = get_forward_context()
         prefix = self.swa_cache_layer.prefix
         pages = active_prefill_pages()
-        if (pages is not None and pages.has_cached_prefix and pages.complete_prompts
+        if (pages is not None and pages.complete_prompts
                 and pages.replay_layers is not None and prefix == pages.replay_layers.first_swa_prefix
                 and pages.replay_layers.replay_batch is not None and self.use_pcp
                 and pages.can_fill_swa(prefix, context.attn_metadata)):
             # Core gathers every scheduled KV row before inserting it. At the
-            # cut the full pass also covers the replay rows' in-suffix halo.
+            # cut the full pass also covers the replay rows' in-suffix halo,
+            # including prompts with no cached prefix.
             result = super().forward_kv(positions, hidden_states)
             pages.mirrored_cut = (prefix, pages.replay_layers.replay_batch)
             return result

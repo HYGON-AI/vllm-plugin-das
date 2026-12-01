@@ -185,8 +185,8 @@ def test_scope_cleans_up_after_a_failed_forward_and_supports_nested_calls():
     (True, [2, 8, 14, 20, 24, 28, 32, 36]), (False, [2, 8, 14, 20]),
 ])
 def test_dsv41_reindex_layers_must_rebroadcast_only_if_they_clobber_main(alias_index, expected):
-    groups = {main(i): 2 for i in SOURCES}
-    groups.update({index(i): 2 if alias_index else 3 for i in SOURCES})
+    groups = {main(i): (2, False) for i in SOURCES}
+    groups.update({index(i): (2, not alias_index) for i in SOURCES})
     plan = PrefillPages({}, groups)
     transfers = []
     for layer in range(2, 40):
@@ -213,8 +213,8 @@ def test_planned_transfer_reuses_receiver_until_indexer_overwrites_or_source_rew
     reverse = receivers[:24].view(6, 4)
     device_ids = torch.tensor([1, 4], dtype=torch.int64)
     plan_owner = PrefillPages({source: device_ids, indexer: device_ids, swa: device_ids},
-                              {source: 2, indexer: 2})
-    plan_receiver = PrefillPages(dict(plan_owner.by_prefix), dict(plan_owner.group_by_prefix))
+                              {source: (2, False), indexer: (2, False)})
+    plan_receiver = PrefillPages(dict(plan_owner.by_prefix), dict(plan_owner.receive_slot_by_prefix))
     state = NS(rank_in_group=0, packets=[], cursor=0)
 
     def broadcast(wire, src):
@@ -312,6 +312,63 @@ def test_runner_scopes_plan_to_real_prefill_and_preserves_worker_arguments(monke
     assert value.execute_model(output(request()), marker).received == {}
 
 
+@pytest.mark.parametrize('mode,eligible', [
+    ('empty', True), ('send', True), ('receive', False), ('sync_load', False),
+    ('l3_load', False), ('unfinished', False), ('consumer', False),
+    ('different_connector', False), ('unknown_metadata', False),
+])
+def test_mooncake_producer_preserves_swa_and_separate_main_receive_slot(monkeypatch, mode, eligible):
+    import torch
+    from hcu_vllm_das import dsa_prefill_runner as runner
+    from hcu_vllm_das import mooncake_layer_split as mooncake
+
+    main_kv, index_k = main(2), index(2)
+    swa = main(2) + '.swa_cache'
+    groups = (PageGroup(2, 64, 16, (main_kv, index_k)), PageGroup(2, 64, 16, (swa,), 128))
+    monkeypatch.setattr(runner, '_page_groups', lambda *args: groups)
+
+    class Core:
+        device = torch.device('cpu')
+        pcp_manager = object()
+        kv_cache_config = object()
+        block_tables = NS(block_sizes=[32, 32, 64], redirect_writes_to_null_block=False)
+        model_state = NS(decoder_replay_layers=None)
+
+        def execute_model(self, batch, intermediate_tensors):
+            return active_prefill_pages()
+
+    metadata = mooncake.core.MooncakeConnectorMetadata()
+    if mode == 'send':
+        metadata.reqs_to_send['completed'] = ('transfer', [[1, 2]])
+    if mode == 'receive':
+        metadata.reqs_to_recv['remote']['a'] = object()
+    if mode == 'l3_load':
+        metadata.hcu_l3_loads = {'a': object()}
+    if mode == 'unfinished':
+        metadata.reqs_not_processed.add('transfer')
+    req = request()
+    req.prompt_token_ids = req.prompt_token_ids[:req.scheduled]
+    batch = output(req)
+    batch.kv_connector_metadata = object() if mode == 'unknown_metadata' else metadata
+    batch.has_sync_kv_loads = mode == 'sync_load'
+    value = runner.layer_split_prefill_runner_cls(Core)()
+    value.vllm_config = NS(kv_transfer_config=NS(
+        kv_role='kv_consumer' if mode == 'consumer' else 'kv_producer',
+        kv_connector='MooncakeConnector' if mode == 'different_connector' else mooncake.CONNECTOR,
+        kv_connector_module_path=mooncake.MODULE,
+    ))
+    plan = value.execute_model(batch)
+    if eligible:
+        assert all(plan.by_prefix[name].tolist() == [2, 8] for name in (main_kv, index_k, swa))
+        assert plan.can_fill_swa(swa, {})
+        plan.finish_transfer(main_kv)
+        plan.finish_transfer(index_k)
+        assert plan.ready(main_kv)
+    else:
+        assert plan is None
+    assert active_prefill_pages() is None
+
+
 def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
     num_pages = (length + block_size - 1) // block_size
     blocks = list(range(offset + num_pages, offset, -1))
@@ -400,7 +457,7 @@ def test_swa_plan_selects_actual_replay_context():
     state = NS(decoder_replay_layers=layers,
                vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
     main_ids = torch.tensor([8])
-    plan = PrefillPages({main(2): main_ids}, {main(2): 0})
+    plan = PrefillPages({main(2): main_ids}, {main(2): (0, False)})
     _add_swa_pages(plan, (group,), batch, state, torch.device('cpu'))
     assert plan.ids(cut, replay_meta) is plan.ids(later, {})
     assert plan.ids(cut, replay_meta).numel() == 9

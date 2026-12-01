@@ -240,11 +240,13 @@ def test_real_gloo_swa_owner_without_queries_and_reused_scratch(tmp_path):
 
 @pytest.mark.parametrize('rank', [0, 1])
 @pytest.mark.parametrize('fp4', [False, True])
-def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4):
+@pytest.mark.parametrize('planned_fresh', [False, True])
+def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4, planned_fresh):
     from vllm.forward_context import get_forward_context, override_forward_context
     from vllm.models.deepseek_v41 import attention as common
     from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers, ReplayBatch
     from hcu_vllm_das.v41_pcp_layer_split import HcuV41PcpAttention
+    from hcu_vllm_das.dsa_prefill_pages import PrefillPages, prefill_pages_scope
     from hcu_vllm_das.fp4_indexer import Fp4LayerSplitPcpAttention
 
     obj = object.__new__(Fp4LayerSplitPcpAttention if fp4 else HcuV41PcpAttention)
@@ -282,6 +284,8 @@ def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4):
         # doubled, checking the exact metadata sent to the inherited method.
         obj._fused_qnorm_rope_kv_insert(hidden, hidden, torch.arange(len(hidden)),
                                        get_forward_context().attn_metadata)
+        if planned_fresh:
+            obj._broadcast_swa_cache()
         return (hidden,)
 
     def fused(self, q, kv, positions, metadata):
@@ -293,20 +297,25 @@ def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4):
     runner = DecoderReplayLayers(128, trimmed,
         lambda hidden: obj.forward_kv(torch.arange(len(hidden)), hidden), {name}, name)
     runner.replay_batch = ReplayBatch(torch.tensor([2, 3]), inner)
+    pages = (PrefillPages({name: torch.tensor([1])}, {}, complete_prompts=True, replay_layers=runner)
+             if planned_fresh else None)
     with patch.object(runtime, '_state', (2, (2, 8, 14, 20), rank)), \
          patch.object(common, 'get_pcp_group', return_value=NS(all_gather=gather)), \
          patch.object(common.DeepseekV4Attention, '_fused_qnorm_rope_kv_insert', fused), \
          patch.object(torch.ops._C, 'fused_deepseek_v4_kv_rope_insert', insert, create=True), \
          patch('vllm.models.deepseek_v41.decoder_replay_layers.in_piecewise_cudagraph', return_value=False), \
+         patch('hcu_vllm_das.v41_pcp_layer_split.broadcast_kv_source_cache') as broadcast, \
+         prefill_pages_scope(pages), \
          override_forward_context(outer):
         hidden = torch.arange(16).reshape(4, 4).float()
         output, = runner(hidden)
         assert get_forward_context() is outer
+    broadcast.assert_not_called()
     assert gathers == [4]  # non-owner still joins the native full-batch gather
     assert len(writes) == 2
     assert original.cache_slot_mapping.tolist() == list(range(32, 40))
     assert replay.cache_slot_mapping.tolist() == [38, 39, -1, -1]
-    if rank == 0:
+    if rank == 0 or planned_fresh:
         assert writes[0].tolist() == list(range(32, 40))
         assert writes[1].tolist() == [38, 39, -1, -1]
         assert torch.all(obj.swa_cache_layer.kv_cache[1, :8] == 71)

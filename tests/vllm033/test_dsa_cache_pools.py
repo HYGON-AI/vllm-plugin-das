@@ -95,6 +95,28 @@ def test_native_views_isolate_groups_and_persistent_owners(rank):
     assert not torch.cuda.is_initialized()
 
 
+@pytest.mark.parametrize('width', [4, 8])
+def test_indexer_receive_cannot_clobber_main_with_a_shared_logical_pool(width):
+    cfg, _, plan = setup()
+    cfg.parallel_config.prefill_context_parallel_size = width
+    groups = plan.kv_cache_groups
+    offsets, pitches, costs, _ = pools.pool_geometry(cfg, groups)
+    shared_pool_ranks = set()
+    for rank in range(width):
+        for group_id, group in enumerate(groups):
+            remote = [name for name in group.layer_names if placement._owner(
+                name, (2, 8, 14, 20), width) not in (rank, None)]
+            main = [name for name in remote if not pools.indexer_receive_slot(name)]
+            index = [name for name in remote if pools.indexer_receive_slot(name)]
+            if main and index:
+                shared_pool_ranks.add(rank)
+                assert len({offsets[rank][name] for name in main}) == 1
+                assert len({offsets[rank][name] for name in index}) == 1
+                assert max(offsets[rank][name] + pitches[name] for name in main) <= offsets[rank][index[0]]
+                assert max(offsets[rank][name] + pitches[name] for name in index) <= costs[group_id]
+    assert shared_pool_ranks == set(range(width))
+
+
 def manager_for(plan, caching=False, pcp=1):
     scheduler_plan = generate_scheduler_kv_cache_config([plan])
     manager = KVCacheManager(scheduler_plan, 16384, 64, 8,

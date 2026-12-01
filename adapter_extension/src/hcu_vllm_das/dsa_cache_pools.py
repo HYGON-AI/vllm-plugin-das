@@ -81,6 +81,10 @@ def merge_swa_groups(groups):
     return result
 
 
+def indexer_receive_slot(prefix: str) -> bool:
+    return prefix.endswith('.indexer.k_cache')
+
+
 def pool_geometry(config, groups):
     selected = split_config(config)
     if selected is None:
@@ -104,17 +108,20 @@ def pool_geometry(config, groups):
             raise ValueError('Independent KV pool contains mixed precisions')
         cost = 0
         for rank in range(width):
-            cursor, remote = 0, []
+            cursor = 0
+            remote_main, remote_indexer = [], []
             for name, spec in _specs(group):
                 owner = _owner(name, ids, width, is_draft=spec.is_draft)
                 if owner is not None and owner != rank:
-                    remote.append(name)
+                    (remote_indexer if indexer_receive_slot(name) else remote_main).append(name)
                 else:
                     offsets[rank][name] = cursor
                     cursor += pitches[name]
-            for name in remote:
-                offsets[rank][name] = cursor
-            cost = max(cost, cursor + max((pitches[n] for n in remote), default=0))
+            for receive_slot in (remote_main, remote_indexer):
+                for name in receive_slot:
+                    offsets[rank][name] = cursor
+                cursor += max((pitches[name] for name in receive_slot), default=0)
+            cost = max(cost, cursor)
         costs.append((cost + alignment - 1) // alignment * alignment)
         spec = group.kv_cache_spec
         demand_bytes = spec.max_memory_usage_bytes(config)
