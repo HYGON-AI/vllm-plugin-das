@@ -14,12 +14,15 @@ def uses_pcp_channel_fp8(config):
     """Whether this resolved config profiles rank-local PCP Channel-FP8 batches."""
     cfg = config
     p = cfg.parallel_config
+    pcp_size = p.prefill_context_parallel_size
+    backend = cfg.kernel_config.moe_backend
     return (
         (p.tensor_parallel_size, p.data_parallel_size, p.pipeline_parallel_size,
-         p.prefill_context_parallel_size, p.decode_context_parallel_size) == (1, 1, 1, 8, 1)
+         p.decode_context_parallel_size) == (1, 1, 1, 1)
         and p.enable_expert_parallel
         and cfg.model_config.quantization == "hcu_dsv41_channel_fp8"
-        and cfg.kernel_config.moe_backend in ("deep_gemm_mega_moe", "deep_gemm")
+        and ((backend == "deep_gemm_mega_moe" and pcp_size in (4, 8))
+             or (backend == "deep_gemm" and pcp_size == 8))
         and _is_v41(cfg.model_config.hf_config)
     )
 

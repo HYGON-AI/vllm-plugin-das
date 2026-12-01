@@ -105,22 +105,23 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
     Each PCP method retains its full shape/topology/vendor admission checks.
     """
     parallel = getattr(moe, "moe_parallel_config", None)
-    pcp_target = (
-        getattr(moe, "pcp_size", None) == 8
-        and getattr(moe, "ep_size", None) == 8
-        and getattr(parallel, "tp_size", None) == 1
+    pcp_size = getattr(moe, "pcp_size", None)
+    ep_size = getattr(moe, "ep_size", None)
+    ht_target = (
+        getattr(parallel, "tp_size", None) == 1
         and getattr(parallel, "dp_size", None) == 1
         and getattr(parallel, "use_deepep_ht_kernels", False)
         and not getattr(parallel, "use_deepep_ll_kernels", False)
     )
     backend = getattr(moe, "moe_backend", None)
     if backend == "deep_gemm_mega_moe":
-        if not pcp_target:
-            raise ValueError("Channel-FP8 MegaMoE requires TP1/DP1/PCP8/EP8 and DeepEP HT")
-        from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod
+        if not (ht_target and pcp_size in (4, 8) and ep_size == pcp_size):
+            raise ValueError("Channel-FP8 MegaMoE requires TP1/DP1, PCP4/EP4 or PCP8/EP8, and DeepEP HT")
+        from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod, HcuDSV41PCP4MegaMoEMethod
 
-        return HcuDSV41MegaMoEMethod(weight_quant, input_quant, moe, layer_name)
-    if backend == "deep_gemm" and pcp_target:
+        method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod
+        return method(weight_quant, input_quant, moe, layer_name)
+    if backend == "deep_gemm" and ht_target and pcp_size == ep_size == 8:
         from ..moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
 
         return HcuDSV41DeepGemmMethod(weight_quant, input_quant, moe, layer_name)
