@@ -12,6 +12,8 @@ from .dsa_prefill_pages import (
     prefill_pages_scope,
 )
 
+_UNKNOWN_REPLAY = object()
+
 
 def _matches(config):
     from .dsa_cache_layer_split import split_config
@@ -163,12 +165,14 @@ class LayerSplitPrefillRunnerMixin:
             record = getattr(connector, 'record_l3_forward', None)
             if record is not None:
                 state = self.execute_model_state
-                replay = getattr(self.model_state, 'decoder_replay_layers', None)
                 mode = None
-                if state is not None and state.attn_metadata is not None and replay is not None:
-                    # Inspect Core's selected batch after it actually ran.
-                    # A long request alone does not imply that Core trimmed it.
-                    mode = 'full' if replay.replay_batch is None else 'trimmed'
+                if state is not None and state.attn_metadata is not None:
+                    # Core uses None for a model that explicitly disables
+                    # replay. A missing attribute cannot confirm the mode.
+                    replay = getattr(self.model_state, 'decoder_replay_layers', _UNKNOWN_REPLAY)
+                    batch = None if replay is None else getattr(replay, 'replay_batch', _UNKNOWN_REPLAY)
+                    if batch is not _UNKNOWN_REPLAY:
+                        mode = 'full' if batch is None else 'trimmed'
                 record(scheduler_output, mode)
         return result
 

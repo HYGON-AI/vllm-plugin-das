@@ -278,6 +278,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self.split = layer_split_enabled(vllm_config)
         self._owner_bootstrap = None
         self._owner_peers = {}
+        self._l3_store: WorkerStore | None = None
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)

@@ -77,6 +77,45 @@ def bare_scheduler():
     return scheduler
 
 
+def run_prefill_callback(connector, scheduler_output, model_state, execute_state):
+    from hcu_vllm_das.dsa_prefill_runner import layer_split_prefill_runner_cls
+
+    class CpuRunner:
+        kv_cache_config = None
+
+        def execute_model(self, output, intermediate_tensors):
+            self.execute_model_state = execute_state
+            return torch.square(intermediate_tensors)
+
+    runner = layer_split_prefill_runner_cls(CpuRunner)()
+    runner.kv_connector = NS(kv_connector=connector)
+    runner.model_state = model_state
+    assert torch.equal(runner.execute_model(scheduler_output, torch.tensor([1, 2])),
+                       torch.tensor([1, 4]))
+
+
+@pytest.mark.parametrize(('role', 'width', 'split'), [('kv_producer', 4, True), ('kv_consumer', 1, False)])
+def test_pd_without_l3_runs_the_prefill_callback(role, width, split, monkeypatch):
+    cfg = config(width)
+    cfg.model_config.use_mla = True
+    cfg.additional_config = {'hcu_layer_split': {'enabled': split}}
+    cfg.kv_transfer_config = KVTransferConfig(kv_connector=m.CONNECTOR,
+        kv_connector_module_path=m.MODULE, kv_role=role)
+    plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(cfg, hybrid_groups(), 7)
+
+    def start_native_worker(worker, config, engine_id, cache_config):
+        worker.is_kv_producer = config.kv_transfer_config.is_kv_producer
+        worker._physical_blocks_per_logical_kv_block = 1
+
+    monkeypatch.setattr(m.core.MooncakeConnectorWorker, '__init__', start_native_worker)
+    monkeypatch.setattr(m.core, 'get_mooncake_bootstrap_addr', lambda _: ('127.0.0.1', 18998))
+    monkeypatch.setattr(m, 'get_pcp_group', lambda: NS(rank_in_group=1))
+    connector = m.HcuLayerSplitMooncakeConnector(cfg, m.KVConnectorRole.WORKER, plan)
+
+    run_prefill_callback(connector, NS(), NS(decoder_replay_layers=None), NS(attn_metadata={}))
+    assert connector.connector_worker._l3_store is None
+
+
 @pytest.mark.parametrize(('producer', 'blocks', 'early'), [
     (True, [[1]], True),
     (True, [], False),
@@ -531,6 +570,55 @@ def test_l3_replay_windows_cannot_mix_aligned_snapshots(evicted_group):
         buffer = ctypes.create_string_buffer(19 * 32)
         assert bind(component, buffer).load(store, pages, job.block_ids)
         assert buffer[32 + 384:32 + 512] == bytes([1]) * 128
+
+
+@pytest.mark.parametrize(('model_state', 'execute_state', 'expected_hit'), [
+    (NS(decoder_replay_layers=None), NS(attn_metadata={}), 512),
+    (NS(), NS(attn_metadata={}), 0),
+    (NS(decoder_replay_layers=NS()), NS(attn_metadata={}), 0),
+    (NS(decoder_replay_layers=None), NS(attn_metadata=None), 0),
+    (NS(decoder_replay_layers=None), None, 0),
+], ids=['explicitly-disabled', 'unreported', 'unknown-replay-object', 'no-metadata', 'no-forward'])
+def test_l3_publishes_full_window_only_when_forward_mode_is_confirmed(
+        model_state, execute_state, expected_hit):
+    from hcu_vllm_das.dsv41.mooncake_l3 import PageComponent
+    from test_dsv41_mooncake_l3 import MemoryStore, record_prefill
+
+    components = [PageComponent(0, 64, 0, ('main',)),
+                  PageComponent(1, 32, 0, ('late',), 127,
+                                bounded_replay=True, replay_write_window=128)]
+    layout = m.PrefixLayout('full-forward', 4, components, {})
+    store = MemoryStore()
+    store.close = lambda: None
+
+    def save(store, pages, block_ids, replicate_config):
+        store.objects.update({page.key: [] for page in pages})
+        return True
+
+    scheduler = m.SchedulerStore(layout, 32, store)
+    hashes = [bytes([index]) for index in range(16)]
+    writer = NS(request_id='writer', block_hashes=hashes, num_prompt_tokens=512,
+                num_computed_tokens=512)
+    output = record_prefill(scheduler, writer.request_id, 512)
+    worker = m.WorkerStore(store, NS(save=save), None)
+    connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+    connector.connector_worker = NS(_l3_store=worker)
+    try:
+        run_prefill_callback(connector, output, model_state, execute_state)
+        assert scheduler.save_finished(writer, (list(range(1, 9)), list(range(1, 17))), False)
+        worker.submit({}, scheduler.saves, NS(synchronize=lambda: None))
+        assert worker.saves[writer.request_id][0].result(timeout=5)
+        assert len(store.objects) == (12 if expected_hit else 8)
+        reader = NS(request_id='reader', block_hashes=hashes, num_prompt_tokens=513,
+                    skip_reading_prefix_cache=False)
+        assert scheduler.lookup(reader, 0) == (expected_hit, bool(expected_hit))
+        if expected_hit:
+            assert {key for key in store.objects if ':window:' in key} == {
+                page.key for page in layout.pages(hashes, 32, 0, 512, 'full')
+                if page.component.window_tokens
+            }
+    finally:
+        worker.close()
 
 
 def test_l3_same_boundary_cannot_mix_actual_core_replay_modes(monkeypatch):

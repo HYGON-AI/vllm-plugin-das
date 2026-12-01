@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 MAX_LOOKUP_BOUNDARIES = 128
 MAX_WINDOW_PROBE_BOUNDARIES = 512
+INITIAL_MAIN_PROBE_BOUNDARIES = 3
 REPLAY_MODES = ('full', 'trimmed')
 
 
@@ -223,6 +224,25 @@ class PrefixLayout:
             scanned, batch = end, min(batch * 2, MAX_LOOKUP_BOUNDARIES)
         return stop
 
+    def _main_ceiling(self, store, block_hashes, hash_block_size, checked, stop, alignment):
+        # Once the short contiguous probe hits, sample one required main page
+        # at exponentially increasing positions. A miss limits the prefix,
+        # while a hit here still needs the normal contiguous verification.
+        component = self.main[0]
+        candidates = []
+        distance = 2 * alignment
+        while checked + distance < stop:
+            candidates.append(checked + distance)
+            distance *= 2
+        candidates.append(stop)
+        keys = [self._page_key(component, boundary // component.block_size - 1,
+                               block_hashes, hash_block_size, boundary) for boundary in candidates]
+        present = _existing_keys(store, keys)
+        if present is None:
+            return None
+        return next((boundary - alignment for boundary, key in zip(candidates, keys)
+                     if key not in present), stop)
+
     def _window_hit(self, store, block_hashes, hash_block_size, start, stop, alignment):
         # The last page of a replay component is present in every valid
         # snapshot. Probe only that key until a candidate exists. As a real
@@ -276,15 +296,24 @@ class PrefixLayout:
             hit = self._main_hit(store, block_hashes, hash_block_size, start, stop, alignment)
             return (start if hit is None else hit), None
 
-        # Handle the common completely cold prompt with a single small probe.
-        # If there's no window snapshot, don't scan the remaining main pages.
-        first = (start // alignment + 1) * alignment
-        if self._main_hit(store, block_hashes, hash_block_size, start, first, alignment) != first:
+        # Reject cold prefixes or find the end of a short shared prefix
+        # before probing window keys out to the full prompt.
+        probe_end = min(stop, (start // alignment + INITIAL_MAIN_PROBE_BOUNDARIES) * alignment)
+        checked = self._main_hit(store, block_hashes, hash_block_size, start, probe_end, alignment)
+        if checked is None or checked <= start:
             return start, None
+        if checked < probe_end:
+            stop = checked
+        elif self.main and stop > checked + alignment:
+            stop = self._main_ceiling(store, block_hashes, hash_block_size, checked, stop, alignment)
+            if stop is None:
+                return start, None
         hit, mode = self._window_hit(store, block_hashes, hash_block_size, start, stop, alignment)
         if hit <= start:
             return start, None
-        main_hit = self._main_hit(store, block_hashes, hash_block_size, first, hit, alignment)
+        if hit <= checked:
+            return hit, mode
+        main_hit = self._main_hit(store, block_hashes, hash_block_size, checked, hit, alignment)
         if main_hit is None:
             return start, None
         if main_hit == hit:

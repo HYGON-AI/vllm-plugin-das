@@ -34,13 +34,25 @@ class MemoryStore:
         return result
 
 
+def pcp4_replay_layout():
+    components = [PageComponent(0, 64, rank, (f'main{rank}',)) for rank in range(4)]
+    components += [
+        PageComponent(1, 32, rank, (f'swa{rank}',), window_tokens=127,
+                      bounded_replay=True, replay_write_window=128)
+        for rank in range(4)
+    ]
+    return PrefixLayout('w4a8', 4, components, {})
+
+
 def record_prefill(scheduler, request_id, stop, start=0):
-    scheduler.record_scheduled_forward(SimpleNamespace(
-        preempted_req_ids=set(),
-        scheduled_new_reqs=[SimpleNamespace(req_id=request_id, num_computed_tokens=start)],
+    output = SimpleNamespace(
+        preempted_req_ids=set(), finished_req_ids=set(),
+        scheduled_new_reqs=[SimpleNamespace(req_id=request_id, num_computed_tokens=start, replay_start=0)],
         scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
         num_scheduled_tokens={request_id: stop - start},
-    ))
+    )
+    scheduler.record_scheduled_forward(output)
+    return output
 
 
 class MooncakeL3Tests(unittest.TestCase):
@@ -91,13 +103,7 @@ class MooncakeL3Tests(unittest.TestCase):
         self.assertEqual(calls, [first_main])
 
     def test_long_main_only_prefix_probes_one_window_page_per_mode_and_boundary(self):
-        components = [PageComponent(0, 64, rank, (f'main{rank}',)) for rank in range(4)]
-        components += [
-            PageComponent(1, 32, rank, (f'swa{rank}',), window_tokens=127,
-                          bounded_replay=True, replay_write_window=128)
-            for rank in range(4)
-        ]
-        layout = PrefixLayout('w4a8', 4, components, {})
+        layout = pcp4_replay_layout()
 
         for boundary in (32768, 131072):
             with self.subTest(boundary=boundary):
@@ -123,8 +129,34 @@ class MooncakeL3Tests(unittest.TestCase):
                 store.batch_is_exist = probe
                 self.assertEqual(scheduler.lookup(request, 0), (0, False))
                 self.assertEqual(len(calls[0]), 4)
-                self.assertLessEqual(len(calls), 14)
-                self.assertEqual(sum(map(len, calls)), 4 + 2 * (boundary // 64))
+                self.assertLessEqual(len(calls), 16)
+                # Two window modes, plus a bounded number of main-page probes.
+                self.assertLessEqual(sum(map(len, calls)), 24 + 2 * (boundary // 64))
+
+    def test_long_prompt_probes_windows_only_up_to_the_shared_main_prefix(self):
+        layout = pcp4_replay_layout()
+        hashes = [i.to_bytes(4, 'little') for i in range(4096)]
+        for shared_blocks, max_calls, max_keys in ((1, 3, 14), (64, 12, 160)):
+            with self.subTest(shared_blocks=shared_blocks):
+                store = MemoryStore()
+                pages = layout.pages(hashes, 32, 0, 64 * shared_blocks, 'full')
+                store.objects = {page.key: [] for page in pages if not page.component.window_tokens}
+                calls = []
+
+                def probe(keys):
+                    calls.append(len(keys))
+                    return MemoryStore.batch_is_exist(store, keys)
+
+                store.batch_is_exist = probe
+                self.assertEqual(layout.longest_hit(store, hashes, 32, 0, 131072), (0, None))
+                self.assertLessEqual(len(calls), max_calls)
+                self.assertLessEqual(sum(calls), max_keys)
+
+                # A complete earlier window can still be loaded at the last
+                # common boundary, including when a sparse main probe misses.
+                store.objects.update({page.key: [] for page in pages})
+                self.assertEqual(layout.longest_hit(store, hashes, 32, 0, 131072),
+                                 (64 * shared_blocks, 'full'))
 
     def test_sliding_window_only_needs_the_live_tail_at_the_hit(self):
         window = PageComponent(1, 32, 6, ('swa',), window_tokens=95)
