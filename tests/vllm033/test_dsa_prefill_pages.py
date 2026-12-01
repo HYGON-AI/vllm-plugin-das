@@ -71,6 +71,105 @@ def test_mixed_decode_prefix_transfer_and_draft_are_not_fresh_prefills(attr, val
     assert fresh_prefill_page_ids(batch, (PageGroup(2, 64, 16, (main(2),)),)) is None
 
 
+@pytest.mark.parametrize("activity,expected", [
+    ("empty", True),
+    ("send_placeholder", True),
+    ("send_pages", False),
+    ("receive", False),
+    ("unfinished", False),
+])
+def test_mooncake_page_plan_requires_no_active_transfer(activity, expected):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorMetadata,
+    )
+
+    batch = output(request())
+    metadata = MooncakeConnectorMetadata()
+    if activity == "send_placeholder":
+        metadata.reqs_to_send["a"] = ("transfer", [])
+    elif activity == "send_pages":
+        metadata.reqs_to_send["a"] = ("transfer", [[8]])
+    elif activity == "receive":
+        metadata.reqs_to_recv["engine"]["a"] = object()
+    elif activity == "unfinished":
+        metadata.reqs_not_processed.add("transfer")
+    batch.kv_connector_metadata = metadata
+    groups = (PageGroup(2, 64, 16, (main(2),)),)
+    assert (fresh_prefill_page_ids(batch, groups) is not None) is expected
+
+
+@pytest.mark.parametrize("lengths,rotate", [
+    ([4096, 4106], True),
+    ([4096, 4106, 4116], True),
+    ([4096, 4106, 4116, 4126], True),
+    ([4096, 1023], False),
+    ([4096, 4096, 4096, 4096, 4096], False),
+])
+def test_pcp4_cached_replay_rotates_only_complete_tail_windows(lengths, rotate):
+    import numpy as np
+
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 4
+    manager.dcp_world_size = 1
+    scheduled = np.array(lengths)
+    prefilling = np.ones(len(lengths), dtype=bool)
+    plan = PrefillPages({}, {}, complete_prompts=True, has_cached_prefix=True)
+    with prefill_pages_scope(plan):
+        assert bool(manager._rotate_replay(scheduled, prefilling)) is rotate
+        chunks = [
+            list(manager._iter_rank_chunks(rank, scheduled, prefilling))
+            for rank in range(4)
+        ]
+    if rotate:
+        for req_index, length in enumerate(lengths):
+            intervals = sorted((start, start + count)
+                               for rank in chunks for req, start, count in rank
+                               if req == req_index)
+            assert intervals[0][0] == 0 and intervals[-1][1] == length
+            assert all(left[1] == right[0] for left, right in zip(intervals, intervals[1:]))
+        for rank in chunks:
+            kept = sum(max(0, start + count - max(start, lengths[req] - 128))
+                       for req, start, count in rank)
+            assert kept in (0, 128)
+
+
+@pytest.mark.parametrize("request_count,rotates", [(1, False), (4, True),
+                                                   (8, True), (9, False)])
+def test_pcp4_cold_replay_preserves_core_chunks_and_bounds_tail(request_count, rotates):
+    import numpy as np
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 4
+    manager.dcp_world_size = 1
+    lengths = np.full(request_count, 4096)
+    prefilling = np.ones(request_count, dtype=bool)
+    original = [
+        list(PCPManager._iter_rank_chunks(manager, rank, lengths, prefilling))
+        for rank in range(4)
+    ]
+    with prefill_pages_scope(PrefillPages({}, {}, complete_prompts=True)):
+        assert bool(manager._rotate_replay(lengths, prefilling)) is rotates
+        chunks = [
+            list(manager._iter_rank_chunks(rank, lengths, prefilling))
+            for rank in range(4)
+        ]
+    assert sorted(chunk for rank in chunks for chunk in rank) == sorted(
+        chunk for rank in original for chunk in rank
+    )
+    if not rotates:
+        assert chunks == original
+    else:
+        for rank in chunks:
+            kept_rows = sum(max(0, start + count - max(start, lengths[req] - 128))
+                            for req, start, count in rank)
+            assert kept_rows <= 256
+
+
 def test_scope_cleans_up_after_a_failed_forward_and_supports_nested_calls():
     plan = PrefillPages({}, {})
     with pytest.raises(RuntimeError, match='forward failed'), prefill_pages_scope(plan):
