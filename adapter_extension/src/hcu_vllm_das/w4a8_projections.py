@@ -242,12 +242,30 @@ def _project_wo_a(self, attn_out, positions):
     return self._wo_b_after_wo_a(torch.stack(out, dim=1).flatten(1))
 
 
+def _is_sglang_int8_scaled_mm_contract(input, weight, scale_a, scale_b):
+    """只允许 channel-INT8 契约进入 SGLang LightOp 内核。
+
+    `triton_scaled_mm` 是模块级函数，FP8 provider 也调同一个符号：
+    `TritonFP8ScaledMMLinearKernel.apply_scaled_mm`（scaled_mm/triton.py）在
+    `VLLM_BATCH_INVARIANT=1` + ROCm 时会被 force 到这个 Triton 实现，传进来的是 fp8
+    张量与 fp8 scale。全局重绑若不判 dtype，fp8 的位模式会被 INT8 内核算成整数，
+    错误是静默的（不崩、不报错），所以入口先做类型闸门，其余一律回落原生。
+    """
+    return (
+        getattr(input, "dtype", None) is torch.int8
+        and getattr(weight, "dtype", None) is torch.int8
+        and getattr(scale_a, "dtype", None) is torch.float32
+        and getattr(scale_b, "dtype", None) is torch.float32
+    )
+
+
 def install_sglang_triton_scaled_mm():
     """①普通 CT W8A8 INT8：把 Core 的 scaled_mm 全局换成 SGLang `quant_ops.triton_scaled_mm`。
 
     SGLang `compressed_tensors/quant_ops.py:27-37` 就是转调
     `lightop.gemm_ops.triton_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_config)`，
     所以这里做同签名重绑；默认关闭，ABI 不符直接报错而不是静默。
+    重绑是进程级的：只有 int8 权重/激活 + fp32 scale 才转发，其他 dtype（FP8）回落原生。
     """
     if os.environ.get(_SGLANG_TRITON_ENV, "0").strip().lower() not in ("1", "true", "on", "yes"):
         return False
@@ -265,7 +283,8 @@ def install_sglang_triton_scaled_mm():
     original = module.triton_scaled_mm
 
     def routed(input, weight, scale_a, scale_b, out_dtype, bias=None, *args, **kwargs):
-        if args or kwargs:
+        if args or kwargs or not _is_sglang_int8_scaled_mm_contract(
+                input, weight, scale_a, scale_b):
             return original(input, weight, scale_a, scale_b, out_dtype, bias, *args, **kwargs)
         return vendor(input, weight, scale_a, scale_b, out_dtype, bias, None)
 
