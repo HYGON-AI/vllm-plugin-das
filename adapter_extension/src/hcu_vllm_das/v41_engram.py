@@ -125,7 +125,9 @@ class HcuV41PcpEngram(native.Engram):
         # The fresh-prefill runner uses Core's common PCP extent on every
         # rank. Reuse it so the GPU need not synchronize with the host twice
         # before each layer's embedding lookup.
-        desc = get_forward_context().batch_descriptor if active_prefill_pages() is not None else None
+        pages = active_prefill_pages()
+        desc = (get_forward_context().batch_descriptor
+                if pages is not None and not pages.transport_only else None)
         if desc is None:
             counts = group.all_gather(torch.tensor([count], dtype=torch.int64, device=hash_ids.device), dim=0)
             if counts.numel() != group.world_size or bool((counts < 0).any().item()):

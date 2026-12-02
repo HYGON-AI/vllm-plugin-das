@@ -11,6 +11,7 @@ from .dsa_prefill_pages import (
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
     prefill_pages_scope,
+    prefill_requests,
 )
 
 _UNKNOWN_REPLAY = object()
@@ -68,8 +69,13 @@ def _is_mooncake_producer(config):
     return transfer.kv_connector == CONNECTOR
 
 
-def _add_swa_pages(pages, groups, batch, model_state, device, *, send_only_mooncake=False):
+def _add_swa_pages(pages, groups, batch, model_state, device, *,
+                   send_only_mooncake=False, requests=None):
     if not groups:
+        return
+    if requests is None:
+        requests = prefill_requests(batch, send_only_mooncake=send_only_mooncake)
+    if requests is None:
         return
     if model_state is None or not hasattr(model_state, 'decoder_replay_layers'):
         return
@@ -79,22 +85,19 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *, send_only_moonc
         return
     plan = fresh_swa_prefill_page_ids(
         batch, groups,
-        send_only_mooncake=send_only_mooncake,
+        requests=requests,
         replay_window=replay.window if replay is not None else None,
         keep_prompt_rows=(replay is not None and
                           model_state.vllm_config.aux_output_config.enable_return_routed_experts),
     )
     if plan is None:
         return
-    requests = batch.scheduled_new_reqs
-    cached = [req for req in requests if req.num_computed_tokens]
+    cached = [req for req in requests.values() if req.num_computed_tokens]
     if replay is not None:
         pages.replay_reads_history = any(
             batch.num_scheduled_tokens[req.req_id] <= replay.window
             or model_state.vllm_config.aux_output_config.enable_return_routed_experts
-            or (req.sampling_params is not None and (
-                req.sampling_params.prompt_logprobs is not None
-                or req.sampling_params.prompt_logprob_token_ids is not None))
+            or req.keep_prompt_rows
             for req in cached)
     pages.replay_layers = replay
     for group in groups:
@@ -149,9 +152,10 @@ class LayerSplitPrefillRunnerMixin:
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
             metadata = getattr(scheduler_output, 'kv_connector_metadata', None)
             send_only_mooncake = metadata is not None and _is_mooncake_producer(self.vllm_config)
-            plan = (fresh_prefill_page_ids(scheduler_output, main_groups,
-                                           send_only_mooncake=send_only_mooncake)
-                    if groups and (metadata is None or send_only_mooncake) else None)
+            requests = (prefill_requests(scheduler_output, send_only_mooncake=send_only_mooncake)
+                        if groups and (metadata is None or send_only_mooncake) else None)
+            plan = (fresh_prefill_page_ids(scheduler_output, main_groups, requests=requests)
+                    if requests is not None else None)
             if plan is not None:
                 by_prefix, receive_slots = {}, {}
                 for group in main_groups:
@@ -159,18 +163,19 @@ class LayerSplitPrefillRunnerMixin:
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
                         receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))
-                # A partial first chunk has fresh pages too. Preserve Core's
-                # partition and KV transport when a later step must resume it.
-                complete = all(req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id]
-                               == len(req.prompt_token_ids)
-                               for req in scheduler_output.scheduled_new_reqs)
+                # Keep existing compute and PCP replay choices for continued
+                # chunks. The new plan only supplies transport page IDs.
+                fresh = not scheduler_output.scheduled_cached_reqs.req_ids
+                complete = fresh and all(
+                    req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id] == req.prompt_len
+                    for req in requests.values())
                 pages = PrefillPages(
                     by_prefix, receive_slots, complete_prompts=complete,
-                    has_cached_prefix=any(req.num_computed_tokens > 0
-                                          for req in scheduler_output.scheduled_new_reqs))
+                    has_cached_prefix=fresh and any(req.num_computed_tokens > 0
+                                                    for req in requests.values()),
+                    transport_only=not fresh)
                 _add_swa_pages(pages, swa_groups, scheduler_output,
-                               getattr(self, 'model_state', None), self.device,
-                               send_only_mooncake=send_only_mooncake)
+                               getattr(self, 'model_state', None), self.device, requests=requests)
         # The native replay view is rebuilt from the same physical block
         # tables and retains a subset of the original queries. Its global
         # main/index reads use the full plan; SWA uses its narrower read extent.

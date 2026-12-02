@@ -11,6 +11,7 @@ from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
 from .dsa_cache_pools import IndependentKVCacheConfig
+from .dsa_prefill_pages import PrefillRequest, keeps_prompt_rows
 
 
 class PoolCollection:
@@ -143,6 +144,32 @@ class IndependentScheduler(Scheduler):
                 self._pause_state = PauseState.UNPAUSED
         self._prefill_deadline = None
         return super().schedule(throttle_prefills)
+
+    def _update_after_schedule(self, output):
+        # SchedulerOutput is pickled to the local multiprocessing workers.
+        # Capture the full allocation after scheduling and before advancing
+        # num_computed_tokens. Core's cached-request payload only has deltas.
+        cached = output.scheduled_cached_reqs
+        if (cached.req_ids and self.use_v2_model_runner
+                and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+                and self.vllm_config.kv_transfer_config is None
+                and not cached.resumed_req_ids and not any(cached.num_output_tokens)
+                and not output.scheduled_spec_decode_tokens
+                and not output.scheduled_encoder_inputs):
+            continuations = []
+            for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+                req = self.requests[rid]
+                end = start + output.num_scheduled_tokens[rid]
+                if (not 0 < start < end <= req.num_prompt_tokens or req.replay_start
+                        or req.prompt_token_ids is None or req.mm_features):
+                    break
+                block_ids = self.kv_cache_manager.get_block_ids(rid)
+                continuations.append(PrefillRequest(
+                    rid, start, req.num_prompt_tokens, tuple(tuple(ids) for ids in block_ids),
+                    keeps_prompt_rows(req.sampling_params)))
+            else:
+                output.hcu_prefill_continuations = tuple(continuations)
+        return super()._update_after_schedule(output)
 
     def _should_wait_for_prefill(self):
         if (self._pause_state != PauseState.UNPAUSED or self.running or not self.waiting
