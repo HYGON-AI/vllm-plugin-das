@@ -180,8 +180,10 @@ def _project_checkpoint_wo_a(self, attn_out, positions):
     fallback = self._wo_a_checkpoint_projection
     # Page plans are host-side state for eager LayerSplit prefills. Do not
     # trace ContextVar.get or freeze its value into a reusable decode graph.
-    if not torch.compiler.is_compiling() and active_prefill_pages() is not None:
-        return fallback(attn_out, positions)
+    if not torch.compiler.is_compiling():
+        pages = active_prefill_pages()
+        if pages is not None and not pages.transport_only:
+            return fallback(attn_out, positions)
     # Keep the explicitly selected eager provider and its preflight fallback
     # together under their checkpoint owner. Compiled decode skips this eager
     # provider, so it must also skip the owner's host-side page-plan lookup.

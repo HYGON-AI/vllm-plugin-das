@@ -130,7 +130,7 @@ def test_checkpoint_weights_use_live_transpose_view(routing):
     torch.testing.assert_close(project(owner, x, None), projection(x, weight, owner.wo_a.weight_scale))
     assert owner._wo_a_checkpoint_projection.call_count == 1
     routing.supported.return_value = True
-    routing.pages.return_value = object()
+    routing.pages.return_value = NS(transport_only=False)
     project(owner, x, None)
     assert owner._wo_a_checkpoint_projection.call_count == 2
     assert owner._wo_a_grouped_int8.call_count == 2
@@ -162,7 +162,7 @@ def test_checkpoint_decode_graph_does_not_read_eager_prefill_state(
                              backend='eager', fullgraph=True, dynamic=True)
     x = torch.randn(3, 2, 6)
     torch.testing.assert_close(compiled(x), x.flatten(1))
-    token = pages.set(object())
+    token = pages.set(NS(transport_only=False))
     try:
         y = torch.randn(7, 2, 6)
         torch.testing.assert_close(compiled(y), y.flatten(1))

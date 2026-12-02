@@ -142,7 +142,7 @@ def test_pcp_engram_stages_uneven_and_empty_ranks(monkeypatch, counts, rank, com
     hashes = [torch.arange(n * heads, dtype=torch.int32).reshape(n, heads) + 1000*r for r,n in enumerate(counts)]
     slot = max(counts)
     if common_descriptor:
-        monkeypatch.setattr(engram, "active_prefill_pages", lambda: object())
+        monkeypatch.setattr(engram, "active_prefill_pages", lambda: NS(transport_only=False))
         monkeypatch.setattr(engram, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=slot)))
     def gather(value, dim=0):
         if value.dtype == torch.int64:

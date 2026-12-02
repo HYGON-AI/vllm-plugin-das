@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host page plans and receive-slot validity for newly admitted LayerSplit prefills."""
+"""Host page plans and receive-slot validity for LayerSplit prefills."""
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -12,6 +13,21 @@ class PageGroup:
     num_blocks: int
     prefixes: tuple[str, ...]
     sliding_window: int | None = None
+
+
+@dataclass(frozen=True)
+class PrefillRequest:
+    req_id: str
+    num_computed_tokens: int
+    prompt_len: int
+    block_ids: tuple[Sequence[int], ...]
+    keep_prompt_rows: bool
+
+
+def keeps_prompt_rows(params):
+    return params is not None and (
+        params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
+    )
 
 
 def _has_pending_kv_transfer(output, *, send_only_mooncake):
@@ -31,23 +47,33 @@ def _has_pending_kv_transfer(output, *, send_only_mooncake):
                 and any(blocks for _, blocks in metadata.reqs_to_send.values())))
 
 
-def _fresh_prefill_requests(output, *, send_only_mooncake=False):
+def prefill_requests(output, *, send_only_mooncake=False):
     scheduled = output.num_scheduled_tokens
-    if (not scheduled or output.scheduled_cached_reqs.req_ids
+    cached = output.scheduled_cached_reqs.req_ids
+    continuing = getattr(output, 'hcu_prefill_continuations', ())
+    if (not scheduled or len(continuing) != len(cached)
             or output.scheduled_spec_decode_tokens or output.scheduled_encoder_inputs
             or getattr(output, 'has_sync_kv_loads', False)
             or _has_pending_kv_transfer(output, send_only_mooncake=send_only_mooncake)
-            or len(output.scheduled_new_reqs) != len(scheduled)):
+            or len(output.scheduled_new_reqs) + len(cached) != len(scheduled)):
         return None
-    requests = {req.req_id: req for req in output.scheduled_new_reqs}
+    requests = {req.req_id: req for req in continuing}
+    if requests.keys() != set(cached):
+        return None
+    for req in output.scheduled_new_reqs:
+        if (req.req_id in requests or req.replay_start or req.prompt_token_ids is None
+                or req.mm_features):
+            return None
+        requests[req.req_id] = PrefillRequest(
+            req.req_id, req.num_computed_tokens, len(req.prompt_token_ids), req.block_ids,
+            keeps_prompt_rows(req.sampling_params))
     if requests.keys() != scheduled.keys():
         return None
     for rid, count in scheduled.items():
         req = requests[rid]
         if (type(count) is not int or count <= 0 or type(req.num_computed_tokens) is not int
                 or req.num_computed_tokens < 0
-                or req.replay_start or req.prompt_token_ids is None
-                or req.mm_features or req.num_computed_tokens + count > len(req.prompt_token_ids)):
+                or req.num_computed_tokens + count > req.prompt_len):
             return None
     return requests
 
@@ -64,9 +90,10 @@ def _request_pages(req, group, start, end):
     return active
 
 
-def fresh_prefill_page_ids(output, groups, *, send_only_mooncake=False):
-    """Exact global page union for newly admitted text prefills, including prefix hits."""
-    requests = _fresh_prefill_requests(output, send_only_mooncake=send_only_mooncake)
+def fresh_prefill_page_ids(output, groups, *, send_only_mooncake=False, requests=None):
+    """Exact global page union for text prefills with known host block tables."""
+    if requests is None:
+        requests = prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -83,7 +110,7 @@ def fresh_prefill_page_ids(output, groups, *, send_only_mooncake=False):
 
 
 def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False,
-                               send_only_mooncake=False):
+                               send_only_mooncake=False, requests=None):
     """Global SWA page unions for full, first replay and later replay views.
 
     PCP partitions scheduled rows into contiguous segments. Together they read
@@ -91,7 +118,8 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     the full KV and reads the kept tail plus its history. Later layers only
     wrote the tail, and Core floors their reads at the replay boundary.
     """
-    requests = _fresh_prefill_requests(output, send_only_mooncake=send_only_mooncake)
+    if requests is None:
+        requests = prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -112,9 +140,7 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
             full.update(active)
             if replay_window is None:
                 continue
-            params = req.sampling_params
-            keep = keep_prompt_rows or (params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None))
+            keep = keep_prompt_rows or req.keep_prompt_rows
             drop = 0 if keep else max(0, count - replay_window)
             trimmed |= drop > 0
             tail_start = start + drop
@@ -152,6 +178,7 @@ class PrefillPages:
     replay_reads_history: bool = False
     has_cached_prefix: bool = False
     mirrored_cut: tuple[str, object] | None = None
+    transport_only: bool = False
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:

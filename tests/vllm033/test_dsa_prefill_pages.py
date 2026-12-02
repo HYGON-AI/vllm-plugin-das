@@ -6,6 +6,7 @@ import pytest
 
 from hcu_vllm_das.dsa_prefill_pages import (
     PageGroup,
+    PrefillRequest,
     PrefillPages,
     active_prefill_pages,
     fresh_prefill_page_ids,
@@ -285,6 +286,25 @@ def test_schedule_plan_equals_legacy_union_with_zero_query_ranks(monkeypatch):
     assert selected[prefix] == selected[k_prefix] == set(planned[2])
 
 
+def test_continued_prefill_plans_main_and_swa_from_full_block_tables():
+    batch = output(request(scheduled=64, blocks=(8, 2, 6)))
+    batch.scheduled_cached_reqs.req_ids = ['continuing']
+    batch.num_scheduled_tokens['continuing'] = 47
+    # The previous step stopped within the second page. Earlier keys and the
+    # newly allocated third page are all supplied by the scheduler snapshot.
+    batch.hcu_prefill_continuations = (
+        PrefillRequest('continuing', 95, 142, ((10,), (9,), (12, 13, 14)), False),
+    )
+    main_group = PageGroup(2, 64, 16, (main(2), index(2)))
+    swa_group = PageGroup(2, 64, 16, (main(2) + '.swa_cache',), 16)
+    assert fresh_prefill_page_ids(batch, (main_group,)) == {2: (8, 12, 13, 14)}
+    assert fresh_swa_prefill_page_ids(batch, (swa_group,)) == {
+        2: ((8, 13, 14), None, None),
+    }
+    batch.num_scheduled_tokens['continuing'] = 48
+    assert fresh_prefill_page_ids(batch, (main_group,)) is None
+
+
 def test_runner_scopes_plan_to_real_prefill_and_preserves_worker_arguments(monkeypatch):
     import torch
     from hcu_vllm_das import dsa_prefill_runner as runner
@@ -385,7 +405,9 @@ def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
     ((129, 256, 9), True),
 ])
 @pytest.mark.parametrize('size', [32, 64])
-def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, lengths, keep, size):
+@pytest.mark.parametrize('continuation', [False, True])
+def test_swa_plans_match_old_reads_across_native_pcp_partitions(
+        monkeypatch, lengths, keep, size, continuation):
     import numpy as np
     import torch
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -396,9 +418,21 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, len
     name = main(2) + '.swa_cache'
     group = PageGroup(2, size, num_blocks, (name,), window)
     lengths = np.array(lengths)
-    reqs = [swa_request(str(i), int(n), 600 * i, prompt_logprobs=keep and i == 0, block_size=size)
+    starts = [513 if continuation and i == 0 else 0 for i in range(len(lengths))]
+    reqs = [swa_request(str(i), int(n) + starts[i], 600 * i,
+                        prompt_logprobs=keep and i == 0, block_size=size)
             for i, n in enumerate(lengths)]
-    plans = fresh_swa_prefill_page_ids(output(*reqs), (group,), replay_window=window)[2]
+    for req, length, start in zip(reqs, lengths, starts, strict=True):
+        req.scheduled = int(length)
+        req.num_computed_tokens = start
+    batch = output(*reqs)
+    if continuation:
+        req = batch.scheduled_new_reqs.pop(0)
+        batch.scheduled_cached_reqs.req_ids = [req.req_id]
+        batch.hcu_prefill_continuations = (PrefillRequest(
+            req.req_id, req.num_computed_tokens, len(req.prompt_token_ids),
+            req.block_ids, req.sampling_params is not None),)
+    plans = fresh_swa_prefill_page_ids(batch, (group,), replay_window=window)[2]
     monkeypatch.setattr(runtime, '_source_block_sizes', {name: size})
     pcp = PCPManager.__new__(PCPManager)
     pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = 8, 1, True
@@ -410,9 +444,12 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, len
                 continue
             ends, queries, floors, tables = [], [], [], []
             for req_idx, start, amount in segments:
-                req, end = reqs[req_idx], start + amount
-                cut = (max(0, req.scheduled - window)
-                       if mode != 'full' and req.sampling_params is None else 0)
+                req = reqs[req_idx]
+                start += req.num_computed_tokens
+                end = start + amount
+                cut = (req.num_computed_tokens + req.scheduled - window
+                       if mode != 'full' and req.scheduled > window
+                       and req.sampling_params is None else 0)
                 queries.append(max(0, end - max(start, cut)))
                 ends.append(end)
                 floors.append(cut if mode == 'later' else 0)
@@ -440,7 +477,7 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, len
                       prefill_seq_lens=torch.tensor(ends[ndec:]), prefill_gather_lens=torch.tensor(gathers))
             selected.update(runtime._live_block_ids({name: meta}, name, num_blocks))
         if planned is None:
-            assert mode == 'first' and len(reqs) > 1
+            assert mode == 'first' and (len(reqs) > 1 or continuation)
         else:
             assert set(planned) == selected
 
