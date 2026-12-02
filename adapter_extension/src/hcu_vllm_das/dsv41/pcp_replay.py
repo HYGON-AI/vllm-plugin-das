@@ -25,6 +25,20 @@ def supports_balanced_replay(cfg):
             and getattr(cfg.model_config.hf_text_config, 'sliding_window', None) == 128)
 
 
+class FixedHTReplayModelState(DeepseekV41ModelState):
+    def _prepare_replay_batch(self, input_batch, *args, **kwargs):
+        super()._prepare_replay_batch(input_batch, *args, **kwargs)
+        replay = self.decoder_replay_layers.replay_batch
+        if input_batch.pcp is None or replay is None or replay.num_padded is None:
+            return
+        # Core derives this extent from global PCP lengths on every peer.
+        # Even if every padded row routes to the same destination, each
+        # sender contributes at most num_padded distinct receive rows.
+        replay.forward_context.additional_kwargs["hcu_fixed_ht_replay_capacity"] = (
+            replay.num_padded * self.pcp_size
+        )
+
+
 class WindowBalancedPCPManager(PCPManager):
     # Selected only for the V4.1 Flash 128-token sliding window.
     window = 128

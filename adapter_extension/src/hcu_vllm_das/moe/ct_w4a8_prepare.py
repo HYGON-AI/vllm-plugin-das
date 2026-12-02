@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import torch
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ll import DeepEPLLPrepareAndFinalize
@@ -81,6 +82,10 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         else:
             if not 0 < batch_capacity <= self.fixed_receive_tokens:
                 raise ValueError("W4A8 DeepEP HT batch exceeds the profiled receive capacity")
+            if is_forward_context_available():
+                replay_capacity = get_forward_context().additional_kwargs.get("hcu_fixed_ht_replay_capacity")
+                if replay_capacity is not None and replay_capacity > 0:
+                    batch_capacity = min(batch_capacity, replay_capacity)
             receiver = self._dispatch_fixed(
                 a1, topk_weights, topk_ids, num_experts, apply_router_weight_on_input,
                 batch_capacity,
