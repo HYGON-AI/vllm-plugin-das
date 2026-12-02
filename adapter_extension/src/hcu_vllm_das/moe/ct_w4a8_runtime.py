@@ -193,12 +193,24 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
         )
+        if (prepare.fixed_sender_int8 and native.num_dispatchers() == 4 and moe.hidden_dim == 5120 and torch.cuda.is_available()
+                and torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] == "gfx938"):
+            # Keep configuration local to the target HT handle. DeepEP's
+            # class-wide num_sms would change the draft and unrelated groups.
+            import deep_ep
+            if getattr(deep_ep.Buffer, "num_sms", None) == 24:
+                for threshold, sms in ((4096, 64), (16384, 64)):
+                    dispatch = deep_ep.Config(sms, 6, 256, 6, 128)
+                    combine = deep_ep.Config(sms, 9, 256, 6, 128)
+                    needed = max(c.get_nvl_buffer_size_hint(5120 * 2, 4) for c in (dispatch, combine))
+                    if needed <= buffer.num_nvl_bytes:
+                        prepare.prefill_configs[threshold] = (dispatch, combine)
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
     raise RuntimeError('HCU W4A8 requires a fixed native HT/LL prepare object')
 
 
-def deepgemm_moe_permute(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,expert_tokens_meta,aq_out,block_size):
+def deepgemm_moe_permute(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,expert_tokens_meta,aq_out,block_size,alignment=256):
     """Owned 256-aligned permutation using the 0.33 public ep_scatter kernel."""
     if aq.ndim != 2 or aq_out is None or aq_out.shape[1] != aq.shape[1]:
         raise ValueError('W4A8 permutation requires [M,K] activation and matching workspace')
@@ -224,14 +236,14 @@ def deepgemm_moe_permute(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,exp
         from .ct_w4a8_fixed_int8_scatter import scatter_fixed_int8
 
         scatter_fixed_int8(aq, token_scale, topk_ids, counts, starts,
-                           aq_out, scale, indices, inverse)
+                           aq_out, scale, indices, inverse, alignment)
     else:
         ep_scatter(recv_x=aq, recv_x_scale=token_scale, recv_topk=topk_ids,
             num_recv_tokens_per_expert=counts, expert_start_loc=starts, expert_map=expert_map,
             output_tensor=aq_out, output_tensor_scale=scale, m_indices=indices,
             output_index=inverse, align_m=256, block_size=block_size,
             pack_ue8m0=False, use_psum_layout=False)
-    return aq_out, scale, indices, inverse, None
+    return aq_out, scale, indices, inverse, starts
 
 
 class _Experts(mk.FusedMoEExpertsModular):
@@ -252,8 +264,7 @@ class _Experts(mk.FusedMoEExpertsModular):
             raise ValueError('HIPC experts require INT8, FP32 token scales and gated SiLU')
 
 
-def contiguous_aligned_rows(tokens, topk, local_experts):
-    alignment = HcuCTContiguousExperts.ALIGNMENT
+def contiguous_aligned_rows(tokens, topk, local_experts, alignment=256):
     assignments = tokens * topk
     padding = min(assignments, local_experts) * (alignment - 1)
     return (assignments + padding + alignment - 1) // alignment * alignment
@@ -281,6 +292,20 @@ class HcuCTContiguousExperts(_Experts):
     ALIGNMENT=256
     def __init__(self,moe,quant,weights,ops):
         super().__init__(moe,quant);self.weights=weights;self.ops=ops
+        from importlib.metadata import version
+        self._fixed_segment_alignment = 256
+        if (version("deepgemm").endswith(".g5a7dc6") and self.w1_scale.shape[0] == 104
+                and self.w1_scale.shape[1] == 4608 and self.w2_scale.shape[1] == 5120):
+            # This provider's default contiguous W4A8 HIPC mode (1006)
+            # consumes a 128-row tile, including a masked final prefix.
+            from deepgemm.m_group_gemm_nt_contiguous import DEFAULT_W4A8_CONTIG_CONFIG
+            if DEFAULT_W4A8_CONTIG_CONFIG.get("MODE") == 1006:
+                self._fixed_segment_alignment = 128
+        self._segment_quant = None
+        if self._fixed_segment_alignment == 128 and quant.gemm1_clamp_limit == 10:
+            from .ct_w4a8_segment_activation import matches_provider, quantize_segments
+            if matches_provider(ops.clamp_quant, weights[0].device):
+                self._segment_quant = quantize_segments
         self._gather = deepgemm_unpermute_and_reduce
         self._clamp_accepts_device_count = _accepts_device_count(ops.clamp_quant)
         from .clamped_int8_admission import admitted
@@ -291,7 +316,8 @@ class HcuCTContiguousExperts(_Experts):
     def finalize_weight_and_reduce_impl(self): return TopKWeightAndReduceNoOP()
     def _aligned_rows(self, tokens, topk, local_experts, metadata):
         if isinstance(metadata, FixedHTExpertTokens):
-            return contiguous_aligned_rows(tokens, topk, local_experts)
+            return contiguous_aligned_rows(tokens, topk, local_experts, self._fixed_segment_alignment
+                                           if isinstance(metadata, FixedHTInt8ExpertTokens) else self.ALIGNMENT)
         return compute_aligned_M(
             M=tokens, num_topk=topk, local_num_experts=local_experts,
             alignment=self.ALIGNMENT, expert_tokens_meta=metadata,
@@ -310,17 +336,21 @@ class HcuCTContiguousExperts(_Experts):
             # DeepEP returns local physical IDs after any EPLB remapping.
             expert_map = None
         workspace=_resize_cache(workspace13.view(dtype=torch.int8),(aligned,k))
-        data,scale,indices,inverse,_=deepgemm_moe_permute(aq=hidden_states,aq_scale=a1q_scale,
+        data,scale,indices,inverse,ends=deepgemm_moe_permute(aq=hidden_states,aq_scale=a1q_scale,
             topk_ids=topk_ids,local_num_experts=e,expert_map=expert_map,expert_tokens_meta=expert_tokens_meta,
-            aq_out=workspace,block_size=k)
+            aq_out=workspace,block_size=k, alignment=(self._fixed_segment_alignment
+                if isinstance(expert_tokens_meta, FixedHTInt8ExpertTokens) else self.ALIGNMENT))
         indices=indices.to(dtype=torch.int32).contiguous()
         gateup=_resize_cache(workspace2,(aligned,n))
         self.ops.gemm_contiguous((data,scale),(self.weights[0],self.w1_scale),gateup,indices)
         qout=_resize_cache(workspace13.view(dtype=torch.int8),(aligned,n//2))
         limit=self.quant_config.gemm1_clamp_limit
-        if (isinstance(expert_tokens_meta, FixedHTExpertTokens)
+        if self._segment_quant is not None and isinstance(expert_tokens_meta, FixedHTInt8ExpertTokens):
+            mid, ms = self._segment_quant(gateup, qout, expert_tokens_meta.expert_num_tokens, ends)
+        elif (isinstance(expert_tokens_meta, FixedHTExpertTokens)
                 and limit is not None and limit > 0 and self._clamp_accepts_device_count):
-            active_rows = _aligned_expert_row_count(expert_tokens_meta.expert_num_tokens, self.ALIGNMENT)
+            active_rows = _aligned_expert_row_count(expert_tokens_meta.expert_num_tokens,
+                self._fixed_segment_alignment if isinstance(expert_tokens_meta, FixedHTInt8ExpertTokens) else self.ALIGNMENT)
             mid, ms = self.ops.clamp_quant(
                 gateup, limit=limit, output=qout, num_local_tokens_tensor=active_rows,
             )

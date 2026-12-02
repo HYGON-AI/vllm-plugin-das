@@ -243,6 +243,15 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
         if supports_balanced_replay(self._hcu_pcp_config):
             return WindowBalancedModelState
+        from ..dsv41.profile_worker import HT_FIXED_CAPACITY_KEY
+
+        config = self._hcu_pcp_config
+        if (config.additional_config or {}).get(HT_FIXED_CAPACITY_KEY) is True:
+            from ..dsv41.w4a8_profile import uses_w4a8_pcp_profile
+            from ..dsv41.pcp_replay import FixedHTReplayModelState
+
+            if config.cache_config.swa_bounded_replay and uses_w4a8_pcp_profile(config):
+                return FixedHTReplayModelState
         return super().get_model_state_cls()
 
     def __init__(self, *, vllm_config, prefix=''):

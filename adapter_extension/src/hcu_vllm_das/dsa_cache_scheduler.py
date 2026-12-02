@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native request lifetimes with an independently bounded pool per KV group."""
+import time
+from sys import float_info
+
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator, KVCacheCoordinatorNoPrefixCache,
 )
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
 from .dsa_cache_pools import IndependentKVCacheConfig
@@ -109,13 +112,62 @@ def install_independent_pools(manager, config):
     manager.block_pool = coordinator.block_pool
 
 
+def _prefill_batch_wait_ms(config):
+    wait_ms = (config.additional_config or {}).get("hcu_prefill_batch_wait_ms", 0)
+    if (isinstance(wait_ms, bool) or not isinstance(wait_ms, (int, float))
+            or not 0 <= wait_ms <= float_info.max):
+        raise ValueError("hcu_prefill_batch_wait_ms requires a finite, nonnegative number")
+    return wait_ms
+
+
 class IndependentScheduler(Scheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
+        cfg = self.vllm_config
+        window_ms = _prefill_batch_wait_ms(cfg)
+        kv_config = cfg.kv_transfer_config
+        self._prefill_batch_wait = (window_ms / 1000 if kv_config is not None
+                                    and kv_config.kv_role == "kv_producer"
+                                    and cfg.parallel_config.data_parallel_size == 1 else 0)
+        self._prefill_deadline = None
+
+    def schedule(self, throttle_prefills=False):
+        if self._prefill_batch_wait and self._should_wait_for_prefill():
+            # Allow the engine to ingest the next arrivals. Do not reorder the
+            # waiting queue or delay requests which are already holding pages.
+            self._pause_state = PauseState.PAUSED_NEW
+            try:
+                return super().schedule(throttle_prefills)
+            finally:
+                self._pause_state = PauseState.UNPAUSED
+        self._prefill_deadline = None
+        return super().schedule(throttle_prefills)
+
+    def _should_wait_for_prefill(self):
+        if (self._pause_state != PauseState.UNPAUSED or self.running or not self.waiting
+                or self.kv_holding_waiting or self.deferred_waiting
+                or len(self.waiting) >= self.max_num_running_reqs):
+            return False
+        now = time.monotonic()
+        if self._prefill_deadline is None:
+            self._prefill_deadline = now + self._prefill_batch_wait
+        if now >= self._prefill_deadline:
+            return False
+        pending = 0
+        for req in self.waiting:
+            pending += req.num_prompt_tokens
+            if pending >= self.max_num_scheduled_tokens:
+                return False
+        return True
 
 
 class IndependentAsyncScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if _prefill_batch_wait_ms(self.vllm_config) > 0:
+            raise ValueError(
+                "hcu_prefill_batch_wait_ms requires synchronous scheduling. "
+                "Use --no-async-scheduling or set hcu_prefill_batch_wait_ms to 0."
+            )
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)

@@ -6,10 +6,10 @@ import triton.language as tl
 
 
 @triton.jit
-def _aligned_starts(counts, starts, EXPERTS: tl.constexpr, BLOCK: tl.constexpr):
+def _aligned_starts(counts, starts, EXPERTS: tl.constexpr, BLOCK: tl.constexpr, ALIGN: tl.constexpr):
     expert = tl.arange(0, BLOCK)
     count = tl.load(counts + expert, expert < EXPERTS, other=0)
-    padded = tl.cdiv(count, 256) * 256
+    padded = tl.cdiv(count, ALIGN) * ALIGN
     tl.store(starts + expert, tl.cumsum(padded) - padded, expert < EXPERTS)
 
 
@@ -43,11 +43,11 @@ def _scatter_fixed_int8(
 
 
 def scatter_fixed_int8(data, scales, routes, counts, starts, dest_data,
-                       dest_scales, indices, inverse):
+                       dest_scales, indices, inverse, alignment=256):
     rows, hidden = data.shape
     experts = counts.numel()
     topk = routes.shape[1]
-    _aligned_starts[(1,)](counts, starts, experts, triton.next_power_of_2(experts))
+    _aligned_starts[(1,)](counts, starts, experts, triton.next_power_of_2(experts), alignment)
     _scatter_fixed_int8[(min(rows, 8192),)](
         data, scales, routes, starts, dest_data, dest_scales, indices, inverse,
         rows, data.stride(0), scales.stride(0), routes.stride(0), routes.stride(1),
