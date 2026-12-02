@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native request lifetimes with an independently bounded pool per KV group."""
-import math
 import time
+from sys import float_info
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
@@ -112,14 +112,20 @@ def install_independent_pools(manager, config):
     manager.block_pool = coordinator.block_pool
 
 
+def _prefill_batch_wait_ms(config):
+    wait_ms = (config.additional_config or {}).get("hcu_prefill_batch_wait_ms", 0)
+    if (isinstance(wait_ms, bool) or not isinstance(wait_ms, (int, float))
+            or not 0 <= wait_ms <= float_info.max):
+        raise ValueError("hcu_prefill_batch_wait_ms requires a finite, nonnegative number")
+    return wait_ms
+
+
 class IndependentScheduler(Scheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         cfg = self.vllm_config
-        window_ms = (cfg.additional_config or {}).get("hcu_prefill_batch_wait_ms", 0)
-        if not isinstance(window_ms, (int, float)) or isinstance(window_ms, bool) or not math.isfinite(window_ms) or window_ms < 0:
-            raise ValueError("hcu_prefill_batch_wait_ms requires a finite, nonnegative number")
+        window_ms = _prefill_batch_wait_ms(cfg)
         kv_config = cfg.kv_transfer_config
         self._prefill_batch_wait = (window_ms / 1000 if kv_config is not None
                                     and kv_config.kv_role == "kv_producer"
@@ -159,4 +165,9 @@ class IndependentScheduler(Scheduler):
 class IndependentAsyncScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if _prefill_batch_wait_ms(self.vllm_config) > 0:
+            raise ValueError(
+                "hcu_prefill_batch_wait_ms requires synchronous scheduling. "
+                "Use --no-async-scheduling or set hcu_prefill_batch_wait_ms to 0."
+            )
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)

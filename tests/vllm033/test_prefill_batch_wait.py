@@ -60,3 +60,39 @@ def test_default_preserves_original_scheduling(scheduler):
     with patch.object(sched.Scheduler, "schedule", return_value="native"):
         assert scheduler.schedule() == "native"
     assert scheduler._prefill_deadline is None
+
+
+@pytest.fixture
+def async_scheduler_config(monkeypatch):
+    config = SimpleNamespace(additional_config={})
+
+    def setup(obj):
+        obj.vllm_config = config
+        obj.kv_cache_manager = object()
+        obj.kv_cache_config = object()
+
+    monkeypatch.setattr(sched.AsyncScheduler, "__init__", setup)
+    return config
+
+
+@pytest.mark.parametrize("additional_config", [{}, {"hcu_prefill_batch_wait_ms": 0}])
+def test_async_scheduler_accepts_disabled_window(async_scheduler_config, additional_config):
+    async_scheduler_config.additional_config = additional_config
+    with patch.object(sched, "install_independent_pools") as install:
+        scheduler = sched.IndependentAsyncScheduler()
+    install.assert_called_once_with(scheduler.kv_cache_manager, scheduler.kv_cache_config)
+
+
+def test_async_scheduler_rejects_enabled_window(async_scheduler_config):
+    async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = 100
+    with patch.object(sched, "install_independent_pools") as install:
+        with pytest.raises(ValueError, match=r"hcu_prefill_batch_wait_ms.*--no-async-scheduling"):
+            sched.IndependentAsyncScheduler()
+    install.assert_not_called()
+
+
+@pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])
+def test_async_scheduler_validates_window_value(async_scheduler_config, wait_ms):
+    async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms
+    with pytest.raises(ValueError, match="finite, nonnegative number"):
+        sched.IndependentAsyncScheduler()
