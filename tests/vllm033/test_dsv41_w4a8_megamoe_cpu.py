@@ -132,6 +132,7 @@ def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_
 
     standalone = NS(w4a8=NS(w4a8_mega_moe=lambda *args: None))
     monkeypatch.setitem(sys.modules, "megamoe", standalone)
+    monkeypatch.delenv("W4A8_HANG_FIX", raising=False)
     monkeypatch.setattr(w4.DSV41MegaMoEMethodMixin, "__init__", lambda *args: None)
     cuda_initialized = torch.cuda.is_initialized()
     method = getattr(w4, method_name)(None, None, None, "experts")
@@ -139,6 +140,58 @@ def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_
     assert method.mega is mega
     assert method.experts_cls is w4.W4A8MegaExperts
     assert torch.cuda.is_initialized() == cuda_initialized
+
+
+def test_hang_fix_requires_native_wheel_symbol(monkeypatch):
+    import deepgemm
+
+    provider = NS(
+        _C=NS(w4a8_mega_moe=lambda: None, get_symm_buffer_size_for_w4a8_mega_moe=lambda: None),
+        get_symm_buffer_for_mega_moe=lambda *args, quant_mode: None,
+        fp8_mega_moe=lambda *args, mode, activation_clamp: None,
+        tile256_gate_up=lambda weight: weight,
+    )
+    monkeypatch.setattr(deepgemm, "mega", provider)
+    select = w4.native_w4a8_provider.__wrapped__
+    assert select(hang_fix=False) is provider
+    with pytest.raises(RuntimeError, match="W4A8_HANG_FIX=1.*w4a8_mega_moe_hang_fix"):
+        select(hang_fix=True)
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+def test_hang_fix_pairs_preprocess_and_launch_for_every_rank(monkeypatch, rows):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(w4, "stage_ct_w4a8", lambda *args: pytest.fail("vendor owns staging"))
+    # A short tile and the main buffer must both pair preprocessing with launch.
+    tile = object.__new__(w4._W4A8MegaTile)
+    tile.stage_empty = True
+    tile.buffer = NS(num_max_tokens_per_rank=256)
+    tile.moe_config = NS(hidden_dim=8, experts_per_token=2)
+    tile.quant_config = NS(gemm1_clamp_limit=10.)
+    tile.l1, tile.l2 = object(), object()
+    x = torch.zeros(8, rows, dtype=torch.bfloat16).t()
+    ids = torch.zeros(2, rows, dtype=torch.int32).t()
+    weights = torch.full((2, rows), .25, dtype=torch.bfloat16).t()
+    out = torch.empty_like(x)
+    calls = []
+
+    def preprocess(values, indices, scores, buffer, count, *, mode):
+        assert values.is_contiguous() and torch.equal(values, x)
+        assert indices.is_contiguous() and indices.dtype == torch.int64
+        assert scores.is_contiguous() and scores.dtype == torch.float32
+        assert torch.equal(indices, ids) and torch.equal(scores, weights)
+        assert buffer is tile.buffer and count == rows and mode == "w4a8"
+        calls.append("preprocess")
+
+    def launch(output, l1, l2, buffer, *, mode, activation_clamp):
+        assert (output is out and l1 is tile.l1 and l2 is tile.l2 and buffer is tile.buffer)
+        assert mode == "w4a8" and activation_clamp == 10.
+        calls.append("launch")
+
+    tile.mega = NS(mega_moe_preprocess=preprocess, fp8_mega_moe=launch)
+    tile.run(out, x, ids, weights)
+    tile.run(out, x, ids, weights)
+    assert calls == ["preprocess", "launch"] * 2
 
 
 def test_native_scales_support_vendor_versioned_cache():

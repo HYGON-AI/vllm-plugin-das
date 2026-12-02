@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed CT INT4 weights and token-INT8 activations for DSV4.1 MegaMoE."""
+import os
 from functools import cache, wraps
 from inspect import signature
 
@@ -25,7 +26,7 @@ from .dsv41_megamoe import (
 
 
 @cache
-def native_w4a8_provider():
+def native_w4a8_provider(*, hang_fix=False):
     from deepgemm import mega
 
     native = getattr(mega, "_C", None)
@@ -33,17 +34,26 @@ def native_w4a8_provider():
         if not callable(getattr(native, name, None)):
             raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega._C.{name}")
 
-    for name, num_args, kwargs in (
+    calls = [
         ("get_symm_buffer_for_mega_moe", 6, {"quant_mode": "w4a8"}),
         ("fp8_mega_moe", 4, {"mode": "w4a8", "activation_clamp": 10.0}),
         ("tile256_gate_up", 1, {}),
-    ):
+    ]
+    if hang_fix:
+        for name in ("w4a8_mega_moe_hang_fix", "mega_moe_preprocess_int8"):
+            if not callable(getattr(native, name, None)):
+                raise RuntimeError(
+                    f"W4A8_HANG_FIX=1 requires an installed DeepGEMM wheel with {name}"
+                )
+        calls.append(("mega_moe_preprocess", 5, {"mode": "w4a8"}))
+
+    for name, num_args, kwargs in calls:
         fn = getattr(mega, name, None)
         if not callable(fn):
             raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega.{name}")
         try:
             signature(fn).bind(*([None] * num_args), **kwargs)
-        except TypeError as error:
+        except (TypeError, ValueError) as error:
             raise RuntimeError(f"Incompatible DeepGEMM W4A8 interface: {name}") from error
     return mega
 
@@ -116,12 +126,23 @@ def stage_ct_w4a8(buf, x, ids, weights):
 
 
 class _W4A8MegaTile(MegaExperts):
+    def __init__(self, moe, quant, buffer, l1, l2, mega, *, hang_fix):
+        super().__init__(moe, quant, buffer, l1, l2, mega)
+        self.stage_empty = hang_fix
+
     @staticmethod
     def _supports_quant_scheme(weight_key, activation_key):
         return (weight_key, activation_key) == (kInt4Static, kInt8DynamicTokenSym)
 
     def stage(self, x, ids, weights):
-        stage_ct_w4a8(self.buffer, x, ids, weights)
+        if self.stage_empty:
+            # Preprocessing acquires the next DeepGEMM workspace even for an empty rank.
+            self.mega.mega_moe_preprocess(
+                x.contiguous(), ids.to(torch.int64).contiguous(),
+                weights.float().contiguous(), self.buffer, x.shape[0], mode="w4a8",
+            )
+        else:
+            stage_ct_w4a8(self.buffer, x, ids, weights)
 
     def launch(self, output):
         self.mega.fp8_mega_moe(
@@ -219,7 +240,11 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
         super().__init__(weight_quant, input_quant, moe, prefix)
-        self.mega = native_w4a8_provider()
+        hang_fix = os.getenv("W4A8_HANG_FIX", "0")
+        if hang_fix not in ("0", "1"):
+            raise ValueError("W4A8_HANG_FIX must be 0 or 1")
+        self.hang_fix = hang_fix == "1"
+        self.mega = native_w4a8_provider(hang_fix=self.hang_fix)
         self.experts_cls = W4A8MegaExperts
 
     def create_weights(self, layer, num_experts, hidden_size,
@@ -276,16 +301,26 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         quant = self.get_fused_moe_quant_config(layer)
         self.moe_quant_config = quant
         with _layer_buffer(ep, self.mega, w1.device, self.moe, self.buffer_capacity, "w4a8") as buf:
-            experts = self.experts_cls(self.moe, quant, buf, (p1, s1), (p2, s2), self.mega)
+            experts = self.experts_cls(
+                self.moe, quant, buf, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
+            )
             # The provider sizes its route scans and GEMM workspaces from
             # buffer capacity. Use a shared short tile for bounded replay.
             # Large batches and ranks without a common descriptor retain the
             # original buffer and tiling. Both buffers enter memory profiling.
             if self.buffer_capacity > 256:
                 with _layer_buffer(ep, self.mega, w1.device, self.moe, 256, "w4a8") as short:
-                    tile = _W4A8MegaTile(self.moe, quant, short, (p1, s1), (p2, s2), self.mega)
+                    tile = _W4A8MegaTile(
+                        self.moe, quant, short, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
+                    )
                     if not getattr(short, "_hcu_workspace_ready", False):
-                        tile.launch(torch.empty((0, h), dtype=torch.bfloat16, device=w1.device))
+                        empty = torch.empty((0, h), dtype=torch.bfloat16, device=w1.device)
+                        routes = (0, self.moe.experts_per_token)
+                        tile.run(
+                            torch.empty_like(empty), empty,
+                            empty.new_empty(routes, dtype=torch.int64),
+                            empty.new_empty(routes, dtype=torch.float32),
+                        )
                         short._hcu_workspace_ready = True
                     experts.short_tile = tile
             self.moe_kernel = MegaKernel(MegaPrepare(), experts)
@@ -293,8 +328,8 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             self._processed = True
         if ep.rank_in_group == 0:
             init_logger(f"vllm.{__name__}").info_once(
-                "HCU DSV4.1 W4A8 MegaMoE ready: provider=%s local_experts=%d capacity=%d",
-                self.mega.__file__, w1.shape[0], buf.num_max_tokens_per_rank)
+                "HCU DSV4.1 W4A8 MegaMoE ready: provider=%s local_experts=%d capacity=%d hang_fix=%s",
+                self.mega.__file__, w1.shape[0], buf.num_max_tokens_per_rank, self.hang_fix)
 
 
 class HcuDSV41PCP4W4A8MegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):

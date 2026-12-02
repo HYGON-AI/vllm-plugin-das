@@ -19,7 +19,7 @@ def test_real_w4a8_constructor_bounds_tile_capacity(monkeypatch, replay, specula
                                        draft_model_config=NS(enforce_eager=True))
     moe.max_num_tokens = 32768
     monkeypatch.setattr(common, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(w4, "native_w4a8_provider", lambda: NS())
+    monkeypatch.setattr(w4, "native_w4a8_provider", lambda *, hang_fix: NS())
     method = w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
     assert method.buffer_capacity == 4352
 
@@ -32,7 +32,7 @@ def test_unsupported_draft_fails_before_provider(monkeypatch, method, backend, e
     config.speculative_config = NS(method=method, moe_backend=backend,
                                    draft_model_config=NS(enforce_eager=eager))
     monkeypatch.setattr(common, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(w4, "native_w4a8_provider", lambda: pytest.fail("provider must remain unopened"))
+    monkeypatch.setattr(w4, "native_w4a8_provider", lambda **kwargs: pytest.fail("provider must remain unopened"))
     with pytest.raises(ValueError, match="eager DSpark with deep_gemm draft"):
         w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
 
@@ -71,7 +71,7 @@ def test_real_megamoe_constructor_admits_416_physical_experts(chain, monkeypatch
     moe.num_experts = 416
     moe.max_num_tokens = cfg.scheduler_config.max_num_batched_tokens
     monkeypatch.setattr(common, "get_current_vllm_config", lambda: cfg)
-    monkeypatch.setattr(w4, "native_w4a8_provider", lambda: NS())
+    monkeypatch.setattr(w4, "native_w4a8_provider", lambda *, hang_fix: NS())
     method = w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "model.layers.0.ffn.experts")
     assert method.supports_eplb
     assert method.buffer_capacity == min(moe.max_num_tokens, (moe.max_num_tokens + 7) // 8 + 2 * cfg.scheduler_config.max_num_seqs)
