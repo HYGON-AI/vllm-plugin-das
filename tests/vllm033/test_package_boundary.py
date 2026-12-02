@@ -32,6 +32,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_step5_config": "hcu_vllm_das.step5_activation:extension_spec",
         "das_hcu_hyv4_flash_config": "hcu_vllm_das.hyv4_flash_config_activation:extension_spec",
         "das_hcu_hyv4_flash_model": "hcu_vllm_das.hyv4_flash_model_activation:extension_spec",
+        "das_hcu_hyv4_flash_hisparse": "hcu_vllm_das.models.hy_v4_flash.hisparse_config_compat:extension_spec",
         "das_hcu_hy4_frontend": "hcu_vllm_das.hy4_frontend:extension_spec",
         "das_hcu_hy4_ct_w4a8": "hcu_vllm_das.hy4_quant_activation:extension_spec",
         "das_hcu_hy4_dfly": "hcu_vllm_das.hy4_dfly_activation:extension_spec",
@@ -70,7 +71,7 @@ def test_project_metadata_has_only_the_adapter_extension_entry_point() -> None:
     assert metadata["version"] == "0.33.0"
     assert metadata["requires-python"] == ">=3.11,<3.15"
     assert metadata["dependencies"] == [
-        "hcu-adapter>=0.5.22",
+        "hcu-adapter",
         "packaging>=23",
     ]
     assert metadata["entry-points"] == EXPECTED_ENTRY_POINTS
@@ -149,7 +150,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     entry_point_lines = entry_points.splitlines()
     assert "Name: hcu-vllm-das-plugin" in metadata_lines
     assert "Version: 0.33.0" in metadata_lines
-    assert "Requires-Dist: hcu-adapter>=0.5.22" in metadata_lines
+    assert "Requires-Dist: hcu-adapter" in metadata_lines
     assert "[hcu_adapter.extensions]" in entry_point_lines
     # Parse the wheel's own entry points and require the full expected table,
     # not two spot checks: a build backend that drops or rewrites one extension
