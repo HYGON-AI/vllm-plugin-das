@@ -253,6 +253,7 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     method = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
     method._prefix, method._processed, method._failure = "layers.7", False, None
     method.moe_kernel, method.buffer_capacity = None, 1
+    method.hang_fix = False
     layer.quant_method = method
     layer.apply_router_weight_on_input, layer.swiglu_limit = False, 10.0
     method.moe = NS(hidden_dim=512, intermediate_size_per_partition=256, ep_size=2,
@@ -294,7 +295,11 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     method.mega = deepgemm.mega
     monkeypatch.setattr(w4, "get_ep_group", lambda: NS(world_size=2, rank_in_group=1))
     monkeypatch.setattr(w4, "_layer_buffer", lambda *args: nullcontext(None))
-    method.experts_cls = lambda moe, quant, buf, l1, l2, mega: NS(l1=l1, l2=l2)
+    def make_megamoe_experts(moe, quant, buf, l1, l2, mega, *, hang_fix):
+        assert hang_fix is False
+        return NS(l1=l1, l2=l2)
+
+    method.experts_cls = make_megamoe_experts
     monkeypatch.setattr(w4, "MegaKernel", lambda prepare, experts: experts)
     return layer, method
 
