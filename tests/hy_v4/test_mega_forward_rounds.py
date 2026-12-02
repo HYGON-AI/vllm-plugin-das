@@ -54,7 +54,7 @@ def _worker(rank, rendezvous):
             return hidden.clone()
 
         group = SimpleNamespace(cpu_group=dist.group.WORLD)
-        kernels = [impl["Hy4MegaKernel"](None, None, SimpleNamespace(num_max_tokens_per_rank=2),
+        kernels = [impl["Hy4MegaKernel"](None, None, SimpleNamespace(num_experts=272, num_max_tokens_per_rank=2),
                                          group, 10) for _ in range(77)]
         with patch.dict(kernels[0].apply.__globals__, run_hy4_mega_experts=run), \
                 patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
@@ -144,3 +144,50 @@ def test_megamoe_rejects_unsupported_expert_layout(monkeypatch, pcp, dp, placeme
         with pytest.raises(ValueError, match=error):
             install(None, None)
         get_group.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+def test_w4a8_hang_fix_stages_selected_slot_and_launches_once(rows):
+    run = _load_megamoe()["run_hy4_mega_experts"]
+    control = Mock()
+    buffer = SimpleNamespace(mode="w4a8", _w4a8_hang_fix=control,
+                             num_max_tokens_per_rank=64, _hy4_w4a8_launched=True)
+    hidden = torch.empty(rows, 6144, dtype=torch.bfloat16)
+    ids = torch.empty(rows, 8, dtype=torch.long)
+    weights = torch.empty(rows, 8)
+    w1, s1, w2, s2 = (object() for _ in range(4))
+    provider = Mock()
+    with patch.dict(run.__globals__, _stage_w4a8=Mock()) as symbols:
+        output = run(provider, hidden, ids, weights, ((w1, s1), (w2, s2)), buffer, 10.)
+        if rows:
+            symbols["_stage_w4a8"].assert_called_once_with(
+                hidden, ids, weights, control.begin.return_value)
+        else:
+            symbols["_stage_w4a8"].assert_not_called()
+    control.begin.assert_called_once_with()
+    control.launch.assert_called_once_with(output, w1, w2, s1, s2, 10., True)
+    provider._C.w4a8_mega_moe.assert_not_called()
+
+
+def test_fused_r16_hang_fix_writes_each_selected_slot():
+    run = _load_megamoe()["run_hy4_mega_experts"]
+    control = Mock()
+    buf = SimpleNamespace(mode="w4a8", _w4a8_hang_fix=control, num_max_tokens_per_rank=64,
+                          _hy4_logical_stage_seen=True, _hy4_w4a8_launched=True)
+    slots = [buf, object()]
+    control.begin.side_effect = slots
+    hidden = torch.empty(2, 6144, dtype=torch.bfloat16)
+    ids = torch.empty(2, 8, dtype=torch.long)
+    weights = torch.empty(2, 8)
+    packed = ((object(), object()), (object(), object()))
+    eplb = object()
+    stage = Mock()
+    with patch.dict(run.__globals__, __package__="vllm_hcu.models.hy_v4"), patch.dict(
+        "sys.modules", {"vllm_hcu.models.hy_v4.megamoe_eplb": SimpleNamespace(stage_logical=stage)}
+    ):
+        for offset, slot in enumerate(slots):
+            output = run(Mock(), hidden, ids, weights, packed, buf, 10., eplb=eplb, offset=offset)
+            stage.assert_called_with(hidden, ids, weights, slot, eplb, offset)
+            control.launch.assert_called_with(output, packed[0][0], packed[1][0],
+                                              packed[0][1], packed[1][1], 10., True)
+    assert control.launch.call_count == 2
