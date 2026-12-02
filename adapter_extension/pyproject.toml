@@ -11,7 +11,11 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.15"
 dependencies = [
-  "hcu-adapter>=0.5.22",
+  # 不带版本下限：hcu-adapter 版本号第二位编码线路（0 = main 主线，奇数 =
+  # sglang 发版线，偶数 = vllm 发版线），任何数值下限都会把另一条合法线路判成
+  # 不满足（旧的 >=0.5.22 就会把 main 的 0.0.1 顶回 0.5.22）。具体装哪个由
+  # 镜像/Dockerfile 先钉线路版本，这里只声明宿主 dist 存在性与 extension API 需求。
+  "hcu-adapter",
   "packaging>=23",
 ]
 

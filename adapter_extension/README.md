@@ -358,8 +358,11 @@ and the private dSpark draft continue to use their existing dispatch policies.
   development, patch, and local version suffixes are accepted when the
   required operator APIs and LightOp capabilities are present. FLASH_ATTN uses
   the official public backend registry and AttentionImpl contract.
-- Adapter host distribution: `hcu-adapter>=0.5.22`, extension API v1 with
-  process health checks from `hcu_adapter.extensions`.
+- Adapter host distribution: `hcu-adapter` (no version bound — the adapter's
+  second version digit encodes the release line, so a numeric floor would
+  exclude another valid line; the image/Dockerfile pins the exact line
+  version first), extension API v1 with process health checks from
+  `hcu_adapter.extensions`.
 - Runtime: a prepared HCU PyTorch/DTK/LightOp/AITER stack. LightOp and AITER
   are intentionally not fetched by pip because production deployments must
   use ABI-matched local builds.
