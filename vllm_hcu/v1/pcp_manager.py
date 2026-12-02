@@ -716,6 +716,9 @@ class HcuPCPManager:
             cu_num_logits_np=cu_num_logits_np,
             prompt_lens=None,
         )
+        # Preserve actual query occupancy separately from scheduled padding.
+        # A dummy row may have a nonzero scheduled width and a zero prefix.
+        self._local_batch._vllm_hcu_pcp_actual_tokens_np = local_actual_lengths.copy()
         return self._local_batch
 
     def get_global_batch(self, local_batch: InputBatch) -> InputBatch:

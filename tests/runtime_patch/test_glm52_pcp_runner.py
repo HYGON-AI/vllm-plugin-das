@@ -775,6 +775,7 @@ class _CommonAttentionMetadata:
     query_start_loc: torch.Tensor
     query_start_loc_cpu: torch.Tensor
     is_prefilling: torch.Tensor | None = None
+    _num_computed_tokens_cpu: torch.Tensor | None = None
 
 
 CommonAttentionMetadata = _CommonAttentionMetadata
@@ -1057,8 +1058,19 @@ def _accept_synthetic_model_state_sources(
     )
 
 
+@pytest.mark.parametrize(
+    ("phases", "computed", "expected_prefix"),
+    [
+        ([False, True], [2048, 79050], None),
+        ([True, True], [2048, 79050], [2048, 79050]),
+        ([True, True], None, None),
+    ],
+)
 def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
     monkeypatch: pytest.MonkeyPatch,
+    phases,
+    computed,
+    expected_prefix,
 ) -> None:
     """Trailing virtual rows or missing phase data break MLA classification."""
 
@@ -1072,6 +1084,7 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
 
     class Builder:
         supports_pcp_plan = True
+        supports_pcp_actual_tokens = True
 
         def build(
             self,
@@ -1079,9 +1092,11 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
             common_prefix_len,
             common_attn_metadata,
             pcp_plan=None,
+            pcp_actual_tokens_cpu=None,
         ):
             assert common_prefix_len == 0
             common_attn_metadata.pcp_plan = pcp_plan
+            common_attn_metadata.pcp_actual_tokens_cpu = pcp_actual_tokens_cpu
             return common_attn_metadata
 
     class Group:
@@ -1108,9 +1123,13 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
         dcp_local_seq_lens=None,
         positions=torch.tensor([0, 0, 1], dtype=torch.int64),
         req_ids=["decode", "prefill"],
-        is_prefilling_np=np.array([False, True], dtype=np.bool_),
+        is_prefilling_np=np.array(phases, dtype=np.bool_),
+        num_computed_tokens_np=(
+            None if computed is None else np.array(computed, dtype=np.int32)
+        ),
         prompt_lens=None,
         _vllm_hcu_pcp_plan="gqa-plan",
+        _vllm_hcu_pcp_actual_tokens_np=np.array([1, 2, 0, 0], dtype=np.int32),
     )
     metadata = state.prepare_attn(
         input_batch,
@@ -1121,6 +1140,11 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
         SimpleNamespace(kv_cache_groups=[object()]),
     )
     common = metadata["mla.layer"]
+    if input_batch.num_computed_tokens_np is not None:
+        input_batch.num_computed_tokens_np.fill(0)
+
+    input_batch._vllm_hcu_pcp_actual_tokens_np.fill(0)
+    assert common.pcp_actual_tokens_cpu.tolist() == [1, 2]
 
     captured: dict[str, object] = {}
 
@@ -1142,6 +1166,10 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
         "pcp_query_gpu": common.query_start_loc.tolist(),
         "pcp_query_cpu": common.query_start_loc_cpu.tolist(),
         "pcp_is_prefilling": common.is_prefilling.tolist(),
+        "pcp_prefix": (
+            None if common._num_computed_tokens_cpu is None
+            else common._num_computed_tokens_cpu.tolist()
+        ),
         "pcp_plan": common.pcp_plan,
         "pcp_one_result": pcp_one,
         "pcp_one_query_gpu": captured["query_start_loc_gpu"].tolist(),
@@ -1153,7 +1181,8 @@ def test_pcp_default_model_state_slices_metadata_and_propagates_phase(
     assert payload == {
         "pcp_query_gpu": [0, 1, 3],
         "pcp_query_cpu": [0, 1, 3],
-        "pcp_is_prefilling": [False, True],
+        "pcp_is_prefilling": phases,
+        "pcp_prefix": expected_prefix,
         "pcp_plan": "gqa-plan",
         "pcp_one_result": {"path": "original"},
         "pcp_one_query_gpu": [0, 1, 3, 9, 9],
