@@ -9,12 +9,15 @@ from types import SimpleNamespace
 import math
 
 import torch
+from vllm.logger import init_logger
 
 from .w4a8 import (
     HYV4FlashChannelW4A8Method,
     HYV4FlashW4A8Config,
     packed_byte_view,
 )
+
+logger = init_logger(__name__)
 
 
 def ct_to_aiter_packed(value):
@@ -32,6 +35,21 @@ def _device_supported(value):
 
 
 def _vendor_api():
+    from aiter.moe import (
+        MoeQuantType, MoeSolutionType, aiter_moe, aiter_moe_shfl_weight,
+        get_aiter_moe_config,
+    )
+    from hcu_adapter._base import Missing
+
+    for value in (aiter_moe, aiter_moe_shfl_weight, get_aiter_moe_config):
+        if isinstance(value, Missing) or not callable(value):
+            raise RuntimeError('Requested AITER W4A8 native API is unavailable')
+    return SimpleNamespace(execute=aiter_moe, prepare=aiter_moe_shfl_weight,
+                           config=get_aiter_moe_config,
+                           w4a8=MoeQuantType.W4A8, moe_c=MoeSolutionType.MOE_C)
+
+
+def _raw_offload_vendor_api():
     # Explicit imports avoid treating the top-level fused_moe module as a
     # function. Missing requested providers and real kernel errors propagate.
     from aiter import QuantType
@@ -93,6 +111,25 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
+    def _config_for_tokens(self, tokens):
+        if tokens not in self._configs:
+            ok, config = self._api.config(
+                tokens, self._experts, 2 * self.intermediate, self.hidden,
+                self.hidden, self.moe.experts_per_token, 0, torch.bfloat16,
+                self._api.w4a8, activation='silu', gated=True,
+                spec_sol_type=self._api.moe_c,
+            )
+            if (not ok or config.solution_type != self._api.moe_c
+                    or config.quant_type != self._api.w4a8
+                    or config.dtype != torch.bfloat16
+                    or not config.need_shuffle or config.need_shuffle_scale):
+                raise RuntimeError(
+                    'AITER MOE_C W4A8 configuration unavailable/incompatible: '
+                    f'M={tokens}, E={self._experts}, N={self.intermediate}, '
+                    f'K={self.hidden}, topk={self.moe.experts_per_token}')
+            self._configs[tokens] = config
+        return self._configs[tokens]
+
     def create_weights(self, layer, *args, **kwargs):
         if self.moe.moe_backend != 'aiter':
             raise ValueError('Flash AITER W4A8 requires explicit moe_backend=aiter')
@@ -119,35 +156,50 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 self.moe.tp_size, layer.w13_weight_packed.device)
         super().process_weights_after_loading(layer)
         self._weights_processed = False
-        api = _vendor_api()
+        raw_offload = getattr(self, '_raw_offload', False)
+        api = _raw_offload_vendor_api() if raw_offload else _vendor_api()
         limit = layer.swiglu_limit
         if limit is not None and (type(limit) not in (float, int) or not math.isfinite(limit) or limit <= 0):
             raise ValueError('AITER W4A8 requires a positive SwiGLU clamp or None')
         experts = layer.w13_weight_packed.shape[0]
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
-        # The config query is retained as vendor evidence. Preparation is the
-        # public fused API's authoritative layout decision over actual capacity.
-        ok, self._vendor_config = api.config(
-            1, experts, 2 * self.intermediate, self.hidden, self.hidden,
-            self.moe.experts_per_token, 0, torch.bfloat16, api.w4a8,
-            activation='silu', gated=True,
-        )
-        if not ok:
-            raise RuntimeError('AITER has no W4A8 configuration for these experts')
+        self._api, self._experts, self._configs = api, experts, {}
+        if raw_offload:
+            ok, self._vendor_config = api.config(
+                1, experts, 2 * self.intermediate, self.hidden, self.hidden,
+                self.moe.experts_per_token, 0, torch.bfloat16, api.w4a8,
+                activation='silu', gated=True,
+            )
+            if not ok:
+                raise RuntimeError('AITER has no W4A8 configuration for these experts')
+        else:
+            self._vendor_config = self._config_for_tokens(1)
+            self._config_for_tokens(self.moe.max_num_tokens)
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
         w2 = ct_to_aiter_packed(packed_byte_view(layer.w2_weight_packed))
-        w1, w2, prepared = api.prepare(
-            w1, w2, quant_type=api.quant_type,
-            w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
-            dtype=torch.bfloat16, topk=self.moe.experts_per_token,
-            activation='silu', quant_dtype_a=torch.int8, backend='auto',
-            max_num_tokens=self.moe.max_num_tokens,
-        )
-        raw_offload = getattr(self, '_raw_offload', False)
+        if raw_offload:
+            # Preserve the existing raw-layout CPU weight-offload contract.
+            w1, w2, prepared = api.prepare(
+                w1, w2, quant_type=api.quant_type,
+                w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
+                dtype=torch.bfloat16, topk=self.moe.experts_per_token,
+                activation='silu', quant_dtype_a=torch.int8, backend='auto',
+                max_num_tokens=self.moe.max_num_tokens,
+            )
+        else:
+            w1, w2 = api.prepare(w1.view(torch.int8), w2.view(torch.int8),
+                                 self._vendor_config)
+            # Native W4A8 expands signed nibbles into the high bits of INT8.
+            # Compensate x16 exactly once, in FP32 channel scales at postload.
+            prepared = SimpleNamespace(
+                layout='moe_c_w4a8',
+                w1_scale=(layer.w13_weight_scale.float() / 16).contiguous(),
+                w2_scale=(layer.w2_weight_scale.float() / 16).contiguous(),
+            )
         if raw_offload and prepared.layout != 'raw':
             raise NotImplementedError('AITER W4A8 CPU weight offload requires raw prepared layout')
-        if any(w.dtype not in (torch.uint8, torch.int32, torch.uint32) for w in (w1, w2)):
+        if any(w.dtype not in (torch.int8, torch.uint8, torch.int32, torch.uint32) for w in (w1, w2)):
             raise RuntimeError('AITER W4A8 preparation must retain packed integer weights')
         # Keep Parameter objects/loader attributes, replacing their CT storage
         # once before Graph capture. Prepared views share native storage; the
@@ -170,6 +222,12 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._lifecycle = None if raw_offload else _identity(layer)
         self._schema = _parameter_schema(layer)
         self._weights_processed = True
+        logger.info_once(
+            'HY4 W4A8 MoE: backend=%s E=%s N=%s K=%s topk=%s layout=%s',
+            'fused_moe (CPU weight offload)' if raw_offload else 'aiter_moe/moe_c',
+            experts, self.intermediate, self.hidden,
+            self.moe.experts_per_token, prepared.layout,
+        )
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
@@ -214,10 +272,19 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             scales = dict(w1_scale=layer.w13_weight_scale,
                           w2_scale=layer.w2_weight_scale)
         else:
-            native_weights, scales = self._native_weights, {}
-        result = self._api.execute(
-            values, *native_weights, weights, ids,
-            quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
-            gemm1_limit=self._limit, prepared=self._prepared, **scales,
-        )
+            native_weights = self._native_weights
+        if raw_offload:
+            result = self._api.execute(
+                values, *native_weights, weights, ids,
+                quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
+                gemm1_limit=self._limit, prepared=None, **scales,
+            )
+        else:
+            result = self._api.execute(
+                values, *native_weights, weights, ids,
+                moe_config=self._config_for_tokens(x.shape[0]), activation='silu',
+                w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
+                use_weight_shuffle=True, output_dtype=torch.bfloat16,
+                gemm1_limit=self._limit,
+            )
         return torch.where(active, result, 0)
