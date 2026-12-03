@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit independent publication of a distinct checkpoint format."""
+"""Publish the SlimQuant checkpoint format through the public registry."""
 
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ from .extension import _require_vllm_033_release_line
 
 CAPABILITY = "hcu-slimquant-w4a8"
 METHOD = "slimquant_w4a8"
+_SPECIALIZED_EXTENSIONS = frozenset({"minimax31_slimquant", "kimi31_slimquant_exp"})
+_SPECIALIZED_CAPABILITIES = frozenset({
+    "minimax31-slimquant", "kimi31-slimquant-preload-experimental",
+})
 _lock = RLock()
 _published = None
 _failure = False
@@ -48,8 +52,11 @@ def _attempt():
 def activate(context):
     global _published, _failure
     _require_vllm_033_release_line(context.vllm_version)
-    if CAPABILITY not in context.requested_capabilities:
-        raise RuntimeError("SlimQuant requires explicit hcu-slimquant-w4a8 capability")
+    if (_SPECIALIZED_EXTENSIONS.intersection(context.requested_extensions)
+            or _SPECIALIZED_CAPABILITIES.intersection(context.requested_capabilities)):
+        # Those explicitly selected extensions own the same checkpoint method.
+        # Do not publish or advertise a healthy second owner.
+        raise RuntimeError("Default registration yields to specialized SlimQuant")
     with _lock, _attempt():
         if _failure:
             raise ExtensionCommitError(
@@ -58,11 +65,6 @@ def activate(context):
         if _published is not None:
             check_health()
             return
-        # Importing this implementation validates the public PLE extension API
-        # before the public registry is changed. No official method is replaced.
-        ple = import_module("vllm.models.qwen4_exp.common.ngram_embedding")
-        if not callable(getattr(ple, "Qwen4ExpPLEPerRowEmbeddingMethod", None)):
-            raise RuntimeError("SlimQuant requires the public per-row PLE Core API")
         config = import_module("hcu_vllm_das.slimquant").SlimQuantConfig
         registry = import_module("vllm.model_executor.layers.quantization")
         try:

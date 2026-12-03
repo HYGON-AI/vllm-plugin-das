@@ -552,10 +552,12 @@ does not validate this capability.
 
 ## Experimental SlimQuant checkpoint format
 
-The isolated candidate adds the distinct `slimquant_w4a8` format through the
-public quantization registry. Request capability `hcu-slimquant-w4a8` explicitly.
-It requires the public per-row PLE method in the associated Core candidate;
-activation fails before publication when that API is absent.
+The extension registers the distinct `slimquant_w4a8` format through the
+public quantization registry at HCU runtime startup. Core selects it from the
+checkpoint's quantization metadata without a required-capabilities variable.
+Explicit MiniMax and Kimi SlimQuant extensions retain ownership when selected.
+Only a declared, selected quantized n-gram table requires Core's public
+per-row PLE method. Format detection does not change the MoE execution backend.
 
 Packed expert bytes decode high nibble first to signed INT4 values. The decoded
 INT8 weights and expert scales converted from the serialized high-nibble units
