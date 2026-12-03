@@ -574,3 +574,32 @@ def test_expert_scale_domain_matches_independent_moe_reference_and_graph(
             output.cpu().double(), reference, rtol=0.01, atol=0.001
         )
         assert output.data_ptr() == address
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_per_row_ple_api_only_required_by_selected_quantized_table(monkeypatch, quantized):
+    from types import SimpleNamespace
+
+    from hcu_vllm_das import slimquant
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    monkeypatch.delattr(
+        ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", raising=False,
+    )
+    raw = checkpoint_config()
+    if not quantized:
+        raw["mixed_precision"].pop("ngram_embedding")
+    config = slimquant.SlimQuantConfig.from_config(raw)
+    context = SimpleNamespace(model_config=SimpleNamespace(
+        hf_text_config=SimpleNamespace(split_ngram_parts=2),
+    ))
+    monkeypatch.setattr(slimquant, "get_current_vllm_config_or_none", lambda: context)
+    prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
+    if quantized:
+        with pytest.raises(RuntimeError, match="public per-row PLE Core API"):
+            config.get_embedding_method(prefix, object)
+    else:
+        assert isinstance(
+            config.get_embedding_method(prefix, object),
+            ngram_embedding.Qwen4ExpPLEUnquantizedEmbeddingMethod,
+        )

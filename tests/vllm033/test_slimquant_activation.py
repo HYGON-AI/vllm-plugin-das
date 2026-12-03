@@ -13,7 +13,7 @@ from hcu_vllm_das import slimquant_activation as activation
 
 @pytest.fixture
 def registry(monkeypatch):
-    state = dict(owner=None, calls=0, missing=False, commit_failure=False)
+    state = dict(owner=None, calls=0, commit_failure=False)
     config = type('FormatConfig', (), {})
 
     def get(name):
@@ -37,8 +37,7 @@ def registry(monkeypatch):
 
     def load(name):
         if name == 'vllm.models.qwen4_exp.common.ngram_embedding':
-            return SimpleNamespace(Qwen4ExpPLEPerRowEmbeddingMethod=
-                                   None if state['missing'] else object)
+            pytest.fail("format registration must not probe PLE")
         if name == 'hcu_vllm_das.slimquant':
             return SimpleNamespace(SlimQuantConfig=config)
         assert name == 'vllm.model_executor.layers.quantization'
@@ -55,24 +54,6 @@ def registry(monkeypatch):
 def context(required=True):
     return ExtensionContext('0.1.0', '0.33.0', requested_capabilities=
                             {activation.CAPABILITY} if required else ())
-
-
-def test_explicit_capability_required_before_publication(registry):
-    state, _ = registry
-    with pytest.raises(RuntimeError, match='explicit'):
-        activation.activate(context(False))
-    assert state['calls'] == 0
-
-
-def test_missing_core_api_refuses_before_publication_and_allows_clean_retry(registry):
-    state, config = registry
-    state['missing'] = True
-    with pytest.raises(RuntimeError, match='public per-row PLE Core API'):
-        activation.activate(context())
-    assert state['calls'] == 0 and not activation._failure
-    state['missing'] = False
-    activation.activate(context())
-    assert state['owner'] is config
 
 
 def test_foreign_owner_is_never_replaced(registry):
@@ -135,3 +116,30 @@ def test_fork_preserves_idle_publication_and_refuses_in_flight_child(registry, i
     activation._activating = False
     assert os.waitstatus_to_exitcode(status) == 0
     activation.check_health()
+
+
+def test_adapter_discovery_registers_format_without_explicit_request_or_ple(registry):
+    state, config = registry
+    spec = activation.extension_spec()
+    spec.activate(context(False))
+    assert state['owner'] is config and state['calls'] == 1
+    spec.check_health()
+
+
+@pytest.mark.parametrize(('extensions', 'capabilities'), [
+    ({'minimax31_slimquant'}, set()),
+    (set(), {'minimax31-slimquant'}),
+    ({'kimi31_slimquant_exp'}, set()),
+    (set(), {'kimi31-slimquant-preload-experimental'}),
+])
+def test_automatic_registration_leaves_explicit_specialists_in_charge(
+    registry, extensions, capabilities,
+):
+    state, _ = registry
+    selection = ExtensionContext(
+        '0.5.22', '0.33.0',
+        requested_extensions=extensions, requested_capabilities=capabilities,
+    )
+    with pytest.raises(RuntimeError, match='specialized SlimQuant'):
+        activation.extension_spec().activate(selection)
+    assert state['calls'] == 0 and state['owner'] is None
