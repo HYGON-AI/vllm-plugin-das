@@ -172,12 +172,26 @@ from vllm.models.deepseek_v32.nvidia.mtp import DeepseekV32MTP as CoreMTP
 
 
 class Glm53ForCausalLM(CoreModel):
+    def __new__(cls, *, vllm_config, prefix=''):
+        if local_config(vllm_config) is vllm_config:
+            # Preserve Core's platform entry point for every unadmitted config.
+            from vllm.models.deepseek_v32 import GlmMoeDsaForCausalLM
+            return GlmMoeDsaForCausalLM(vllm_config=vllm_config, prefix=prefix)
+        return super().__new__(cls)
+
     def __init__(self,*,vllm_config,prefix=''):
         super().__init__(vllm_config=local_config(vllm_config),prefix=prefix)
         bind_indexers(self,vllm_config)
 
 
 class Glm53MTP(CoreMTP):
+    def __new__(cls, *, vllm_config, prefix=''):
+        if local_config(vllm_config) is vllm_config:
+            # Preserve Core's platform entry point for every unadmitted config.
+            from vllm.models.deepseek_v32 import DeepseekV32MTP
+            return DeepseekV32MTP(vllm_config=vllm_config, prefix=prefix)
+        return super().__new__(cls)
+
     def __init__(self,*,vllm_config,prefix=''):
         super().__init__(vllm_config=local_config(vllm_config),prefix=prefix)
         bind_indexers(self,vllm_config)
