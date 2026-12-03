@@ -634,3 +634,45 @@ def test_packed_aiter_rejects_cpu_offload_before_expert_allocation(monkeypatch):
     monkeypatch.setattr(slimquant_packed_aiter, "get_current_vllm_config_or_none", lambda: cfg)
     with pytest.raises(ValueError, match="resident expert weights"):
         slimquant_packed_aiter.SlimQuantPackedAiterExperts(None)
+
+def test_packed_aiter_ep_loads_global_shards_into_local_slots(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das import slimquant_packed_aiter as packed
+
+    parallel = NS(pcp_size=1, dp_size=1, ep_size=2, tp_size=1, sp_size=1,
+                  use_ep=True, enable_eplb=False)
+    moe = NS(moe_parallel_config=parallel, num_local_experts=2, num_experts=4,
+             experts_per_token=2, activation="silu", is_act_and_mul=True,
+             moe_backend="aiter")
+    monkeypatch.setattr(packed, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(packed.lifecycle, "check_health", lambda: None)
+    method = packed.SlimQuantPackedAiterExperts(moe)
+    layer = torch.nn.Module()
+    layer.register_buffer("expert_map", torch.tensor([-1, -1, 0, 1], dtype=torch.int32))
+    loaded = []
+
+    def core_weight_loader(param, shard, name, shard_id, expert_id, return_success):
+        loaded.append((shard_id, expert_id, return_success))
+        return True
+
+    method.create_weights(layer, 2, 8, 4, torch.bfloat16, weight_loader=core_weight_loader)
+    param = layer.w13_weight
+    shard = torch.empty((4, 4), dtype=torch.int8)
+    assert param.weight_loader(param, shard, "w13_weight", "w1", 0, True) is False
+    assert param.weight_loader(param, shard, "w13_weight", "w1", 2, True) is True
+    assert param.weight_loader(param, shard, "w13_weight", "w3", 3, True) is True
+    assert loaded == [("w1", 2, True), ("w3", 3, True)]
+    assert layer._slimquant_loaded["w13_weight"] == {(0, "w1"), (1, "w3")}
+
+
+def test_packed_aiter_ep_maps_off_rank_routes_before_padding():
+    import torch
+    from hcu_vllm_das.slimquant_packed_aiter import map_packed_ep_expert_ids
+
+    experts = torch.tensor([-1, -1, 0, 1], dtype=torch.int32)
+    ids = torch.tensor([[0, 3], [2, -1], [1, 3]], dtype=torch.int32)
+    mapped = map_packed_ep_expert_ids(ids, experts)
+    assert mapped.dtype == torch.int32
+    assert mapped.tolist() == [[-1, 1], [0, -1], [-1, 1]]
