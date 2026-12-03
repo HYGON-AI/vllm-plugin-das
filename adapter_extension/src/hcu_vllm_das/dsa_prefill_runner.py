@@ -194,8 +194,8 @@ class LayerSplitPrefillRunnerMixin:
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
                         receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))
-                # Keep existing compute and PCP replay choices for continued
-                # chunks. The new plan only supplies transport page IDs.
+                # Continued chunks keep Core's compute and PCP replay choices.
+                # Their page plan also permits mirroring covered KV in later replay layers.
                 fresh = not scheduler_output.scheduled_cached_reqs.req_ids
                 complete = fresh and all(
                     req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id] == req.prompt_len

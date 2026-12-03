@@ -227,16 +227,19 @@ class PrefillPages:
         # Only independent SWA pools with known fresh pages are registered.
         # The replay cut reads a halo written by the separate full-batch KV
         # pass. Its compact insert alone cannot populate that halo.
-        if not self.complete_prompts or prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
+        if prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
             return False
         layers = self.replay_layers
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
-            if self.mirrored_first_replay(prefix, metadata):
+            if self.complete_prompts and self.mirrored_first_replay(prefix, metadata):
                 return True
-            return (not self.replay_reads_history and prefix != layers.first_swa_prefix
+            # Later replay layers can mirror a continued chunk once the replay
+            # floor restricts every request to KV written in this forward.
+            return ((self.complete_prompts or self.transport_only)
+                    and not self.replay_reads_history and prefix != layers.first_swa_prefix
                     and prefix in self.swa_replay_by_prefix)
-        return True
+        return self.complete_prompts
 
     def local_write_history(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch

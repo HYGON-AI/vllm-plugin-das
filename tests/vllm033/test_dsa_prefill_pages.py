@@ -548,7 +548,8 @@ def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
 
 
 @pytest.mark.parametrize('count,keep', [(320, False), (64, False), (320, True)])
-def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
+@pytest.mark.parametrize('continued', [False, True])
+def test_prefix_hit_swa_transfers_only_missing_history(count, keep, continued):
     import torch
     from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
 
@@ -558,11 +559,17 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
     req.num_computed_tokens, req.scheduled = start, count
     ids = req.block_ids[2]
     batch = output(req)
+    if continued:
+        batch.scheduled_new_reqs.clear()
+        batch.scheduled_cached_reqs.req_ids = [req.req_id]
+        batch.hcu_prefill_continuations = (
+            PrefillRequest(req.req_id, start, len(req.prompt_token_ids), req.block_ids, keep),
+        )
     group = PageGroup(2, size, 64, (cut, later), window)
     assert set(fresh_prefill_page_ids(batch, (group,))[2]) == set(ids)
     # Old SWA pages may have been freed. The planner must never transfer them.
     ids[:(start-window+1)//size] = [0] * ((start-window+1)//size)
-    plan = PrefillPages({}, {}, complete_prompts=True)
+    plan = PrefillPages({}, {}, complete_prompts=not continued, transport_only=continued)
     layers = NS(window=window, first_swa_prefix=cut, replay_batch=None)
     state = NS(decoder_replay_layers=layers,
                vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
@@ -571,7 +578,7 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
     def blocks(first, stop):
         return {ids[pos // size] for pos in range(first, stop)}
     assert set(plan.ids(cut, meta).tolist()) == blocks(start-window+1, start+count)
-    assert plan.can_fill_swa(cut, meta)
+    assert plan.can_fill_swa(cut, meta) is not continued
     assert set(plan.local_write_history(cut, meta).tolist()) == blocks(start-window+1, start)
     layers.replay_batch = NS(forward_context=NS(attn_metadata=meta))
     trimmed = count > window and not keep
