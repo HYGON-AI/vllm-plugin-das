@@ -595,7 +595,7 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep, continued):
     def blocks(first, stop):
         return {ids[pos // size] for pos in range(first, stop)}
     assert set(plan.ids(cut, meta).tolist()) == blocks(start-window+1, start+count)
-    assert plan.can_fill_swa(cut, meta) is not continued
+    assert plan.can_fill_swa(cut, meta)
     assert set(plan.local_write_history(cut, meta).tolist()) == blocks(start-window+1, start)
     layers.replay_batch = NS(forward_context=NS(attn_metadata=meta))
     trimmed = count > window and not keep

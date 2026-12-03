@@ -239,7 +239,9 @@ class PrefillPages:
             return ((self.complete_prompts or self.transport_only)
                     and not self.replay_reads_history and prefix != layers.first_swa_prefix
                     and prefix in self.swa_replay_by_prefix)
-        return self.complete_prompts
+        # The full forward gathers all new rows, including in continued
+        # chunks. The owner still supplies the historical window pages.
+        return self.complete_prompts or self.transport_only
 
     def local_write_history(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch
