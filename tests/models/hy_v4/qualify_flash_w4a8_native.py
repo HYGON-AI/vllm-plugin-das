@@ -9,6 +9,7 @@ Synthetic operator checks do not establish full-model accuracy.
 import argparse
 import importlib.util
 import json
+import math
 from pathlib import Path
 import traceback
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ import torch
 def error(actual, expected):
     a, b = actual.float(), expected.float()
     return {
-        'finite': bool(torch.isfinite(a).all()),
+        'finite': bool(torch.isfinite(a).all() & torch.isfinite(b).all()),
         'nrmse': float((a - b).norm() / b.norm().clamp_min(1e-10)),
         'max_abs': float((a - b).abs().max()),
         'cosine': float(torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0)),
@@ -28,7 +29,11 @@ def error(actual, expected):
 
 def checked(actual, expected):
     result = error(actual, expected)
-    if not result['finite'] or result['nrmse'] > 0.03:
+    if (
+        not result['finite']
+        or not all(math.isfinite(result[key]) for key in ('nrmse', 'max_abs', 'cosine'))
+        or result['nrmse'] > 0.03
+    ):
         raise AssertionError(result)
     return result
 
