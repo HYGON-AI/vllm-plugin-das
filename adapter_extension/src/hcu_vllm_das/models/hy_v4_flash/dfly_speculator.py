@@ -169,7 +169,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self._hy4_pd_role = None
         from ..hy4_standard.decode_graph import enabled as standard_decode_graph
         self._allows_graph_target = standard_decode_graph(vllm_config)
-        if vllm_config.kv_transfer_config is not None and not hisparse:
+        if not hisparse and (
+            vllm_config.kv_transfer_config is not None
+            or vllm_config.parallel_config.prefill_context_parallel_size != 1
+        ):
             from ..hy4_standard.pd_policy import classify_standard_hy4_role
             self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
         if (

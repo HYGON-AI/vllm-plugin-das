@@ -77,14 +77,16 @@ def validate_standard_pd_parallel(parallel, *, kv_role, enforce_eager,
 def classify_standard_hy4_role(config):
     """Return producer/decode only for an explicit standard VL target.
 
-    Local DP16 target-only VL remains a decode role. A connector, if present,
-    must be this installed direct Mooncake owner. No other connector or PCP
-    topology is silently granted producer admission.
+    Standalone PCP16 HT remains a one-token prefill role; local DP16 is decode.
+    A connector, if present, must be this installed direct Mooncake owner.
+    Other connectors and topologies remain unsupported.
     """
     if not is_standard_vl_target(config.model_config.hf_config):
         raise ValueError("Standard VL role requires the explicit VL target identity")
     transfer = getattr(config, "kv_transfer_config", None)
     role = "kv_consumer"
+    if transfer is None and config.parallel_config.prefill_context_parallel_size == 16:
+        role = "kv_producer"
     if transfer is not None:
         if (
             getattr(transfer, "kv_connector", None) != "MooncakeConnector"
