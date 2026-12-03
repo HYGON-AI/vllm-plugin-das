@@ -6,8 +6,10 @@ import torch
 
 from .dsa_cache_pools import indexer_receive_slot
 from .dsa_prefill_pages import (
+    FirstSwaReplay,
     PageGroup,
     PrefillPages,
+    active_prefill_pages,
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
     prefill_pages_scope,
@@ -83,12 +85,13 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
     if replay is not None and not all(hasattr(replay, name) for name in
                                       ('window', 'first_swa_prefix', 'replay_batch')):
         return
+    keep_prompt_rows = (replay is not None and
+                        model_state.vllm_config.aux_output_config.enable_return_routed_experts)
     plan = fresh_swa_prefill_page_ids(
         batch, groups,
         requests=requests,
         replay_window=replay.window if replay is not None else None,
-        keep_prompt_rows=(replay is not None and
-                          model_state.vllm_config.aux_output_config.enable_return_routed_experts),
+        keep_prompt_rows=keep_prompt_rows,
     )
     if plan is None:
         return
@@ -96,7 +99,7 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
     if replay is not None:
         pages.replay_reads_history = any(
             batch.num_scheduled_tokens[req.req_id] <= replay.window
-            or model_state.vllm_config.aux_output_config.enable_return_routed_experts
+            or keep_prompt_rows
             or req.keep_prompt_rows
             for req in cached)
     pages.replay_layers = replay
@@ -123,6 +126,8 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
                 ids = first_replay if prefix == replay.first_swa_prefix else later_replay
                 if ids is not None:
                     pages.swa_replay_by_prefix[prefix] = uploaded[ids]
+                elif prefix == replay.first_swa_prefix and not pages.complete_prompts:
+                    pages.first_swa_replay = FirstSwaReplay(group, requests, keep_prompt_rows)
 
 
 class LayerSplitPrefillRunnerMixin:
@@ -133,6 +138,32 @@ class LayerSplitPrefillRunnerMixin:
         if supports_balanced_replay(self.vllm_config):
             return WindowBalancedPCPManager
         return super().pcp_manager_cls
+
+    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+        batch = super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        pages = active_prefill_pages()
+        plan = None if pages is None else pages.first_swa_replay
+        if plan is None or batch.pcp is None or not batch_req_state.is_prefilling_np.all():
+            return batch
+
+        req_ids = batch_req_state.req_ids
+        computed = self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+        if any(int(start) != plan.requests[rid].num_computed_tokens
+               for rid, start in zip(req_ids, computed, strict=True)):
+            return batch
+
+        from vllm.v1.attention.backend import max_decode_query_len
+
+        # Use Core's batch order and the same partitioner that just built this
+        # rank's input. All ranks derive the same union without a collective.
+        manager = self.pcp_manager
+        lengths = batch_req_state.num_scheduled_tokens
+        chunks = (manager._iter_rank_chunks(rank, lengths, batch_req_state.is_prefilling_np)
+                  for rank in range(manager.pcp_world_size))
+        ids = plan.page_ids(req_ids, lengths, chunks, max_decode_query_len(self.vllm_config))
+        if ids is not None:
+            pages.swa_replay_by_prefix[pages.replay_layers.first_swa_prefix] = _upload(ids, self.device)
+        return batch
 
     def execute_model(self, scheduler_output, intermediate_tensors=None, *args, **kwargs):
         pages = None

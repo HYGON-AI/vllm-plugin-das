@@ -164,6 +164,42 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     return result
 
 
+@dataclass(frozen=True)
+class FirstSwaReplay:
+    group: PageGroup
+    requests: dict[str, PrefillRequest]
+    keep_prompt_rows: bool
+
+    def page_ids(self, req_ids, lengths, rank_chunks, decode_threshold):
+        """Match Core's first replay SWA view across all PCP ranks."""
+        window = self.group.sliding_window
+        assert window is not None
+        requests = [self.requests[rid] for rid in req_ids]
+        starts = [req.num_computed_tokens for req in requests]
+        cuts = [
+            start + max(0, int(length) - window)
+            if not (self.keep_prompt_rows or req.keep_prompt_rows) else start
+            for req, start, length in zip(requests, starts, lengths, strict=True)
+        ]
+        selected = set()
+        for chunks in rank_chunks:
+            in_prefill = False
+            # Core orders the rank's segments by request and then query offset.
+            for index, offset, count in sorted(chunks):
+                end = starts[index] + offset + count
+                kept = max(0, min(count, end - cuts[index]))
+                in_prefill |= kept > decode_threshold
+                # Before the first prefill row, zero-query rows contribute no
+                # decode indices. After it, Core still gathers their old halo.
+                if kept or (in_prefill and window > 1):
+                    first = max(0, end - kept - window + 1)
+                    active = _request_pages(requests[index], self.group, first, end)
+                    if active is None:
+                        return None
+                    selected.update(active)
+        return tuple(sorted(selected))
+
+
 @dataclass
 class PrefillPages:
     by_prefix: dict
@@ -179,6 +215,7 @@ class PrefillPages:
     has_cached_prefix: bool = False
     mirrored_cut: tuple[str, object] | None = None
     transport_only: bool = False
+    first_swa_replay: FirstSwaReplay | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:

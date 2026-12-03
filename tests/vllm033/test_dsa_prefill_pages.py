@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from hcu_vllm_das.dsa_prefill_pages import (
+    FirstSwaReplay,
     PageGroup,
     PrefillRequest,
     PrefillPages,
@@ -12,6 +13,7 @@ from hcu_vllm_das.dsa_prefill_pages import (
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
     prefill_pages_scope,
+    prefill_requests,
 )
 
 
@@ -402,12 +404,14 @@ def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
 @pytest.mark.parametrize('lengths,keep', [
     ((32768,), False), ((257,), False), ((129,), False), ((128,), False),
     ((17,), False), ((3,), False), ((257, 513, 17), False),
+    ((1536, 6656, 6656, 6656, 6656, 4608), False),
     ((129, 256, 9), True),
 ])
 @pytest.mark.parametrize('size', [32, 64])
+@pytest.mark.parametrize('pcp_size', [4, 8])
 @pytest.mark.parametrize('continuation', [False, True])
 def test_swa_plans_match_old_reads_across_native_pcp_partitions(
-        monkeypatch, lengths, keep, size, continuation):
+        monkeypatch, lengths, keep, size, pcp_size, continuation):
     import numpy as np
     import torch
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -435,11 +439,15 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
     plans = fresh_swa_prefill_page_ids(batch, (group,), replay_window=window)[2]
     monkeypatch.setattr(runtime, '_source_block_sizes', {name: size})
     pcp = PCPManager.__new__(PCPManager)
-    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = 8, 1, True
+    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = pcp_size, 1, True
+    rank_chunks = [
+        list(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
+        for rank in range(pcp.pcp_world_size)
+    ]
     for mode, planned in zip(('full', 'first', 'later'), plans):
         selected = set()
-        for rank in range(pcp.pcp_world_size):
-            segments = sorted(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
+        for chunks in rank_chunks:
+            segments = sorted(chunks)
             if not segments:
                 continue
             ends, queries, floors, tables = [], [], [], []
@@ -478,8 +486,10 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
             selected.update(runtime._live_block_ids({name: meta}, name, num_blocks))
         if planned is None:
             assert mode == 'first' and (len(reqs) > 1 or continuation)
-        else:
-            assert set(planned) == selected
+            requests = prefill_requests(batch)
+            planned = FirstSwaReplay(group, requests, False).page_ids(
+                [req.req_id for req in reqs], lengths, rank_chunks, 6)
+        assert set(planned) == selected
 
 
 def test_swa_plan_selects_actual_replay_context():
