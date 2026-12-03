@@ -5,6 +5,10 @@ storage, expose dense read-only K=[K0,V0,K1] and V=[V0,K1,V1] views and
 double the block indices. Each real K/V page keeps its original address;
 neither the allocator nor the cache contents change. Only the small block
 table and noncontiguous query/metadata need materialization during decode.
+
+A cache whose virtual page span outgrows the vendor's signed-32-bit indexing
+is routed to Core's stride-aware kernel instead, which keeps the original
+strided pages and never materializes the allocated cache.
 """
 
 from collections.abc import Callable
@@ -12,6 +16,11 @@ from math import prod
 from typing import Any
 
 import torch
+
+from hcu_vllm_das.attention.oversized_pa import (
+    exceeds_vendor_int32_span,
+    run_stride_aware_paged_attention,
+)
 
 
 def _page_view(cache: torch.Tensor) -> tuple[torch.Tensor, int | None]:
@@ -42,9 +51,18 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
     value, vratio = _page_view(arguments["v"])
     if kratio != vratio:
         raise ValueError("HCU PA requires K and V to have the same page stride")
+    if kratio is None or exceeds_vendor_int32_span(key, value):
+        # A subpage padding gap cannot be represented by integer PA page IDs,
+        # and virtual pages double the addressable span for fused K/V storage.
+        # Both cases must stay off the vendor's signed-32-bit indexing. The
+        # stride-aware consumer keeps the *original* strided pages, so it takes
+        # the un-remapped cache and block table.
+        if kwargs.get("return_softmax_lse", False):
+            return _run_gathered_fallback(vendor, kwargs)
+        return run_stride_aware_paged_attention(kwargs)
     arguments.update(k=key, v=value)
     table = arguments["block_table"]
-    if kratio is not None and kratio != 1:
+    if kratio != 1:
         table = table * kratio
     # Core's gather also assumes dense table columns on the padding fallback.
     arguments["block_table"] = table.contiguous()
@@ -57,17 +75,25 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
     if output is not None and not output.is_contiguous():
         arguments["out"] = torch.empty_like(output, memory_format=torch.contiguous_format)
     if kratio is None:
-        # A subpage padding gap cannot be represented by integer PA page IDs.
-        # Gather only the active contexts with the existing bounded native
-        # composition; never materialize the complete allocated KV cache.
-        from hcu_vllm_das.attention.e4m3_attention import _prefill
-
-        if output is None:
-            arguments["out"] = torch.empty_like(
-                arguments["q"], memory_format=torch.contiguous_format)
-        result = _prefill(vendor, arguments)
+        result = _run_gathered_fallback(vendor, arguments)
     else:
         result = vendor(**arguments)
+    if output is not None and arguments["out"] is not output:
+        output.copy_(arguments["out"])
+        return output
+    return result
+
+
+def _run_gathered_fallback(vendor: Callable[..., Any], arguments: dict[str, Any]) -> Any:
+    """Gather only the active contexts through the bounded native composition."""
+    from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+    output = arguments.get("out")
+    if output is None:
+        arguments["out"] = torch.empty_like(
+            arguments["q"], memory_format=torch.contiguous_format
+        )
+    result = _prefill(vendor, arguments)
     if output is not None and arguments["out"] is not output:
         output.copy_(arguments["out"])
         return output
