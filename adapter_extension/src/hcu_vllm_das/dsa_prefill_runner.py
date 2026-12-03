@@ -61,6 +61,21 @@ def _upload(ids, device):
         device, non_blocking=True)
 
 
+def _upload_page_lists(page_lists, device):
+    # All page IDs are known on the host. Copy them once, then share immutable
+    # contiguous views across the layers that use each list.
+    offsets = {}
+    packed = []
+    for ids in page_lists:
+        if ids is not None and ids not in offsets:
+            offsets[ids] = len(packed)
+            packed.extend(ids)
+    if not offsets:
+        return {}
+    storage = _upload(packed, device)
+    return {ids: storage.narrow(0, offset, len(ids)) for ids, offset in offsets.items()}
+
+
 def _is_mooncake_producer(config):
     transfer = getattr(config, 'kv_transfer_config', None)
     if (transfer is None or transfer.kv_role != 'kv_producer'
@@ -105,10 +120,6 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
     pages.replay_layers = replay
     for group in groups:
         full, first_replay, later_replay = plan[group.slot]
-        uploaded = {}
-        for ids in (full, first_replay, later_replay):
-            if ids is not None and ids not in uploaded:
-                uploaded[ids] = _upload(ids, device)
         # The native all-gather writes the suffix on every rank. Only pages
         # intersecting the preceding window still need the owner's contents.
         history = set()
@@ -117,7 +128,9 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
             first = max(0, start - group.sliding_window + 1) // group.block_size
             stop = (start + group.block_size - 1) // group.block_size
             history.update(req.block_ids[group.slot][first:stop])
-        history_ids = _upload(sorted(history), device) if history else None
+        history = tuple(sorted(history)) if history else None
+        uploaded = _upload_page_lists((full, first_replay, later_replay, history), device)
+        history_ids = uploaded.get(history)
         for prefix in group.prefixes:
             if history_ids is not None:
                 pages.swa_history_by_prefix[prefix] = history_ids
@@ -189,8 +202,9 @@ class LayerSplitPrefillRunnerMixin:
                     if requests is not None else None)
             if plan is not None:
                 by_prefix, receive_slots = {}, {}
+                main_ids = _upload_page_lists(plan.values(), self.device)
                 for group in main_groups:
-                    ids = _upload(plan[group.slot], self.device)
+                    ids = main_ids[plan[group.slot]]
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
                         receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))

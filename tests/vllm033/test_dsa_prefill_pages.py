@@ -492,6 +492,23 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
         assert set(planned) == selected
 
 
+def test_packed_page_lists_preserve_ids_in_one_upload(monkeypatch):
+    import torch
+    from hcu_vllm_das import dsa_prefill_runner as runner
+
+    upload = Mock(wraps=runner._upload)
+    monkeypatch.setattr(runner, '_upload', upload)
+    device = torch.device('cpu')
+    lists = [(7, 11), None, (), (3, 7), (7, 11)]
+    views = runner._upload_page_lists(lists, device)
+    upload.assert_called_once_with([7, 11, 3, 7], device)
+    assert {ids: view.tolist() for ids, view in views.items()} == {
+        (7, 11): [7, 11], (): [], (3, 7): [3, 7]}
+    assert views[(3, 7)].is_contiguous()
+    assert views[(3, 7)].storage_offset() == 2
+    assert views[(3, 7)].untyped_storage().data_ptr() == views[(7, 11)].untyped_storage().data_ptr()
+
+
 def test_swa_plan_selects_actual_replay_context():
     import torch
     from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
