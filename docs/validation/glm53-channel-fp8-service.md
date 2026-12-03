@@ -46,3 +46,26 @@ Report SHA256:a8789d7bd24f3f7ace132a3e0cc4044a57380f3a11cea4586d73b65eb7d234b6
 Service log SHA256:acbe9c0dd77d6247755934e3dfe0d57f606743c91e8cd9be4b8c193099e7660d
 No028 equivalence, clean lifecycle, other topology or installed-wheel acceptance claim.
 AI-assisted implementation; human-operated full-model evaluation.
+
+## Review repair after the historical model run
+
+The platform factory now delegates unadmitted GLM configurations and unrelated
+DeepSeek MTP to the Core platform entry, retaining AMD/CUDA dispatch.
+Checkpoint postprocessing repacks newly loaded raw tensors, copies packed values
+into Core's saved Graph-owned parameters and binds quantization/kernel state to
+those final owners before Core restores them.
+
+Five CPU production-owner cases pass: three non-admitted dispatch cases,
+specialized target/MTP admission, and two checkpoint generations through the
+real Core parameter restoration function with stable retained addresses and
+updated values. The packing/native factory leaf is doubled on CPU. On the old
+source these same tests produce4fail/1pass, including Prepared AITER weights
+changed. This does not qualify native packing, GPU Graph replay or public engine
+reload. Full model/HumanEval was not rerun after this functional repair.
+
+Strict source/build-wheel package boundary:5pass. Mixed-tier CI contracts:7pass.
+Full tests/ci:116run with3failures/2errors. Pristine PR head3d4228e in the same
+environment has4failures/2errors, the extra failure is the repaired HCU marker.
+The five shared failures are installed-origin/prepared-pair contracts, retained
+as baseline failures; no all-CI-green claim is made. An isolated interpreter
+control retains those five failures.

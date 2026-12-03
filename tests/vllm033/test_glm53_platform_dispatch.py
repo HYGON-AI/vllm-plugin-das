@@ -26,4 +26,3 @@ def test_admitted_config_keeps_specialized_owner(monkeypatch):
     monkeypatch.setattr(owner,'local_config',lambda _:object())
     assert isinstance(owner.Glm53ForCausalLM.__new__(owner.Glm53ForCausalLM,vllm_config=cfg),owner.Glm53ForCausalLM)
     assert isinstance(owner.Glm53MTP.__new__(owner.Glm53MTP,vllm_config=cfg),owner.Glm53MTP)
-

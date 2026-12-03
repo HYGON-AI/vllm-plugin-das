@@ -126,11 +126,22 @@ class Glm53ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
                 or getattr(layer,'swiglu_beta',None) not in (None,0.0)):
             raise ValueError('GLM AITER does not admit clamped/custom SwiGLU')
         tensors=(layer.w13_weight,layer.w2_weight,layer.w13_weight_scale,layer.w2_weight_scale)
-        if self.prepared is not None:
-            self.prepared.validate_bindings(tensors)
+        if self.prepared is not None and self.prepared.is_current(tensors):
             return
         selected=common.get_config(problem(1),use_shuffle=True,solution_type=None)
         self.prepared=common.prepare_weights(*tensors,selected).copy_into(tensors)
+        # Core creates raw staging parameters during checkpoint reload, then
+        # restores Graph-owned kernel storage. Pack the new checkpoint first,
+        # copy into those retained owners and construct quant/kernel bindings
+        # against the final parameters, not the temporary staging allocation.
+        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+        info = get_layerwise_info(layer)
+        if info.kernel_tensors is not None:
+            names = ('w13_weight', 'w2_weight', 'w13_weight_scale', 'w2_weight_scale')
+            retained = tuple(info.kernel_tensors[0][name] for name in names)
+            self.prepared = self.prepared.copy_into(retained)
+            for name, parameter in zip(names, retained):
+                layer.register_parameter(name, parameter)
         self.moe_quant_config=self.get_fused_moe_quant_config(layer)
         self.moe_kernel=make_fp8_moe_kernel(self.moe_quant_config,self.moe,self.experts_cls,
                                           self.fp8_backend,routing_tables=layer._expert_routing_tables())
