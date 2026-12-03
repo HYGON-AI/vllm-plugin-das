@@ -727,3 +727,12 @@ record this as a deployment condition for the tested runtime; do not generalize
 it to other builds or claim a native source fix. Keep P/D model output, Graph,
 accuracy, performance and server lifecycle gates separate; changing SDMA or
 transport would be a distinct diagnostic.
+
+For GLM DSA channel-FP8 with explicit AITER on HCU, do not globally admit the
+ROCm/CDNA helpers. Retain Core models, CT loading and TP, and qualify a scoped
+expert provider. Audit vendor MOE_C packing separately from execution MODE/M
+tiles; PADDED_K affects storage and unknown packing fields stay strict. Preserve
+raw canonical weights until post-load packing, include the provider policy in
+compile factors, and keep metadata/shuffle checks separate from GPU numerics,
+changing-input Graph and full GLM/MTP/HumanEval qualification. See
+../../docs/validation/glm53-channel-fp8-candidate.md.
