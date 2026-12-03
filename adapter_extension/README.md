@@ -464,6 +464,9 @@ qualification is not full-model accuracy or performance acceptance.
 
 ## AITER INT8 backend
 
+MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton
+fallback boundaries: [validation record](../docs/validation/vllm033-minimax-m25-int8-tp8.md).
+
 Select `--moe-backend aiter`. On compatible gfx936 and gfx938 hosts the
 independent extension registers automatically; neither
 `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES` nor
