@@ -29,6 +29,62 @@ def scope():
     return cfg, moe, prepare
 
 
+def standard_producer_scope(inner=False):
+    cfg, moe, prepare = scope()
+    target = NS(model_type='hy_v4', hy4_standard_vl=True)
+    cfg.model_config.hf_config = target if inner else NS(
+        model_type='hy_v4_vl', architectures=['HYV4VLForConditionalGeneration'],
+        text_config=target)
+    cfg.model_config.is_multimodal_model = True
+    cfg.model_config.multimodal_config = NS(get_limit_per_prompt=lambda kind: 0)
+    cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
+        kv_connector_module_path='hcu_vllm_das.hy4_pcp_mooncake', kv_role='kv_producer')
+    cfg.speculative_config = NS(method='dfly')
+    cfg.attention_config = NS(hisparse_config=None)
+    return cfg, moe, prepare
+
+
+@pytest.mark.parametrize('inner', [False, True])
+def test_standard_text_only_producer_reuses_same_int8_wire(monkeypatch, inner):
+    m = owned()
+    monkeypatch.setattr(m, '_device_arch', lambda: 'gfx938')
+    assert m._supported(*standard_producer_scope(inner))
+
+
+@pytest.mark.parametrize('change', ['image', 'video', 'no_mm_limits', 'foreign_model',
+    'unmarked_inner', 'wrong_architecture', 'consumer', 'foreign_connector',
+    'foreign_owner', 'no_transfer', 'no_dfly', 'other_spec', 'hisparse'])
+def test_standard_int8_wire_rejects_unverified_roles(monkeypatch, change):
+    m = owned()
+    cfg, moe, prepare = standard_producer_scope(change == 'unmarked_inner')
+    monkeypatch.setattr(m, '_device_arch', lambda: 'gfx938')
+    if change in ('image', 'video'):
+        cfg.model_config.multimodal_config.get_limit_per_prompt = lambda kind: int(kind == change)
+    elif change == 'no_mm_limits':
+        cfg.model_config.multimodal_config = None
+    elif change == 'foreign_model':
+        cfg.model_config.hf_config.model_type = 'other'
+    elif change == 'unmarked_inner':
+        cfg.model_config.hf_config.hy4_standard_vl = False
+    elif change == 'wrong_architecture':
+        cfg.model_config.hf_config.architectures = ['OtherVL']
+    elif change == 'consumer':
+        cfg.kv_transfer_config.kv_role = 'kv_consumer'
+    elif change == 'foreign_connector':
+        cfg.kv_transfer_config.kv_connector = 'OtherConnector'
+    elif change == 'foreign_owner':
+        cfg.kv_transfer_config.kv_connector_module_path = 'other.module'
+    elif change == 'no_transfer':
+        cfg.kv_transfer_config = None
+    elif change == 'no_dfly':
+        cfg.speculative_config = None
+    elif change == 'other_spec':
+        cfg.speculative_config.method = 'mtp'
+    elif change == 'hisparse':
+        cfg.attention_config.hisparse_config = object()
+    assert not m._supported(cfg, moe, prepare)
+
+
 @pytest.mark.parametrize('master,child,want', [(None,None,False),
     (None,'1',False),('0','1',False),('1',None,False),('1','0',False),('1','1',True)])
 def test_opt_in_and_master_rollback(monkeypatch, master, child, want):

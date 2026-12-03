@@ -78,9 +78,55 @@ def standard_skip_topk(config):
     return _STOCK_SKIP(config)
 
 
+def _snapshot_indexer_constructor():
+    import os
+    from hcu_adapter.infra.kill_switch import op_disabled
+    from ...environment import custom_ops_enabled
+
+    mode = os.environ.get('VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP', '0')
+    if mode not in ('0', '1'):
+        raise ValueError('VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP must be 0 or 1')
+    native_init = _STOCK_INDEXER.__init__
+    if (mode == '0' or not custom_ops_enabled()
+            or op_disabled('hy4_prefill_workspace')):
+        return native_init
+    from vllm.config import get_current_vllm_config
+    from .pd_policy import DIRECT_MOONCAKE_MODULE, is_standard_dfly_pd
+
+    cfg = get_current_vllm_config()
+    if not is_standard_dfly_pd(cfg):
+        return native_init
+    model, p = cfg.model_config, cfg.parallel_config
+    transfer = cfg.kv_transfer_config
+    mm = model.multimodal_config
+    if (
+        not cfg.use_v2_model_runner or model.enforce_eager is not True
+        or str(model.dtype) != 'torch.bfloat16' or cfg.compilation_config.mode != 0
+        or mm is None or any(mm.get_limit_per_prompt(kind) != 0
+                            for kind in ('image', 'video'))
+        or transfer.kv_role != 'kv_producer'
+        or transfer.kv_connector != 'MooncakeConnector'
+        or transfer.kv_connector_module_path != DIRECT_MOONCAKE_MODULE
+        or (p.tensor_parallel_size, p.pipeline_parallel_size,
+            p.prefill_context_parallel_size, p.decode_context_parallel_size,
+            p.data_parallel_size) != (1, 1, 16, 1, 1)
+        or not p.enable_expert_parallel or p.all2all_backend != 'deepep_high_throughput'
+        or any(getattr(p, name, False) for name in (
+            'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'use_ubatching'))
+        or cfg.scheduler_config.async_scheduling or cfg.lora_config is not None
+        or cfg.attention_config.hisparse_config is not None
+        or cfg.cache_config.cache_dtype not in ('auto', 'bfloat16')
+    ):
+        return native_init
+    from ...hy4_indexer_backend import HcuHY4WorkspaceIndexer
+    # The indexer's K cache is independently FP8; MLA's BF16 cache is untouched.
+    # Reuse the private native constructor/cache binding and metadata builder.
+    return HcuHY4WorkspaceIndexer.__init__
+
+
 class HYV4SnapshotIndexer(_STOCK_INDEXER):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        _snapshot_indexer_constructor()(self, *args, **kwargs)
         self.topk_snapshot = None
 
     def forward(self, hidden_states, qr, positions, rotary_emb):

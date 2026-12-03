@@ -42,17 +42,15 @@ from .vl_cudagraph import HYV4VLEncoderCudaGraphMixin
 
 
 def validate_vl_runtime(vllm_config):
-    """Admit only the owned eager TP path before constructing either tower."""
+    """Validate the owned target execution policy before constructing either tower."""
     from vllm.model_executor.models import ModelRegistry
 
-    from ..hy_v4_flash.dfly_topology import validate_standard_hy4_parallel
-    from .model import require_eager
+    from .model import require_execution_mode
+    from .pd_runtime import runtime_role
 
-    require_eager(vllm_config)
+    require_execution_mode(vllm_config)
     parallel = vllm_config.parallel_config
-    validate_standard_hy4_parallel(
-        parallel, enforce_eager=vllm_config.model_config.enforce_eager
-    )
+    role = runtime_role(vllm_config)
     if (
         parallel.enable_eplb
         or parallel.enable_elastic_ep
@@ -62,19 +60,26 @@ def validate_vl_runtime(vllm_config):
         raise ValueError(
             "Standard HY4 VL does not admit EPLB, elastic EP or microbatching"
         )
-    if (
-        vllm_config.kv_transfer_config is not None
-        or vllm_config.lora_config is not None
-    ):
-        raise ValueError("Standard HY4 VL does not admit KV transfer or LoRA")
+    if vllm_config.lora_config is not None:
+        raise ValueError("Standard HY4 VL does not admit LoRA")
     if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
         raise ValueError("Standard HY4 VL does not admit HiSparse")
     entry = ModelRegistry.models.get("HYV4ForCausalLM")
-    if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != (
+    expected = (
         "hcu_vllm_das.models.hy4_ct",
         "HcuHY4CTForCausalLM",
-    ):
+    )
+    from ... import static_eplb_runtime
+
+    if static_eplb_runtime.enabled(vllm_config):
+        static_eplb_runtime.validate_config(vllm_config)
+        expected = (
+            "hcu_vllm_das.models.hy4_static",
+            "HcuHY4StaticForCausalLM",
+        )
+    if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != expected:
         raise ValueError("Standard HY4 VL requires the owned HY4 CT model factory")
+    return role
 
 
 class HYV4VLImagePixelInputs(TensorSchema):
@@ -139,8 +144,9 @@ class HYV4VLForConditionalGeneration(
         raise ValueError(f"Unsupported HYV4 VL modality: {modality}")
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        validate_vl_runtime(vllm_config)
+        role = validate_vl_runtime(vllm_config)
         super().__init__()
+        self._hy4_role = role
         self.model_config = vllm_config.model_config
         self.config = vllm_config.model_config.hf_config
         self.multimodal_config = vllm_config.model_config.get_multimodal_config()
@@ -268,6 +274,13 @@ class HYV4VLForConditionalGeneration(
     def compute_logits(self, hidden_states):
         return self.language_model.compute_logits(hidden_states)
 
+    def get_model_state_cls(self):
+        if self._hy4_role == "producer":
+            from .pcp_model_state import HYV4PCPProducerModelState
+            return HYV4PCPProducerModelState
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+        return DefaultModelState
+
     def get_expert_mapping(self):
         return self.language_model.get_expert_mapping()
 
@@ -277,6 +290,14 @@ class HYV4VLForConditionalGeneration(
             connector="visual.perceive",
             tower_model=["visual.embeddings", "visual.layers"],
         )
+
+    def process_weights_after_loading(self) -> None:
+        # Core invokes a model-level post-load hook only on this root wrapper.
+        # Static routing must be published after all inner expert packing.
+        from ..hy4_static import HcuHY4StaticForCausalLM
+
+        if isinstance(self.language_model, HcuHY4StaticForCausalLM):
+            self.language_model.process_weights_after_loading()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(
