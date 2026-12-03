@@ -71,6 +71,13 @@ def _layout_key(problem, config):
     if shuffled:
         if config.solution_type == "asm":
             packing = (config.config.get("SOL_ID1"), config.config.get("SOL_ID2"))
+        elif (config.solution_type == "moe_c"
+              and config.quant_type == "fp8_w8a8"
+              and set(config.config) <= {"MODE", "BLOCK_SIZE_M", "PADDED_K"}):
+            # The audited vendor FP8 MOE_C shuffle uses GEMM2 layout for both
+            # weights. MODE and M tile choose execution, not packing; only
+            # PADDED_K changes storage. Keep unknown configurations strict.
+            packing = ("moe_c-fp8-gemm2-v1", config.config.get("PADDED_K"))
         else:
             packing = tuple(
                 sorted((key, repr(value)) for key, value in config.config.items())
