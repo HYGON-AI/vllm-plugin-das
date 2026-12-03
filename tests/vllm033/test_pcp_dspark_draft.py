@@ -86,7 +86,7 @@ def test_owned_model_binds_private_config_and_restores_parent():
 
     def native_init(self, *, vllm_config, prefix=''):
         torch.nn.Module.__init__(self)
-        self.model = NS(layers=[], markov_head=NS(markov_w2=None))
+        self.model = NS(layers=[], markov_head=NS(markov_w2=None), confidence_head=None)
         assert vllm_config is get_current_vllm_config()
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
         seen.append(moe_pcp_size(vllm_config))
@@ -96,9 +96,14 @@ def test_owned_model_binds_private_config_and_restores_parent():
             patch.object(DSparkDeepseekV4ForCausalLM, '__init__', native_init),
             patch.object(HcuDSV41CTW4A8Config, 'get_scheme_dict', return_value=None),
         ):
-            HcuDSparkDeepseekV41ForCausalLM(vllm_config=cfg)
+            model = HcuDSparkDeepseekV41ForCausalLM(vllm_config=cfg)
         assert get_current_vllm_config() is cfg
     assert seen == [8]
+    is_unused = model.is_unused_checkpoint_weight
+    assert is_unused('layers.0.attn.wkv.weight')
+    assert is_unused('mtp.0.confidence_head.weight')
+    assert not is_unused('mtp.0.attn.wkv.weight')
+    assert not is_unused('mtp.2.markov_head.head.weight')
 
 
 @pytest.mark.parametrize('mutation', ['capacity', 'width', 'backend'])

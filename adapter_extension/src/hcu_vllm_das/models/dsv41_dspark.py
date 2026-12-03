@@ -4,8 +4,8 @@
 The native loader and the compressed-tensors scale-alias load view belong to the
 adapter (`hcu_adapter.dsv41_draft_weight_alias`): they are the naming bridge the
 distinct channel-FP8 route creates, which is an adapter route this plugin does
-not own. This plugin owns the AG-RS construction config and the draft compute
-path. Enumeration and loading stay inherited.
+not own. This plugin owns the AG-RS construction config, the draft compute
+path, and admission to checkpoint shard filtering for PCP CT W4A8 drafts.
 """
 from __future__ import annotations
 
@@ -59,6 +59,9 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             constructor_config = local
             with set_current_vllm_config(local):
                 constructor(vllm_config=local, prefix=prefix)
+            if _owned_quant_kind(local) == "ct_w4a8":
+                # DefaultModelLoader uses this optional predicate before iterating tensors.
+                self.is_unused_checkpoint_weight = self._is_unused_draft_weight
             init_logger('vllm.hcu_dspark_pcp').info(
                 'HCU PCP DSpark drafter ready: attention_PCP=%d expert_PCP=%d speculative_tokens=%d',
                 local.parallel_config.prefill_context_parallel_size, moe_pcp_size(local),
@@ -94,6 +97,9 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             from hcu_vllm_das.dspark_ll import install_model_entry_reset
             install_model_entry_reset(self, vllm_config, 128)
         self._hcu_markov_pointwise = native_ll and not self._hcu_int8_markov
+
+    def _is_unused_draft_weight(self, name: str) -> bool:
+        return self._remap_dspark_name(name) is None
 
     @torch.inference_mode()
     def precompute_and_store_context_kv(
