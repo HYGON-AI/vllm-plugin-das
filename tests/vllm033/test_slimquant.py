@@ -603,3 +603,34 @@ def test_per_row_ple_api_only_required_by_selected_quantized_table(monkeypatch, 
             config.get_embedding_method(prefix, object),
             ngram_embedding.Qwen4ExpPLEUnquantizedEmbeddingMethod,
         )
+
+
+def test_explicit_aiter_uses_raw_packed_expert_provider(monkeypatch):
+    from types import SimpleNamespace
+
+    import hcu_vllm_das.slimquant as slimquant
+    from hcu_vllm_das import slimquant_packed_aiter
+
+    class ExpertLayer:
+        moe_config = SimpleNamespace(moe_backend="aiter")
+
+    prepared = []
+    sentinel = SimpleNamespace(prepare=lambda: prepared.append(True))
+    monkeypatch.setattr(slimquant, "RoutedExperts", ExpertLayer)
+    monkeypatch.setattr(slimquant_packed_aiter, "SlimQuantPackedAiterExperts",
+                        lambda cfg: sentinel)
+    config = slimquant.SlimQuantConfig.from_config(checkpoint_config(legacy=True))
+    assert config.get_quant_method(ExpertLayer(), "model.layers.0.mlp.experts") is sentinel
+    assert prepared == [True]
+
+
+def test_packed_aiter_rejects_cpu_offload_before_expert_allocation(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das import slimquant_packed_aiter
+
+    cfg = NS(offload_config=NS(uva=NS(cpu_offload_gb=4),
+                               prefetch=NS(offload_group_size=0)))
+    monkeypatch.setattr(slimquant_packed_aiter, "get_current_vllm_config_or_none", lambda: cfg)
+    with pytest.raises(ValueError, match="resident expert weights"):
+        slimquant_packed_aiter.SlimQuantPackedAiterExperts(None)

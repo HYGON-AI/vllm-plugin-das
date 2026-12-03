@@ -259,6 +259,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 self._matches(name, self.expert_modules) for name in projections
             ):
                 raise ValueError(f"Undeclared SlimQuant expert group {prefix!r}")
+            if getattr(layer.moe_config, "moe_backend", None) == "aiter":
+                from .slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+                method = SlimQuantPackedAiterExperts(layer.moe_config)
+                method.prepare()
+                return method
             return SlimQuantInt8Experts(
                 self.weight_quant, self.input_quant, layer.moe_config
             )
