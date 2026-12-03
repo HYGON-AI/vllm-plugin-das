@@ -58,7 +58,14 @@ def install():
             raise RuntimeError('GLM FP8 compile factor has a foreign owner')
         here=Path(__file__).resolve().parent
         digest=hashlib.sha256()
-        for asset in (here/'glm53_fp8_moe.py',here/'moe/aiter_fp8.py'):
+        from importlib import import_module
+        bridge=import_module('hcu_adapter.bridges.vllm_dsa_indexer')
+        provider=import_module('hcu_adapter.features.dsa.hy4_sparse_indexer')
+        if not callable(getattr(bridge,'bind_attention_indexer',None)) or not callable(getattr(provider,'get_operator',None)):
+            raise RuntimeError('GLM DSA requires the paired Adapter indexer consumer API')
+        for asset in (here/'glm53_fp8_moe.py',here/'moe/aiter_fp8.py',
+                      Path(bridge.__file__),Path(provider.__file__)):
+
             digest.update(asset.read_bytes())
         _policy_identity='glm53-ct-channel-fp8-v1:'+version('aiter')+':'+digest.hexdigest()
         register=registry.register_model

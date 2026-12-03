@@ -174,8 +174,20 @@ from vllm.models.deepseek_v32.nvidia.mtp import DeepseekV32MTP as CoreMTP
 class Glm53ForCausalLM(CoreModel):
     def __init__(self,*,vllm_config,prefix=''):
         super().__init__(vllm_config=local_config(vllm_config),prefix=prefix)
+        bind_indexers(self,vllm_config)
 
 
 class Glm53MTP(CoreMTP):
     def __init__(self,*,vllm_config,prefix=''):
         super().__init__(vllm_config=local_config(vllm_config),prefix=prefix)
+        bind_indexers(self,vllm_config)
+
+
+def bind_indexers(model,config):
+    if local_config(config) is config:
+        return
+    from hcu_adapter.bridges.vllm_dsa_indexer import bind_attention_indexer
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+    for layer in model.modules():
+        if isinstance(layer,DeepseekV32Attention):
+            bind_attention_indexer(layer,config)
