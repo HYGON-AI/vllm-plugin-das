@@ -3,9 +3,9 @@
   "run": "20261203_183901",
   "evaluation": "20261203_184307",
   "source_commits": {
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-MiniMax-M2.5-Channel-INT8-w8a8/vllm-core-033": "6d95a597b81ebbdb8e5ac4eb561f7b9baf09ff51",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-MiniMax-M2.5-Channel-INT8-w8a8/adapter-das": "603274d24ade8f274e01ba18a3df083db01c660b",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-MiniMax-M2.5-Channel-INT8-w8a8/vllm-plugin-das": "aeafc6bd56c5bc6631800851370b3283fdbf8031"
+    "core": "6d95a597b81ebbdb8e5ac4eb561f7b9baf09ff51",
+    "adapter": "603274d24ade8f274e01ba18a3df083db01c660b",
+    "plugin": "aeafc6bd56c5bc6631800851370b3283fdbf8031"
   },
   "distributions": {
     "vllm": "0.33.0+dtk2610.torch2130.2611101131.g7364da",
@@ -15,7 +15,7 @@
     "torch": "2.13.0+dtk2610.2611271203.ga917fe",
     "triton": "3.7.0+dtk2610.torch2130.2611251948.g0d7c9c"
   },
-  "launch_command": "/usr/local/bin/python -m vllm.entrypoints.cli.main serve /llm-models-2/hygon/MiniMax-M2.5-Channel-INT8-w8a8 --tensor-parallel-size 8 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --attention-backend FLASH_ATTN --moe-backend aiter --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser minimax_m2 --reasoning-parser minimax_m2 --max-model-len 65536 --max-num-batched-tokens 16384 --max-num-seqs 64",
+  "launch_command": "python -m vllm.entrypoints.cli.main serve MODEL_PATH --tensor-parallel-size 8 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --attention-backend FLASH_ATTN --moe-backend aiter --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser minimax_m2 --reasoning-parser minimax_m2 --max-model-len 65536 --max-num-batched-tokens 16384 --max-num-seqs 64",
   "generation_config": {
     "batch_size": 8,
     "extra_body": {
@@ -31,11 +31,6 @@
   "evalscope_version": "1.15.1",
   "eval_batch_size": 8,
   "seed": 42,
-  "samples": 164,
-  "correct": 156,
-  "reported_score": 0.9512,
-  "service_ready": true,
-  "evaluation_exit": 0,
   "fallbacks": [
     "config-miss: M=1 E=256 N1=384 N2=3072 K=3072 top_k=8 solution=None config=None",
     "config-miss: M=104 E=256 N1=384 N2=3072 K=3072 top_k=8 solution=None config=None",
@@ -161,5 +156,25 @@
     "20261203_184307/configs/task_config.yaml": "d34789d66f77d89b74147f12dbae52a8beb111abb130e771de884f2b54efc920",
     "20261203_184307/predictions/default_model/humaneval_openai_humaneval.jsonl": "352cc609bee667df42d786fb8be9aa0860e256cec3878975d7f945ec0ba15ef9",
     "20261203_184307/reviews/default_model/humaneval_openai_humaneval.jsonl": "7edbf2cf4501cc91e51b3f6fb08100dda49b7e17db650bb7e18fc852e221f2d9"
-  }
+  },
+  "historical_observation": {
+    "samples": 164,
+    "correct": 156,
+    "reported_score": 0.9512,
+    "service_ready": true,
+    "evaluation_exit": 0
+  },
+  "qualification_status": "historical_unbound_not_reproducible_acceptance",
+  "checkpoint_identity": {
+    "status": "not_captured_during_original_run",
+    "model_revision": null,
+    "manifest_sha256": null
+  },
+  "aiter_identity": {
+    "status": "not_captured_during_original_run",
+    "version": null,
+    "published_identity": null
+  },
+  "revalidation_required": true,
+  "identity_notice": "Historical 156/164 is an observation only. New snapshots must not be attached as identities of that run. Re-evaluate with matching before/after full checkpoint and published-provider receipts."
 }
