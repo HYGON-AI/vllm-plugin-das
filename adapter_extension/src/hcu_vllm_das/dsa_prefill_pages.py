@@ -164,6 +164,42 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     return result
 
 
+@dataclass(frozen=True)
+class FirstSwaReplay:
+    group: PageGroup
+    requests: dict[str, PrefillRequest]
+    keep_prompt_rows: bool
+
+    def page_ids(self, req_ids, lengths, rank_chunks, decode_threshold):
+        """Match Core's first replay SWA view across all PCP ranks."""
+        window = self.group.sliding_window
+        assert window is not None
+        requests = [self.requests[rid] for rid in req_ids]
+        starts = [req.num_computed_tokens for req in requests]
+        cuts = [
+            start + max(0, int(length) - window)
+            if not (self.keep_prompt_rows or req.keep_prompt_rows) else start
+            for req, start, length in zip(requests, starts, lengths, strict=True)
+        ]
+        selected = set()
+        for chunks in rank_chunks:
+            in_prefill = False
+            # Core orders the rank's segments by request and then query offset.
+            for index, offset, count in sorted(chunks):
+                end = starts[index] + offset + count
+                kept = max(0, min(count, end - cuts[index]))
+                in_prefill |= kept > decode_threshold
+                # Before the first prefill row, zero-query rows contribute no
+                # decode indices. After it, Core still gathers their old halo.
+                if kept or (in_prefill and window > 1):
+                    first = max(0, end - kept - window + 1)
+                    active = _request_pages(requests[index], self.group, first, end)
+                    if active is None:
+                        return None
+                    selected.update(active)
+        return tuple(sorted(selected))
+
+
 @dataclass
 class PrefillPages:
     by_prefix: dict
@@ -179,6 +215,7 @@ class PrefillPages:
     has_cached_prefix: bool = False
     mirrored_cut: tuple[str, object] | None = None
     transport_only: bool = False
+    first_swa_replay: FirstSwaReplay | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:
@@ -190,16 +227,19 @@ class PrefillPages:
         # Only independent SWA pools with known fresh pages are registered.
         # The replay cut reads a halo written by the separate full-batch KV
         # pass. Its compact insert alone cannot populate that halo.
-        if not self.complete_prompts or prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
+        if prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
             return False
         layers = self.replay_layers
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
-            if self.mirrored_first_replay(prefix, metadata):
+            if self.complete_prompts and self.mirrored_first_replay(prefix, metadata):
                 return True
-            return (not self.replay_reads_history and prefix != layers.first_swa_prefix
+            # Later replay layers can mirror a continued chunk once the replay
+            # floor restricts every request to KV written in this forward.
+            return ((self.complete_prompts or self.transport_only)
+                    and not self.replay_reads_history and prefix != layers.first_swa_prefix
                     and prefix in self.swa_replay_by_prefix)
-        return True
+        return self.complete_prompts
 
     def local_write_history(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch
