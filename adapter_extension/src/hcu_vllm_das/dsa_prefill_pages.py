@@ -30,6 +30,16 @@ def keeps_prompt_rows(params):
     )
 
 
+def is_layer_split_mooncake_producer(config):
+    transfer = getattr(config, 'kv_transfer_config', None)
+    if (transfer is None or transfer.kv_role != 'kv_producer'
+            or transfer.kv_connector_module_path != 'hcu_vllm_das.mooncake_layer_split'):
+        return False
+    from .mooncake_layer_split import CONNECTOR
+
+    return transfer.kv_connector == CONNECTOR
+
+
 def _has_pending_kv_transfer(output, *, send_only_mooncake):
     metadata = getattr(output, 'kv_connector_metadata', None)
     if metadata is None:
@@ -149,10 +159,8 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
             first_replay.update(active[halo_page - first_page:])
             # Core clamps the later replay floor only for trimmed requests.
             later_replay.update(active[tail_start // group.block_size - first_page:] if drop else active)
-        # At the cut, Core can retain zero-query PCP segments after another
-        # request's first live prefill row. Their gather still includes the
-        # old window halo. Keep native selection at this one layer for batches
-        # where that can happen. Later replay floors those empty spans to zero.
+        # Core can gather the old halo for zero-query segments after the
+        # first prefill row. The exact first-layer union then needs PCP order.
         first_is_exact = replay_window is not None and (
             not trimmed or (len(requests) == 1
                             and all(req.num_computed_tokens == 0 for req in requests.values())))

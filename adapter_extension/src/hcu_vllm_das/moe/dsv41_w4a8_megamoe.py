@@ -6,6 +6,8 @@ from inspect import signature
 
 import torch
 
+from hcu_adapter.bridges.vllm_dsv41.replay import trim_replay_moe_padding
+
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -159,13 +161,14 @@ class W4A8MegaExperts(_W4A8MegaTile):
         # full scheduler batch, while ordinary prefills fit in one local tile.
         # Use the common descriptor even on ranks with fewer (or zero) rows.
         extent = x.shape[0]
-        desc = None
-        if is_forward_context_available():
-            desc = get_forward_context().batch_descriptor
-            if desc is not None:
-                extent = desc.num_tokens
+        context = get_forward_context() if is_forward_context_available() else None
+        desc = context.batch_descriptor if context is not None else None
+        if desc is not None:
+            extent = desc.num_tokens
         if extent < x.shape[0]:
             raise ValueError("PCP batch descriptor is smaller than the W4A8 input")
+        if context is not None and desc is not None:
+            output, x, ids, weights = trim_replay_moe_padding(context, output, x, ids, weights)
         if (desc is not None and self.short_tile is not None
                 and extent <= self.short_tile.buffer.num_max_tokens_per_rank):
             return self.short_tile.run(output, x, ids, weights)

@@ -208,24 +208,32 @@ def test_native_scales_support_vendor_versioned_cache():
     assert not down_for_launch.is_inference()
 
 @pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
-def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
-    # Simulate different local lengths for the same scheduler step.
+@pytest.mark.parametrize("padded", [False, True])
+def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected, padded):
+    from hcu_adapter.bridges.vllm_dsv41.replay import REPLAY_LIVE_ROWS
+
+    # Padding may change the local payload but never the number of EP launches.
+    metadata = {REPLAY_LIVE_ROWS: rows} if padded else {}
+    context = NS(batch_descriptor=NS(num_tokens=10), additional_kwargs=metadata)
     monkeypatch.setattr(w4, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    monkeypatch.setattr(w4, "get_forward_context", lambda: context)
     seen = []
+
     def launch(self, out, x, ids, weights):
         seen.append(x.shape[0])
         out.copy_(x)
         assert ids[:, 0].tolist() == x[:, 0].tolist()
         assert weights[:, 0].tolist() == x[:, 0].tolist()
+
     monkeypatch.setattr(w4.MegaExperts, "run", launch)
     ex = object.__new__(w4.W4A8MegaExperts)
     ex.buffer = NS(num_max_tokens_per_rank=4)
-    x = torch.arange(rows).reshape(-1, 1)
-    out = torch.empty_like(x)
+    x = torch.arange(10 if padded else rows).reshape(-1, 1)
+    out = torch.full_like(x, -1)
     ex.run(out, x, x, x)
     assert seen == expected
-    assert torch.equal(out, x)
+    assert torch.equal(out[:rows], x[:rows])
+    assert (out[rows:] == 0).all()
 
 
 @pytest.mark.parametrize("shard,projection", [("w1", "gate"), ("w3", "up"), ("w2", "down")])
@@ -340,7 +348,8 @@ def test_full_local_tensor_load_fills_all_expert_slots(monkeypatch):
                                                 (257, 8, False), (None, 8, False)])
 def test_short_w4a8_tile_uses_common_extent(monkeypatch, extent, local, short):
     monkeypatch.setattr(w4, "is_forward_context_available", lambda: extent is not None)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=extent)))
+    context = NS(batch_descriptor=NS(num_tokens=extent), additional_kwargs={})
+    monkeypatch.setattr(w4, "get_forward_context", lambda: context)
     selected = []
     monkeypatch.setattr(w4.MegaExperts, "run", lambda self, *args: selected.append(self))
     ex = object.__new__(w4.W4A8MegaExperts)

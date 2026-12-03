@@ -4,6 +4,7 @@
 import os
 from dataclasses import replace
 
+from hcu_adapter.bridges.vllm_dsv41.replay import REPLAY_LIVE_ROWS
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -65,11 +66,16 @@ class WindowBalancedPCPManager(PCPManager):
             # still fitting in the existing 257-row replay extent.
             limit = self.pcp_world_size if pages.has_cached_prefix else 2 * self.pcp_world_size
             return 1 < len(lengths) <= limit and (tail_rows >= self.window).all()
-        return (pages is not None and pages.complete_prompts and pages.has_cached_prefix
-                and len(lengths) == self.pcp_world_size and prefilling.all()
-                and (lengths == lengths[0]).all()
-                and (lengths >= pieces * self.window).all()
-                and (lengths % pieces == 0).all())
+        if pages is None or not prefilling.all() or not 1 < len(lengths) <= self.pcp_world_size:
+            return False
+        if not ((lengths >= pieces * self.window).all() and (lengths % pieces == 0).all()):
+            return False
+        if pages.has_cached_prefix and not pages.complete_prompts or getattr(pages, 'transport_only', False):
+            # Chunked prefill can mix complete suffixes with a shorter chunk.
+            # Equal-size chunks within each request preserve all PCP extents.
+            return True
+        return (pages.complete_prompts and pages.has_cached_prefix
+                and len(lengths) == self.pcp_world_size and (lengths == lengths[0]).all())
 
     def _iter_rank_chunks(self, rank, num_scheduled_tokens, is_prefilling):
         if self._rotate_replay(num_scheduled_tokens, is_prefilling):
@@ -133,6 +139,9 @@ class WindowBalancedModelState(DeepseekV41ModelState):
         replay = layers.replay_batch
         if replay is None:
             return
+        # Core already gathered the retained rows into a contiguous prefix.
+        # Publish its host count before the replay layers run on padded inputs.
+        replay.forward_context.additional_kwargs[REPLAY_LIVE_ROWS] = replay.rows.numel()
         rows = getattr(input_batch, '_hcu_replay_padding', None)
         if getattr(input_batch, '_hcu_equal_replay_window', None) == layers.window:
             rows = replay.rows.numel()
