@@ -62,9 +62,19 @@ class HYV4PCPProducerScheduler(Scheduler):
             raise ValueError(
                 "HY4 producer requires its explicit synchronous scheduler owner"
             )
+        self._standalone = vllm_config.kv_transfer_config is None
         super().__init__(vllm_config, *args, **kwargs)
 
     def add_request(self, request):
+        if self._standalone:
+            if (request.sampling_params is None or request.pooling_params is not None
+                    or type(request.max_tokens) is not int
+                    or request.max_tokens != 1
+                    or type(request.sampling_params.max_tokens) is not int
+                    or request.sampling_params.max_tokens != 1
+                    or request.resumable or request.kv_transfer_params):
+                raise ValueError("HY4 standalone PCP prefill requires max_tokens=1 without KV transfer")
+            return super().add_request(request)
         prepared = validate_prefill_only_request(request)
         if request.request_id in self.requests:
             raise ValueError(
