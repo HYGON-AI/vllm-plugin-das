@@ -306,6 +306,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
         keys = projection_keys(vllm_config)
         bind_wo_a(self.language_model.model.layers, keys, "layers")
+        # Every PP rank sees the checkpoint head keys, while only the last
+        # rank owns its parameters. Keep naming independent of local binding
+        # so native loading can skip PPMissingLayer on the other ranks.
+        self._hcu_serialized_fp8_lm_head = "head.weight_scale_inv" in keys
         self._hcu_fp8_lm_head = bind_vocab_head(
             self.language_model.lm_head, keys, "head"
         )
@@ -346,7 +350,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                  value)
                 for name, value in weights
             )
-        elif self._hcu_fp8_lm_head:
+        elif getattr(self, "_hcu_serialized_fp8_lm_head", False):
             weights = (
                 ("language_model.lm_head.weight_scale_inv"
                  if name == "head.weight_scale_inv" else name, tensor)

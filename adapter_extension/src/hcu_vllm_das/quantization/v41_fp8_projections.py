@@ -9,6 +9,7 @@ from types import MethodType
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearMethodBase
+from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.model_executor.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -139,6 +140,8 @@ def _bind_projection(layer):
 
 def bind_vocab_head(head, keys, checkpoint_prefix):
     if checkpoint_prefix + ".weight_scale_inv" not in keys:
+        return False
+    if isinstance(head, PPMissingLayer):
         return False
     if head.tp_size != 1 or head.num_embeddings_per_partition != head.org_vocab_size:
         raise ValueError("DSV4.1 FP8 vocabulary projection requires an unpadded TP1 head")
