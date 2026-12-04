@@ -300,6 +300,16 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 # PCP1 without the explicit host route remains fully native.
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+        from ..quantization.v41_fp8_projections import (
+            bind_vocab_head, bind_wo_a, projection_keys,
+        )
+
+        keys = projection_keys(vllm_config)
+        bind_wo_a(self.language_model.model.layers, keys, "layers")
+        self._hcu_fp8_lm_head = bind_vocab_head(
+            self.language_model.lm_head, keys, "head"
+        )
+
         if uses_pcp:
             from ..inverse_rope_pcp import prepare_worker_model
 
@@ -335,6 +345,12 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 ("language_model.lm_head.weight_scale" if name == "head.weight_scale" else name,
                  value)
                 for name, value in weights
+            )
+        elif self._hcu_fp8_lm_head:
+            weights = (
+                ("language_model.lm_head.weight_scale_inv"
+                 if name == "head.weight_scale_inv" else name, tensor)
+                for name, tensor in weights
             )
         return super().load_weights(weights)
 
