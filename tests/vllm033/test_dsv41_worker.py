@@ -125,9 +125,11 @@ def test_profile_bound_covers_core_pcp_mixed_and_rounded_batches():
 def _profile_config(tmp_path, pcp=8, backend="deep_gemm_mega_moe", model="deepseek_v41"):
     parallel = parallel_config(pcp)
     parallel.worker_cls = "auto"
+    text_config = NS(model_type=model, num_hidden_layers=40, hidden_size=5120)
     return NS(parallel_config=parallel, kernel_config=NS(moe_backend=backend),
-              model_config=NS(hf_config=NS(model_type=model),
-                              quantization="hcu_dsv41_channel_fp8"))
+              model_config=NS(hf_config=text_config, hf_text_config=text_config,
+                              quantization="hcu_dsv41_channel_fp8", enforce_eager=True),
+              use_v2_model_runner=True)
 
 
 @pytest.fixture

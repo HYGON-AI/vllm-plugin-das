@@ -76,6 +76,7 @@ def test_workspaces_cover_top6_and_replicated_decode_with_eplb():
 def test_selects_only_native_eager_w4a8_with_padding_support(monkeypatch, ranks):
     monkeypatch.setattr(profile.envs, "VLLM_USE_V2_MODEL_RUNNER", True)
     monkeypatch.setattr(profile.envs, "VLLM_MOE_SKIP_PADDING", True)
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_ATTENTION", "1")
     monkeypatch.delenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", raising=False)
     parallel = NS(tensor_parallel_size=1, data_parallel_size=1, pipeline_parallel_size=1,
                   prefill_context_parallel_size=ranks, decode_context_parallel_size=1,

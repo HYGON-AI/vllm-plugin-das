@@ -28,7 +28,10 @@ def profile_token_capacity(config, pcp_size, default_capacity):
 
 
 def w4a8_profile_selected(config):
+    from ..v41_pcp_activation import pcp_enabled_for
+
     if (not dsv41_profile_worker_enabled()
+            or not pcp_enabled_for(config)
             or config.model_config.quantization != 'hcu_dsv41_ct_w4a8'):
         return False
     from .w4a8_profile import uses_w4a8_pcp_profile
@@ -38,7 +41,9 @@ def w4a8_profile_selected(config):
 
 def _select(worker_cls: str, config) -> str:
     """Replace only Core's own default; a deliberate choice stays untouched."""
-    if dsv41_profile_worker_enabled():
+    from ..v41_pcp_activation import pcp_enabled_for
+
+    if dsv41_profile_worker_enabled() and pcp_enabled_for(config):
         from .worker import uses_pcp_channel_fp8
 
         if uses_pcp_channel_fp8(config):
