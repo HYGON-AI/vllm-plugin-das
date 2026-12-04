@@ -549,13 +549,17 @@ def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
                         swa_replay_by_prefix={cut: (1,), later: (2,)},
                         replay_layers=SimpleNamespace(first_swa_prefix=cut, replay_batch=replay),
                         complete_prompts=True)
+    assert not plan.can_fill_swa(cut, full_meta)
+    assert not plan.can_fill_swa(later, replay_meta)
+    plan.swa_history_by_prefix[cut] = None
+    plan.swa_replay_history_by_prefix[later] = None
     assert plan.can_fill_swa(cut, full_meta)
     assert not plan.can_fill_swa(cut, replay_meta)
     assert plan.can_fill_swa(later, replay_meta)
     assert not plan.can_fill_swa('unplanned.swa_cache', full_meta)
     plan.complete_prompts = False
-    assert not plan.can_fill_swa(cut, full_meta)
-    assert not plan.can_fill_swa(later, replay_meta)
+    assert plan.can_fill_swa(cut, full_meta)
+    assert plan.can_fill_swa(later, replay_meta)
     for prefix, meta in ((cut, replay_meta), (later, full_meta)):
         plan.local_swa_write = (later, replay_meta)
         assert not plan.take_local_swa(prefix, meta)
@@ -599,8 +603,13 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep, continued):
     assert set(plan.local_write_history(cut, meta).tolist()) == blocks(start-window+1, start)
     layers.replay_batch = NS(forward_context=NS(attn_metadata=meta))
     trimmed = count > window and not keep
-    assert plan.can_fill_swa(later, meta) == trimmed
+    assert plan.can_fill_swa(later, meta)
     assert not plan.can_fill_swa(cut, meta)
+    replay_history = plan.local_write_history(later, meta)
+    if trimmed:
+        assert replay_history is None
+    else:
+        assert set(replay_history.tolist()) == blocks(start-window+1, start)
     floor = start + count - window if trimmed else start-window+1
     assert set(plan.ids(later, meta).tolist()) == blocks(floor, start+count)
 
@@ -611,7 +620,8 @@ def test_mirrored_cut_is_scoped_to_the_exact_replay_metadata():
     replay_meta = {}
     replay = NS(forward_context=NS(attn_metadata=replay_meta))
     plan = PrefillPages({cut: (), later: ()}, {}, complete_prompts=True,
-                        replay_layers=NS(first_swa_prefix=cut, replay_batch=replay))
+                        replay_layers=NS(first_swa_prefix=cut, replay_batch=replay),
+                        swa_history_by_prefix={cut: None})
     assert not plan.can_fill_swa(cut, replay_meta)
     plan.mirrored_cut = (cut, replay)
     assert plan.mirrored_first_replay(cut, replay_meta)
@@ -668,6 +678,40 @@ def test_prepared_kv_reuses_only_same_table_and_lengths(monkeypatch):
     assert sum(compressed for _, compressed in calls) == 3
     assert not output.any()
 
+
+
+def test_mixed_swa_replay_broadcasts_only_history_of_the_untrimmed_request():
+    import torch
+    from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
+
+    cut, later = (main(i) + '.swa_cache' for i in (20, 21))
+    start, window, size = 513, 128, 64
+    long = swa_request('long', start + 320, 0)
+    short = swa_request('short', start + 64, 32)
+    for req, count in ((long, 320), (short, 64)):
+        req.num_computed_tokens, req.scheduled = start, count
+    batch = output(long, short)
+    batch.scheduled_new_reqs.clear()
+    batch.scheduled_cached_reqs.req_ids = [long.req_id, short.req_id]
+    batch.hcu_prefill_continuations = tuple(
+        PrefillRequest(req.req_id, start, len(req.prompt_token_ids), req.block_ids, False)
+        for req in (long, short)
+    )
+    layers = NS(window=window, first_swa_prefix=cut, replay_batch=None)
+    state = NS(decoder_replay_layers=layers,
+               vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
+    pages = PrefillPages({}, {}, transport_only=True)
+    group = PageGroup(2, size, 128, (cut, later), window)
+    _add_swa_pages(pages, (group,), batch, state, torch.device('cpu'))
+    full_meta, replay_meta = {}, {}
+    layers.replay_batch = NS(forward_context=NS(attn_metadata=replay_meta))
+    first, stop = (start - window + 1) // size, (start + size - 1) // size
+    expected = set(short.block_ids[2][first:stop])
+    assert pages.can_fill_swa(later, replay_meta)
+    assert set(pages.local_write_history(later, replay_meta).tolist()) == expected
+    assert set(pages.local_write_history(later, full_meta).tolist()) == (
+        expected | set(long.block_ids[2][first:stop])
+    )
 
 
 def test_prepared_kv_rebuilds_after_its_receive_slot_changes(monkeypatch):
