@@ -188,6 +188,10 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 reduce_results=True,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
             )
+            if (config.hidden_size, config.num_experts, config.num_experts_per_tok) == (3072, 512, 16):
+                from hcu_vllm_das.models.hy_v4_flash.fused_routing import bind_native_fused_router
+
+                bind_native_fused_router(self.experts.router, quant_config)
         # W4A8's eager reference combines router slots in deterministic score
         # order. This is an instance-local Core router, not a global patch.
         if getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference":

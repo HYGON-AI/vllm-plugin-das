@@ -640,7 +640,8 @@ def test_production_imports_only_core_and_no_registration():
     assert all(
         module.startswith(("vllm.", "torch", "transformers",
                            "hcu_vllm_das.models.hy_v4_flash.quantization",
-                           "hcu_vllm_das.models.hy_v4_flash.router")) for module in imports
+                           "hcu_vllm_das.models.hy_v4_flash.router",
+                           "hcu_vllm_das.models.hy_v4_flash.fused_routing")) for module in imports
     )
     text = ACTIVE.read_text(encoding="utf-8")
     for forbidden in (
@@ -696,7 +697,9 @@ def test_quant_config_is_prepared_for_dense_and_moe(monkeypatch):
 def test_channel_w4a8_checks_execution_at_quantization_boundary(monkeypatch,eager):
     h = _Harness(monkeypatch)
     current = SimpleNamespace(parallel_config=h.parallel,lora_config=None,
-                              model_config=SimpleNamespace(enforce_eager=eager))
+                              compilation_config=SimpleNamespace(),
+                              model_config=SimpleNamespace(enforce_eager=eager,
+                                                           multimodal_config=None))
     monkeypatch.setattr(sys.modules["vllm.config"],"get_current_vllm_config",lambda:current)
     ct_type = sys.modules["vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"].CompressedTensorsConfig
     quant = ct_type()
