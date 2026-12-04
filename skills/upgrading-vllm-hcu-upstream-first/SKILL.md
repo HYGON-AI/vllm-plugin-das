@@ -19,6 +19,11 @@ For v0.33, `adapter_extension` is the production project; repository-root
 - Plugin owns optional providers through Adapter extensions. Check defaults,
   explicit enablement, required-owner failures and the existing kill switch.
 
+For model-specific v0.33 port checks, use the [serving profiles](references/vllm033-model-paths.md)
+for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
+validated server commands, provider ownership and the evidence to repeat after
+a Core, Adapter, Plugin or DTK upgrade.
+
 ## v0.33 hybrid Mamba prefix caching
 
 For the official v0.33.0 release line, do not use the historical
