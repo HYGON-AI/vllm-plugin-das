@@ -947,3 +947,67 @@ def test_varlen_boundary_rejects_active_fa4_options(monkeypatch, name):
 
     with pytest.raises(NotImplementedError, match=name):
         impl._run_flash_attention(q="q", k="k", v="v", **{name: object()})
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.uint8))
+def test_m3_mixed_attention_page_selection(monkeypatch, dtype):
+    """Exercise Core's actual selector against dense and sparse contracts."""
+    import __future__
+
+    flash = load_flash_attention(monkeypatch)
+    root = Path(os.environ["VLLM_TARGET_ROOT"])
+    source = root / "vllm/v1/worker/utils.py"
+    definitions = [node for node in ast.parse(source.read_text()).body
+                   if isinstance(node, ast.FunctionDef)
+                   and node.name in {"_block_size_is_supported", "select_common_block_size"}]
+    namespace = {"MultipleOf": type("MultipleOf", (), {})}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source),
+                 "exec", flags=__future__.annotations.compiler_flag), namespace)
+
+    class SparseBackend:
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, spec=None):
+            return [128]
+
+        @classmethod
+        def get_name(cls):
+            return "MINIMAX_M3_SPARSE"
+
+    spec = SimpleNamespace(dtype=dtype)
+    backend = flash.HcuFlashAttentionBackend
+    monkeypatch.setattr(backend, "get_name", classmethod(lambda cls: "FLASH_ATTN"), raising=False)
+    assert backend.get_supported_kernel_block_sizes() == [64]
+    if dtype == torch.bfloat16:
+        assert namespace["select_common_block_size"](
+            128, [backend, SparseBackend, SparseBackend], [spec, spec, spec]) == 128
+    else:
+        assert backend.get_supported_kernel_block_sizes(spec) == [64]
+        with pytest.raises(ValueError, match="No common block size"):
+            namespace["select_common_block_size"](
+                128, [backend, SparseBackend], [spec, spec])
+
+
+@pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
+@pytest.mark.parametrize("max_q", (1, 8, 32))
+def test_bf16_128_pages_use_bounded_gather(monkeypatch, layout, max_q):
+    flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    impl = make_impl(flash, kv_cache_dtype="bfloat16")
+    calls = []
+    vendor = lambda **kwargs: None
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    module = ModuleType("hcu_vllm_das.attention.e4m3_attention")
+    marker = object()
+    def gather(fn, kwargs):
+        calls.append((fn, kwargs))
+        return marker
+    module._prefill = gather
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    shape = (2, 1, 128, 128) if layout == "LBHNC" else (2, 128, 1, 128)
+    key = torch.zeros(shape, dtype=torch.bfloat16)
+    arguments = dict(q=torch.zeros((max_q, 8, 128), dtype=torch.bfloat16),
+                     k=key, v=key, block_table=torch.zeros((1, 1), dtype=torch.int32),
+                     max_seqlen_q=max_q, cu_seqlens_q=torch.tensor([0, max_q]))
+    assert impl._run_flash_attention(**arguments) is marker
+    assert calls[0][0] is vendor
+    assert calls[0][1]["k"] is key
+    assert calls[0][1]["layout"] == ("bhsd" if layout == "LBHNC" else "bshd")

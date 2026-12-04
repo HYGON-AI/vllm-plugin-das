@@ -1,0 +1,294 @@
+{
+    "schema_version": 2,
+    "name": "default_model@humaneval",
+    "dataset_name": "humaneval",
+    "dataset_pretty_name": "HumanEval",
+    "dataset_description": "\n## Overview\n\nHumanEval is a benchmark for evaluating the code generation capabilities of language models. It consists of 164 hand-written Python programming problems with function signatures, docstrings, and comprehensive test cases.\n\n## Task Description\n\n- **Task Type**: Code Generation (Python)\n- **Input**: Function signature with docstring describing the expected behavior\n- **Output**: Complete Python function implementation\n- **Languages**: Python only\n\n## Key Features\n\n- 164 hand-crafted programming problems\n- Each problem includes a function signature, docstring, and test cases\n- Problems range from simple string manipulation to complex algorithms\n- Canonical solutions provided for reference\n- Automatic correctness verification through test execution\n\n## Evaluation Notes\n\n- Supports official E2B and Aliyun Agent Sandbox through `TaskConfig.sandbox.engine='e2b'`, avoiding local Docker and local image downloads. See the [sandbox guide](https://evalscope.readthedocs.io/en/latest/user_guides/sandbox.html#e2b).\n- **Security Warning**: By default, code is executed in the local environment. We strongly recommend using sandbox execution for safety. See the [sandbox documentation](https://evalscope.readthedocs.io/en/latest/user_guides/sandbox.html) for details.\n- Supports `pass@k` metric calculation for measuring generation quality\n- Default timeout is 4 seconds per problem\n- Code is extracted from markdown code blocks if present\n",
+    "model_name": "default_model",
+    "metrics": [
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "mean",
+                "dimensions": {}
+            },
+            "legacy_name": null,
+            "num": 164,
+            "num_correct": 163,
+            "score": 0.9939,
+            "macro_score": 0.9939,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 164,
+                    "num_correct": 163,
+                    "score": 0.9939,
+                    "macro_score": 0.9939,
+                    "subsets": [
+                        {
+                            "name": "openai_humaneval",
+                            "score": 0.9939,
+                            "num": 164,
+                            "num_correct": 163,
+                            "metadata": null,
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.accuracy.ratio",
+                "metric_name": "Accuracy",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_at_k",
+                "dimensions": {
+                    "k": 1
+                }
+            },
+            "legacy_name": null,
+            "num": 164,
+            "num_correct": null,
+            "score": 0.9939,
+            "macro_score": 0.9939,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 164,
+                    "num_correct": null,
+                    "score": 0.9939,
+                    "macro_score": 0.9939,
+                    "subsets": [
+                        {
+                            "name": "openai_humaneval",
+                            "score": 0.9939,
+                            "num": 164,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 164,
+                                "total": 164,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass@k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        }
+    ],
+    "analysis": "N/A",
+    "perf_metrics": {
+        "summary": {
+            "n_samples": 164,
+            "latency": {
+                "mean": 56.4004,
+                "std": 104.202596,
+                "min": 4.278842,
+                "25%": 23.608277,
+                "50%": 33.427983,
+                "75%": 55.514303,
+                "90%": 102.043621,
+                "99%": 406.765769,
+                "max": 1121.67991
+            },
+            "throughput": {
+                "avg_output_tps": 21.86,
+                "avg_req_ps": 0.0177
+            },
+            "usage": {
+                "input_tokens": {
+                    "mean": 334.195122,
+                    "std": 64.014174,
+                    "min": 241.0,
+                    "25%": 290.0,
+                    "50%": 320.0,
+                    "75%": 359.0,
+                    "90%": 428.8,
+                    "99%": 510.55,
+                    "max": 591.0
+                },
+                "output_tokens": {
+                    "mean": 1232.689024,
+                    "std": 2669.147918,
+                    "min": 86.0,
+                    "25%": 490.25,
+                    "50%": 709.0,
+                    "75%": 1161.0,
+                    "90%": 2161.5,
+                    "99%": 9189.29,
+                    "max": 30000.0
+                },
+                "total_tokens": {
+                    "mean": 1566.884146,
+                    "std": 2684.077146,
+                    "min": 327.0,
+                    "25%": 805.75,
+                    "50%": 1033.0,
+                    "75%": 1557.25,
+                    "90%": 2437.7,
+                    "99%": 9639.17,
+                    "max": 30335.0
+                },
+                "total_input_tokens": 54808,
+                "total_output_tokens": 202161,
+                "total_tokens_count": 256969
+            }
+        },
+        "coverage": {
+            "requests_with_metrics": 164,
+            "total_requests": 164
+        },
+        "metric_semantics": {
+            "n_samples": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Samples",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "latency": {
+                "semantic_id": "perf.latency.seconds",
+                "metric_name": "Latency",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "lower_is_better",
+                "raw_unit": "s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "s",
+                "display_precision": 3
+            },
+            "throughput.avg_output_tps": {
+                "semantic_id": "perf.throughput.tokens_per_second",
+                "metric_name": "Output Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "tok/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "tok/s",
+                "display_precision": 2
+            },
+            "throughput.avg_req_ps": {
+                "semantic_id": "perf.throughput.requests_per_second",
+                "metric_name": "Request Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "req/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "req/s",
+                "display_precision": 2
+            },
+            "usage.input_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Input Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.output_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Output Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.total_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Total Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            }
+        }
+    },
+    "primary_metric_identity": {
+        "name": "accuracy",
+        "aggregation": "pass_at_k",
+        "dimensions": {
+            "k": 1
+        }
+    },
+    "primary_metric_unavailable_reason": null,
+    "judge_summary": null,
+    "execution_summary": {
+        "requested": 164,
+        "succeeded": 164,
+        "errored": 0,
+        "incomplete": false,
+        "subsets": {
+            "openai_humaneval": {
+                "requested": 164,
+                "succeeded": 164,
+                "errored": 0
+            }
+        }
+    },
+    "num": 164
+}

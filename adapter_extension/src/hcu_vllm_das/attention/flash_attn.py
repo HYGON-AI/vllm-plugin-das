@@ -340,6 +340,17 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             kwargs["k"] = _e5m2_byte_view(kwargs["k"])
             kwargs["v"] = _e5m2_byte_view(kwargs["v"])
         kwargs["fa_version"] = 2
+        key = kwargs.get("k")
+        page_axis = 2 if kwargs["layout"] == "bhsd" else 1
+        if (kwargs.get("block_table") is not None
+                and isinstance(key, torch.Tensor) and key.ndim == 4
+                and key.dtype == torch.bfloat16 and key.shape[page_axis] == 128):
+            # The vendor wrapper only normalizes ordinary 64-token pages.
+            # Preserve Core's 128-token mixed-attention pages and gather
+            # active contexts through the existing bounded native composition.
+            from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+            return _prefill(_vendor_varlen_func(), kwargs)
         if self.kv_cache_dtype == _E4M3_KV_CACHE_DTYPE:
             from hcu_vllm_das.attention.e4m3_attention import run_e4m3_attention
 
@@ -451,7 +462,11 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def get_supported_kernel_block_sizes(cls, kv_cache_spec: Any = None) -> list[int]:
-        del kv_cache_spec
+        # M3 mixes 128-token sparse pages with ordinary dense BF16 layers.
+        # The HCU vendor paged gather supports 32/64/128-token pages; keep
+        # the established 64-token contract for other storage dtypes.
+        if getattr(kv_cache_spec, "dtype", None) == torch.bfloat16:
+            return [_KERNEL_BLOCK_SIZE, 128]
         return [_KERNEL_BLOCK_SIZE]
 
     @classmethod
