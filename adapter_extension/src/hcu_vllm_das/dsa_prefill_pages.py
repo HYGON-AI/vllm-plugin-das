@@ -216,6 +216,7 @@ class PrefillPages:
     mirrored_cut: tuple[str, object] | None = None
     transport_only: bool = False
     first_swa_replay: FirstSwaReplay | None = None
+    prepared_kv_source: object | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:
@@ -264,17 +265,26 @@ class PrefillPages:
         slot = self.receive_slot_by_prefix.get(prefix)
         return slot is not None and self.received.get(slot) == prefix
 
+    def _invalidate_prepared_kv(self, slot):
+        source = self.prepared_kv_source
+        if source is not None and self.receive_slot_by_prefix.get(source.prefix) == slot:
+            # The storage address can be reused by a newer transfer.
+            self.prepared_kv_source = None
+
     def finish_transfer(self, prefix):
         slot = self.receive_slot_by_prefix.get(prefix)
         if slot is not None:
             # All ranks use the same logical slot keys. An owner may keep
             # its own page, but it must match the peers' collective decision.
+            self._invalidate_prepared_kv(slot)
             self.received[slot] = prefix
 
     def source_written(self, prefix):
         slot = self.receive_slot_by_prefix.get(prefix)
-        if slot is not None and self.received.get(slot) == prefix:
-            del self.received[slot]
+        if slot is not None:
+            self._invalidate_prepared_kv(slot)
+            if self.received.get(slot) == prefix:
+                del self.received[slot]
 
 
 _active = ContextVar('hcu_layer_split_prefill_pages', default=None)

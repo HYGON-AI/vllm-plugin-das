@@ -103,16 +103,20 @@ def _native_reader():
 
 def try_prepared_prefill(layer, q, positions, compressed, swa, output, metadata, swa_metadata, mxfp8_out):
     pages = active_prefill_pages()
-    if (pages is None or not pages.complete_prompts or not pages.has_cached_prefix
+    if (pages is None or not (pages.has_cached_prefix or pages.transport_only)
             or compressed is None or metadata is None or layer._use_aiter_sparse_mla
             or mxfp8_out is not None or swa_metadata.num_prefill_tokens <= 0):
+        return False
+    prefix = layer.compressed_cache_prefix
+    # Adjacent layers can reuse the BF16 rows while they still see the source
+    # installed in this step's receive buffer, including for continued chunks.
+    if not pages.ready(prefix):
         return False
     native = _native_reader()
     if native is None:
         return False
     ctx = get_forward_context().attn_metadata
-    prefix = layer.compressed_cache_prefix
-    old = getattr(pages, 'prepared_kv_source', None)
+    old = pages.prepared_kv_source
     if (old is None or layer.is_kv_source or old.context is not ctx
             or old.prefix != prefix or old.tensor.data_ptr() != compressed.data_ptr()):
         old = pages.prepared_kv_source = _Source(prefix, compressed, ctx)

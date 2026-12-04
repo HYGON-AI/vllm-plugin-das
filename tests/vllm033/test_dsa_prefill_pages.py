@@ -667,3 +667,54 @@ def test_prepared_kv_reuses_only_same_table_and_lengths(monkeypatch):
     assert read(8, table) is not first
     assert sum(compressed for _, compressed in calls) == 3
     assert not output.any()
+
+
+
+def test_prepared_kv_rebuilds_after_its_receive_slot_changes(monkeypatch):
+    import torch
+    from hcu_vllm_das.dsv41 import prefill_workspace as workspace
+
+    prefix, other, swa = main(2), main(3), main(2) + '.swa_cache'
+    pages = PrefillPages({}, {prefix: (0, False), other: (0, False), swa: (1, False)},
+                         transport_only=True)
+    layer = NS(compressed_cache_prefix=prefix, _use_aiter_sparse_mla=False,
+               is_kv_source=False, compress_ratio=4)
+    metadata = {}
+    swa_metadata = NS(num_prefill_tokens=1, num_decodes=0,
+                      prefill_seq_lens_cpu=torch.tensor([1]),
+                      query_start_loc_cpu=torch.tensor([0, 1]))
+    compressed = torch.ones(1)
+    observed = []
+
+    def native(_layer, _q, _positions, source, *_args):
+        prepared = workspace._scope.get().source
+        observed.append(prepared.buffers.setdefault('test', source.clone()).item())
+
+    def read():
+        return workspace.try_prepared_prefill(
+            layer, None, None, compressed, None, None, metadata, swa_metadata, None,
+        )
+
+    monkeypatch.setattr(workspace, '_native_reader', lambda: native)
+    monkeypatch.setattr(workspace, 'get_forward_context', lambda: NS(attn_metadata=metadata))
+    with prefill_pages_scope(pages):
+        assert not read()
+        pages.finish_transfer(prefix)
+        assert read()
+        original = pages.prepared_kv_source
+        pages.finish_transfer(swa)
+        assert read() and pages.prepared_kv_source is original
+
+        pages.source_written(prefix)
+        compressed.fill_(2)
+        assert not read()
+        pages.finish_transfer(prefix)
+        assert read() and pages.prepared_kv_source is not original
+
+        pages.finish_transfer(other)
+        compressed.fill_(3)
+        assert not read()
+        pages.finish_transfer(prefix)
+        assert read()
+
+    assert observed == [1, 1, 2, 3]
