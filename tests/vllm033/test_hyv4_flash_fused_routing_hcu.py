@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify the vendor gate on HCU; run with VLLM_PLUGINS=hcu_adapter."""
+"""Qualify the Flash gate on HCU; run with VLLM_PLUGINS=hcu_adapter."""
 
 from types import SimpleNamespace
 
@@ -25,7 +25,7 @@ def backend():
 @pytest.fixture
 def routers(backend, monkeypatch):
     torch, target, core = backend
-    from aiter.ops.topk import moe_fused_gate
+    from hcu_vllm_das.models.hy_v4_flash.sigmoid_gate import flash_sigmoid_gate
     import vllm.forward_context as forward_context
 
     context = SimpleNamespace(is_padding=None)
@@ -46,7 +46,7 @@ def routers(backend, monkeypatch):
             e_score_correction_bias=bias, skip_padding=True,
         )
         router._hcu_flash_original_routing = core.GroupedTopKRouter._compute_routing
-        router._hcu_flash_fused_gate = moe_fused_gate
+        router._hcu_flash_fused_gate = flash_sigmoid_gate
         return router
 
     return make, context
@@ -67,7 +67,7 @@ def check(torch, actual, expected):
 @pytest.mark.parametrize("rows", [1, 6, 12, 24, 96, 384, 1024, 8192])
 @pytest.mark.parametrize("dtype", [None, "int32", "int64"])
 @pytest.mark.parametrize("scale", [1.0, 3.998])
-def test_vendor_gate_preserves_experts_weights_scale_and_padding(backend, routers, rows, dtype, scale):
+def test_gate_preserves_experts_weights_scale_and_padding(backend, routers, rows, dtype, scale):
     torch, target, _ = backend
     make, context = routers
     router = make(scale)
@@ -79,6 +79,101 @@ def test_vendor_gate_preserves_experts_weights_scale_and_padding(backend, router
     expected = router._compute_routing(hidden, logits, dtype)
     actual = target._compute_routing(router, hidden, logits, dtype)
     check(torch, actual, expected)
+
+
+@pytest.mark.parametrize("rows", [1, 24, 96, 8192])
+@pytest.mark.parametrize("style", ["random", "flat", "boundary", "saturated", "negative_bias"])
+def test_gate_matches_stable_score_and_slot_order(backend, routers, rows, style):
+    torch, target, _ = backend
+    from hcu_vllm_das.models.hy_v4_flash.router import stable_sigmoid_topk
+
+    make, context = routers
+    router = make(3.998)
+    hidden = torch.ones(rows, 1536, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(rows, 512, device="cuda")
+    bias = router.e_score_correction_bias
+    if style == "flat":
+        logits.zero_()
+        bias.zero_()
+    elif style == "boundary":
+        logits.zero_()
+        logits[:, :32] = torch.arange(32, device="cuda") * 1e-7
+        bias.zero_()
+    elif style == "saturated":
+        logits.mul_(100)
+        bias.zero_()
+    elif style == "negative_bias":
+        bias.sub_(2)
+    context.is_padding = None
+    actual = target._compute_routing(router, hidden, logits, torch.int32)
+    expected = stable_sigmoid_topk(logits, bias, 16, True, 3.998)
+    assert bool(torch.isfinite(actual[0]).all() & torch.isfinite(expected[0]).all())
+    torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(actual[0], expected[0], rtol=2e-6, atol=2e-7)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 24, 96, 384, 8192])
+@pytest.mark.parametrize("scale", [1.0, 3.998])
+def test_native_gate_exact_weights_and_changed_graph_replay(backend, routers, rows, scale):
+    torch, target, _ = backend
+    from aiter.ops.topk import moe_fused_gate
+
+    make, context = routers
+    router = make(scale)
+    context.is_padding = None
+    torch.manual_seed(2026120421 + rows)
+    hidden = torch.ones(rows, 1536, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(rows, 512, device="cuda")
+
+    def compare(actual):
+        expected_weights = torch.empty(rows, 16, device="cuda")
+        expected_ids = torch.empty(rows, 16, device="cuda", dtype=torch.int32)
+        moe_fused_gate(logits, router.e_score_correction_bias,
+                       expected_weights, expected_ids, 16, 16, 16, 0, 1.0)
+        expected_weights = expected_weights * scale
+        assert bool(torch.isfinite(actual[0]).all() & torch.isfinite(expected_weights).all())
+        torch.testing.assert_close(actual[1], expected_ids, rtol=0, atol=0)
+        torch.testing.assert_close(actual[0], expected_weights, rtol=0, atol=0)
+
+    compare(target._compute_routing(router, hidden, logits, torch.int32))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = target._compute_routing(router, hidden, logits, torch.int32)
+    for shift in (0.03125, -0.0625, 0.015625):
+        logits.add_(shift)
+        graph.replay()
+        compare(actual)
+
+
+@pytest.mark.parametrize("rows", [6, 24, 96, 8192])
+def test_fullgraph_producer_and_changed_input_replay(backend, routers, rows):
+    torch, target, _ = backend
+    from hcu_vllm_das.models.hy_v4_flash.router import stable_sigmoid_topk
+
+    make, context = routers
+    router = make(3.998)
+    hidden = torch.ones(rows, 1536, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(rows, 512, device="cuda")
+    context.is_padding = torch.zeros(rows, device="cuda", dtype=torch.bool)
+    compiled = torch.compile(
+        lambda hidden, logits: target._compute_routing(router, hidden, logits, torch.int32),
+        fullgraph=True,
+    )
+    compiled(hidden, logits)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = compiled(hidden, logits)
+    for shift in (0.03125, -0.0625, 0.015625):
+        logits.add_(shift)
+        context.is_padding.copy_(torch.arange(rows, device="cuda") % 3 == 0)
+        graph.replay()
+        expected = stable_sigmoid_topk(logits, router.e_score_correction_bias, 16, True, 3.998)
+        padding = context.is_padding.unsqueeze(1)
+        expected = (expected[0].masked_fill(padding, 0), expected[1].masked_fill(padding, -1))
+        assert bool(torch.isfinite(actual[0]).all() & torch.isfinite(expected[0]).all())
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+        torch.testing.assert_close(actual[0], expected[0], rtol=2e-6, atol=2e-7)
 
 
 @pytest.mark.parametrize("rows", [6, 24])

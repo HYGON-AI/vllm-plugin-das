@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reuse AITER's gate for Flash's single-group, biased sigmoid routing."""
+"""Specialize Flash's single-group, biased sigmoid routing on HCU."""
 
 import math
 from types import MethodType
@@ -43,16 +43,10 @@ def _compute_routing(self, hidden_states, router_logits, indices_type, *, input_
     rows = router_logits.shape[0]
     weights = torch.empty((rows, 16), dtype=torch.float32, device=router_logits.device)
     ids = torch.empty((rows, 16), dtype=torch.int32, device=router_logits.device)
-    # The vendor gate admits at most 32 experts per group. Selecting all 16
-    # groups leaves all 512 experts eligible, matching Flash's single group.
     self._hcu_flash_fused_gate(
         router_logits, self.e_score_correction_bias, weights, ids,
-        16, 16, 16, 0, 1.0,
+        self.routed_scaling_factor,
     )
-    # With no fused shared expert, this vendor gate normalizes but does not
-    # apply routed_scaling_factor. Keep that factor owned by routing, once.
-    if self.routed_scaling_factor != 1.0:
-        weights = weights * self.routed_scaling_factor
     if self.skip_padding and envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None:
@@ -85,11 +79,7 @@ def bind_native_fused_router(router, quant_config):
     props = torch.cuda.get_device_properties()
     if (props.gcnArchName.split(":")[0], props.multi_processor_count) != ("gfx936", 80):
         return
-    from aiter.ops.topk import moe_fused_gate
-    from hcu_adapter._base import Missing
-
-    if isinstance(moe_fused_gate, Missing) or not callable(moe_fused_gate):
-        return
+    from .sigmoid_gate import flash_sigmoid_gate
     if hasattr(router, "_hcu_flash_original_routing"):
         if router._compute_routing.__func__ is not _compute_routing:
             raise RuntimeError("Flash grouped-router instance ownership changed")
@@ -97,8 +87,8 @@ def bind_native_fused_router(router, quant_config):
     if router._compute_routing.__func__ is not GroupedTopKRouter._compute_routing:
         return
     router._hcu_flash_original_routing = router._compute_routing.__func__
-    router._hcu_flash_fused_gate = moe_fused_gate
+    router._hcu_flash_fused_gate = flash_sigmoid_gate
     router._compute_routing = MethodType(_compute_routing, router)
     from vllm.logger import init_logger
 
-    init_logger(__name__).info_once("Flash native AITER fused sigmoid routing enabled: E=512 topk=16")
+    init_logger(__name__).info_once("Flash HCU stable sigmoid routing enabled: E=512 topk=16")
