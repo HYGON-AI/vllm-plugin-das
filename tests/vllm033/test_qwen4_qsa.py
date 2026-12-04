@@ -4,11 +4,22 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 
-def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(monkeypatch):
+@pytest.mark.parametrize(
+    ("num_speculative_tokens", "aligned_block_size", "ring_capacity"),
+    [(3, 3200, 8), (7, 2208, 12)],
+)
+def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
+    monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
+):
     from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm.models.qwen4_exp.common.qsa_cache import (
+        QSACompressedKeyCache,
+        QSAKeyStateCache,
+    )
 
     attention = provider.qsa.Qwen4ExpQSAAttention
     indexer = provider.QSAIndexer
@@ -28,8 +39,18 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(monkeypatch):
         assert vllm_config.cache_config.cache_dtype == "auto"
         assert vllm_config.cache_config is not cache_config
         assert vllm_config.compilation_config is compilation_config
+        side_cache_args = dict(
+            head_size=128,
+            dtype=torch.bfloat16,
+            compress_ratio=4,
+            cache_config=vllm_config.cache_config,
+            vllm_config=vllm_config,
+        )
         layer.indexer = SimpleNamespace(
-            compressed_key_cache=SimpleNamespace(kv_cache=object()),
+            raw_key_cache=QSAKeyStateCache(prefix="raw", **side_cache_args),
+            compressed_key_cache=QSACompressedKeyCache(
+                prefix="compressed", **side_cache_args,
+            ),
             token_topk=2048, compress_ratio=4,
         )
         layer.impl = SimpleNamespace(
@@ -45,10 +66,11 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(monkeypatch):
         implementation, "do_kv_cache_update", implementation.do_kv_cache_update,
     )
     provider.install()
-    cache_config = SimpleNamespace(cache_dtype="fp8_e5m2")
-    compilation_config = object()
+    cache_config = SimpleNamespace(cache_dtype="fp8_e5m2", block_size=16)
+    compilation_config = SimpleNamespace(static_forward_context={})
     vllm_config = SimpleNamespace(
         cache_config=cache_config, compilation_config=compilation_config,
+        num_speculative_tokens=num_speculative_tokens,
     )
     layer = SimpleNamespace()
     attention.__init__(layer, vllm_config=vllm_config, config=None, layer_id=3)
@@ -57,6 +79,17 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(monkeypatch):
     assert layer.impl.kv_cache_dtype == "fp8_e5m2"
     assert not layer.use_fused_qsa_prepare
     assert layer.attn_backend.supports_kv_cache_dtype("fp8_e5m2")
+
+    # Core resolves the hybrid attention block size after model construction.
+    cache_config.block_size = aligned_block_size
+    raw_spec = layer.indexer.raw_key_cache.get_kv_cache_spec(vllm_config)
+    compressed_spec = layer.indexer.compressed_key_cache.get_kv_cache_spec(
+        vllm_config,
+    )
+    assert raw_spec.block_size == ring_capacity
+    assert compressed_spec.block_size == aligned_block_size
+    assert compressed_spec.tokens_per_state == 4
+    assert raw_spec.dtype == compressed_spec.dtype == torch.bfloat16
 
     idx = torch.zeros((2, 2051), dtype=torch.int32)
     compressed_pages = torch.tensor([[1, 0]], dtype=torch.int32)

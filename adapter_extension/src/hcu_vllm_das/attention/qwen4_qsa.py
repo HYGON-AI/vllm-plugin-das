@@ -94,6 +94,10 @@ def install():
             quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
         )
         if use_e5m2:
+            # The indexer specifies BF16 independently. Read the final block
+            # size from the shared config after Core aligns the hybrid caches.
+            self.indexer.raw_key_cache.cache_config = cache
+            self.indexer.compressed_key_cache.cache_config = cache
             self.kv_cache_dtype = _E5M2
             self.kv_cache_torch_dtype = torch.uint8
             self.attn_backend = HcuE5M2QSAFlashAttentionBackend
