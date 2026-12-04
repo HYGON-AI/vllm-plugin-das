@@ -93,6 +93,12 @@ def launch(a):
         "HCU_QWEN4_STARTUP_RESERVE_GIB": "68",
         "HCU_QWEN4_TINY_MOE": "0",
         "HCU_QWEN4_SKINNY_GDN": "0",
+        "HCU_QWEN4_DECODE_W8A8": str(int(getattr(a, "decode_w8a8", False))),
+        "HCU_QWEN4_PACKED_INT8_MOE": str(int(getattr(a, "packed_int8_moe", False))),
+        "HCU_QWEN4_PACKED_DENSE_M1": str(int(getattr(a, "packed_dense_m1", False))),
+        "HCU_QWEN4_FUSED_INT8_ACTIVATION": str(int(getattr(a, "fused_int8_activation", False))),
+        "VLLM_DISABLE_SHARED_EXPERTS_STREAM": str(1 - int(getattr(a, "shared_stream", "1"))),
+        "VLLM_SERVER_DEV_MODE": "1",
         "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS": "das_hcu,das_hcu_flash,das_hcu_slimquant,das_hcu_aiter_int8,das_hcu_qwen4",
         "PYTHONUNBUFFERED": "1",
     }
@@ -136,6 +142,12 @@ def launch(a):
                     "HCU_QWEN4_STARTUP_RESERVE_GIB",
                     "HCU_QWEN4_TINY_MOE",
                     "HCU_QWEN4_SKINNY_GDN",
+                    "HCU_QWEN4_DECODE_W8A8",
+                    "HCU_QWEN4_PACKED_INT8_MOE",
+                    "HCU_QWEN4_PACKED_DENSE_M1",
+                    "HCU_QWEN4_FUSED_INT8_ACTIVATION",
+                    "VLLM_DISABLE_SHARED_EXPERTS_STREAM",
+                    "VLLM_SERVER_DEV_MODE",
                     "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS",
                 ]
             },
@@ -336,6 +348,11 @@ def watch(a):
                                     label="w8a8-memory-recovery-"
                                     + time.strftime("%H%M%S"),
                                     gpu=gpu,
+                                    decode_w8a8=s["env_overrides"].get("HCU_QWEN4_DECODE_W8A8") == "1",
+                                    shared_stream=str(1 - int(s["env_overrides"].get("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))),
+                                    packed_int8_moe=s["env_overrides"].get("HCU_QWEN4_PACKED_INT8_MOE", "0") == "1",
+                                    packed_dense_m1=s["env_overrides"].get("HCU_QWEN4_PACKED_DENSE_M1", "0") == "1",
+                                    fused_int8_activation=s["env_overrides"].get("HCU_QWEN4_FUSED_INT8_ACTIVATION", "0") == "1",
                                 )
                             )
                             recovered = active()
@@ -367,5 +384,10 @@ if __name__ == "__main__":
     p.add_argument("--label", default="w8a8-mtp3-" + time.strftime("%H%M%S"))
     p.add_argument("--gpu", default="0")
     p.add_argument("--repeat", type=int, default=20)
+    p.add_argument("--decode-w8a8", action="store_true")
+    p.add_argument("--packed-int8-moe", action="store_true")
+    p.add_argument("--packed-dense-m1", action="store_true")
+    p.add_argument("--fused-int8-activation", action="store_true")
+    p.add_argument("--shared-stream", choices=["0", "1"], default="1")
     a = p.parse_args()
     globals()[a.action](a)

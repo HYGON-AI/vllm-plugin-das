@@ -196,6 +196,9 @@ def enable_qwen4_decode_lm_head(module, dtype):
         return
     from vllm.logger import init_logger
 
+    from .low_latency_w8a8 import enable_qwen4_decode_w8a8
+
+    enable_qwen4_decode_w8a8(module)
     logger = init_logger("vllm.hcu_qwen4")
     if os.getenv("HCU_QWEN4_SKINNY_GDN", "0") == "1":
         count = 0

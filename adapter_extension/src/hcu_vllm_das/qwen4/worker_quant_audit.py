@@ -31,6 +31,7 @@ class QuantizationAuditWorker:
                         tensors[attr] = {
                             "dtype": str(tensor.dtype),
                             "shape": list(tensor.shape),
+                            "stride": list(tensor.stride()),
                             "device": str(tensor.device),
                         }
                 if method is not None and tensors:
@@ -45,6 +46,7 @@ class QuantizationAuditWorker:
                             "method": method_name,
                             "scheme": type(scheme).__name__,
                             "linear_kernel": type(kernel).__name__,
+                            "eager_metadata": getattr(kernel, "_eager_metadata", None),
                             "moe_backend": str(backend),
                             "tensors": tensors,
                         }
@@ -55,3 +57,28 @@ class QuantizationAuditWorker:
             "model": self.vllm_config.model_config.model,
             "models": reports,
         }
+
+    def qwen4_shared_stream_audit(self):
+        import torch
+        from vllm import envs
+        runner = self.model_runner
+        models = [("target", runner.get_model())]
+        draft = runner.get_draft_model()
+        if draft is not None:
+            models.append(("draft", draft))
+        reports = {}
+        for scope, model in models:
+            modules = []
+            for name, layer in model.named_modules():
+                if type(layer).__name__ != "SharedExperts":
+                    continue
+                x = torch.empty((1, 2048), device=self.device, dtype=torch.bfloat16)
+                order = layer._determine_shared_experts_order(x)
+                modules.append({"name": name, "order": order.name,
+                                "stream": None if layer._stream is None else layer._stream.cuda_stream,
+                                "mk_internal_overlap": layer._mk_can_overlap_shared_experts(),
+                                "disabled_by_contract": layer._disable_shared_experts_overlap})
+            reports[scope] = modules
+        return {"disabled_by_env": envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM,
+                "token_threshold": envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+                "models": reports}

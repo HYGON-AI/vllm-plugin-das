@@ -1,4 +1,4 @@
-﻿# Qwen4 SlimQuant W8A8 single-concurrency validation
+# Qwen4 SlimQuant W8A8 single-concurrency validation
 
 All implementation changes are in `vllm-plugin-das`, on
 `dev/qwen4-35ba3b-bs1-tpot`, continuing the verified BF16 commit
@@ -90,3 +90,72 @@ integration, including commit `4577baba71b5428d7e3dc3409f4eeb5eee3951aa` and the
 `slimquant_facade.py`, `patch_compressed_tensors_w8a8_int8.py`, and
 `patch_compressed_tensors_moe_w8a8_int8.py` paths. Its 0.28 layout patches are not
 applied blindly to the current 0.35 Core contract.
+
+## December 4 dense and shared-expert overlap experiments
+
+The dense INT8 candidate was tested with both shared-expert stream settings,
+using the same 8192/1024, 20-request, concurrency-1 decode-only protocol:
+
+| Experiment | HumanEval | Decode TPS | Mean TPOT (ms) |
+|---|---:|---:|---:|
+| `w8a8-dense-multistream-195136` | 158/164 | 144.1852 | 6.935524 |
+| `w8a8-dense-serial-201545` | 158/164 | 180.9742 | 5.525650 |
+
+The serial setting is the fastest completed full validation at this point.
+Only 6/20 generated token sequences match between these two runs and MTP
+acceptance differs, so their throughput difference cannot be attributed wholly
+to overlap. The corresponding trace and metric comparison is recorded in
+`shared-stream-ab-comparison.json` under the artifact root.
+
+A final small fixed-input graph test exchanged the submission order of
+shared and routed experts. Both overlap outputs equal the serial output.
+This probe uses the original AITER INT8 expert backend, not the new packed
+MoE candidate. Each graph contains 16 invocations; timings are the median
+of five batches, each containing ten replays, with
+`HIP_GRAPH_ACCUMULATE_DISPATCH=0`.
+
+| Rows | Serial (us) | Shared first (us) | Routed first (us) | Latency reduction |
+|---|---:|---:|---:|---:|
+| 1 | 80.220 | 87.273 | 77.248 | 3.70% |
+| 4 | 140.760 | 145.123 | 131.320 | 6.71% |
+
+These small isolated gains do not establish a serving improvement. Per the
+requested limited trial, shared-expert overlap tuning stops here and serving
+keeps `--shared-stream 0`. Raw evidence is in
+`int8-shared-overlap-quick-ab.json` and `shared-overlap-decision.json`.
+The packed INT8 MoE candidate remains a separate experiment whose end-to-end
+results must pass the full pipeline before any performance claim.
+
+## Qualified packed INT8 experts and activation fusion
+
+The packed expert path uses gfx938 signed `v_dot4_i32_i8`, preserving
+INT32 sums, raw INT8 weights, FP32 channel scales, BF16 projection/activation
+boundaries, and Core top-k output reduction. It is restricted to the Qwen4
+SlimQuant W8A8 geometry, TP1/DP1 without EP/EPLB/SP, and M=1..4.
+Larger or unsupported inputs retain the existing expert backend.
+
+The optional SiLU/quant fusion keeps the native intermediate BF16
+rounding and Core INT8 rounding. All 48 changed-input/changed-weight expert
+checks match Core exactly. M1 packed dense also matches Core exactly; M2..4
+retain the earlier hipBLASLt implementation with qualified BF16 tolerances.
+
+| Experiment | HumanEval | Decode TPS | Mean TPOT (ms) | P95 TPOT (ms) |
+|---|---:|---:|---:|---:|
+| `w8a8-packed-moe-serial-203446` | 160/164 | 182.5683 | 5.477401 | 7.957927 |
+| `w8a8-fused-packed-dense-210407` | 160/164 | 195.4261 | 5.117023 | 6.671835 |
+
+The fastest completed configuration is launched with
+`--decode-w8a8 --shared-stream 0 --packed-int8-moe --packed-dense-m1
+--fused-int8-activation`. The final two flags are off unless explicitly
+requested. All results use the same 20-request 8192/1024 BS1 decode-only protocol.
+The slowest request in the 195.4261-TPS run achieves 145.9589 TPS.
+
+Only 4/20 output sequences match across these two runs; mean MTP
+acceptance lengths are 3.30371 and 3.36046. Their measured throughput
+difference is not a controlled attribution to activation fusion alone.
+`fused-packed-dense-comparison.json` records the comparison. The latest
+trace confirms 1032 fused `silu_quant_kernel` calls, with the separate expert
+SiLU removed. Its summed kernel duration is 430.8194 ms over 24 iterations.
+The remaining 1032 generic QKV `scaled_mm_kernel` calls motivate a separate
+runtime-dispatch experiment; its serving performance is not yet validated here.
+The 500 decode TPS objective remains open.

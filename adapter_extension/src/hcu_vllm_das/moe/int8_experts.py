@@ -95,6 +95,13 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         )):
             raise ValueError('INT8 ASM requires symmetric weights/dynamic activations without bias')
         super().__init__(moe_config, quant_config)
+        from hcu_vllm_das.qwen4.low_latency_int8_packed import serving_packed_enabled
+        self._qwen4_packed_int8 = serving_packed_enabled(moe_config)
+        if self._qwen4_packed_int8:
+            from vllm.logger import init_logger
+            init_logger("vllm.hcu_qwen4").info_once(
+                "Enabled qualified Qwen4 SlimQuant packed INT8 experts for M=1..4"
+            )
 
     @staticmethod
     def is_supported_config(cls, moe_config, weight_key, activation_key, activation_format):
@@ -167,6 +174,18 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
         elif expert_map is not None:
             raise ValueError('INT8 ASM received an unexpected non-EP routing map')
+        if self._qwen4_packed_int8:
+            from hcu_vllm_das.qwen4.low_latency_int8_packed import (
+                packed_int8_moe, supports_packed_int8_moe,
+            )
+            s1, s2 = self.quant_config.w1_scale, self.quant_config.w2_scale
+            if supports_packed_int8_moe(
+                hidden_states, w1, w2, s1, s2, topk_weights, topk_ids,
+            ):
+                packed_int8_moe(
+                    hidden_states, w1, w2, s1, s2, topk_weights, topk_ids, output,
+                )
+                return
         from .fused_moe_aiter import apply_aiter_int8_moe
         result = apply_aiter_int8_moe(
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
