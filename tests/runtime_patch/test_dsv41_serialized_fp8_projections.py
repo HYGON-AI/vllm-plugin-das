@@ -66,13 +66,19 @@ def test_vocab_head_without_serialized_scale_keeps_existing_method():
     assert head.quant_method is original
 
 
-@pytest.mark.parametrize("tp_size, padded_size", [(2, 128), (1, 136)])
-def test_serialized_vocab_head_rejects_unsupported_sharding_or_padding(tp_size, padded_size):
-    head = SimpleNamespace(tp_size=tp_size,
-                           num_embeddings_per_partition=padded_size,
-                           org_vocab_size=128)
-    with pytest.raises(ValueError, match="unpadded TP1"):
-        projections.bind_vocab_head(head, frozenset({"head.weight_scale_inv"}), "head")
+@pytest.mark.parametrize("tp_size, vocab_size", [(2, 128), (1, 127)])
+def test_serialized_vocab_head_retains_native_partition_metadata(monkeypatch, tp_size, vocab_size):
+    import vllm.model_executor.parameter as parameters
+    import vllm.model_executor.layers.vocab_parallel_embedding as vocab
+
+    for module in (parameters, vocab):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    head = vocab.ParallelLMHead(vocab_size, 3, params_dtype=torch.bfloat16)
+    assert projections.bind_vocab_head(head, {"head.weight_scale_inv"}, "head")
+    assert head.weight.shape == (head.num_embeddings_per_partition, 3)
+    assert head.weight_scale_inv.shape == (head.num_embeddings_per_partition, 1)
+    assert head.weight.tp_size == head.weight_scale_inv.tp_size == tp_size
 
 
 def test_projection_fake_shape_preserves_batch_and_output_dtype():

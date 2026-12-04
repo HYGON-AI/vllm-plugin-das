@@ -143,8 +143,8 @@ def bind_vocab_head(head, keys, checkpoint_prefix):
         return False
     if isinstance(head, PPMissingLayer):
         return False
-    if head.tp_size != 1 or head.num_embeddings_per_partition != head.org_vocab_size:
-        raise ValueError("DSV4.1 FP8 vocabulary projection requires an unpadded TP1 head")
+    # Native vocabulary loaders own TP sharding and zero padded rows; the
+    # native logits processor gathers these local projections and crops them.
     _bind_projection(head)
     logger.info_once("DSV4.1 channel FP8 vocabulary projection: %s", checkpoint_prefix)
     return True
