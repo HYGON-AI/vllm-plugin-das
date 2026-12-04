@@ -234,9 +234,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
             raise ValueError(
                 f"SlimQuant does not support partially declared PLE {prefix!r}"
             )
-        per_row = getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None)
-        if not callable(per_row):
-            raise RuntimeError("SlimQuant requires the public per-row PLE Core API")
+        from .qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod as per_row
         return per_row(torch.int8)
 
     def get_quant_method(self, layer: nn.Module, prefix: str):

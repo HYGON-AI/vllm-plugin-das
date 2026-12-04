@@ -37,10 +37,10 @@ def _require_vllm_033_release_line(raw_version: str | None) -> None:
     if (
         parsed is None
         or parsed.epoch != 0
-        or parsed.release[:2] != TARGET_VLLM_RELEASE[:2]
+        or parsed.release[:2] not in {TARGET_VLLM_RELEASE[:2], (0, 35)}
     ):
         raise DasExtensionError(
-            "DAS adapter extension requires vLLM >=0.33.0,<0.34.0; "
+            "DAS adapter extension requires vLLM 0.33.x or 0.35.x; "
             f"received {raw_version!r}"
         )
 
@@ -147,7 +147,7 @@ def activate_extension(context: ExtensionContext) -> None:
             torch_utils = _import_module("vllm.utils.torch_utils")
         except Exception as error:
             raise DasExtensionError(
-                f"cannot import required vLLM 0.33 operator API: {error}"
+                f"cannot import required vLLM operator API: {error}"
             ) from error
         rms_norm = getattr(vllm_layernorm, "RMSNorm", None)
         _require_callable(
