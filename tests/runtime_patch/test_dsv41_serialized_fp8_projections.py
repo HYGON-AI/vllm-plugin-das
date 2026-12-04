@@ -30,6 +30,7 @@ def test_weight_and_scale_loaders_accept_checkpoint_dtypes_and_reject_casts(monk
 
     # Parameter construction needs TP identity; storage and loaders remain real.
     monkeypatch.setattr(parameters, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameters, "get_tensor_model_parallel_world_size", lambda: 1)
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(torch.empty((1, 1)))
     loaded = []
