@@ -13,20 +13,22 @@ from hcu_vllm_das import slimquant_activation as activation
 
 @pytest.fixture
 def registry(monkeypatch):
-    state = dict(owner=None, calls=0, commit_failure=False)
+    state = dict(owner=None, w8_owner=None, calls=0, commit_failure=False)
     config = type('FormatConfig', (), {})
+    w8_config = type('W8FormatConfig', (), {})
 
     def get(name):
-        assert name == activation.METHOD
-        if state['owner'] is None:
+        assert name in (activation.METHOD, activation.W8_METHOD)
+        owner = state['owner' if name == activation.METHOD else 'w8_owner']
+        if owner is None:
             raise ValueError('unknown method')
-        return state['owner']
+        return owner
 
     def register(name):
-        assert name == activation.METHOD
+        assert name in (activation.METHOD, activation.W8_METHOD)
         def publish(cls):
             state['calls'] += 1
-            state['owner'] = cls
+            state['owner' if name == activation.METHOD else 'w8_owner'] = cls
             if state['commit_failure']:
                 raise RuntimeError('failure after registry write')
             return cls
@@ -39,7 +41,7 @@ def registry(monkeypatch):
         if name == 'vllm.models.qwen4_exp.common.ngram_embedding':
             pytest.fail("format registration must not probe PLE")
         if name == 'hcu_vllm_das.slimquant':
-            return SimpleNamespace(SlimQuantConfig=config)
+            return SimpleNamespace(SlimQuantConfig=config, SlimQuantW8A8Config=w8_config)
         assert name == 'vllm.model_executor.layers.quantization'
         return public
 
@@ -69,7 +71,7 @@ def test_concurrent_publication_is_idempotent(registry):
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(activation.activate, [context()] * 8))
     activation.check_health()
-    assert state['owner'] is config and state['calls'] == 1
+    assert state['owner'] is config and state['calls'] == 2
     assert activation.extension_spec().check_health is activation.check_health
 
 
@@ -92,7 +94,7 @@ def test_owner_drift_is_reported_without_republication(registry):
         activation.check_health()
     with pytest.raises(ExtensionCommitError):
         activation.activate(context())
-    assert state['calls'] == 1
+    assert state['calls'] == 2
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires actual CPU fork')
@@ -122,7 +124,7 @@ def test_adapter_discovery_registers_format_without_explicit_request_or_ple(regi
     state, config = registry
     spec = activation.extension_spec()
     spec.activate(context(False))
-    assert state['owner'] is config and state['calls'] == 1
+    assert state['owner'] is config and state['calls'] == 2
     spec.check_health()
 
 
@@ -143,3 +145,20 @@ def test_automatic_registration_leaves_explicit_specialists_in_charge(
     with pytest.raises(RuntimeError, match='specialized SlimQuant'):
         activation.extension_spec().activate(selection)
     assert state['calls'] == 0 and state['owner'] is None
+
+
+def test_w8_foreign_owner_prevents_any_publication(registry):
+    state, _ = registry
+    state['w8_owner'] = object()
+    with pytest.raises(RuntimeError, match='another owner'):
+        activation.activate(context())
+    assert state['calls'] == 0 and state['owner'] is None
+
+
+def test_w8_owner_drift_is_reported(registry):
+    state, _ = registry
+    activation.activate(context())
+    state['w8_owner'] = object()
+    with pytest.raises(ExtensionCommitError, match='owner changed'):
+        activation.check_health()
+    assert state['calls'] == 2

@@ -48,7 +48,8 @@ def config_rejection(config):
         return 'INT8 ASM EP2 requires qualified BF16 E256/local128/H2048/N512/top8'
     if p.use_ep and _device_architecture() not in ('gfx936', 'gfx938'):
         return 'INT8 ASM EP2 requires a gfx936 or gfx938 worker device'
-    if m.aiter_fmoe_shared_expert_enabled:
+    if (getattr(m, "aiter_fmoe_shared_expert_enabled", False)
+            or getattr(m, "is_fused_shared_expert_requested", False)):
         return 'INT8 ASM shared expert fusion is not validated'
     if (m.hidden_dim != m.hidden_dim_unpadded
             or m.intermediate_size_per_partition != m.intermediate_size_per_partition_unpadded
