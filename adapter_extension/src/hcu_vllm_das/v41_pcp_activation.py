@@ -294,7 +294,7 @@ def extension_spec():
     capabilities = {'hcu-v41-pcp-eager-attention', 'hcu-v41-private-engram-host'}
     # Keep #399's required-capability contract on the actual PCP owner. The
     # independent Channel-FP8 quantization owner does not imply PCP activation.
-    if _flag(_FLAG, default=False):
+    if _flag(_FLAG, default=False) or _auto_pcp():
         capabilities.add('dsv41-pcp-megamoe')
     return ExtensionSpec(name='das-hcu-v41-pcp', api_version=1, priority=116,
         capabilities=frozenset(capabilities),
