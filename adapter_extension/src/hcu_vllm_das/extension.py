@@ -14,7 +14,11 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    gemma_rms_norm_enabled,
+    register_compile_factors,
+    rms_norm_enabled,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -164,6 +168,7 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.gemma_rms_norm")
         except Exception as error:
             if isinstance(error, DasExtensionError):
                 raise
