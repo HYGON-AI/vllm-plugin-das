@@ -195,19 +195,18 @@ class SlimQuantConfig(CompressedTensorsConfig):
         )
 
     def get_embedding_method(self, prefix, embedding_method_base):
-        from vllm.models.qwen4_exp.common.ngram_embedding import (
-            Qwen4ExpPLEPerRowEmbeddingMethod,
-            Qwen4ExpPLEUnquantizedEmbeddingMethod,
-        )
+        from vllm.models.qwen4_exp.common import ngram_embedding
+
+        unquantized = ngram_embedding.Qwen4ExpPLEUnquantizedEmbeddingMethod
 
         if self._matches(prefix, self.ignore):
-            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            return unquantized()
         if self.legacy_format:
             raise ValueError(
                 "SlimQuant PLE requires explicit mixed_precision declarations"
             )
         if not self.ngram_modules:
-            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            return unquantized()
         context = get_current_vllm_config_or_none()
         model_config = getattr(context, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
@@ -223,19 +222,22 @@ class SlimQuantConfig(CompressedTensorsConfig):
         shards = [f"{prefix}.shard_{index}" for index in range(parts)]
         ignored = [self._matches(name, self.ignore) for name in shards]
         if all(ignored):
-            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            return unquantized()
         if any(ignored):
             raise ValueError(
                 f"SlimQuant does not support partially ignored PLE {prefix!r}"
             )
         declared = [self._matches(name, self.ngram_modules) for name in shards]
         if not any(declared):
-            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            return unquantized()
         if not all(declared):
             raise ValueError(
                 f"SlimQuant does not support partially declared PLE {prefix!r}"
             )
-        return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
+        per_row = getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None)
+        if not callable(per_row):
+            raise RuntimeError("SlimQuant requires the public per-row PLE Core API")
+        return per_row(torch.int8)
 
     def get_quant_method(self, layer: nn.Module, prefix: str):
         ignored = self._matches(prefix, self.ignore)
@@ -257,6 +259,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 self._matches(name, self.expert_modules) for name in projections
             ):
                 raise ValueError(f"Undeclared SlimQuant expert group {prefix!r}")
+            if getattr(layer.moe_config, "moe_backend", None) == "aiter":
+                from .slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+                method = SlimQuantPackedAiterExperts(layer.moe_config)
+                method.prepare()
+                return method
             return SlimQuantInt8Experts(
                 self.weight_quant, self.input_quant, layer.moe_config
             )

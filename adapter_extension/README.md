@@ -358,8 +358,11 @@ and the private dSpark draft continue to use their existing dispatch policies.
   development, patch, and local version suffixes are accepted when the
   required operator APIs and LightOp capabilities are present. FLASH_ATTN uses
   the official public backend registry and AttentionImpl contract.
-- Adapter host distribution: `hcu-adapter>=0.5.22`, extension API v1 with
-  process health checks from `hcu_adapter.extensions`.
+- Adapter host distribution: `hcu-adapter` (no version bound — the adapter's
+  second version digit encodes the release line, so a numeric floor would
+  exclude another valid line; the image/Dockerfile pins the exact line
+  version first), extension API v1 with process health checks from
+  `hcu_adapter.extensions`.
 - Runtime: a prepared HCU PyTorch/DTK/LightOp/AITER stack. LightOp and AITER
   are intentionally not fetched by pip because production deployments must
   use ABI-matched local builds.
@@ -461,6 +464,9 @@ qualification is not full-model accuracy or performance acceptance.
 
 ## AITER INT8 backend
 
+MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton
+fallback boundaries: [validation record](../docs/validation/vllm033-minimax-m25-int8-tp8.md).
+
 Select `--moe-backend aiter`. On compatible gfx936 and gfx938 hosts the
 independent extension registers automatically; neither
 `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES` nor
@@ -549,10 +555,12 @@ does not validate this capability.
 
 ## Experimental SlimQuant checkpoint format
 
-The isolated candidate adds the distinct `slimquant_w4a8` format through the
-public quantization registry. Request capability `hcu-slimquant-w4a8` explicitly.
-It requires the public per-row PLE method in the associated Core candidate;
-activation fails before publication when that API is absent.
+The extension registers the distinct `slimquant_w4a8` format through the
+public quantization registry at HCU runtime startup. Core selects it from the
+checkpoint's quantization metadata without a required-capabilities variable.
+Explicit MiniMax and Kimi SlimQuant extensions retain ownership when selected.
+Only a declared, selected quantized n-gram table requires Core's public
+per-row PLE method. Format detection does not change the MoE execution backend.
 
 Packed expert bytes decode high nibble first to signed INT4 values. The decoded
 INT8 weights and expert scales converted from the serialized high-nibble units

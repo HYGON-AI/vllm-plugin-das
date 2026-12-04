@@ -472,24 +472,22 @@ def execute(layer, hidden, query, weights):
             total = chunk.total_seq_lens
             if not total or start == end:
                 continue
-            prefill_width = width
-            rows = layer.fp4_query_chunk_rows
-            if candidates is None:
-                # Every query's local K window is within this chunk's
-                # gathered records. The host count bounds all ke - ks
-                # without reading the per-query bounds back to the CPU.
-                prefill_width = min(width, (total + 3) // 4 * 4)
-                rows = prefill_chunk_rows(
-                    layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
-            if not layer.candidate_write:
-                live = getattr(chunk, 'max_seqlen_k', 0)
-                if pages is not None and pages.has_cached_prefix and live > 0:
-                    # Keep both the provider's query tiling and the top-k
-                    # implementation selected for this layer's original width.
-                    aligned = (live + 3) // 4 * 4
-                    if prefill_width > 32768:
-                        aligned = max(aligned, 32772)
-                    prefill_width = min(prefill_width, aligned)
+            # Core's maximum compressed request length bounds every local
+            # ke - ks, including PCP and continuations over the same KV.
+            live = getattr(chunk, 'max_seqlen_k', 0)
+            live = min(total, live) if live > 0 else total
+            prefill_width = min(width, (live + 3) // 4 * 4)
+            if candidates is not None and not layer.candidate_write:
+                # Core's mask maps an overflow block to the last storage
+                # column. Keep that sentinel out of the live window if this
+                # chunk previously had a wider row.
+                old_width = width
+                if pages is not None and pages.has_cached_prefix:
+                    old_width = min(width, max(prefill_width, 32772 if width > 32768 else 0))
+                if prefill_width == live < old_width:
+                    prefill_width = min(old_width, prefill_width + 4)
+            rows = prefill_chunk_rows(
+                layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
             if gathered is None:
                 gathered = _gather_prefill_chunk(flat, chunk, page_records, p.gather)
             for row_start in range(start, end, rows):
@@ -505,18 +503,28 @@ def execute(layer, hidden, query, weights):
                 starts = torch.zeros_like(lengths)
                 bank = None if candidates is None else candidates[row_start:row_end]
                 selected = out[row_start:row_end]
-                compact = False
-                if (bank is not None and not layer.candidate_write and
-                        pages is not None and pages.has_cached_prefix):
-                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_candidates_triton')
-                    compact = kernel is not None and kernel.select_masked_prefill_topk(
-                        logits, lengths, bank, selected, layer.candidate_block_size)
-                if bank is None and pages is not None and pages.has_cached_prefix:
-                    kernel = optional_adapter_module('hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
-                    compact = kernel is not None and kernel.select_wide_prefill_topk(logits, starts, lengths, selected)
-                if not compact:
+                if bank is not None:
+                    if layer.candidate_write:
+                        kernel = optional_adapter_module(
+                            'hcu_adapter.kernels.indexer_prefill_candidates_triton')
+                        write_blocks = getattr(kernel, 'write_prefill_candidate_blocks', None)
+                        if write_blocks is not None and write_blocks(
+                                logits, lengths, bank, layer.candidate_block_size):
+                            # The writer selects positions from the full causal
+                            # window. Only subsequent layers use the block mask.
+                            bank = None
                     _select(logits, starts, lengths, selected, bank,
-                            layer.candidate_block_size, layer.candidate_write)
+                            layer.candidate_block_size, layer.candidate_write, bounded=True)
+                else:
+                    compact = False
+                    if pages is not None and pages.has_cached_prefix:
+                        kernel = optional_adapter_module(
+                            'hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
+                        compact = kernel is not None and kernel.select_wide_prefill_topk(
+                            logits, starts, lengths, selected)
+                    if not compact:
+                        _select(logits, starts, lengths, selected, None,
+                                layer.candidate_block_size, False)
                 del logits, lengths, starts
         del gathered
     if meta.num_decode_tokens:

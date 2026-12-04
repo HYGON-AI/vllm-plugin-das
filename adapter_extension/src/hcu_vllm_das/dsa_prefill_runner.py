@@ -4,13 +4,19 @@ from functools import cache
 
 import torch
 
+from .dsa_cache_pools import indexer_receive_slot
 from .dsa_prefill_pages import (
+    FirstSwaReplay,
     PageGroup,
     PrefillPages,
+    active_prefill_pages,
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
     prefill_pages_scope,
+    prefill_requests,
 )
+
+_UNKNOWN_REPLAY = object()
 
 
 def _matches(config):
@@ -24,8 +30,8 @@ def _page_groups(cache_config, block_sizes):
 
     from .dsa_cache_layer_split import _source_block_sizes, _transport_regions
 
-    # The independent planner assigns a disjoint page range to each group,
-    # and offsets/owners within a group can alias in a rank-dependent way.
+    # The independent planner assigns a disjoint page range to each group
+    # and separates main and indexer receive slots within the group.
     # Only use this shortcut with the registered independent layout.
     groups = []
     if not _transport_regions:
@@ -55,8 +61,38 @@ def _upload(ids, device):
         device, non_blocking=True)
 
 
-def _add_swa_pages(pages, groups, batch, model_state, device):
+def _upload_page_lists(page_lists, device):
+    # All page IDs are known on the host. Copy them once, then share immutable
+    # contiguous views across the layers that use each list.
+    offsets = {}
+    packed = []
+    for ids in page_lists:
+        if ids is not None and ids not in offsets:
+            offsets[ids] = len(packed)
+            packed.extend(ids)
+    if not offsets:
+        return {}
+    storage = _upload(packed, device)
+    return {ids: storage.narrow(0, offset, len(ids)) for ids, offset in offsets.items()}
+
+
+def _is_mooncake_producer(config):
+    transfer = getattr(config, 'kv_transfer_config', None)
+    if (transfer is None or transfer.kv_role != 'kv_producer'
+            or transfer.kv_connector_module_path != 'hcu_vllm_das.mooncake_layer_split'):
+        return False
+    from .mooncake_layer_split import CONNECTOR
+
+    return transfer.kv_connector == CONNECTOR
+
+
+def _add_swa_pages(pages, groups, batch, model_state, device, *,
+                   send_only_mooncake=False, requests=None):
     if not groups:
+        return
+    if requests is None:
+        requests = prefill_requests(batch, send_only_mooncake=send_only_mooncake)
+    if requests is None:
         return
     if model_state is None or not hasattr(model_state, 'decoder_replay_layers'):
         return
@@ -64,31 +100,26 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
     if replay is not None and not all(hasattr(replay, name) for name in
                                       ('window', 'first_swa_prefix', 'replay_batch')):
         return
+    keep_prompt_rows = (replay is not None and
+                        model_state.vllm_config.aux_output_config.enable_return_routed_experts)
     plan = fresh_swa_prefill_page_ids(
         batch, groups,
+        requests=requests,
         replay_window=replay.window if replay is not None else None,
-        keep_prompt_rows=(replay is not None and
-                          model_state.vllm_config.aux_output_config.enable_return_routed_experts),
+        keep_prompt_rows=keep_prompt_rows,
     )
     if plan is None:
         return
-    requests = batch.scheduled_new_reqs
-    cached = [req for req in requests if req.num_computed_tokens]
+    cached = [req for req in requests.values() if req.num_computed_tokens]
     if replay is not None:
         pages.replay_reads_history = any(
             batch.num_scheduled_tokens[req.req_id] <= replay.window
-            or model_state.vllm_config.aux_output_config.enable_return_routed_experts
-            or (req.sampling_params is not None and (
-                req.sampling_params.prompt_logprobs is not None
-                or req.sampling_params.prompt_logprob_token_ids is not None))
+            or keep_prompt_rows
+            or req.keep_prompt_rows
             for req in cached)
     pages.replay_layers = replay
     for group in groups:
         full, first_replay, later_replay = plan[group.slot]
-        uploaded = {}
-        for ids in (full, first_replay, later_replay):
-            if ids is not None and ids not in uploaded:
-                uploaded[ids] = _upload(ids, device)
         # The native all-gather writes the suffix on every rank. Only pages
         # intersecting the preceding window still need the owner's contents.
         history = set()
@@ -97,7 +128,9 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
             first = max(0, start - group.sliding_window + 1) // group.block_size
             stop = (start + group.block_size - 1) // group.block_size
             history.update(req.block_ids[group.slot][first:stop])
-        history_ids = _upload(sorted(history), device) if history else None
+        history = tuple(sorted(history)) if history else None
+        uploaded = _upload_page_lists((full, first_replay, later_replay, history), device)
+        history_ids = uploaded.get(history)
         for prefix in group.prefixes:
             if history_ids is not None:
                 pages.swa_history_by_prefix[prefix] = history_ids
@@ -106,6 +139,8 @@ def _add_swa_pages(pages, groups, batch, model_state, device):
                 ids = first_replay if prefix == replay.first_swa_prefix else later_replay
                 if ids is not None:
                     pages.swa_replay_by_prefix[prefix] = uploaded[ids]
+                elif prefix == replay.first_swa_prefix and not pages.complete_prompts:
+                    pages.first_swa_replay = FirstSwaReplay(group, requests, keep_prompt_rows)
 
 
 class LayerSplitPrefillRunnerMixin:
@@ -117,11 +152,39 @@ class LayerSplitPrefillRunnerMixin:
             return WindowBalancedPCPManager
         return super().pcp_manager_cls
 
+    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+        batch = super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        pages = active_prefill_pages()
+        plan = None if pages is None else pages.first_swa_replay
+        if plan is None or batch.pcp is None or not batch_req_state.is_prefilling_np.all():
+            return batch
+
+        req_ids = batch_req_state.req_ids
+        computed = self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+        if any(int(start) != plan.requests[rid].num_computed_tokens
+               for rid, start in zip(req_ids, computed, strict=True)):
+            return batch
+
+        from vllm.v1.attention.backend import max_decode_query_len
+
+        # Use Core's batch order and the same partitioner that just built this
+        # rank's input. All ranks derive the same union without a collective.
+        manager = self.pcp_manager
+        lengths = batch_req_state.num_scheduled_tokens
+        chunks = (manager._iter_rank_chunks(rank, lengths, batch_req_state.is_prefilling_np)
+                  for rank in range(manager.pcp_world_size))
+        ids = plan.page_ids(req_ids, lengths, chunks, max_decode_query_len(self.vllm_config))
+        if ids is not None:
+            pages.swa_replay_by_prefix[pages.replay_layers.first_swa_prefix] = _upload(ids, self.device)
+        return batch
+
     def execute_model(self, scheduler_output, intermediate_tensors=None, *args, **kwargs):
         pages = None
         # Core passes dummy_run as a keyword. Positional optional arguments
         # are conservatively left to the normal transport path.
-        if (not args and not kwargs.get('dummy_run', False) and not kwargs.get('is_profile', False)
+        real_forward = (not args and not kwargs.get('dummy_run', False)
+                        and not kwargs.get('is_profile', False))
+        if (real_forward
                 and self.kv_cache_config is not None and self.pcp_manager is not None
                 and self.block_tables is not None
                 and not self.block_tables.redirect_writes_to_null_block):
@@ -131,31 +194,54 @@ class LayerSplitPrefillRunnerMixin:
                 self._hcu_layer_split_page_groups = groups
             main_groups = tuple(group for group in groups if group.sliding_window is None)
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
-            plan = fresh_prefill_page_ids(scheduler_output, main_groups) if groups else None
+            metadata = getattr(scheduler_output, 'kv_connector_metadata', None)
+            send_only_mooncake = metadata is not None and _is_mooncake_producer(self.vllm_config)
+            requests = (prefill_requests(scheduler_output, send_only_mooncake=send_only_mooncake)
+                        if groups and (metadata is None or send_only_mooncake) else None)
+            plan = (fresh_prefill_page_ids(scheduler_output, main_groups, requests=requests)
+                    if requests is not None else None)
             if plan is not None:
-                by_prefix, group_by_prefix = {}, {}
+                by_prefix, receive_slots = {}, {}
+                main_ids = _upload_page_lists(plan.values(), self.device)
                 for group in main_groups:
-                    ids = _upload(plan[group.slot], self.device)
+                    ids = main_ids[plan[group.slot]]
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
-                        group_by_prefix[prefix] = group.slot
-                # A partial first chunk has fresh pages too. Preserve Core's
-                # partition and KV transport when a later step must resume it.
-                complete = all(req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id]
-                               == len(req.prompt_token_ids)
-                               for req in scheduler_output.scheduled_new_reqs)
+                        receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))
+                # Continued chunks keep Core's compute and PCP replay choices.
+                # Their page plan also permits mirroring covered KV in later replay layers.
+                fresh = not scheduler_output.scheduled_cached_reqs.req_ids
+                complete = fresh and all(
+                    req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id] == req.prompt_len
+                    for req in requests.values())
                 pages = PrefillPages(
-                    by_prefix, group_by_prefix, complete_prompts=complete,
-                    has_cached_prefix=any(req.num_computed_tokens > 0
-                                          for req in scheduler_output.scheduled_new_reqs))
+                    by_prefix, receive_slots, complete_prompts=complete,
+                    has_cached_prefix=fresh and any(req.num_computed_tokens > 0
+                                                    for req in requests.values()),
+                    transport_only=not fresh)
                 _add_swa_pages(pages, swa_groups, scheduler_output,
-                               getattr(self, 'model_state', None), self.device)
+                               getattr(self, 'model_state', None), self.device, requests=requests)
         # The native replay view is rebuilt from the same physical block
         # tables and retains a subset of the original queries. Its global
         # main/index reads use the full plan; SWA uses its narrower read extent.
         # The scope never reaches sample_tokens()/dSpark draft execution.
         with prefill_pages_scope(pages):
-            return super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+            result = super().execute_model(scheduler_output, intermediate_tensors, *args, **kwargs)
+        if real_forward:
+            connector = getattr(getattr(self, 'kv_connector', None), 'kv_connector', None)
+            record = getattr(connector, 'record_l3_forward', None)
+            if record is not None:
+                state = self.execute_model_state
+                mode = None
+                if state is not None and state.attn_metadata is not None:
+                    # Core uses None for a model that explicitly disables
+                    # replay. A missing attribute cannot confirm the mode.
+                    replay = getattr(self.model_state, 'decoder_replay_layers', _UNKNOWN_REPLAY)
+                    batch = None if replay is None else getattr(replay, 'replay_batch', _UNKNOWN_REPLAY)
+                    if batch is not _UNKNOWN_REPLAY:
+                        mode = 'full' if batch is None else 'trimmed'
+                record(scheduler_output, mode)
+        return result
 
 
 @cache

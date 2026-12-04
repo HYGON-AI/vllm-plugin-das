@@ -5,12 +5,15 @@ from unittest.mock import Mock
 import pytest
 
 from hcu_vllm_das.dsa_prefill_pages import (
+    FirstSwaReplay,
     PageGroup,
+    PrefillRequest,
     PrefillPages,
     active_prefill_pages,
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
     prefill_pages_scope,
+    prefill_requests,
 )
 
 
@@ -71,6 +74,105 @@ def test_mixed_decode_prefix_transfer_and_draft_are_not_fresh_prefills(attr, val
     assert fresh_prefill_page_ids(batch, (PageGroup(2, 64, 16, (main(2),)),)) is None
 
 
+@pytest.mark.parametrize("activity,expected", [
+    ("empty", True),
+    ("send_placeholder", True),
+    ("send_pages", False),
+    ("receive", False),
+    ("unfinished", False),
+])
+def test_mooncake_page_plan_requires_no_active_transfer(activity, expected):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorMetadata,
+    )
+
+    batch = output(request())
+    metadata = MooncakeConnectorMetadata()
+    if activity == "send_placeholder":
+        metadata.reqs_to_send["a"] = ("transfer", [])
+    elif activity == "send_pages":
+        metadata.reqs_to_send["a"] = ("transfer", [[8]])
+    elif activity == "receive":
+        metadata.reqs_to_recv["engine"]["a"] = object()
+    elif activity == "unfinished":
+        metadata.reqs_not_processed.add("transfer")
+    batch.kv_connector_metadata = metadata
+    groups = (PageGroup(2, 64, 16, (main(2),)),)
+    assert (fresh_prefill_page_ids(batch, groups) is not None) is expected
+
+
+@pytest.mark.parametrize("lengths,rotate", [
+    ([4096, 4106], True),
+    ([4096, 4106, 4116], True),
+    ([4096, 4106, 4116, 4126], True),
+    ([4096, 1023], False),
+    ([4096, 4096, 4096, 4096, 4096], False),
+])
+def test_pcp4_cached_replay_rotates_only_complete_tail_windows(lengths, rotate):
+    import numpy as np
+
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 4
+    manager.dcp_world_size = 1
+    scheduled = np.array(lengths)
+    prefilling = np.ones(len(lengths), dtype=bool)
+    plan = PrefillPages({}, {}, complete_prompts=True, has_cached_prefix=True)
+    with prefill_pages_scope(plan):
+        assert bool(manager._rotate_replay(scheduled, prefilling)) is rotate
+        chunks = [
+            list(manager._iter_rank_chunks(rank, scheduled, prefilling))
+            for rank in range(4)
+        ]
+    if rotate:
+        for req_index, length in enumerate(lengths):
+            intervals = sorted((start, start + count)
+                               for rank in chunks for req, start, count in rank
+                               if req == req_index)
+            assert intervals[0][0] == 0 and intervals[-1][1] == length
+            assert all(left[1] == right[0] for left, right in zip(intervals, intervals[1:]))
+        for rank in chunks:
+            kept = sum(max(0, start + count - max(start, lengths[req] - 128))
+                       for req, start, count in rank)
+            assert kept in (0, 128)
+
+
+@pytest.mark.parametrize("request_count,rotates", [(1, False), (4, True),
+                                                   (8, True), (9, False)])
+def test_pcp4_cold_replay_preserves_core_chunks_and_bounds_tail(request_count, rotates):
+    import numpy as np
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 4
+    manager.dcp_world_size = 1
+    lengths = np.full(request_count, 4096)
+    prefilling = np.ones(request_count, dtype=bool)
+    original = [
+        list(PCPManager._iter_rank_chunks(manager, rank, lengths, prefilling))
+        for rank in range(4)
+    ]
+    with prefill_pages_scope(PrefillPages({}, {}, complete_prompts=True)):
+        assert bool(manager._rotate_replay(lengths, prefilling)) is rotates
+        chunks = [
+            list(manager._iter_rank_chunks(rank, lengths, prefilling))
+            for rank in range(4)
+        ]
+    assert sorted(chunk for rank in chunks for chunk in rank) == sorted(
+        chunk for rank in original for chunk in rank
+    )
+    if not rotates:
+        assert chunks == original
+    else:
+        for rank in chunks:
+            kept_rows = sum(max(0, start + count - max(start, lengths[req] - 128))
+                            for req, start, count in rank)
+            assert kept_rows <= 256
+
+
 def test_scope_cleans_up_after_a_failed_forward_and_supports_nested_calls():
     plan = PrefillPages({}, {})
     with pytest.raises(RuntimeError, match='forward failed'), prefill_pages_scope(plan):
@@ -86,8 +188,8 @@ def test_scope_cleans_up_after_a_failed_forward_and_supports_nested_calls():
     (True, [2, 8, 14, 20, 24, 28, 32, 36]), (False, [2, 8, 14, 20]),
 ])
 def test_dsv41_reindex_layers_must_rebroadcast_only_if_they_clobber_main(alias_index, expected):
-    groups = {main(i): 2 for i in SOURCES}
-    groups.update({index(i): 2 if alias_index else 3 for i in SOURCES})
+    groups = {main(i): (2, False) for i in SOURCES}
+    groups.update({index(i): (2, not alias_index) for i in SOURCES})
     plan = PrefillPages({}, groups)
     transfers = []
     for layer in range(2, 40):
@@ -114,8 +216,8 @@ def test_planned_transfer_reuses_receiver_until_indexer_overwrites_or_source_rew
     reverse = receivers[:24].view(6, 4)
     device_ids = torch.tensor([1, 4], dtype=torch.int64)
     plan_owner = PrefillPages({source: device_ids, indexer: device_ids, swa: device_ids},
-                              {source: 2, indexer: 2})
-    plan_receiver = PrefillPages(dict(plan_owner.by_prefix), dict(plan_owner.group_by_prefix))
+                              {source: (2, False), indexer: (2, False)})
+    plan_receiver = PrefillPages(dict(plan_owner.by_prefix), dict(plan_owner.receive_slot_by_prefix))
     state = NS(rank_in_group=0, packets=[], cursor=0)
 
     def broadcast(wire, src):
@@ -186,6 +288,25 @@ def test_schedule_plan_equals_legacy_union_with_zero_query_ranks(monkeypatch):
     assert selected[prefix] == selected[k_prefix] == set(planned[2])
 
 
+def test_continued_prefill_plans_main_and_swa_from_full_block_tables():
+    batch = output(request(scheduled=64, blocks=(8, 2, 6)))
+    batch.scheduled_cached_reqs.req_ids = ['continuing']
+    batch.num_scheduled_tokens['continuing'] = 47
+    # The previous step stopped within the second page. Earlier keys and the
+    # newly allocated third page are all supplied by the scheduler snapshot.
+    batch.hcu_prefill_continuations = (
+        PrefillRequest('continuing', 95, 142, ((10,), (9,), (12, 13, 14)), False),
+    )
+    main_group = PageGroup(2, 64, 16, (main(2), index(2)))
+    swa_group = PageGroup(2, 64, 16, (main(2) + '.swa_cache',), 16)
+    assert fresh_prefill_page_ids(batch, (main_group,)) == {2: (8, 12, 13, 14)}
+    assert fresh_swa_prefill_page_ids(batch, (swa_group,)) == {
+        2: ((8, 13, 14), None, None),
+    }
+    batch.num_scheduled_tokens['continuing'] = 48
+    assert fresh_prefill_page_ids(batch, (main_group,)) is None
+
+
 def test_runner_scopes_plan_to_real_prefill_and_preserves_worker_arguments(monkeypatch):
     import torch
     from hcu_vllm_das import dsa_prefill_runner as runner
@@ -213,6 +334,63 @@ def test_runner_scopes_plan_to_real_prefill_and_preserves_worker_arguments(monke
     assert value.execute_model(output(request()), marker).received == {}
 
 
+@pytest.mark.parametrize('mode,eligible', [
+    ('empty', True), ('send', True), ('receive', False), ('sync_load', False),
+    ('l3_load', False), ('unfinished', False), ('consumer', False),
+    ('different_connector', False), ('unknown_metadata', False),
+])
+def test_mooncake_producer_preserves_swa_and_separate_main_receive_slot(monkeypatch, mode, eligible):
+    import torch
+    from hcu_vllm_das import dsa_prefill_runner as runner
+    from hcu_vllm_das import mooncake_layer_split as mooncake
+
+    main_kv, index_k = main(2), index(2)
+    swa = main(2) + '.swa_cache'
+    groups = (PageGroup(2, 64, 16, (main_kv, index_k)), PageGroup(2, 64, 16, (swa,), 128))
+    monkeypatch.setattr(runner, '_page_groups', lambda *args: groups)
+
+    class Core:
+        device = torch.device('cpu')
+        pcp_manager = object()
+        kv_cache_config = object()
+        block_tables = NS(block_sizes=[32, 32, 64], redirect_writes_to_null_block=False)
+        model_state = NS(decoder_replay_layers=None)
+
+        def execute_model(self, batch, intermediate_tensors):
+            return active_prefill_pages()
+
+    metadata = mooncake.core.MooncakeConnectorMetadata()
+    if mode == 'send':
+        metadata.reqs_to_send['completed'] = ('transfer', [[1, 2]])
+    if mode == 'receive':
+        metadata.reqs_to_recv['remote']['a'] = object()
+    if mode == 'l3_load':
+        metadata.hcu_l3_loads = {'a': object()}
+    if mode == 'unfinished':
+        metadata.reqs_not_processed.add('transfer')
+    req = request()
+    req.prompt_token_ids = req.prompt_token_ids[:req.scheduled]
+    batch = output(req)
+    batch.kv_connector_metadata = object() if mode == 'unknown_metadata' else metadata
+    batch.has_sync_kv_loads = mode == 'sync_load'
+    value = runner.layer_split_prefill_runner_cls(Core)()
+    value.vllm_config = NS(kv_transfer_config=NS(
+        kv_role='kv_consumer' if mode == 'consumer' else 'kv_producer',
+        kv_connector='MooncakeConnector' if mode == 'different_connector' else mooncake.CONNECTOR,
+        kv_connector_module_path=mooncake.MODULE,
+    ))
+    plan = value.execute_model(batch)
+    if eligible:
+        assert all(plan.by_prefix[name].tolist() == [2, 8] for name in (main_kv, index_k, swa))
+        assert plan.can_fill_swa(swa, {})
+        plan.finish_transfer(main_kv)
+        plan.finish_transfer(index_k)
+        assert plan.ready(main_kv)
+    else:
+        assert plan is None
+    assert active_prefill_pages() is None
+
+
 def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
     num_pages = (length + block_size - 1) // block_size
     blocks = list(range(offset + num_pages, offset, -1))
@@ -226,10 +404,14 @@ def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
 @pytest.mark.parametrize('lengths,keep', [
     ((32768,), False), ((257,), False), ((129,), False), ((128,), False),
     ((17,), False), ((3,), False), ((257, 513, 17), False),
+    ((1536, 6656, 6656, 6656, 6656, 4608), False),
     ((129, 256, 9), True),
 ])
 @pytest.mark.parametrize('size', [32, 64])
-def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, lengths, keep, size):
+@pytest.mark.parametrize('pcp_size', [4, 8])
+@pytest.mark.parametrize('continuation', [False, True])
+def test_swa_plans_match_old_reads_across_native_pcp_partitions(
+        monkeypatch, lengths, keep, size, pcp_size, continuation):
     import numpy as np
     import torch
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -240,23 +422,42 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, len
     name = main(2) + '.swa_cache'
     group = PageGroup(2, size, num_blocks, (name,), window)
     lengths = np.array(lengths)
-    reqs = [swa_request(str(i), int(n), 600 * i, prompt_logprobs=keep and i == 0, block_size=size)
+    starts = [513 if continuation and i == 0 else 0 for i in range(len(lengths))]
+    reqs = [swa_request(str(i), int(n) + starts[i], 600 * i,
+                        prompt_logprobs=keep and i == 0, block_size=size)
             for i, n in enumerate(lengths)]
-    plans = fresh_swa_prefill_page_ids(output(*reqs), (group,), replay_window=window)[2]
+    for req, length, start in zip(reqs, lengths, starts, strict=True):
+        req.scheduled = int(length)
+        req.num_computed_tokens = start
+    batch = output(*reqs)
+    if continuation:
+        req = batch.scheduled_new_reqs.pop(0)
+        batch.scheduled_cached_reqs.req_ids = [req.req_id]
+        batch.hcu_prefill_continuations = (PrefillRequest(
+            req.req_id, req.num_computed_tokens, len(req.prompt_token_ids),
+            req.block_ids, req.sampling_params is not None),)
+    plans = fresh_swa_prefill_page_ids(batch, (group,), replay_window=window)[2]
     monkeypatch.setattr(runtime, '_source_block_sizes', {name: size})
     pcp = PCPManager.__new__(PCPManager)
-    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = 8, 1, True
+    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = pcp_size, 1, True
+    rank_chunks = [
+        list(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
+        for rank in range(pcp.pcp_world_size)
+    ]
     for mode, planned in zip(('full', 'first', 'later'), plans):
         selected = set()
-        for rank in range(pcp.pcp_world_size):
-            segments = sorted(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
+        for chunks in rank_chunks:
+            segments = sorted(chunks)
             if not segments:
                 continue
             ends, queries, floors, tables = [], [], [], []
             for req_idx, start, amount in segments:
-                req, end = reqs[req_idx], start + amount
-                cut = (max(0, req.scheduled - window)
-                       if mode != 'full' and req.sampling_params is None else 0)
+                req = reqs[req_idx]
+                start += req.num_computed_tokens
+                end = start + amount
+                cut = (req.num_computed_tokens + req.scheduled - window
+                       if mode != 'full' and req.scheduled > window
+                       and req.sampling_params is None else 0)
                 queries.append(max(0, end - max(start, cut)))
                 ends.append(end)
                 floors.append(cut if mode == 'later' else 0)
@@ -284,9 +485,28 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(monkeypatch, len
                       prefill_seq_lens=torch.tensor(ends[ndec:]), prefill_gather_lens=torch.tensor(gathers))
             selected.update(runtime._live_block_ids({name: meta}, name, num_blocks))
         if planned is None:
-            assert mode == 'first' and len(reqs) > 1
-        else:
-            assert set(planned) == selected
+            assert mode == 'first' and (len(reqs) > 1 or continuation)
+            requests = prefill_requests(batch)
+            planned = FirstSwaReplay(group, requests, False).page_ids(
+                [req.req_id for req in reqs], lengths, rank_chunks, 6)
+        assert set(planned) == selected
+
+
+def test_packed_page_lists_preserve_ids_in_one_upload(monkeypatch):
+    import torch
+    from hcu_vllm_das import dsa_prefill_runner as runner
+
+    upload = Mock(wraps=runner._upload)
+    monkeypatch.setattr(runner, '_upload', upload)
+    device = torch.device('cpu')
+    lists = [(7, 11), None, (), (3, 7), (7, 11)]
+    views = runner._upload_page_lists(lists, device)
+    upload.assert_called_once_with([7, 11, 3, 7], device)
+    assert {ids: view.tolist() for ids, view in views.items()} == {
+        (7, 11): [7, 11], (): [], (3, 7): [3, 7]}
+    assert views[(3, 7)].is_contiguous()
+    assert views[(3, 7)].storage_offset() == 2
+    assert views[(3, 7)].untyped_storage().data_ptr() == views[(7, 11)].untyped_storage().data_ptr()
 
 
 def test_swa_plan_selects_actual_replay_context():
@@ -301,7 +521,7 @@ def test_swa_plan_selects_actual_replay_context():
     state = NS(decoder_replay_layers=layers,
                vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))
     main_ids = torch.tensor([8])
-    plan = PrefillPages({main(2): main_ids}, {main(2): 0})
+    plan = PrefillPages({main(2): main_ids}, {main(2): (0, False)})
     _add_swa_pages(plan, (group,), batch, state, torch.device('cpu'))
     assert plan.ids(cut, replay_meta) is plan.ids(later, {})
     assert plan.ids(cut, replay_meta).numel() == 9
@@ -345,7 +565,8 @@ def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
 
 
 @pytest.mark.parametrize('count,keep', [(320, False), (64, False), (320, True)])
-def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
+@pytest.mark.parametrize('continued', [False, True])
+def test_prefix_hit_swa_transfers_only_missing_history(count, keep, continued):
     import torch
     from hcu_vllm_das.dsa_prefill_runner import _add_swa_pages
 
@@ -355,11 +576,17 @@ def test_prefix_hit_swa_transfers_only_missing_history(count, keep):
     req.num_computed_tokens, req.scheduled = start, count
     ids = req.block_ids[2]
     batch = output(req)
+    if continued:
+        batch.scheduled_new_reqs.clear()
+        batch.scheduled_cached_reqs.req_ids = [req.req_id]
+        batch.hcu_prefill_continuations = (
+            PrefillRequest(req.req_id, start, len(req.prompt_token_ids), req.block_ids, keep),
+        )
     group = PageGroup(2, size, 64, (cut, later), window)
     assert set(fresh_prefill_page_ids(batch, (group,))[2]) == set(ids)
     # Old SWA pages may have been freed. The planner must never transfer them.
     ids[:(start-window+1)//size] = [0] * ((start-window+1)//size)
-    plan = PrefillPages({}, {}, complete_prompts=True)
+    plan = PrefillPages({}, {}, complete_prompts=not continued, transport_only=continued)
     layers = NS(window=window, first_swa_prefix=cut, replay_batch=None)
     state = NS(decoder_replay_layers=layers,
                vllm_config=NS(aux_output_config=NS(enable_return_routed_experts=False)))

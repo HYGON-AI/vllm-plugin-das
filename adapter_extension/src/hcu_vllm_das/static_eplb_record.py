@@ -14,8 +14,10 @@ disk is complete and loadable.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -91,12 +93,18 @@ def write_offline_map(path, rows, *, model_key: str, model_name: str,
         num_physical_experts=num_logical + num_redundant,
         num_redundant_experts=num_redundant,
     )
+    _atomic_write(output, raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _atomic_write(output: Path, raw: bytes) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f'.{output.name}.',
                                                   suffix='.tmp', dir=output.parent)
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as destination:
-            destination.write(payload)
+        with os.fdopen(descriptor, 'wb') as destination:
+            destination.write(raw)
             destination.flush()
             os.fsync(destination.fileno())
         os.replace(temporary, output)
@@ -107,7 +115,50 @@ def write_offline_map(path, rows, *, model_key: str, model_name: str,
             os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
-    return hashlib.sha256(raw).hexdigest()
+
+
+def summarize_load(load, rows, *, num_ranks):
+    """Observed identity counts and a uniform-replica estimate, never a replay."""
+    if load.ndim != 2 or type(num_ranks) is not int or num_ranks < 1:
+        raise ValueError('load summary requires [layers, experts] and positive ranks')
+    values = load.detach().to(device='cpu').tolist()
+    logical = load.shape[1]
+    if not logical or len(rows) != len(values):
+        raise ValueError('load summary layer/expert extent mismatch')
+    identity, proposed = [], []
+    for counts, row in zip(values, rows):
+        if any(not math.isfinite(x) or x < 0 for x in counts):
+            raise ValueError('load summary requires finite nonnegative counts')
+        replicas = Counter(row)
+        if (not row or len(row) % num_ranks
+                or set(replicas) != set(range(logical))):
+            raise ValueError('load summary requires complete divisible placement rows')
+        base, remainder = divmod(logical, num_ranks)
+        start = 0
+        rank_load = []
+        for rank in range(num_ranks):
+            end = start + base + (rank < remainder)
+            rank_load.append(float(sum(counts[start:end])))
+            start = end
+        identity.append(rank_load)
+        width = len(row) // num_ranks
+        proposed.append([sum(counts[expert] / replicas[expert]
+                             for expert in row[rank*width:(rank+1)*width])
+                         for rank in range(num_ranks)])
+
+    def ratios(layers):
+        return [max(row) * num_ranks / sum(row) if sum(row) else 0.
+                for row in layers]
+
+    return {
+        'logical_expert_load': values,
+        'identity_rank_load': identity,
+        'proposed_rank_load_estimate': proposed,
+        'identity_max_over_mean_by_layer': ratios(identity),
+        'proposed_max_over_mean_estimate_by_layer': ratios(proposed),
+        'proposed_load_is_measured': False,
+        'estimate_assumption': 'Each logical expert load is split evenly across its replicas.',
+    }
 
 
 class RecordSession:
@@ -206,6 +257,14 @@ class RecordSession:
             num_logical=self.num_logical,
             num_redundant=self.options.num_redundant_experts,
         )
+        from .hy4_static_scope import is_standard
+
+        if is_standard(self.cfg):
+            summary = summarize_load(total, rows, num_ranks=device_group.size())
+            summary.update(map_sha256=self.last_sha256, steps=self.steps,
+                           model_name=self.cfg.model_config.model)
+            _atomic_write(Path(self.options.expert_map_record_path + '.load.json'),
+                          json.dumps(summary, sort_keys=True, allow_nan=False).encode())
         self.writes += 1
         if self._logger is not None:
             self._logger.info(

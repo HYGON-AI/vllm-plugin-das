@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host page plans and receive-slot validity for newly admitted LayerSplit prefills."""
+"""Host page plans and receive-slot validity for LayerSplit prefills."""
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -14,23 +15,65 @@ class PageGroup:
     sliding_window: int | None = None
 
 
-def _fresh_prefill_requests(output):
+@dataclass(frozen=True)
+class PrefillRequest:
+    req_id: str
+    num_computed_tokens: int
+    prompt_len: int
+    block_ids: tuple[Sequence[int], ...]
+    keep_prompt_rows: bool
+
+
+def keeps_prompt_rows(params):
+    return params is not None and (
+        params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
+    )
+
+
+def _has_pending_kv_transfer(output, *, send_only_mooncake):
+    metadata = getattr(output, 'kv_connector_metadata', None)
+    if metadata is None:
+        return False
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorMetadata,
+    )
+
+    # Empty sends only register events. The Layer Split producer can also
+    # publish completed requests while planning fresh pages for this batch.
+    return (type(metadata) is not MooncakeConnectorMetadata
+            or bool(metadata.reqs_to_recv or metadata.reqs_not_processed
+                    or getattr(metadata, 'hcu_l3_loads', None))
+            or (not send_only_mooncake
+                and any(blocks for _, blocks in metadata.reqs_to_send.values())))
+
+
+def prefill_requests(output, *, send_only_mooncake=False):
     scheduled = output.num_scheduled_tokens
-    if (not scheduled or output.scheduled_cached_reqs.req_ids
+    cached = output.scheduled_cached_reqs.req_ids
+    continuing = getattr(output, 'hcu_prefill_continuations', ())
+    if (not scheduled or len(continuing) != len(cached)
             or output.scheduled_spec_decode_tokens or output.scheduled_encoder_inputs
             or getattr(output, 'has_sync_kv_loads', False)
-            or getattr(output, 'kv_connector_metadata', None) is not None
-            or len(output.scheduled_new_reqs) != len(scheduled)):
+            or _has_pending_kv_transfer(output, send_only_mooncake=send_only_mooncake)
+            or len(output.scheduled_new_reqs) + len(cached) != len(scheduled)):
         return None
-    requests = {req.req_id: req for req in output.scheduled_new_reqs}
+    requests = {req.req_id: req for req in continuing}
+    if requests.keys() != set(cached):
+        return None
+    for req in output.scheduled_new_reqs:
+        if (req.req_id in requests or req.replay_start or req.prompt_token_ids is None
+                or req.mm_features):
+            return None
+        requests[req.req_id] = PrefillRequest(
+            req.req_id, req.num_computed_tokens, len(req.prompt_token_ids), req.block_ids,
+            keeps_prompt_rows(req.sampling_params))
     if requests.keys() != scheduled.keys():
         return None
     for rid, count in scheduled.items():
         req = requests[rid]
         if (type(count) is not int or count <= 0 or type(req.num_computed_tokens) is not int
                 or req.num_computed_tokens < 0
-                or req.replay_start or req.prompt_token_ids is None
-                or req.mm_features or req.num_computed_tokens + count > len(req.prompt_token_ids)):
+                or req.num_computed_tokens + count > req.prompt_len):
             return None
     return requests
 
@@ -47,9 +90,10 @@ def _request_pages(req, group, start, end):
     return active
 
 
-def fresh_prefill_page_ids(output, groups):
-    """Exact global page union for newly admitted text prefills, including prefix hits."""
-    requests = _fresh_prefill_requests(output)
+def fresh_prefill_page_ids(output, groups, *, send_only_mooncake=False, requests=None):
+    """Exact global page union for text prefills with known host block tables."""
+    if requests is None:
+        requests = prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -65,7 +109,8 @@ def fresh_prefill_page_ids(output, groups):
     return result
 
 
-def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False):
+def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_prompt_rows=False,
+                               send_only_mooncake=False, requests=None):
     """Global SWA page unions for full, first replay and later replay views.
 
     PCP partitions scheduled rows into contiguous segments. Together they read
@@ -73,7 +118,8 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     the full KV and reads the kept tail plus its history. Later layers only
     wrote the tail, and Core floors their reads at the replay boundary.
     """
-    requests = _fresh_prefill_requests(output)
+    if requests is None:
+        requests = prefill_requests(output, send_only_mooncake=send_only_mooncake)
     if requests is None:
         return None
     result = {}
@@ -94,9 +140,7 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
             full.update(active)
             if replay_window is None:
                 continue
-            params = req.sampling_params
-            keep = keep_prompt_rows or (params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None))
+            keep = keep_prompt_rows or req.keep_prompt_rows
             drop = 0 if keep else max(0, count - replay_window)
             trimmed |= drop > 0
             tail_start = start + drop
@@ -120,11 +164,47 @@ def fresh_swa_prefill_page_ids(output, groups, *, replay_window=None, keep_promp
     return result
 
 
+@dataclass(frozen=True)
+class FirstSwaReplay:
+    group: PageGroup
+    requests: dict[str, PrefillRequest]
+    keep_prompt_rows: bool
+
+    def page_ids(self, req_ids, lengths, rank_chunks, decode_threshold):
+        """Match Core's first replay SWA view across all PCP ranks."""
+        window = self.group.sliding_window
+        assert window is not None
+        requests = [self.requests[rid] for rid in req_ids]
+        starts = [req.num_computed_tokens for req in requests]
+        cuts = [
+            start + max(0, int(length) - window)
+            if not (self.keep_prompt_rows or req.keep_prompt_rows) else start
+            for req, start, length in zip(requests, starts, lengths, strict=True)
+        ]
+        selected = set()
+        for chunks in rank_chunks:
+            in_prefill = False
+            # Core orders the rank's segments by request and then query offset.
+            for index, offset, count in sorted(chunks):
+                end = starts[index] + offset + count
+                kept = max(0, min(count, end - cuts[index]))
+                in_prefill |= kept > decode_threshold
+                # Before the first prefill row, zero-query rows contribute no
+                # decode indices. After it, Core still gathers their old halo.
+                if kept or (in_prefill and window > 1):
+                    first = max(0, end - kept - window + 1)
+                    active = _request_pages(requests[index], self.group, first, end)
+                    if active is None:
+                        return None
+                    selected.update(active)
+        return tuple(sorted(selected))
+
+
 @dataclass
 class PrefillPages:
     by_prefix: dict
-    group_by_prefix: dict[str, int]
-    received: dict[int, str] = field(default_factory=dict)
+    receive_slot_by_prefix: dict[str, tuple[int, bool]]
+    received: dict[tuple[int, bool], str] = field(default_factory=dict)
     swa_replay_by_prefix: dict = field(default_factory=dict)
     replay_layers: object | None = None
 
@@ -134,6 +214,8 @@ class PrefillPages:
     replay_reads_history: bool = False
     has_cached_prefix: bool = False
     mirrored_cut: tuple[str, object] | None = None
+    transport_only: bool = False
+    first_swa_replay: FirstSwaReplay | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:
@@ -145,16 +227,21 @@ class PrefillPages:
         # Only independent SWA pools with known fresh pages are registered.
         # The replay cut reads a halo written by the separate full-batch KV
         # pass. Its compact insert alone cannot populate that halo.
-        if not self.complete_prompts or prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
+        if prefix not in self.by_prefix or not prefix.endswith('.swa_cache'):
             return False
         layers = self.replay_layers
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
-            if self.mirrored_first_replay(prefix, metadata):
+            if self.complete_prompts and self.mirrored_first_replay(prefix, metadata):
                 return True
-            return (not self.replay_reads_history and prefix != layers.first_swa_prefix
+            # Later replay layers can mirror a continued chunk once the replay
+            # floor restricts every request to KV written in this forward.
+            return ((self.complete_prompts or self.transport_only)
+                    and not self.replay_reads_history and prefix != layers.first_swa_prefix
                     and prefix in self.swa_replay_by_prefix)
-        return True
+        # The full forward gathers all new rows, including in continued
+        # chunks. The owner still supplies the historical window pages.
+        return self.complete_prompts or self.transport_only
 
     def local_write_history(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch
@@ -174,20 +261,20 @@ class PrefillPages:
         return self.by_prefix.get(prefix)
 
     def ready(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        return group is not None and self.received.get(group) == prefix
+        slot = self.receive_slot_by_prefix.get(prefix)
+        return slot is not None and self.received.get(slot) == prefix
 
     def finish_transfer(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        if group is not None:
-            # Remote main KV and index K can share the same receive area on
-            # some ranks. All ranks must make the SAME collective decision.
-            self.received[group] = prefix
+        slot = self.receive_slot_by_prefix.get(prefix)
+        if slot is not None:
+            # All ranks use the same logical slot keys. An owner may keep
+            # its own page, but it must match the peers' collective decision.
+            self.received[slot] = prefix
 
     def source_written(self, prefix):
-        group = self.group_by_prefix.get(prefix)
-        if group is not None and self.received.get(group) == prefix:
-            del self.received[group]
+        slot = self.receive_slot_by_prefix.get(prefix)
+        if slot is not None and self.received.get(slot) == prefix:
+            del self.received[slot]
 
 
 _active = ContextVar('hcu_layer_split_prefill_pages', default=None)

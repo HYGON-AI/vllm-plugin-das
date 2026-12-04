@@ -13,17 +13,35 @@ def applies(cfg):
     return is_hy4(getattr(model, 'hf_config', None))
 
 
+def text_config(cfg):
+    """The same checkpoint metadata under outer VL and inner text construction."""
+    hf = cfg.model_config.hf_config
+    return hf.text_config if getattr(hf, 'model_type', None) == 'hy_v4_vl' else hf
+
+
+def is_standard(cfg):
+    from .models.hy4_standard.pd_policy import is_standard_vl_target
+
+    return is_standard_vl_target(cfg.model_config.hf_config)
+
+
 def owns_layer(cfg, prefix):
     if not applies(cfg) or not isinstance(prefix, str):
         return False
     match = _LAYER.search(prefix)
-    hf = cfg.model_config.hf_config
+    hf = text_config(cfg)
     depth = hf.num_hidden_layers
     draft = getattr(hf, 'num_nextn_predict_layers', 0)
     if (match is None or type(depth) is not int or depth < 1
             or type(draft) is not int or draft < 0):
         return False
-    return int(match.group(1)) < depth + draft
+    index = int(match.group(1))
+    if is_standard(cfg):
+        kinds = getattr(hf, 'mlp_layer_types', ())
+        return (not prefix.startswith(('dfly.', 'visual.', 'vit.'))
+                and '.mtp_block.' not in prefix and index < depth
+                and len(kinds) == depth and kinds[index] == 'sparse')
+    return index < depth + draft
 
 
 def validate_scope(cfg, options, *, routing_simulation=''):
@@ -44,7 +62,31 @@ def validate_scope(cfg, options, *, routing_simulation=''):
     backend = cfg.attention_config.backend
     if getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE':
         errors.append('FLASHMLA_SPARSE required to retain the HY4 sink')
-    if options.recording:
+    standard = is_standard(cfg)
+    if standard:
+        from .models.hy4_standard.pd_policy import classify_standard_hy4_role
+
+        if options.recording and not getattr(options, 'record_start_file', None):
+            errors.append('standard calibration requires an explicit post-start gate file')
+        try:
+            role = classify_standard_hy4_role(cfg)
+        except ValueError as error:
+            errors.append('standard static placement requires its producer: ' + str(error))
+        else:
+            if role != 'producer':
+                errors.append('standard static placement requires its producer')
+        if getattr(cfg.speculative_config, 'method', None) != 'dfly':
+            errors.append('standard static producer requires native DFly metadata')
+        if cfg.scheduler_config.async_scheduling:
+            errors.append('standard static producer requires synchronous scheduling')
+        mm = cfg.model_config.multimodal_config
+        if mm is None or any(mm.get_limit_per_prompt(kind) != 0
+                             for kind in ('image', 'video')):
+            errors.append('standard static producer currently requires text-only input')
+        if (str(cfg.model_config.dtype) != 'torch.bfloat16'
+                or cfg.cache_config.cache_dtype not in ('auto', 'bfloat16')):
+            errors.append('standard static producer requires BF16 compute and MLA cache')
+    if options.recording and not standard:
         errors.append('HY4 calibration is not implemented in this deployment scope')
     if type(options.num_redundant_experts) is not int or options.num_redundant_experts < 0:
         errors.append('redundancy must be a nonnegative integer')

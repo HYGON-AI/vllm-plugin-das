@@ -188,6 +188,15 @@ def seeded_gather_200():
                 group.collect=collect
                 obj.prepare_embeddings(ids[rank]);actual=obj.embed(ids[rank]);expected=full_lookup(ids[rank])
                 assert actual.dtype==expected.dtype and actual.shape==expected.shape and torch.equal(actual,expected),(seed,rank)
+                if seed < 3:
+                    def gather_without_count(x, dim):
+                        assert x.ndim != 1, 'continued prefill queried the GPU for its row count'
+                        return collect(x, dim)
+                    with patch.object(prod, 'active_prefill_pages', return_value=NS(transport_only=True)), \
+                         patch.object(prod, 'get_forward_context', return_value=NS(batch_descriptor=NS(num_tokens=slot))), \
+                         patch.object(group, 'collect', gather_without_count):
+                        obj.prepare_embeddings(ids[rank])
+                        assert torch.equal(obj.embed(ids[rank]), expected)
                 reject(lambda:obj.embed(ids[rank]))
                 obj.prepare_embeddings(ids[rank]);reject(lambda:obj.embed(torch.empty(counts[rank]+1,heads,dtype=torch.int32)))
             # TP2 x PCP8 order, independent global-head gather double.

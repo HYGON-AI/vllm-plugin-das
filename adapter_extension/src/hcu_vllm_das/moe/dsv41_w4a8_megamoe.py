@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed CT INT4 weights and token-INT8 activations for DSV4.1 MegaMoE."""
 from functools import cache, wraps
+from inspect import signature
 
 import torch
 
@@ -13,6 +14,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4Static, kInt8DynamicTokenSym
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.triton_utils import tl, triton
+from triton.language.extra import libdevice
 
 from ..dsv41.profile_worker import local_token_bound
 from ..quantization.ct_w4a8_weights import PackedCTParameters, convert_ct_int4_to_hipc_bytes_
@@ -21,13 +24,37 @@ from .dsv41_megamoe import (
 )
 
 
-def w4a8_provider():
-    import megamoe
-    from megamoe import w4a8
+@cache
+def native_w4a8_provider():
+    from deepgemm import mega
 
-    if not callable(getattr(w4a8, "w4a8_mega_moe", None)):
-        raise RuntimeError("The standalone MegaMoE wheel must support W4A8")
-    return megamoe
+    native = getattr(mega, "_C", None)
+    for name in ("w4a8_mega_moe", "get_symm_buffer_size_for_w4a8_mega_moe"):
+        if not callable(getattr(native, name, None)):
+            raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega._C.{name}")
+
+    for name, num_args, kwargs in (
+        ("get_symm_buffer_for_mega_moe", 6, {"quant_mode": "w4a8"}),
+        ("fp8_mega_moe", 4, {"mode": "w4a8", "activation_clamp": 10.0}),
+        ("tile256_gate_up", 1, {}),
+    ):
+        fn = getattr(mega, name, None)
+        if not callable(fn):
+            raise RuntimeError(f"DeepGEMM W4A8 MegaMoE requires deepgemm.mega.{name}")
+        try:
+            signature(fn).bind(*([None] * num_args), **kwargs)
+        except TypeError as error:
+            raise RuntimeError(f"Incompatible DeepGEMM W4A8 interface: {name}") from error
+    return mega
+
+
+def _native_w4a8_scales(mega, gate_up, down):
+    # The DeepGEMM scale cache reads Tensor._version on older builds.
+    with torch.inference_mode(False):
+        gate_up = mega.tile256_gate_up(gate_up)
+        if down.is_inference():
+            down = down.clone()
+    return gate_up, down
 
 
 def pack_ct_hipc(words):
@@ -36,25 +63,7 @@ def pack_ct_hipc(words):
     return pack_w4a8_moe_hipc_weight(convert_ct_int4_to_hipc_bytes_(words))
 
 
-@cache
-def _fused_stage():
-    # Older standalone wheels only expose the separate LightOp quantizer.
-    try:
-        from megamoe._w4a8_staging import stage_inputs
-    except ModuleNotFoundError as error:
-        if error.name != "megamoe._w4a8_staging":
-            raise
-        return None
-    return stage_inputs
-
-
-def stage_ct_w4a8(buf, x, ids, weights):
-    if x.is_contiguous() and ids.is_contiguous() and weights.is_contiguous():
-        stage = _fused_stage()
-        if stage is not None:
-            stage(x, ids, weights, buf)
-            return
-
+def _stage_lightop(buf, x, ids, weights):
     from lightop.quant import per_token_quant_int8
 
     rows = x.shape[0]
@@ -63,6 +72,47 @@ def stage_ct_w4a8(buf, x, ids, weights):
     buf.x_sf[:rows].copy_(scales.reshape(-1))
     buf.topk_idx[:rows].copy_(ids)
     buf.topk_weights[:rows].copy_(weights)
+
+
+@triton.jit
+def _stage_native_w4a8_kernel(
+    x, ids, weights, quantized, scales, output_ids, output_weights,
+    hidden: tl.constexpr, topk: tl.constexpr, hidden_block: tl.constexpr,
+    topk_block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, hidden_block)
+    offsets = row * hidden + col
+    values = tl.load(x + offsets, col < hidden, other=0).to(tl.float32)
+    # Match LightOp's symmetric token quantizer, including zero-row handling.
+    absmax = tl.maximum(tl.max(tl.abs(values), 0), 1e-10)
+    q = libdevice.nearbyint(values * (127 / absmax)).to(tl.int8)
+    tl.store(quantized + offsets, q, col < hidden)
+    tl.store(scales + row, absmax / 127)
+
+    slot = tl.arange(0, topk_block)
+    route = row * topk + slot
+    tl.store(output_ids + route, tl.load(ids + route, slot < topk, other=0), slot < topk)
+    tl.store(
+        output_weights + route,
+        tl.load(weights + route, slot < topk, other=0),
+        slot < topk,
+    )
+
+
+def stage_ct_w4a8(buf, x, ids, weights):
+    rows, hidden = x.shape
+    topk = ids.shape[-1]
+    # The native provider exposes contiguous token, scale and route buffers.
+    if not (x.is_cuda and x.is_contiguous() and ids.is_contiguous()
+            and weights.is_contiguous()):
+        _stage_lightop(buf, x, ids, weights)
+        return
+    _stage_native_w4a8_kernel[(rows,)](
+        x, ids, weights, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+        hidden, topk, triton.next_power_of_2(hidden), triton.next_power_of_2(topk),
+        num_warps=8, num_stages=1,
+    )
 
 
 class _W4A8MegaTile(MegaExperts):
@@ -74,10 +124,9 @@ class _W4A8MegaTile(MegaExperts):
         stage_ct_w4a8(self.buffer, x, ids, weights)
 
     def launch(self, output):
-        self.mega.w4a8.w4a8_mega_moe(
-            output, self.l1, self.l2, self.buffer,
+        self.mega.fp8_mega_moe(
+            output, self.l1, self.l2, self.buffer, mode="w4a8",
             activation_clamp=self.quant_config.gemm1_clamp_limit,
-            combine_group_map=self.combine_groups,
         )
 
 
@@ -170,8 +219,8 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
         super().__init__(weight_quant, input_quant, moe, prefix)
+        self.mega = native_w4a8_provider()
         self.experts_cls = W4A8MegaExperts
-        self.mega = w4a8_provider()
 
     def create_weights(self, layer, num_experts, hidden_size,
                        intermediate_size_per_partition, params_dtype, **extra_weight_attrs):
@@ -217,24 +266,17 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         s2 = layer.w2_weight_scale.data.squeeze(-1)
         for idx in range(w1.shape[0]):
             row = slice(idx, idx + 1)
-            p1[row].copy_(pack_ct_hipc(w1[row]))
+            gate_up = self.mega.tile256_gate_up(w1[row])
+            p1[row].copy_(pack_ct_hipc(gate_up))
             p2[row].copy_(pack_ct_hipc(w2[row]))
-        # The standalone wheel accepts natural gate/up order and true per-channel scales.
+        s1, s2 = _native_w4a8_scales(self.mega, s1, s2)
+        # DeepGEMM consumes per-channel scales in the same gate/up layout.
         # Keep the registered parameters used by Core's native CT W4A8 apply.
         w1.data, w2.data = p1, p2
         quant = self.get_fused_moe_quant_config(layer)
         self.moe_quant_config = quant
         with _layer_buffer(ep, self.mega, w1.device, self.moe, self.buffer_capacity, "w4a8") as buf:
-            experts = W4A8MegaExperts(self.moe, quant, buf, (p1, s1), (p2, s2), self.mega)
-            placement = getattr(layer, "_hcu_static_eplb_row", None)
-            experts.combine_groups = None
-            if placement is not None:
-                logical = self.moe.num_logical_experts
-                if logical % ep.world_size or len(placement) != self.moe.num_experts:
-                    raise ValueError("Static expert placement is incompatible with EP groups")
-                owners = [index // (logical // ep.world_size) for index in placement]
-                if any(owner != index // p1.shape[0] for index, owner in enumerate(owners)):
-                    experts.combine_groups = torch.tensor(owners, dtype=torch.int32, device=p1.device)
+            experts = self.experts_cls(self.moe, quant, buf, (p1, s1), (p2, s2), self.mega)
             # The provider sizes its route scans and GEMM workspaces from
             # buffer capacity. Use a shared short tile for bounded replay.
             # Large batches and ranks without a common descriptor retain the
@@ -242,7 +284,6 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             if self.buffer_capacity > 256:
                 with _layer_buffer(ep, self.mega, w1.device, self.moe, 256, "w4a8") as short:
                     tile = _W4A8MegaTile(self.moe, quant, short, (p1, s1), (p2, s2), self.mega)
-                    tile.combine_groups = experts.combine_groups
                     if not getattr(short, "_hcu_workspace_ready", False):
                         tile.launch(torch.empty((0, h), dtype=torch.bfloat16, device=w1.device))
                         short._hcu_workspace_ready = True
@@ -254,3 +295,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             init_logger(f"vllm.{__name__}").info_once(
                 "HCU DSV4.1 W4A8 MegaMoE ready: provider=%s local_experts=%d capacity=%d",
                 self.mega.__file__, w1.shape[0], buf.num_max_tokens_per_rank)
+
+
+class HcuDSV41PCP4W4A8MegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
+    pcp_size = 4

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import torch
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ht import DeepEPHTPrepareAndFinalize
 from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ll import DeepEPLLPrepareAndFinalize
@@ -68,6 +69,24 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         super().__init__(*args, **kwargs)
         self.fixed_receive_tokens = fixed_receive_tokens
         self.fixed_sender_int8 = fixed_sender_int8
+        self.prefill_configs = {}
+
+    def _prefill_config(self):
+        capacity = _fixed_ht_batch_capacity.get()
+        if not self.prefill_configs or capacity is None or capacity < 4096:
+            return None
+        if is_forward_context_available() and "hcu_fixed_ht_replay_capacity" in get_forward_context().additional_kwargs:
+            return None
+        return self.prefill_configs.get(16384 if capacity >= 16384 else 4096)
+
+    def _get_dispatch_config(self):
+        config = self._prefill_config()
+        return config[0] if config is not None else super()._get_dispatch_config()
+
+    def _get_combine_config(self):
+        config = self._prefill_config()
+        return config[1] if config is not None else super()._get_combine_config()
+
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config, defer_input_quant=False):
@@ -81,6 +100,10 @@ class HcuCTHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         else:
             if not 0 < batch_capacity <= self.fixed_receive_tokens:
                 raise ValueError("W4A8 DeepEP HT batch exceeds the profiled receive capacity")
+            if is_forward_context_available():
+                replay_capacity = get_forward_context().additional_kwargs.get("hcu_fixed_ht_replay_capacity")
+                if replay_capacity is not None and replay_capacity > 0:
+                    batch_capacity = min(batch_capacity, replay_capacity)
             receiver = self._dispatch_fixed(
                 a1, topk_weights, topk_ids, num_experts, apply_router_weight_on_input,
                 batch_capacity,

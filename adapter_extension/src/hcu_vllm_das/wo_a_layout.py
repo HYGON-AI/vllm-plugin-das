@@ -81,7 +81,7 @@ def configured(config, device):
             and getattr(model, 'hidden_size', None) == 5120
             and parallel.pipeline_parallel_size == 1
             and parallel.tensor_parallel_size == parallel.prefill_context_parallel_size == 1
-            and parallel.data_parallel_size == 8 and parallel.enable_expert_parallel
+            and parallel.enable_expert_parallel
             and qualify_wo_a_layout(device))
 
 

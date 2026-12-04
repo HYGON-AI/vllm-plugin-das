@@ -51,9 +51,14 @@ def fixture(monkeypatch, *, layout='raw'):
     qt = SimpleNamespace(per_Token='token')
     def config(*args, **kwargs):
         calls.append(('config', args, kwargs))
-        return True, SimpleNamespace(solution_type='triton', need_shuffle=layout != 'raw')
-    def prepare(w1, w2, **kwargs):
+        return True, SimpleNamespace(solution_type='moe_c', quant_type='w4a8',
+                                     dtype=torch.bfloat16, need_shuffle=True,
+                                     need_shuffle_scale=False)
+    def prepare(w1, w2, moe_config=None, **kwargs):
         calls.append(('prepare', (w1, w2), kwargs))
+        if moe_config is not None:
+            assert w1.dtype == w2.dtype == torch.int8
+            return w1, w2
         return w1, w2, SimpleNamespace(layout=layout, w1_scale=kwargs['w1_scale'], w2_scale=kwargs['w2_scale'])
     def execute(*args, **kwargs):
         # The native sorter stores one slot per (expert, token). This leaf
@@ -63,8 +68,9 @@ def fixture(monkeypatch, *, layout='raw'):
         calls.append(('execute', args, kwargs))
         return torch.zeros_like(args[0])
     vendor = SimpleNamespace(config=config, prepare=prepare, execute=execute,
-                             quant_type=qt.per_Token, w4a8='w4a8')
+                             quant_type=qt.per_Token, w4a8='w4a8', moe_c='moe_c')
     monkeypatch.setattr(module, '_vendor_api', lambda: vendor)
+    monkeypatch.setattr(module, '_raw_offload_vendor_api', lambda: vendor)
     monkeypatch.setattr(module, '_device_supported', lambda value: True)
     # The CPU fixture models a qualified TP4 worker. Keep the actual paired
     # admission function active; only its external device-properties query
@@ -75,22 +81,25 @@ def fixture(monkeypatch, *, layout='raw'):
     return module, method, layer, calls, vendor
 
 
-@pytest.mark.parametrize('layout', ['raw', 'asm_shuffle'])
-def test_public_decision_and_storage_ownership_are_frozen(monkeypatch, layout):
-    module, method, layer, calls, vendor = fixture(monkeypatch, layout=layout)
+def test_native_decision_and_storage_ownership_are_frozen(monkeypatch):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
     owners = (layer.w13_weight_packed, layer.w2_weight_packed)
     method.process_weights_after_loading(layer)
-    assert [c[0] for c in calls] == ['config', 'prepare']
+    assert [c[0] for c in calls] == ['config', 'config', 'prepare']
     assert calls[0][1][:6] == (1, 2, 16, 8, 8, 2)
-    assert calls[1][2]['quant_dtype_a'] is torch.int8
-    assert calls[1][2]['backend'] == 'auto'
+    assert calls[0][2]['spec_sol_type'] == 'moe_c'
+    assert calls[1][1][0] == 64
+    assert calls[1][2]['spec_sol_type'] == 'moe_c'
+    assert layer.w13_weight_scale.dtype == layer.w2_weight_scale.dtype == torch.float32
+    assert torch.equal(layer.w13_weight_scale, torch.full((2, 16, 1), 1 / 16))
+    assert torch.equal(layer.w2_weight_scale, torch.full((2, 8, 1), 1 / 16))
     assert layer.w13_weight_packed is owners[0] and layer.w2_weight_packed is owners[1]
     assert layer.w13_weight_packed.dtype == layer.w2_weight_packed.dtype == torch.int32
     assert layer.w13_weight_packed.shape == (2, 16, 1)
     assert layer.w2_weight_packed.shape == (2, 8, 1)
     assert method._native_weights[0].data_ptr() == layer.w13_weight_packed.data_ptr()
     assert method._native_weights[1].data_ptr() == layer.w2_weight_packed.data_ptr()
-    assert method._prepared.layout == layout
+    assert method._prepared.layout == 'moe_c_w4a8'
     with pytest.raises(RuntimeError, match='repack|processed'):
         method.process_weights_after_loading(layer)
 
@@ -104,8 +113,11 @@ def test_apply_maps_integer_activation_clipping_and_propagates_vendor_error(monk
     result = method.apply(layer, x, weights, ids, None, None)
     assert result.shape == x.shape
     assert calls[-1][2]['gemm1_limit'] == 10.
-    assert calls[-1][2]['quant_dtype_a'] is torch.int8
-    assert calls[-1][2]['prepared'] is method._prepared
+    assert calls[-1][2]['moe_config'] is method._configs[1]
+    assert calls[-1][2]['use_weight_shuffle'] is True
+    assert calls[-1][2]['w1_scale'] is layer.w13_weight_scale
+    assert calls[-1][2]['output_dtype'] is torch.bfloat16
+    assert 'prepared' not in calls[-1][2]
     assert 'swiglu_limit' not in calls[-1][2]
     def fail(*args, **kwargs):
         raise RuntimeError('native launch failed')
@@ -167,7 +179,7 @@ def test_out_of_range_route_refused_before_vendor_call(monkeypatch):
 def test_missing_vendor_fails_closed(monkeypatch):
     module = provider()
     import sys
-    monkeypatch.setitem(sys.modules, 'aiter.fused_moe', None)
+    monkeypatch.setitem(sys.modules, 'aiter.moe', None)
     with pytest.raises(ModuleNotFoundError):
         module._vendor_api()
 
@@ -179,19 +191,50 @@ def test_callable_adapter_missing_sentinel_is_not_a_vendor_api(monkeypatch):
     import sys
     root = ModuleType('aiter')
     root.__path__ = []
-    root.QuantType = SimpleNamespace(per_Token='token')
-    functions = ModuleType('aiter.fused_moe')
-    functions.fused_moe = Missing('aiter.fused_moe', 'aiter')
-    layout = ModuleType('aiter.fused_moe_layout')
-    layout.fused_moe_prepare_weights = lambda *a, **kw: None
     configs = ModuleType('aiter.moe')
     configs.MoeQuantType = SimpleNamespace(W4A8='w4a8')
+    configs.MoeSolutionType = SimpleNamespace(MOE_C='moe_c')
+    configs.aiter_moe = Missing('aiter.moe', 'aiter')
+    configs.aiter_moe_shfl_weight = lambda *a, **kw: None
     configs.get_aiter_moe_config = lambda *a, **kw: None
-    for name, value in [('aiter', root), ('aiter.fused_moe', functions), ('aiter.fused_moe_layout', layout), ('aiter.moe', configs)]:
+    for name, value in [('aiter', root), ('aiter.moe', configs)]:
         monkeypatch.setitem(sys.modules, name, value)
-    assert callable(functions.fused_moe)
+    assert callable(configs.aiter_moe)
     with pytest.raises(RuntimeError, match='unavailable'):
         module._vendor_api()
+
+
+@pytest.mark.parametrize('change', ['missing', 'triton', 'dtype', 'no_shuffle'])
+def test_native_config_cannot_silently_fall_back(monkeypatch, change):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    original = vendor.config
+    def config(*args, **kwargs):
+        ok, result = original(*args, **kwargs)
+        if change == 'missing':
+            return False, None
+        if change == 'triton':
+            result.solution_type = 'triton'
+        if change == 'dtype':
+            result.dtype = torch.float16
+        if change == 'no_shuffle':
+            result.need_shuffle = False
+        return ok, result
+    vendor.config = config
+    with pytest.raises(RuntimeError, match='MOE_C.*unavailable/incompatible'):
+        method.process_weights_after_loading(layer)
+    assert not method._weights_processed
+    assert not any(c[0] == 'prepare' for c in calls)
+
+
+def test_native_runtime_selects_and_caches_actual_token_count(monkeypatch):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    method.process_weights_after_loading(layer)
+    for _ in range(2):
+        method.apply(layer, torch.ones(7, 8, dtype=torch.bfloat16),
+                     torch.ones(7, 2) / 2,
+                     torch.tensor([[0, 1]] * 7, dtype=torch.int32), None, None)
+    assert [c[1][0] for c in calls if c[0] == 'config'] == [1, 64, 7]
+    assert calls[-1][2]['moe_config'] is method._configs[7]
 
 
 def test_partial_padding_does_not_collide_with_valid_expert_zero(monkeypatch):

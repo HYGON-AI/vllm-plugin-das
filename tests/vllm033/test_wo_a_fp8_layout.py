@@ -8,7 +8,8 @@ from hcu_vllm_das import wo_a_layout as layout
 from hcu_vllm_das.adapter_api import adapter_module
 
 
-def test_channel_fp8_admission_and_fallback(monkeypatch):
+@pytest.mark.parametrize('dp_size', [1, 2, 4, 8, 16])
+def test_channel_fp8_admission_and_fallback(monkeypatch, dp_size):
     from hcu_vllm_das.quantization.ct_w4a8 import HcuDSV41CTW4A8Config
 
     fp8 = adapter_module('dsv41_channel_fp8').HcuDSV41ChannelFP8Config
@@ -18,7 +19,7 @@ def test_channel_fp8_admission_and_fallback(monkeypatch):
              model_config=NS(hf_config=NS(model_type='deepseek_v41'),
                              hf_text_config=NS(model_type='deepseek_v41', hidden_size=5120)),
              parallel_config=NS(pipeline_parallel_size=1, tensor_parallel_size=1,
-                                prefill_context_parallel_size=1, data_parallel_size=8,
+                                prefill_context_parallel_size=1, data_parallel_size=dp_size,
                                 enable_expert_parallel=True))
     assert layout.configured(cfg, 'cpu')
     cfg.quant_config = HcuDSV41CTW4A8Config.__new__(HcuDSV41CTW4A8Config)

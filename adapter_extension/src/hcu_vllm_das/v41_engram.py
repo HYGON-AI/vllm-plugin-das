@@ -122,10 +122,11 @@ class HcuV41PcpEngram(native.Engram):
                 or hash_ids.shape[1] != table.n_hash_cols):
             raise ValueError('HCU PCP Engram requires int32 [local tokens, hash heads]')
         count = hash_ids.shape[0]
-        # The fresh-prefill runner uses Core's common PCP extent on every
-        # rank. Reuse it so the GPU need not synchronize with the host twice
-        # before each layer's embedding lookup.
-        desc = get_forward_context().batch_descriptor if active_prefill_pages() is not None else None
+        # Engram prepares hashes before decoder replay. For every host-planned
+        # text prefill, including continuation chunks, Core pads this forward
+        # to the common PCP dispatch extent. No per-layer size exchange is needed.
+        pages = active_prefill_pages()
+        desc = get_forward_context().batch_descriptor if pages is not None else None
         if desc is None:
             counts = group.all_gather(torch.tensor([count], dtype=torch.int64, device=hash_ids.device), dim=0)
             if counts.numel() != group.world_size or bool((counts < 0).any().item()):

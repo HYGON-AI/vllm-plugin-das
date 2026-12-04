@@ -142,12 +142,9 @@ class HcuV41SparseAttnIndexer(_api['base']):
         if self._hcu_fp4:
             import torch
             from vllm import envs
-            from .fp4_workspace import query_chunk_rows
             from .fp4_indexer_lightop import decode_rows, staging_plan
             cfg = current_config()
             self.fp4_max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
-            self.fp4_query_chunk_rows = query_chunk_rows(
-                self.max_model_len, self.fp4_max_logits_bytes)
             self.fp4_decode_rows = min(
                 cfg.scheduler_config.max_num_batched_tokens,
                 decode_rows(cfg))

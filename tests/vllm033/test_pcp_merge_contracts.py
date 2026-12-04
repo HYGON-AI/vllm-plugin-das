@@ -51,6 +51,7 @@ def test_pcp_model_keeps_native_names_for_global_mhc_oot():
 
 @pytest.mark.parametrize("pcp,ep,ht,ll,backend,expected", [
     (8, 8, True, False, "deep_gemm", "pcp-deepgemm"),
+    (4, 4, True, False, "deep_gemm_mega_moe", "mega-pcp4"),
     (8, 8, True, False, "deep_gemm_mega_moe", "mega"),
     (1, 8, False, True, "deep_gemm", "existing"),
     (1, 8, True, False, "deep_gemm", "existing"),
@@ -72,6 +73,7 @@ def test_provider_dispatch_does_not_replace_decode_or_draft(monkeypatch, pcp, ep
     monkeypatch.setattr(existing, "HcuDSV41ChannelFP8MoEMethod", constructor("existing"))
     monkeypatch.setattr(dsv41_deepgemm, "HcuDSV41DeepGemmMethod", constructor("pcp-deepgemm"))
     monkeypatch.setattr(dsv41_megamoe, "HcuDSV41MegaMoEMethod", constructor("mega"))
+    monkeypatch.setattr(dsv41_megamoe, "HcuDSV41PCP4MegaMoEMethod", constructor("mega-pcp4"))
     parallel = NS(tp_size=1, dp_size=1 if pcp > 1 else 8,
                   use_deepep_ht_kernels=ht, use_deepep_ll_kernels=ll,
                   all2all_backend="allgather_reducescatter" if not ht and not ll else "deepep")
@@ -82,7 +84,7 @@ def test_provider_dispatch_does_not_replace_decode_or_draft(monkeypatch, pcp, ep
     assert calls == [(weights, inputs, moe, "layer")]
 
 
-@pytest.mark.parametrize("pcp,ep,ht", [(1, 8, True), (4, 4, True), (8, 8, False)])
+@pytest.mark.parametrize("pcp,ep,ht", [(1, 8, True), (4, 8, True), (4, 4, False), (8, 8, False)])
 def test_explicit_mega_cannot_fall_back_to_existing(monkeypatch, pcp, ep, ht):
     from hcu_vllm_das import _seams
     from hcu_vllm_das.quantization import channel_fp8_moe as existing

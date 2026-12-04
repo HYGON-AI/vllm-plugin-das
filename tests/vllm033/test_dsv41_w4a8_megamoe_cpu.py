@@ -1,4 +1,4 @@
-"""CPU contracts for the isolated PCP8 W4A8 MegaMoE provider."""
+"""CPU contracts for the PCP4 and PCP8 DeepGEMM W4A8 MegaMoE provider."""
 from types import SimpleNamespace as NS
 import pytest
 import torch
@@ -37,15 +37,14 @@ def test_uneven_local_batch_launches_clamped_w4a8(monkeypatch, rows):
                    topk_weights=torch.zeros(6, 2), buffer=object(), local_buffer=object(),
                    handle=NS(buffer_ptrs=[1], signal_ptrs=[2]),
                    group=NS(rank=lambda: 0), num_experts=4, num_topk=2)
-    ex.combine_groups = object()
-    ex.mega = NS(w4a8=NS(w4a8_mega_moe=lambda *a, **kw: calls.append((a, kw))))
+    ex.mega = NS(fp8_mega_moe=lambda *args, **kwargs: calls.append((args, kwargs)))
     out = torch.empty_like(x)
     ex.run(out, x, ids, weights)
     assert len(calls) == 1
     args, kw = calls[0]
     assert args[0].shape == out.shape and args[0].data_ptr() == out.data_ptr()
     assert args[1:] == (ex.l1, ex.l2, ex.buffer)
-    assert kw == {"activation_clamp": 10., "combine_group_map": ex.combine_groups}
+    assert kw == {"mode": "w4a8", "activation_clamp": 10.}
     assert torch.equal(ex.buffer.x[:rows], q)
     assert torch.equal(ex.buffer.x_sf[:rows], sf.flatten())
     assert torch.equal(ex.buffer.topk_idx[:rows], ids)
@@ -53,21 +52,10 @@ def test_uneven_local_batch_launches_clamped_w4a8(monkeypatch, rows):
     assert torch.all(ex.buffer.topk_idx[rows:] == -1)
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_provider_requires_standalone_w4a8(monkeypatch, available):
-    import sys
-    from types import ModuleType
-    package = ModuleType("megamoe")
-    package.w4a8 = NS(w4a8_mega_moe=(lambda *args: None) if available else None)
-    monkeypatch.setitem(sys.modules, "megamoe", package)
-    if available:
-        assert w4.w4a8_provider() is package
-    else:
-        with pytest.raises(RuntimeError, match="standalone"):
-            w4.w4a8_provider()
-
-
-def test_registered_ct_config_routes_w4a8_megamoe(monkeypatch):
+@pytest.mark.parametrize("pcp,method_name", [
+    (4, "HcuDSV41PCP4W4A8MegaMoEMethod"), (8, "HcuDSV41W4A8MegaMoEMethod"),
+])
+def test_registered_ct_config_routes_w4a8_megamoe(monkeypatch, pcp, method_name):
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from hcu_vllm_das import ct_w4a8_activation
     from hcu_vllm_das.quantization import ct_w4a8
@@ -82,14 +70,14 @@ def test_registered_ct_config_routes_w4a8_megamoe(monkeypatch):
     monkeypatch.setattr(config, "get_scheme_dict", lambda *args: scheme)
     layer = object.__new__(RoutedExperts)
     torch.nn.Module.__init__(layer)
-    layer.moe_config = NS(moe_backend="deep_gemm_mega_moe", pcp_size=8, ep_size=8)
+    layer.moe_config = NS(moe_backend="deep_gemm_mega_moe", pcp_size=pcp, ep_size=pcp)
     layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = "gate_proj", "up_proj", "down_proj"
     calls = []
     expected = object()
     def construct(*args):
         calls.append(args)
         return expected
-    monkeypatch.setattr(w4, "HcuDSV41W4A8MegaMoEMethod", construct)
+    monkeypatch.setattr(w4, method_name, construct)
     assert config.get_quant_method(layer, "model.layers.0.mlp.experts") is expected
     assert calls == [(weights, activations, layer.moe_config, "model.layers.0.mlp.experts")]
     scheme["output_activations"] = dict(num_bits=8)
@@ -135,9 +123,36 @@ def test_w4a8_requires_loaded_state_before_packing(state):
     assert not method._processed
 
 
-def test_actual_provider_has_standalone_w4a8_entry():
-    assert w4.w4a8_provider().__name__ == "megamoe"
-    assert not torch.cuda.is_initialized()
+@pytest.mark.parametrize("method_name", [
+    "HcuDSV41PCP4W4A8MegaMoEMethod", "HcuDSV41W4A8MegaMoEMethod",
+])
+def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_name):
+    import sys
+    from deepgemm import mega
+
+    standalone = NS(w4a8=NS(w4a8_mega_moe=lambda *args: None))
+    monkeypatch.setitem(sys.modules, "megamoe", standalone)
+    monkeypatch.setattr(w4.DSV41MegaMoEMethodMixin, "__init__", lambda *args: None)
+    cuda_initialized = torch.cuda.is_initialized()
+    method = getattr(w4, method_name)(None, None, None, "experts")
+
+    assert method.mega is mega
+    assert method.experts_cls is w4.W4A8MegaExperts
+    assert torch.cuda.is_initialized() == cuda_initialized
+
+
+def test_native_scales_support_vendor_versioned_cache():
+    from deepgemm import mega
+
+    with torch.inference_mode():
+        gate_up = torch.arange(1024, dtype=torch.float32).view(1, -1)
+        down = torch.ones((1, 512))
+        tiled, down_for_launch = w4._native_w4a8_scales(mega, gate_up, down)
+
+    torch.testing.assert_close(tiled, mega.tile256_gate_up(gate_up))
+    torch.testing.assert_close(down_for_launch, down)
+    assert not tiled.is_inference()
+    assert not down_for_launch.is_inference()
 
 @pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
 def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
@@ -223,10 +238,10 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
 
     import deepgemm
     monkeypatch.setattr(deepgemm, "pack_w4a8_moe_hipc_weight", lambda data: data)
-    method.mega = NS()
+    method.mega = deepgemm.mega
     monkeypatch.setattr(w4, "get_ep_group", lambda: NS(world_size=2, rank_in_group=1))
     monkeypatch.setattr(w4, "_layer_buffer", lambda *args: nullcontext(None))
-    monkeypatch.setattr(w4, "W4A8MegaExperts", lambda moe, quant, buf, l1, l2, mega: NS(l1=l1, l2=l2))
+    method.experts_cls = lambda moe, quant, buf, l1, l2, mega: NS(l1=l1, l2=l2)
     monkeypatch.setattr(w4, "MegaKernel", lambda prepare, experts: experts)
     return layer, method
 
@@ -244,10 +259,6 @@ def test_complete_checkpoint_packs_local_experts(monkeypatch, static, experts):
     method.process_weights_after_loading(layer)
     assert method._packed.state == "ready" and method._processed
     (w13, s13), (w2, s2) = method.moe_kernel.l1, method.moe_kernel.l2
-    if static:
-        assert method.moe_kernel.combine_groups.tolist() == [0, 1, 1, 0, 0, 0]
-    else:
-        assert method.moe_kernel.combine_groups is None
     for slot, expert in enumerate(experts):
         for weights, scales, offset in [(w13[slot, :256], s13[slot, :256], 1),
                                         (w13[slot, 256:], s13[slot, 256:], 3),
@@ -281,3 +292,37 @@ def test_short_w4a8_tile_uses_common_extent(monkeypatch, extent, local, short):
     x = torch.empty((local, 8))
     ex.run(x, x, x, x)
     assert selected == [ex.short_tile if short else ex]
+
+
+def test_pcp4_ep_group_contract():
+    from test_dsv41_megamoe_cpu import mega_config
+    from hcu_vllm_das.moe.dsv41_megamoe import validate_config
+
+    cfg, moe = mega_config()
+    cfg.parallel_config.prefill_context_parallel_size = moe.pcp_size = moe.ep_size = 4
+    validate_config(cfg, moe, pcp_size=w4.HcuDSV41PCP4W4A8MegaMoEMethod.pcp_size)
+    with pytest.raises(ValueError, match="PCP8/EP8"):
+        validate_config(cfg, moe)
+    moe.ep_size = 8
+    with pytest.raises(ValueError, match="PCP4/EP4"):
+        validate_config(cfg, moe, pcp_size=4)
+
+
+def test_native_gate_up_packing_matches_scale_tiles(monkeypatch):
+    layer, method = _load_checkpoint(monkeypatch, static=True)
+    # Two 256-column gate/up pairs distinguish tile256 from natural order.
+    method.moe.intermediate_size_per_partition = 512
+    for name in ("w13_weight_packed", "w13_weight_scale"):
+        param = getattr(layer, name)
+        chunks = [torch.full_like(param[:, :256], i if name.endswith("scale")
+                                  else i * 0x11111111) for i in range(4)]
+        param.data = torch.cat(chunks, dim=1)
+    layer.w13_weight_shape.data.fill_(512)
+    layer.w2_weight_shape.data.fill_(512)
+    layer.w2_weight_packed.data = layer.w2_weight_packed.data.repeat(1, 1, 2)
+    method.process_weights_after_loading(layer)
+    packed, scales = method.moe_kernel.l1
+    order = torch.tensor([0, 2, 1, 3]).repeat_interleave(256)
+    torch.testing.assert_close(scales, order.expand_as(scales).float())
+    expected = ((order ^ 8) * 0x11).to(torch.uint8)[None, :, None]
+    assert torch.equal(packed.view(torch.uint8), expected.expand_as(packed))

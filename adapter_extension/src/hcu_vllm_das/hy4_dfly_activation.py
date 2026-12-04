@@ -27,7 +27,14 @@ def activate(context):
         "hy4-static-eplb" in context.requested_capabilities
         or "das_hcu_hy4_static" in context.requested_extensions
     ):
-        raise ValueError("HY4 DFly does not admit the static EPLB model owner")
+        vl = ("hy4-vl" in context.requested_capabilities
+              or "das_hcu_hy4_vl" in context.requested_extensions)
+        pcp = ("hy4-pcp-dfly" in context.requested_capabilities
+               or "das_hcu_hy4_pcp_dfly" in context.requested_extensions)
+        if not (vl and pcp):
+            raise ValueError("HY4 static DFly requires the explicit standard VL/PCP owners")
+        # Actual model/config admission remains in the static scope, which
+        # accepts only the standard producer and leaves its DFly draft native.
     from .models.hy_v4_flash.dfly_compat import install_compat
 
     install_compat()
