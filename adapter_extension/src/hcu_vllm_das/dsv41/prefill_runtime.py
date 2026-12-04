@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Opt-in vLLM 0.33 prefill runtime backports for HCU."""
+"""vLLM 0.33 prefill runtime backports for HCU."""
 
 from __future__ import annotations
 
@@ -216,7 +216,7 @@ _TYPED_UVA_WRITE_CONTENTS = """\
 def install():
     """Prepare all enabled patches before publishing into the loaded Core."""
     patches = []
-    if os.getenv(INDEXER_REUSE_ENV) == "1":
+    if os.getenv(INDEXER_REUSE_ENV, "1") == "1":
         from vllm.v1.attention.backends.mla.indexer import (
             DeepseekV32IndexerMetadataBuilder,
         )
@@ -224,7 +224,7 @@ def install():
         builder = DeepseekV32IndexerMetadataBuilder
         build = _build_indexer_metadata_with_reuse(builder.build)
         patches.append((builder, "build", build))
-    if os.getenv(UVA_WRITE_ENV) == "1":
+    if os.getenv(UVA_WRITE_ENV, "1") == "1":
         from vllm.v1.core.sched.output import NewRequestData
         from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
