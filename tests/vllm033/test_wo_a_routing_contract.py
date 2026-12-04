@@ -40,7 +40,8 @@ def module(monkeypatch, name, **attributes):
 
 @pytest.mark.parametrize('dp_size', [1, 2, 4, 8, 16])
 @pytest.mark.parametrize('quant_kind', ['ct', 'fp8'])
-def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
+@pytest.mark.parametrize('blas_overridden', [False, True])
+def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind, blas_overridden):
     ct, fp8 = type('CT', (), {}), type('FP8', (), {})
     module(monkeypatch, 'hcu_vllm_das.environment',
            WO_A_TOKEN_MAJOR_SWITCH='layout', _flag=lambda *a, **k: True)
@@ -49,7 +50,7 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
            adapter_module=lambda _: NS(HcuDSV41ChannelFP8Config=fp8))
     qualify = Mock(return_value=True)
     code = functions('wo_a_layout.py', ['configured'],
-                     _BLAS_OVERRIDDEN=False, _cache_contract=lambda _: (True, False),
+                     _BLAS_OVERRIDDEN=blas_overridden, _cache_contract=lambda _: (True, False),
                      native=NS(_get_cached_wo_a_bf16=object()),
                      qualify_wo_a_layout=qualify)
     config = NS(quant_config=(ct if quant_kind == 'ct' else fp8)(),
@@ -68,6 +69,21 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
     config.parallel_config.tensor_parallel_size = 1
     config.quant_config = object()
     assert not code.configured(config, 'cuda:0')
+
+
+@pytest.mark.parametrize('qualified', [False, True])
+def test_custom_blas_requires_numeric_layout_preflight(qualified):
+    qualify = Mock(return_value=qualified)
+    cache = object()
+    code = functions('wo_a_layout.py', ['qualify_wo_a_layout'],
+                     _SOURCE_MATCHES=False, _BLAS_OVERRIDDEN=True,
+                     _cache_contract=lambda _: (True, False),
+                     native=NS(_get_cached_wo_a_bf16=cache), _qualify_layout=qualify)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(
+            gcnArchName='gfx938', multi_processor_count=64))
+        assert code.qualify_wo_a_layout('cuda:0') is qualified
+    qualify.assert_called_once_with(torch.device('cuda:0'), cache, False)
 
 
 @pytest.fixture

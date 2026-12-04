@@ -66,8 +66,7 @@ def configured(config, device):
     from .adapter_api import adapter_module
 
     channel_fp8 = adapter_module('dsv41_channel_fp8').HcuDSV41ChannelFP8Config
-    if _BLAS_OVERRIDDEN or not isinstance(
-            config.quant_config, (HcuDSV41CTW4A8Config, channel_fp8)):
+    if not isinstance(config.quant_config, (HcuDSV41CTW4A8Config, channel_fp8)):
         return False
     parallel = config.parallel_config
     mc = config.model_config
@@ -86,8 +85,8 @@ def configured(config, device):
 
 
 def qualify_wo_a_layout(device):
-    if _BLAS_OVERRIDDEN:
-        return False
+    # An override invalidates the source-only shortcut, not the layout itself.
+    # Qualify the installed BLAS numerically before admitting its output.
     if _SOURCE_MATCHES:
         return True
     device = torch.device(device)
