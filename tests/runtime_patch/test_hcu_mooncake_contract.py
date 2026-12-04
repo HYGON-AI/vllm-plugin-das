@@ -337,7 +337,7 @@ def test_logical_attention_blocks_expand_to_physical_kernel_blocks(mooncake):
     worker = _worker(mooncake, blocks_first=True)
     worker._physical_blocks_per_logical_kv_block = 2
     worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(mooncake.MLAAttentionSpec))]
     )
 
     assert worker._logical_to_kernel_block_ids([[2, 0, 1]]) == [
@@ -1225,7 +1225,7 @@ def test_transfer_rejects_block_ids_at_or_above_capacity(
     worker = _worker(mooncake, blocks_first=False)
     worker._physical_blocks_per_logical_kv_block = kernel_ratio
     worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(mooncake.MLAAttentionSpec))]
     )
     local, remote = _single_group_regions(mooncake)
     local = [replace(local[0], num_blocks=2)]
@@ -1497,3 +1497,35 @@ def test_mamba_guard_premise_tp_ratio_detects_heterogeneous_tp(mooncake):
     worker, _ = _mamba_worker(mooncake, name, spec, tp_size=2)
     assert worker.transfer_topo.tp_ratio(1) != 1
     assert worker.transfer_topo.tp_ratio(2) == 1
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 8, 17])
+@pytest.mark.parametrize("ids", [[], [0], [338], [1, 2, 3]])
+def test_kpool_tail_pd_preserves_state_page_ids(mooncake, ratio, ids):
+    def spec(cls):
+        return object.__new__(cls)
+
+    mla = spec(mooncake.MLAAttentionSpec)
+    tail = spec(mooncake.KpoolTailSpec)
+    mamba = spec(mooncake.MambaSpec)
+    wrapped_tail = spec(mooncake.UniformTypeKVCacheSpecs)
+    object.__setattr__(wrapped_tail, "kv_cache_specs", {"tail": tail})
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._physical_blocks_per_logical_kv_block = ratio
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[
+        SimpleNamespace(kv_cache_spec=s) for s in [mla, tail, mamba, wrapped_tail]
+    ])
+    result = worker._logical_to_kernel_block_ids([list(ids) for _ in range(4)])
+    expanded = [block * ratio + j for block in ids for j in range(ratio)]
+    assert result == [expanded, ids, ids, ids]
+
+
+def test_pd_rejects_mixed_kernel_and_state_page_ids(mooncake):
+    mixed = object.__new__(mooncake.UniformTypeKVCacheSpecs)
+    object.__setattr__(mixed, "kv_cache_specs", {
+        "mla": object.__new__(mooncake.MLAAttentionSpec),
+        "tail": object.__new__(mooncake.KpoolTailSpec),
+    })
+    with pytest.raises(ValueError, match="mixes"):
+        mooncake._uses_kernel_block_ids(mixed)
