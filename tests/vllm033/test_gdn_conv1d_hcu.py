@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+"""Qwen3.5 GDN causal conv1d provider: ownership, gating and numerics.
+
+Core's Triton ``causal_conv1d_fn`` returns all zeros on this platform, so the
+provider is a correctness requirement rather than an optimization. The live
+case therefore compares against Core's own CPU implementation, which is the
+only independent reference that agrees with a plain PyTorch derivation.
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+
+pytestmark = pytest.mark.hcu
+
+SUPPORTED_LIVE_ARCHITECTURES = frozenset({"gfx936", "gfx938"})
+
+
+def _live_requested() -> bool:
+    return os.environ.get("HCU_VLLM033_CONV1D_LIVE") == "1"
+
+
+def _provider_and_module(monkeypatch: pytest.MonkeyPatch, enabled: bool):
+    """Import the provider with a fresh install state for this process."""
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv(
+        "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "1" if enabled else "0"
+    )
+
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+    import hcu_vllm_das.gdn_conv1d as provider
+
+    # Extension activation may already have installed it; reset so the switch
+    # under test actually decides.
+    monkeypatch.setattr(provider, "_installed", None)
+    return provider, gdn
+
+
+def test_disabled_switch_leaves_core_symbol_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, gdn = _provider_and_module(monkeypatch, enabled=False)
+    original = gdn.causal_conv1d_fn
+
+    assert provider.install() is False
+    assert gdn.causal_conv1d_fn is original
+    assert provider.check_owned() is False
+
+
+def test_enabled_switch_installs_once_and_keeps_official_as_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    original = gdn.causal_conv1d_fn
+
+    assert provider.install() is True
+    bound = gdn.causal_conv1d_fn
+    assert bound is not original
+    # The production fallback must remain reachable, not a copied body.
+    assert bound.__wrapped__ is original
+    assert provider.check_owned() is True
+
+    # A second install is a no-op; it must not rewrap or lose the original.
+    assert provider.install() is True
+    assert gdn.causal_conv1d_fn is bound
+    assert gdn.causal_conv1d_fn.__wrapped__ is original
+
+
+def test_seq_lens_derivation_matches_core_metadata_free_path() -> None:
+    import torch
+
+    from hcu_vllm_das.gdn_conv1d import _seq_lens_cpu
+
+    query_start_loc = torch.tensor([0, 7, 15, 22], dtype=torch.int32)
+    assert _seq_lens_cpu(query_start_loc).tolist() == [7, 8, 7]
+
+
+@pytest.mark.skipif(
+    not _live_requested(),
+    reason=(
+        "set HCU_VLLM033_CONV1D_LIVE=1 for installed-wheel HCU causal conv1d "
+        "validation"
+    ),
+)
+def test_installed_hcu_conv1d_matches_core_cpu_oracle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
+        causal_conv1d_fn_cpu,
+    )
+    from vllm.platforms import current_platform
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+
+    assert current_platform.__class__.__module__ == "hcu_adapter.bridges.vllm"
+    properties = torch.cuda.get_device_properties(0)
+    architecture = properties.gcnArchName.split(":", 1)[0]
+    assert architecture in SUPPORTED_LIVE_ARCHITECTURES
+    assert provider.install() is True
+
+    torch.manual_seed(20261204)
+    dim, width = 128, 4
+    seqlens = [7, 8, 7]
+    query_start_loc = torch.tensor(
+        [0, 7, 15, 22], dtype=torch.int32, device="cuda"
+    )
+    total = int(query_start_loc[-1])
+    batch = len(seqlens)
+
+    for dtype in (torch.bfloat16, torch.float16):
+        x = torch.randn((dim, total), device="cuda", dtype=dtype)
+        weight = torch.randn((dim, width), device="cuda", dtype=dtype) * 0.3
+        bias = torch.randn((dim,), device="cuda", dtype=dtype) * 0.1
+        states = torch.randn((batch + 2, dim, width - 1), device="cuda", dtype=dtype)
+        cache_indices = torch.arange(batch, dtype=torch.int32, device="cuda")
+        has_initial_state = torch.tensor([True, False, True], device="cuda")
+
+        expected = causal_conv1d_fn_cpu(
+            x.cpu(), weight.cpu(), bias.cpu(),
+            conv_states=states.cpu(),
+            query_start_loc=query_start_loc.cpu(),
+            cache_indices=cache_indices.cpu(),
+            has_initial_state=has_initial_state.cpu(),
+            activation="silu",
+        ).to("cuda")
+
+        got = gdn.causal_conv1d_fn(
+            x, weight, bias, states.clone(), query_start_loc,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+        )
+        torch.cuda.synchronize()
+
+        assert got.shape == expected.shape
+        torch.testing.assert_close(
+            got.float(), expected.float(), rtol=4e-2, atol=4e-2
+        )

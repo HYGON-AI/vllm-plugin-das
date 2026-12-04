@@ -175,6 +175,13 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot register DAS operator capabilities: {error}"
             ) from error
+
+        try:
+            _import_module("hcu_vllm_das.gdn_conv1d").install()
+        except Exception as error:
+            raise DasExtensionError(
+                f"cannot install the HCU causal conv1d provider: {error}"
+            ) from error
         _activated = True
 
 

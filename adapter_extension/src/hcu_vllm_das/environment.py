@@ -13,6 +13,8 @@ _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
 _GEMMA_RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"
 _GEMMA_RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"
+_CAUSAL_CONV1D_SWITCH = "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"
+_CAUSAL_CONV1D_COMPILE_FACTOR = "VLLM_HCU_DAS_CAUSAL_CONV1D_ENABLED"
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
@@ -56,6 +58,18 @@ def gemma_rms_norm_enabled() -> bool:
 
     master_enabled = custom_ops_enabled()
     child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=False)
+    return master_enabled and child_enabled
+
+
+def causal_conv1d_enabled() -> bool:
+    """Return whether the HCU causal conv1d prefill kernel is enabled.
+
+    The v0.28 branch defaulted this provider ON; retain that default but keep
+    it behind the master switch so a rollback needs no rebuild.
+    """
+
+    master_enabled = custom_ops_enabled()
+    child_enabled = _flag(_CAUSAL_CONV1D_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
@@ -122,6 +136,7 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _GEMMA_RMS_NORM_COMPILE_FACTOR: gemma_rms_norm_enabled,
+        _CAUSAL_CONV1D_COMPILE_FACTOR: causal_conv1d_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.
@@ -133,7 +148,8 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "gemma_rms_norm_enabled", "fp8_fusions_enabled",
+           "rms_norm_enabled", "gemma_rms_norm_enabled",
+           "causal_conv1d_enabled", "fp8_fusions_enabled",
            "register_compile_factors"]
 
 
