@@ -2612,6 +2612,13 @@ def test_indexer_wrappers_filter_zero_chunks_and_propagate_kv_count():
         return treat_short_extends_as_decodes
 
     class Builder:
+        def _prepare_decode_tensors(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        ):
+            return (seq_lens, block_table, decode_lens)
+
         def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
             return SimpleNamespace(decode=None)
 

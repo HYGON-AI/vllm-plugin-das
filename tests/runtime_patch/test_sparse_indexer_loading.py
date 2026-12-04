@@ -771,6 +771,13 @@ def test_indexer_metadata_adapter_propagates_pcp_world_size():
         return (0, 1, 0, common_attn_metadata.num_actual_tokens)
 
     class Builder:
+        def _prepare_decode_tensors(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        ):
+            return (seq_lens, block_table, decode_lens)
+
         def build(
             self,
             common_prefix_len,
@@ -843,6 +850,13 @@ def test_rocm_indexer_metadata_adapter_skips_unused_lightop_schedule(
     upstream_schedule = object()
 
     class Builder:
+        def _prepare_decode_tensors(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        ):
+            return (seq_lens, block_table, decode_lens)
+
         def build(
             self,
             common_prefix_len,

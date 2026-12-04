@@ -548,3 +548,25 @@ def test_unmarked_full_attention_mamba_dcp_keeps_native_coordinator(real_hybrid_
     # must still initialize; do not turn the model-specific guard into a ban.
     coordinator = real_hybrid_coordinator(cache, pcp=1, dcp=2)
     assert coordinator.dcp_world_size == 2
+
+
+@pytest.mark.parametrize("architecture", [
+    "Glm5NextForConditionalGeneration", "Glm5NextMTPModel",
+])
+@pytest.mark.parametrize("head_shard", ["0", "1"])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_glm53_mooncake_pcp_requires_replicated_producer(
+    monkeypatch, architecture, head_shard, role,
+):
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_CP_HEAD_SHARD", head_shard)
+    cfg = _config(architecture=architecture, multimodal=False,
+                  hybrid=architecture != "Glm5NextMTPModel")
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnector", kv_role=role,
+        kv_connector_module_path=None,
+    )
+    if head_shard == "0" and role == "kv_producer":
+        assert _validate_hcu_pcp_scope(cfg) is True
+    else:
+        with pytest.raises(ValueError, match="replicated KDA state|producer"):
+            _validate_hcu_pcp_scope(cfg)

@@ -22,6 +22,7 @@ TARGETS = (
     f"{TARGET_MODULE}.split_indexer_prefill_chunks",
     f"{TARGET_MODULE}.split_decodes_and_prefills",
     f"{TARGET_MODULE}.DeepseekV32IndexerMetadataBuilder.build",
+    f"{TARGET_MODULE}.DeepseekV32IndexerMetadataBuilder._prepare_decode_tensors",
 )
 _MARKER = "_vllm_hcu_mla_indexer_applied"
 _WRAPPER = "_vllm_hcu_mla_indexer_wrapper"
@@ -34,6 +35,7 @@ def apply_to_module(module: ModuleType) -> bool:
         (indexer, "split_indexer_prefill_chunks", TARGETS[0], _WRAPPER),
         (indexer, "split_decodes_and_prefills", TARGETS[1], _WRAPPER),
         (builder_cls, "build", TARGETS[2], _WRAPPER),
+        (builder_cls, "_prepare_decode_tensors", TARGETS[3], _WRAPPER),
     )
     if already_applied(indexer, _MARKER, wrapped):
         return False
@@ -56,6 +58,35 @@ def apply_to_module(module: ModuleType) -> bool:
         positional=("self", "common_prefix_len", "common_attn_metadata", "fast_build"),
         defaults={"fast_build": False},
     )
+
+    prepare_decode = require_callable(builder_cls, "_prepare_decode_tensors", TARGETS[3])
+    require_exact_signature(
+        prepare_decode,
+        TARGETS[3],
+        positional=(
+            "self", "seq_lens", "block_table", "decode_lens",
+            "decode_lens_cpu", "query_start_loc", "num_decodes",
+            "num_decode_tokens", "use_native", "next_n", "max_decode_len",
+        ),
+    )
+
+    @functools.wraps(prepare_decode)
+    def hcu_prepare_decode(
+        self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+        query_start_loc, num_decodes, num_decode_tokens, use_native,
+        next_n, max_decode_len,
+    ):
+        result = prepare_decode(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        )
+        if self.compress_ratio > 1 and not use_native and max_decode_len == 1:
+            # Single-token decode is compressed per request in upstream build().
+            # DP dummy batches can include extra token-padding rows; build()
+            # adds those zeros after copying the actual request lengths.
+            result = (result[0][:num_decodes], *result[1:])
+        return result
 
     @functools.wraps(split_chunks)
     def hcu_split_chunks(seq_lens_cpu, query_lens_cpu, workspace_size,
@@ -145,7 +176,7 @@ def apply_to_module(module: ModuleType) -> bool:
         # example 1024 requests x 3 target tokens) before model execution.
         return result
 
-    for function in (hcu_split_chunks, hcu_split_batch, hcu_build):
+    for function in (hcu_split_chunks, hcu_split_batch, hcu_build, hcu_prepare_decode):
         setattr(function, _WRAPPER, True)
     setattr(indexer, "_vllm_hcu_original_split_indexer_prefill_chunks", split_chunks)
     setattr(indexer, "_vllm_hcu_original_split_decodes_and_prefills", split_batch)
@@ -153,6 +184,7 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(indexer, "split_indexer_prefill_chunks", hcu_split_chunks)
     setattr(indexer, "split_decodes_and_prefills", hcu_split_batch)
     setattr(builder_cls, "build", hcu_build)
+    setattr(builder_cls, "_prepare_decode_tensors", hcu_prepare_decode)
     setattr(indexer, _MARKER, True)
     return True
 
