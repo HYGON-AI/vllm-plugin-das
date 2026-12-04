@@ -35,6 +35,8 @@ def channel_publication(monkeypatch):
     for name, value in (("_state", None), ("_failure", None), ("_publishing", False)):
         monkeypatch.setattr(activation, name, value)
     monkeypatch.setattr(v41_pcp, "_bound", False)
+    if hasattr(pcp_fork, "_automatic_defaults"):
+        monkeypatch.setattr(pcp_fork, "_automatic_defaults", False)
     for name in ("_reference", "_engram_validator", "_forward_context_resolver",
                  "_kv_transfer_validator", "_forward_mqa_provider",
                  "_q_rope_provider", "_q_rope_binding", "_q_rope_failure"):
@@ -142,8 +144,9 @@ def test_channel_admission_refuses_foreign_model_owner(channel_publication, monk
 
 
 @pytest.mark.parametrize("serialized,channel_config", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("auto_fallback", [False, True])
 def test_public_registry_constructor_binds_and_loads_only_channel_checkpoint_projections(
-        channel_publication, tmp_path, monkeypatch, serialized, channel_config):
+        channel_publication, tmp_path, monkeypatch, serialized, channel_config, auto_fallback):
     from hcu_vllm_das.quantization import v41_fp8_projections as projections
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -191,7 +194,18 @@ def test_public_registry_constructor_binds_and_loads_only_channel_checkpoint_pro
     cfg = NS(parallel_config=NS(prefill_context_parallel_size=1), additional_config={},
              model_config=NS(model=str(tmp_path), model_impl="vllm"), quant_config=quant)
     context, _ = channel_publication
+    if auto_fallback:
+        if not callable(getattr(pcp_fork, "enable_automatic_pcp", None)):
+            pytest.skip("Automatic PCP fallback requires the companion Adapter")
+        monkeypatch.delenv("VLLM_HCU_DSV41_PCP_ATTENTION")
+        cfg.parallel_config.prefill_context_parallel_size = 2
+        # This is outside the automatic PCP4/8 serving profile. The native
+        # allocation boundary is doubled above; projection binding and loading
+        # must still run without enabling an unrelated PCP optimization.
     activation.activate_extension(context)
+    if auto_fallback:
+        assert activation.registration_is_auto_only()
+        assert not activation.pcp_enabled_for(cfg)
     cls, arch = ModelRegistry.resolve_model_cls(activation._ARCH, cfg.model_config)
     assert arch == activation._ARCH and cls is model.HcuV41PcpForCausalLM
     outer = cls(vllm_config=cfg)

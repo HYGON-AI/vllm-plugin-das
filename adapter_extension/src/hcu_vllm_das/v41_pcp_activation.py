@@ -54,6 +54,25 @@ def pcp_enabled():
     return _state['enabled'] if _state is not None else _flag(_FLAG, default=False)
 
 
+def _auto_pcp():
+    from hcu_adapter.kernels import pcp_fork
+    return _FLAG not in os.environ and callable(getattr(pcp_fork, 'enable_automatic_pcp', None))
+
+
+def pcp_enabled_for(config):
+    if pcp_enabled():
+        return True
+    if not _auto_pcp():
+        return False
+    from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
+    return supports_native_pcp_defaults(config)
+
+
+def registration_is_auto_only():
+    return (_state is not None and _state.get('auto', False)
+            and not (_state['enabled'] or _state['host'] or _state['fp4']))
+
+
 def host_enabled():
     return _state['host'] if _state is not None else _flag(_HOST_FLAG, default=False)
 
@@ -96,7 +115,10 @@ def policy_factor():
     policy = (pcp_enabled(), host_enabled(), True) if fp4_selected() else (pcp_enabled(), host_enabled())
     if channel_fp8_enabled():
         policy = (*policy, 'channel_fp8')
-    if pcp_enabled():
+    auto = _auto_pcp()
+    if auto:
+        policy = (*policy, 'auto_pcp')
+    if pcp_enabled() or auto:
         policy = (*policy, _profile_policy())
         mode = inverse_rope_mode()
         if mode == 'hcu':
@@ -133,7 +155,8 @@ def _adapter_bindings_valid():
 
     if _state is None:
         return True
-    if not (_state['enabled'] or _state['host'] or _state.get('fp4', False)
+    prefill = _state['enabled'] or _state.get('auto', False)
+    if not (prefill or _state['host'] or _state.get('fp4', False)
             or _state.get('channel_fp8', False)):
         return True
     check_q_rope = getattr(pcp_fork, 'require_q_rope_healthy', None)
@@ -144,7 +167,7 @@ def _adapter_bindings_valid():
             return False
     if pcp_fork.bound_reference() is None:
         return False
-    if (_state['enabled'] or _state['host']) and pcp_fork.bound_engram_validator() is None:
+    if (prefill or _state['host']) and pcp_fork.bound_engram_validator() is None:
         return False
     if _state.get('inverse_rope_mode', 'stock') == 'hcu':
         from .inverse_rope_pcp import prepare_forward_mqa
@@ -168,20 +191,23 @@ def check_health():
             from vllm import envs
             from vllm.model_executor.models import ModelRegistry
             layout = _state.get('layer_split_layout')
+            auto = _state.get('auto', False)
+            prefill = _state['enabled'] or auto
             if layout is not None:
                 layout.require_kv_cache_layout('das-hcu-v41-pcp', _cache_builder, _localize_cache)
             if (ModelRegistry is not _state['registry']
                     or ModelRegistry.models.get(_ARCH) is not _state['entry']
                     or _function(ModelRegistry.register_model) is not _state['register']
                     or _flag(_FLAG, default=False) != _state['enabled']
+                    or _auto_pcp() != auto
                     or _flag(_HOST_FLAG, default=False) != _state['host']
-                    or (_state['enabled'] and _profile_policy() != _state['profile_worker'])
+                    or (prefill and _profile_policy() != _state['profile_worker'])
                     or fp4_selected() != _state.get('fp4', False)
                     or _channel_fp8_selected() != _state.get('channel_fp8', False)
                     or inverse_rope_mode() != _state.get('inverse_rope_mode', 'stock')
                     or envs.environment_variables.get(_FACTOR) is not policy_factor
                     or not _adapter_bindings_valid()
-                    or (_state['enabled'] and _q_rope_policy() != _state['q_rope'])):
+                    or (prefill and _q_rope_policy() != _state['q_rope'])):
                 _fatal('V41 PCP ownership/policy changed; restart process')
             loaded = sys.modules.get('hcu_vllm_das.models.v41_pcp')
             if loaded is not None:
@@ -211,16 +237,22 @@ def activate_extension(context):
             return
         if not _is_hcu():
             return
+        from hcu_adapter.kernels import pcp_fork
+        enable_automatic = getattr(pcp_fork, 'enable_automatic_pcp', None)
+        if callable(enable_automatic):
+            enable_automatic()
+        auto = _auto_pcp()
         pcp_selected = _flag(_FLAG, default=False)
+        prefill_selected = pcp_selected or auto
         host_selected = _flag(_HOST_FLAG, default=False)
         from .layer_split_config import register_cli
         layout = register_cli()
         fp4 = fp4_selected()
         channel_fp8 = _channel_fp8_selected()
         rope_mode = inverse_rope_mode()
-        if rope_mode == 'hcu' and not pcp_selected:
+        if rope_mode == 'hcu' and not prefill_selected:
             _fatal('Selected inverse RoPE requires the PCP model owner')
-        selected = pcp_selected or host_selected or fp4 or channel_fp8
+        selected = prefill_selected or host_selected or fp4 or channel_fp8
         _publishing = True
         try:
             import inspect
@@ -241,8 +273,8 @@ def activate_extension(context):
             if selected:
                 from .v41_pcp import bind_adapter_classes
                 bind_adapter_classes()
-            profile_worker = _profile_policy() if pcp_selected else None
-            if pcp_selected:
+            profile_worker = _profile_policy() if prefill_selected else None
+            if prefill_selected:
                 _install_profile_worker()
                 if profile_worker or layout is not None:
                     # W4A8 profiling also uses the factory with a replicated KV cache.
@@ -256,15 +288,15 @@ def activate_extension(context):
             if layout is not None:
                 layout.register_kv_cache_layout('das-hcu-v41-pcp', _cache_builder, _localize_cache)
             envs.environment_variables[_FACTOR] = policy_factor
-            _state = dict(enabled=pcp_selected, host=host_selected, fp4=fp4,
+            _state = dict(enabled=pcp_selected, auto=auto, host=host_selected, fp4=fp4,
                           channel_fp8=channel_fp8,
                           inverse_rope_mode=rope_mode,
                           profile_worker=profile_worker,
                           layer_split_layout=layout,
-                          q_rope=_q_rope_policy() if pcp_selected else False,
+                          q_rope=_q_rope_policy() if prefill_selected else False,
                           registry=ModelRegistry, entry=entry, register=register)
             check_health()
-            if pcp_selected:
+            if prefill_selected:
                 _logger.info('DSV4.1 native PCP RoPE policy: inverse=%s query=%s',
                              _state['inverse_rope_mode'], 'hcu' if _state['q_rope'] else 'stock')
         except BaseException as error:
@@ -280,7 +312,7 @@ def extension_spec():
     capabilities = {'hcu-v41-pcp-eager-attention', 'hcu-v41-private-engram-host'}
     # Keep #399's required-capability contract on the actual PCP owner. The
     # independent Channel-FP8 quantization owner does not imply PCP activation.
-    if _flag(_FLAG, default=False):
+    if _flag(_FLAG, default=False) or _auto_pcp():
         capabilities.add('dsv41-pcp-megamoe')
     return ExtensionSpec(name='das-hcu-v41-pcp', api_version=1, priority=116,
         capabilities=frozenset(capabilities),

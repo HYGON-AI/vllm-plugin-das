@@ -32,6 +32,27 @@ def test_actual_model_selector_uses_plugin_subclass_only_when_enabled(split, mon
     assert model.select_attention(split) is pcp_fork.build_classes()['attention']
 
 
+@pytest.mark.parametrize('width', [4, 8])
+def test_serving_profile_allows_layer_split_with_both_pcp_variables_unset(split, monkeypatch, width):
+    from hcu_vllm_das import v41_pcp_activation as activation
+    from hcu_vllm_das.v41_pcp_layer_split import HcuV41PcpAttention
+
+    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION')
+    monkeypatch.delenv('HCU_VLLM_PCP_IMPL')
+    monkeypatch.setattr(pcp_fork, '_automatic_defaults', True)
+    monkeypatch.setattr(activation, '_state', None)
+    split.parallel_config.prefill_context_parallel_size = width
+    split.parallel_config.tensor_parallel_size = 1
+    split.parallel_config.enable_expert_parallel = True
+    split.model_config.hf_text_config = NS(
+        model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120,
+    )
+    assert model.select_attention(split) is HcuV41PcpAttention
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'stock')
+    with pytest.raises(ValueError, match='requires native PCP'):
+        model.select_attention(split)
+
+
 @pytest.mark.parametrize('name,value', [
     ('HCU_VLLM_PCP_IMPL', 'stock'), ('HCU_DISABLE_OPS', 'vllm_pcp'),
     ('VLLM_HCU_DSV41_PCP_ATTENTION', '0'),

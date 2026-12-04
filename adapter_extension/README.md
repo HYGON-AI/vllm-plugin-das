@@ -275,16 +275,20 @@ Markov-head weights in FP8. The Plugin detects their `weight_scale_inv` entries
 in `model.safetensors.index.json` and binds only those projections. Channel-FP8
 admission selects the shared target model owner independently of the PCP, Host
 and FP4 switches; no extra switch is needed for these serialized projections.
-Vocabulary projections require TP1 with an unpadded vocabulary. Non-final
-pipeline ranks retain Core's placeholder head and skip its remapped weights
-and scales through the native loader. Projections without serialized scale
-entries retain their existing methods.
+Vocabulary projections reuse Core's TP partition, vocabulary padding and
+distributed logits gather. Non-final pipeline ranks retain Core's placeholder
+head and skip its remapped weights and scales through the native loader.
+Projections without serialized scale entries retain their existing methods.
+Projection binding does not require TP8, PCP8 or a fixed input/output length;
+the selected attention and MoE providers retain their own topology contracts.
 
 ## PCP Channel-FP8 providers
 
 `das_hcu_v41_pcp` remains the sole owner of the V4.1 target model registration;
-`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. Select
-PCP with `VLLM_HCU_DSV41_PCP_ATTENTION=1` and `HCU_VLLM_PCP_IMPL=native`.
+`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. With the
+companion Adapter, eager DeepSeek V4.1 Flash on the V2 runner selects native PCP
+by default for PCP4/EP4 and PCP8/EP8 with TP, DP, PP, and DCP all set to 1.
+`VLLM_HCU_DSV41_PCP_ATTENTION` and `HCU_VLLM_PCP_IMPL` remain explicit overrides.
 The enabled PCP owner also advertises the `dsv41-pcp-megamoe` capability from
 #399; requiring that capability does not enable PCP by itself.
 

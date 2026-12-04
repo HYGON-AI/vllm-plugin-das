@@ -894,6 +894,63 @@ def test_e5m2_paged_descale_adapter_handles_decode_and_prefill(monkeypatch, quer
 
 
 @pytest.mark.parametrize(
+    "query_len,pages_per_seq,capturing,layout,should_route",
+    (
+        (4, 129, True, "LBHNC", True),  # Two contexts exceed the total 16K workspace.
+        (4, 129, True, "LBNHC", True),
+        (4, 128, True, "LBHNC", False),
+        (4, 129, False, "LBHNC", False),
+        (1, 2048, True, "LBHNC", False),
+    ),
+)
+def test_e5m2_long_graph_uses_paged_kernel(
+    monkeypatch, query_len, pages_per_seq, capturing, layout, should_route,
+):
+    flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    calls = []
+    scales = ModuleType("hcu_vllm_das.attention.e5m2_scales")
+    scales.run_e5m2_attention = lambda vendor, kw: calls.append(("vendor", kw))
+    monkeypatch.setitem(sys.modules, scales.__name__, scales)
+    ops = ModuleType("vllm.v1.attention.ops.triton_unified_attention")
+    ops.unified_attention = lambda **kw: calls.append(("paged", kw))
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+    kv = ModuleType("vllm.v1.kv_cache_interface")
+    quant_mode = object()
+    kv.KVQuantMode = SimpleNamespace(FP8_PER_TENSOR=quant_mode)
+    monkeypatch.setitem(sys.modules, kv.__name__, kv)
+
+    impl = make_impl(flash, kv_cache_dtype="fp8_e5m2")
+    query = torch.empty((2 * query_len, 12, 64), dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    table = torch.zeros((2, pages_per_seq), dtype=torch.int32)
+    shape = (1, 1, 64, 64) if layout == "LBHNC" else (1, 64, 1, 64)
+    key, value = (torch.zeros(shape, dtype=torch.uint8) for _ in range(2))
+    k_descale, v_descale = torch.tensor(0.5), torch.tensor(0.25)
+    kwargs = dict(
+        q=query, k=key, v=value, out=output, block_table=table,
+        cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
+        seqused_k=torch.tensor([64, 64], dtype=torch.int32),
+        max_seqlen_q=query_len, max_seqlen_k=64, softmax_scale=0.125,
+        causal=True, alibi_slopes=None, window_size=(-1, -1), softcap=0.0,
+        q_descale=None, k_descale=k_descale, v_descale=v_descale,
+    )
+
+    result = impl._run_flash_attention(**kwargs)
+    path, used = calls[0]
+    assert path == ("paged" if should_route else "vendor")
+    if should_route:
+        assert result is output
+        assert used["k"].shape == used["v"].shape == (1, 64, 1, 64)
+        assert used["k"].dtype == used["v"].dtype == torch.float8_e5m2
+        assert used["k"].data_ptr() == key.data_ptr()
+        assert used["block_table"] is table
+        assert used["max_seqlen_q"] == query_len
+        assert used["k_descale"] is k_descale and used["v_descale"] is v_descale
+        assert used["kv_quant_mode"] is quant_mode
+
+
+@pytest.mark.parametrize(
     ("max_seqlen_q", "query_tokens", "batch_size", "has_block_table"),
     (
         (1, 1, 1, True),
