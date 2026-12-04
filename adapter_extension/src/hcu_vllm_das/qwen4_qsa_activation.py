@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Discover the Qwen4Exp E5M2 provider without importing Core model code."""
+
+from hcu_adapter.extensions import ExtensionSpec
+
+
+def activate(context):
+    from packaging.version import Version
+    from vllm.platforms import current_platform
+
+    if Version(context.vllm_version).release[:2] != (0, 33):
+        raise RuntimeError("HCU QSA requires vLLM 0.33")
+    if not current_platform.is_rocm() or current_platform.device_name != "hcu":
+        raise RuntimeError("HCU QSA requires the HCU platform")
+
+    from .attention.qwen4_qsa import install
+    from .moe.qwen4_softmax import install_qwen4_packed_dp_router
+
+    install()
+    install_qwen4_packed_dp_router()
+
+
+def extension_spec():
+    return ExtensionSpec(
+        name="das-hcu-qwen4-qsa",
+        api_version=1,
+        priority=54,
+        capabilities=frozenset({"qwen4-qsa-e5m2"}),
+        activate=activate,
+    )
