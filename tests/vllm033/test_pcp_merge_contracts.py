@@ -167,6 +167,27 @@ def test_pcp_activation_installs_selector_once_before_model_publication(publicat
     assert models.models[activation._ARCH].module_name == activation._PLUGIN[0]
 
 
+@pytest.mark.parametrize('width', [1, 4, 8])
+def test_auto_pcp_registers_before_config_but_selects_only_for_the_serving_profile(
+        publication, monkeypatch, width):
+    from hcu_adapter.kernels import pcp_fork
+    from hcu_vllm_das.dsv41.profile_worker import WORKER
+
+    activation, context, selected, models = publication
+    monkeypatch.setattr(pcp_fork, '_automatic_defaults', False)
+    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION', raising=False)
+    monkeypatch.delenv('HCU_VLLM_PCP_IMPL', raising=False)
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    activation.activate_extension(context)
+    assert models.models[activation._ARCH].module_name == activation._PLUGIN[0]
+    cfg = config(width)
+    cfg.model_config.hf_text_config = NS(
+        model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120)
+    assert activation.pcp_enabled_for(cfg) is (width > 1)
+    assert pcp_fork.mode_for_config(cfg) == ('native' if width > 1 else 'stock')
+    assert selected[0]('auto', cfg) == (WORKER if width == 8 else 'auto')
+
+
 def test_profile_policy_change_after_publication_is_latched(publication, monkeypatch):
     from hcu_adapter.extensions import ExtensionCommitError
     activation, context, selected, models = publication
