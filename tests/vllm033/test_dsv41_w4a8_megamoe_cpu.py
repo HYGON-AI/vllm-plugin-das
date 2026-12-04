@@ -132,6 +132,7 @@ def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_
 
     standalone = NS(w4a8=NS(w4a8_mega_moe=lambda *args: None))
     monkeypatch.setitem(sys.modules, "megamoe", standalone)
+    monkeypatch.delenv("W4A8_HANG_FIX", raising=False)
     monkeypatch.setattr(w4.DSV41MegaMoEMethodMixin, "__init__", lambda *args: None)
     cuda_initialized = torch.cuda.is_initialized()
     method = getattr(w4, method_name)(None, None, None, "experts")
@@ -139,6 +140,58 @@ def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_
     assert method.mega is mega
     assert method.experts_cls is w4.W4A8MegaExperts
     assert torch.cuda.is_initialized() == cuda_initialized
+
+
+def test_hang_fix_requires_native_wheel_symbol(monkeypatch):
+    import deepgemm
+
+    provider = NS(
+        _C=NS(w4a8_mega_moe=lambda: None, get_symm_buffer_size_for_w4a8_mega_moe=lambda: None),
+        get_symm_buffer_for_mega_moe=lambda *args, quant_mode: None,
+        fp8_mega_moe=lambda *args, mode, activation_clamp: None,
+        tile256_gate_up=lambda weight: weight,
+    )
+    monkeypatch.setattr(deepgemm, "mega", provider)
+    select = w4.native_w4a8_provider.__wrapped__
+    assert select(hang_fix=False) is provider
+    with pytest.raises(RuntimeError, match="W4A8_HANG_FIX=1.*w4a8_mega_moe_hang_fix"):
+        select(hang_fix=True)
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+def test_hang_fix_pairs_preprocess_and_launch_for_every_rank(monkeypatch, rows):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(w4, "stage_ct_w4a8", lambda *args: pytest.fail("vendor owns staging"))
+    # A short tile and the main buffer must both pair preprocessing with launch.
+    tile = object.__new__(w4._W4A8MegaTile)
+    tile.stage_empty = True
+    tile.buffer = NS(num_max_tokens_per_rank=256)
+    tile.moe_config = NS(hidden_dim=8, experts_per_token=2)
+    tile.quant_config = NS(gemm1_clamp_limit=10.)
+    tile.l1, tile.l2 = object(), object()
+    x = torch.zeros(8, rows, dtype=torch.bfloat16).t()
+    ids = torch.zeros(2, rows, dtype=torch.int32).t()
+    weights = torch.full((2, rows), .25, dtype=torch.bfloat16).t()
+    out = torch.empty_like(x)
+    calls = []
+
+    def preprocess(values, indices, scores, buffer, count, *, mode):
+        assert values.is_contiguous() and torch.equal(values, x)
+        assert indices.is_contiguous() and indices.dtype == torch.int64
+        assert scores.is_contiguous() and scores.dtype == torch.float32
+        assert torch.equal(indices, ids) and torch.equal(scores, weights)
+        assert buffer is tile.buffer and count == rows and mode == "w4a8"
+        calls.append("preprocess")
+
+    def launch(output, l1, l2, buffer, *, mode, activation_clamp):
+        assert (output is out and l1 is tile.l1 and l2 is tile.l2 and buffer is tile.buffer)
+        assert mode == "w4a8" and activation_clamp == 10.
+        calls.append("launch")
+
+    tile.mega = NS(mega_moe_preprocess=preprocess, fp8_mega_moe=launch)
+    tile.run(out, x, ids, weights)
+    tile.run(out, x, ids, weights)
+    assert calls == ["preprocess", "launch"] * 2
 
 
 def test_native_scales_support_vendor_versioned_cache():
@@ -155,24 +208,32 @@ def test_native_scales_support_vendor_versioned_cache():
     assert not down_for_launch.is_inference()
 
 @pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
-def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
-    # Simulate different local lengths for the same scheduler step.
+@pytest.mark.parametrize("padded", [False, True])
+def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected, padded):
+    from hcu_adapter.bridges.vllm_dsv41.replay import REPLAY_LIVE_ROWS
+
+    # Padding may change the local payload but never the number of EP launches.
+    metadata = {REPLAY_LIVE_ROWS: rows} if padded else {}
+    context = NS(batch_descriptor=NS(num_tokens=10), additional_kwargs=metadata)
     monkeypatch.setattr(w4, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    monkeypatch.setattr(w4, "get_forward_context", lambda: context)
     seen = []
+
     def launch(self, out, x, ids, weights):
         seen.append(x.shape[0])
         out.copy_(x)
         assert ids[:, 0].tolist() == x[:, 0].tolist()
         assert weights[:, 0].tolist() == x[:, 0].tolist()
+
     monkeypatch.setattr(w4.MegaExperts, "run", launch)
     ex = object.__new__(w4.W4A8MegaExperts)
     ex.buffer = NS(num_max_tokens_per_rank=4)
-    x = torch.arange(rows).reshape(-1, 1)
-    out = torch.empty_like(x)
+    x = torch.arange(10 if padded else rows).reshape(-1, 1)
+    out = torch.full_like(x, -1)
     ex.run(out, x, x, x)
     assert seen == expected
-    assert torch.equal(out, x)
+    assert torch.equal(out[:rows], x[:rows])
+    assert (out[rows:] == 0).all()
 
 
 @pytest.mark.parametrize("shard,projection", [("w1", "gate"), ("w3", "up"), ("w2", "down")])
@@ -200,6 +261,7 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     method = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
     method._prefix, method._processed, method._failure = "layers.7", False, None
     method.moe_kernel, method.buffer_capacity = None, 1
+    method.hang_fix = False
     layer.quant_method = method
     layer.apply_router_weight_on_input, layer.swiglu_limit = False, 10.0
     method.moe = NS(hidden_dim=512, intermediate_size_per_partition=256, ep_size=2,
@@ -241,7 +303,11 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     method.mega = deepgemm.mega
     monkeypatch.setattr(w4, "get_ep_group", lambda: NS(world_size=2, rank_in_group=1))
     monkeypatch.setattr(w4, "_layer_buffer", lambda *args: nullcontext(None))
-    method.experts_cls = lambda moe, quant, buf, l1, l2, mega: NS(l1=l1, l2=l2)
+    def make_megamoe_experts(moe, quant, buf, l1, l2, mega, *, hang_fix):
+        assert hang_fix is False
+        return NS(l1=l1, l2=l2)
+
+    method.experts_cls = make_megamoe_experts
     monkeypatch.setattr(w4, "MegaKernel", lambda prepare, experts: experts)
     return layer, method
 
@@ -282,7 +348,8 @@ def test_full_local_tensor_load_fills_all_expert_slots(monkeypatch):
                                                 (257, 8, False), (None, 8, False)])
 def test_short_w4a8_tile_uses_common_extent(monkeypatch, extent, local, short):
     monkeypatch.setattr(w4, "is_forward_context_available", lambda: extent is not None)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=extent)))
+    context = NS(batch_descriptor=NS(num_tokens=extent), additional_kwargs={})
+    monkeypatch.setattr(w4, "get_forward_context", lambda: context)
     selected = []
     monkeypatch.setattr(w4.MegaExperts, "run", lambda self, *args: selected.append(self))
     ex = object.__new__(w4.W4A8MegaExperts)

@@ -11,7 +11,9 @@ from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
 from .dsa_cache_pools import IndependentKVCacheConfig
-from .dsa_prefill_pages import PrefillRequest, keeps_prompt_rows
+from .dsa_prefill_pages import (
+    PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
+)
 
 
 class PoolCollection:
@@ -150,9 +152,10 @@ class IndependentScheduler(Scheduler):
         # Capture the full allocation after scheduling and before advancing
         # num_computed_tokens. Core's cached-request payload only has deltas.
         cached = output.scheduled_cached_reqs
+        config = self.vllm_config
         if (cached.req_ids and self.use_v2_model_runner
-                and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-                and self.vllm_config.kv_transfer_config is None
+                and config.parallel_config.prefill_context_parallel_size > 1
+                and (config.kv_transfer_config is None or is_layer_split_mooncake_producer(config))
                 and not cached.resumed_req_ids and not any(cached.num_output_tokens)
                 and not output.scheduled_spec_decode_tokens
                 and not output.scheduled_encoder_inputs):

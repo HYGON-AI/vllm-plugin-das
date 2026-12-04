@@ -173,6 +173,50 @@ def test_pcp4_cold_replay_preserves_core_chunks_and_bounds_tail(request_count, r
             assert kept_rows <= 256
 
 
+@pytest.mark.parametrize("lengths,rotate", [
+    ([6656, 6656, 6656, 6656, 6144], True),
+    ([13312, 13312, 6144], True),
+    ([6656, 1024], False),
+    ([6656, 4097], False),
+])
+def test_pcp8_chunked_prefill_balances_replay_with_native_chunk_boundaries(lengths, rotate):
+    import numpy as np
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    manager = object.__new__(WindowBalancedPCPManager)
+    manager.pcp_world_size = 8
+    manager.dcp_world_size = 1
+    scheduled = np.array(lengths)
+    prefilling = np.ones(len(lengths), dtype=bool)
+    native = [
+        list(PCPManager._iter_rank_chunks(manager, rank, scheduled, prefilling))
+        for rank in range(8)
+    ]
+    with prefill_pages_scope(PrefillPages({}, {}, transport_only=True)):
+        assert bool(manager._rotate_replay(scheduled, prefilling)) is rotate
+        chunks = [
+            list(manager._iter_rank_chunks(rank, scheduled, prefilling))
+            for rank in range(8)
+        ]
+    assert sorted(chunk for rank in chunks for chunk in rank) == sorted(
+        chunk for rank in native for chunk in rank
+    )
+    for actual, original in zip(chunks, native):
+        assert sum(count for _, _, count in actual) == sum(count for _, _, count in original)
+    if rotate:
+        tails = [
+            sum(max(0, start + count - max(start, lengths[req] - manager.window))
+                for req, start, count in rank)
+            for rank in chunks
+        ]
+        assert sum(tails) == len(lengths) * manager.window
+        assert max(tails) == manager.window
+    else:
+        assert chunks == native
+
+
 def test_scope_cleans_up_after_a_failed_forward_and_supports_nested_calls():
     plan = PrefillPages({}, {})
     with pytest.raises(RuntimeError, match='forward failed'), prefill_pages_scope(plan):
@@ -405,6 +449,7 @@ def swa_request(rid, length, offset, *, prompt_logprobs=False, block_size=64):
     ((32768,), False), ((257,), False), ((129,), False), ((128,), False),
     ((17,), False), ((3,), False), ((257, 513, 17), False),
     ((1536, 6656, 6656, 6656, 6656, 4608), False),
+    ((6656, 6656, 6656, 6656, 6144), False),
     ((129, 256, 9), True),
 ])
 @pytest.mark.parametrize('size', [32, 64])
@@ -415,8 +460,8 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
     import numpy as np
     import torch
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-    from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from hcu_vllm_das import dsa_cache_layer_split as runtime
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
 
     window, num_blocks = 128, 4096
     name = main(2) + '.swa_cache'
@@ -438,12 +483,13 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
             req.block_ids, req.sampling_params is not None),)
     plans = fresh_swa_prefill_page_ids(batch, (group,), replay_window=window)[2]
     monkeypatch.setattr(runtime, '_source_block_sizes', {name: size})
-    pcp = PCPManager.__new__(PCPManager)
+    pcp = object.__new__(WindowBalancedPCPManager)
     pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = pcp_size, 1, True
-    rank_chunks = [
-        list(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
-        for rank in range(pcp.pcp_world_size)
-    ]
+    with prefill_pages_scope(PrefillPages({}, {}, transport_only=continuation)):
+        rank_chunks = [
+            list(pcp._iter_rank_chunks(rank, lengths, np.ones(len(reqs), dtype=bool)))
+            for rank in range(pcp.pcp_world_size)
+        ]
     for mode, planned in zip(('full', 'first', 'later'), plans):
         selected = set()
         for chunks in rank_chunks:
@@ -489,6 +535,7 @@ def test_swa_plans_match_old_reads_across_native_pcp_partitions(
             requests = prefill_requests(batch)
             planned = FirstSwaReplay(group, requests, False).page_ids(
                 [req.req_id for req in reqs], lengths, rank_chunks, 6)
+            assert selected <= set(plans[0])
         assert set(planned) == selected
 
 
@@ -531,11 +578,75 @@ def test_swa_plan_selects_actual_replay_context():
     assert plan.ids(main(2), replay_meta) is main_ids
     assert plan.ids(cut, {}).numel() == 9
 
-    mixed = PrefillPages({}, {})
+    mixed = PrefillPages({}, {}, complete_prompts=True)
     _add_swa_pages(mixed, (group,), output(*batch.scheduled_new_reqs, swa_request('b', 16, 20)),
                    state, torch.device('cpu'))
-    assert mixed.ids(cut, replay_meta) is None
+    assert mixed.ids(cut, replay_meta) is mixed.ids(cut, {})
     assert mixed.ids(later, replay_meta).tolist() == [1, 2, 3, 21]
+
+
+@pytest.mark.parametrize("computed_matches", [True, False])
+def test_continued_swa_first_replay_is_refined_after_pcp_partition(monkeypatch, computed_matches):
+    import numpy as np
+    import torch
+
+    from vllm.v1.attention import backend
+    from hcu_vllm_das import dsa_prefill_runner as runner
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+
+    cut = main(20) + '.swa_cache'
+    group = PageGroup(2, 64, 8192, (cut,), 128)
+    lengths = np.array([6656, 6656, 6656, 6656, 6144])
+    start = 58880
+    reqs = [swa_request(str(i), start + int(length), 1100 * i)
+            for i, length in enumerate(lengths)]
+    for req, length in zip(reqs, lengths, strict=True):
+        req.num_computed_tokens = start
+        req.scheduled = int(length)
+    batch = output(*reqs)
+    batch.scheduled_new_reqs.clear()
+    batch.scheduled_cached_reqs.req_ids = [req.req_id for req in reqs]
+    batch.hcu_prefill_continuations = tuple(
+        PrefillRequest(req.req_id, start, len(req.prompt_token_ids), req.block_ids, False)
+        for req in reqs
+    )
+    replay_meta = {}
+    layers = NS(window=128, first_swa_prefix=cut,
+                replay_batch=NS(forward_context=NS(attn_metadata=replay_meta)))
+    config = NS(aux_output_config=NS(enable_return_routed_experts=False))
+    state = NS(decoder_replay_layers=layers, vllm_config=config)
+    plan = PrefillPages({}, {}, transport_only=True)
+    device = torch.device('cpu')
+    runner._add_swa_pages(plan, (group,), batch, state, device)
+    assert plan.first_swa_replay is not None
+    assert plan.ids(cut, replay_meta) is None
+
+    pcp = object.__new__(WindowBalancedPCPManager)
+    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = 8, 1, True
+    computed = np.full(len(reqs), start)
+    if not computed_matches:
+        computed[0] += 1
+    prepared = NS(pcp=object())
+
+    class Core:
+        def prepare_inputs(self, *args):
+            return prepared
+
+    worker = runner.layer_split_prefill_runner_cls(Core)()
+    worker.pcp_manager, worker.device, worker.vllm_config = pcp, device, config
+    worker.req_states = NS(num_computed_tokens_np=computed)
+    requests = NS(req_ids=[req.req_id for req in reqs],
+                  num_scheduled_tokens=lengths, idx_mapping_np=np.arange(len(reqs)),
+                  is_prefilling_np=np.ones(len(reqs), dtype=bool))
+    monkeypatch.setattr(backend, 'max_decode_query_len', lambda _: 6)
+    with prefill_pages_scope(plan):
+        assert worker.prepare_inputs(batch, requests, None, 0) is prepared
+
+    ids = plan.ids(cut, replay_meta)
+    if computed_matches:
+        assert set(ids.tolist()) < set(plan.ids(cut, {}).tolist())
+    else:
+        assert ids is None
 
 
 def test_fresh_swa_scratch_is_valid_only_for_the_insert_and_its_reader():
