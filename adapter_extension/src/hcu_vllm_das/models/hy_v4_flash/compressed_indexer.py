@@ -41,6 +41,9 @@ from .fullgraph_banks import scoring_max_seq_len
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
 )
+from .long_prefill_mqa_aiter import (
+    compact_prefill_pages, resolve_aiter_prefill_scorer, use_aiter_prefill_scorer,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -101,6 +104,10 @@ class FlashCompressedIndexer(nn.Module):
         self.varlen = self.use_mx_scales
         self._lightop_prefill_scorer = (
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
+            if is_hcu_platform() and not self.use_mx_scales else None
+        )
+        self._aiter_prefill_scorer = (
+            resolve_aiter_prefill_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
         )
 
@@ -220,6 +227,24 @@ class FlashCompressedIndexer(nn.Module):
             scorer, get_forward_context().cudagraph_runtime_mode, cache,
             km.block_table, tokens, width,
         )
+        aiter_scorer = self._aiter_prefill_scorer
+        use_aiter = use_aiter_prefill_scorer(
+            aiter_scorer, get_forward_context().cudagraph_runtime_mode, cache,
+            km.block_table, tokens, width,
+        )
+        if not use_aiter and tokens >= 2048:
+            logger.debug_once(
+                "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",
+                get_forward_context().cudagraph_runtime_mode, tokens, width,
+                cache.stride(), aiter_scorer is not None,
+            )
+        score_table = km.block_table
+        if use_aiter:
+            score_cache, score_table = compact_prefill_pages(cache, score_table, width)
+            logger.info_once(
+                "HYV4 long prefill uses AITER paged MQA (page stride=%d, tokens=%d, width=%d)",
+                cache.stride(0), tokens, width,
+            )
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
             # Core shares the IndexPool metadata across the layers of this group.
@@ -232,8 +257,13 @@ class FlashCompressedIndexer(nn.Module):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = bounds.clamp_min(1).int()[:, None].contiguous()
-            table = km.block_table[owner[begin:end]]
-            if use_lightop:
+            table = score_table[owner[begin:end]]
+            if use_aiter:
+                logits = aiter_scorer(
+                    quant_q[begin:end], score_cache, weights[begin:end],
+                    lengths.reshape(-1), table.contiguous(), width, clean_logits=True,
+                )
+            elif use_lightop:
                 logits = scorer(quant_q[begin:end], cache.unsqueeze(2), weights[begin:end],
                                 lengths, table, width, schedules,
                                 (*schedule_prefix, begin, end))
