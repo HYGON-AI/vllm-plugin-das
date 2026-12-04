@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.hcu
+pytestmark = pytest.mark.hcu
+
+
 @pytest.mark.parametrize("replay", [False, True], ids=["eager", "graph"])
 def test_fp8_prefill_gathers_ragged_chunks_from_host_and_pitched_gpu(replay):
     import torch

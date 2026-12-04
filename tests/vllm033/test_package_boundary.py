@@ -33,6 +33,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_hyv4_flash_config": "hcu_vllm_das.hyv4_flash_config_activation:extension_spec",
         "das_hcu_hyv4_flash_model": "hcu_vllm_das.hyv4_flash_model_activation:extension_spec",
         "das_hcu_hyv4_flash_hisparse": "hcu_vllm_das.models.hy_v4_flash.hisparse_config_compat:extension_spec",
+        "das_hcu_glm53_fp8": "hcu_vllm_das.glm53_fp8_activation:extension_spec",
         "das_hcu_hy4_frontend": "hcu_vllm_das.hy4_frontend:extension_spec",
         "das_hcu_hy4_ct_w4a8": "hcu_vllm_das.hy4_quant_activation:extension_spec",
         "das_hcu_hy4_dfly": "hcu_vllm_das.hy4_dfly_activation:extension_spec",

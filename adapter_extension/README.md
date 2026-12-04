@@ -273,8 +273,10 @@ unverified. See [target loading and empty-row validation](../docs/validation/dsv
 ## PCP Channel-FP8 providers
 
 `das_hcu_v41_pcp` remains the sole owner of the V4.1 target model registration;
-`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. Select
-PCP with `VLLM_HCU_DSV41_PCP_ATTENTION=1` and `HCU_VLLM_PCP_IMPL=native`.
+`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. With the
+companion Adapter, eager DeepSeek V4.1 Flash on the V2 runner selects native PCP
+by default for PCP4/EP4 and PCP8/EP8 with TP, DP, PP, and DCP all set to 1.
+`VLLM_HCU_DSV41_PCP_ATTENTION` and `HCU_VLLM_PCP_IMPL` remain explicit overrides.
 The enabled PCP owner also advertises the `dsv41-pcp-megamoe` capability from
 #399; requiring that capability does not enable PCP by itself.
 

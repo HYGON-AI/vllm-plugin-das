@@ -19,6 +19,12 @@ from . import slimquant_activation as lifecycle
 logger = logging.getLogger(__name__)
 
 
+def map_packed_ep_expert_ids(topk_ids, expert_map):
+    """Keep Core's coordinate system until each rank runs its local experts."""
+    local_ids = expert_map[topk_ids.clamp_min(0).long()]
+    return torch.where(topk_ids >= 0, local_ids, -1)
+
+
 def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
     """Translate Core's padding slots to safe, zero-contribution vendor routes.
 
@@ -80,9 +86,15 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1
-            for name in ("pcp_size", "dp_size", "ep_size", "sp_size")
+            for name in ("pcp_size", "dp_size", "sp_size")
         )
-        unsupported |= bool(parallel.use_ep or parallel.enable_eplb)
+        unsupported |= bool(parallel.enable_eplb)
+        if parallel.use_ep:
+            unsupported |= parallel.ep_size <= 1 or parallel.tp_size != 1
+            unsupported |= moe.num_local_experts < moe.experts_per_token
+        else:
+            unsupported |= parallel.ep_size != 1
+            unsupported |= moe.num_local_experts != moe.num_experts
         unsupported |= any(
             getattr(moe, name, False)
             for name in ("has_bias", "is_lora_enabled", "has_hash_routing")
@@ -99,11 +111,12 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         )
         unsupported |= getattr(moe.activation, "value", moe.activation) != "silu"
         unsupported |= not moe.is_act_and_mul or moe.moe_backend != "aiter"
-        unsupported |= moe.num_local_experts != moe.num_experts
         if unsupported:
             raise ValueError(
-                "Unsupported mode for packed SlimQuant; initial provider requires plain TP SiLU without bias/clamp/LoRA/EP/DP/PCP/SP/EPLB"
+                "Packed SlimQuant requires SiLU with plain TP or DP1 rank-local "
+                "EP, without bias, activation overrides, LoRA, PCP, SP or EPLB"
             )
+        self._use_ep = parallel.use_ep
         self._provider = None
 
     def prepare(self):
@@ -159,6 +172,19 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         ):
             raise ValueError("packed SlimQuant padded geometry is not yet supported")
         original_loader = extra_weight_attrs["weight_loader"]
+        global_to_local = None
+        if self._use_ep:
+            expert_map = layer.expert_map
+            if expert_map is None or expert_map.shape != (self.moe.num_experts,):
+                raise ValueError("Packed SlimQuant EP requires Core's expert map")
+            global_to_local = expert_map.tolist()
+            if (
+                any(index < -1 for index in global_to_local)
+                or sorted(index for index in global_to_local if index >= 0)
+                != list(range(num_experts))
+            ):
+                raise ValueError("Packed SlimQuant EP map must cover each local expert once")
+        global_experts = self.moe.num_experts if self._use_ep else num_experts
         layer._slimquant_ready = False
         layer._slimquant_loaded = {
             name: set()
@@ -196,12 +222,15 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 _dtype=dtype,
             ):
                 lifecycle.check_health()
+                if not 0 <= expert_id < global_experts:
+                    raise ValueError("Packed SlimQuant expert ID outside the model")
+                local_id = (
+                    expert_id if global_to_local is None else global_to_local[expert_id]
+                )
+                if local_id < 0:
+                    return False if return_success else None
                 if loaded_weight.dtype != _dtype:
                     raise ValueError(f"packed SlimQuant {_name} dtype must be {_dtype}")
-                if not 0 <= expert_id < num_experts:
-                    raise ValueError(
-                        "packed SlimQuant expert id outside local TP group"
-                    )
                 shards = ("w2",) if _name.startswith("w2_") else ("w1", "w3")
                 if shard_id not in shards:
                     raise ValueError("packed SlimQuant unexpected checkpoint shard")
@@ -238,7 +267,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                     return_success,
                 )
                 if loaded is not False:
-                    layer._slimquant_loaded[_name].add((expert_id, shard_id))
+                    layer._slimquant_loaded[_name].add((local_id, shard_id))
                 return loaded
 
             attrs["weight_loader"] = load
@@ -318,6 +347,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError("packed SlimQuant route metadata is incompatible")
         # Core has already scheduled shared experts and merges/reduces its
         # output after this routed-only return. Do not execute them twice.
+        if self._use_ep:
+            topk_ids = map_packed_ep_expert_ids(topk_ids, layer.expert_map)
         x, topk_weights, topk_ids = prepare_packed_provider_inputs(
             x, topk_weights, topk_ids
         )
