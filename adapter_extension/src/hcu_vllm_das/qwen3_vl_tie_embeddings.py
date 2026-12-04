@@ -1,30 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Normalize Qwen3-VL ``tie_word_embeddings`` before construction.
+"""Guard Qwen3-VL constructors and preserve explicit tie settings.
 
-Core 0.33 reads ``config.tie_word_embeddings`` in three places that can
-disagree, and a checkpoint may omit the attribute from either config:
+Core 0.33's VllmConfig.with_hf_config already forwards a multimodal
+container's tie_word_embeddings into its text config, including when
+Transformers materializes a True default for an omitted nested key.
+The flat guard only supplies False for objects with no such attribute;
+it must not reinterpret a materialized or explicit True.
 
-* ``qwen3_vl.Qwen3LLMForCausalLM`` reads the *text* config. A dense
-  Qwen3-VL checkpoint that states ``tie_word_embeddings: false`` at the top
-  level and omits it from ``text_config`` gets the ``PretrainedConfig``
-  default of ``True``, so the head is tied to the embedding although the
-  checkpoint ships them untied.
-* ``qwen3_vl_moe.Qwen3MoeLLMForCausalLM`` has the same hazard.
-* ``qwen3_vl_moe.Qwen3VLMoeForConditionalGeneration`` reads the top-level
-  config but constructs the text backbone from the nested one, so an
-  omitted attribute aborts construction with ``AttributeError``.
+The MoE container forwards a present top-level setting before construction,
+consistent with Core. A nested setting can therefore be superseded by the
+top-level setting. Model modules are guarded lazily after import, and
+publication requires every expected constructor to be present and wrapped.
 
-The guard only supplies ``False`` when the attribute is absent and only
-forwards a top-level value into ``text_config`` when the top level states
-one; a value the checkpoint declares is never overridden.
-
-Importing the model modules costs about twenty seconds, so the guard is
-installed by a post-import hook: a process that never loads a Qwen3-VL model
-pays one set lookup per import and nothing else.
-
-Ported from v0.28.1-dev ``vllm_hcu/patch/worker/core_fix/patch_qwen3_vl.py``
-and ``patch_qwen3_vl_moe.py`` (bfabe03, ccacffa).
+Ported from v0.28.1-dev patch_qwen3_vl.py and patch_qwen3_vl_moe.py.
 """
 
 from __future__ import annotations
@@ -50,7 +39,7 @@ _WRAPPER_MARKER = "_hcu_qwen3_vl_tie_embeddings_wrapper"
 
 _lock = RLock()
 _finder = None
-_publication: dict[str, bool] = {}
+_publication: dict[str, tuple[tuple[type, object], ...]] = {}
 
 
 class Qwen3VLTieEmbeddingsError(RuntimeError):
@@ -62,9 +51,7 @@ def hf_config_of(vllm_config):
     model_config = getattr(vllm_config, "model_config", None)
     config = getattr(model_config, "hf_config", None)
     if config is None:
-        raise Qwen3VLTieEmbeddingsError(
-            "vllm_config has no model_config.hf_config"
-        )
+        raise Qwen3VLTieEmbeddingsError("vllm_config has no model_config.hf_config")
     return config
 
 
@@ -108,21 +95,50 @@ def _wrap(model_class: type, *, forwards_to_text_config: bool) -> bool:
     return True
 
 
-def apply_to_module(module: ModuleType) -> bool:
-    """Guard the constructors owned by one Qwen3-VL model module."""
+def _target_classes(module: ModuleType):
     if module.__name__ == DENSE_MODULE:
         targets = _DENSE_TARGETS
     elif module.__name__ == MOE_MODULE:
         targets = _MOE_TARGETS
     else:
-        return False
+        return []
 
-    applied = False
+    classes = []
     for class_name, forwards in targets.items():
         model_class = getattr(module, class_name, None)
-        if isinstance(model_class, type):
-            applied |= _wrap(model_class, forwards_to_text_config=forwards)
+        if not isinstance(model_class, type) or not callable(
+            model_class.__dict__.get("__init__")
+        ):
+            raise Qwen3VLTieEmbeddingsError(
+                f"Qwen3-VL guard requires {module.__name__}.{class_name} "
+                "with its own callable constructor"
+            )
+        classes.append((model_class, forwards))
+    return classes
+
+
+def apply_to_module(module: ModuleType) -> bool:
+    """Validate all targets before wrapping any constructor."""
+    classes = _target_classes(module)
+    applied = False
+    for model_class, forwards in classes:
+        applied |= _wrap(model_class, forwards_to_text_config=forwards)
     return applied
+
+
+def _publish(module: ModuleType) -> None:
+    apply_to_module(module)
+    constructors = tuple(
+        (model_class, model_class.__init__)
+        for model_class, _ in _target_classes(module)
+    )
+    if not constructors or not all(
+        getattr(constructor, _WRAPPER_MARKER, False) for _, constructor in constructors
+    ):
+        raise Qwen3VLTieEmbeddingsError(
+            f"Qwen3-VL guard could not wrap all constructors in {module.__name__!r}"
+        )
+    _publication[module.__name__] = constructors
 
 
 class _PostImportLoader:
@@ -139,7 +155,7 @@ class _PostImportLoader:
     def exec_module(self, module) -> None:
         self._loader.exec_module(module)
         with _lock:
-            _publication[self._fullname] = apply_to_module(module)
+            _publish(module)
 
     def __getattr__(self, name):
         return getattr(self._loader, name)
@@ -176,7 +192,7 @@ def install() -> bool:
         for name in _TARGET_MODULES:
             module = sys.modules.get(name)
             if module is not None:
-                _publication[name] = apply_to_module(module)
+                _publish(module)
         if _finder is not None:
             return False
         finder = PostImportFinder(_TARGET_MODULES)
@@ -200,9 +216,26 @@ def check_health() -> None:
             module = sys.modules.get(name)
             if module is None:
                 continue
-            if name not in _publication:
+            constructors = tuple(
+                (model_class, model_class.__init__)
+                for model_class, _ in _target_classes(module)
+            )
+            published = _publication.get(name)
+            if (
+                published is None
+                or len(constructors) != len(published)
+                or any(
+                    model_class is not owner
+                    or constructor is not wrapped
+                    or not getattr(constructor, _WRAPPER_MARKER, False)
+                    for (model_class, constructor), (owner, wrapped) in zip(
+                        constructors, published
+                    )
+                )
+            ):
                 raise Qwen3VLTieEmbeddingsError(
-                    f"Qwen3-VL guard annotated no constructors in {name!r}"
+                    f"Qwen3-VL guard constructors changed or were not published "
+                    f"in {name!r}"
                 )
 
 

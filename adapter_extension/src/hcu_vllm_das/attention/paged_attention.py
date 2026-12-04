@@ -62,7 +62,7 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
         return run_stride_aware_paged_attention(kwargs)
     arguments.update(k=key, v=value)
     table = arguments["block_table"]
-    if kratio != 1:
+    if kratio is not None and kratio != 1:
         table = table * kratio
     # Core's gather also assumes dense table columns on the padding fallback.
     arguments["block_table"] = table.contiguous()
@@ -74,10 +74,7 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
     output = arguments.get("out")
     if output is not None and not output.is_contiguous():
         arguments["out"] = torch.empty_like(output, memory_format=torch.contiguous_format)
-    if kratio is None:
-        result = _run_gathered_fallback(vendor, arguments)
-    else:
-        result = vendor(**arguments)
+    result = vendor(**arguments)
     if output is not None and arguments["out"] is not output:
         output.copy_(arguments["out"])
         return output
@@ -88,13 +85,5 @@ def _run_gathered_fallback(vendor: Callable[..., Any], arguments: dict[str, Any]
     """Gather only the active contexts through the bounded native composition."""
     from hcu_vllm_das.attention.e4m3_attention import _prefill
 
-    output = arguments.get("out")
-    if output is None:
-        arguments["out"] = torch.empty_like(
-            arguments["q"], memory_format=torch.contiguous_format
-        )
-    result = _prefill(vendor, arguments)
-    if output is not None and arguments["out"] is not output:
-        output.copy_(arguments["out"])
-        return output
-    return result
+    # _prefill owns output allocation/copy-back and preserves the LSE tuple.
+    return _prefill(vendor, arguments)
