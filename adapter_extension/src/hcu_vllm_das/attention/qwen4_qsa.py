@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HCU FlashAttention provider for the v0.33 AMD Qwen4Exp E5M2 QSA path."""
+"""HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
 
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
 import logging
+from types import ModuleType
 
 import torch
 from vllm.models.qwen4_exp.amd import model as core_model
@@ -16,6 +17,8 @@ from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 # registry does, so both modules finish defining their classes.
 qsa = import_module(core_model.Qwen4ExpQSAAttention.__module__)
 _E5M2 = "fp8_e5m2"
+# Small decode batches are faster with the Core selector on gfx938.
+_BF16_FUSED_MIN_ROWS = 512
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +39,29 @@ def _load_vendor_qsa():
         raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
     logger.info("Qwen4Exp QSA selected FlashAttention E5M2 and fused token selection")
     return qsa_paged_select_tokens_func, sparse_gqa_paged_attn_fp8_func
+
+
+@lru_cache(maxsize=1)
+def _load_native_selector():
+    try:
+        flash_attn = import_module("flash_attn")
+        interface = import_module("flash_attn.flash_attn_interface")
+    except ImportError:
+        return None
+    # Inspect real exports because the Adapter stub fabricates callable names.
+    selector = vars(flash_attn).get("qsa_paged_select_tokens_func")
+    native = vars(interface).get("flash_attn_cuda")
+    if (
+        not callable(selector)
+        or not isinstance(native, ModuleType)
+        or not callable(vars(native).get("qsa_paged_select_tokens"))
+    ):
+        return None
+    logger.info(
+        "Qwen4Exp BF16 QSA enabled FlashAttention token selection for batches "
+        "of at least %d rows", _BF16_FUSED_MIN_ROWS,
+    )
+    return selector
 
 
 class HcuE5M2QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
@@ -106,12 +132,32 @@ def install():
             self.indexer._hcu_qsa_selector = select
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
+        elif (
+            cache is not None
+            and cache.cache_dtype in ("auto", "bfloat16")
+            and torch.cuda.is_available()
+        ):
+            device = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
+                self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
         vendor = getattr(self, "_hcu_qsa_selector", None)
         if vendor is None:
-            return select_tokens(self, query, metadata, out)
+            large_batch_selector = getattr(self, "_hcu_qsa_large_batch_selector", None)
+            if (
+                large_batch_selector is None
+                or query.shape[0] < _BF16_FUSED_MIN_ROWS
+                or query.shape[1:] != (4, 128)
+                or query.dtype != torch.bfloat16
+                or self.token_topk != 2048
+                or self.compress_ratio != 4
+                or out is None
+                or not out.is_contiguous()
+            ):
+                return select_tokens(self, query, metadata, out)
+            vendor = large_batch_selector
         return vendor(
             query, self.compressed_key_cache.kv_cache, metadata.block_table,
             metadata.token_to_req, metadata.logical_positions, metadata.seq_lens,

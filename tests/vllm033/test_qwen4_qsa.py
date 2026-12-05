@@ -128,3 +128,101 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.kwargs["k_scale"] is layer._k_scale
     assert reader.call_args.kwargs["v_scale"] is layer._v_scale
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("arch", "rows", "native_available", "use_vendor"),
+    [
+        ("gfx938", 512, True, True),
+        ("gfx938", 511, True, False),
+        ("gfx936", 512, True, False),
+        ("gfx938", 512, False, False),
+    ],
+)
+def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
+    monkeypatch, arch, rows, native_available, use_vendor,
+):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    attention = provider.qsa.Qwen4ExpQSAAttention
+    indexer = provider.QSAIndexer
+    implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    cache = SimpleNamespace(cache_dtype="bfloat16")
+    compressed_keys = torch.empty((1, 800, 1, 128), dtype=torch.bfloat16)
+    select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
+    core_select = Mock(side_effect=lambda _self, _q, _md, out: out)
+    core_reader = implementation.forward_qsa
+
+    def initialize(layer, *, vllm_config, **kwargs):
+        assert vllm_config.cache_config is cache
+        layer.indexer = SimpleNamespace(
+            compressed_key_cache=SimpleNamespace(kv_cache=compressed_keys),
+            token_topk=2048, compress_ratio=4,
+        )
+        layer.impl = SimpleNamespace()
+        layer.use_fused_qsa_prepare = True
+
+    monkeypatch.setattr(attention, "__init__", initialize)
+    monkeypatch.setattr(indexer, "_select", core_select)
+    monkeypatch.setattr(implementation, "forward_qsa", core_reader)
+    monkeypatch.setattr(
+        implementation, "do_kv_cache_update", implementation.do_kv_cache_update,
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda _: SimpleNamespace(gcnArchName=f"{arch}:sramecc+:xnack-"),
+    )
+    monkeypatch.setattr(
+        provider, "_load_native_selector", lambda: select if native_available else None,
+    )
+    provider.install()
+    layer = SimpleNamespace()
+    attention.__init__(
+        layer, vllm_config=SimpleNamespace(cache_config=cache), config=None, layer_id=3,
+    )
+    assert layer.use_fused_qsa_prepare
+    assert not hasattr(layer.impl, "_hcu_qsa_reader")
+
+    query = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    out = torch.empty((rows, 2051), dtype=torch.int32)
+    metadata = SimpleNamespace(
+        block_table=torch.zeros((1, 12), dtype=torch.int32),
+        token_to_req=torch.zeros(rows, dtype=torch.int32),
+        logical_positions=torch.arange(rows),
+        seq_lens=torch.tensor([rows], dtype=torch.int32),
+    )
+    assert indexer._select(layer.indexer, query, metadata, out) is out
+    if use_vendor:
+        select.assert_called_once_with(
+            query, compressed_keys, metadata.block_table, metadata.token_to_req,
+            metadata.logical_positions, metadata.seq_lens, 2048, 4, out=out,
+        )
+        core_select.assert_not_called()
+        noncontiguous = torch.empty((2051, rows), dtype=torch.int32).T
+        assert indexer._select(layer.indexer, query, metadata, noncontiguous) is noncontiguous
+        core_select.assert_called_once_with(layer.indexer, query, metadata, noncontiguous)
+        assert select.call_count == 1
+    else:
+        core_select.assert_called_once_with(layer.indexer, query, metadata, out)
+        select.assert_not_called()
+
+
+def test_qwen4_bf16_native_selector_ignores_flash_attention_stubs(monkeypatch):
+    from importlib.machinery import ModuleSpec
+    import sys
+
+    from hcu_adapter._base import LibStubFinder
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    finder = LibStubFinder("flash_attn")
+    for name in ("flash_attn", "flash_attn.flash_attn_interface"):
+        spec = ModuleSpec(name, finder, is_package=True)
+        monkeypatch.setitem(sys.modules, name, finder.create_module(spec))
+
+    provider._load_native_selector.cache_clear()
+    try:
+        assert provider._load_native_selector() is None
+    finally:
+        provider._load_native_selector.cache_clear()
