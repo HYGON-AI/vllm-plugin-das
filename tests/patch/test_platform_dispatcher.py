@@ -82,6 +82,7 @@ def test_platform_core_inventory_is_explicit_and_ordered():
             "platform.core_fix.nixl.package_name",
             "vllm.distributed.nixl_utils",
         ),
+        ("platform.core_fix.numa.uni_cpu_binding", "vllm.utils.numa_utils"),
         ("platform.core_fix.hcu_config.engine_args", "vllm.engine.arg_utils"),
         (
             "platform.core_fix.hcu_config.compilation_cudagraph",
