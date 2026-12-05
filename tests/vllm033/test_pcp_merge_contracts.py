@@ -172,7 +172,9 @@ def test_prefill_runtime_repeated_install_keeps_the_same_descriptors(
     runtime.install()
     assert all(inspect.getattr_static(*target) is method for target, method in installed.items())
     assert all(inspect.getattr_static(*target) is originals[target] for target in disabled)
-    # Check the other feature can be installed after the first is already in place.
+    if not disabled:
+        return
+    # Check that enabling the other feature preserves the installed methods.
     monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
     monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
     runtime.install()

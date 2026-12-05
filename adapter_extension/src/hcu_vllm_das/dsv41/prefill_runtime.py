@@ -154,30 +154,6 @@ def _use_staged_token_ids(add_requests):
     )
 
 
-def _stage_uva_writes(staged):
-    stage_write = _rewrite_method(
-        staged.stage_write,
-        ("    if not x:\n", _TYPED_STAGE_GUARD),
-        ("    self._staged_write_contents.extend(x)\n", _TYPED_STAGE_EXTEND),
-    )
-    apply_write = _rewrite_method(
-        staged.apply_write,
-        (_UVA_WRITE_CONTENTS, _TYPED_UVA_WRITE_CONTENTS),
-    )
-    clear_staged_writes = _rewrite_method(
-        staged.clear_staged_writes,
-        (
-            "    self._staged_write_contents.clear()\n",
-            "    del self._staged_write_contents[:]\n",
-        ),
-    )
-    return (
-        (staged, "stage_write", stage_write),
-        (staged, "apply_write", apply_write),
-        (staged, "clear_staged_writes", clear_staged_writes),
-    )
-
-
 _TYPED_STAGE_GUARD = """\
     from array import array
 
@@ -213,6 +189,21 @@ _TYPED_UVA_WRITE_CONTENTS = """\
         write_contents = self.write_contents.copy_to_uva(contents)
         del contents
 """
+
+
+_UVA_STAGE_EDITS = {
+    "stage_write": (
+        ("    if not x:\n", _TYPED_STAGE_GUARD),
+        ("    self._staged_write_contents.extend(x)\n", _TYPED_STAGE_EXTEND),
+    ),
+    "apply_write": ((_UVA_WRITE_CONTENTS, _TYPED_UVA_WRITE_CONTENTS),),
+    "clear_staged_writes": (
+        (
+            "    self._staged_write_contents.clear()\n",
+            "    del self._staged_write_contents[:]\n",
+        ),
+    ),
+}
 
 
 _installed_methods = {}
@@ -252,14 +243,13 @@ def install():
         targets = (
             (NewRequestData, "from_request"),
             (GPUModelRunner, "add_requests"),
-            (StagedWriteTensor, "stage_write"),
-            (StagedWriteTensor, "apply_write"),
-            (StagedWriteTensor, "clear_staged_writes"),
-        )
+        ) + tuple((StagedWriteTensor, name) for name in _UVA_STAGE_EDITS)
         if _needs_install(targets):
             from_request = _wrap_new_request_token_ids(NewRequestData.from_request.__func__)
             add_requests = _use_staged_token_ids(GPUModelRunner.add_requests)
-            patches.extend(_stage_uva_writes(StagedWriteTensor))
+            for name, edits in _UVA_STAGE_EDITS.items():
+                method = _rewrite_method(getattr(StagedWriteTensor, name), *edits)
+                patches.append((StagedWriteTensor, name, method))
             patches.append((NewRequestData, "from_request", from_request))
             patches.append((GPUModelRunner, "add_requests", add_requests))
     for owner, name, method in patches:
