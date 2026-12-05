@@ -11,18 +11,12 @@ kernel numerics. No implementation is copied into the test.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 
 pytestmark = pytest.mark.hcu
 
 SUPPORTED_LIVE_ARCHITECTURES = frozenset({"gfx936", "gfx938"})
-
-
-def _live_requested() -> bool:
-    return os.environ.get("HCU_VLLM033_GEMMA_RMSNORM_LIVE") == "1"
 
 
 def _reference(value, weight, epsilon: float):
@@ -92,13 +86,6 @@ def test_master_switch_off_disables_gemma_kernel(
         torch.testing.assert_close(layer(value), layer.forward_native(value))
 
 
-@pytest.mark.skipif(
-    not _live_requested(),
-    reason=(
-        "set HCU_VLLM033_GEMMA_RMSNORM_LIVE=1 for installed-wheel HCU "
-        "GemmaRMSNorm validation"
-    ),
-)
 def test_installed_lightop_gemma_rms_norm_matches_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -106,7 +93,7 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
 
     from vllm.platforms import current_platform
 
-    _, set_config, GemmaRMSNorm, HcuGemmaRMSNorm = _loaded_layers()
+    VllmConfig, set_config, GemmaRMSNorm, HcuGemmaRMSNorm = _loaded_layers()
 
     assert current_platform.__class__.__module__ == "hcu_adapter.bridges.vllm"
     assert current_platform.__class__.__name__ == "HcuPlatform"
@@ -149,4 +136,7 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
                 x_out.float(), fused_expected, rtol=4e-2, atol=4e-2
             )
             torch.testing.assert_close(res_out.float(), sum_expected, rtol=4e-2, atol=4e-2)
-            assert x_out.data_ptr() == x_in.data_ptr()
+            assert x_out.data_ptr() != x_in.data_ptr()
+            assert res_out.data_ptr() != res_in.data_ptr()
+            torch.testing.assert_close(x_in, value)
+            torch.testing.assert_close(res_in, residual)

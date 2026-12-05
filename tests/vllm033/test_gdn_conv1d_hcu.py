@@ -11,18 +11,12 @@ only independent reference that agrees with a plain PyTorch derivation.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 
 pytestmark = pytest.mark.hcu
 
 SUPPORTED_LIVE_ARCHITECTURES = frozenset({"gfx936", "gfx938"})
-
-
-def _live_requested() -> bool:
-    return os.environ.get("HCU_VLLM033_CONV1D_LIVE") == "1"
 
 
 def _provider_and_module(monkeypatch: pytest.MonkeyPatch, enabled: bool):
@@ -38,6 +32,10 @@ def _provider_and_module(monkeypatch: pytest.MonkeyPatch, enabled: bool):
 
     # Extension activation may already have installed it; reset so the switch
     # under test actually decides.
+    original = gdn.causal_conv1d_fn
+    while hasattr(original, "__wrapped__"):
+        original = original.__wrapped__
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", original)
     monkeypatch.setattr(provider, "_installed", None)
     return provider, gdn
 
@@ -81,13 +79,6 @@ def test_seq_lens_derivation_matches_core_metadata_free_path() -> None:
     assert _seq_lens_cpu(query_start_loc).tolist() == [7, 8, 7]
 
 
-@pytest.mark.skipif(
-    not _live_requested(),
-    reason=(
-        "set HCU_VLLM033_CONV1D_LIVE=1 for installed-wheel HCU causal conv1d "
-        "validation"
-    ),
-)
 def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -144,3 +135,32 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
         torch.testing.assert_close(
             got.float(), expected.float(), rtol=4e-2, atol=4e-2
         )
+
+
+@pytest.mark.parametrize("reason", ("disabled", "dtype", "layout", "activation"))
+def test_unclaimed_call_preserves_all_official_arguments(monkeypatch, reason):
+    import torch
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = []
+    sentinel = object()
+
+    def official(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    assert provider.install()
+    if reason == "disabled":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
+    x = torch.zeros((2, 4), dtype=torch.float64 if reason == "dtype" else torch.float32)
+    if reason == "layout":
+        x = x.unsqueeze(0)
+    activation = "relu" if reason == "activation" else "silu"
+    metadata = object()
+    args = (x, object(), object(), object(), object())
+    kwargs = dict(cache_indices=object(), has_initial_state=object(),
+                  activation=activation, pad_slot_id=-7, null_block_id=-9,
+                  metadata=metadata, validate_data=True)
+    assert gdn.causal_conv1d_fn(*args, **kwargs) is sentinel
+    assert calls == [(args, kwargs)]

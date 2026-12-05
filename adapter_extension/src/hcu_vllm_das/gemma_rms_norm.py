@@ -151,6 +151,9 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
                 self.variance_epsilon,
                 self.training,
             )
+        # Core Gemma norm is functional: EAGLE may retain an alias of either
+        # input (including the layer-zero embedding). Own both output buffers.
+        x, residual = x.clone(), residual.clone()
         torch.ops.vllm.hcu_gemma_fused_add_rms_norm_lightop(
             x,
             residual,

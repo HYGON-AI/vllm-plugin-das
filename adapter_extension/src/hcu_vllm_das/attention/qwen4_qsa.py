@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+"""HCU FlashAttention provider for the v0.33 AMD Qwen4Exp E5M2 QSA path."""
+
+from copy import copy
+from functools import lru_cache, wraps
+from importlib import import_module
+import logging
+
+import torch
+from vllm.models.qwen4_exp.amd import model as core_model
+from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+
+from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+
+# Core's QSA imports its model module. Start with the model, as Core's
+# registry does, so both modules finish defining their classes.
+qsa = import_module(core_model.Qwen4ExpQSAAttention.__module__)
+_E5M2 = "fp8_e5m2"
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _load_vendor_qsa():
+    from flash_attn import (
+        qsa_paged_select_tokens_func,
+        sparse_gqa_paged_attn_fp8_func,
+    )
+    from flash_attn.flash_attn_interface import flash_attn_cuda
+
+    if not (
+        callable(getattr(flash_attn_cuda, "qsa_paged_select_tokens", None))
+        and callable(
+            getattr(flash_attn_cuda, "sparse_gqa_paged_attention_fp8", None)
+        )
+    ):
+        raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
+    logger.info("Qwen4Exp QSA selected FlashAttention E5M2 and fused token selection")
+    return qsa_paged_select_tokens_func, sparse_gqa_paged_attn_fp8_func
+
+
+class HcuE5M2QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
+    supported_kv_cache_dtypes = [_E5M2]
+
+    @staticmethod
+    def get_name():
+        return "QWEN4_EXP_QSA_HCU_FLASH_ATTN"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype):
+        return kv_cache_dtype in (None, _E5M2)
+
+    @classmethod
+    def supports_combination(
+        cls, head_size, dtype, kv_cache_dtype, block_size, use_mla, has_sink,
+        use_sparse, use_mm_prefix, device_capability,
+    ):
+        if has_sink or use_mla or use_mm_prefix:
+            return "HCU QSA E5M2 uses sparse GQA without sinks or MM prefix attention"
+        return None
+
+
+def _cache_views(kv_cache, head_size):
+    return kv_cache.transpose(1, 2).split(head_size, dim=-1)
+
+
+def install():
+    attention = qsa.Qwen4ExpQSAAttention
+    impl = qsa.Qwen4ExpQSAFlashAttentionImpl
+    if getattr(attention.__init__, "_hcu_vendor_qsa", False):
+        return
+
+    init_attention = attention.__init__
+    select_tokens = QSAIndexer._select
+    update_cache = impl.do_kv_cache_update
+    run_attention = impl.forward_qsa
+
+    @wraps(init_attention)
+    def initialize(self, *, vllm_config, config, layer_id, quant_config=None,
+                   reduce_results=True, prefix=""):
+        cache = vllm_config.cache_config
+        use_e5m2 = cache is not None and cache.cache_dtype == _E5M2
+        if use_e5m2:
+            device = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if device.gcnArchName.split(":")[0] != "gfx936":
+                raise NotImplementedError("HCU QSA E5M2 is validated on gfx936")
+            select, read = _load_vendor_qsa()
+            # Give the released constructor its accepted BF16 view. Its side
+            # caches keep the Core layout, and the shared config stays E5M2.
+            vllm_config = copy(vllm_config)
+            vllm_config.cache_config = copy(cache)
+            vllm_config.cache_config.cache_dtype = "auto"
+        init_attention(
+            self, vllm_config=vllm_config, config=config, layer_id=layer_id,
+            quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
+        )
+        if use_e5m2:
+            # The indexer specifies BF16 independently. Read the final block
+            # size from the shared config after Core aligns the hybrid caches.
+            self.indexer.raw_key_cache.cache_config = cache
+            self.indexer.compressed_key_cache.cache_config = cache
+            self.kv_cache_dtype = _E5M2
+            self.kv_cache_torch_dtype = torch.uint8
+            self.attn_backend = HcuE5M2QSAFlashAttentionBackend
+            self.impl.kv_cache_dtype = _E5M2
+            self.impl._hcu_qsa_reader = read
+            self.indexer._hcu_qsa_selector = select
+            # The fused Core preparation stores BF16 rows directly.
+            self.use_fused_qsa_prepare = False
+
+    @wraps(select_tokens)
+    def select(self, query, metadata, out):
+        vendor = getattr(self, "_hcu_qsa_selector", None)
+        if vendor is None:
+            return select_tokens(self, query, metadata, out)
+        return vendor(
+            query, self.compressed_key_cache.kv_cache, metadata.block_table,
+            metadata.token_to_req, metadata.logical_positions, metadata.seq_lens,
+            self.token_topk, self.compress_ratio, out=out,
+        )
+
+    @wraps(update_cache)
+    def update(self, layer, key, value, kv_cache, slot_mapping):
+        if getattr(self, "_hcu_qsa_reader", None) is None:
+            return update_cache(self, layer, key, value, kv_cache, slot_mapping)
+        if slot_mapping.numel():
+            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            reshape_and_cache_e5m2(
+                key, value, key_cache, value_cache, slot_mapping,
+                layer._k_scale, layer._v_scale,
+            )
+
+    @wraps(run_attention)
+    def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
+               token_to_req, output_scale=None, output_block_scale=None):
+        vendor = getattr(self, "_hcu_qsa_reader", None)
+        if vendor is None:
+            return run_attention(
+                self, layer, query, key, value, kv_cache, attn_metadata, output,
+                token_to_req, output_scale, output_block_scale,
+            )
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError("HCU QSA does not support fused output quantization")
+        if self.alibi_slopes is not None or self.sinks is not None:
+            raise NotImplementedError("HCU QSA does not support ALiBi or sinks")
+        if self.sliding_window != (-1, -1):
+            raise NotImplementedError("HCU QSA does not support sliding-window attention")
+        n = attn_metadata.num_actual_tokens
+        output.zero_()
+        if n:
+            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            vendor(
+                query[:n], key_cache, value_cache, layer.topk_indices_buffer[:n],
+                attn_metadata.block_table, token_to_req[:n], out=output[:n],
+                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                kv_cache_dtype=_E5M2,
+            )
+        return output
+
+    initialize._hcu_vendor_qsa = True
+    attention.__init__ = initialize
+    QSAIndexer._select = select
+    impl.do_kv_cache_update = update
+    impl.forward_qsa = attend

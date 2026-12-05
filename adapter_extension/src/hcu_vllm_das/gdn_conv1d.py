@@ -94,7 +94,6 @@ def install() -> bool:
         metadata=None,
         validate_data=False,
     ):
-        del null_block_id, validate_data
         if not _claims(x, activation):
             return official(
                 x,

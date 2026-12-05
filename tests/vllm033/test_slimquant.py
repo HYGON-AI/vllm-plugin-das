@@ -676,3 +676,51 @@ def test_packed_aiter_ep_maps_off_rank_routes_before_padding():
     mapped = map_packed_ep_expert_ids(ids, experts)
     assert mapped.dtype == torch.int32
     assert mapped.tolist() == [[-1, 1], [0, -1], [-1, 1]]
+
+
+@pytest.mark.parametrize(
+    ("use_ep", "backend", "supported"),
+    [
+        (True, "allgather_reducescatter", True),
+        (False, "allgather_reducescatter", False),
+        (True, "passthrough", False),
+    ],
+)
+def test_packed_aiter_dp_requires_core_expert_dispatch(use_ep, backend, supported):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+    ep_size = 4 if use_ep else 1
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=4,
+        ep_size=ep_size,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=use_ep,
+        all2all_backend=backend,
+        enable_eplb=False,
+    )
+    moe = SimpleNamespace(
+        moe_parallel_config=parallel,
+        num_local_experts=512 // ep_size,
+        num_experts=512,
+        experts_per_token=10,
+        activation="silu",
+        is_act_and_mul=True,
+        moe_backend="aiter",
+    )
+
+    if supported:
+        method = SlimQuantPackedAiterExperts(moe)
+        assert not method.supports_internal_mk
+    else:
+        with pytest.raises(ValueError, match="Packed SlimQuant requires"):
+            SlimQuantPackedAiterExperts(moe)

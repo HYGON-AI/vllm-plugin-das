@@ -1,0 +1,97 @@
+# vLLM 0.33 HCU serving profiles
+
+Use the linked server command with the referenced Core, Adapter, Plugin and
+DTK packages. After an upgrade, verify the selected backend and actual native
+kernel, replay both Graph modes and exercise generation. Record model accuracy,
+draft acceptance and latency with the measured hardware and request mix.
+
+## GLM-5.2 Channel INT4 W4A8
+
+Use TP8 with `--attention-backend FLASHMLA_SPARSE --moe-backend aiter
+--kv-cache-dtype fp8_ds_mla` and the validated 8192-token model and batch limits,
+64 sequences and `--gpu-memory-utilization 0.94`. Adapter owns the CLI-aware
+GLM DSA route and sparse packed KV admission. Plugin registers SlimQuant from
+the checkpoint and prepares AITER `moe_c` weights while they are still packed,
+using the compatible AITER W4A8 provider. The launch uses automatic capability
+and checkpoint discovery. [Server command](https://github.com/HYGON-AI/adapter-das/pull/268#server-command) · [Plugin #578](https://github.com/HYGON-AI/vllm-plugin-das/pull/578) · [AITER #35](https://github.com/HYGON-AI/aiter-das/pull/35)
+
+The validated sparse layout is `fp8_ds_mla`. Adapter rejects explicit E5M2 for
+this layout before normalization. The gfx936 TP8 validation completed both
+Graph captures and scored 64/64 on HumanEval at concurrency 64. The gfx938
+coverage is portable configuration and admission using the same server flags.
+[Architecture and validation evidence](https://github.com/HYGON-AI/adapter-das/pull/268#validation)
+
+## GLM-4.7 Channel INT8 W8A8, 128K context
+
+On gfx936 TP8 use `--attention-backend FLASH_ATTN --moe-backend aiter
+--kv-cache-dtype fp8_e5m2`, prefix caching, MTP3 and `--max-model-len 131072`.
+The tested server uses `--safetensors-load-strategy eager` for weight reads and
+`FULL_AND_PIECEWISE` inference. [Server command](https://github.com/HYGON-AI/vllm-plugin-das/pull/584#server-command)
+
+DTK FlashAttention 2.8.4 has a 16,384-token total gather workspace during
+Graph capture. For captured E5M2 calls with `max_seqlen_q > 1`, compute the
+gather capacity as `block_table.numel() * kernel_block_size`, including repeated
+prefix pages across requests. The Plugin uses Core paged Triton attention when
+this bound exceeds the workspace, with the existing E5M2 K/V and per-tensor
+descales. Verify changed-query and changed-length replay and generation near
+the configured limit. On gfx936, a TP8-shaped layer replayed a 131,072-token
+cache and changed Q with a 65,537-token cache within 0.0005 maximum absolute
+error versus FP32. The full model generated 24 tokens from a 131,000-token input
+and scored 63/64 on HumanEval at concurrency 64. [Plugin #584](https://github.com/HYGON-AI/vllm-plugin-das/pull/584)
+
+## DeepSeek-R1 W4A8 TP8 + EP8
+
+The gfx936 DP1 profile uses `--tensor-parallel-size 8 --enable-expert-parallel`,
+`--distributed-executor-backend mp`, `--all2all-backend allgather_reducescatter`,
+and `--attention-backend FLASHMLA --moe-backend aiter --kv-cache-dtype fp8_e5m2`.
+Keep `--block-size 64`, prefix caching, MTP3 with `use_local_argmax_reduction`
+set to `false`, and `--no-async-scheduling` for the measured run.
+[Server command](https://github.com/HYGON-AI/vllm-plugin-das/pull/580#server-command)
+
+Use resident packed expert weights, DP1 and rank-local EP. Plugin tracks
+local checkpoint slots, passes global expert IDs to Core's loader, and maps
+and masks routes before the AITER INT4 `moe_c` call. Core performs the expert
+output reduction. Preserve the plain TP path as a separate admission case.
+The evidence covers partitioned operator numerics, changed-route Graph replay
+and four successful eight-card chat requests with 204/351 MTP drafts accepted.
+[Plugin #580](https://github.com/HYGON-AI/vllm-plugin-das/pull/580) · [Adapter E5M2 #273](https://github.com/HYGON-AI/adapter-das/pull/273)
+
+## HY4 Flash W4A8, text 64K FP8 KV with HiSparse and DFly5
+
+The paired gfx936 TP4 profile uses `FLASHMLA_SPARSE`, `fp8_ds_mla`, AITER,
+DFly5 and `FULL_AND_PIECEWISE`. Use `--attention-config` with a `hisparse_config`
+object and `--kv-transfer-config` with `HCUHiSparseConnector`. The reference 64K
+command uses `--max-model-len 65792`, 4 sequences, an 8256-token scheduling and
+batch budget, and prefix caching disabled. The later combined trial is a
+separate 16-sequence profile. [64K server command](https://github.com/HYGON-AI/vllm-plugin-das/pull/549#server-command) · [Combined server and client](https://github.com/HYGON-AI/vllm-plugin-das/pull/554#48887-server-and-client-reproduction)
+
+With the CLI activation change, use the parsed flags as the source of HiSparse
+selection. Leave `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES`, `HCU_VLLM_HY4_HISPARSE`,
+`VLLM_USE_V2_MODEL_RUNNER` and `VLLM_WORKER_MULTIPROC_METHOD` unset for automatic
+V2 and spawn selection. An explicit `VLLM_USE_V2_MODEL_RUNNER=0` rejects HiSparse.
+The combined-profile smoke verified this startup separately from the long-context
+and accuracy runs. [Plugin #554](https://github.com/HYGON-AI/vllm-plugin-das/pull/554#48887-server-and-client-reproduction)
+
+Verify the actual resident/hot slot mapping, nonzero host-to-device bytes,
+retrieval at several offsets, and DFly draft/acceptance counters. Measure
+throughput and latency against a matched device-only baseline. The #549 run
+reported 65,536 input tokens, 256 output tokens, 161/164 HumanEval at concurrency
+64 after correcting reasoning-parser publication, and lower throughput than
+the device-only control under its memory budget. [Qualification results](https://github.com/HYGON-AI/vllm-plugin-das/pull/549#validation-on-02-gfx936-tp4)
+
+## HY4 Flash W4A8, single-image DFly5
+
+Use the gfx936 TP4 device-resident profile with `--limit-mm-per-prompt
+'{"image":1,"video":0}'`, `--enable-prefix-caching`, DFly5 and native V2
+`FULL_AND_PIECEWISE`. Enable the vision path by omitting `--language-model-only`.
+The profile has HiSparse, video, and encoder Graph disabled. At 64 sequences,
+DFly5 verification needs a FULL bucket of 384 tokens, six per request. Preserve
+the published capture sizes and test repeat-image hits, a different image with
+the same text, and actual FULL and PIECEWISE replay.
+[Server command](https://github.com/HYGON-AI/vllm-plugin-das/pull/560#server)
+
+The GPU trial used a broader admission patch with the same execution path.
+It scored 7/8 on the MathVista testmini pilot at concurrency 8 and 162/164 on
+text HumanEval at concurrency 64. The submitted narrower guard passed Core CLI
+and portable checks. Track image accuracy and DFly acceptance with each workload.
+[Plugin #560 validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/560#validation)

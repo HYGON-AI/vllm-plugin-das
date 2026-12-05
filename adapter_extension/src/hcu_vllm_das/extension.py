@@ -22,11 +22,12 @@ from .environment import (
 from .version import TARGET_VLLM_RELEASE
 
 
-_CAPABILITIES = frozenset({"lightop-rms-norm"})
+_CAPABILITIES = frozenset({"lightop-rms-norm", "qwen3vl-tie-word-embeddings"})
 _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
 _provider_health = None
+_gemma_validated_provider = None
 
 
 class DasExtensionError(RuntimeError):
@@ -92,10 +93,16 @@ def _require_rms_call_arity(function, name, arguments):
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    signatures = [
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ]
+    if gemma_rms_norm_enabled():
+        signatures.extend([
+            ("gemma_rmsnorm", (object(), object(), 1e-6, object())),
+            ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
+        ])
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -115,9 +122,14 @@ def get_lightop_norm():
     """Resolve and validate the vendor only when its capability is requested."""
     from .rms_provider import get_provider, check_provider_health
 
-    global _provider_health
+    global _provider_health, _gemma_validated_provider
     _provider_health = check_provider_health
-    return get_provider(_import_module, _validate_lightop_norm)
+    provider = get_provider(_import_module, _validate_lightop_norm)
+    # Recheck optional APIs if Gemma was enabled after provider admission.
+    if gemma_rms_norm_enabled() and provider is not _gemma_validated_provider:
+        _validate_lightop_norm(provider)
+        _gemma_validated_provider = provider
+    return provider
 
 
 def check_health() -> None:
@@ -125,6 +137,7 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
@@ -135,6 +148,7 @@ def activate_extension(context: ExtensionContext) -> None:
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
+            or gemma_rms_norm_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
@@ -169,6 +183,7 @@ def activate_extension(context: ExtensionContext) -> None:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
             _import_module("hcu_vllm_das.gemma_rms_norm")
+            _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
                 raise

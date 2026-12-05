@@ -211,11 +211,12 @@ class PrefillPages:
     complete_prompts: bool = False
     local_swa_write: tuple[str, object] | None = None
     swa_history_by_prefix: dict = field(default_factory=dict)
-    replay_reads_history: bool = False
+    swa_replay_history_by_prefix: dict = field(default_factory=dict)
     has_cached_prefix: bool = False
     mirrored_cut: tuple[str, object] | None = None
     transport_only: bool = False
     first_swa_replay: FirstSwaReplay | None = None
+    prepared_kv_source: object | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:
@@ -233,20 +234,20 @@ class PrefillPages:
         replay = None if layers is None else layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
             if self.complete_prompts and self.mirrored_first_replay(prefix, metadata):
-                return True
-            # Later replay layers can mirror a continued chunk once the replay
-            # floor restricts every request to KV written in this forward.
-            return ((self.complete_prompts or self.transport_only)
-                    and not self.replay_reads_history and prefix != layers.first_swa_prefix
-                    and prefix in self.swa_replay_by_prefix)
-        # The full forward gathers all new rows, including in continued
-        # chunks. The owner still supplies the historical window pages.
-        return self.complete_prompts or self.transport_only
+                return prefix in self.swa_history_by_prefix
+            # Each later layer gathers the kept rows. Short or untrimmed
+            # requests can still read the history that precedes this chunk.
+            return (prefix != layers.first_swa_prefix
+                    and prefix in self.swa_replay_by_prefix
+                    and prefix in self.swa_replay_history_by_prefix)
+        # A recorded None means the plan proved there are no historical pages.
+        # A missing plan must use the normal broadcast.
+        return prefix in self.swa_history_by_prefix
 
     def local_write_history(self, prefix, metadata):
         replay = None if self.replay_layers is None else self.replay_layers.replay_batch
         if replay is not None and metadata is replay.forward_context.attn_metadata:
-            return None
+            return self.swa_replay_history_by_prefix.get(prefix)
         return self.swa_history_by_prefix.get(prefix)
 
     def take_local_swa(self, prefix, metadata):
@@ -264,17 +265,26 @@ class PrefillPages:
         slot = self.receive_slot_by_prefix.get(prefix)
         return slot is not None and self.received.get(slot) == prefix
 
+    def _invalidate_prepared_kv(self, slot):
+        source = self.prepared_kv_source
+        if source is not None and self.receive_slot_by_prefix.get(source.prefix) == slot:
+            # The storage address can be reused by a newer transfer.
+            self.prepared_kv_source = None
+
     def finish_transfer(self, prefix):
         slot = self.receive_slot_by_prefix.get(prefix)
         if slot is not None:
             # All ranks use the same logical slot keys. An owner may keep
             # its own page, but it must match the peers' collective decision.
+            self._invalidate_prepared_kv(slot)
             self.received[slot] = prefix
 
     def source_written(self, prefix):
         slot = self.receive_slot_by_prefix.get(prefix)
-        if slot is not None and self.received.get(slot) == prefix:
-            del self.received[slot]
+        if slot is not None:
+            self._invalidate_prepared_kv(slot)
+            if self.received.get(slot) == prefix:
+                del self.received[slot]
 
 
 _active = ContextVar('hcu_layer_split_prefill_pages', default=None)

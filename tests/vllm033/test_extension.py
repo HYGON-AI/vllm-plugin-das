@@ -1,19 +1,17 @@
 from __future__ import annotations
 
-from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
-
-from concurrent.futures import ThreadPoolExecutor
 import inspect
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
+from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
 
 PLUGIN_SOURCE_ROOT = (
     Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
@@ -32,9 +30,11 @@ def context(version: str | None = "0.33.0") -> ExtensionContext:
 def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(extension, "_activated", False)
     monkeypatch.setattr(extension, "_provider_health", None)
+    monkeypatch.setattr(extension, "_gemma_validated_provider", None)
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
     from hcu_vllm_das import rms_provider
     ProcessLocalLifecycle = _adapter_module('runtime_lifecycle').ProcessLocalLifecycle
     monkeypatch.setattr(rms_provider, "_lifecycle", ProcessLocalLifecycle(
@@ -104,13 +104,15 @@ def successful_importer(calls: list[str]):
         "lightop.norm": SimpleNamespace(
             fused_add_rms_norm=lambda x, residual, weight, eps: (x, residual),
             rms_norm=lambda x, weight, eps, out: out,
+            gemma_rmsnorm=lambda x, weight, eps, out: out,
+            gemma_fused_add_rmsnorm=lambda x, residual, weight, eps: None,
         ),
         "vllm.model_executor.layers.layernorm": SimpleNamespace(RMSNorm=RMSNorm),
         "vllm.utils.torch_utils": SimpleNamespace(
             direct_register_custom_op=lambda **kwargs: None
         ),
         "vllm.envs": SimpleNamespace(
-            environment_variables={}, compile_factors=lambda: {}
+            environment_variables={}, compile_factors=dict
         ),
         "aiter.moe": SimpleNamespace(
             MoeQuantType=MoeQuantType,
@@ -118,6 +120,11 @@ def successful_importer(calls: list[str]):
             aiter_moe=aiter_moe,
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.gemma_rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda: True),
+        "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
+            install=lambda: True, check_health=lambda: None,
+        ),
         "hcu_vllm_das.moe.int8_oracle": Int8Oracle,
     }
 
@@ -137,7 +144,7 @@ def test_factory_declares_the_adapter_api_and_migrated_capabilities() -> None:
     assert spec.api_version == 1
     assert spec.priority == 100
     assert spec.capabilities == frozenset(
-        {"lightop-rms-norm"}
+        {"lightop-rms-norm", "qwen3vl-tie-word-embeddings"}
     )
     assert spec.activate is extension.activate_extension
 
@@ -247,6 +254,9 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.gemma_rms_norm",
+        "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
 
 
@@ -462,20 +472,24 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls == [
+    assert calls[:8] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.gemma_rms_norm",
+        "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
+    assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
     "rms_norm(arg0: torch.Tensor, arg1: torch.Tensor, arg2: typing.SupportsFloat, arg3: torch.Tensor) -> torch.Tensor",
-    "rms_norm(*args, **kwargs)\nOverloaded function.\n\n"
+    ("rms_norm(*args, **kwargs)\nOverloaded function.\n\n"
     "1. rms_norm(a, b, epsilon, out, required_extra)\n"
-    "2. rms_norm(a, b, epsilon, out, optional_extra=False)",
+    "2. rms_norm(a, b, epsilon, out, optional_extra=False)"),
 ))
 def test_uninspectable_native_rms_uses_documented_call_abi_before_publication(
     monkeypatch: pytest.MonkeyPatch, documentation: str,
@@ -701,7 +715,11 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.activate_extension(context())
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
-                     "vllm.envs", "hcu_vllm_das.rms_norm"]
+                     "vllm.envs", "hcu_vllm_das.rms_norm",
+                     "hcu_vllm_das.gemma_rms_norm",
+                     "hcu_vllm_das.qwen3_vl_tie_embeddings",
+                     "hcu_vllm_das.gdn_conv1d",
+                     "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
 
@@ -853,6 +871,7 @@ def test_published_required_entry_point_preflights_provider_when_switches_are_of
     monkeypatch, after_disabled_activation, unavailable,
 ):
     from importlib.metadata import EntryPoint
+
     from hcu_adapter.extensions import RequiredExtensionError, activate_extensions
 
     project = PLUGIN_SOURCE_ROOT.parent / "pyproject.toml"
@@ -884,3 +903,69 @@ def test_published_required_entry_point_preflights_provider_when_switches_are_of
     with pytest.raises(RequiredExtensionError, match=points[0].name):
         activate_extensions(required, entry_points=points)
     assert calls.count("lightop.norm") == 1
+
+
+def test_tie_guard_install_failure_does_not_publish_extension(monkeypatch):
+    base = successful_importer([])
+
+    def fail():
+        raise RuntimeError("missing Qwen3-VL constructor")
+
+    def importer(name):
+        if name == "hcu_vllm_das.qwen3_vl_tie_embeddings":
+            return SimpleNamespace(install=fail)
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    with pytest.raises(extension.DasExtensionError, match="missing Qwen3-VL"):
+        extension.activate_extension(context())
+    assert extension._activated is False
+
+
+def test_extension_health_checks_tie_guard_after_activation(monkeypatch):
+    base = successful_importer([])
+    guard = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.qwen3_vl_tie_embeddings":
+            return guard
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    def fail():
+        raise RuntimeError("Qwen3-VL constructor replaced")
+
+    guard.check_health = fail
+    with pytest.raises(RuntimeError, match="constructor replaced"):
+        extension.check_health()
+
+
+@pytest.mark.parametrize("symbol", ("gemma_rmsnorm", "gemma_fused_add_rmsnorm"))
+@pytest.mark.parametrize("cached", (False, True))
+def test_gemma_only_preflights_vendor_before_registration(monkeypatch, symbol, cached):
+    calls = []
+    base = successful_importer(calls)
+    vendor = base("lightop.norm")
+    monkeypatch.setattr(extension, "_import_module", base)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
+    if cached:
+        extension.get_lightop_norm()
+    setattr(vendor, symbol, None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    calls.clear()
+    with pytest.raises(extension.DasExtensionError, match=symbol):
+        extension.activate_extension(context())
+    assert not extension._activated
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls
+
+
+def test_gemma_only_accepts_valid_provider(monkeypatch):
+    calls = []
+    monkeypatch.setattr(extension, "_import_module", successful_importer(calls))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    extension.activate_extension(context())
+    assert calls[0] == "lightop.norm"
+    assert extension._activated
