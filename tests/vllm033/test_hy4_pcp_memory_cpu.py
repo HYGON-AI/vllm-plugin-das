@@ -169,7 +169,11 @@ def test_real_speculator_constructor_sizes_private_token_capacity(
     config = NS(
         attention_config=NS(hisparse_config=None),
         cache_config=NS(cache_dtype="auto"),
-        speculative_config=NS(kv_cache_dtype=None, num_speculative_tokens=6),
+        speculative_config=NS(
+            kv_cache_dtype=None,
+            num_speculative_tokens=6,
+            enable_adaptive_verification=False,
+        ),
         model_config=NS(
             enforce_eager=True,
             hf_config=NS(

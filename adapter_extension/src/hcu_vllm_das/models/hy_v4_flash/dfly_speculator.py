@@ -158,6 +158,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             raise ValueError("DFly requires BF16 or fp8_ds_mla MLA KV cache")
         spec = vllm_config.speculative_config
         assert spec is not None
+        if spec.enable_adaptive_verification and (
+            hisparse or vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError("Adaptive DFly requires GPU-resident KV")
         draft_cache_dtype = spec.kv_cache_dtype or cache_dtype
         target_dtype = "bfloat16" if cache_dtype == "auto" else cache_dtype
         draft_dtype = "bfloat16" if draft_cache_dtype == "auto" else draft_cache_dtype
@@ -560,11 +564,16 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
 
     def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
-        if self.draft_logits is None:
+        if not self.enable_adaptive_verification and self.draft_logits is None:
             return self.model.greedy_draft_tokens(hidden)
         batch = hidden.shape[0]
         # Draws are keyed by the position before the predicted token.
         pos = self.anchors[:batch] + step
+        if self.enable_adaptive_verification:
+            return self.sample_draft(
+                hidden, pos, self.idx_mapping[:batch], self.temperature,
+                self.seeds, self._step_cols[step], self.draft_logits,
+            )
         return gumbel_sample(
             self.model.compute_logits(hidden),
             self.idx_mapping[:batch],
