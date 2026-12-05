@@ -17,6 +17,7 @@ from flash_attn import (
     varlen_fwd_unified as _varlen_fwd_unified,
 )
 from torch import Tensor
+from vllm.logger import init_logger
 from vllm_hcu.platforms import envs as hcu_envs
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
 from vllm_hcu.v1.attention._flash_attn_compat import (
@@ -24,6 +25,8 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 )
 
 _require_compatible_flash_attn()
+
+logger = init_logger(__name__)
 
 
 def _flash_attn_layout() -> str:
@@ -282,6 +285,22 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                         positional[position] = scalar
                     else:
                         kwargs[parameter] = scalar
+            args = tuple(positional)
+        # 128-token pages skip the 64-page adapters below, so nothing else
+        # strips the layer scales before the vendor paged ABI, which rejects
+        # q/k/v_descale for f16/bf16 caches.
+        if (
+            isinstance(key_cache, torch.Tensor)
+            and key_cache.ndim == 4
+            and key_cache.dtype in (torch.bfloat16, torch.float16)
+        ):
+            positional = list(args)
+            for parameter in ("q_descale", "k_descale", "v_descale"):
+                position = descale_positions.get(parameter)
+                if position is not None and len(positional) > position:
+                    positional[position] = None
+                else:
+                    kwargs[parameter] = None
             args = tuple(positional)
         # vLLM's [block, K/V, token, head, channel] allocation interleaves
         # K/V pages. Its unbound caches are strided even in native NHD/HND
@@ -881,6 +900,43 @@ def get_scheduler_metadata(*args: Any, **kwargs: Any) -> None:  # type: ignore[m
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def _extension_targets(path: str) -> frozenset[str]:
+    """Architectures the extension was compiled for.
+
+    A hcu_ops build for another target loads without complaint and launches no
+    kernel, so the caller has to compare this against the live device.
+    """
+    try:
+        import re
+
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    except OSError:
+        return frozenset()
+    return frozenset(
+        match.decode() for match in re.findall(rb"gfx[0-9a-f]{3,4}", blob)
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _device_arch() -> str:
+    arch = getattr(
+        torch.cuda.get_device_properties(torch.cuda.current_device()),
+        "gcnArchName",
+        "",
+    )
+    return arch.split(":")[0]
+
+
+def _native_writer_supports_device(module: Any) -> bool:
+    path = getattr(module, "__file__", None)
+    device_arch = _device_arch()
+    if path is None or not device_arch:
+        return False
+    return device_arch in _extension_targets(path)
+
+
 def reshape_and_cache_flash(
     key: Tensor,
     value: Tensor,
@@ -902,27 +958,38 @@ def reshape_and_cache_flash(
         if kv_cache_dtype in {"bfloat16", "float16"}
         else kv_cache_dtype
     )
+    # A hcu_ops build compiled for another architecture loads fine and then
+    # launches no kernel at all: the cache keeps whatever it had and every
+    # layer silently attends over stale pages. Fall back to the Triton scatter
+    # when the extension carries no code object for this device.
     if hcu_envs.custom_ops_enabled():
-        try:
-            importlib.import_module("vllm_hcu.hcu_ops")
-        except (ImportError, OSError) as exc:
-            raise RuntimeError(
-                "HCU FlashAttention cache writer requires the vllm_hcu.hcu_ops "
-                "native extension; rebuild or reinstall vllm_hcu so the "
-                "extension matches this source checkout"
-            ) from exc
-        cache_writer = getattr(
-            getattr(torch.ops, "hcu_ops", None),
-            "reshape_and_cache_flash",
-            None,
-        )
-        if not callable(cache_writer):
-            raise RuntimeError(
-                "HCU FlashAttention cache writer requires "
-                "torch.ops.hcu_ops.reshape_and_cache_flash; rebuild or "
-                "reinstall vllm_hcu so the native extension matches this "
-                "source checkout"
+        module = importlib.import_module("vllm_hcu.hcu_ops")
+        if _native_writer_supports_device(module):
+            cache_writer = getattr(
+                getattr(torch.ops, "hcu_ops", None),
+                "reshape_and_cache_flash",
+                None,
             )
+            if not callable(cache_writer):
+                raise RuntimeError(
+                    "HCU FlashAttention cache writer requires "
+                    "torch.ops.hcu_ops.reshape_and_cache_flash; rebuild or "
+                    "reinstall vllm_hcu so the native extension matches this "
+                    "source checkout"
+                )
+        else:
+            logger.warning_once(
+                "vllm_hcu.hcu_ops carries no code object for %s; the KV cache "
+                "will be written by the Triton scatter. Rebuild the extension "
+                "with PYTORCH_ROCM_ARCH=%s to use the native writer.",
+                _device_arch() or "this device",
+                _device_arch() or "<arch>",
+            )
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                triton_reshape_and_cache_flash,
+            )
+
+            cache_writer = triton_reshape_and_cache_flash
     else:
         from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
             triton_reshape_and_cache_flash,
