@@ -53,13 +53,11 @@ class LayerSplitAttentionMixin:
 
     def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
                          attn_metadata, swa_metadata, mxfp8_out=None):
-        from .dsv41.prefill_workspace import try_prepared_prefill
+        from .dsv41.prefill_workspace import layer_split_prefill
 
-        if try_prepared_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
-                                attn_metadata, swa_metadata, mxfp8_out):
-            return
-        return super()._forward_prefill(q, positions, compressed_k_cache, swa_k_cache, output,
-                                        attn_metadata, swa_metadata, mxfp8_out)
+        return layer_split_prefill(self, super()._forward_prefill, q, positions,
+                                   compressed_k_cache, swa_k_cache, output, attn_metadata,
+                                   swa_metadata, mxfp8_out)
 
     def _run_parallel_input_projections(self, hidden_states):
         pages = active_prefill_pages()
