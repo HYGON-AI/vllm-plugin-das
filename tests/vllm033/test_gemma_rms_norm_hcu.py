@@ -141,6 +141,15 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
             torch.testing.assert_close(x_in, value)
             torch.testing.assert_close(res_in, residual)
 
+            # 3-D qk_norm shape (tokens, heads, head_dim) used by Qwen3.5.
+            qk = torch.randn((5, 8, 256), device="cuda", dtype=dtype)
+            qk_expected = _reference(qk, layer.weight.data, layer.variance_epsilon)
+            qk_got = layer(qk)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                qk_got.float(), qk_expected, rtol=4e-2, atol=4e-2
+            )
+
 
 def test_keyword_only_gemma_provider_returns_owned_output(monkeypatch):
     import torch
@@ -158,3 +167,29 @@ def test_keyword_only_gemma_provider_returns_owned_output(monkeypatch):
     assert result.data_ptr() != value.data_ptr()
     torch.testing.assert_close(result, _reference(before, weight, 1e-6))
     torch.testing.assert_close(value, before)
+
+
+@pytest.mark.parametrize("dtype_name", ("bfloat16", "float16"))
+def test_default_enabled_gemma_falls_back_cleanly_on_cpu_tensors(
+    monkeypatch: pytest.MonkeyPatch, dtype_name: str,
+) -> None:
+    import torch
+
+    dtype = getattr(torch, dtype_name)
+    VllmConfig, set_config, GemmaRMSNorm, HcuGemmaRMSNorm = _loaded_layers()
+
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", raising=False)
+
+    with set_config(VllmConfig()):
+        layer = GemmaRMSNorm(256).to(dtype=dtype)
+        assert isinstance(layer, HcuGemmaRMSNorm)
+        assert layer._forward_method.__name__ == "forward_hip"
+        value = torch.randn((4, 256), dtype=dtype)
+        residual = torch.randn((4, 256), dtype=dtype)
+
+        torch.testing.assert_close(layer(value), layer.forward_native(value))
+        out, res = layer(value.clone(), residual.clone())
+        exp_out, exp_res = layer.forward_native(value.clone(), residual.clone())
+        torch.testing.assert_close(out, exp_out)
+        torch.testing.assert_close(res, exp_res)

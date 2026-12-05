@@ -21,6 +21,7 @@ from .environment import causal_conv1d_enabled
 
 _OWNER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_UNSUPPORTED_ACTIVATION = object()
 
 _installed = None
 
@@ -33,15 +34,79 @@ def _hcu_conv1d_fn():
     return causal_conv1d_fn_hcu
 
 
-def _claims(x: torch.Tensor, activation: str | None) -> bool:
-    """Claim only the layouts the vendor kernel is documented to accept."""
+def _normalize_activation(activation: object) -> str | None | object:
+    """Normalize Core activation spellings to the vendor's ``str | None`` ABI."""
 
-    return (
-        causal_conv1d_enabled()
-        and x.dim() == 2
-        and x.dtype in _SUPPORTED_DTYPES
-        and activation in (None, "silu", "swish", True)
-    )
+    if isinstance(activation, bool):
+        return "silu" if activation else None
+    if activation in (None, "silu", "swish"):
+        return activation
+    return _UNSUPPORTED_ACTIVATION
+
+
+def _claims(
+    x: object,
+    weight: object,
+    bias: object,
+    conv_states: object,
+    query_start_loc: object,
+    cache_indices: object,
+    has_initial_state: object,
+    activation: object,
+    pad_slot_id: object,
+    null_block_id: object,
+) -> bool:
+    """Claim only the layouts and dtypes the vendor kernel accepts."""
+
+    if not causal_conv1d_enabled():
+        return False
+    if _normalize_activation(activation) is _UNSUPPORTED_ACTIVATION:
+        return False
+    if not isinstance(pad_slot_id, int) or isinstance(pad_slot_id, bool):
+        return False
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.dim() != 2
+        or not x.is_cuda
+        or x.dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
+    if (
+        not isinstance(weight, torch.Tensor)
+        or not weight.is_cuda
+        or weight.dtype != x.dtype
+    ):
+        return False
+    if bias is not None and (
+        not isinstance(bias, torch.Tensor)
+        or not bias.is_cuda
+        or bias.dtype != x.dtype
+    ):
+        return False
+    if conv_states is not None and (
+        not isinstance(conv_states, torch.Tensor)
+        or not conv_states.is_cuda
+        or conv_states.dtype != x.dtype
+    ):
+        return False
+    if (
+        not isinstance(query_start_loc, torch.Tensor)
+        or not query_start_loc.is_cuda
+        or query_start_loc.dim() != 1
+        or query_start_loc.numel() < 2
+    ):
+        return False
+    if has_initial_state is not None and (
+        not isinstance(has_initial_state, torch.Tensor)
+        or not has_initial_state.is_cuda
+    ):
+        return False
+    if cache_indices is not None:
+        if not isinstance(cache_indices, torch.Tensor) or not cache_indices.is_cuda:
+            return False
+    elif null_block_id is not None and null_block_id != pad_slot_id:
+        return False
+    return True
 
 
 def _seq_lens_cpu(query_start_loc: torch.Tensor) -> torch.Tensor:
@@ -79,6 +144,8 @@ def install() -> bool:
             "causal_conv1d.causal_conv1d_fn_hcu is unavailable"
         ) from error
 
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+
     def hcu_causal_conv1d_fn(
         x,
         weight,
@@ -88,8 +155,8 @@ def install() -> bool:
         cache_indices=None,
         has_initial_state=None,
         activation="silu",
-        pad_slot_id=-1,
-        null_block_id=None,
+        pad_slot_id=PAD_SLOT_ID,
+        null_block_id=NULL_BLOCK_ID,
         metadata=None,
         validate_data=False,
     ):
@@ -100,9 +167,18 @@ def install() -> bool:
                 "HCU GDN causal conv1d does not support torch.compile; "
                 "use --enforce-eager for Qwen3.5 serving"
             )
-        if (not _claims(x, activation)
-                or (null_block_id is not None and null_block_id != pad_slot_id)):
-            # The vendor ABI has one sentinel. Core owns distinct null rows.
+        if not _claims(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            cache_indices,
+            has_initial_state,
+            activation,
+            pad_slot_id,
+            null_block_id,
+        ):
             return official(
                 x,
                 weight,
@@ -117,16 +193,28 @@ def install() -> bool:
                 metadata=metadata,
                 validate_data=validate_data,
             )
+        vendor_cache_indices = cache_indices
+        if (
+            cache_indices is not None
+            and null_block_id is not None
+            and null_block_id != pad_slot_id
+        ):
+            # Core vLLM 0.33 reserves NULL_BLOCK_ID (0) in cache_indices while
+            # the vendor kernel only skips pad_slot_id. Remap out-of-place on
+            # device so reserved null rows are never read or overwritten.
+            vendor_cache_indices = cache_indices.masked_fill(
+                cache_indices == null_block_id, pad_slot_id
+            )
         return _hcu_conv1d_fn()(
             x,
             weight,
             bias,
             initial_states=conv_states,
             query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
+            cache_indices=vendor_cache_indices,
             has_initial_state=has_initial_state,
             seq_lens_cpu=_seq_lens_cpu(query_start_loc),
-            activation=activation,
+            activation=_normalize_activation(activation),
             pad_slot_id=pad_slot_id,
         )
 
@@ -147,4 +235,13 @@ def check_owned() -> bool:
     return getattr(module, "causal_conv1d_fn", None) is wrapper
 
 
-__all__ = ["install", "check_owned"]
+def check_health() -> None:
+    """Confirm an installed rebinding is still owned without repairing it."""
+
+    if _installed is not None and not check_owned():
+        raise RuntimeError(
+            f"{_OWNER}.causal_conv1d_fn is no longer owned by hcu_vllm_das"
+        )
+
+
+__all__ = ["install", "check_owned", "check_health"]

@@ -722,20 +722,24 @@ for the regression, model results, and component cost.
 
 ## Qwen3.5 GemmaRMSNorm and GDN causal conv1d
 
-GemmaRMSNorm defaults to LightOp for contiguous BF16/FP16 inputs and weights,
-matching hidden width, matching optional residual shape/dtype, and disabled
-batch-invariant mode. Its raw weight follows Gemma's `(1 + weight)` convention.
+GemmaRMSNorm defaults to LightOp for contiguous CUDA BF16/FP16 inputs and
+weights on the same device, matching hidden width, matching optional residual
+shape/dtype/device, and disabled batch-invariant mode. Its raw weight follows Gemma's `(1 + weight)` convention.
 The ordinary call writes into an independent output buffer. The fused call owns
 copies of both inputs so EAGLE auxiliary hidden states sharing their storage are
 not overwritten. Compiled Gemma execution retains Core's complete IR path.
 
 GDN prefill installs the HCU causal conv1d provider through the Core module's
-single imported symbol; no Core source files are changed. It claims 2-D
-FP16/BF16/FP32 inputs with supported activation. Disabled or unsupported calls
-retain Core's implementation and all original arguments. The vendor ABI has only
-`pad_slot_id`: a distinct non-None `null_block_id` is not representable, so those
-calls retain Core's null-row semantics rather than reading/writing a reserved row
-through the vendor kernel.
+single imported symbol; no Core source files are changed. It claims 2-D CUDA
+FP16/BF16/FP32 inputs with matching weight/bias/state dtypes, non-empty
+`query_start_loc`, and supported activation (`None`, `"silu"`, `"swish"`, or
+boolean normalized to `"silu"`/`None`). Its defaults match Core's
+`PAD_SLOT_ID` (`-1`) and `NULL_BLOCK_ID` (`0`); when `cache_indices` is
+provided with a distinct non-None `null_block_id`, those entries are remapped
+out-of-place on device to `pad_slot_id` so reserved null rows are skipped
+without mutating `conv_states` or caller indices. Disabled or unsupported calls
+(such as mixed-dtype `mamba_cache_dtype=float32` states or CPU tensors) retain
+Core's implementation and all original arguments.
 
 The claimed HCU GDN path currently supports eager execution only. A compiled
 call fails explicitly with an instruction to use `--enforce-eager`; it never

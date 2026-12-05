@@ -27,6 +27,7 @@ _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
 _provider_health = None
+_gdn_conv1d_module = None
 
 
 class DasExtensionError(RuntimeError):
@@ -129,8 +130,13 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
                 {"out": object()} if name == "gemma_rmsnorm" else None,
             )
         except (TypeError, ValueError) as error:
+            expected_abi = (
+                "(x, weight, epsilon, out=out) Gemma RMS ABI"
+                if name == "gemma_rmsnorm"
+                else "four-positional-argument RMS ABI"
+            )
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {expected_abi} unavailable: lightop.norm.{name}"
             ) from error
 
 
@@ -152,13 +158,16 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    gdn_health = getattr(_gdn_conv1d_module, "check_health", None)
+    if gdn_health is not None:
+        gdn_health()
     _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
-    global _activated
+    global _activated, _gdn_conv1d_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
@@ -207,11 +216,13 @@ def activate_extension(context: ExtensionContext) -> None:
             ) from error
 
         try:
-            _import_module("hcu_vllm_das.gdn_conv1d").install()
+            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
+            gdn_conv1d.install()
         except Exception as error:
             raise DasExtensionError(
                 f"cannot install the HCU causal conv1d provider: {error}"
             ) from error
+        _gdn_conv1d_module = gdn_conv1d
         _activated = True
 
 

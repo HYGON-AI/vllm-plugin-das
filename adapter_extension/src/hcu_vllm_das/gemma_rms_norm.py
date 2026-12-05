@@ -19,11 +19,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .environment import gemma_rms_norm_enabled
 
-_VERSION_298_LIGHTOP_GEMMA_RMSNORM_ABI = (
-    "lightop.norm.gemma_rmsnorm(x, weight, variance_epsilon, out=out)"
-)
-
-
 def _lightop() -> object:
     """Resolve the already-validated LightOp norm provider."""
 
@@ -113,17 +108,25 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
         if not gemma_rms_norm_enabled() or envs.VLLM_BATCH_INVARIANT:
             return False
         if (
-            x.dtype not in {torch.bfloat16, torch.float16}
+            not x.is_cuda
+            or x.dtype not in {torch.bfloat16, torch.float16}
             or x.shape[-1] != self.weight.shape[0]
             or not x.is_contiguous()
         ):
             return False
 
         weight = self.weight.data
-        if not weight.is_contiguous() or weight.dtype != x.dtype:
+        if (
+            not weight.is_cuda
+            or weight.device != x.device
+            or not weight.is_contiguous()
+            or weight.dtype != x.dtype
+        ):
             return False
         if residual is not None and (
-            residual.shape != x.shape
+            not residual.is_cuda
+            or residual.device != x.device
+            or residual.shape != x.shape
             or residual.dtype != x.dtype
             or not residual.is_contiguous()
         ):

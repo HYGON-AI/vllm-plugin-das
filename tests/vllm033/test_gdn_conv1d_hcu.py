@@ -49,6 +49,7 @@ def test_disabled_switch_leaves_core_symbol_untouched(
     assert provider.install() is False
     assert gdn.causal_conv1d_fn is original
     assert provider.check_owned() is False
+    provider.check_health()
 
 
 def test_enabled_switch_installs_once_and_keeps_official_as_fallback(
@@ -63,11 +64,18 @@ def test_enabled_switch_installs_once_and_keeps_official_as_fallback(
     # The production fallback must remain reachable, not a copied body.
     assert bound.__wrapped__ is original
     assert provider.check_owned() is True
+    provider.check_health()
 
     # A second install is a no-op; it must not rewrap or lose the original.
     assert provider.install() is True
     assert gdn.causal_conv1d_fn is bound
     assert gdn.causal_conv1d_fn.__wrapped__ is original
+
+    # Replacing the rebound symbol must be detected by check_health().
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", original)
+    assert provider.check_owned() is False
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        provider.check_health()
 
 
 def test_seq_lens_derivation_matches_core_metadata_free_path() -> None:
@@ -93,7 +101,6 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", raising=False)
 
-
     assert current_platform.__class__.__module__ == "hcu_adapter.bridges.vllm"
     properties = torch.cuda.get_device_properties(0)
     architecture = properties.gcnArchName.split(":", 1)[0]
@@ -110,37 +117,180 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     batch = len(seqlens)
 
     for dtype in (torch.bfloat16, torch.float16):
-        x = torch.randn((dim, total), device="cuda", dtype=dtype)
-        weight = torch.randn((dim, width), device="cuda", dtype=dtype) * 0.3
-        bias = torch.randn((dim,), device="cuda", dtype=dtype) * 0.1
-        states = torch.randn((batch + 2, dim, width - 1), device="cuda", dtype=dtype)
-        cache_indices = torch.arange(batch, dtype=torch.int32, device="cuda")
-        has_initial_state = torch.tensor([True, False, True], device="cuda")
+        # Cover both contiguous (dim, total) and Qwen3.5's transposed
+        # channel-last layout (total, dim).T with SD-transposed conv_states,
+        # plus boolean activation normalization (True -> "silu", False -> None).
+        for transposed, activation in (
+            (False, "silu"),
+            (True, "silu"),
+            (True, True),
+            (True, False),
+        ):
+            if transposed:
+                x = torch.randn((total, dim), device="cuda", dtype=dtype).transpose(0, 1)
+                states_raw = torch.randn(
+                    (batch + 2, width - 1, dim), device="cuda", dtype=dtype
+                )
+                states = states_raw.transpose(-1, -2)
+            else:
+                x = torch.randn((dim, total), device="cuda", dtype=dtype)
+                states = torch.randn(
+                    (batch + 2, dim, width - 1), device="cuda", dtype=dtype
+                )
+            weight = torch.randn((dim, width), device="cuda", dtype=dtype) * 0.3
+            bias = torch.randn((dim,), device="cuda", dtype=dtype) * 0.1
+            # Real vLLM v1 block IDs start at 1; block 0 is NULL_BLOCK_ID.
+            cache_indices = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+            has_initial_state = torch.tensor([True, False, True], device="cuda")
 
-        expected = causal_conv1d_fn_cpu(
-            x.cpu(), weight.cpu(), bias.cpu(),
-            conv_states=states.cpu(),
-            query_start_loc=query_start_loc.cpu(),
-            cache_indices=cache_indices.cpu(),
-            has_initial_state=has_initial_state.cpu(),
-            activation="silu",
-        ).to("cuda")
+            expected_states = states.cpu().clone()
+            expected = causal_conv1d_fn_cpu(
+                x.cpu(),
+                weight.cpu(),
+                bias.cpu(),
+                conv_states=expected_states,
+                query_start_loc=query_start_loc.cpu(),
+                cache_indices=cache_indices.cpu(),
+                has_initial_state=has_initial_state.cpu(),
+                activation=activation,
+            ).to("cuda")
 
-        got = gdn.causal_conv1d_fn(
-            x, weight, bias, states.clone(), query_start_loc,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            activation="silu",
-        )
-        torch.cuda.synchronize()
+            got_states = (
+                states_raw.clone().transpose(-1, -2) if transposed else states.clone()
+            )
+            got = gdn.causal_conv1d_fn(
+                x,
+                weight,
+                bias,
+                got_states,
+                query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=has_initial_state,
+                activation=activation,
+            )
+            torch.cuda.synchronize()
 
-        assert got.shape == expected.shape
-        torch.testing.assert_close(
-            got.float(), expected.float(), rtol=4e-2, atol=4e-2
-        )
+            assert got.shape == expected.shape
+            torch.testing.assert_close(
+                got.float(), expected.float(), rtol=4e-2, atol=4e-2
+            )
+            torch.testing.assert_close(
+                got_states.cpu().float(), expected_states.float(), rtol=4e-2, atol=4e-2
+            )
 
 
-@pytest.mark.parametrize("reason", ("disabled", "dtype", "layout", "activation"))
+@pytest.mark.parametrize("null_id", (None, 0, 5))
+def test_hcu_conv1d_preserves_reserved_null_block_without_mutating_indices(
+    monkeypatch: pytest.MonkeyPatch, null_id: int | None,
+) -> None:
+    """Default NULL_BLOCK_ID (0) and explicit null_block_id skip reserved rows."""
+    import torch
+
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
+        causal_conv1d_fn_cpu,
+    )
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    assert provider.install() is True
+
+    torch.manual_seed(20261205)
+    dim, width = 128, 4
+    query_start_loc = torch.tensor([0, 7, 15, 22], dtype=torch.int32, device="cuda")
+    x = torch.randn((22, dim), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+    weight = torch.randn((dim, width), device="cuda", dtype=torch.bfloat16) * 0.3
+    bias = torch.randn((dim,), device="cuda", dtype=torch.bfloat16) * 0.1
+    states = torch.randn((6, dim, width - 1), device="cuda", dtype=torch.bfloat16)
+    before = states.clone()
+    reserved = 0 if null_id is None else null_id
+    cache_indices = torch.tensor([reserved, 2, 3], dtype=torch.int32, device="cuda")
+    indices_before = cache_indices.clone()
+    has_initial_state = torch.tensor([True, False, True], device="cuda")
+
+    call_kwargs = dict(
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+    )
+    if null_id is not None:
+        call_kwargs["null_block_id"] = null_id
+
+    got = gdn.causal_conv1d_fn(
+        x, weight, bias, states, query_start_loc, **call_kwargs
+    )
+    torch.cuda.synchronize()
+
+    # Reserved null row and last slot (-1) must remain untouched; caller indices unchanged.
+    assert torch.equal(states[reserved], before[reserved])
+    assert torch.equal(states[-1], before[-1])
+    assert torch.equal(cache_indices, indices_before)
+
+    # Active rows (indices 2 and 3) must match Core's CPU oracle.
+    expected_states = before.cpu().clone()
+    cpu_indices = cache_indices.cpu().masked_fill(cache_indices.cpu() == reserved, -1)
+    expected = causal_conv1d_fn_cpu(
+        x.cpu(),
+        weight.cpu(),
+        bias.cpu(),
+        conv_states=expected_states,
+        query_start_loc=query_start_loc.cpu(),
+        cache_indices=cpu_indices,
+        has_initial_state=has_initial_state.cpu(),
+        activation="silu",
+        pad_slot_id=-1,
+    )
+    torch.testing.assert_close(
+        got[:, 7:].cpu().float(), expected[:, 7:].float(), rtol=4e-2, atol=4e-2
+    )
+    torch.testing.assert_close(
+        states[2:4].cpu().float(), expected_states[2:4].float(), rtol=4e-2, atol=4e-2
+    )
+
+
+def test_disabled_fallback_preserves_core_default_null_block_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When disabled after install, omitted null_block_id keeps Core default 0."""
+    import torch
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = []
+    sentinel = object()
+
+    def official(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    assert provider.install() is True
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
+
+    x = torch.zeros((2, 4), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((2, 4), device="cuda", dtype=torch.bfloat16)
+    states = torch.zeros((3, 2, 3), device="cuda", dtype=torch.bfloat16)
+    loc = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
+    assert gdn.causal_conv1d_fn(x, weight, None, states, loc) is sentinel
+    assert len(calls) == 1
+    assert calls[0][1]["pad_slot_id"] == PAD_SLOT_ID
+    assert calls[0][1]["null_block_id"] == NULL_BLOCK_ID
+
+
+@pytest.mark.parametrize(
+    "reason",
+    (
+        "disabled",
+        "dtype",
+        "layout",
+        "activation",
+        "int_activation",
+        "cpu_tensor",
+        "mixed_state_dtype",
+        "mixed_weight_dtype",
+        "mixed_bias_dtype",
+        "empty_batch",
+        "none_cache_indices_distinct_null",
+    ),
+)
 def test_unclaimed_call_preserves_all_official_arguments(monkeypatch, reason):
     import torch
 
@@ -156,51 +306,68 @@ def test_unclaimed_call_preserves_all_official_arguments(monkeypatch, reason):
     assert provider.install()
     if reason == "disabled":
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
-    x = torch.zeros((2, 4), dtype=torch.float64 if reason == "dtype" else torch.float32)
+
+    dev = "cpu" if reason == "cpu_tensor" else "cuda"
+    x_dtype = torch.float64 if reason == "dtype" else torch.bfloat16
+    x = torch.zeros((2, 4), device=dev, dtype=x_dtype)
     if reason == "layout":
         x = x.unsqueeze(0)
-    activation = "relu" if reason == "activation" else "silu"
+    weight = torch.zeros(
+        (2, 4),
+        device=dev,
+        dtype=torch.float32 if reason == "mixed_weight_dtype" else x_dtype,
+    )
+    bias = torch.zeros(
+        (2,),
+        device=dev,
+        dtype=torch.float32 if reason == "mixed_bias_dtype" else x_dtype,
+    )
+    conv_states = torch.zeros(
+        (4, 2, 3),
+        device=dev,
+        dtype=torch.float32 if reason == "mixed_state_dtype" else x_dtype,
+    )
+    query_start_loc = (
+        torch.tensor([0], device=dev, dtype=torch.int32)
+        if reason == "empty_batch"
+        else torch.tensor([0, 4], device=dev, dtype=torch.int32)
+    )
+    cache_indices = (
+        None
+        if reason == "none_cache_indices_distinct_null"
+        else torch.tensor([1], device=dev, dtype=torch.int32)
+    )
+    has_initial_state = torch.tensor([False], device=dev)
+    if reason == "activation":
+        activation = "relu"
+    elif reason == "int_activation":
+        activation = 1
+    else:
+        activation = "silu"
+
     metadata = object()
-    args = (x, object(), object(), object(), object())
-    kwargs = dict(cache_indices=object(), has_initial_state=object(),
-                  activation=activation, pad_slot_id=-7, null_block_id=-9,
-                  metadata=metadata, validate_data=True)
+    args = (x, weight, bias, conv_states, query_start_loc)
+    kwargs = dict(
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation=activation,
+        pad_slot_id=-7,
+        null_block_id=-9,
+        metadata=metadata,
+        validate_data=True,
+    )
     assert gdn.causal_conv1d_fn(*args, **kwargs) is sentinel
     assert calls == [(args, kwargs)]
-
-
-@pytest.mark.parametrize("null_id", (0, 5))
-def test_distinct_null_block_delegates_without_touching_state(monkeypatch, null_id):
-    import torch
-    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
-    calls = []
-    sentinel = object()
-    def official(*args, **kwargs):
-        calls.append((args, kwargs))
-        return sentinel
-    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
-    assert provider.install()
-    def forbidden():
-        raise AssertionError("vendor cannot represent distinct null blocks")
-    monkeypatch.setattr(provider, "_hcu_conv1d_fn", forbidden)
-    states = torch.randn(6, 2, 3)
-    before = states.clone()
-    args = (torch.zeros(2, 4), torch.zeros(2, 4), None, states,
-            torch.tensor([0, 2, 4], dtype=torch.int32))
-    kwargs = dict(cache_indices=torch.tensor([null_id, 2]),
-                  has_initial_state=torch.tensor([True, True]),
-                  activation="silu", metadata=None, pad_slot_id=-1,
-                  null_block_id=null_id, validate_data=True)
-    assert gdn.causal_conv1d_fn(*args, **kwargs) is sentinel
-    assert calls == [(args, kwargs)]
-    torch.testing.assert_close(states, before)
 
 
 def test_compiled_gdn_refuses_instead_of_using_official(monkeypatch):
     import torch
+
     provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+
     def forbidden(*args, **kwargs):
         raise AssertionError("compiled GDN must not silently fall back")
+
     monkeypatch.setattr(gdn, "causal_conv1d_fn", forbidden)
     assert provider.install()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
@@ -210,17 +377,23 @@ def test_compiled_gdn_refuses_instead_of_using_official(monkeypatch):
 
 def test_real_dynamo_gdn_trace_cannot_reach_official(monkeypatch):
     import torch
+
     provider, gdn = _provider_and_module(monkeypatch, enabled=True)
     calls = []
+
     def official(*args, **kwargs):
         calls.append(True)
         return args[0]
+
     monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
     assert provider.install()
+
     def forward(x):
         return gdn.causal_conv1d_fn(x, None, None, None, None)
+
     # Dynamo reports a traced raise as Unsupported in fullgraph mode.
     from torch._dynamo.exc import Unsupported
+
     with pytest.raises((Unsupported, RuntimeError)):
         torch.compile(forward, backend="eager", fullgraph=True)(torch.zeros(2, 4))
     assert calls == []
