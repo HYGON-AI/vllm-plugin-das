@@ -38,7 +38,6 @@ def _claims(x: torch.Tensor, activation: str | None) -> bool:
 
     return (
         causal_conv1d_enabled()
-        and not torch.compiler.is_compiling()
         and x.dim() == 2
         and x.dtype in _SUPPORTED_DTYPES
         and activation in (None, "silu", "swish", True)
@@ -94,7 +93,16 @@ def install() -> bool:
         metadata=None,
         validate_data=False,
     ):
-        if not _claims(x, activation):
+        if causal_conv1d_enabled() and torch.compiler.is_compiling():
+            # The vendor path reads CPU sequence lengths and is not traceable.
+            # Never silently choose the known-incorrect HCU Triton fallback.
+            raise RuntimeError(
+                "HCU GDN causal conv1d does not support torch.compile; "
+                "use --enforce-eager for Qwen3.5 serving"
+            )
+        if (not _claims(x, activation)
+                or (null_block_id is not None and null_block_id != pad_slot_id)):
+            # The vendor ABI has one sentinel. Core owns distinct null rows.
             return official(
                 x,
                 weight,

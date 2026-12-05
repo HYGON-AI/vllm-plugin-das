@@ -167,3 +167,60 @@ def test_unclaimed_call_preserves_all_official_arguments(monkeypatch, reason):
                   metadata=metadata, validate_data=True)
     assert gdn.causal_conv1d_fn(*args, **kwargs) is sentinel
     assert calls == [(args, kwargs)]
+
+
+@pytest.mark.parametrize("null_id", (0, 5))
+def test_distinct_null_block_delegates_without_touching_state(monkeypatch, null_id):
+    import torch
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = []
+    sentinel = object()
+    def official(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    assert provider.install()
+    def forbidden():
+        raise AssertionError("vendor cannot represent distinct null blocks")
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn", forbidden)
+    states = torch.randn(6, 2, 3)
+    before = states.clone()
+    args = (torch.zeros(2, 4), torch.zeros(2, 4), None, states,
+            torch.tensor([0, 2, 4], dtype=torch.int32))
+    kwargs = dict(cache_indices=torch.tensor([null_id, 2]),
+                  has_initial_state=torch.tensor([True, True]),
+                  activation="silu", metadata=None, pad_slot_id=-1,
+                  null_block_id=null_id, validate_data=True)
+    assert gdn.causal_conv1d_fn(*args, **kwargs) is sentinel
+    assert calls == [(args, kwargs)]
+    torch.testing.assert_close(states, before)
+
+
+def test_compiled_gdn_refuses_instead_of_using_official(monkeypatch):
+    import torch
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("compiled GDN must not silently fall back")
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", forbidden)
+    assert provider.install()
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(RuntimeError, match="use --enforce-eager"):
+        gdn.causal_conv1d_fn(torch.zeros(2, 4), None, None, None, None)
+
+
+def test_real_dynamo_gdn_trace_cannot_reach_official(monkeypatch):
+    import torch
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = []
+    def official(*args, **kwargs):
+        calls.append(True)
+        return args[0]
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    assert provider.install()
+    def forward(x):
+        return gdn.causal_conv1d_fn(x, None, None, None, None)
+    # Dynamo reports a traced raise as Unsupported in fullgraph mode.
+    from torch._dynamo.exc import Unsupported
+    with pytest.raises((Unsupported, RuntimeError)):
+        torch.compile(forward, backend="eager", fullgraph=True)(torch.zeros(2, 4))
+    assert calls == []

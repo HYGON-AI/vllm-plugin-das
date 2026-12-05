@@ -140,3 +140,21 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
             assert res_out.data_ptr() != res_in.data_ptr()
             torch.testing.assert_close(x_in, value)
             torch.testing.assert_close(res_in, residual)
+
+
+def test_keyword_only_gemma_provider_returns_owned_output(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+    from hcu_vllm_das import gemma_rms_norm as provider
+
+    def gemma(value, weight, epsilon, *, out):
+        out.copy_(_reference(value, weight, epsilon).to(value.dtype))
+        return None
+    monkeypatch.setattr(provider, "_lightop", lambda: SimpleNamespace(gemma_rmsnorm=gemma))
+    value = torch.randn(3, 256)
+    before = value.clone()
+    weight = torch.randn(256)
+    result = provider._gemma_rms_norm_impl(value, weight, 1e-6, False)
+    assert result.data_ptr() != value.data_ptr()
+    torch.testing.assert_close(result, _reference(before, weight, 1e-6))
+    torch.testing.assert_close(value, before)

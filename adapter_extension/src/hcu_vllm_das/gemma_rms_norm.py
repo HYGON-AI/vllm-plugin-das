@@ -20,7 +20,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .environment import gemma_rms_norm_enabled
 
 _VERSION_298_LIGHTOP_GEMMA_RMSNORM_ABI = (
-    "lightop.norm.gemma_rmsnorm(x, weight, variance_epsilon, out=None)"
+    "lightop.norm.gemma_rmsnorm(x, weight, variance_epsilon, out=out)"
 )
 
 
@@ -42,9 +42,9 @@ def _gemma_rms_norm_impl(
     # The vendor kernel applies the Gemma ``1 + weight`` offset and the FP32
     # multiply internally, so the raw checkpoint weight is passed through.
     # Its default output aliases ``x``; provide one to keep the op functional.
-    return _lightop().gemma_rmsnorm(
-        x, weight, variance_epsilon, torch.empty_like(x)
-    )
+    out = torch.empty_like(x)
+    _lightop().gemma_rmsnorm(x, weight, variance_epsilon, out=out)
+    return out
 
 
 def _gemma_rms_norm_fake(
