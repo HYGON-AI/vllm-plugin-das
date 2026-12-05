@@ -969,3 +969,27 @@ def test_gemma_only_accepts_valid_provider(monkeypatch):
     extension.activate_extension(context())
     assert calls[0] == "lightop.norm"
     assert extension._activated
+
+
+@pytest.mark.parametrize("missing", (False, True))
+def test_default_qwen35_policy_preflights_lightop(monkeypatch, missing):
+    calls = []
+    base = successful_importer(calls)
+    vendor = base("lightop.norm")
+    if missing:
+        vendor.gemma_rmsnorm = None
+    monkeypatch.setattr(extension, "_import_module", base)
+    for name in ("VLLM_HCU_USE_CUSTOM_OPS", "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+                 "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM",
+                 "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"):
+        monkeypatch.delenv(name, raising=False)
+    calls.clear()
+    if missing:
+        with pytest.raises(extension.DasExtensionError, match="gemma_rmsnorm"):
+            extension.activate_extension(context())
+        assert not extension._activated
+        assert "hcu_vllm_das.gemma_rms_norm" not in calls
+    else:
+        extension.activate_extension(context())
+        assert extension._activated
+    assert calls[0] == "lightop.norm"

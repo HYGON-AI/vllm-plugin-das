@@ -52,23 +52,23 @@ def rms_norm_enabled() -> bool:
 def gemma_rms_norm_enabled() -> bool:
     """Return whether the LightOp GemmaRMSNorm path is enabled.
 
-    Opt-in like the plain RMSNorm path. Qwen3.5 owns ``GemmaRMSNorm``, so this
-    must not silently switch norm kernels for every other model family.
+    Enabled by default for the Gemma norm owner. Explicit master or child OFF
+    values retain the official path without changing other operator defaults.
     """
 
-    master_enabled = custom_ops_enabled()
-    child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=False)
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
 def causal_conv1d_enabled() -> bool:
     """Return whether the HCU causal conv1d prefill kernel is enabled.
 
-    The v0.28 branch defaulted this provider ON; retain that default but keep
-    it behind the master switch so a rollback needs no rebuild.
+    Like v0.28, enable this provider without environment setup. Explicit master
+    or child OFF values retain the official implementation.
     """
 
-    master_enabled = custom_ops_enabled()
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
     child_enabled = _flag(_CAUSAL_CONV1D_SWITCH, default=True)
     return master_enabled and child_enabled
 

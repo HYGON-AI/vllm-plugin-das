@@ -102,8 +102,8 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
     architecture = properties.gcnArchName.split(":", 1)[0]
     assert architecture in SUPPORTED_LIVE_ARCHITECTURES
 
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", raising=False)
     torch.manual_seed(20261204)
 
     with set_config(VllmConfig()):

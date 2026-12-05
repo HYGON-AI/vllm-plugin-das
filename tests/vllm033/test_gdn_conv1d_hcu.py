@@ -90,6 +90,9 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     from vllm.platforms import current_platform
 
     provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", raising=False)
+
 
     assert current_platform.__class__.__module__ == "hcu_adapter.bridges.vllm"
     properties = torch.cuda.get_device_properties(0)

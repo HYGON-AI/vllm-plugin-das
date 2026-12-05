@@ -96,7 +96,7 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
 
     @classmethod
     def enabled(cls) -> bool:
-        """Expose an explicit opt-in without hiding official enablement.
+        """Expose the default-enabled provider without hiding official enablement.
 
         ``CustomOp.dispatch_forward`` returns ``forward_native`` whenever this
         reports False, so the switch must be visible here -- not only inside
