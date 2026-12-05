@@ -192,11 +192,18 @@ class HcuFlashAttentionBackend(AttentionBackend):
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         mode = _get_flash_attn_mode()
-        # HCU's paged varlen and CUTLASS kernels require a 64-token page.
+        # The gfx936/938 paged varlen and CUTLASS kernels require a 64-token
+        # page, and their 64-page adapters only run for that page size. Only
+        # gfx946 serves 128-token pages natively: there the adapters step aside
+        # (they gate on key_cache.shape[1] == 64) and the call goes straight to
+        # the vendor kernel. Admitting 128 on the older architectures would
+        # bypass those adapters and reach a kernel that cannot read the layout.
         # This must also constrain sliding-window specs: those specs choose
         # their own page size from this method instead of cache_config.block_size.
         if mode in ("varlen", "cutlass"):
-            return [64]
+            from vllm_hcu.platforms.hcu import on_gfx946
+
+            return [64, 128] if on_gfx946() else [64]
         # Sliding-window specs query this from get_kv_cache_spec, which runs
         # outside a set_current_vllm_config() context.
         vllm_config = get_current_vllm_config_or_none()

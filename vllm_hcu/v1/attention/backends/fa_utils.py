@@ -283,6 +283,22 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                     else:
                         kwargs[parameter] = scalar
             args = tuple(positional)
+        # 128-token pages skip the 64-page adapters below, so nothing else
+        # strips the layer scales before the vendor paged ABI, which rejects
+        # q/k/v_descale for f16/bf16 caches.
+        if (
+            isinstance(key_cache, torch.Tensor)
+            and key_cache.ndim == 4
+            and key_cache.dtype in (torch.bfloat16, torch.float16)
+        ):
+            positional = list(args)
+            for parameter in ("q_descale", "k_descale", "v_descale"):
+                position = descale_positions.get(parameter)
+                if position is not None and len(positional) > position:
+                    positional[position] = None
+                else:
+                    kwargs[parameter] = None
+            args = tuple(positional)
         # vLLM's [block, K/V, token, head, channel] allocation interleaves
         # K/V pages. Its unbound caches are strided even in native NHD/HND
         # order. The gfx938 direct PA ABI rejects those views. The B16 D128

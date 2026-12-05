@@ -140,6 +140,7 @@ def _get_gcn_arch_name() -> str:
 
 _ON_GFX93X = any(arch in _get_gcn_arch_name() for arch in ["gfx936", "gfx938"])
 _ON_GFX938 = "gfx938" in _get_gcn_arch_name()
+_ON_GFX946 = _get_gcn_arch_name() == "gfx946"
 
 
 def on_gfx93x() -> bool:
@@ -147,6 +148,10 @@ def on_gfx93x() -> bool:
 
 def on_gfx938() -> bool:
     return _ON_GFX938
+
+def on_gfx946() -> bool:
+    return _ON_GFX946
+
 
 @cache
 def _get_backend_priorities(
