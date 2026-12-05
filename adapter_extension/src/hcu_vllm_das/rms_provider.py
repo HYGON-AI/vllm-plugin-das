@@ -12,6 +12,9 @@ from .extension import DasExtensionError
 _ACTION = "das-lightop-rms-provider"
 _lifecycle = ProcessLocalLifecycle(runtime_action=_ACTION, error_type=DasExtensionError)
 _provider = None
+_GEMMA_ACTION = "das-lightop-gemma-provider"
+_gemma_lifecycle = ProcessLocalLifecycle(
+    runtime_action=_GEMMA_ACTION, error_type=DasExtensionError)
 
 
 def get_provider(importer, validate):
@@ -26,10 +29,17 @@ def get_provider(importer, validate):
         validate(candidate)
         _provider = candidate
 
+    check_provider_health()
     _lifecycle.run_once(_ACTION, resolve)
     return _provider
+
+
+def validate_gemma_provider(provider, validate):
+    """Serialize optional admission and retain late failures for health checks."""
+    _gemma_lifecycle.run_once(_GEMMA_ACTION, lambda: validate(provider))
 
 
 def check_provider_health() -> None:
     """Report prior resolution failures without loading or repairing a provider."""
     _lifecycle.require_runtime_healthy()
+    _gemma_lifecycle.require_runtime_healthy()

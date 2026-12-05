@@ -33,11 +33,14 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
     from hcu_vllm_das import rms_provider
     ProcessLocalLifecycle = _adapter_module('runtime_lifecycle').ProcessLocalLifecycle
     monkeypatch.setattr(rms_provider, "_lifecycle", ProcessLocalLifecycle(
         runtime_action=rms_provider._ACTION, error_type=extension.DasExtensionError))
     monkeypatch.setattr(rms_provider, "_provider", None)
+    monkeypatch.setattr(rms_provider, "_gemma_lifecycle", ProcessLocalLifecycle(
+        runtime_action=rms_provider._GEMMA_ACTION, error_type=extension.DasExtensionError))
 
 
 def successful_importer(calls: list[str]):
@@ -102,6 +105,8 @@ def successful_importer(calls: list[str]):
         "lightop.norm": SimpleNamespace(
             fused_add_rms_norm=lambda x, residual, weight, eps: (x, residual),
             rms_norm=lambda x, weight, eps, out: out,
+            gemma_rmsnorm=lambda x, weight, eps, *, out: None,
+            gemma_fused_add_rmsnorm=lambda x, residual, weight, eps: None,
         ),
         "vllm.model_executor.layers.layernorm": SimpleNamespace(RMSNorm=RMSNorm),
         "vllm.utils.torch_utils": SimpleNamespace(
@@ -116,6 +121,8 @@ def successful_importer(calls: list[str]):
             aiter_moe=aiter_moe,
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.gemma_rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda: True),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -248,7 +255,9 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
 
 
@@ -464,15 +473,17 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:6] == [
+    assert calls[:8] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
-    assert set(calls[6:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -706,7 +717,9 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
                      "vllm.envs", "hcu_vllm_das.rms_norm",
+                     "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
+                     "hcu_vllm_das.gdn_conv1d",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
@@ -928,3 +941,124 @@ def test_extension_health_checks_tie_guard_after_activation(monkeypatch):
     guard.check_health = fail
     with pytest.raises(RuntimeError, match="constructor replaced"):
         extension.check_health()
+
+
+@pytest.mark.parametrize("symbol", ("gemma_rmsnorm", "gemma_fused_add_rmsnorm"))
+@pytest.mark.parametrize("cached", (False, True))
+def test_gemma_only_preflights_vendor_before_registration(monkeypatch, symbol, cached):
+    calls = []
+    base = successful_importer(calls)
+    vendor = base("lightop.norm")
+    monkeypatch.setattr(extension, "_import_module", base)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
+    if cached:
+        extension.get_lightop_norm()
+    setattr(vendor, symbol, None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    calls.clear()
+    with pytest.raises(extension.DasExtensionError, match=symbol):
+        extension.activate_extension(context())
+    assert not extension._activated
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls
+
+
+def test_gemma_only_accepts_valid_provider(monkeypatch):
+    calls = []
+    monkeypatch.setattr(extension, "_import_module", successful_importer(calls))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    extension.activate_extension(context())
+    assert calls[0] == "lightop.norm"
+    assert extension._activated
+
+
+@pytest.mark.parametrize("missing", (False, True))
+def test_default_qwen35_policy_preflights_lightop(monkeypatch, missing):
+    calls = []
+    base = successful_importer(calls)
+    vendor = base("lightop.norm")
+    if missing:
+        vendor.gemma_rmsnorm = None
+    monkeypatch.setattr(extension, "_import_module", base)
+    for name in ("VLLM_HCU_USE_CUSTOM_OPS", "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+                 "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM",
+                 "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"):
+        monkeypatch.delenv(name, raising=False)
+    calls.clear()
+    if missing:
+        with pytest.raises(extension.DasExtensionError, match="gemma_rmsnorm"):
+            extension.activate_extension(context())
+        assert not extension._activated
+        assert "hcu_vllm_das.gemma_rms_norm" not in calls
+    else:
+        extension.activate_extension(context())
+        assert extension._activated
+    assert calls[0] == "lightop.norm"
+
+
+@pytest.mark.parametrize("missing", ("gemma_rmsnorm", "gemma_fused_add_rmsnorm"))
+@pytest.mark.parametrize("disable_after_failure", (False, True))
+def test_cached_gemma_failure_latches_direct_and_aggregate_health(
+    monkeypatch, missing, disable_after_failure,
+):
+    from hcu_adapter.extensions import ExtensionReport, ExtensionStatus, ExtensionCommitError
+    from hcu_vllm_das import rms_provider
+
+    calls = []
+    importer = successful_importer(calls)
+    vendor = importer("lightop.norm")
+    setattr(vendor, missing, None)
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+    host = rms_provider.ProcessLocalLifecycle(
+        runtime_action="test-host", error_type=ExtensionCommitError)
+    report = ExtensionReport("das_hcu", "das-hcu", ExtensionStatus.ACTIVE,
+                             frozenset({"lightop-rms-norm"}), "")
+    host.record_extension_reports((report,))
+    host.record_extension_health(report, extension.check_health)
+    host.require_extension_healthy("lightop-rms-norm")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    with pytest.raises(extension.DasExtensionError, match=missing):
+        extension.get_lightop_norm()
+    if disable_after_failure:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
+    snapshot = list(calls)
+    for _ in range(2):
+        with pytest.raises(extension.DasExtensionError, match=missing):
+            extension.check_health()
+        with pytest.raises(ExtensionCommitError, match=missing):
+            host.require_extension_healthy("lightop-rms-norm")
+        with pytest.raises(extension.DasExtensionError, match=missing):
+            extension.get_lightop_norm()
+    assert calls == snapshot  # Health never retries native admission.
+
+
+def test_concurrent_cached_gemma_admission_runs_once(monkeypatch):
+    calls = []
+    importer = successful_importer(calls)
+    monkeypatch.setattr(extension, "_import_module", importer)
+    provider = extension.get_lightop_norm()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    original = extension._validate_lightop_norm
+    validations = []
+    def validate(value):
+        validations.append(value)
+        original(value)
+    monkeypatch.setattr(extension, "_validate_lightop_norm", validate)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert all(value is provider for value in pool.map(
+            lambda _: extension.get_lightop_norm(), range(32)))
+    assert validations == [provider]
+
+
+def test_gemma_keyword_out_native_documentation_is_admitted(monkeypatch):
+    base = successful_importer([])
+    vendor = base("lightop.norm")
+    vendor.gemma_rmsnorm = math.log
+    getdoc = inspect.getdoc
+    monkeypatch.setattr(inspect, "getdoc", lambda f:
+        "gemma_rmsnorm(x: Tensor, weight: Tensor, epsilon: float, *, out: Tensor) -> None"
+        if f is math.log else getdoc(f))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    extension._validate_lightop_norm(vendor)
