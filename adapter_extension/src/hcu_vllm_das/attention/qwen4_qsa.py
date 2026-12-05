@@ -17,6 +17,8 @@ from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 # registry does, so both modules finish defining their classes.
 qsa = import_module(core_model.Qwen4ExpQSAAttention.__module__)
 _E5M2 = "fp8_e5m2"
+_E4M3 = "fp8_e4m3"
+_FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 # Small decode batches are faster with the Core selector on gfx938.
 _BF16_FUSED_MIN_ROWS = 512
 logger = logging.getLogger(__name__)
@@ -37,7 +39,7 @@ def _load_vendor_qsa():
         )
     ):
         raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
-    logger.info("Qwen4Exp QSA selected FlashAttention E5M2 and fused token selection")
+    logger.info("Qwen4Exp QSA selected FlashAttention FP8 and fused token selection")
     return qsa_paged_select_tokens_func, sparse_gqa_paged_attn_fp8_func
 
 
@@ -64,8 +66,8 @@ def _load_native_selector():
     return selector
 
 
-class HcuE5M2QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
-    supported_kv_cache_dtypes = [_E5M2]
+class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
+    supported_kv_cache_dtypes = list(_FP8_ARCHES)
 
     @staticmethod
     def get_name():
@@ -73,7 +75,7 @@ class HcuE5M2QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype):
-        return kv_cache_dtype in (None, _E5M2)
+        return kv_cache_dtype is None or kv_cache_dtype in cls.supported_kv_cache_dtypes
 
     @classmethod
     def supports_combination(
@@ -81,7 +83,7 @@ class HcuE5M2QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
         use_sparse, use_mm_prefix, device_capability,
     ):
         if has_sink or use_mla or use_mm_prefix:
-            return "HCU QSA E5M2 uses sparse GQA without sinks or MM prefix attention"
+            return "HCU QSA FP8 uses sparse GQA without sinks or MM prefix attention"
         return None
 
 
@@ -104,14 +106,17 @@ def install():
     def initialize(self, *, vllm_config, config, layer_id, quant_config=None,
                    reduce_results=True, prefix=""):
         cache = vllm_config.cache_config
-        use_e5m2 = cache is not None and cache.cache_dtype == _E5M2
-        if use_e5m2:
+        kv_cache_dtype = cache.cache_dtype if cache is not None else None
+        fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
+        if fp8_arch is not None:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
-            if device.gcnArchName.split(":")[0] != "gfx936":
-                raise NotImplementedError("HCU QSA E5M2 is validated on gfx936")
+            if device.gcnArchName.split(":")[0] != fp8_arch:
+                raise NotImplementedError(
+                    f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}"
+                )
             select, read = _load_vendor_qsa()
             # Give the released constructor its accepted BF16 view. Its side
-            # caches keep the Core layout, and the shared config stays E5M2.
+            # caches keep the Core layout, and the shared config keeps the requested dtype.
             vllm_config = copy(vllm_config)
             vllm_config.cache_config = copy(cache)
             vllm_config.cache_config.cache_dtype = "auto"
@@ -119,15 +124,15 @@ def install():
             self, vllm_config=vllm_config, config=config, layer_id=layer_id,
             quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
         )
-        if use_e5m2:
+        if fp8_arch is not None:
             # The indexer specifies BF16 independently. Read the final block
             # size from the shared config after Core aligns the hybrid caches.
             self.indexer.raw_key_cache.cache_config = cache
             self.indexer.compressed_key_cache.cache_config = cache
-            self.kv_cache_dtype = _E5M2
+            self.kv_cache_dtype = kv_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8
-            self.attn_backend = HcuE5M2QSAFlashAttentionBackend
-            self.impl.kv_cache_dtype = _E5M2
+            self.attn_backend = HcuFP8QSAFlashAttentionBackend
+            self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
             # The fused Core preparation stores BF16 rows directly.
@@ -166,7 +171,7 @@ def install():
 
     @wraps(update_cache)
     def update(self, layer, key, value, kv_cache, slot_mapping):
-        if getattr(self, "_hcu_qsa_reader", None) is None:
+        if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping)
         if slot_mapping.numel():
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
@@ -198,7 +203,7 @@ def install():
                 query[:n], key_cache, value_cache, layer.topk_indices_buffer[:n],
                 attn_metadata.block_table, token_to_req[:n], out=output[:n],
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
-                kv_cache_dtype=_E5M2,
+                kv_cache_dtype=self.kv_cache_dtype,
             )
         return output
 
