@@ -126,6 +126,8 @@ _INDEXER_REUSE_BUILD = """\
 
 
 def _wrap_new_request_token_ids(original):
+    if inspect.unwrap(original) is not original:
+        raise RuntimeError(f"vLLM prefill target is already wrapped: {original.__qualname__}")
     import numpy as np
 
     @functools.wraps(original)
@@ -213,6 +215,23 @@ _TYPED_UVA_WRITE_CONTENTS = """\
 """
 
 
+_installed_methods = {}
+
+
+def _needs_install(targets):
+    # Compare raw descriptors, including classmethod, against the exact objects
+    # we published. A third-party wrapper may copy the original's attributes.
+    owned = [
+        inspect.getattr_static(owner, name) is _installed_methods.get((owner, name))
+        for owner, name in targets
+    ]
+    if all(owned):
+        return False
+    if any(owned):
+        raise RuntimeError("vLLM prefill patch group is only partially installed")
+    return True
+
+
 def install():
     """Prepare all enabled patches before publishing into the loaded Core."""
     patches = []
@@ -222,17 +241,27 @@ def install():
         )
 
         builder = DeepseekV32IndexerMetadataBuilder
-        build = _build_indexer_metadata_with_reuse(builder.build)
-        patches.append((builder, "build", build))
+        if _needs_install(((builder, "build"),)):
+            build = _build_indexer_metadata_with_reuse(builder.build)
+            patches.append((builder, "build", build))
     if os.getenv(UVA_WRITE_ENV, "1") == "1":
         from vllm.v1.core.sched.output import NewRequestData
         from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-        from_request = _wrap_new_request_token_ids(NewRequestData.from_request.__func__)
-        add_requests = _use_staged_token_ids(GPUModelRunner.add_requests)
-        patches.extend(_stage_uva_writes(StagedWriteTensor))
-        patches.append((NewRequestData, "from_request", from_request))
-        patches.append((GPUModelRunner, "add_requests", add_requests))
+        targets = (
+            (NewRequestData, "from_request"),
+            (GPUModelRunner, "add_requests"),
+            (StagedWriteTensor, "stage_write"),
+            (StagedWriteTensor, "apply_write"),
+            (StagedWriteTensor, "clear_staged_writes"),
+        )
+        if _needs_install(targets):
+            from_request = _wrap_new_request_token_ids(NewRequestData.from_request.__func__)
+            add_requests = _use_staged_token_ids(GPUModelRunner.add_requests)
+            patches.extend(_stage_uva_writes(StagedWriteTensor))
+            patches.append((NewRequestData, "from_request", from_request))
+            patches.append((GPUModelRunner, "add_requests", add_requests))
     for owner, name, method in patches:
         setattr(owner, name, method)
+        _installed_methods[owner, name] = method

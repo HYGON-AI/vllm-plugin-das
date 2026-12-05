@@ -1,4 +1,6 @@
 """Merge contracts for PCP providers; CPU wiring checks, no GPU acceptance."""
+import functools
+import inspect
 from types import SimpleNamespace as NS
 
 import pytest
@@ -130,7 +132,75 @@ def test_profile_worker_is_scoped_to_integrated_channel_fp8_route(pcp, quant, ex
 
 
 @pytest.fixture
-def publication(monkeypatch):
+def prefill_runtime_targets(monkeypatch):
+    from hcu_vllm_das.dsv41 import prefill_runtime
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    indexer = [(DeepseekV32IndexerMetadataBuilder, "build")]
+    uva = [
+        (NewRequestData, "from_request"),
+        (GPUModelRunner, "add_requests"),
+        (StagedWriteTensor, "stage_write"),
+        (StagedWriteTensor, "apply_write"),
+        (StagedWriteTensor, "clear_staged_writes"),
+    ]
+    # Register each Core descriptor for teardown before install can change it.
+    for owner, name in indexer + uva:
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(prefill_runtime, "_installed_methods",
+                        dict(prefill_runtime._installed_methods))
+    return prefill_runtime, indexer, uva
+
+
+@pytest.mark.parametrize("indexer_enabled,uva_enabled", [
+    (True, False), (False, True), (True, True),
+])
+def test_prefill_runtime_repeated_install_keeps_the_same_descriptors(
+        prefill_runtime_targets, monkeypatch, indexer_enabled, uva_enabled):
+    runtime, indexer, uva = prefill_runtime_targets
+    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, str(int(indexer_enabled)))
+    monkeypatch.setenv(runtime.UVA_WRITE_ENV, str(int(uva_enabled)))
+    enabled = (indexer if indexer_enabled else []) + (uva if uva_enabled else [])
+    disabled = (indexer if not indexer_enabled else []) + (uva if not uva_enabled else [])
+    originals = {target: inspect.getattr_static(*target) for target in indexer + uva}
+    runtime.install()
+    installed = {target: inspect.getattr_static(*target) for target in enabled}
+    assert all(method is not originals[target] for target, method in installed.items())
+    runtime.install()
+    assert all(inspect.getattr_static(*target) is method for target, method in installed.items())
+    assert all(inspect.getattr_static(*target) is originals[target] for target in disabled)
+    # Check the other feature can be installed after the first is already in place.
+    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
+    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
+    runtime.install()
+    assert all(inspect.getattr_static(*target) is method for target, method in installed.items())
+    assert all(inspect.getattr_static(*target) is not originals[target] for target in disabled)
+
+
+def test_prefill_runtime_rejects_foreign_wrapper_before_publication(
+        prefill_runtime_targets, monkeypatch):
+    runtime, indexer, uva = prefill_runtime_targets
+    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
+    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
+    owner, name = uva[0]
+    native = inspect.getattr_static(owner, name).__func__
+
+    @functools.wraps(native)
+    def foreign(cls, *args, **kwargs):
+        return native(cls, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, classmethod(foreign))
+    before = {target: inspect.getattr_static(*target) for target in indexer + uva}
+    with pytest.raises(RuntimeError, match="already wrapped.*NewRequestData.from_request"):
+        runtime.install()
+    assert all(inspect.getattr_static(*target) is method for target, method in before.items())
+
+
+@pytest.fixture
+def publication(monkeypatch, prefill_runtime_targets):
     from hcu_vllm_das import dsa_prefill_runner, v41_pcp_activation as activation, v41_pcp
     from hcu_adapter.extensions import ExtensionContext
     from vllm import platforms, envs
