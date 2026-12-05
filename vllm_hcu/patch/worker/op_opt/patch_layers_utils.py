@@ -7,6 +7,10 @@ from __future__ import annotations
 import functools
 from types import ModuleType
 
+# Module level, not lazy: torch.library.infer_schema evaluates the custom op's
+# annotations in this module's globals when the op is registered.
+import torch
+
 from vllm.logger import init_logger
 
 from vllm_hcu.patch.config import BOLT_GEEM, get_hcu_config
@@ -26,9 +30,9 @@ _WRAPPER_MARKER = "_vllm_hcu_default_gemm_dispatch_wrapper"
 logger = init_logger("vllm.hcu.gemm")
 
 
-def _bolt_gemm(layer, x, weight, bias=None):
+def _bolt_gemm_accepts(x, weight, bias) -> bool:
+    """Whether boltops' a16w16 GEMM covers this layer exactly as plain matmul would."""
     import torch
-    from vllm.model_executor.layers.utils import default_unquantized_gemm
 
     if (
         x.ndim == 0
@@ -50,17 +54,58 @@ def _bolt_gemm(layer, x, weight, bias=None):
             )
         )
     ):
-        return default_unquantized_gemm(layer, x, weight, bias)
-
+        return False
     x_2d = x.reshape(-1, x.shape[-1])
-    if any(stride <= 0 for tensor in (x_2d, weight) for stride in tensor.stride()):
-        return default_unquantized_gemm(layer, x, weight, bias)
+    return all(stride > 0 for tensor in (x_2d, weight) for stride in tensor.stride())
 
+
+# boltops reads its tile config through plain file I/O, which Dynamo cannot trace
+# inside vLLM's fullgraph compile. A registered custom op hides the call from the
+# tracer: it behaves as one opaque kernel, with the fake impl giving the meta
+# pass its output shape. Registration must happen outside the traced forward,
+# hence the hoist into select_bolt_gemm.
+_BOLT_OP_NAME = "hcu_bolt_gemm_a16w16"
+_BOLT_OP_REGISTERED = False
+
+
+def _bolt_gemm_op_entry(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
     from boltops.gemm import gemm_a16w16
 
-    output = gemm_a16w16(x_2d, weight, bias=bias, dtype=None)
+    output = gemm_a16w16(x, weight, bias=bias, dtype=None)
     logger.info_once("Using BoltOps gemm_a16w16 for unquantized linear layers")
-    return output.reshape((*x.shape[:-1], weight.shape[0]))
+    return output
+
+
+def _bolt_gemm_op_fake(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+def _ensure_bolt_op_registered() -> None:
+    global _BOLT_OP_REGISTERED
+    if _BOLT_OP_REGISTERED:
+        return
+    if not hasattr(torch.ops.vllm, _BOLT_OP_NAME):
+        from vllm.utils.torch_utils import direct_register_custom_op
+
+        direct_register_custom_op(
+            op_name=_BOLT_OP_NAME,
+            op_func=_bolt_gemm_op_entry,
+            mutates_args=[],
+            fake_impl=_bolt_gemm_op_fake,
+        )
+    _BOLT_OP_REGISTERED = True
+
+
+def _bolt_gemm_op(layer, x, weight, bias=None):
+    from vllm.model_executor.layers.utils import default_unquantized_gemm
+
+    if not _bolt_gemm_accepts(x, weight, bias):
+        return default_unquantized_gemm(layer, x, weight, bias)
+    return torch.ops.vllm.hcu_bolt_gemm_a16w16(x.reshape(-1, x.shape[-1]), weight, bias)
 
 
 def select_bolt_gemm(platform):
@@ -70,7 +115,10 @@ def select_bolt_gemm(platform):
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    return _bolt_gemm if get_hcu_config(config).gemm_backend == BOLT_GEEM else None
+    if get_hcu_config(config).gemm_backend != BOLT_GEEM:
+        return None
+    _ensure_bolt_op_registered()
+    return _bolt_gemm_op
 
 
 def apply_to_module(module: ModuleType) -> bool:
