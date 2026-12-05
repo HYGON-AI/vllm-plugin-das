@@ -146,7 +146,8 @@ def publication():
         # This case isolates PCP publication. Host/FP4 have independent
         # reasons to publish the same owned model even when PCP is off.
         s.enter_context(patch.dict(os.environ,{'VLLM_HCU_DSV41_PCP_ATTENTION':'1',
-            'VLLM_HCU_DSV41_ENGRAM_HOST':'0'}))
+            'VLLM_HCU_DSV41_ENGRAM_HOST':'0',
+            'HCU_VLLM_DSV41_CHANNEL_FP8_IMPL':'stock'}))
         s.enter_context(patch.object(activation,'fp4_selected',return_value=False))
         s.enter_context(patch.object(activation,'_state',None));s.enter_context(patch.object(activation,'_failure',None))
         s.enter_context(patch.object(activation,'_is_hcu',return_value=True))
@@ -162,7 +163,8 @@ def publication():
         reject(activation.check_health,ExtensionCommitError)
     with ExitStack() as s:
         s.enter_context(patch.dict(os.environ,{'VLLM_HCU_DSV41_PCP_ATTENTION':'0',
-            'VLLM_HCU_DSV41_ENGRAM_HOST':'0'}))
+            'VLLM_HCU_DSV41_ENGRAM_HOST':'0',
+            'HCU_VLLM_DSV41_CHANNEL_FP8_IMPL':'stock'}))
         s.enter_context(patch.object(activation,'fp4_selected',return_value=False))
         s.enter_context(patch.object(activation,'_state',None));s.enter_context(patch.object(activation,'_failure',None))
         s.enter_context(patch.object(activation,'_is_hcu',return_value=True))

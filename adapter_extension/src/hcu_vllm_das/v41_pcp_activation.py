@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Framework-free discovery of the owned HCU V41 PCP/host target model."""
+"""Framework-free discovery of the owned HCU V41 target model."""
 from __future__ import annotations
 
 import logging
@@ -77,6 +77,18 @@ def host_enabled():
     return _state['host'] if _state is not None else _flag(_HOST_FLAG, default=False)
 
 
+def _channel_fp8_selected():
+    # Activation precedes ModelConfig creation. Follow the existing quantization
+    # admission (including its kill switch), then inspect checkpoint keys in the
+    # owned constructor rather than requiring unrelated PCP/host/FP4 features.
+    return _adapter_module('dsv41_activation').selected_mode() == 'native'
+
+
+def channel_fp8_enabled():
+    return (_state.get('channel_fp8', False) if _state is not None
+            else _channel_fp8_selected())
+
+
 def _profile_policy():
     from .environment import dsv41_profile_worker_enabled
 
@@ -101,6 +113,8 @@ def _q_rope_policy():
 
 def policy_factor():
     policy = (pcp_enabled(), host_enabled(), True) if fp4_selected() else (pcp_enabled(), host_enabled())
+    if channel_fp8_enabled():
+        policy = (*policy, 'channel_fp8')
     auto = _auto_pcp()
     if auto:
         policy = (*policy, 'auto_pcp')
@@ -142,7 +156,8 @@ def _adapter_bindings_valid():
     if _state is None:
         return True
     prefill = _state['enabled'] or _state.get('auto', False)
-    if not (prefill or _state['host'] or _state.get('fp4', False)):
+    if not (prefill or _state['host'] or _state.get('fp4', False)
+            or _state.get('channel_fp8', False)):
         return True
     check_q_rope = getattr(pcp_fork, 'require_q_rope_healthy', None)
     if check_q_rope is not None:
@@ -188,6 +203,7 @@ def check_health():
                     or _flag(_HOST_FLAG, default=False) != _state['host']
                     or (prefill and _profile_policy() != _state['profile_worker'])
                     or fp4_selected() != _state.get('fp4', False)
+                    or _channel_fp8_selected() != _state.get('channel_fp8', False)
                     or inverse_rope_mode() != _state.get('inverse_rope_mode', 'stock')
                     or envs.environment_variables.get(_FACTOR) is not policy_factor
                     or not _adapter_bindings_valid()
@@ -232,10 +248,11 @@ def activate_extension(context):
         from .layer_split_config import register_cli
         layout = register_cli()
         fp4 = fp4_selected()
+        channel_fp8 = _channel_fp8_selected()
         rope_mode = inverse_rope_mode()
         if rope_mode == 'hcu' and not prefill_selected:
             _fatal('Selected inverse RoPE requires the PCP model owner')
-        selected = prefill_selected or host_selected or fp4
+        selected = prefill_selected or host_selected or fp4 or channel_fp8
         _publishing = True
         try:
             import inspect
@@ -272,6 +289,7 @@ def activate_extension(context):
                 layout.register_kv_cache_layout('das-hcu-v41-pcp', _cache_builder, _localize_cache)
             envs.environment_variables[_FACTOR] = policy_factor
             _state = dict(enabled=pcp_selected, auto=auto, host=host_selected, fp4=fp4,
+                          channel_fp8=channel_fp8,
                           inverse_rope_mode=rope_mode,
                           profile_worker=profile_worker,
                           layer_split_layout=layout,

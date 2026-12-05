@@ -151,6 +151,8 @@ def publication(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_DSV41_PCP_ATTENTION", "1")
     monkeypatch.setenv("VLLM_HCU_DSV41_ENGRAM_HOST", "0")
     monkeypatch.setenv("HCU_VLLM_FP4_INDEXER_IMPL", "stock")
+    # Isolate PCP publication from the independent Channel-FP8 model owner.
+    monkeypatch.setenv("HCU_VLLM_DSV41_CHANNEL_FP8_IMPL", "stock")
     monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "1")
     return activation, ExtensionContext("0.5.22", "0.33.0"), selected, ModelRegistry
 
