@@ -25,6 +25,8 @@ def extension_spec():
         name="das-hcu-qwen4-qsa",
         api_version=1,
         priority=54,
-        capabilities=frozenset({"qwen4-qsa-e5m2"}),
+        # Preserve the deployment assertion used by the earlier Qwen3.8
+        # candidate without registering a second QSA execution owner.
+        capabilities=frozenset({"qwen4-qsa-e5m2", "qwen38-qsa-fp8"}),
         activate=activate,
     )
