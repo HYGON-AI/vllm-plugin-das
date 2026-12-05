@@ -12,6 +12,10 @@ from vllm.renderers.chat_utils import (
     parse_chat_messages,
     parse_chat_messages_async,
 )
+from vllm.renderers.chat_utils.chat_message import (
+    TEXT_PART_TYPES,
+    parse_chat_message_content_mm_part,
+)
 from vllm.renderers.inputs import DictPrompt
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
 from vllm.renderers.params import ChatParams
@@ -68,16 +72,24 @@ def _restore_tool_content(
     tool_messages = (message for message in messages if message["role"] == "tool")
     rendered_tools = (message for message in conversation if message["role"] == "tool")
     for message, rendered in zip(tool_messages, rendered_tools, strict=True):
-        if not isinstance(rendered.get("content"), str):
+        normalized = rendered.get("content")
+        if not isinstance(normalized, str):
             continue
         content = message.get("content")
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        rendered["content"] = [
-            {"type": "text", "text": part.get("text", "")}
-            for part in (content or [])
-            if isinstance(part, dict) and part.get("type") == "text"
-        ]
+        texts = [content] if isinstance(content, str) else []
+        if isinstance(content, (list, tuple)):
+            for part in content:
+                if isinstance(part, str):
+                    texts.append(part)
+                else:
+                    part_type, text = parse_chat_message_content_mm_part(part)
+                    if part_type in TEXT_PART_TYPES and isinstance(text, str):
+                        texts.append(text)
+        # Preserve the Core parser's text if the original parts cannot be replayed
+        # (for example, if parsing already consumed a one-shot iterator).
+        if "\n".join(texts) != normalized:
+            texts = [normalized]
+        rendered["content"] = [{"type": "text", "text": text} for text in texts]
 
 
 class Qwen4Renderer(BaseRenderer[HfTokenizer]):

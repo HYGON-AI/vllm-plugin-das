@@ -251,6 +251,53 @@ def test_render_keeps_native_tool_parts():
         ]
 
 
+@pytest.mark.parametrize("async_render", [False, True], ids=["sync", "async"])
+def test_render_keeps_responses_function_output(async_render):
+    from vllm.entrypoints.openai.responses.utils import construct_input_messages
+
+    messages = construct_input_messages(
+        request_input=[
+            {
+                "type": "function_call_output",
+                "call_id": "call-a",
+                "output": [
+                    {"type": "input_text", "text": "42"},
+                    {"type": "input_text", "text": "Second\nline"},
+                ],
+            }
+        ]
+    )
+    tokenizer = StubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    if async_render:
+        asyncio.run(renderer.render_messages_async(messages, ChatParams()))
+    else:
+        renderer.render_messages(messages, ChatParams())
+
+    [tool] = tokenizer.conversations[-1]
+    assert tool["tool_call_id"] == "call-a"
+    assert tool["content"] == [
+        {"type": "text", "text": "42"},
+        {"type": "text", "text": "Second\nline"},
+    ]
+
+
+def test_render_keeps_core_text_when_tool_parts_are_consumed():
+    messages = [
+        {
+            "role": "tool",
+            "tool_call_id": "call-a",
+            "content": iter(
+                [{"type": "text", "text": "42"}, {"type": "text", "text": "units"}]
+            ),
+        }
+    ]
+    tokenizer = StubTokenizer()
+    _make_renderer(tokenizer).render_messages(messages, ChatParams())
+    [tool] = tokenizer.conversations[-1]
+    assert tool["content"] == [{"type": "text", "text": "42\nunits"}]
+
+
 @pytest.mark.parametrize("arguments", ["{not json", "[1, 2]", ""])
 def test_render_coerces_replayed_malformed_tool_arguments(arguments):
     # Replayed model output renders best-effort instead of failing every later
