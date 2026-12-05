@@ -973,6 +973,9 @@ def test_m3_mixed_attention_page_selection(monkeypatch, dtype):
         def get_name(cls):
             return "MINIMAX_M3_SPARSE"
 
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(
+            model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"]))))
     spec = SimpleNamespace(dtype=dtype)
     backend = flash.HcuFlashAttentionBackend
     monkeypatch.setattr(backend, "get_name", classmethod(lambda cls: "FLASH_ATTN"), raising=False)
@@ -1011,3 +1014,20 @@ def test_bf16_128_pages_use_bounded_gather(monkeypatch, layout, max_q):
     assert calls[0][0] is vendor
     assert calls[0][1]["k"] is key
     assert calls[0][1]["layout"] == ("bhsd" if layout == "LBHNC" else "bshd")
+
+
+@pytest.mark.parametrize("model_type,architectures", [
+    ("qwen3", ["Qwen3ForCausalLM"]),
+    ("minimax_m3_vl", ["OtherModel"]),
+    ("other", ["MiniMaxM3SparseForConditionalGeneration"]),
+])
+def test_non_m3_bf16_retains_64_token_kernel(monkeypatch, model_type, architectures):
+    flash = load_flash_attention(monkeypatch)
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(
+            model_type=model_type, architectures=architectures))))
+    assert flash.HcuFlashAttentionBackend.get_supported_kernel_block_sizes(
+        SimpleNamespace(dtype=torch.bfloat16)) == [64]
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: None)
+    assert flash.HcuFlashAttentionBackend.get_supported_kernel_block_sizes(
+        SimpleNamespace(dtype=torch.bfloat16)) == [64]

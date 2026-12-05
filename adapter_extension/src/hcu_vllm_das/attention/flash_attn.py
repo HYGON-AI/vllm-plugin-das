@@ -465,7 +465,13 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
         # M3 mixes 128-token sparse pages with ordinary dense BF16 layers.
         # The HCU vendor paged gather supports 32/64/128-token pages; keep
         # the established 64-token contract for other storage dtypes.
-        if getattr(kv_cache_spec, "dtype", None) == torch.bfloat16:
+        config = get_current_vllm_config_or_none()
+        model = getattr(config, "model_config", None)
+        hf = getattr(model, "hf_config", None)
+        architectures = getattr(hf, "architectures", ()) or ()
+        if (getattr(kv_cache_spec, "dtype", None) == torch.bfloat16
+                and getattr(hf, "model_type", None) == "minimax_m3_vl"
+                and architectures == ["MiniMaxM3SparseForConditionalGeneration"]):
             return [_KERNEL_BLOCK_SIZE, 128]
         return [_KERNEL_BLOCK_SIZE]
 
