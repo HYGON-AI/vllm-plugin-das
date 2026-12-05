@@ -105,7 +105,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         block_table=compressed_pages, token_to_req=token_to_req,
         logical_positions=positions, seq_lens=lengths,
     )
-    main = SimpleNamespace(block_table=main_pages, num_actual_tokens=2)
+    main = SimpleNamespace(
+        block_table=main_pages, num_actual_tokens=2, max_seq_len=32,
+    )
     index_query = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
     assert indexer._select(layer.indexer, index_query, side, idx) is idx
     assert select.call_args.args[2] is compressed_pages
@@ -137,6 +139,18 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.kwargs["k_scale"] is layer._k_scale
     assert reader.call_args.kwargs["v_scale"] is layer._v_scale
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
+
+    selected = reader.call_args.args[3]
+    assert selected.shape == (2, 32 if cache_dtype == "fp8_e4m3" else 2051)
+    assert selected.data_ptr() == idx.data_ptr()
+    assert selected.stride(0) == idx.stride(0)
+
+    # FULL replay reserves the full model-length capacity.
+    main.max_seq_len = 32768
+    implementation.forward_qsa(
+        layer.impl, layer, q, None, None, kv, main, out, token_to_req,
+    )
+    assert reader.call_args.args[3].shape == idx.shape
 
 
 @pytest.mark.parametrize(

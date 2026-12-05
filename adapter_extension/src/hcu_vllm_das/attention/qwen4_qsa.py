@@ -199,8 +199,15 @@ def install():
         output.zero_()
         if n:
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            logical_indices = layer.topk_indices_buffer[:n]
+            max_seq_len = attn_metadata.max_seq_len
+            if self.kv_cache_dtype == _E4M3 and 0 < max_seq_len < logical_indices.shape[1]:
+                # The native selector packs valid tokens, including the causal
+                # tail, before padding. FULL capture uses the model length bound.
+                width = (max_seq_len + 15) // 16 * 16
+                logical_indices = logical_indices[:, :width]
             vendor(
-                query[:n], key_cache, value_cache, layer.topk_indices_buffer[:n],
+                query[:n], key_cache, value_cache, logical_indices,
                 attn_metadata.block_table, token_to_req[:n], out=output[:n],
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
                 kv_cache_dtype=self.kv_cache_dtype,
