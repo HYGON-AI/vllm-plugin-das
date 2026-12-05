@@ -476,6 +476,50 @@ def _uses_direct_paged_attention(arguments: dict[str, Any]) -> bool:
     )
 
 
+def _gather_prefill_pages(arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Materialize the active 128-token pages for the vendor prefill ABI.
+
+    The gfx946 prefix-prefill kernel requires physically contiguous Q/K/V. A
+    128-token page is also the fused K/V allocation unit, so the logical K/V
+    views carry a two-page stride and fail that check. Queries of at most 16
+    tokens stay on the prefix-decode kernel, which accepts the strides; only
+    the prefill kernel needs a copy. Gather the pages this batch reads and
+    remap the table, so the copy is bounded by the request, not the cache.
+    """
+    q, k, v = (arguments.get(name) for name in ("q", "k", "v"))
+    table, seqused = arguments.get("block_table"), arguments.get("seqused_k")
+    if not all(isinstance(tensor, torch.Tensor) for tensor in (q, k, v, table, seqused)):
+        return None
+    if arguments.get("layout", "bshd") != "bshd":
+        return None
+    if q.ndim != 3 or k.ndim != 4 or k.shape != v.shape:
+        return None
+    page = k.shape[1]
+    if page != 128 or k.is_contiguous():
+        return None
+    max_q = arguments.get("max_seqlen_q")
+    if max_q is None or int(max_q) <= 16:
+        return None
+    # Only the leading ceil(seqused_k / page) table entries are real; the rest
+    # may hold stale page IDs that must not be pulled into the copy.
+    per_row = (seqused.long() + page - 1) // page
+    used = torch.arange(table.shape[1], device=table.device) < per_row[:, None]
+    ids = table.long()[used]
+    if ids.numel() == 0:
+        return None
+    unique, inverse = torch.unique(ids, return_inverse=True)
+    remapped = torch.zeros_like(table)
+    remapped[used] = inverse.to(table.dtype)
+    prepared = dict(arguments)
+    prepared.update(
+        q=q.contiguous(),
+        k=k.index_select(0, unique).contiguous(),
+        v=v.index_select(0, unique).contiguous(),
+        block_table=remapped.contiguous(),
+    )
+    return prepared
+
+
 def _page_view(cache: torch.Tensor) -> tuple[torch.Tensor, int | None]:
     """Expose dense virtual pages for an interleaved K/V cache view.
 
@@ -719,6 +763,9 @@ def run_paged_attention(
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
     # Match the vendor's 64-token direct-PA admission, including uniform MTP.
     if not _uses_direct_paged_attention(kwargs):
+        prefill = _gather_prefill_pages(kwargs)
+        if prefill is not None:
+            return vendor(**prefill)
         return vendor(**kwargs)
 
     arguments = dict(kwargs)
