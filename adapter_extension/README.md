@@ -29,6 +29,17 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## Qwen4-35B-A3B
+
+The Adapter loads the Qwen4 MoE compatibility extension at startup. The
+released `qwen4_moe` checkpoint uses Core 0.33's Qwen4Exp execution path.
+The default tokenizer mode selects Qwen4's native chat encoder for this
+checkpoint. Enable the Qwen4 output protocol with `--reasoning-parser qwen4`
+and `--enable-auto-tool-choice --tool-call-parser qwen4`.
+
+Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
+with prefix caching, FULL_AND_PIECEWISE, and MTP3.
+
 ## V4.1 indexer cache default
 
 With the paired Adapter's V4.1 default policy, `indexer_kv_dtype=auto` resolves
