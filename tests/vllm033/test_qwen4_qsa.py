@@ -12,8 +12,13 @@ import torch
     ("num_speculative_tokens", "aligned_block_size", "ring_capacity"),
     [(3, 3200, 8), (7, 2208, 12)],
 )
-def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
+@pytest.mark.parametrize(("cache_dtype", "arch"), [
+    ("fp8_e5m2", "gfx936"),
+    ("fp8_e4m3", "gfx938"),
+])
+def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
+    cache_dtype, arch,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from vllm.models.qwen4_exp.common.qsa_cache import (
@@ -32,7 +37,7 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda, "get_device_properties",
-        lambda _: SimpleNamespace(gcnArchName="gfx936:sramecc+:xnack-"),
+        lambda _: SimpleNamespace(gcnArchName=f"{arch}:sramecc+:xnack-"),
     )
 
     def init(layer, *, vllm_config, **kwargs):
@@ -62,11 +67,10 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch.setattr(attention, "__init__", init)
     monkeypatch.setattr(indexer, "_select", original_select)
     monkeypatch.setattr(implementation, "forward_qsa", implementation.forward_qsa)
-    monkeypatch.setattr(
-        implementation, "do_kv_cache_update", implementation.do_kv_cache_update,
-    )
+    core_writer = Mock()
+    monkeypatch.setattr(implementation, "do_kv_cache_update", core_writer)
     provider.install()
-    cache_config = SimpleNamespace(cache_dtype="fp8_e5m2", block_size=16)
+    cache_config = SimpleNamespace(cache_dtype=cache_dtype, block_size=16)
     compilation_config = SimpleNamespace(static_forward_context={})
     vllm_config = SimpleNamespace(
         cache_config=cache_config, compilation_config=compilation_config,
@@ -74,11 +78,11 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     layer = SimpleNamespace()
     attention.__init__(layer, vllm_config=vllm_config, config=None, layer_id=3)
-    assert cache_config.cache_dtype == "fp8_e5m2"
+    assert cache_config.cache_dtype == cache_dtype
     assert layer.kv_cache_torch_dtype == torch.uint8
-    assert layer.impl.kv_cache_dtype == "fp8_e5m2"
+    assert layer.impl.kv_cache_dtype == cache_dtype
     assert not layer.use_fused_qsa_prepare
-    assert layer.attn_backend.supports_kv_cache_dtype("fp8_e5m2")
+    assert layer.attn_backend.supports_kv_cache_dtype(cache_dtype)
 
     # Core resolves the hybrid attention block size after model construction.
     cache_config.block_size = aligned_block_size
@@ -118,13 +122,18 @@ def test_qwen4_e5m2_keeps_bf16_indexer_and_routes_the_paged_cache(
     kv = torch.zeros((2, 2, 16, 512), dtype=torch.uint8)
     slots = torch.tensor([0, 17])
     implementation.do_kv_cache_update(layer.impl, layer, key, key, kv, slots)
-    assert writer.call_args.args[2].shape == (2, 16, 2, 256)
-    assert writer.call_args.args[5:] == (layer._k_scale, layer._v_scale)
+    if cache_dtype == "fp8_e5m2":
+        assert writer.call_args.args[2].shape == (2, 16, 2, 256)
+        assert writer.call_args.args[5:] == (layer._k_scale, layer._v_scale)
+        core_writer.assert_not_called()
+    else:
+        core_writer.assert_called_once_with(layer.impl, layer, key, key, kv, slots)
+        writer.assert_not_called()
     assert implementation.forward_qsa(
         layer.impl, layer, q, None, None, kv, main, out, token_to_req,
     ) is out
     assert reader.call_args.args[4] is main_pages
-    assert reader.call_args.kwargs["kv_cache_dtype"] == "fp8_e5m2"
+    assert reader.call_args.kwargs["kv_cache_dtype"] == cache_dtype
     assert reader.call_args.kwargs["k_scale"] is layer._k_scale
     assert reader.call_args.kwargs["v_scale"] is layer._v_scale
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
