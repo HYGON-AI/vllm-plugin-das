@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from test_flash_attention_hcu import _make_impl, _reference_attention
 
 pytestmark = [pytest.mark.hcu, pytest.mark.skipif(
@@ -76,8 +75,8 @@ def test_native_packed_decode_writer_strides_and_graph(layout, cache_dtype, kvhe
 
     def run():
         impl.do_kv_cache_update(layer, keys, values, packed, slots)
-        extra = {} if cache_dtype == "auto" else dict(
-            k_descale=ks.expand(batch, kvheads), v_descale=vs.expand(batch, kvheads))
+        extra = {} if cache_dtype == "auto" else {
+            "k_descale": ks.expand(batch, kvheads), "v_descale": vs.expand(batch, kvheads)}
         result = impl._run_flash_attention(q=query, k=k, v=v, out=output,
             cu_seqlens_q=cuq, seqused_k=lens, max_seqlen_q=1,
             max_seqlen_k=capacity, block_table=table, causal=True,
@@ -104,3 +103,25 @@ def test_native_packed_decode_writer_strides_and_graph(layout, cache_dtype, kvhe
         assert bool((backing[:offset] == 0).all()) and bool((backing[-17:] == 0).all())
         assert addresses == [t.data_ptr() for t in (packed, query, output, table, lens, cuq, ks, vs)]
         previous = observed
+
+
+@pytest.mark.parametrize('layout', ['LBHNC', 'LBNHC'])
+@pytest.mark.parametrize('cache_dtype', ['fp8_e4m3', 'fp8_e5m2'])
+@pytest.mark.parametrize('padding', [0, 64])
+def test_forced_oversized_decode_numerics_and_graph(monkeypatch, layout, cache_dtype, padding):
+    """Qualify the fallback with small buffers and a forced byte-span limit."""
+    from hcu_vllm_das.attention import oversized_pa, paged_attention
+
+    calls = []
+    original = paged_attention.run_stride_aware_paged_attention
+
+    def stride_aware(arguments):
+        calls.append(True)
+        return original(arguments)
+
+    monkeypatch.setattr(oversized_pa, '_INT32_MAX', 1)
+    monkeypatch.setattr(paged_attention, 'run_stride_aware_paged_attention', stride_aware)
+    test_native_packed_decode_writer_strides_and_graph(
+        layout, cache_dtype, 1, 64, padding,
+    )
+    assert calls, 'the oversized stride-aware branch must actually execute'

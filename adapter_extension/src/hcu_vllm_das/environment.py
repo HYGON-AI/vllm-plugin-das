@@ -54,11 +54,6 @@ def fp8_fusions_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
-def qwen38_qsa_enabled() -> bool:
-    """Honor the existing master rollback for the model-specific provider."""
-    return _flag(_MASTER_SWITCH, default=True)
-
-
 def dsv41_profile_worker_enabled() -> bool:
     """Use rank-local PCP memory profiling by default; allow explicit rollback.
 
