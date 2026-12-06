@@ -137,6 +137,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         names = set(archive.namelist())
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
+        assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names
         installed = tmp_path / "installed"

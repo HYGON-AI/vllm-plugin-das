@@ -8,6 +8,28 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def restore_qsa_installation(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    originals = [
+        (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
+        (provider.QSAIndexer, '_select'),
+        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
+        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
+        (CudaGraphManager, 'capture'),
+        (GPUModelRunner, 'gather_batch_req_state'),
+    ]
+    originals = [(owner, name, getattr(owner, name)) for owner, name in originals]
+    for owner, name, value in originals:
+        monkeypatch.setattr(owner, name, value)
+    yield
+    monkeypatch.undo()
+    assert all(getattr(owner, name) is value for owner, name, value in originals)
+
+
 @pytest.mark.parametrize(
     ("num_speculative_tokens", "aligned_block_size", "ring_capacity"),
     [(3, 3200, 8), (7, 2208, 12)],

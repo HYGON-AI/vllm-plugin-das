@@ -11,6 +11,7 @@ import torch
 from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
 
+from hcu_vllm_das.attention import qwen4_graph_dispatch
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 
 # Core's QSA imports its model module. Start with the model, as Core's
@@ -218,6 +219,20 @@ def install():
             ):
                 side = layer.indexer._metadata()
                 use_mmac = side is not None and side[0].num_prefill_tokens == n
+            if (
+                qwen4_graph_dispatch.in_target_full_capture()
+                and self.kv_cache_dtype == _E4M3
+                and 1 <= n <= 128
+                and query.shape[1:] == (8, 256)
+                and key_cache.shape[-2:] == (1, 256)
+                and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = (
+                    side is not None
+                    and getattr(side[0], "num_prefill_tokens", None) == 0
+                    and getattr(side[0], "num_decode_tokens", None) == n
+                )
             if use_mmac:
                 # The native E4M3 MMAC reader takes twelve query heads per
                 # KV head. Each query head's attention is independent.
@@ -231,8 +246,27 @@ def install():
             )
             if use_mmac:
                 output[:n].copy_(attention_output[:, :8])
+                if (
+                    n <= 128
+                    and qwen4_graph_dispatch.in_target_full_warmup()
+                    and query.device.type == "cuda"
+                    and not getattr(self, "_hcu_qsa_g12_warmup_logged", False)
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    qwen4_graph_dispatch.logger.info(
+                        "Qwen4 G12 warmup vendor receipt layer=%s n=%s heads=%s "
+                        "side_decode=%s side_prefill=%s scope=%s",
+                        getattr(layer, "layer_name", None), n, attention_query.shape[1],
+                        side[0].num_decode_tokens, side[0].num_prefill_tokens,
+                        qwen4_graph_dispatch.in_target_full_capture(),
+                    )
+                    self._hcu_qsa_g12_warmup_logged = True
         return output
 
+    qwen4_graph_dispatch.install(
+        (core_model.Qwen4ExpForConditionalGeneration, core_model.Qwen4ExpForCausalLM),
+        attention,
+    )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
     QSAIndexer._select = select
