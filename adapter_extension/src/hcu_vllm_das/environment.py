@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
+import hashlib
+from pathlib import Path
 
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -15,6 +18,7 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
+QSA_SELECTOR_COMPILE_FACTOR = "VLLM_HCU_DAS_QSA_SELECTOR_POLICY"
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -52,6 +56,69 @@ def fp8_fusions_enabled() -> bool:
     enabled. The same effective policy must control binding and cache identity.
     """
     return _flag(_MASTER_SWITCH, default=True)
+
+
+def qsa_selector_policy() -> str:
+    """Keep upstream defaults unless the legacy selector switch is explicit.
+
+    This selects the indexer only; E5M2 main-cache storage still needs its
+    native reader. General QSA reader/backend routing is a separate feature.
+    """
+    master = fp8_fusions_enabled()
+    name = "VLLM_HCU_QSA_FUSED_SELECT"
+    if name not in os.environ:
+        return "auto" if master else "core"
+    if not _flag(name, default=False):
+        return "core"
+    backend = os.environ.get("VLLM_HCU_QSA_BACKEND", "cutlass").strip().lower()
+    if not master or backend != "cutlass":
+        raise ValueError(
+            f"{name}=1 requires VLLM_HCU_USE_CUSTOM_OPS=1 and the "
+            "FlashAttention/cutlass selector; incompatible backend requested"
+        )
+    return "fused"
+
+
+@lru_cache(maxsize=1)
+def _qsa_selector_source_digest() -> str:
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in ("environment.py", "qwen4_qsa_activation.py", "attention/qwen4_qsa.py",
+                 "attention/qwen4_qsa_bf16.py"):
+        digest.update(name.encode())
+        digest.update((root / name).read_bytes())
+    return digest.hexdigest()
+
+
+def qsa_selector_compile_factor() -> str:
+    return _qsa_selector_source_digest() + ":" + qsa_selector_policy()
+
+
+def validate_qsa_compile_factor(vllm_envs: object) -> None:
+    qsa_selector_policy()
+    registry = getattr(vllm_envs, "environment_variables", None)
+    if not isinstance(registry, dict) or not callable(
+        getattr(vllm_envs, "compile_factors", None)
+    ):
+        raise RuntimeError("vLLM environment compile-factor registry is unavailable")
+    existing = registry.get(QSA_SELECTOR_COMPILE_FACTOR)
+    if existing is not None and existing is not qsa_selector_compile_factor:
+        raise RuntimeError("QSA selector compile factor has another owner")
+    cached = getattr(vllm_envs, "_is_envs_cache_enabled", lambda: False)()
+    if existing is None and cached:
+        raise RuntimeError("register QSA selector policy before environment caching")
+
+
+def register_qsa_compile_factor(vllm_envs: object) -> None:
+    validate_qsa_compile_factor(vllm_envs)
+    vllm_envs.environment_variables[QSA_SELECTOR_COMPILE_FACTOR] = qsa_selector_compile_factor
+
+
+def owns_qsa_compile_factor(vllm_envs: object) -> bool:
+    registry = getattr(vllm_envs, "environment_variables", None)
+    return isinstance(registry, dict) and registry.get(
+        QSA_SELECTOR_COMPILE_FACTOR
+    ) is qsa_selector_compile_factor
 
 
 def dsv41_profile_worker_enabled() -> bool:

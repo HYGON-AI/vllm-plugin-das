@@ -4,6 +4,11 @@ Independent Flash public-registry publication and health contract:
 [v0.33 provider ownership](../docs/validation/vllm033-upgrade.md#ownership-and-changes). Its
 activation dependencies are independent of the optional RMS provider.
 
+For E5M2 with `VLLM_HCU_QSA_FUSED_SELECT=0`, Core still chooses the token
+multiset. The provider orders those indices before native attention, retaining
+duplicates and trailing padding: Core TopK order is unspecified and native
+FP8 accumulation depends on that order. This does not resolve boundary ties.
+
 `hcu-vllm-das-plugin` is the optimization-only extension for official vLLM
 0.33 and `adapter-das`. The adapter owns the HCU platform and runtime
 lifecycle; this wheel contributes optional, independently removable operator
@@ -808,6 +813,43 @@ are not serving throughput or TTFT measurements.
 Restart with `HCU_VLLM_HY4_FUSED_ROUTING=0` to disable this policy, or
 `VLLM_HCU_USE_CUSTOM_OPS=0` for the master rollback. Changing a captured policy
 requires restarting the service.
+
+## Qwen3.8 Flash QSA selector policy
+
+The existing `das_hcu_qwen4_qsa` extension owns this policy; no additional
+model or attention provider is registered. The legacy
+`VLLM_HCU_QSA_FUSED_SELECT` switch controls selection independently of the
+E5M2 cache reader:
+
+Require this optional owner when requesting a selector policy:
+`HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=qwen4-qsa-e5m2`. The host then rejects
+activation errors instead of treating an unavailable optional extension as a
+recoverable discovery failure. The historical `qwen38-qsa-fp8` alias also works.
+
+| Setting | BF16 main cache | FP8 main cache |
+| --- | --- | --- |
+| Unset | Official policy: gfx938 native selector for eligible large batches, otherwise Core | FlashAttention fused selector |
+| `0` | Core selector | Core selector, native FP8 reader retained |
+| `1` | FlashAttention fused selector | FlashAttention fused selector |
+
+Explicit `1` requires the custom-ops master switch to remain enabled and,
+if specified, `VLLM_HCU_QSA_BACKEND=cutlass`. Unsupported combinations fail
+instead of silently changing selection. This does not implement the legacy
+Triton/FlashAttention/BoltOPs reader-routing feature. Preserve the official
+E5M2/gfx936 and E4M3/gfx938 admission and BF16 reader policy. Current migration
+device/model qualification covers gfx936; gfx938 policy tests use CPU doubles
+and do not establish device or model acceptance.
+
+Set the policy before worker activation and restart the service when changing
+it. The effective policy and provider source digest participate in Core's
+compile-factor registry; the extension health callback rejects policy or
+execution-owner changes after publication. Master rollback
+`VLLM_HCU_USE_CUSTOM_OPS=0` selects Core while retaining the E5M2 reader required
+by an E5M2 cache.
+
+CPU contract tests and native selector parity/changed-length Graph tests are
+in `tests/vllm033/test_qwen4_qsa_policy*.py`. Component results do not qualify
+an untested model, cache format, or serving topology.
 
 ## Adapter directory layouts
 
