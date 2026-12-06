@@ -252,6 +252,20 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 return FixedHTReplayModelState
         return super().get_model_state_cls()
 
+    def _bind_serialized_fp8_projections(self, vllm_config):
+        from ..quantization.v41_fp8_projections import (
+            bind_vocab_head, bind_wo_a, projection_keys,
+        )
+
+        keys = projection_keys(vllm_config)
+        bind_wo_a(self.language_model.model.layers, keys, "layers")
+        # The checkpoint namespace is shared by all PP ranks, including ranks
+        # whose lm_head is a placeholder skipped by the native weight loader.
+        self._hcu_serialized_fp8_lm_head = "head.weight_scale_inv" in keys
+        self._hcu_fp8_lm_head = bind_vocab_head(
+            self.language_model.lm_head, keys, "head"
+        )
+
     def __init__(self, *, vllm_config, prefix=''):
         from ..v41_pcp_activation import pcp_enabled_for, registration_is_auto_only
 
@@ -262,6 +276,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         if uses_pcp and not pcp_enabled and registration_is_auto_only():
             validate_layer_split_policy(vllm_config)
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+            self._bind_serialized_fp8_projections(vllm_config)
             return
         if uses_pcp:
             from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
@@ -302,6 +317,8 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 # PCP1 without the explicit host route remains fully native.
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+        self._bind_serialized_fp8_projections(vllm_config)
+
         if uses_pcp:
             from ..inverse_rope_pcp import prepare_worker_model
 
@@ -337,6 +354,12 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 ("language_model.lm_head.weight_scale" if name == "head.weight_scale" else name,
                  value)
                 for name, value in weights
+            )
+        elif getattr(self, "_hcu_serialized_fp8_lm_head", False):
+            weights = (
+                ("language_model.lm_head.weight_scale_inv"
+                 if name == "head.weight_scale_inv" else name, tensor)
+                for name, tensor in weights
             )
         return super().load_weights(weights)
 
