@@ -67,6 +67,15 @@ native cache rebinding. Instance batching belongs only to HCUHiSparseConnector.
 Compare warmed serving results with identical model length, memory policy and
 request counts. Inspect preemptions and running concurrency alongside tokens/s;
 CPU descriptor gains alone do not qualify end-to-end performance.
+The paired source evidence and server/client commands are in
+[Plugin #606](https://github.com/HYGON-AI/vllm-plugin-das/pull/606), with the
+large-registration native dependency in
+[Adapter #295](https://github.com/HYGON-AI/adapter-das/pull/295).
+Retain both 64-request repeats; do not compare them with the older 128-request
+cohort. A 64K workload can finish without any host reads, so require nonzero
+native H2D evidence. The 3GiB forced-host budget is functional coverage rather
+than a deployment recommendation. Keep CPU suites outside timed windows;
+suspending them can invalidate subprocess-timeout tests.
 
 The paired gfx936 TP4 profile uses `FLASHMLA_SPARSE`, `fp8_ds_mla`, AITER,
 DFly5 and `FULL_AND_PIECEWISE`. Use `--attention-config` with a `hisparse_config`

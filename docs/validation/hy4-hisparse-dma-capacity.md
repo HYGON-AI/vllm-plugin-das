@@ -50,7 +50,8 @@ Track DFly acceptance, actual H2D misses/bytes, running requests, preemptions,
 TTFT and TPOT. Enabling HiSparse alone does not prove host swapping. Setting
 64 maximum sequences does not guarantee enough KV capacity to run all 64.
 Neither a 5% HiSparse regression limit nor the overall throughput target is
-certified by these CPU checks. Full-model paired qualification is pending.
+certified by these CPU checks. The scoped serving results below supplement
+the component tests; they do not certify the overall optimization target.
 
 ### First paired serving result, 2026-12-06
 
@@ -75,16 +76,38 @@ it was an assertion failure, not a sandbox timeout. The score difference is
 This is one HiSparse-on/off comparison with GPU-resident KV, not an isolated
 before/after DMA speedup. No H2D was observed in this short workload. The older
 fixed 12GiB/128-request cohort is different and must not be used as this run's
-denominator. Actual-swap coverage and a final byte-identical-source repeat are
-still pending; this table does not qualify the actual-swap 5% limit or the
-overall 150% throughput target.
+denominator. This table does not qualify the actual-swap 5% limit or the
+overall 150% throughput target. DFly counters span the whole CLI invocation,
+including its initial single-prompt check; throughput and latency come from
+the CLI's timed 64-request result.
+
+The final byte-identical production source was repeated with the same settings:
+HumanEval 64/64, output 724.24 tok/s, P95 TTFT 36178.88 ms, P95 TPOT 68.05 ms,
+DFly acceptance 77.81%, mean accepted length 4.89, zero preemptions. Retain
+both candidate runs rather than selecting the higher throughput result.
+
+### Forced host-path coverage
+
+The automatic-KV 64K/C16 functional run completed 16/16 requests but did not
+produce observed H2D, even after a separate metrics drain. It is not evidence
+of host swapping.
+
+A separate run kept the same model, DFly5 and Graph configuration and set
+`--kv-cache-memory-bytes 3221225472` solely to force host residency. With
+four concurrent 65536-input/1536-output requests, all 4/4 completed with zero
+preemptions. Native cumulative snapshots after a separate C1 decode drain
+reported 13674960 misses and 8970773760 H2D bytes. These counters cross phases,
+so this is actual-transfer evidence, not an exact long-window byte volume or
+a warmed latency comparison. HumanEval first64/C64 in this constrained-cache
+service was 63/64 (HumanEval/47). Runtime logs show FULL and PIECEWISE execution.
+The three-GiB budget is a functional test, not a recommended deployment size.
 
 Installed HiSparse portable checks passed 78 tests and 21 subtests, with three
 hardware-marked cases deselected and no JUnit skips/failures/errors. The full
 4033-case portable attempt was interrupted after the test harness suspended
 its process tree and caused a 90-second subprocess timeout. The identified
 fork-after-active test passed on an unsuspended isolated rerun; the entire
-portable tier has not passed and must be rerun without suspension.
+portable tier has not passed; an unsuspended rerun starts after serving tests.
 
 Native large-host-region registration also requires the companion
 [Adapter #295](https://github.com/HYGON-AI/adapter-das/pull/295) fix and its rebuilt
