@@ -206,12 +206,31 @@ def install():
                 # tail, before padding. FULL capture uses the model length bound.
                 width = (max_seq_len + 15) // 16 * 16
                 logical_indices = logical_indices[:, :width]
+            attention_query, attention_output = query[:n], output[:n]
+            use_mmac = False
+            if (
+                self.kv_cache_dtype == _E4M3
+                and n >= 512
+                and max_seq_len >= 2048
+                and attn_metadata.max_query_len >= 512
+                and query.shape[1:] == (8, 256)
+                and key_cache.shape[-2:] == (1, 256)
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = side is not None and side[0].num_prefill_tokens == n
+            if use_mmac:
+                # The native E4M3 MMAC reader takes twelve query heads per
+                # KV head. Each query head's attention is independent.
+                attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
+                attention_output = torch.empty_like(attention_query)
             vendor(
-                query[:n], key_cache, value_cache, logical_indices,
-                attn_metadata.block_table, token_to_req[:n], out=output[:n],
+                attention_query, key_cache, value_cache, logical_indices,
+                attn_metadata.block_table, token_to_req[:n], out=attention_output,
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
+            if use_mmac:
+                output[:n].copy_(attention_output[:, :8])
         return output
 
     initialize._hcu_vendor_qsa = True

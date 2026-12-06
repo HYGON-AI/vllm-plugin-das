@@ -152,6 +152,36 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     assert reader.call_args.args[3].shape == idx.shape
 
+    # The native E4M3 G12 path preserves the real eight Q heads and scales.
+    main.max_seq_len = 2144
+    main.max_query_len = 512
+    side.num_prefill_tokens = 512
+    layer.indexer._metadata = lambda: (side, side)
+    layer.topk_indices_buffer = torch.zeros((512, 2051), dtype=torch.int32)
+    query = torch.ones((512, 8, 256), dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    requests = torch.zeros(512, dtype=torch.int32)
+    main.num_actual_tokens = 512
+    kv = torch.zeros((2, 1, 16, 512), dtype=torch.uint8)
+    reader.side_effect = lambda q, *args, out, **kwargs: out.copy_(q)
+    implementation.forward_qsa(
+        layer.impl, layer, query, None, None, kv, main, output, requests,
+    )
+    sent = reader.call_args.args[0]
+    assert sent.shape[1] == (12 if cache_dtype == "fp8_e4m3" else 8)
+    torch.testing.assert_close(output, query, rtol=0, atol=0)
+    if cache_dtype == "fp8_e4m3":
+        assert not sent[:, 8:].count_nonzero()
+
+    # Mixed and short steps retain the original eight-head caller.
+    for context, prefill in ((4096, 511), (1024, 512)):
+        main.max_seq_len = context
+        side.num_prefill_tokens = prefill
+        implementation.forward_qsa(
+            layer.impl, layer, query, None, None, kv, main, output, requests,
+        )
+        assert reader.call_args.args[0].shape[1] == 8
+
 
 @pytest.mark.parametrize(
     ("arch", "rows", "native_available", "use_vendor"),
