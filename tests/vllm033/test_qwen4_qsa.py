@@ -16,10 +16,18 @@ import torch
     ("fp8_e5m2", "gfx936"),
     ("fp8_e4m3", "gfx938"),
 ])
+@pytest.mark.parametrize("selector_mode", ["default", "core", "fused"])
+@pytest.mark.parametrize("strided_out", [False, True])
 def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
-    cache_dtype, arch,
+    cache_dtype, arch, selector_mode, strided_out,
 ):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_SELECT", raising=False)
+    monkeypatch.delenv("VLLM_HCU_QSA_BACKEND", raising=False)
+    if selector_mode != "default":
+        monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT",
+                           "0" if selector_mode == "core" else "1")
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from vllm.models.qwen4_exp.common.qsa_cache import (
         QSACompressedKeyCache,
@@ -29,10 +37,17 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     attention = provider.qsa.Qwen4ExpQSAAttention
     indexer = provider.QSAIndexer
     implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
-    select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
+    def native_select(*args, **kwargs):
+        out = kwargs["out"]
+        if out is None:
+            return torch.full((args[0].shape[0], 2051), 7, dtype=torch.int32)
+        return out.fill_(7)
+
+    select = Mock(side_effect=native_select)
     reader = Mock()
     writer = Mock()
     monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (select, reader))
+    monkeypatch.setattr(provider, "_load_fp8_reader", lambda: reader, raising=False)
     monkeypatch.setattr(provider, "reshape_and_cache_e5m2", writer)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -69,7 +84,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch.setattr(implementation, "forward_qsa", implementation.forward_qsa)
     core_writer = Mock()
     monkeypatch.setattr(implementation, "do_kv_cache_update", core_writer)
-    provider.install()
+    health = provider.install()
     cache_config = SimpleNamespace(cache_dtype=cache_dtype, block_size=16)
     compilation_config = SimpleNamespace(static_forward_context={})
     vllm_config = SimpleNamespace(
@@ -95,7 +110,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert compressed_spec.tokens_per_state == 4
     assert raw_spec.dtype == compressed_spec.dtype == torch.bfloat16
 
-    idx = torch.zeros((2, 2051), dtype=torch.int32)
+    idx = torch.zeros((2, 4102 if strided_out else 2051), dtype=torch.int32)
+    if strided_out:
+        idx = idx[:, ::2]
     compressed_pages = torch.tensor([[1, 0]], dtype=torch.int32)
     main_pages = torch.tensor([[0, 1]], dtype=torch.int32)
     token_to_req = torch.zeros(2, dtype=torch.int32)
@@ -107,11 +124,26 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     main = SimpleNamespace(block_table=main_pages, num_actual_tokens=2)
     index_query = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
+    if selector_mode == "core":
+        idx.fill_(-1)
+        idx[:, :5] = torch.tensor([8, 2, -1, 6, 2], dtype=torch.int32)
+    original_select.return_value = idx
     assert indexer._select(layer.indexer, index_query, side, idx) is idx
-    assert select.call_args.args[2] is compressed_pages
-    assert select.call_args.kwargs["out"] is idx
+    if selector_mode == "core":
+        select.assert_not_called()
+        original_select.assert_called_once_with(layer.indexer, index_query, side, idx)
+        # Native attention reduces values in selected-index order. Preserve
+        # Core's selected multiset while fixing order and trailing padding.
+        expected_indices = torch.full_like(idx, -1)
+        expected_indices[:, :4] = torch.tensor([2, 2, 6, 8], dtype=torch.int32)
+        assert torch.equal(idx, expected_indices)
+    else:
+        assert select.call_args.args[2] is compressed_pages
+        assert select.call_args.kwargs["out"] is (None if strided_out else idx)
+        assert select.call_args.kwargs["max_seq_len"] is None
+        assert torch.equal(idx, torch.full_like(idx, 7))
     indexer._select(SimpleNamespace(), index_query, side, idx)
-    original_select.assert_called_once()
+    assert original_select.call_count == (2 if selector_mode == "core" else 1)
 
     layer.topk_indices_buffer = idx
     layer._k_scale = torch.tensor(0.125)
@@ -137,6 +169,13 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.kwargs["k_scale"] is layer._k_scale
     assert reader.call_args.kwargs["v_scale"] is layer._v_scale
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
+    health()
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT",
+                       "1" if selector_mode == "core" else "0")
+    from hcu_adapter.extensions import ExtensionCommitError
+
+    with pytest.raises(ExtensionCommitError, match="policy"):
+        health()
 
 
 @pytest.mark.parametrize(
@@ -148,9 +187,16 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         ("gfx938", 512, False, False),
     ],
 )
+@pytest.mark.parametrize("policy", [None, "0"])
 def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
-    monkeypatch, arch, rows, native_available, use_vendor,
+    monkeypatch, arch, rows, native_available, use_vendor, policy,
 ):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_HCU_QSA_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_SELECT", raising=False)
+    if policy is not None:
+        monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", policy)
+    use_vendor = use_vendor and policy is None
     from hcu_vllm_das.attention import qwen4_qsa as provider
 
     attention = provider.qsa.Qwen4ExpQSAAttention
@@ -206,7 +252,7 @@ def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
     if use_vendor:
         select.assert_called_once_with(
             query, compressed_keys, metadata.block_table, metadata.token_to_req,
-            metadata.logical_positions, metadata.seq_lens, 2048, 4, out=out,
+            metadata.logical_positions, metadata.seq_lens, 2048, 4, max_seq_len=None, out=out,
         )
         core_select.assert_not_called()
         noncontiguous = torch.empty((2051, rows), dtype=torch.int32).T
@@ -235,3 +281,50 @@ def test_qwen4_bf16_native_selector_ignores_flash_attention_stubs(monkeypatch):
         assert provider._load_native_selector() is None
     finally:
         provider._load_native_selector.cache_clear()
+
+
+@pytest.mark.parametrize("explicit", [None, "0", "1"])
+def test_bf16_selector_does_not_require_an_fp8_reader(monkeypatch, explicit):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_HCU_QSA_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_SELECT", raising=False)
+    if explicit is not None:
+        monkeypatch.setenv("VLLM_HCU_QSA_FUSED_SELECT", explicit)
+    select = Mock()
+    load_selector = Mock(return_value=select)
+    load_reader = Mock(side_effect=AssertionError("BF16 must keep its Core reader"))
+    monkeypatch.setattr(provider, "_load_vendor_selector", load_selector)
+    monkeypatch.setattr(provider, "_load_fp8_reader", load_reader)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _: SimpleNamespace(gcnArchName="gfx936"))
+    cache = SimpleNamespace(cache_dtype="auto")
+    config = SimpleNamespace(cache_config=cache)
+    original_reader = object()
+
+    def init(layer, *, vllm_config, **kwargs):
+        assert vllm_config is config
+        layer.indexer = SimpleNamespace()
+        layer.impl = original_reader
+
+    attention = provider.qsa.Qwen4ExpQSAAttention
+    implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    monkeypatch.setattr(attention, "__init__", init)
+    monkeypatch.setattr(provider.QSAIndexer, "_select", provider.QSAIndexer._select)
+    monkeypatch.setattr(implementation, "forward_qsa", implementation.forward_qsa)
+    monkeypatch.setattr(implementation, "do_kv_cache_update",
+                        implementation.do_kv_cache_update)
+    health = provider.install()
+    layer = SimpleNamespace()
+    attention.__init__(layer, vllm_config=config, config=None, layer_id=0)
+    assert layer.impl is original_reader
+    load_reader.assert_not_called()
+    if explicit == "1":
+        load_selector.assert_called_once_with()
+        assert layer.indexer._hcu_qsa_selector is select
+    else:
+        load_selector.assert_not_called()
+        assert not hasattr(layer.indexer, "_hcu_qsa_selector")
+    health()

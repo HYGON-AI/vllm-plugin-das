@@ -1,0 +1,407 @@
+{
+  "accepted": true,
+  "model": "Qwen3.8-Flash-Next-Channel-INT8-w8a8",
+  "run": "selector-core-reconcile-20261206-r1",
+  "official_plugin": "91d593c23731f0e2b35e2fc055a3bfa9b5833cc5",
+  "protocol": {
+    "tasks": 164,
+    "batch": 64,
+    "seed": 42,
+    "max_tokens": 16384,
+    "repeat": 1,
+    "review_timeout": 30,
+    "enable_thinking": false,
+    "threshold": 0.9
+  },
+  "humaneval": {
+    "reviewed": 164,
+    "passed": 158,
+    "accuracy": 0.9634146341463414
+  },
+  "probes": {
+    "prefix-r1": {
+      "sibling_cold_exact": true,
+      "warm_hits": 5312.0,
+      "cold_hits": 0.0
+    },
+    "prefix-varied-r1": {
+      "sibling_cold_exact": true,
+      "warm_hits": 5312.0,
+      "cold_hits": 0.0
+    },
+    "prefix-chat-r1": {
+      "sibling_cold_exact": true,
+      "warm_hits": 5312.0,
+      "cold_hits": 0.0,
+      "all_answers_correct": true
+    }
+  },
+  "feature_worker_records": 4,
+  "core_order_worker_records": 4,
+  "postseal_passed": true,
+  "checkpoint_before": {
+    "assets": 142,
+    "manifest_sha256": "8b705a3d9ee649e5556ec7b0c45dc19d243f279dc2b3da4f349c50e4feabc24f"
+  },
+  "checkpoint_after": {
+    "assets": 142,
+    "manifest_sha256": "8b705a3d9ee649e5556ec7b0c45dc19d243f279dc2b3da4f349c50e4feabc24f"
+  },
+  "cpu": {
+    "passed": true,
+    "unique_cases": 188,
+    "initial_passes": 187,
+    "harness_failure": "missing VLLM_TARGET_ROOT; original result retained",
+    "corrected_target_aot_rerun_passes": 1,
+    "source": "unchanged between original and corrected-environment rerun"
+  },
+  "native_cases": 4,
+  "source_binding": {
+    "head": "ec511cfe5d51e218b7ca3703061ebcf5a4e9cb21",
+    "official": "91d593c23731f0e2b35e2fc055a3bfa9b5833cc5",
+    "source": "/public/home/muyufan/workspace/vllm_033/delivery-repos/qwen38-flash/vllm-plugin-das-reconcile",
+    "changed_files": {
+      "adapter_extension/README.md": "5f75400ab57a9aecdf9a6e396a48ff745a701382e1f8e75b00270dfeb34bf0a2",
+      "adapter_extension/src/hcu_vllm_das/attention/qwen4_qsa.py": "de9e34f77dac7804787e05163675e1733c82a00db6eabedc229d642e2e1952a8",
+      "adapter_extension/src/hcu_vllm_das/environment.py": "dc5c987bb649826ce3f21deeb48a56997a2f7f60cc91d090dbb0b2325527a277",
+      "adapter_extension/src/hcu_vllm_das/qwen4_qsa_activation.py": "d12fc100b9f00056c2b6b268ddde920b71b4f5feddb9869b0bafa60cd7aff22a",
+      "tests/vllm033/test_qwen4_qsa.py": "dd6cbd3b3b592335cf0139e6e8715f48ee3d451d8341b5a734966377db900c68",
+      "tests/vllm033/test_qwen4_qsa_policy.py": "80f04fc7bf5c2f44ed845d688056f1a65a1adcc4f20314338aad9efd36b77a8a",
+      "tests/vllm033/test_qwen4_qsa_policy_activation.py": "da21878a374dfad7ca0cb554b51b02ff5bd8ef828405f4e4f6cba5f4769a297d",
+      "tests/vllm033/test_qwen4_qsa_policy_hcu.py": "7452509020f4223fdee86cd42674ce7ef4c47e1faa7be231101ba1c5aa8079fd"
+    },
+    "cpu": "187 original passes plus1 corrected-environment AOT rerun; original1 failure retained"
+  },
+  "wheels": {
+    "hcu_adapter-0.0.1+dtk2610.torch2130.261204.flashgap.r3-py3-none-any.whl": "2a93d74c0f69f0db662b84647995aba6f5e9bda4da428f5f800dc199d428e6dc",
+    "sgl_kernel-0.0.1+dtk2610.torch2130.261204.flashgap.r3-cp312-cp312-linux_x86_64.whl": "5e6a8fe7136605902deec82cdf2f8e200c51861d0628cb768dae8ad0f954eca1",
+    "vllm-0.33.0+dtk2610.torch2130.261204.g6d95a5.mtp2d.r1-cp312-cp312-linux_x86_64.whl": "c34b9a5d74696cd9d916a23c70243b4a9f4fe77f60a11e395bebe3de83cda03c",
+    "hcu_vllm_das_plugin-0.33.0-py3-none-any.whl": "3c39863877d9033ec31b6dd0bf61795eddf52a54b5d65b3a09a9c478be7d05c1"
+  },
+  "geometry": [
+    {
+      "rank": 0,
+      "hash_block_size": 64,
+      "prefix_cacheable_groups": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "groups": [
+        {
+          "id": 0,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "specs": [
+            {
+              "type": "CircularBufferSpec",
+              "block_size": 8,
+              "prefix_cacheable": false
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "specs": [
+            {
+              "type": "FullAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            },
+            {
+              "type": "MLAAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rank": 1,
+      "hash_block_size": 64,
+      "prefix_cacheable_groups": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "groups": [
+        {
+          "id": 0,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "specs": [
+            {
+              "type": "CircularBufferSpec",
+              "block_size": 8,
+              "prefix_cacheable": false
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "specs": [
+            {
+              "type": "FullAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            },
+            {
+              "type": "MLAAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "hash_block_size": 64,
+      "prefix_cacheable_groups": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "groups": [
+        {
+          "id": 0,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "specs": [
+            {
+              "type": "CircularBufferSpec",
+              "block_size": 8,
+              "prefix_cacheable": false
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "specs": [
+            {
+              "type": "FullAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            },
+            {
+              "type": "MLAAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "hash_block_size": 64,
+      "prefix_cacheable_groups": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "groups": [
+        {
+          "id": 0,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "specs": [
+            {
+              "type": "MambaSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "specs": [
+            {
+              "type": "CircularBufferSpec",
+              "block_size": 8,
+              "prefix_cacheable": false
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "specs": [
+            {
+              "type": "FullAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            },
+            {
+              "type": "MLAAttentionSpec",
+              "block_size": 1600,
+              "prefix_cacheable": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "server_returncode": 0,
+  "full_public_proof_sha256": "b0f5b8db660feac32d200a67ad0c06e9df22f99521ad0c94c3560a9937ca2fca",
+  "payload_and_record": "All four paired wheels matched source/payload and installed RECORD.",
+  "core_constructor_returncode": 0,
+  "scope": "gfx936 TP4 E5M2 KV MTP3 default Graph; explicit INT8 PLE override.",
+  "not_qualified": [
+    "gfx938 device execution",
+    "other Qwen3.8 models",
+    "CT INT8 PLE automatic selection",
+    "GDN native prefill provider"
+  ],
+  "caveat": "TopK boundary ties are not resolved; historical failures are retained on the node."
+}

@@ -4,6 +4,7 @@
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
+import inspect
 import logging
 from types import ModuleType
 
@@ -12,6 +13,8 @@ from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
 
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+from hcu_adapter.extensions import ExtensionCommitError
+from hcu_vllm_das.environment import qsa_selector_policy
 
 # Core's QSA imports its model module. Start with the model, as Core's
 # registry does, so both modules finish defining their classes.
@@ -25,22 +28,36 @@ logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
-def _load_vendor_qsa():
-    from flash_attn import (
-        qsa_paged_select_tokens_func,
-        sparse_gqa_paged_attn_fp8_func,
-    )
+def _load_vendor_selector():
+    from flash_attn import qsa_paged_select_tokens_func
     from flash_attn.flash_attn_interface import flash_attn_cuda
 
-    if not (
-        callable(getattr(flash_attn_cuda, "qsa_paged_select_tokens", None))
-        and callable(
-            getattr(flash_attn_cuda, "sparse_gqa_paged_attention_fp8", None)
-        )
-    ):
-        raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
-    logger.info("Qwen4Exp QSA selected FlashAttention FP8 and fused token selection")
-    return qsa_paged_select_tokens_func, sparse_gqa_paged_attn_fp8_func
+    if not callable(getattr(flash_attn_cuda, "qsa_paged_select_tokens", None)):
+        raise RuntimeError("FlashAttention wheel lacks the native QSA selector")
+    inspect.signature(qsa_paged_select_tokens_func).bind(
+        *([None] * 6), token_topk=2048, compress_ratio=4, max_seq_len=None, out=None,
+    )
+    return qsa_paged_select_tokens_func
+
+
+@lru_cache(maxsize=1)
+def _load_fp8_reader():
+    from flash_attn import sparse_gqa_paged_attn_fp8_func
+    from flash_attn.flash_attn_interface import flash_attn_cuda
+
+    if not callable(getattr(flash_attn_cuda, "sparse_gqa_paged_attention_fp8", None)):
+        raise RuntimeError("FlashAttention wheel lacks the native QSA FP8 reader")
+    inspect.signature(sparse_gqa_paged_attn_fp8_func).bind(
+        *([None] * 6), out=None, k_scale=None, v_scale=None, kv_cache_dtype=_E5M2,
+    )
+    return sparse_gqa_paged_attn_fp8_func
+
+
+@lru_cache(maxsize=1)
+def _load_vendor_qsa():
+    select, read = _load_vendor_selector(), _load_fp8_reader()
+    logger.info("Qwen4Exp QSA selected FlashAttention E5M2 and fused token selection")
+    return select, read
 
 
 @lru_cache(maxsize=1)
@@ -91,11 +108,29 @@ def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
+def _order_core_indices(indices, out=None):
+    # Core's TopK order is unspecified. The native FP8 reader reduces in
+    # that order, so canonicalize the selected multiset before consumption.
+    # Keep duplicates and move only the -1 padding to the end of each row.
+    padding = torch.iinfo(indices.dtype).max
+    ordered = indices.masked_fill(indices < 0, padding).sort(dim=-1).values
+    ordered.masked_fill_(ordered == padding, -1)
+    if out is not None:
+        out.copy_(ordered)
+        return out
+    return ordered
+
+
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
+    policy = qsa_selector_policy()
     if getattr(attention.__init__, "_hcu_vendor_qsa", False):
-        return
+        health = getattr(attention.__init__, "_hcu_qsa_health", None)
+        if not callable(health):
+            raise RuntimeError("QSA has an older or foreign provider; restart the process")
+        health()
+        return health
 
     init_attention = attention.__init__
     select_tokens = QSAIndexer._select
@@ -108,18 +143,28 @@ def install():
         cache = vllm_config.cache_config
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
-        if fp8_arch is not None:
+        use_selector = policy == "fused" or (policy == "auto" and fp8_arch is not None)
+        if use_selector and kv_cache_dtype not in ("auto", "bfloat16", *_FP8_ARCHES):
+            raise NotImplementedError("Fused QSA selection requires BF16/FP8 KV")
+        if fp8_arch is not None or use_selector:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
-            if device.gcnArchName.split(":")[0] != fp8_arch:
-                raise NotImplementedError(
-                    f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}"
-                )
-            select, read = _load_vendor_qsa()
+            arch = device.gcnArchName.split(":")[0]
+            if fp8_arch is not None and arch != fp8_arch:
+                raise NotImplementedError(f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}")
+            if fp8_arch is None and arch not in {"gfx936", "gfx938"}:
+                raise NotImplementedError("HCU fused QSA requires gfx936/gfx938")
+        if fp8_arch is not None:
+            if use_selector:
+                select, read = _load_vendor_qsa()
+            else:
+                read = _load_fp8_reader()
             # Give the released constructor its accepted BF16 view. Its side
             # caches keep the Core layout, and the shared config keeps the requested dtype.
             vllm_config = copy(vllm_config)
             vllm_config.cache_config = copy(cache)
             vllm_config.cache_config.cache_dtype = "auto"
+        elif use_selector:
+            select = _load_vendor_selector()
         init_attention(
             self, vllm_config=vllm_config, config=config, layer_id=layer_id,
             quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
@@ -134,17 +179,19 @@ def install():
             self.attn_backend = HcuFP8QSAFlashAttentionBackend
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
-            self.indexer._hcu_qsa_selector = select
+            self.indexer._hcu_qsa_order_core_indices = not use_selector
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
         elif (
-            cache is not None
+            policy == "auto" and cache is not None
             and cache.cache_dtype in ("auto", "bfloat16")
             and torch.cuda.is_available()
         ):
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
+        if use_selector:
+            self.indexer._hcu_qsa_selector = select
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
@@ -161,13 +208,27 @@ def install():
                 or out is None
                 or not out.is_contiguous()
             ):
-                return select_tokens(self, query, metadata, out)
+                indices = select_tokens(self, query, metadata, out)
+                if getattr(self, "_hcu_qsa_order_core_indices", False):
+                    return _order_core_indices(indices, out)
+                return indices
             vendor = large_batch_selector
-        return vendor(
+        if out is not None and (
+            out.device != query.device or out.dtype != torch.int32
+            or out.shape != (query.shape[0], self.token_topk + self.compress_ratio - 1)
+        ):
+            raise ValueError("QSA selection out must be same-device int32 [M, K+C-1]")
+        direct_out = out if out is not None and out.is_contiguous() else None
+        indices = vendor(
             query, self.compressed_key_cache.kv_cache, metadata.block_table,
             metadata.token_to_req, metadata.logical_positions, metadata.seq_lens,
-            self.token_topk, self.compress_ratio, out=out,
+            self.token_topk, self.compress_ratio, max_seq_len=None, out=direct_out,
         )
+        if out is not None:
+            if indices is not out:
+                out.copy_(indices)
+            return out
+        return indices
 
     @wraps(update_cache)
     def update(self, layer, key, value, kv_cache, slot_mapping):
@@ -207,8 +268,22 @@ def install():
             )
         return output
 
+    def health():
+        if (qsa_selector_policy() != policy
+                or core_model.Qwen4ExpQSAAttention is not attention
+                or attention.__init__ is not initialize
+                or QSAIndexer._select is not select
+                or impl.do_kv_cache_update is not update
+                or impl.forward_qsa is not attend):
+            raise ExtensionCommitError("QSA selector policy or owner changed; restart")
+
     initialize._hcu_vendor_qsa = True
-    attention.__init__ = initialize
-    QSAIndexer._select = select
-    impl.do_kv_cache_update = update
-    impl.forward_qsa = attend
+    initialize._hcu_qsa_health = health
+    try:
+        attention.__init__ = initialize
+        QSAIndexer._select = select
+        impl.do_kv_cache_update = update
+        impl.forward_qsa = attend
+    except BaseException as error:
+        raise ExtensionCommitError("QSA publication failed; restart") from error
+    return health
