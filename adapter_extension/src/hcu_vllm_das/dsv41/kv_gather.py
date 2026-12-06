@@ -43,6 +43,7 @@ def install_compressed_prefill_gather():
 
     from ..adapter_api import optional_adapter_module
     from ..dsa_prefill_pages import active_prefill_pages
+    from .sparse_kv_dequant import try_paged_dequant_compressed
 
     original = rocm.dequantize_and_gather_k_cache
     if getattr(original, '_hcu_tiled_prefill', False):
@@ -57,9 +58,16 @@ def install_compressed_prefill_gather():
         if gather_lens is None and not use_fnuz and max_gather_len is not None:
             pages = active_prefill_pages()
             cached_prefix = pages is not None and pages.has_cached_prefix
+            admitted = cached_prefix or (offset == 0 and block_table.is_contiguous())
+            if (admitted and offset == 0
+                    and try_paged_dequant_compressed(
+                        out, k_cache, seq_lens, block_table, block_size, max_gather_len)):
+                if not cached_prefix:
+                    return _stock_compressed_prefill_gathered()
+                return
             # Core supplies the compressed chunk's CPU length upper bound.
             # Stock indexes packed block-table rows by their logical width.
-            if ((cached_prefix or (offset == 0 and block_table.is_contiguous()))
+            if (admitted
                     and module.try_gather_compressed_prefill(
                         out, k_cache, seq_lens, block_table, block_size, offset, max_gather_len)):
                 if not cached_prefix:
