@@ -286,16 +286,21 @@ def test_inactive_graph_mode_keeps_prefill_route(call_reader, mode):
     assert GPUModelRunner.gather_batch_req_state(runner, object(), False) is runner.original_state
 
 
-@pytest.mark.parametrize('rows,heads', [(1, 12), (128, 12), (129, 8)])
-def test_small_query_row_admission_boundary(call_reader, rows, heads):
+@pytest.mark.parametrize('rows,width,heads', [
+    (1, 1, 12), (128, 4, 12), (129, 3, 12), (132, 4, 12),
+    (192, 4, 12), (256, 4, 12), (257, 4, 8), (260, 4, 8),
+])
+def test_small_query_row_admission_boundary(call_reader, rows, width, heads):
+    captured = ((rows + 15) // 16) * 16
     desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL, num_tokens=rows, num_reqs=rows,
-        uniform_token_count=1,
+        cg_mode=CUDAGraphMode.FULL, num_tokens=captured,
+        num_reqs=(captured + width - 1) // width, max_query_len=width,
     )
+    assert desc.num_reqs <= (64 if rows <= 256 else 128)
     seen = []
     manager = manager_of(ModelCudaGraphManager, [desc])
     CudaGraphManager.capture(manager, lambda _desc, warmup: lambda mode:
-                             seen.append(call_reader(rows=rows, max_query=1, max_seq=32768)))
+                             seen.append(call_reader(rows=rows, max_query=width, max_seq=32768)))
     assert seen == [heads, heads]
 
 
@@ -411,8 +416,12 @@ def test_real_mrv2_gather_and_full_compatibility_for_placeholder_extend(call_rea
     (16, 2, 256, 4, [4], True),
     (4, 1, 256, 4, [4], True),
     (8, 1, 256, 8, [8], True),
-    (8, 1, 256, 4, [4] * 33, True),
-    (8, 1, 256, 3, [3] * 43, True),
+    (8, 1, 256, 4, [4] * 33, False),
+    (8, 1, 256, 3, [3] * 43, False),
+    (8, 1, 256, 4, [4] * 48, False),
+    (8, 1, 256, 4, [4] * 64, False),
+    (8, 1, 256, 4, [4] * 64 + [1], True),
+    (8, 1, 256, 4, [4] * 65, True),
     (8, 1, 256, 4, [4] * 32, False),
     (8, 1, None, 4, [4], True),
 ])
@@ -443,23 +452,41 @@ def test_actual_core_preserves_full_outside_reader_admission(
         scheduled_spec_decode_tokens={key: [-1] * (n - 1) for key, n in zip(ids, lengths)},
     )
     state, uniform = GPUModelRunner.gather_batch_req_state(runner, output, False)
+    from inspect import unwrap
+    original_state, original_uniform = unwrap(GPUModelRunner.gather_batch_req_state)(
+        runner, output, False,
+    )
+    for field in state._fields:
+        if field != 'decode_graph_eligible':
+            np.testing.assert_equal(getattr(state, field), getattr(original_state, field))
     assert state.prefill_runs_as_decode_np.all()
     assert state.decode_graph_eligible is eligible
-    assert uniform == (width if eligible else None)
+    assert uniform == (original_uniform if eligible else None)
     count = sum(lengths)
-    captured = 144 if count > 128 else count
+    captured = ((count + 15) // 16) * 16 if count > 128 else count
+    bounded = len(set(lengths)) != 1
     desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL, num_tokens=captured,
-        num_reqs=(captured + width - 1) // width, uniform_token_count=width,
+        num_reqs=(captured + width - 1) // width,
+        uniform_token_count=None if bounded else width,
+        max_query_len=width if bounded else None,
     )
-    assert desc.num_reqs <= 64
+    assert desc.num_reqs <= (64 if count <= 256 else 128)
     assert desc.num_tokens >= count
     manager = object.__new__(CudaGraphManager)
     manager._lora_dispatch_map = {}
     manager._graphs_captured = True
     manager._candidates = {(count, 0): [desc]}
-    selected = manager.dispatch(len(ids), count, uniform, 0, max_query_len=None)
+    selected = manager.dispatch(len(ids), count, uniform, 0,
+                                max_query_len=width if bounded else None)
     assert (selected.cg_mode == CUDAGraphMode.FULL) is eligible
+
+    runner.req_states.num_computed_prefill_tokens[:] = 276
+    generation, uniform = GPUModelRunner.gather_batch_req_state(runner, output, False)
+    assert not generation.has_prefill and generation.decode_graph_eligible
+    selected = manager.dispatch(len(ids), count, uniform, 0,
+                                max_query_len=width if bounded else None)
+    assert selected.cg_mode == CUDAGraphMode.FULL
 
 
 @pytest.mark.parametrize('width', [None, True, 8])

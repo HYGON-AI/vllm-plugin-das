@@ -9,6 +9,7 @@ logger = logging.getLogger("vllm.hcu_qwen4_phase_diagnostic")
 _TARGET_FULL = ContextVar("hcu_qwen4_target_full_capture", default=False)
 _TARGET_FULL_WARMUP = ContextVar("hcu_qwen4_target_full_warmup", default=False)
 _E4M3 = "fp8_e4m3"
+TARGET_FULL_G12_MAX_TOKENS = 256
 
 
 def in_target_full_capture():
@@ -102,7 +103,7 @@ def install(target_models, qsa_layer):
             type(getattr(self, "decode_query_len", None)) is not int
             or not 1 <= self.decode_query_len <= 4
             or type(state.num_tokens) is not int
-            or not 1 <= state.num_tokens <= 128
+            or not 1 <= state.num_tokens <= TARGET_FULL_G12_MAX_TOKENS
         ):
             return result
         model = getattr(self, "model", None)

@@ -222,7 +222,7 @@ def install():
             if (
                 qwen4_graph_dispatch.in_target_full_capture()
                 and self.kv_cache_dtype == _E4M3
-                and 1 <= n <= 128
+                and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                 and query.shape[1:] == (8, 256)
                 and key_cache.shape[-2:] == (1, 256)
                 and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
@@ -247,7 +247,7 @@ def install():
             if use_mmac:
                 output[:n].copy_(attention_output[:, :8])
                 if (
-                    n <= 128
+                    n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                     and qwen4_graph_dispatch.in_target_full_warmup()
                     and query.device.type == "cuda"
                     and not getattr(self, "_hcu_qsa_g12_warmup_logged", False)
