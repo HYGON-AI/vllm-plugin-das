@@ -242,7 +242,11 @@ def test_captured_counts_and_private_pools_retain_outputs(three):
 def _cache_child(report_path, three):
     torch, module = _production()
     cache = Path(os.environ["TRITON_CACHE_DIR"])
-    assert cache.is_dir() and not list(cache.iterdir()), "Cache must start empty"
+    assert cache.is_dir(), "Cache directory must be private to this subprocess"
+    # Public runtime bootstrap can compile unrelated kernels. Only the two
+    # preparation kernels under test must start without a cached binary.
+    for name in ("_gather_groups", "_query_metadata"):
+        assert not list(cache.rglob(name + ".json")), name + " must start uncompiled"
     rows = []
     # R4 matches the actual mixed-refill gather TTIR (4x128 copied groups).
     for tokens in (224, 230, 433, 463, 192, 384, 768, 8192, 64, 65):

@@ -133,6 +133,8 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm033/test_minimax31_prefill_gpu.py',
              'tests/vllm033/test_minimax31_online_markov.py',
              'tests/vllm033/test_hy4_replica_distribution_gpu.py',
+             'tests/vllm033/test_hy4_prefill_workspace_gpu.py',
+             'tests/vllm033/test_minimax31_ll_gpu.py',
              'tests/vllm033/test_dsv41_dspark_context_kv.py'})
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'junit.xml'

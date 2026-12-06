@@ -125,14 +125,15 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             name: customize_attention_spec(layer.get_attn_backend(), layer.get_kv_cache_spec(config))
             for name, layer in layers.items()
         }
-        with patch.dict(os.environ, {"HCU_VLLM_HY4_HISPARSE": "0"}):
+        # Keep the unpacked placement as a reference for the memory boundary.
+        with patch.object(planner, "_can_pack_graph_indexpool", return_value=False):
             worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
         # Exercise the external connector's builder and Core's cross-worker planner.
         # Config admission and process-wide installation are outside this CPU test.
         builder = builder_cls()
         worker_budgets = [12 << 30] * 4
         worker_maps = [dict(worker_specs) for _ in worker_budgets]
-        with (patch.dict(os.environ, {"HCU_VLLM_HY4_HISPARSE": "0"}),
+        with (patch.object(planner, "_can_pack_graph_indexpool", return_value=False),
               patch.object(planner, "_validate_owned", return_value=None),
               patch.object(kv_cache_config_builder, "get_kv_cache_config_builder",
                            return_value=builder)):

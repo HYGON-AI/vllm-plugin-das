@@ -3,6 +3,8 @@ import torch
 import pytest
 from hcu_vllm_das.moe.minimax31_ll import MaskedExperts
 
+pytestmark = pytest.mark.hcu
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 def test_masked_hipc_live_counts_and_changed_input_graph():
