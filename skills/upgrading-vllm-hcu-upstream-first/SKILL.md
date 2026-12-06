@@ -326,6 +326,24 @@ bound separately; preserve the original evaluation and normalization protocol.
 For explicit FP8 KV names, writer bytes, mixed query/cache dtypes and native
 Flash prefill/decode boundaries, read [Flash KV formats](references/flash-kv-formats.md).
 
+### v0.33 DeepSeek-V3 W4A8 with dense FlashMLA
+
+On gfx936 use `--attention-backend FLASHMLA`, `--moe-backend aiter`, and
+`--dtype bfloat16`. Adapter registers the native DTK dense FlashMLA backend.
+Plugin supplies the SlimQuant W4A8 AITER `moe_c` path. Core owns scheduling,
+KV allocation, and MTP. A BF16 model uses BF16 KV with the default `auto`.
+Add `--kv-cache-dtype fp8_e5m2` to use E5M2 KV with BF16 queries.
+[Adapter BF16](https://github.com/HYGON-AI/adapter-das/pull/284) and
+[Adapter FP8](https://github.com/HYGON-AI/adapter-das/pull/273) describe the two routes.
+
+For a paired qualification run, retain TP8, prefix caching, and
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
+Change only the KV dtype and verify the resolved dtype, `FULL_AND_PIECEWISE`,
+and the native MoE path in each run. Exercise a shared-prefix repeat and a
+near-limit context request. Compare the same HumanEval 64 tasks at concurrency
+64 with fixed generation settings. Record Pass@1, per-task failures, accepted
+and drafted MTP tokens, and the engine's reported KV capacity for each dtype.
+
 Graph capture or HTTP health alone does not establish successful generation.
 When workspace planning moves to construction, build the real layer in CPU
 regressions with explicit native leaf doubles and exercise its frozen plan.

@@ -201,9 +201,11 @@ def test_only_window_metadata_forces_fp8_mixed_on_hisparse():
           'AttentionCGSupport':NS(UNIFORM_BATCH=object())}
     exec(compile(ast.Module(body=builders,type_ignores=[]),str(source),'exec'),ns)
     sparse, window = (ns[name] for name in ('FlashSparseMetadataBuilder','FlashSWAMetadataBuilder'))
-    assert not sparse(None,[],NS(hisparse=True),None).fp8_use_mixed_batch
-    assert sparse(None,[],NS(hisparse=False),None).fp8_use_mixed_batch
-    assert window(None,[],NS(hisparse=True),None).fp8_use_mixed_batch
+    hisparse = NS(hisparse=True, speculative_config=None)
+    resident = NS(hisparse=False, speculative_config=None)
+    assert not sparse(None, [], hisparse, None).fp8_use_mixed_batch
+    assert sparse(None, [], resident, None).fp8_use_mixed_batch
+    assert window(None, [], hisparse, None).fp8_use_mixed_batch
 
 
 def test_window_uses_private512_clone_and_fresh_scheduler(setup):

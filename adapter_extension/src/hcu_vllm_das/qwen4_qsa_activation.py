@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Discover the Qwen4Exp E5M2 provider without importing Core model code."""
+"""Discover the Qwen4Exp QSA providers without importing Core models."""
 
 from hcu_adapter.extensions import ExtensionSpec
 
@@ -14,9 +14,11 @@ def activate(context):
         raise RuntimeError("HCU QSA requires the HCU platform")
 
     from .attention.qwen4_qsa import install
+    from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
 
     install()
+    install_bf16_reader()
     install_qwen4_packed_dp_router()
 
 
