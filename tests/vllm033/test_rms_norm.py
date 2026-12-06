@@ -51,6 +51,7 @@ from types import ModuleType, SimpleNamespace
 
 {master_setup}
 os.environ["VLLM_HCU_USE_CUSTOM_RMS_NORM"] = {child!r}
+os.environ["VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"] = "0"
 sys.path.insert(0, {os.fspath(PLUGIN_SOURCE_ROOT)!r})
 events = []
 
