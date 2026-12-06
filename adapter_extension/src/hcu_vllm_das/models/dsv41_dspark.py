@@ -101,6 +101,48 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
     def _is_unused_draft_weight(self, name: str) -> bool:
         return self._remap_dspark_name(name) is None
 
+    def get_pcp_context_projector(self, config):
+        from vllm.model_executor.layers.linear import (
+            ReplicatedLinear,
+            UnquantizedLinearMethod,
+        )
+
+        from ..dspark_agrs import _owned_quant_kind
+        from ..layer_split_config import layer_split_enabled
+
+        parallel = config.parallel_config
+        spec = config.speculative_config
+        if (
+            (
+                parallel.tensor_parallel_size,
+                parallel.pipeline_parallel_size,
+                parallel.data_parallel_size,
+                parallel.decode_context_parallel_size,
+                parallel.prefill_context_parallel_size,
+            ) != (1, 1, 1, 1, 8)
+            or not parallel.enable_expert_parallel
+            or parallel.all2all_backend != "deepep_high_throughput"
+            or not config.model_config.enforce_eager
+            or spec is None
+            or spec.method != "dspark"
+            or not spec.draft_model_config.enforce_eager
+            or getattr(spec, "enable_adaptive_verification", False)
+            or not layer_split_enabled(config)
+            or _owned_quant_kind(config) != "ct_w4a8"
+        ):
+            return None
+        proj = self.model.main_proj
+        if (
+            type(proj) is not ReplicatedLinear
+            or type(proj.quant_method) is not UnquantizedLinearMethod
+            or proj.weight.dtype != torch.bfloat16
+        ):
+            return None
+        return self._project_pcp_context
+
+    def _project_pcp_context(self, aux_hidden_states):
+        return self.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+
     @torch.inference_mode()
     def precompute_and_store_context_kv(
         self, context_states, context_positions, context_slot_mappings=None,
