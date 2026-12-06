@@ -58,6 +58,16 @@ and four successful eight-card chat requests with 204/351 MTP drafts accepted.
 
 ## HY4 Flash W4A8, text 64K FP8 KV with HiSparse and DFly5
 
+For the DMA/capacity candidate, see
+[`docs/validation/hy4-hisparse-dma-capacity.md`](../../../docs/validation/hy4-hisparse-dma-capacity.md).
+Keep the physical block stride and distinct resident/hot layer offsets intact;
+do not trade a smaller hot union for capacity. Check ROCm's 4096-byte allocation
+tail against the actual MLA page width, and refresh DMA address geometry on
+native cache rebinding. Instance batching belongs only to HCUHiSparseConnector.
+Compare warmed serving results with identical model length, memory policy and
+request counts. Inspect preemptions and running concurrency alongside tokens/s;
+CPU descriptor gains alone do not qualify end-to-end performance.
+
 The paired gfx936 TP4 profile uses `FLASHMLA_SPARSE`, `fp8_ds_mla`, AITER,
 DFly5 and `FULL_AND_PIECEWISE`. Use `--attention-config` with a `hisparse_config`
 object and `--kv-transfer-config` with `HCUHiSparseConnector`. The reference 64K
