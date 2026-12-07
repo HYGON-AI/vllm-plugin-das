@@ -306,7 +306,8 @@ class QSAIndexer(nn.Module):
             self.index_head_dim,
             dtype=self.indexer_dtype,
         )
-        main_kv_cache = attn.kv_cache.transpose(1, 2)
+        from .low_latency_qsa_predecoded import native_cache
+        main_kv_cache = native_cache(attn.kv_cache).transpose(1, 2)
         if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # Reinterpret the uint8 cache in the platform's native fp8 flavor,
             # matching the C++ cache-update op and the attention backend's

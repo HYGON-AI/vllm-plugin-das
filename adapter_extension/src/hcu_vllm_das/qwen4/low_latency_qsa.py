@@ -7,6 +7,17 @@ import torch
 import triton
 from vllm.models.qwen4_exp.amd.ops import qsa as upstream
 
+_m3_launch_profiles = {}
+
+def qsa_launch_audit():
+    from .low_latency_qsa_headpack_native import audit as indexer_audit
+    from .low_latency_qsa_launch_fusion import audit as launch_fusion_audit
+    return {'m3_splits': int(os.getenv('HCU_QWEN4_QSA_M3_SPLITS','16')),
+            'scope':'Python eager/graph-capture launch profiles; graph replay does not rerun counters',
+            'profiles':list(_m3_launch_profiles.values()),
+            'headpack_native':indexer_audit(), 'launch_fusion':launch_fusion_audit()}
+
+
 
 def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
     if out is None:
@@ -83,12 +94,16 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
 
 
 def enable_qwen4_qsa_profile():
+    from .low_latency_qsa_headpack_native import enable
+    enable()
     from vllm import envs
 
     if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_QSA_PROFILE", "1") != "1":
         return
     if torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] != "gfx938":
         return
+    from .low_latency_qsa_launch_fusion import enable as enable_launch_fusion
+    enable_launch_fusion()
     original = upstream.qsa_sparse_paged_attention
     if getattr(original, "_hcu_gfx938_profile", False):
         return
@@ -110,8 +125,11 @@ def enable_qwen4_qsa_profile():
             and k_cache.shape[0] > 0
             and k_cache.shape[1] > 0
             and k_cache.shape[2:] == (2, 256)
-            and k_cache.dtype == v_cache.dtype
-            and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and ((k_cache.dtype == v_cache.dtype
+                  and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn))
+                 or (os.getenv("HCU_QWEN4_QSA_PREDECODED", "0") == "1"
+                     and k_cache.dtype == torch.bfloat16
+                     and v_cache.dtype == torch.float16))
             and k_cache.stride(3) == v_cache.stride(3) == 1
             and logical_indices.ndim == 2
             and logical_indices.shape[0] == q.shape[0]
@@ -148,7 +166,23 @@ def enable_qwen4_qsa_profile():
             bn, ns = 64, 16
         else:
             bn, ns = 64, 1
-        return qsa_launch(
+        if (os.getenv('HCU_QWEN4_QSA_M3_SPLITS','16') == '32'
+                and q.shape[0] == 3 and logical_indices.shape[1] in (2050,2051)
+                and k_cache.shape[1] == 2176 and k_cache.dtype == torch.float8_e4m3fn):
+            bn, ns = 64, 32
+            key = (tuple(q.shape), tuple(q.stride()), logical_indices.shape[1], tuple(k_cache.stride()))
+            if key not in _m3_launch_profiles:
+                _m3_launch_profiles[key] = dict(q_shape=list(q.shape),q_stride=list(q.stride()),
+                    index_width=logical_indices.shape[1], k_shape=list(k_cache.shape),
+                    k_stride=list(k_cache.stride()),v_stride=list(v_cache.stride()),
+                    bn=bn,ns=ns,warps=4,bm=16,eager_or_capture_calls=0)
+            _m3_launch_profiles[key]['eager_or_capture_calls'] += 1
+        launch = qsa_launch
+        if (os.getenv('HCU_QWEN4_QSA_SHORT_TAIL','0') == '1'
+                and q.shape[0] == 4 and logical_indices.shape[1] == 2051
+                and k_cache.shape[1] == 2176 and k_cache.dtype == torch.float8_e4m3fn):
+            from .low_latency_qsa_tail_candidate import qsa_launch as launch
+        return launch(
             q,
             k_cache,
             v_cache,
