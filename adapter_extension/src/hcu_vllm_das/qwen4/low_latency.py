@@ -199,6 +199,10 @@ def enable_qwen4_decode_lm_head(module, dtype):
     from .low_latency_w8a8 import enable_qwen4_decode_w8a8
 
     enable_qwen4_decode_w8a8(module)
+    from .low_latency_w8a8_shared import enable_qwen4_shared_fusion
+    from .low_latency_w8a8_hc import enable_qwen4_hc_fusion
+    enable_qwen4_shared_fusion(module)
+    enable_qwen4_hc_fusion(module)
     logger = init_logger("vllm.hcu_qwen4")
     if os.getenv("HCU_QWEN4_SKINNY_GDN", "0") == "1":
         count = 0
