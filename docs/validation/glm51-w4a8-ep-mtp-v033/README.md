@@ -42,5 +42,24 @@ python -m vllm.entrypoints.cli.main serve MODEL_PATH \
 ```
 
 评测 run/accuracy-20261207_140241 原任务 APIConnectionError 中断；保留160份回答，缺少4题。
-只对已有回答离线补算，不宣称完整164题验收；结果见 partial-summary.json（生成后提交）。
+只对已有回答离线补算，不宣称完整164题验收；离线补算155/160，96.875%；覆盖160/164。结果见 partial-summary.json。
 EvalScope1.15.1、batch8、seed42、temperature0、top_p1、max_tokens30000；判分timeout4秒。
+
+
+## PR615 dispatch review repair
+
+Restore the upstream DP all-gather/reduce-scatter admission removed during port
+preparation. Rank-local EP additionally requires allgather_reducescatter even
+at DP1: passthrough and DeepEP dispatch are refused before provider execution.
+Plain non-EP DP1 remains supported. No reduction or communication algorithm is
+implemented in this Plugin.
+
+CPU regressions: 8 dispatch cases passed through the real Core
+FusedMoEParallelConfig and Plugin constructor; 6 policy/post-load cases passed.
+Commands (this checkout and compatible HCU Core on PYTHONPATH):
+
+    HCU_ADAPTER_HOST=none HIP_VISIBLE_DEVICES='' python -m pytest -q tests/vllm033/test_slimquant.py -k packed_aiter_dp_requires_core_expert_dispatch
+    HCU_ADAPTER_HOST=none HIP_VISIBLE_DEVICES='' python -m pytest -q tests/vllm033/test_slimquant_policy.py
+
+No GPU/Graph/model rerun after this admission repair; the historical partial
+score above retains its original source scope.
