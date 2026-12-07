@@ -119,6 +119,17 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        suite = 'tests/vllm033/test_qwen4_qsa_hcu.py'
+        for tier in ('device', 'device-gfx938'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        for tier in ('portable', 'source'):
+            with self.subTest(tier=tier):
+                self.assertNotIn(suite, test_files(tier))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import validate_result, test_files
