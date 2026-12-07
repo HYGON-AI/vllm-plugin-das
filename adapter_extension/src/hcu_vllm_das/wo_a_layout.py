@@ -122,7 +122,10 @@ def _qualify_layout(device, cache, transposed):
                     rotary_emb=None, rope_head_dim=64,
                     wo_a=SimpleNamespace(weight=physical_weight),
                     _wo_b_after_wo_a=lambda value: value)
-                for rows in (1, 2, 8, 17, 32, 48, 64, 65, 128, 192, 255, 256):
+                # Override catalogs can choose a distinct solution for every
+                # row count. Device-wide admission requires the entire domain
+                # accepted by supported(), including both padded head strides.
+                for rows in range(1, 257):
                     for heads in (64, 128):
                         attn_out = torch.randn((rows, heads, 512), dtype=torch.bfloat16,
                                                device=device, generator=generator)
