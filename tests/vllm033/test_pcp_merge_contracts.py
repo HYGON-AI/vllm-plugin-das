@@ -133,12 +133,14 @@ def test_profile_worker_is_scoped_to_integrated_channel_fp8_route(pcp, quant, ex
 
 @pytest.fixture
 def prefill_runtime_targets(monkeypatch):
-    from hcu_vllm_das.dsv41 import prefill_runtime
+    from hcu_vllm_das.dsv41 import prefill_runtime, prefill_sample_rpc
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
     indexer = [(DeepseekV32IndexerMetadataBuilder, "build")]
     uva = [
@@ -149,12 +151,29 @@ def prefill_runtime_targets(monkeypatch):
         (StagedWriteTensor, "clear_staged_writes"),
     ]
     compressor = [(DeepseekV4Attention, "_run_parallel_input_projections")]
+    sample_rpc = [
+        (GPUModelRunner, "sample_tokens"),
+        (MultiprocExecutor, "execute_model"),
+    ]
     # Register each Core descriptor for teardown before install can change it.
-    for owner, name in indexer + uva + compressor:
+    for owner, name in indexer + uva + compressor + sample_rpc:
         monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    had_restore = hasattr(PCPManager, "restore_sampled_hidden_states")
+    if had_restore:
+        monkeypatch.setattr(
+            PCPManager,
+            "restore_sampled_hidden_states",
+            inspect.getattr_static(PCPManager, "restore_sampled_hidden_states"),
+        )
     monkeypatch.setattr(prefill_runtime, "_installed_methods",
                         dict(prefill_runtime._installed_methods))
-    return prefill_runtime, indexer, uva, compressor
+    monkeypatch.setattr(prefill_sample_rpc, "_installed",
+                        dict(prefill_sample_rpc._installed))
+    try:
+        yield prefill_runtime, indexer, uva, compressor
+    finally:
+        if not had_restore and hasattr(PCPManager, "restore_sampled_hidden_states"):
+            delattr(PCPManager, "restore_sampled_hidden_states")
 
 
 @pytest.mark.parametrize("indexer_enabled,uva_enabled", [

@@ -296,3 +296,7 @@ def install():
     for owner, name, method in patches:
         setattr(owner, name, method)
         _installed_methods[owner, name] = method
+
+    from .prefill_sample_rpc import install as install_sample_rpc
+
+    install_sample_rpc()
