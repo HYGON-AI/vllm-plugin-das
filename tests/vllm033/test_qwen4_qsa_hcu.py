@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real-HCU Qwen4 FP8 QSA reader numerics, mixed split, and CUDAGraph parity."""
+"""Real-HCU Qwen4 reader and shared-expert arithmetic with CUDAGraph replay."""
 
 import os
 
@@ -22,6 +22,40 @@ def _device_fp8_dtype() -> tuple[str, torch.dtype]:
     if arch == "gfx938":
         return "fp8_e4m3", torch.float8_e4m3fn
     raise AssertionError(f"Unsupported HCU architecture for Qwen4 FP8 QSA: {arch}")
+
+
+@pytest.mark.parametrize("rows", [1, 4, 208])
+def test_shared_silu_preserves_eager_rounding_in_compile_and_graph(monkeypatch, rows):
+    from vllm.config import CompilationConfig
+    from vllm.model_executor import custom_op
+
+    from hcu_vllm_das.moe.qwen4_shared_activation import HcuQwen4SharedSiluAndMul
+
+    _device_fp8_dtype()
+    config = CompilationConfig(custom_ops=["none"])
+    monkeypatch.setattr(custom_op, "get_cached_compilation_config", lambda: config)
+    activation = HcuQwen4SharedSiluAndMul()
+    compiled = torch.compile(activation, fullgraph=True, dynamic=True)
+    generator = torch.Generator(device="cuda").manual_seed(1208 + rows)
+    static = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, generator=generator)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            compiled(static)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = compiled(static)
+    for _ in range(2):
+        static.copy_(torch.randn(static.shape, device="cuda", dtype=static.dtype, generator=generator))
+        expected = torch.empty(rows, 256, device="cuda", dtype=torch.bfloat16)
+        torch.ops._C.silu_and_mul(expected, static)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert actual.dtype == torch.bfloat16
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(compiled(static), expected, rtol=0, atol=0)
 
 
 def _populate_interleaved_kv(
