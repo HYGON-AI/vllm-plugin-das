@@ -7,8 +7,9 @@ import pytest
 import torch
 
 
-@pytest.fixture
-def qsa_layer(monkeypatch):
+@pytest.fixture(params=[("fp8_e4m3", "gfx938"), ("fp8_e5m2", "gfx936")])
+def qsa_layer(monkeypatch, request):
+    cache_dtype, arch = request.param
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from vllm.models.qwen4_exp.common import qsa_cache
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
@@ -30,7 +31,7 @@ def qsa_layer(monkeypatch):
         monkeypatch.setattr(owner, name, getattr(owner, name))
 
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype="fp8_e4m3", block_size=2144),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype, block_size=2144),
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(),
         speculative_config=SimpleNamespace(
@@ -84,7 +85,7 @@ def qsa_layer(monkeypatch):
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _: SimpleNamespace(gcnArchName="gfx938"),
+        lambda _: SimpleNamespace(gcnArchName=arch),
     )
     provider.install()
     layer = attention(vllm_config=config, config=None, layer_id=3)
@@ -203,7 +204,7 @@ def test_real_builder_drives_q8_prefix_and_q12_long_prefill_suffix(qsa_layer):
         assert torch.equal(requests, side.token_to_req[start:stop])
         assert options["k_scale"] is layer._k_scale
         assert options["v_scale"] is layer._v_scale
-        assert options["kv_cache_dtype"] == "fp8_e4m3"
+        assert options["kv_cache_dtype"] == config.cache_config.cache_dtype
 
 
 def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):

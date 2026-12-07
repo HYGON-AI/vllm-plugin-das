@@ -43,6 +43,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     cache_dtype, arch,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
+    from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
     from vllm.models.qwen4_exp.common.qsa_cache import (
         QSACompressedKeyCache,
         QSAKeyStateCache,
@@ -105,6 +106,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert layer.impl.kv_cache_dtype == cache_dtype
     assert not layer.use_fused_qsa_prepare
     assert layer.attn_backend.supports_kv_cache_dtype(cache_dtype)
+    assert layer.indexer.raw_key_cache.get_attn_backend() is HcuMixedPrefillStateBackend
 
     # Core resolves the hybrid attention block size after model construction.
     cache_config.block_size = aligned_block_size
@@ -163,7 +165,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
 
     selected = reader.call_args.args[3]
-    assert selected.shape == (2, 32 if cache_dtype == "fp8_e4m3" else 2051)
+    assert selected.shape == (2, 32)
     assert selected.data_ptr() == idx.data_ptr()
     assert selected.stride(0) == idx.stride(0)
 
@@ -174,7 +176,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     assert reader.call_args.args[3].shape == idx.shape
 
-    # The native E4M3 G12 path preserves the real eight Q heads and scales.
+    # The native FP8 G12 path preserves the real eight Q heads and scales.
     main.max_seq_len = 2144
     main.max_query_len = 512
     side.num_prefill_tokens = 512
@@ -190,10 +192,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         layer.impl, layer, query, None, None, kv, main, output, requests,
     )
     sent = reader.call_args.args[0]
-    assert sent.shape[1] == (12 if cache_dtype == "fp8_e4m3" else 8)
+    assert sent.shape[1] == 12
     torch.testing.assert_close(output, query, rtol=0, atol=0)
-    if cache_dtype == "fp8_e4m3":
-        assert not sent[:, 8:].count_nonzero()
+    assert not sent[:, 8:].count_nonzero()
 
     # Mixed and short steps retain the original eight-head caller.
     for context, prefill in ((4096, 511), (1024, 512)):

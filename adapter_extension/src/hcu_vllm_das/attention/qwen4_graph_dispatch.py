@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Diagnostic Qwen4 E4M3 reader scope for target decode FULL graphs."""
+"""Diagnostic Qwen4 FP8 reader scope for target decode FULL graphs."""
 
 import logging
 from contextvars import ContextVar
@@ -8,7 +8,7 @@ from functools import wraps
 logger = logging.getLogger("vllm.hcu_qwen4_phase_diagnostic")
 _TARGET_FULL = ContextVar("hcu_qwen4_target_full_capture", default=False)
 _TARGET_FULL_WARMUP = ContextVar("hcu_qwen4_target_full_warmup", default=False)
-_E4M3 = "fp8_e4m3"
+_FP8_CACHE_DTYPES = frozenset({"fp8_e4m3", "fp8_e5m2"})
 TARGET_FULL_G12_MAX_TOKENS = 256
 
 
@@ -34,6 +34,10 @@ def install(target_models, qsa_layer):
         return
 
     architectures = {model.__name__ for model in target_models}
+    admitted_modes = frozenset({
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+        CUDAGraphMode.FULL_DECODE_ONLY,
+    })
 
     @wraps(capture)
     def capture_target(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
@@ -43,8 +47,8 @@ def install(target_models, qsa_layer):
         resolved_mode = getattr(self, "cudagraph_mode", None)
         admitted = bool(
             isinstance(self, ModelCudaGraphManager)
-            and resolved_mode == CUDAGraphMode.FULL_AND_PIECEWISE
-            and cache_dtype == _E4M3
+            and resolved_mode in admitted_modes
+            and cache_dtype in _FP8_CACHE_DTYPES
             and type(getattr(self, "decode_query_len", None)) is int
             and 1 <= self.decode_query_len <= 4
             and model_architectures
@@ -97,7 +101,7 @@ def install(target_models, qsa_layer):
         if dummy_run or not isinstance(state, BatchReqState) or not state.has_prefill:
             return result
         compilation = getattr(self, "compilation_config", None)
-        if getattr(compilation, "cudagraph_mode", None) != CUDAGraphMode.FULL_AND_PIECEWISE:
+        if getattr(compilation, "cudagraph_mode", None) not in admitted_modes:
             return result
         if (
             type(getattr(self, "decode_query_len", None)) is not int
@@ -113,7 +117,7 @@ def install(target_models, qsa_layer):
             if not isinstance(module, qsa_layer):
                 continue
             impl = getattr(module, "impl", None)
-            if getattr(impl, "kv_cache_dtype", None) == _E4M3 and callable(
+            if getattr(impl, "kv_cache_dtype", None) in _FP8_CACHE_DTYPES and callable(
                 getattr(impl, "_hcu_qsa_reader", None)
             ) and (
                 getattr(impl, "num_heads", None),

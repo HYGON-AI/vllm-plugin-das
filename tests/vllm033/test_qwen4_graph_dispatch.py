@@ -113,7 +113,7 @@ def call_reader(worker_seams):
         assert sent_requests.data_ptr() == requests.data_ptr()
         assert kwargs["k_scale"] is layer._k_scale
         assert kwargs["v_scale"] is layer._v_scale
-        assert kwargs["kv_cache_dtype"] == "fp8_e4m3"
+        assert kwargs["kv_cache_dtype"] == layer.impl.kv_cache_dtype
         assert kwargs["out"].shape == sent_q.shape
         if sent_q.shape[1] == 12:
             assert not sent_q[:, 8:].count_nonzero()
@@ -145,13 +145,13 @@ def model_with_reader(call_reader, model_type=provider.core_model.Qwen4ExpForCon
 
 
 def manager_of(manager_type, descs, mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-               arch="Qwen4ExpForConditionalGeneration"):
+               arch="Qwen4ExpForConditionalGeneration", cache_dtype="fp8_e4m3"):
     manager = object.__new__(manager_type)
     manager.cudagraph_mode = mode
     manager.decode_query_len = 4
     manager.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(architectures=[arch]),
-        cache_config=SimpleNamespace(cache_dtype="fp8_e4m3"),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
     )
     manager.test_descs = descs
     return manager
@@ -173,19 +173,28 @@ def dispatch_cpu(desc, uniform, maximum):
     return manager.dispatch(1, 4, uniform, 0, max_query_len=maximum)
 
 
-@pytest.mark.parametrize(("manager_type", "mode", "desc", "arch", "heads"), [
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", 12),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None, maximum=4), "Qwen4ExpForConditionalGeneration", 12),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(CUDAGraphMode.PIECEWISE), "Qwen4ExpForConditionalGeneration", 8),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None), "Qwen4ExpForConditionalGeneration", 8),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(ubatches=2), "Qwen4ExpForConditionalGeneration", 8),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL, descriptor(), "Qwen4ExpForConditionalGeneration", 8),
-    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "OtherArchitecture", 8),
-    (SpeculatorCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", 8),
+@pytest.mark.parametrize(("manager_type", "mode", "desc", "arch", "cache_dtype", "heads"), [
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None, maximum=4), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(uniform=None, maximum=4), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(CUDAGraphMode.PIECEWISE), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(ubatches=2), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "auto", 8),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "OtherArchitecture", "fp8_e4m3", 8),
+    (SpeculatorCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 8),
+    (SpeculatorCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 8),
 ])
-def test_only_target_bounded_full_uses_small_g12(call_reader, manager_type, mode, desc, arch, heads):
+def test_only_target_bounded_full_uses_small_g12(call_reader, manager_type, mode, desc, arch, cache_dtype, heads):
     seen = []
-    manager = manager_of(manager_type, [desc], mode, arch)
+    if cache_dtype in ("fp8_e4m3", "fp8_e5m2"):
+        call_reader.layer.impl.kv_cache_dtype = cache_dtype
+    manager = manager_of(manager_type, [desc], mode, arch, cache_dtype=cache_dtype)
 
     def create_forward_fn(received, warmup):
         assert received is desc
@@ -244,12 +253,15 @@ def runner_with_state(model, state, uniform, mode=CUDAGraphMode.FULL_AND_PIECEWI
     )
 
 
+@pytest.mark.parametrize("cache_dtype", ["fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
 @pytest.mark.parametrize(("query_lens", "phases"), [
     ([1], [True]), ([4], [True]), ([1, 4], [True, False]),
 ])
-def test_actual_prefill_keeps_gdn_markers_but_is_excluded_from_full(call_reader, query_lens, phases):
+def test_actual_prefill_keeps_gdn_markers_but_is_excluded_from_full(call_reader, cache_dtype, mode, query_lens, phases):
+    call_reader.layer.impl.kv_cache_dtype = cache_dtype
     state = request_state(query_lens, phases)
-    runner = runner_with_state(model_with_reader(call_reader), state, 4)
+    runner = runner_with_state(model_with_reader(call_reader), state, 4, mode=mode)
     actual, uniform = GPUModelRunner.gather_batch_req_state(runner, object(), False)
     assert uniform is None
     assert actual.decode_graph_eligible is False
@@ -270,7 +282,7 @@ def test_generation_dummy_and_unknown_models_keep_existing_state(call_reader):
         runner = runner_with_state(model, state, 4)
         assert GPUModelRunner.gather_batch_req_state(runner, object(), dummy) is runner.original_state
 
-    target.qsa_for_cpu_test.impl.kv_cache_dtype = "fp8_e5m2"
+    target.qsa_for_cpu_test.impl.kv_cache_dtype = "auto"
     runner = runner_with_state(target, request_state([1], [True]), 1)
     assert GPUModelRunner.gather_batch_req_state(runner, object(), False) is runner.original_state
     target.qsa_for_cpu_test.impl.kv_cache_dtype = "fp8_e4m3"
