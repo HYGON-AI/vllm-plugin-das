@@ -25,7 +25,7 @@ from types import ModuleType
 
 import torch
 
-from .environment import gdn_prefill_backend
+from .environment import gdn_master_enabled, gdn_prefill_backend
 from .gdn_backend import (
     AITER,
     BOLTOPS,
@@ -66,7 +66,7 @@ _lock = threading.RLock()
 _installing = False
 _failure: str | None = None
 _installed: tuple[
-    ModuleType,
+    ModuleType | None,
     dict[str, Callable],
     dict[str, Callable],
     tuple[ModuleType, type] | None,
@@ -427,11 +427,44 @@ def _build_wrappers(
     )
 
 
-def _prepare_chunk_op_oot(
+def _prepare_prefill_resolver(
     importer: Callable[[str], object],
-) -> tuple[ModuleType, type, type | None, ModuleType, Callable]:
-    """Validate ChunkGatedDeltaRule OOT slot & upstream resolver before publish."""
+) -> tuple[ModuleType, Callable]:
+    """Validate and build the Core prefill frontend resolver wrapper."""
     qwen_mod = importer(_CHUNK_OP_MODULE)
+    official_resolver = getattr(qwen_mod, "_resolve_gdn_prefill_backend", None)
+    if not callable(official_resolver):
+        raise GdnAbiError(
+            f"{_CHUNK_OP_MODULE}._resolve_gdn_prefill_backend is unavailable"
+        )
+    if getattr(official_resolver, "_hcu_gdn_prefill_resolver", False):
+        return qwen_mod, official_resolver
+
+    @functools.wraps(official_resolver)
+    def hcu_resolve_gdn_prefill_backend(vllm_config):
+        record_prefill_config(vllm_config)
+        if gdn_master_enabled():
+            # Pin Core's prefill frontend to FLA ('triton' in Core's resolver)
+            # for both HCU providers and explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton,
+            # so Core's alternate ROCm AITER FlyDSL frontend cannot bypass either.
+            additional = getattr(vllm_config, "additional_config", None)
+            raw = (
+                additional.get("gdn_prefill_backend", "auto")
+                if isinstance(additional, Mapping)
+                else "auto"
+            )
+            return str(raw).strip().lower(), TRITON
+        return official_resolver(vllm_config)
+
+    hcu_resolve_gdn_prefill_backend._hcu_gdn_prefill_resolver = True  # type: ignore[attr-defined]
+    return qwen_mod, hcu_resolve_gdn_prefill_backend
+
+
+def _prepare_chunk_op_oot(
+    qwen_mod: ModuleType,
+    importer: Callable[[str], object],
+) -> tuple[ModuleType, type, type | None]:
+    """Validate ChunkGatedDeltaRule OOT slot before publishing anything."""
     custom_op_mod = importer(_CUSTOM_OP_MODULE)
     chunk_op_cls = getattr(qwen_mod, "ChunkGatedDeltaRule", None)
     if not isinstance(chunk_op_cls, type) or not callable(
@@ -449,37 +482,8 @@ def _prepare_chunk_op_oot(
             "ChunkGatedDeltaRule OOT slot is already owned by a foreign class: "
             f"{existing!r}"
         )
-
-    official_resolver = getattr(qwen_mod, "_resolve_gdn_prefill_backend", None)
-    if not callable(official_resolver):
-        raise GdnAbiError(
-            f"{_CHUNK_OP_MODULE}._resolve_gdn_prefill_backend is unavailable"
-        )
-    if getattr(official_resolver, "_hcu_gdn_prefill_resolver", False):
-        resolver_wrapper = official_resolver
-    else:
-        @functools.wraps(official_resolver)
-        def hcu_resolve_gdn_prefill_backend(vllm_config):
-            requests_triton = record_prefill_config(vllm_config)
-            if gdn_prefill_backend() != TRITON and not requests_triton:
-                # Pin Core's prefill frontend to FLA ('triton' in Core's resolver)
-                # so ChunkGatedDeltaRule executes forward_native and
-                # GdnAttentionMetadataBuilder builds FLA chunk metadata instead of
-                # Core's alternate ROCm AITER FlyDSL frontend.
-                additional = getattr(vllm_config, "additional_config", None)
-                raw = (
-                    additional.get("gdn_prefill_backend", "auto")
-                    if isinstance(additional, Mapping)
-                    else "auto"
-                )
-                return str(raw).strip().lower(), TRITON
-            return official_resolver(vllm_config)
-
-        hcu_resolve_gdn_prefill_backend._hcu_gdn_prefill_resolver = True  # type: ignore[attr-defined]
-        resolver_wrapper = hcu_resolve_gdn_prefill_backend
-
     if existing is not None:
-        return custom_op_mod, existing, None, qwen_mod, resolver_wrapper
+        return custom_op_mod, existing, None
 
     class HcuChunkGatedDeltaRule(chunk_op_cls):  # type: ignore[misc,valid-type]
         _hcu_gdn_prefill_owner = True
@@ -499,7 +503,7 @@ def _prepare_chunk_op_oot(
             with prefill_triton_override(self._hcu_force_triton):
                 return super().forward_native(*args, **kwargs)
 
-    return custom_op_mod, HcuChunkGatedDeltaRule, chunk_op_cls, qwen_mod, resolver_wrapper
+    return custom_op_mod, HcuChunkGatedDeltaRule, chunk_op_cls
 
 
 def _default_resolvers_by_op(
@@ -568,11 +572,28 @@ def install(
         if _installed is not None:
             check_health()
             return True
-        if gdn_prefill_backend() == TRITON:
+        if not gdn_master_enabled():
             return False
 
+        backend = gdn_prefill_backend()
         _installing = True
         try:
+            qwen_mod, resolver_wrapper = _prepare_prefill_resolver(importer)
+            if backend == TRITON:
+                # Explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton keeps Core's FLA
+                # leaf ops untouched, but pins Core's resolver to FLA so ROCm
+                # 'auto' cannot select aiter_flydsl behind the switch's back.
+                try:
+                    setattr(qwen_mod, "_resolve_gdn_prefill_backend", resolver_wrapper)
+                except BaseException as exc:
+                    _failure = (
+                        "HCU GDN prefill resolver publication failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    raise RuntimeError(_failure) from exc
+                _installed = (None, {}, {}, None, (qwen_mod, resolver_wrapper))
+                return True
+
             vendor_aiter = importer if aiter_importer is None else aiter_importer
             vendor_boltops = importer if boltops_importer is None else boltops_importer
             chunk = importer(_TARGET_MODULE)
@@ -582,13 +603,9 @@ def install(
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
-            (
-                custom_op_mod,
-                oot_cls,
-                register_target,
-                qwen_mod,
-                resolver_wrapper,
-            ) = _prepare_chunk_op_oot(importer)
+            custom_op_mod, oot_cls, register_target = _prepare_chunk_op_oot(
+                qwen_mod, importer
+            )
             wrappers, resolvers_by_op, selectors = _build_wrappers(
                 chunk,
                 originals,
@@ -633,7 +650,7 @@ def check_owned() -> bool:
     if _installed is None:
         return False
     chunk, _, wrappers, oot_state, resolver_state = _installed
-    if not all(
+    if chunk is not None and not all(
         getattr(chunk, name, None) is wrapper
         for name, wrapper in wrappers.items()
     ):

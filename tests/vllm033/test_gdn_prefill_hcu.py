@@ -306,10 +306,33 @@ def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> 
     assert environment.gdn_prefill_backend() == "triton"
     assert gdn_prefill.install(importer=lambda _: (_ for _ in ()).throw(AssertionError())) is False
 
+    # Explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton keeps the three FLA leaf
+    # functions untouched, but installs the resolver pin so ROCm 'auto' stays
+    # on FLA/Triton instead of selecting Core's aiter_flydsl frontend.
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "triton")
     assert environment.gdn_prefill_backend() == "triton"
-    assert gdn_prefill.install(importer=lambda _: (_ for _ in ()).throw(AssertionError())) is False
+    chunk, core_mods = _make_fake_core([])
+    orig_fwd_h = chunk.chunk_gated_delta_rule_fwd_h
+    orig_chunk_o = chunk.chunk_fwd_o
+    orig_recompute = chunk.recompute_w_u_fwd
+    qwen_mod = core_mods[gdn_prefill._CHUNK_OP_MODULE]
+    auto_cfg = SimpleNamespace(additional_config={"gdn_prefill_backend": "auto"})
+    assert qwen_mod._resolve_gdn_prefill_backend(auto_cfg) == ("auto", "aiter_flydsl")
+
+    assert gdn_prefill.install(importer=lambda name: core_mods[name]) is True
+    assert qwen_mod._resolve_gdn_prefill_backend(auto_cfg) == ("auto", "triton")
+    assert chunk.chunk_gated_delta_rule_fwd_h is orig_fwd_h
+    assert chunk.chunk_fwd_o is orig_chunk_o
+    assert chunk.recompute_w_u_fwd is orig_recompute
+    assert core_mods[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot == {}
+    assert gdn_prefill.check_owned()
+    gdn_prefill.check_health()
+
+    qwen_mod._resolve_gdn_prefill_backend = lambda cfg: ("auto", "aiter_flydsl")
+    assert not gdn_prefill.check_owned()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_prefill.check_health()
 
 
 def test_abi_drift_fails_preflight_before_publication() -> None:
