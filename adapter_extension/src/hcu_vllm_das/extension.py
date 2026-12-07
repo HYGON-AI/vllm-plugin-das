@@ -18,6 +18,7 @@ from .environment import (
     gemma_rms_norm_enabled,
     register_compile_factors,
     rms_norm_enabled,
+    rms_norm_gated_enabled,
 )
 from .version import TARGET_VLLM_RELEASE
 
@@ -118,6 +119,14 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
             ("gemma_rmsnorm", (object(), object(), 1e-6)),
             ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
         ])
+    if rms_norm_gated_enabled():
+        signatures.append((
+            "layer_norm_fwd_1pass_opt",
+            (
+                object(), object(), object(), None, object(), None, object(),
+                128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+            ),
+        ))
     for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
@@ -150,7 +159,7 @@ def get_lightop_norm():
     _provider_health = check_provider_health
     provider = get_provider(_import_module, _validate_lightop_norm)
     # Recheck optional APIs if Gemma was enabled after provider admission.
-    if gemma_rms_norm_enabled():
+    if gemma_rms_norm_enabled() or rms_norm_gated_enabled():
         validate_gemma_provider(provider, _validate_lightop_norm)
     return provider
 
@@ -176,6 +185,7 @@ def activate_extension(context: ExtensionContext) -> None:
         provider_required = (
             rms_norm_enabled()
             or gemma_rms_norm_enabled()
+            or rms_norm_gated_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
@@ -210,6 +220,7 @@ def activate_extension(context: ExtensionContext) -> None:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
             _import_module("hcu_vllm_das.gemma_rms_norm")
+            _import_module("hcu_vllm_das.rms_norm_gated")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):

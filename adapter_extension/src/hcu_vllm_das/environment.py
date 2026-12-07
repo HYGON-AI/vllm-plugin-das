@@ -13,6 +13,8 @@ _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
 _GEMMA_RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"
 _GEMMA_RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"
+_RMS_NORM_GATED_SWITCH = "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED"
+_RMS_NORM_GATED_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_GATED_ENABLED"
 _CAUSAL_CONV1D_SWITCH = "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"
 _CAUSAL_CONV1D_COMPILE_FACTOR = "VLLM_HCU_DAS_CAUSAL_CONV1D_ENABLED"
 _GDN_PREFILL_BACKEND_SWITCH = "VLLM_HCU_GDN_PREFILL_BACKEND"
@@ -63,6 +65,17 @@ def gemma_rms_norm_enabled() -> bool:
 
     master_enabled = _flag(_MASTER_SWITCH, default=True)
     child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=True)
+    return master_enabled and child_enabled
+
+
+def rms_norm_gated_enabled() -> bool:
+    """Return whether the LightOp Qwen gated RMSNorm path is enabled.
+
+    Enabled by default for Qwen3.5/3.6 GDN; explicit master or child OFF
+    values retain the official FLA Triton path.
+    """
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_RMS_NORM_GATED_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
@@ -200,6 +213,7 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _GEMMA_RMS_NORM_COMPILE_FACTOR: gemma_rms_norm_enabled,
+        _RMS_NORM_GATED_COMPILE_FACTOR: rms_norm_gated_enabled,
         _CAUSAL_CONV1D_COMPILE_FACTOR: causal_conv1d_enabled,
         _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_compile_identity,
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
@@ -214,7 +228,7 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "gemma_rms_norm_enabled",
+           "rms_norm_enabled", "gemma_rms_norm_enabled", "rms_norm_gated_enabled",
            "causal_conv1d_enabled", "gdn_master_enabled",
            "gdn_prefill_backend", "gdn_prefill_compile_identity",
            "gdn_decode_backend", "gdn_decode_compile_identity",

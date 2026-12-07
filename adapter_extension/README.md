@@ -828,3 +828,11 @@ takeover decision, and base final-wheel gates were recorded in the
 The explicit AITER W8A8 route, public vendor-kernel evidence, Graph replay,
 model smoke, and isolated HumanEval64 result are recorded in the
 [`vLLM 0.32 AITER INT8 MoE validation`](../docs/validation/vllm032-aiter-int8-moe.md).
+
+## Qwen3.5/3.6 GDN & Norm switches
+
+- `VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM` (default `1`): route eligible BF16/FP16 `GemmaRMSNorm` through LightOp.
+- `VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D` (default `1`): route eligible GDN prefill `causal_conv1d_fn` through HCU vendor kernel.
+- `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
+- `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
+- `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5/3.6 BF16 gated RMSNorm shapes through LightOp.
