@@ -3,10 +3,13 @@
 """Executable NUMA wrappers without modifying installed vLLM files."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import os
+import inspect
+import multiprocessing.spawn
 from pathlib import Path
 import subprocess
-from types import ModuleType
+from types import FunctionType, ModuleType, SimpleNamespace
 
 import pytest
 from vllm.utils import numa_utils
@@ -22,6 +25,13 @@ def target():
     for key in tuple(vars(module)):
         if key.startswith("_vllm_hcu_numa_"):
             delattr(module, key)
+    module.envs = SimpleNamespace(VLLM_WORKER_MULTIPROC_METHOD="spawn")
+    setter = numa_utils._mp_set_executable.__wrapped__
+    module._mp_set_executable = contextmanager(
+        FunctionType(
+            setter.__code__, vars(module), setter.__name__, setter.__defaults__
+        )
+    )
     return module
 
 
@@ -29,6 +39,11 @@ def apply_numa_callbacks(target):
     for adapter in _ORDERED_ADAPTERS:
         if adapter.TARGET_MODULE == target.__name__:
             adapter.apply_to_module(target)
+
+
+def executable_during_launch(target, source, debug_str="original"):
+    with target._mp_set_executable(str(source), debug_str):
+        return os.fsdecode(multiprocessing.spawn.get_executable())
 
 
 @pytest.mark.parametrize("mode", [0o644, 0o444])
@@ -49,7 +64,7 @@ def test_nonexecutable_wrapper_runs_without_changing_installation(
     monkeypatch.setattr(Path, "chmod", installation_is_readonly)
     target._get_numactl_executable = lambda: (str(source), "original")
     apply_numa_callbacks(target)
-    executable, _ = target._get_numactl_executable()
+    executable = executable_during_launch(target, source)
     env = os.environ.copy()
     env.pop("_VLLM_INTERNAL_NUMACTL_ARGS", None)
     result = subprocess.run(
@@ -80,6 +95,7 @@ def test_executable_wrapper_preserves_original_result(target, tmp_path, monkeypa
 
     monkeypatch.setattr(tempfile, "TemporaryDirectory", forbidden)
     assert target._get_numactl_executable() == expected
+    assert executable_during_launch(target, source, expected[1]) == str(source)
 
 
 def test_missing_numactl_error_is_preserved(target):
@@ -88,6 +104,7 @@ def test_missing_numactl_error_is_preserved(target):
 
     target._get_numactl_executable = missing
     apply_numa_callbacks(target)
+    assert target._get_numactl_executable is missing
     with pytest.raises(RuntimeError, match="numactl is required"):
         target._get_numactl_executable()
 
@@ -99,25 +116,31 @@ def test_concurrent_calls_reuse_a_live_private_wrapper(target, tmp_path):
     target._get_numactl_executable = lambda: (str(source), "original")
     apply_numa_callbacks(target)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        paths = list(pool.map(lambda _: target._get_numactl_executable()[0], range(32)))
+        paths = list(
+            pool.map(
+                lambda _: patch_numa_wrapper._executable_copy(str(source)), range(32)
+            )
+        )
     assert len(set(paths)) == 1
     assert paths[0] != str(source)
     assert subprocess.run([paths[0]], check=False).returncode == 0
 
 
 def test_wrapper_adapter_is_idempotent(target):
+    signature = inspect.signature(target._mp_set_executable)
     assert patch_numa_wrapper.apply_to_module(target) is True
-    wrapped = target._get_numactl_executable
+    wrapped = target._mp_set_executable
     assert patch_numa_wrapper.apply_to_module(target) is False
-    assert target._get_numactl_executable is wrapped
+    assert target._mp_set_executable is wrapped
+    assert inspect.signature(wrapped) == signature
 
 
-def test_incompatible_getter_is_rejected_before_mutation(target):
-    target._get_numactl_executable = lambda unexpected: unexpected
-    original = target._get_numactl_executable
+def test_incompatible_setter_is_rejected_before_mutation(target):
+    target._mp_set_executable = lambda unexpected: unexpected
+    original = target._mp_set_executable
     with pytest.raises(PatchCompatibilityError, match="incompatible signature"):
         patch_numa_wrapper.apply_to_module(target)
-    assert target._get_numactl_executable is original
+    assert target._mp_set_executable is original
 
 
 def test_noexec_staging_fails_clearly_and_removes_partial_copy(
@@ -133,5 +156,66 @@ def test_noexec_staging_fails_clearly_and_removes_partial_copy(
     monkeypatch.setattr(os, "access", lambda *args: False)
     apply_numa_callbacks(target)
     with pytest.raises(RuntimeError, match="set TMPDIR"):
-        target._get_numactl_executable()
+        executable_during_launch(target, source)
     assert list(tmp_path.iterdir()) == [source]
+
+
+def test_no_binding_fallback_does_not_require_executable_staging(
+    target, tmp_path, monkeypatch
+):
+    source = tmp_path / "wrapper.sh"
+    source.write_text("#!/bin/sh\nexit 0\n")
+    source.chmod(0o644)
+    target._get_numactl_executable = lambda: (str(source), "original")
+    target._get_numactl_worker_args = lambda config, rank, dp_rank: (
+        "--physcpubind=999999 --membind=0"
+    )
+    probes = []
+
+    def probe(args):
+        probes.append(args)
+        return args == ""
+
+    target._probe_numactl_args = probe
+    resolver = numa_utils._resolve_numactl_args
+    target._resolve_numactl_args = FunctionType(
+        resolver.__code__, vars(target), resolver.__name__, resolver.__defaults__
+    )
+    configure = numa_utils.configure_subprocess.__wrapped__
+    target.configure_subprocess = contextmanager(
+        FunctionType(
+            configure.__code__, vars(target), configure.__name__, configure.__defaults__
+        )
+    )
+
+    def noexec(source):
+        raise RuntimeError("TMPDIR is noexec")
+
+    monkeypatch.setattr(patch_numa_wrapper, "_executable_copy", noexec)
+    apply_numa_callbacks(target)
+    config = SimpleNamespace(parallel_config=SimpleNamespace(numa_bind=True))
+    with target.configure_subprocess(config, 0):
+        pass
+    assert probes == [
+        "--physcpubind=999999 --membind=0",
+        "--physcpubind=999999",
+        "",
+    ]
+
+
+@pytest.mark.parametrize("method", ["fork", "forkserver"])
+def test_nonspawn_method_does_not_stage_unused_wrapper(
+    target, tmp_path, monkeypatch, method
+):
+    source = tmp_path / "wrapper.sh"
+    source.write_text("#!/bin/sh\nexit 0\n")
+    source.chmod(0o644)
+    target.envs.VLLM_WORKER_MULTIPROC_METHOD = method
+
+    def noexec(source):
+        raise RuntimeError("TMPDIR is noexec")
+
+    monkeypatch.setattr(patch_numa_wrapper, "_executable_copy", noexec)
+    apply_numa_callbacks(target)
+    original = os.fsdecode(multiprocessing.spawn.get_executable())
+    assert executable_during_launch(target, source) == original

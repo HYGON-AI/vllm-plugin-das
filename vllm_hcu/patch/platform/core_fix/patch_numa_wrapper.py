@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from ._common import (
 
 TARGET_MODULE = "vllm.utils.numa_utils"
 PATCH_ID = "platform.core_fix.numa.wrapper_executable"
-TARGETS = (f"{TARGET_MODULE}._get_numactl_executable",)
+TARGETS = (f"{TARGET_MODULE}._mp_set_executable",)
 _MARKER = "_vllm_hcu_numa_wrapper_executable_applied"
 _LOCK = threading.Lock()
 _WRAPPERS: dict[str, tuple[tempfile.TemporaryDirectory, Path]] = {}
@@ -62,18 +63,23 @@ def apply_to_module(module: ModuleType) -> bool:
     numa_utils = load_exact_module(TARGET_MODULE, module)
     if getattr(numa_utils, _MARKER, False):
         return False
-    original = require_callable(numa_utils, "_get_numactl_executable", TARGETS[0])
-    require_positional_signature(original, TARGETS[0], ())
+    original = require_callable(numa_utils, "_mp_set_executable", TARGETS[0])
+    require_positional_signature(original, TARGETS[0], ("executable", "debug_str"))
 
     @functools.wraps(original)
-    def hcu_get_numactl_executable() -> tuple[str, str]:
-        executable, debug_str = original()
-        if os.access(executable, os.X_OK):
-            return executable, debug_str
-        staged = _executable_copy(executable)
-        return staged, f"{staged} (private copy of {executable})"
+    @contextmanager
+    def hcu_mp_set_executable(executable: str, debug_str: str):
+        # Core reaches this context only after resolving a nonempty binding.
+        if numa_utils.envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn" and not os.access(
+            executable, os.X_OK
+        ):
+            source = executable
+            executable = _executable_copy(source)
+            debug_str = f"{executable} (private copy of {source})"
+        with original(executable, debug_str):
+            yield
 
-    numa_utils._get_numactl_executable = hcu_get_numactl_executable
+    numa_utils._mp_set_executable = hcu_mp_set_executable
     setattr(numa_utils, _MARKER, True)
     return True
 
