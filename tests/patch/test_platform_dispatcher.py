@@ -83,6 +83,7 @@ def test_platform_core_inventory_is_explicit_and_ordered():
             "vllm.distributed.nixl_utils",
         ),
         ("platform.core_fix.numa.uni_cpu_binding", "vllm.utils.numa_utils"),
+        ("platform.core_fix.numa.wrapper_executable", "vllm.utils.numa_utils"),
         ("platform.core_fix.hcu_config.engine_args", "vllm.engine.arg_utils"),
         (
             "platform.core_fix.hcu_config.compilation_cudagraph",
@@ -421,9 +422,9 @@ def test_apply_platform_patches_is_idempotent_narrow_and_reported():
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload == {
-        "count": 73,
+        "count": 74,
         "replacements": 20,
-        "callbacks": 53,
+        "callbacks": 54,
         "failed": [],
         "builtins_same": True,
         "role": "Main",
