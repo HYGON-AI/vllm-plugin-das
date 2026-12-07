@@ -122,6 +122,24 @@ PR604 已优化 target 长 prefill/混合后缀，不表示 MTP first pass 同�
 先由 trace correlation 区分 target、MTP 首段和后续 decode，再核对 draft 自己的
 KV owner、索引、phase、capture 状态；不能简单对所有 draft 放开 target 的分段路径。
 
+[Plugin PR618](https://github.com/HYGON-AI/vllm-plugin-das/pull/618) 在上述 SiLU 修复上
+继续验证 MTP 首段：`attention/qwen4_mtp_prefill.py` 只包装实际 AMD Qwen4 MTP
+的 `MTPSpeculator._prefill`，用 ContextVar 标识调用窗口并在 finally 恢复，
+包括异常、嵌套未准入调用和 `skip_sample`。后续 `_multi_step_decode` 不包装。
+仅 V2、FP8 KV、FULL_AND_PIECEWISE/FULL_DECODE_ONLY 配置、非 FULL runtime、
+非 adaptive、PCP/DCP1 准入；显式 eager 配置保持原路径。
+reader 仍要求本层真实 draft marker、相同 token count、CPU phase 验证的连续长后缀，
+以及原有 shape/context/stream-capture 约束；使用 draft 自己的 KV、页表、indices
+和 descales，不改 target/draft 的写入或采样所有权。无需新增参数或环境变量。
+
+gfx938 两 rank 的真实8180行快照中，phase 后缀从20开始，Core长度分类边界却为4；
+G8+G8 与真实输出逐位相同，G12 后缀对 FP64 的误差与 G8 接近。
+这只是局部资格；完整包另外跑154项CPU、7项gfx938 HCU，及 HumanEval164/C64。
+该次候选标准三轮157/154/157，原eager157/156/157；长变体152对153。
+新候选长变体132题达到2048输出上限，55题标准三轮通过但长变体失败。
+按约定3pp范围解释，不称所有提示或逐题无损；详细身份和后续复测以PR证据为准。
+gfx936 软件准入/CI收集不等同于本轮gfx936整模型硬件验收。
+
 HC 的 `8192→272`、`256→8192` BF16 投影应按真实 M、stride、架构和库构建筛选。
 2026-12-08 的 gfx938/DTK2610 组合中，12组形状的 LightOp 公共 `gemm`
 均慢于原 Torch；请求 BLASLt 优先只对部分形状有利，其他形状反而变慢。
