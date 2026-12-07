@@ -140,8 +140,7 @@ def install():
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
-            if kv_cache_dtype == _E4M3:
-                self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
+            self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
         elif (
@@ -208,7 +207,7 @@ def install():
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             logical_indices = layer.topk_indices_buffer[:n]
             max_seq_len = attn_metadata.max_seq_len
-            if self.kv_cache_dtype == _E4M3 and 0 < max_seq_len < logical_indices.shape[1]:
+            if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
                 # The native selector packs valid tokens, including the causal
                 # tail, before padding. FULL capture uses the model length bound.
                 width = (max_seq_len + 15) // 16 * 16
@@ -217,7 +216,7 @@ def install():
             start = 0
             use_mmac = False
             if (
-                self.kv_cache_dtype == _E4M3
+                self.kv_cache_dtype in _FP8_ARCHES
                 and n >= 512
                 and max_seq_len >= 2048
                 and attn_metadata.max_query_len >= 512
@@ -243,7 +242,7 @@ def install():
                         use_mmac = True
             if (
                 qwen4_graph_dispatch.in_target_full_capture()
-                and self.kv_cache_dtype == _E4M3
+                and self.kv_cache_dtype in _FP8_ARCHES
                 and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                 and query.shape[1:] == (8, 256)
                 and key_cache.shape[-2:] == (1, 256)
@@ -266,7 +265,7 @@ def install():
                 attention_query = attention_query[start:]
                 logical_indices = logical_indices[start:]
             if use_mmac:
-                # The native E4M3 MMAC reader takes twelve query heads per
+                # The native FP8 MMAC reader takes twelve query heads per
                 # KV head. Each query head's attention is independent.
                 attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
                 attention_output = torch.empty_like(attention_query)
