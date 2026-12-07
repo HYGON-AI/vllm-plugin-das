@@ -397,3 +397,28 @@ def test_real_dynamo_gdn_trace_cannot_reach_official(monkeypatch):
     with pytest.raises((Unsupported, RuntimeError)):
         torch.compile(forward, backend="eager", fullgraph=True)(torch.zeros(2, 4))
     assert calls == []
+
+
+def test_preflight_validates_without_mutating_core_symbol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    original = gdn.causal_conv1d_fn
+
+    assert provider.preflight() is True
+    assert gdn.causal_conv1d_fn is original
+    assert provider.check_owned() is False
+    assert provider._installed is None
+
+    def missing_vendor():
+        raise ImportError("no causal_conv1d")
+
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn", missing_vendor)
+    with pytest.raises(RuntimeError, match="causal_conv1d_fn_hcu is unavailable"):
+        provider.preflight()
+    assert gdn.causal_conv1d_fn is original
+    assert provider._installed is None
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
+    assert provider.preflight() is False
+    assert gdn.causal_conv1d_fn is original

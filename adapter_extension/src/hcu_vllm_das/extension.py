@@ -18,6 +18,7 @@ from .environment import (
     gemma_rms_norm_enabled,
     register_compile_factors,
     rms_norm_enabled,
+    validate_compile_factors,
 )
 from .version import TARGET_VLLM_RELEASE
 
@@ -203,8 +204,36 @@ def activate_extension(context: ExtensionContext) -> None:
             "vllm.utils.torch_utils.direct_register_custom_op",
         )
 
+        # Preflight compile-factor registry and optional GDN dependencies
+        # before any global op, OOT class, or import-hook registration runs.
         try:
-            register_compile_factors(_import_module("vllm.envs"))
+            vllm_envs = _import_module("vllm.envs")
+            validate_compile_factors(vllm_envs)
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot register DAS operator capabilities: {error}"
+            ) from error
+
+        try:
+            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
+            _require_callable(
+                gdn_conv1d, "preflight", "hcu_vllm_das.gdn_conv1d.preflight"
+            )
+            _require_callable(
+                gdn_conv1d, "install", "hcu_vllm_das.gdn_conv1d.install"
+            )
+            gdn_conv1d.preflight()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU causal conv1d provider: {error}"
+            ) from error
+
+        try:
+            register_compile_factors(vllm_envs)
             _import_module("hcu_vllm_das.rms_norm")
             _import_module("hcu_vllm_das.gemma_rms_norm")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
@@ -216,9 +245,10 @@ def activate_extension(context: ExtensionContext) -> None:
             ) from error
 
         try:
-            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
             gdn_conv1d.install()
         except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
             raise DasExtensionError(
                 f"cannot install the HCU causal conv1d provider: {error}"
             ) from error

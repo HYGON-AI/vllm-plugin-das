@@ -123,7 +123,9 @@ def successful_importer(calls: list[str]):
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
         "hcu_vllm_das.gemma_rms_norm": SimpleNamespace(),
-        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda: True),
+        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(
+            preflight=lambda: True, install=lambda: True, check_health=lambda: None,
+        ),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -255,10 +257,10 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
+        "hcu_vllm_das.gdn_conv1d",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.gdn_conv1d",
     ]
 
 
@@ -479,10 +481,10 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
+        "hcu_vllm_das.gdn_conv1d",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.gdn_conv1d",
     ]
     assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
@@ -717,10 +719,10 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.activate_extension(context())
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
-                     "vllm.envs", "hcu_vllm_das.rms_norm",
+                     "vllm.envs", "hcu_vllm_das.gdn_conv1d",
+                     "hcu_vllm_das.rms_norm",
                      "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
-                     "hcu_vllm_das.gdn_conv1d",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
@@ -1068,7 +1070,7 @@ def test_gemma_keyword_out_native_documentation_is_admitted(monkeypatch):
 def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
     calls = []
     base = successful_importer(calls)
-    gdn = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+    gdn = SimpleNamespace(preflight=lambda: True, install=lambda: True, check_health=lambda: None)
 
     def importer(name):
         if name == "hcu_vllm_das.gdn_conv1d":
@@ -1086,3 +1088,109 @@ def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
     gdn.check_health = fail
     with pytest.raises(RuntimeError, match="causal_conv1d_fn replaced"):
         extension.check_health()
+
+
+@pytest.mark.parametrize("failure_mode", ("import_error", "preflight_error"))
+def test_gdn_preflight_failure_leaves_no_partial_norm_or_tie_registrations(
+    monkeypatch, failure_mode,
+):
+    for name in (
+        "VLLM_HCU_USE_CUSTOM_OPS",
+        "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+        "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM",
+        "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    calls: list[str] = []
+    base = successful_importer(calls)
+    vllm_envs = base("vllm.envs")
+    calls.clear()
+
+    def fail_preflight():
+        raise RuntimeError("causal_conv1d.causal_conv1d_fn_hcu is unavailable")
+
+    def importer(name: str):
+        if name == "hcu_vllm_das.gdn_conv1d":
+            calls.append(name)
+            if failure_mode == "import_error":
+                raise ImportError("missing causal_conv1d")
+            return SimpleNamespace(preflight=fail_preflight, install=lambda: True)
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    with pytest.raises(extension.DasExtensionError, match="causal conv1d"):
+        extension.activate_extension(context())
+
+    assert extension._activated is False
+    assert extension._gdn_conv1d_module is None
+    assert vllm_envs.environment_variables == {}
+    assert "hcu_vllm_das.rms_norm" not in calls
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls
+    assert "hcu_vllm_das.qwen3_vl_tie_embeddings" not in calls
+
+
+def test_gdn_preflight_runs_before_registrations_and_install_runs_after(monkeypatch):
+    events: list[str] = []
+    base = successful_importer([])
+    vllm_envs = base("vllm.envs")
+
+    def gdn_preflight():
+        assert vllm_envs.environment_variables == {}
+        events.append("gdn.preflight")
+        return True
+
+    def gdn_install():
+        events.append("gdn.install")
+        return True
+
+    def tie_install():
+        events.append("tie.install")
+        return True
+
+    gdn = SimpleNamespace(
+        preflight=gdn_preflight, install=gdn_install, check_health=lambda: None,
+    )
+    tie = SimpleNamespace(install=tie_install, check_health=lambda: None)
+
+    def importer(name: str):
+        if name == "hcu_vllm_das.gdn_conv1d":
+            return gdn
+        if name == "hcu_vllm_das.rms_norm":
+            events.append("rms_norm")
+            return base(name)
+        if name == "hcu_vllm_das.gemma_rms_norm":
+            events.append("gemma_rms_norm")
+            return base(name)
+        if name == "hcu_vllm_das.qwen3_vl_tie_embeddings":
+            return tie
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    assert events == [
+        "gdn.preflight",
+        "rms_norm",
+        "gemma_rms_norm",
+        "tie.install",
+        "gdn.install",
+    ]
+    assert extension._activated is True
+
+
+def test_compile_factor_conflict_fails_before_gdn_or_norm_registration(monkeypatch):
+    calls: list[str] = []
+    base = successful_importer(calls)
+    vllm_envs = base("vllm.envs")
+    vllm_envs.environment_variables["VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"] = lambda: False
+    calls.clear()
+
+    monkeypatch.setattr(extension, "_import_module", base)
+    with pytest.raises(extension.DasExtensionError, match="already has another owner"):
+        extension.activate_extension(context())
+
+    assert extension._activated is False
+    assert "hcu_vllm_das.gdn_conv1d" not in calls
+    assert "hcu_vllm_das.rms_norm" not in calls
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls

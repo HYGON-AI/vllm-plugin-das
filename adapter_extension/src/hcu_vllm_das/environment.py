@@ -120,14 +120,8 @@ def owns_prefill_compile_factor(vllm_envs: object) -> bool:
     ) is prefill_gather_enabled
 
 
-def register_compile_factors(vllm_envs: object) -> None:
-    """Include effective RMS and FP8 policy in normal and AOT cache keys.
-
-    vLLM 0.33 hashes the getters in its environment registry for both caches.
-    Derived getters keep equivalent switch spellings/combinations identical;
-    raw environment strings would unnecessarily split those cache entries.
-    This registration must happen before model construction or AOT loading.
-    """
+def validate_compile_factors(vllm_envs: object) -> dict[str, object]:
+    """Validate compile-factor registry and owners without mutating it."""
     registry = getattr(vllm_envs, "environment_variables", None)
     if not isinstance(registry, dict) or not callable(
         getattr(vllm_envs, "compile_factors", None)
@@ -139,18 +133,29 @@ def register_compile_factors(vllm_envs: object) -> None:
         _CAUSAL_CONV1D_COMPILE_FACTOR: causal_conv1d_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
-    # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
         existing = registry.get(name)
         if existing is not None and existing is not getter:
             raise RuntimeError(f"HCU compile factor {name} already has another owner")
-    registry.update(factors)
+    return factors
+
+
+def register_compile_factors(vllm_envs: object) -> None:
+    """Include effective RMS and FP8 policy in normal and AOT cache keys.
+
+    vLLM 0.33 hashes the getters in its environment registry for both caches.
+    Derived getters keep equivalent switch spellings/combinations identical;
+    raw environment strings would unnecessarily split those cache entries.
+    This registration must happen before model construction or AOT loading.
+    """
+    factors = validate_compile_factors(vllm_envs)
+    vllm_envs.environment_variables.update(factors)
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
            "rms_norm_enabled", "gemma_rms_norm_enabled",
            "causal_conv1d_enabled", "fp8_fusions_enabled",
-           "register_compile_factors"]
+           "validate_compile_factors", "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
