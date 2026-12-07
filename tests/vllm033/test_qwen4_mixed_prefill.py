@@ -235,6 +235,23 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     assert [call[0].shape[1] for call in used] == [8]
 
 
+def test_first_mtp_prefill_can_use_its_own_long_suffix(qsa_layer, monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    layer, config, _, used, _ = qsa_layer
+    layer.is_draft_layer = True
+    common = make_common([4, 1, 512], [False, False, True], [4096, 4096, 2144])
+    side = make_group(layer, config).build_metadata(common)
+    monkeypatch.setattr(provider, "_in_mtp_first_prefill", lambda: True, raising=False)
+    query, output, owner, table = call_reader(qsa_layer, common, side)
+    assert [tuple(call[0].shape) for call in used] == [(5, 8, 256), (512, 12, 256)]
+    assert used[0][0].data_ptr() == query.data_ptr()
+    assert used[0][6].data_ptr() == output.data_ptr()
+    assert all(call[4] is table for call in used)
+    assert all(call[1].untyped_storage().data_ptr() == owner.untyped_storage().data_ptr() for call in used)
+    assert used[1][5].data_ptr() == side.token_to_req[5:].data_ptr()
+
+
 @pytest.mark.parametrize(
     ("lengths", "phases", "contexts", "heads"),
     [
@@ -272,3 +289,98 @@ def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     assert getattr(side, "_hcu_mixed_prefill_start", None) is None
     call_reader(qsa_layer, common, side)
     assert [call[0].shape[1] for call in used] == [8]
+
+
+@pytest.fixture
+def mtp_scope(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_mtp_prefill as scope
+    from vllm.config import CUDAGraphMode
+
+    seen = []
+    sentinel = object()
+
+    def original(self, *args):
+        seen.append((scope.in_first_prefill(), args))
+        return self.callback() if hasattr(self, "callback") else sentinel
+
+    decode = scope.MTPSpeculator._multi_step_decode
+    monkeypatch.setattr(scope.MTPSpeculator, "_prefill", original)
+    scope.install()
+    wrapper = scope.MTPSpeculator._prefill
+    scope.install()
+    assert scope.MTPSpeculator._prefill is wrapper
+    assert scope.MTPSpeculator._multi_step_decode is decode
+    config = SimpleNamespace(
+        use_v2_model_runner=True,
+        cache_config=SimpleNamespace(cache_dtype="fp8_e4m3"),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE),
+        speculative_config=SimpleNamespace(method="mtp", enable_adaptive_verification=False),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+    )
+    state = SimpleNamespace(model=object.__new__(scope.Qwen4ExpMTP), vllm_config=config)
+    return scope, state, seen, sentinel
+
+
+@pytest.mark.parametrize("skip_sample", [False, True])
+@pytest.mark.parametrize("cache_dtype", ["fp8_e4m3", "fp8_e5m2"])
+def test_mtp_scope_preserves_arguments_result_and_skip_sample(mtp_scope, skip_sample, cache_dtype):
+    from vllm.config import CUDAGraphMode
+
+    scope, state, seen, sentinel = mtp_scope
+    state.vllm_config.cache_config.cache_dtype = cache_dtype
+    fields = [object() for _ in range(4)]
+    assert not scope.in_first_prefill()
+    result = scope.MTPSpeculator._prefill(
+        state, 3, 517, fields[0], fields[1], fields[2],
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        mm_inputs=fields[3], skip_sample=skip_sample,
+    )
+    assert result is sentinel
+    assert seen == [(True, (3, 517, fields[0], fields[1], fields[2], CUDAGraphMode.PIECEWISE, fields[3], skip_sample))]
+    assert not scope.in_first_prefill()
+
+
+@pytest.mark.parametrize("case", ["other_model", "v1", "bf16", "eager", "adaptive", "pcp", "dcp", "eagle", "full_runtime"])
+def test_mtp_scope_preserves_other_execution_paths(mtp_scope, case):
+    from vllm.config import CUDAGraphMode
+
+    scope, state, seen, sentinel = mtp_scope
+    config = state.vllm_config
+    mode = CUDAGraphMode.NONE
+    if case == "other_model": state.model = object()
+    elif case == "v1": config.use_v2_model_runner = False
+    elif case == "bf16": config.cache_config.cache_dtype = "bfloat16"
+    elif case == "eager": config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    elif case == "adaptive": config.speculative_config.enable_adaptive_verification = True
+    elif case == "pcp": config.parallel_config.prefill_context_parallel_size = 2
+    elif case == "dcp": config.parallel_config.decode_context_parallel_size = 2
+    elif case == "eagle": config.speculative_config.method = "eagle"
+    else: mode = CUDAGraphMode.FULL
+    assert scope.MTPSpeculator._prefill(state, 3, 517, None, None, None, mode) is sentinel
+    assert seen[0][0] is False
+    assert not scope.in_first_prefill()
+
+
+def test_mtp_scope_resets_after_exception_and_nested_unadmitted_call(mtp_scope):
+    from vllm.config import CUDAGraphMode
+
+    scope, state, seen, _ = mtp_scope
+    error = RuntimeError("draft failed")
+
+    def fail():
+        assert scope.in_first_prefill()
+        raise error
+
+    state.callback = fail
+    with pytest.raises(RuntimeError) as caught:
+        scope.MTPSpeculator._prefill(state, 3, 517, None, None, None)
+    assert caught.value is error
+    assert not scope.in_first_prefill()
+    del state.callback
+    outer = scope._FIRST_PREFILL.set(True)
+    try:
+        scope.MTPSpeculator._prefill(state, 3, 517, None, None, None, CUDAGraphMode.FULL)
+        assert seen[-1][0] is False
+        assert scope.in_first_prefill()
+    finally:
+        scope._FIRST_PREFILL.reset(outer)

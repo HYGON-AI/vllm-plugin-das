@@ -17,6 +17,7 @@ from hcu_vllm_das.attention.qwen4_mixed_prefill import (
     MIN_QUERY_LENGTH,
     raw_state_backend,
 )
+from hcu_vllm_das.attention.qwen4_mtp_prefill import in_first_prefill as _in_mtp_first_prefill
 
 # Core's QSA imports its model module. Start with the model, as Core's
 # registry does, so both modules finish defining their classes.
@@ -228,7 +229,13 @@ def install():
                 if (
                     side is not None
                     and not use_mmac
-                    and getattr(layer, "is_draft_layer", None) is False
+                    and (
+                        getattr(layer, "is_draft_layer", None) is False
+                        or (
+                            getattr(layer, "is_draft_layer", None) is True
+                            and _in_mtp_first_prefill()
+                        )
+                    )
                 ):
                     offset = getattr(side[0], "_hcu_mixed_prefill_start", None)
                     if (

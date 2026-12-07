@@ -18,7 +18,7 @@ def draft_cls(monkeypatch):
 
 def activate(monkeypatch):
     from hcu_vllm_das import qwen4_qsa_activation
-    from hcu_vllm_das.attention import qwen4_qsa, qwen4_qsa_bf16
+    from hcu_vllm_das.attention import qwen4_mtp_prefill, qwen4_qsa, qwen4_qsa_bf16
     from hcu_vllm_das.moe import qwen4_shared_activation, qwen4_softmax
     from vllm.platforms import current_platform
 
@@ -27,6 +27,7 @@ def activate(monkeypatch):
     monkeypatch.setattr(current_platform, "device_name", "hcu")
     monkeypatch.setattr(qwen4_qsa, "install", lambda: calls.append("qsa"))
     monkeypatch.setattr(qwen4_qsa_bf16, "install", lambda: calls.append("bf16"))
+    monkeypatch.setattr(qwen4_mtp_prefill, "install", lambda: calls.append("mtp_prefill"))
     monkeypatch.setattr(
         qwen4_softmax, "install_qwen4_packed_dp_router", lambda: calls.append("router")
     )
@@ -36,7 +37,7 @@ def activate(monkeypatch):
     )
     spec = qwen4_qsa_activation.extension_spec()
     spec.activate(SimpleNamespace(vllm_version="0.33.0"))
-    assert calls == ["qsa", "bf16", "router", "shared_activation"]
+    assert calls == ["qsa", "bf16", "router", "shared_activation", "mtp_prefill"]
 
 
 def test_activates_only_amd_qwen4_draft_class_and_delegates(monkeypatch, draft_cls):
