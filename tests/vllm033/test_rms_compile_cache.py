@@ -71,6 +71,17 @@ assert hashes[(' yes ','off')] == hashes[('1','0')]
 assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
+
+for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+    os.environ.pop(name, None)
+default_hash = aot_compile_hash_factors(config)
+for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+    os.environ[name] = '1'
+assert aot_compile_hash_factors(config) == default_hash
+for name in ['VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+    os.environ[name] = '0'
+    assert aot_compile_hash_factors(config) != default_hash
+    os.environ[name] = '1'
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
@@ -105,3 +116,41 @@ def test_compile_factor_conflict_does_not_publish_partial_state(factor):
     with pytest.raises(RuntimeError, match="another owner"):
         register_compile_factors(envs)
     assert registry == {factor: other}
+
+
+@pytest.mark.parametrize("child,getter_name,factor", (
+    ("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "gemma_rms_norm_enabled",
+     "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"),
+))
+@pytest.mark.parametrize("master,value,expected", (
+    (None, None, True), ("1", None, True), (None, "1", True),
+    ("0", None, False), ("0", "1", False), (None, "0", False),
+    ("1", "0", False), (" off ", "yes", False), (None, " NO ", False),
+))
+def test_qwen35_defaults_and_explicit_rollback_match_compile_policy(
+    monkeypatch, child, getter_name, factor, master, value, expected,
+):
+    from hcu_vllm_das import environment
+
+    for name, setting in (("VLLM_HCU_USE_CUSTOM_OPS", master), (child, value)):
+        if setting is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, setting)
+    registry = SimpleNamespace(environment_variables={}, compile_factors=lambda: {})
+    register_compile_factors(registry)
+    assert getattr(environment, getter_name)() is expected
+    assert registry.environment_variables[factor]() is expected
+
+
+def test_qwen35_defaults_leave_legacy_opt_in_policy_unchanged(monkeypatch):
+    from hcu_vllm_das import environment
+
+    for name in ("VLLM_HCU_USE_CUSTOM_OPS", "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+                 "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM",
+):
+        monkeypatch.delenv(name, raising=False)
+    assert environment.gemma_rms_norm_enabled()
+    assert environment.fp8_fusions_enabled()
+    assert not environment.custom_ops_enabled()
+    assert not environment.rms_norm_enabled()

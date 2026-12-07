@@ -11,6 +11,8 @@ _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
+_GEMMA_RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"
+_GEMMA_RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
@@ -42,6 +44,18 @@ def rms_norm_enabled() -> bool:
 
     master_enabled = custom_ops_enabled()
     child_enabled = _flag(_RMS_NORM_SWITCH, default=False)
+    return master_enabled and child_enabled
+
+
+def gemma_rms_norm_enabled() -> bool:
+    """Return whether the LightOp GemmaRMSNorm path is enabled.
+
+    Enabled by default for the Gemma norm owner. Explicit master or child OFF
+    values retain the official path without changing other operator defaults.
+    """
+
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
@@ -107,6 +121,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         raise RuntimeError("vLLM environment compile-factor registry is unavailable")
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
+        _GEMMA_RMS_NORM_COMPILE_FACTOR: gemma_rms_norm_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.
@@ -118,7 +133,8 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "fp8_fusions_enabled", "register_compile_factors"]
+           "rms_norm_enabled", "gemma_rms_norm_enabled",
+           "fp8_fusions_enabled", "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:

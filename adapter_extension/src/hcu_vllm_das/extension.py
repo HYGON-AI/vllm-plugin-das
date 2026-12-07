@@ -14,7 +14,11 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    gemma_rms_norm_enabled,
+    register_compile_factors,
+    rms_norm_enabled,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -50,7 +54,8 @@ def _require_callable(owner: object, name: str, qualified_name: str) -> None:
         raise DasExtensionError(f"required callable is unavailable: {qualified_name}")
 
 
-def _require_rms_call_arity(function, name, arguments):
+def _require_rms_call_arity(function, name, arguments, keyword_arguments=None):
+    keyword_arguments = keyword_arguments or {}
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as error:
@@ -76,22 +81,41 @@ def _require_rms_call_arity(function, name, arguments):
                 continue
             positional = parameters.posonlyargs + parameters.args
             required = len(positional) - len(parameters.defaults)
-            if (required <= len(arguments) <= len(positional)
-                    and all(default is not None for default in parameters.kw_defaults)):
-                return
+            empty = inspect.Parameter.empty
+            declared = [inspect.Parameter(
+                item.arg,
+                inspect.Parameter.POSITIONAL_ONLY if index < len(parameters.posonlyargs)
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=empty if index < required else None,
+            ) for index, item in enumerate(positional)]
+            declared.extend(inspect.Parameter(
+                item.arg, inspect.Parameter.KEYWORD_ONLY,
+                default=empty if default is None else None,
+            ) for item, default in zip(parameters.kwonlyargs, parameters.kw_defaults))
+            try:
+                inspect.Signature(declared).bind(*arguments, **keyword_arguments)
+            except (TypeError, ValueError):
+                continue
+            return
         raise DasExtensionError(
             f"lightop.norm.{name} builtin lacks a compatible documented "
             f"{len(arguments)}-argument call signature"
         ) from error
     else:
-        signature.bind(*arguments)
+        signature.bind(*arguments, **keyword_arguments)
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    signatures = [
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ]
+    if gemma_rms_norm_enabled():
+        signatures.extend([
+            ("gemma_rmsnorm", (object(), object(), 1e-6)),
+            ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
+        ])
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -100,20 +124,32 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
         )):
             raise DasExtensionError(f"lightop.norm.{name} must be synchronous")
         try:
-            _require_rms_call_arity(function, name, arguments)
+            _require_rms_call_arity(
+                function, name, arguments,
+                {"out": object()} if name == "gemma_rmsnorm" else None,
+            )
         except (TypeError, ValueError) as error:
+            expected_abi = (
+                "(x, weight, epsilon, out=out) Gemma RMS ABI"
+                if name == "gemma_rmsnorm"
+                else "four-positional-argument RMS ABI"
+            )
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {expected_abi} unavailable: lightop.norm.{name}"
             ) from error
 
 
 def get_lightop_norm():
     """Resolve and validate the vendor only when its capability is requested."""
-    from .rms_provider import get_provider, check_provider_health
+    from .rms_provider import get_provider, check_provider_health, validate_gemma_provider
 
     global _provider_health
     _provider_health = check_provider_health
-    return get_provider(_import_module, _validate_lightop_norm)
+    provider = get_provider(_import_module, _validate_lightop_norm)
+    # Recheck optional APIs if Gemma was enabled after provider admission.
+    if gemma_rms_norm_enabled():
+        validate_gemma_provider(provider, _validate_lightop_norm)
+    return provider
 
 
 def check_health() -> None:
@@ -132,6 +168,7 @@ def activate_extension(context: ExtensionContext) -> None:
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
+            or gemma_rms_norm_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
@@ -165,6 +202,7 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.gemma_rms_norm")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
@@ -172,6 +210,7 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot register DAS operator capabilities: {error}"
             ) from error
+
         _activated = True
 
 
