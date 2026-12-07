@@ -103,6 +103,20 @@ def gdn_decode_backend() -> str:
     )
 
 
+def gdn_prefill_compile_identity() -> str:
+    """Compile-cache identity reflecting resolved prefill GDN providers and sources."""
+    from . import gdn_prefill
+
+    return gdn_prefill.compile_identity()
+
+
+def gdn_decode_compile_identity() -> str:
+    """Compile-cache identity reflecting resolved decode GDN providers and sources."""
+    from . import gdn_decode
+
+    return gdn_decode.compile_identity()
+
+
 def fp8_fusions_enabled() -> bool:
     """Allow qualified FP8 fusions by default; honor every master OFF value.
 
@@ -166,8 +180,8 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _RMS_NORM_GATED_COMPILE_FACTOR: rms_norm_gated_enabled,
-        _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_backend,
-        _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_backend,
+        _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_compile_identity,
+        _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.
@@ -179,7 +193,7 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "rms_norm_gated_enabled", "gdn_prefill_backend", "gdn_decode_backend", "fp8_fusions_enabled", "register_compile_factors"]
+           "rms_norm_enabled", "rms_norm_gated_enabled", "gdn_prefill_backend", "gdn_decode_backend", "gdn_prefill_compile_identity", "gdn_decode_compile_identity", "fp8_fusions_enabled", "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:

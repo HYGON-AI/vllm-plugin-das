@@ -36,7 +36,9 @@ from .gdn_backend import (
     make_boltops_gdn_resolver,
     make_provider_selector,
     preflight_vendor_abis,
+    requested_backend,
     require_exact_signature,
+    resolve_stage_compile_identity,
 )
 
 _TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
@@ -53,15 +55,16 @@ _CANONICAL_LEAVES = (
 _DECODE_OPS = tuple(name for name, _ in _CANONICAL_LEAVES)
 _AITER_SIGMOID_HEAD_DIMS = frozenset({32, 64, 128, 256, 512})
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _installing = False
 _failure: str | None = None
 _installed: tuple[ModuleType, dict[str, Callable], dict[str, Callable]] | None = None
+_plan_state: tuple[dict[str, dict[str, Callable]], dict[str, str]] | None = None
 
 
 def _after_fork_child() -> None:
     global _lock, _failure
-    _lock = threading.Lock()
+    _lock = threading.RLock()
     if _installing and _failure is None:
         _failure = (
             "fork inherited unfinished HCU GDN decode activation; "
@@ -283,10 +286,63 @@ def _build_wrappers(
             return kernel(*bound.args, **bound.kwargs)
         return official_recurrent(*bound.args, **bound.kwargs)
 
+    resolvers_by_op = _default_resolvers_by_op(
+        aiter_importer=aiter_importer, boltops_importer=boltops_importer
+    )
+    selectors = (select_sigmoid, select_recurrent)
+    return (
+        {
+            sigmoid_op: hcu_sigmoid_update,
+            recurrent_op: hcu_recurrent_update,
+        },
+        resolvers_by_op,
+        selectors,
+    )
+
+
+def _default_resolvers_by_op(
+    *,
+    aiter_importer: Callable[[str], object] = importlib.import_module,
+    boltops_importer: Callable[[str], object] = importlib.import_module,
+) -> dict[str, dict[str, Callable]]:
     return {
-        sigmoid_op: hcu_sigmoid_update,
-        recurrent_op: hcu_recurrent_update,
+        "fused_sigmoid_gating_delta_rule_update": {
+            AITER: make_aiter_gdn_resolver(
+                "fused_sigmoid_gating_delta_rule_update", importer=aiter_importer
+            ),
+            BOLTOPS: make_boltops_gdn_resolver(
+                "fused_sigmoid_gating_delta_rule_update", importer=boltops_importer
+            ),
+        },
+        "fused_recurrent_gated_delta_rule_packed_decode": {
+            AITER: make_aiter_gdn_resolver(
+                "fused_recurrent_gated_delta_rule_packed_decode",
+                importer=aiter_importer,
+            ),
+            BOLTOPS: make_boltops_gdn_resolver(
+                "fused_recurrent_gated_delta_rule_packed_decode",
+                importer=boltops_importer,
+            ),
+        },
     }
+
+
+def compile_identity() -> str:
+    """Return the frozen per-op provider/source compile identity for decode."""
+    requested = requested_backend("decode")
+    if _plan_state is not None:
+        resolvers_by_op, frozen = _plan_state
+        cached = frozen.get(requested)
+        if cached is not None:
+            return cached
+        identity = resolve_stage_compile_identity(
+            "decode", _DECODE_OPS, resolvers_by_op
+        )
+        frozen[requested] = identity
+        return identity
+    return resolve_stage_compile_identity(
+        "decode", _DECODE_OPS, _default_resolvers_by_op()
+    )
 
 
 def install(
@@ -296,7 +352,7 @@ def install(
     boltops_importer: Callable[[str], object] | None = None,
 ) -> bool:
     """Preflight ABIs and rebind the two Core decode GDN symbols once."""
-    global _installed, _installing, _failure
+    global _installed, _installing, _failure, _plan_state
 
     with _lock:
         if _failure is not None:
@@ -321,10 +377,17 @@ def install(
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
-            wrappers = _build_wrappers(
+            wrappers, resolvers_by_op, selectors = _build_wrappers(
                 originals,
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
+            )
+            for selector in selectors:
+                selector()
+            frozen_identities: dict[str, str] = {}
+            active_requested = requested_backend("decode")
+            frozen_identities[active_requested] = resolve_stage_compile_identity(
+                "decode", _DECODE_OPS, resolvers_by_op
             )
             try:
                 for name, wrapper in wrappers.items():
@@ -335,6 +398,7 @@ def install(
                     f"{type(exc).__name__}: {exc}"
                 )
                 raise RuntimeError(_failure) from exc
+            _plan_state = (resolvers_by_op, frozen_identities)
             _installed = (qwen, originals, wrappers)
             return True
         finally:
@@ -362,4 +426,4 @@ def check_health() -> None:
         )
 
 
-__all__ = ["check_health", "check_owned", "install"]
+__all__ = ["check_health", "check_owned", "compile_identity", "install"]

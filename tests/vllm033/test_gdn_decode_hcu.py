@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -25,6 +26,7 @@ def reset_gdn_decode_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gdn_decode, "_installed", None)
     monkeypatch.setattr(gdn_decode, "_installing", False)
     monkeypatch.setattr(gdn_decode, "_failure", None)
+    monkeypatch.setattr(gdn_decode, "_plan_state", None)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
 
@@ -275,11 +277,84 @@ def test_compile_factor_tracks_gdn_decode_backend(
     envs = SimpleNamespace(environment_variables={}, compile_factors=dict)
     environment.register_compile_factors(envs)
     getter = envs.environment_variables["VLLM_HCU_DAS_GDN_DECODE_BACKEND"]
-    assert getter() == "hcu-aiter"
-    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "hcu-boltops")
-    assert getter() == "hcu-boltops"
+
+    def missing(name):
+        raise ModuleNotFoundError(name=name)
+
+    _, core1 = _make_fake_core([])
+    assert gdn_decode.install(
+        importer=lambda name: core1[name],
+        aiter_importer=lambda _: _make_fake_aiter([]),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    id_aiter_and_boltops = getter()
+    assert "hcu-aiter:" in id_aiter_and_boltops
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", " HCU-AITER ")
+    assert getter() == id_aiter_and_boltops
+    monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND")
+
+    monkeypatch.setattr(gdn_decode, "_installed", None)
+    monkeypatch.setattr(gdn_decode, "_plan_state", None)
+    _, core2 = _make_fake_core([])
+    assert gdn_decode.install(
+        importer=lambda name: core2[name],
+        aiter_importer=missing,
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    id_boltops_fallback = getter()
+    assert id_boltops_fallback != id_aiter_and_boltops
+    assert "fused_sigmoid_gating_delta_rule_update=hcu-boltops:" in id_boltops_fallback
+
+    monkeypatch.setattr(gdn_decode, "_installed", None)
+    monkeypatch.setattr(gdn_decode, "_plan_state", None)
+    _, core3 = _make_fake_core([])
+    assert gdn_decode.install(
+        importer=lambda name: core3[name],
+        aiter_importer=missing,
+        boltops_importer=missing,
+    )
+    id_triton_fallback = getter()
+    assert id_triton_fallback not in (id_aiter_and_boltops, id_boltops_fallback)
+    assert id_triton_fallback.endswith("fused_recurrent_gated_delta_rule_packed_decode=triton")
+
+    # Source/implementation change for the same resolved provider changes identity.
+    def alt_aiter():
+        ns = _make_fake_aiter([])
+        orig_sig = ns.vllm_fused_sigmoid_gating_delta_rule_update
+        def sigmoid_v2(
+            A_log, a, b, dt_bias, q, k, v, initial_state_source,
+            initial_state_indices, cu_seqlens=None, scale=None,
+            use_qk_l2norm_in_kernel=False, softplus_beta=1.0,
+            softplus_threshold=20.0, is_kda=False,
+        ):
+            return ("aiter_sigmoid_v2", orig_sig)
+        sigmoid_v2.__signature__ = inspect.signature(orig_sig)
+        ns.vllm_fused_sigmoid_gating_delta_rule_update = sigmoid_v2
+        return ns
+
+    monkeypatch.setattr(gdn_decode, "_installed", None)
+    monkeypatch.setattr(gdn_decode, "_plan_state", None)
+    _, core4 = _make_fake_core([])
+    assert gdn_decode.install(
+        importer=lambda name: core4[name],
+        aiter_importer=lambda _: alt_aiter(),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    assert getter() != id_aiter_and_boltops
+
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert getter() == "triton"
+    assert getter() == id_triton_fallback
+
+
+def test_recursive_install_fails_without_deadlock() -> None:
+    def reentrant_importer(name: str):
+        gdn_decode.install(importer=reentrant_importer)
+        raise AssertionError("unreachable")
+
+    with pytest.raises(RuntimeError, match="recursive HCU GDN decode activation"):
+        gdn_decode.install(importer=reentrant_importer)
+    with pytest.raises(RuntimeError, match="recursive HCU GDN decode activation"):
+        gdn_decode.check_health()
 
 
 @pytest.mark.hcu

@@ -15,11 +15,17 @@ contract raises ``GdnAbiError`` instead of silently falling back.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
+import hashlib
 import importlib
+import importlib.metadata
 import inspect
+import json
 import logging
 import os
+import sys
 from typing import Literal
 
 logger = logging.getLogger("vllm.hcu_vllm_das.gdn_backend")
@@ -385,12 +391,15 @@ def preflight_vendor_abis(
             make_boltops_gdn_resolver(name, importer=boltops_importer)()
 
 
-def _upstream_prefill_requests_triton() -> bool:
-    try:
-        from vllm.config import get_current_vllm_config_or_none
-    except Exception:
-        return False
-    vllm_config = get_current_vllm_config_or_none()
+_scoped_triton_prefill: ContextVar[bool | None] = ContextVar(
+    "hcu_gdn_prefill_triton_override", default=None
+)
+_captured_config_triton_prefill: bool | None = None
+_DIST_BY_PROVIDER = {AITER: "aiter", BOLTOPS: "boltops"}
+_file_hash_cache: dict[tuple[str, int, int], str] = {}
+
+
+def _extract_triton_prefill_from_config(vllm_config: object) -> bool:
     additional = getattr(vllm_config, "additional_config", None)
     if not isinstance(additional, Mapping):
         return False
@@ -407,6 +416,168 @@ def _upstream_prefill_requests_triton() -> bool:
             DEFAULT_BACKEND,
         )
     return False
+
+
+def record_prefill_config(vllm_config: object | None) -> bool:
+    """Capture the model's ``gdn_prefill_backend`` while ``VllmConfig`` is live."""
+    global _captured_config_triton_prefill
+    if vllm_config is None:
+        return bool(_captured_config_triton_prefill)
+    requests_triton = _extract_triton_prefill_from_config(vllm_config)
+    _captured_config_triton_prefill = requests_triton
+    return requests_triton
+
+
+def reset_captured_prefill_config() -> None:
+    """Reset process-captured prefill config (for isolated unit tests)."""
+    global _captured_config_triton_prefill
+    _captured_config_triton_prefill = None
+
+
+@contextmanager
+def prefill_triton_override(force_triton: bool):
+    """Scope a layer-captured Triton prefill decision around FLA execution."""
+    token = _scoped_triton_prefill.set(bool(force_triton))
+    try:
+        yield
+    finally:
+        _scoped_triton_prefill.reset(token)
+
+
+def _upstream_prefill_requests_triton() -> bool:
+    scoped = _scoped_triton_prefill.get()
+    if scoped is not None:
+        return scoped
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except Exception:
+        get_current_vllm_config_or_none = None
+    if get_current_vllm_config_or_none is not None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            return record_prefill_config(vllm_config)
+    if _captured_config_triton_prefill is not None:
+        return _captured_config_triton_prefill
+    return False
+
+
+def _hash_file_cached(path_str: str) -> str:
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return ""
+    key = (path_str, st.st_mtime_ns, st.st_size)
+    cached = _file_hash_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(path_str, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+    _file_hash_cache[key] = digest
+    return digest
+
+
+def _dist_version_for_provider(provider: str) -> str:
+    dist_name = _DIST_BY_PROVIDER.get(provider)
+    if dist_name is None:
+        return ""
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return "uninstalled"
+    except Exception:
+        return "unknown"
+
+
+def provider_source_fingerprint(provider: str, kernel: Callable | None) -> str:
+    """Return a deterministic cross-process fingerprint for a resolved kernel."""
+    if provider == TRITON or kernel is None:
+        return TRITON
+    try:
+        unwrapped = inspect.unwrap(kernel)
+    except Exception:
+        unwrapped = kernel
+    mod_name = getattr(unwrapped, "__module__", "") or ""
+    qualname = (
+        getattr(unwrapped, "__qualname__", None)
+        or getattr(unwrapped, "__name__", None)
+        or type(unwrapped).__qualname__
+    )
+    src_file = None
+    try:
+        src_file = inspect.getsourcefile(unwrapped)
+    except (TypeError, OSError):
+        src_file = None
+    if not src_file and mod_name:
+        mod = sys.modules.get(mod_name)
+        src_file = getattr(mod, "__file__", None) if mod is not None else None
+    file_hash = _hash_file_cached(src_file) if isinstance(src_file, str) else ""
+
+    code_hash = ""
+    code = getattr(unwrapped, "__code__", None)
+    if code is not None:
+        hasher = hashlib.sha256()
+        hasher.update(code.co_code)
+        for item in (code.co_varnames, code.co_names, code.co_freevars):
+            hasher.update(repr(item).encode("utf-8", errors="replace"))
+        for const in code.co_consts:
+            if isinstance(const, type(code)):
+                hasher.update(const.co_code)
+            else:
+                hasher.update(repr(const).encode("utf-8", errors="replace"))
+        code_hash = hasher.hexdigest()[:16]
+
+    payload = {
+        "provider": provider,
+        "dist_version": _dist_version_for_provider(provider),
+        "module": mod_name,
+        "qualname": qualname,
+        "file_hash": file_hash,
+        "code_hash": code_hash,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{provider}:{digest}"
+
+
+def resolve_stage_compile_identity(
+    stage: Stage,
+    ops: tuple[str, ...],
+    resolvers_by_op: Mapping[str, Mapping[str, Resolver]],
+) -> str:
+    """Build a deterministic compile-cache key from resolved per-op providers."""
+    requested = requested_backend(stage)
+    if requested == TRITON:
+        entries = [f"{op}={TRITON}" for op in ops]
+        return f"{stage}|" + ",".join(entries)
+
+    entries: list[str] = []
+    for op in ops:
+        op_resolvers = resolvers_by_op.get(op, {})
+        provider, kernel = TRITON, None
+        for candidate in FALLBACK_CHAINS[requested]:
+            if candidate == TRITON:
+                break
+            resolve = op_resolvers.get(candidate)
+            if resolve is None:
+                continue
+            resolved_kernel = resolve()
+            if resolved_kernel is not None:
+                provider, kernel = candidate, resolved_kernel
+                break
+        primary_fp = provider_source_fingerprint(provider, kernel)
+        if provider == AITER:
+            boltops_resolve = op_resolvers.get(BOLTOPS)
+            boltops_kernel = boltops_resolve() if boltops_resolve is not None else None
+            if boltops_kernel is not None:
+                fallback_fp = provider_source_fingerprint(BOLTOPS, boltops_kernel)
+                entries.append(f"{op}={primary_fp}+{fallback_fp}")
+                continue
+        entries.append(f"{op}={primary_fp}")
+    return f"{stage}|" + ",".join(entries)
 
 
 def requested_backend(stage: Stage) -> str:
@@ -508,7 +679,12 @@ __all__ = [
     "make_aiter_gdn_resolver",
     "make_boltops_gdn_resolver",
     "make_provider_selector",
+    "prefill_triton_override",
     "preflight_vendor_abis",
+    "provider_source_fingerprint",
+    "record_prefill_config",
     "requested_backend",
     "require_exact_signature",
+    "reset_captured_prefill_config",
+    "resolve_stage_compile_identity",
 ]

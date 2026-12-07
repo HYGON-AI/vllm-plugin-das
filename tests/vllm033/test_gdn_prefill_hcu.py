@@ -25,6 +25,8 @@ def reset_gdn_prefill_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gdn_prefill, "_installed", None)
     monkeypatch.setattr(gdn_prefill, "_installing", False)
     monkeypatch.setattr(gdn_prefill, "_failure", None)
+    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
+    gdn_backend.reset_captured_prefill_config()
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_GDN_PREFILL_BACKEND", raising=False)
 
@@ -85,6 +87,29 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
         chunk_fwd_o=orig_chunk_o,
         recompute_w_u_fwd=orig_recompute,
     )
+    op_registry_oot: dict[str, type] = {}
+
+    class FakeChunkGatedDeltaRule:
+        def __new__(cls, *args, **kwargs):
+            target = op_registry_oot.get(cls.__name__, cls)
+            return super().__new__(target)
+
+        def __init__(self) -> None:
+            self._forward_method = self.forward_native
+
+        @classmethod
+        def register_oot(cls, replacement):
+            op_registry_oot[cls.__name__] = replacement
+            return replacement
+
+        def forward_native(self, t, g):
+            return chunk.chunk_gated_delta_rule_fwd_h(t, t, t, g=g)
+
+        def __call__(self, *args, **kwargs):
+            return self._forward_method(*args, **kwargs)
+
+    FakeChunkGatedDeltaRule.__name__ = "ChunkGatedDeltaRule"
+
     modules = {
         gdn_prefill._TARGET_MODULE: chunk,
         "vllm.third_party.flash_linear_attention.ops.chunk_delta_h": SimpleNamespace(
@@ -95,6 +120,12 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
         ),
         "vllm.third_party.flash_linear_attention.ops.wy_fast": SimpleNamespace(
             recompute_w_u_fwd=orig_recompute
+        ),
+        gdn_prefill._CHUNK_OP_MODULE: SimpleNamespace(
+            ChunkGatedDeltaRule=FakeChunkGatedDeltaRule,
+        ),
+        gdn_prefill._CUSTOM_OP_MODULE: SimpleNamespace(
+            op_registry_oot=op_registry_oot,
         ),
     }
     return chunk, modules
@@ -326,11 +357,141 @@ def test_compile_factor_tracks_gdn_prefill_backend(
     envs = SimpleNamespace(environment_variables={}, compile_factors=dict)
     environment.register_compile_factors(envs)
     getter = envs.environment_variables["VLLM_HCU_DAS_GDN_PREFILL_BACKEND"]
-    assert getter() == "hcu-aiter"
-    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "hcu-boltops")
-    assert getter() == "hcu-boltops"
+
+    def missing(name):
+        raise ModuleNotFoundError(name=name)
+
+    # 1) Same requested backend ('hcu-aiter') resolves to distinct compile
+    # identities across AITER+BoltOPs vs BoltOPs-only vs Triton-only plans.
+    chunk1, core1 = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=lambda name: core1[name],
+        aiter_importer=lambda _: _make_fake_aiter([]),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    id_aiter_and_boltops = getter()
+    assert "hcu-aiter:" in id_aiter_and_boltops
+    assert "recompute_w_u_fwd=hcu-boltops:" in id_aiter_and_boltops
+    # Equivalent spellings produce the exact same identity.
+    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", " HCU-AITER ")
+    assert getter() == id_aiter_and_boltops
+    monkeypatch.delenv("VLLM_HCU_GDN_PREFILL_BACKEND")
+
+    # 2) Missing AITER falls back to BoltOPs -> different compile identity.
+    monkeypatch.setattr(gdn_prefill, "_installed", None)
+    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
+    _, core2 = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=lambda name: core2[name],
+        aiter_importer=missing,
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    id_boltops_fallback = getter()
+    assert id_boltops_fallback != id_aiter_and_boltops
+    assert "chunk_gated_delta_rule_fwd_h=hcu-boltops:" in id_boltops_fallback
+
+    # 3) Missing both AITER and BoltOPs falls back to Triton -> distinct identity.
+    monkeypatch.setattr(gdn_prefill, "_installed", None)
+    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
+    _, core3 = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=lambda name: core3[name],
+        aiter_importer=missing,
+        boltops_importer=missing,
+    )
+    id_triton_fallback = getter()
+    assert id_triton_fallback not in (id_aiter_and_boltops, id_boltops_fallback)
+    assert id_triton_fallback.endswith("recompute_w_u_fwd=triton")
+
+    # 4) Source/implementation change for the same resolved provider changes identity.
+    def alt_aiter():
+        ns = _make_fake_aiter([])
+        def fwd_h_v2(
+            k, w, u, g=None, gk=None, initial_state=None, initial_state_indices=None,
+            output_final_state=True, chunk_size=64, save_new_value=True,
+            cu_seqlens=None, chunk_indices=None, chunk_offsets=None, use_exp2=False,
+            transpose_state_layout=True, kernel_cfg=None,
+        ):
+            return ("aiter_h_v2", "aiter_v_v2", "aiter_final_v2")
+        ns.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = fwd_h_v2
+        return ns
+
+    monkeypatch.setattr(gdn_prefill, "_installed", None)
+    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
+    _, core4 = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=lambda name: core4[name],
+        aiter_importer=lambda _: alt_aiter(),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    id_aiter_v2 = getter()
+    assert id_aiter_v2 != id_aiter_and_boltops
+
+    # 5) Explicit master OFF produces the Triton compile identity.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert getter() == "triton"
+    assert getter() == id_triton_fallback
+
+
+def test_explicit_triton_prefill_config_survives_cleared_vllm_config_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.config as vllm_config_mod
+
+    calls: list[tuple[str, dict]] = []
+    chunk, core_mods = _make_fake_core(calls)
+    assert gdn_prefill.install(
+        importer=lambda name: core_mods[name],
+        aiter_importer=lambda _: _make_fake_aiter(calls),
+        boltops_importer=lambda _: _make_fake_boltops(calls),
+    )
+
+    active_cfg: list[object | None] = [
+        SimpleNamespace(additional_config={"gdn_prefill_backend": "triton"})
+    ]
+    monkeypatch.setattr(
+        vllm_config_mod, "get_current_vllm_config_or_none", lambda: active_cfg[0]
+    )
+
+    ChunkOp = core_mods[gdn_prefill._CHUNK_OP_MODULE].ChunkGatedDeltaRule
+    triton_layer = ChunkOp()
+    assert triton_layer._hcu_force_triton is True
+
+    # Simulate vLLM clearing the ambient VllmConfig context after model construction.
+    active_cfg[0] = None
+
+    t = _FakeCudaTensor((1, 64, 16, 128), torch.bfloat16)
+    g = _FakeCudaTensor((1, 64, 16), torch.float32)
+
+    # Layer execution after context clear MUST stay on Triton.
+    assert triton_layer(t, g) == ("triton_h", "triton_v", "triton_final")
+    assert calls[-1][0] == "triton_fwd_h"
+    # Direct leaf execution (e.g. warmup) and compile identity MUST also see Triton.
+    assert chunk.chunk_gated_delta_rule_fwd_h(t, t, t, g=g) == (
+        "triton_h", "triton_v", "triton_final"
+    )
+    assert calls[-1][0] == "triton_fwd_h"
+    assert gdn_prefill.compile_identity().endswith("recompute_w_u_fwd=triton")
+
+    # A second layer built with default/auto config routes to hcu-aiter,
+    # while triton_layer still keeps its own per-instance Triton override.
+    active_cfg[0] = SimpleNamespace(additional_config={"gdn_prefill_backend": "auto"})
+    auto_layer = ChunkOp()
+    active_cfg[0] = None
+    assert auto_layer(t, g) == ("aiter_h", "aiter_v", "aiter_final")
+    assert calls[-1][0] == "aiter_fwd_h"
+    assert triton_layer(t, g) == ("triton_h", "triton_v", "triton_final")
+    assert calls[-1][0] == "triton_fwd_h"
+
+
+def test_recursive_install_fails_without_deadlock() -> None:
+    def reentrant_importer(name: str):
+        gdn_prefill.install(importer=reentrant_importer)
+        raise AssertionError("unreachable")
+
+    with pytest.raises(RuntimeError, match="recursive HCU GDN prefill activation"):
+        gdn_prefill.install(importer=reentrant_importer)
+    with pytest.raises(RuntimeError, match="recursive HCU GDN prefill activation"):
+        gdn_prefill.check_health()
 
 
 @pytest.mark.hcu

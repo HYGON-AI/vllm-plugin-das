@@ -35,11 +35,17 @@ from .gdn_backend import (
     make_aiter_gdn_resolver,
     make_boltops_gdn_resolver,
     make_provider_selector,
+    prefill_triton_override,
     preflight_vendor_abis,
+    record_prefill_config,
+    requested_backend,
     require_exact_signature,
+    resolve_stage_compile_identity,
 )
 
 _TARGET_MODULE = "vllm.third_party.flash_linear_attention.ops.chunk"
+_CHUNK_OP_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
+_CUSTOM_OP_MODULE = "vllm.model_executor.custom_op"
 _CANONICAL_LEAVES = (
     (
         "chunk_gated_delta_rule_fwd_h",
@@ -56,15 +62,21 @@ _CANONICAL_LEAVES = (
 )
 _PREFILL_OPS = tuple(name for name, _ in _CANONICAL_LEAVES)
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _installing = False
 _failure: str | None = None
-_installed: tuple[ModuleType, dict[str, Callable], dict[str, Callable]] | None = None
+_installed: tuple[
+    ModuleType,
+    dict[str, Callable],
+    dict[str, Callable],
+    tuple[ModuleType, type] | None,
+] | None = None
+_plan_state: tuple[dict[str, dict[str, Callable]], dict[str, str]] | None = None
 
 
 def _after_fork_child() -> None:
     global _lock, _failure
-    _lock = threading.Lock()
+    _lock = threading.RLock()
     if _installing and _failure is None:
         _failure = (
             "fork inherited unfinished HCU GDN prefill activation; "
@@ -399,11 +411,113 @@ def _build_wrappers(
             chunk_indices=chunk_indices,
         )
 
+    resolvers_by_op = _default_resolvers_by_op(
+        aiter_importer=aiter_importer, boltops_importer=boltops_importer
+    )
+    selectors = (select_fwd_h, select_chunk_o, select_recompute)
+    return (
+        {
+            "chunk_gated_delta_rule_fwd_h": hcu_chunk_delta_h,
+            "chunk_fwd_o": hcu_chunk_o,
+            "recompute_w_u_fwd": hcu_recompute_w_u,
+        },
+        resolvers_by_op,
+        selectors,
+    )
+
+
+def _prepare_chunk_op_oot(
+    importer: Callable[[str], object],
+) -> tuple[ModuleType, type, type | None]:
+    """Validate ChunkGatedDeltaRule OOT slot before publishing anything."""
+    qwen_mod = importer(_CHUNK_OP_MODULE)
+    custom_op_mod = importer(_CUSTOM_OP_MODULE)
+    chunk_op_cls = getattr(qwen_mod, "ChunkGatedDeltaRule", None)
+    if not isinstance(chunk_op_cls, type) or not callable(
+        getattr(chunk_op_cls, "register_oot", None)
+    ):
+        raise GdnAbiError(
+            f"{_CHUNK_OP_MODULE}.ChunkGatedDeltaRule.register_oot is unavailable"
+        )
+    registry_oot = getattr(custom_op_mod, "op_registry_oot", None)
+    if not isinstance(registry_oot, dict):
+        raise GdnAbiError(f"{_CUSTOM_OP_MODULE}.op_registry_oot is unavailable")
+    existing = registry_oot.get("ChunkGatedDeltaRule")
+    if existing is not None and getattr(existing, "_hcu_gdn_prefill_owner", False):
+        return custom_op_mod, existing, None
+    if existing is not None:
+        raise GdnAbiError(
+            "ChunkGatedDeltaRule OOT slot is already owned by a foreign class: "
+            f"{existing!r}"
+        )
+
+    class HcuChunkGatedDeltaRule(chunk_op_cls):  # type: ignore[misc,valid-type]
+        _hcu_gdn_prefill_owner = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            vllm_config = None
+            try:
+                from vllm.config import get_current_vllm_config_or_none
+
+                vllm_config = get_current_vllm_config_or_none()
+            except Exception:
+                vllm_config = None
+            self._hcu_force_triton = record_prefill_config(vllm_config)
+
+        def forward_native(self, *args, **kwargs):
+            with prefill_triton_override(self._hcu_force_triton):
+                return super().forward_native(*args, **kwargs)
+
+    return custom_op_mod, HcuChunkGatedDeltaRule, chunk_op_cls
+
+
+def _default_resolvers_by_op(
+    *,
+    aiter_importer: Callable[[str], object] = importlib.import_module,
+    boltops_importer: Callable[[str], object] = importlib.import_module,
+) -> dict[str, dict[str, Callable]]:
     return {
-        "chunk_gated_delta_rule_fwd_h": hcu_chunk_delta_h,
-        "chunk_fwd_o": hcu_chunk_o,
-        "recompute_w_u_fwd": hcu_recompute_w_u,
+        "chunk_gated_delta_rule_fwd_h": {
+            AITER: make_aiter_gdn_resolver(
+                "chunk_gated_delta_rule_fwd_h", importer=aiter_importer
+            ),
+            BOLTOPS: make_boltops_gdn_resolver(
+                "chunk_gated_delta_rule_fwd_h", importer=boltops_importer
+            ),
+        },
+        "chunk_fwd_o": {
+            AITER: make_aiter_gdn_resolver(
+                "chunk_fwd_o", importer=aiter_importer
+            ),
+            BOLTOPS: make_boltops_gdn_resolver(
+                "chunk_fwd_o", importer=boltops_importer
+            ),
+        },
+        "recompute_w_u_fwd": {
+            BOLTOPS: make_boltops_gdn_resolver(
+                "recompute_w_u_fwd", importer=boltops_importer
+            ),
+        },
     }
+
+
+def compile_identity() -> str:
+    """Return the frozen per-op provider/source compile identity for prefill."""
+    requested = requested_backend("prefill")
+    if _plan_state is not None:
+        resolvers_by_op, frozen = _plan_state
+        cached = frozen.get(requested)
+        if cached is not None:
+            return cached
+        identity = resolve_stage_compile_identity(
+            "prefill", _PREFILL_OPS, resolvers_by_op
+        )
+        frozen[requested] = identity
+        return identity
+    return resolve_stage_compile_identity(
+        "prefill", _PREFILL_OPS, _default_resolvers_by_op()
+    )
 
 
 def install(
@@ -413,7 +527,7 @@ def install(
     boltops_importer: Callable[[str], object] | None = None,
 ) -> bool:
     """Preflight ABIs and rebind the three Core prefill FLA symbols once."""
-    global _installed, _installing, _failure
+    global _installed, _installing, _failure, _plan_state
 
     with _lock:
         if _failure is not None:
@@ -438,13 +552,24 @@ def install(
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
-            wrappers = _build_wrappers(
+            custom_op_mod, oot_cls, register_target = _prepare_chunk_op_oot(importer)
+            wrappers, resolvers_by_op, selectors = _build_wrappers(
                 chunk,
                 originals,
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
+            # Freeze the active provider selection and compile identity now.
+            for selector in selectors:
+                selector()
+            frozen_identities: dict[str, str] = {}
+            active_requested = requested_backend("prefill")
+            frozen_identities[active_requested] = resolve_stage_compile_identity(
+                "prefill", _PREFILL_OPS, resolvers_by_op
+            )
             try:
+                if register_target is not None:
+                    register_target.register_oot(oot_cls)
                 for name, wrapper in wrappers.items():
                     setattr(chunk, name, wrapper)
             except BaseException as exc:
@@ -453,7 +578,8 @@ def install(
                     f"{type(exc).__name__}: {exc}"
                 )
                 raise RuntimeError(_failure) from exc
-            _installed = (chunk, originals, wrappers)
+            _plan_state = (resolvers_by_op, frozen_identities)
+            _installed = (chunk, originals, wrappers, (custom_op_mod, oot_cls))
             return True
         finally:
             _installing = False
@@ -463,11 +589,20 @@ def check_owned() -> bool:
     """Report whether all installed prefill rebindings are still owned."""
     if _installed is None:
         return False
-    chunk, _, wrappers = _installed
-    return all(
+    chunk, _, wrappers, oot_state = _installed
+    if not all(
         getattr(chunk, name, None) is wrapper
         for name, wrapper in wrappers.items()
-    )
+    ):
+        return False
+    if oot_state is not None:
+        custom_op_mod, oot_cls = oot_state
+        registry_oot = getattr(custom_op_mod, "op_registry_oot", None)
+        if not isinstance(registry_oot, dict) or (
+            registry_oot.get("ChunkGatedDeltaRule") is not oot_cls
+        ):
+            return False
+    return True
 
 
 def check_health() -> None:
@@ -480,4 +615,4 @@ def check_health() -> None:
         )
 
 
-__all__ = ["check_health", "check_owned", "install"]
+__all__ = ["check_health", "check_owned", "compile_identity", "install"]
