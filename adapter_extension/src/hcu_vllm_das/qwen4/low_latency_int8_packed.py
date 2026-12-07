@@ -125,6 +125,12 @@ def supports_packed_int8_moe(x,w1,w2,s1,s2,weights,ids):
 
 
 def packed_int8_moe(x,w1,w2,s1,s2,weights,ids,output=None,*,gate_bn=8,down_bn=None,fused_sum=None,gate_warps=4,down_warps=4,fused_activation=None):
+    import os
+    if os.getenv('HCU_QWEN4_PACKED_ROUTE_TUNED','0')=='1':
+        from .low_latency_int8_packed_swizzle_candidate import packed_int8_moe as tuned
+        return tuned(x,w1,w2,s1,s2,weights,ids,output,
+                     gate_bn=4,down_bn=down_bn,fused_sum=fused_sum,
+                     gate_warps=1,down_warps=down_warps,fused_activation=fused_activation)
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.quantization.utils.int8_utils import per_token_quant_int8
     if not supports_packed_int8_moe(x,w1,w2,s1,s2,weights,ids):
