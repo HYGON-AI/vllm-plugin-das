@@ -9,6 +9,11 @@ from .hy4_ct_policy import NAME, accepts_checkpoint, is_hy4
 
 
 class HcuHY4CTW4A8Config(HcuDSV41CTW4A8Config):
+    def _make_megamoe_method(self, scheme, layer, prefix):
+        from ..moe.hy4_megamoe_method import HcuHY4W4A8MegaMoEMethod
+        return HcuHY4W4A8MegaMoEMethod(
+            scheme['weights'], scheme['input_activations'], layer.moe_config, prefix)
+
     @classmethod
     def get_name(cls):
         return NAME

@@ -62,6 +62,15 @@ def validate_topology(config, moe):
 
 
 class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
+    def _make_megamoe_method(self, scheme, layer, prefix):
+        from ..moe.dsv41_w4a8_megamoe import (
+            HcuDSV41PCP4W4A8MegaMoEMethod, HcuDSV41W4A8MegaMoEMethod,
+        )
+        method = (HcuDSV41PCP4W4A8MegaMoEMethod if layer.moe_config.pcp_size == 4
+                  else HcuDSV41W4A8MegaMoEMethod)
+        return method(
+            scheme["weights"], scheme["input_activations"], layer.moe_config, prefix)
+
     @classmethod
     def get_name(cls): return NAME
 
@@ -118,13 +127,7 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
             from .dsv41_channel_fp8 import _field
             if _field(s["weights"], "actorder") or s.get("output_activations"):
                 raise ValueError("DSV4.1 MegaMoE requires plain channel INT4/token INT8")
-            from ..moe.dsv41_w4a8_megamoe import (
-                HcuDSV41PCP4W4A8MegaMoEMethod, HcuDSV41W4A8MegaMoEMethod,
-            )
-            method = (HcuDSV41PCP4W4A8MegaMoEMethod if layer.moe_config.pcp_size == 4
-                      else HcuDSV41W4A8MegaMoEMethod)
-            return method(
-                s["weights"], s["input_activations"], layer.moe_config, prefix)
+            return self._make_megamoe_method(s, layer, prefix)
         cfg=get_current_vllm_config()
         validate_topology(cfg,layer.moe_config)
         from .ct_w4a8_method import HcuCTW4A8MoEMethod

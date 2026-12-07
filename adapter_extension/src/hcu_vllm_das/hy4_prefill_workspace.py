@@ -10,12 +10,10 @@ from dataclasses import replace
 
 
 def make_attention(*args, **kwargs):
-    """Select a builder on this owned model layer, leaving registry/impl alone."""
+    """Compose owned D576 attention, then select the optional workspace builder."""
     import os
     from hcu_adapter.infra.kill_switch import op_disabled
-    # Preserve the constructor's existing cached class alias, even if the
-    # public attention package subsequently publishes another alias.
-    from vllm.models.hy_v4.nvidia.attention import MLAAttention
+    from .hy4_d576_backend import make_attention as MLAAttention, wrap_backend
 
     mode = os.environ.get('VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP', '0')
     if mode not in ('0', '1'):
@@ -30,11 +28,13 @@ def make_attention(*args, **kwargs):
     # Only compose with the paired Adapter's actual sparse ABI owner. The
     # selected implementation and native cache-format canonicalization stay put.
     from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as adapter
-    if (layer.attn_backend is not getattr(adapter, 'HcuSparseFlashMLABackend', None)
+    if (not issubclass(layer.attn_backend, adapter.HcuSparseFlashMLABackend)
             or layer.impl.kv_cache_dtype != 'fp8_ds_mla'):
         return layer
     from .hy4_prefill_backend import HcuHY4PCPWorkspaceBackend
-    layer.attn_backend = HcuHY4PCPWorkspaceBackend
+    layer.attn_backend = (wrap_backend(HcuHY4PCPWorkspaceBackend)
+                          if layer.attn_backend is not adapter.HcuSparseFlashMLABackend
+                          else HcuHY4PCPWorkspaceBackend)
     return layer
 
 
