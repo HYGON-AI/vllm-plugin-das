@@ -1,0 +1,7 @@
+# Native MTP index refresh candidate, 2026-12-07
+
+History/source audit found only index sharing enabled in prior documented serving runs. Native MTPSpeculator step0 computes its own QSA top-k; steps1+ skip that indexer and reuse the step0 indices when index_share_for_mtp_iteration=True. This new experiment sets itFalse at unchanged native MTP depth2. It adds actual learned-query indexing, potentially improving draft acceptance at a measured extra cost. It does not invent/cycle tokens or change the target head/weight precision.
+
+Run only after the launch-reduction combo has fully completed and after its final retained recipe is known. Preserve all retained flags, BS1,8192/1024, HIP_GRAPH_ACCUMULATE_DISPATCH=0 and no shared-expert streams. Coldsmoke10, two formal20 rounds with slow requests retained, separate actualtrace. Audit the resolved speculator sharing flag and require score_headpack12calls/step versus prior11. Global acceptance metrics are not clean per-request measurements; both benchmark warmups precede their metric windows, whose publication boundaries can lag.
+
+Independent40 follows only an initial>0.5pct gain. Retain only if the additional40 also clears the gate; material>3pct gains trigger this configuration's own full164. Failure automatically restores sharingTrue and revalidates. No new quality/TPS outcome exists at plan creation. Goal500 remains active/unmet. Implementation and orchestration are plugin-owned; vLLM source invariant unchanged, no commit/push.
