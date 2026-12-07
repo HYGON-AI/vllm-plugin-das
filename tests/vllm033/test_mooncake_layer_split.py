@@ -4,7 +4,8 @@ import copy
 import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
 import queue
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.v1.engine.core import EngineCore
 
 
 def hybrid_groups():
@@ -156,6 +158,161 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
             m.core.MooncakeConnectorWorker, 'start_load_kv', side_effect=lambda _: calls.append('publish')):
         worker.start_load_kv(metadata)
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
+
+
+def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
+    from hcu_vllm_das.dsa_cache_scheduler import AsyncScheduler, IndependentAsyncScheduler
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(3):
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+    async def run():
+        context = zmq.asyncio.Context()
+        publisher = m.PrefillHandoffPublisher(3)
+        owner_scheduler = bare_scheduler()
+        owner_scheduler.is_kv_producer = True
+        owner_scheduler.is_kv_consumer = False
+        owner_scheduler._has_compressor_state = True
+        owner_scheduler._reqs_need_send = {}
+        owner_scheduler._reqs_not_processed = set()
+        owner_scheduler._handoff_publisher = publisher
+        owner_scheduler._handoff_step = owner_scheduler._handoff_retired_step = 0
+        owner_scheduler._handoff_ready_steps = {}
+        owner_scheduler.get_sw_clipped_blocks = lambda ids: list(ids)
+        scheduler = IndependentAsyncScheduler.__new__(IndependentAsyncScheduler)
+        scheduler.connector = NS(connector_scheduler=owner_scheduler)
+
+        def request(transfer_id, status=m.core.RequestStatus.RUNNING, stale=0, inflight=1):
+            return NS(request_id=transfer_id, status=status, num_stale_output_tokens=stale,
+                      num_in_flight_tokens=inflight, kv_transfer_params={
+                          'transfer_id': transfer_id, 'do_remote_decode': True,
+                          '_p_side_truncated': True})
+
+        requests = [request('finished'), request('aborted'), request('stale', stale=1),
+                    request('next_write', inflight=2)]
+        scheduler.requests = {req.request_id: req for req in requests}
+        model_outputs = [Future(), Future()]
+        model_outputs[0].set_result(object())
+
+        def update(_, step, output):
+            assert output is model_outputs[0].result()
+            assert engine.batch_queue[0][1] is second
+            assert not model_outputs[1].done()
+            for req in requests:
+                req.status = (m.core.RequestStatus.FINISHED_ABORTED if req.request_id == 'aborted'
+                              else m.core.RequestStatus.FINISHED_STOPPED)
+                owner_scheduler.request_finished(req, ([5],))
+            return {}
+
+        monkeypatch.setattr(AsyncScheduler, 'update_from_output', update)
+        first = NS(total_num_scheduled_tokens=4, pending_structured_output_tokens=False,
+                   num_scheduled_tokens=dict.fromkeys(scheduler.requests, 1))
+        second = NS(total_num_scheduled_tokens=1, pending_structured_output_tokens=False)
+        first.kv_connector_metadata = owner_scheduler.build_connector_meta(first)
+        second.kv_connector_metadata = owner_scheduler.build_connector_meta(second)
+        batch_outputs = iter((first, second))
+        scheduler.has_requests = lambda: True
+        scheduler.schedule = lambda _: next(batch_outputs)
+        scheduler.get_grammar_bitmask = lambda _: None
+        sample_results = iter(model_outputs)
+        engine = EngineCore.__new__(EngineCore)
+        engine.scheduler = scheduler
+        engine.batch_queue = deque()
+        engine.batch_queue_size = 2
+        engine.is_mm_encoder_only = engine.is_pooling_model = False
+        engine._should_throttle_prefills = lambda: False
+        engine.model_executor = NS(execute_model=lambda *args, **kwargs: Future(),
+                                   sample_tokens=lambda *args, **kwargs: next(sample_results))
+        engine.log_error_detail = engine.capture_iteration_details = lambda _: nullcontext()
+        engine._process_aborts_queue = lambda: None
+        engine._attach_iteration_details = lambda *_: None
+        engine._attach_weight_version = lambda *_: None
+
+        workers = [bare_worker() for _ in publisher.endpoints]
+        completions = [asyncio.Event() for _ in workers]
+        fences = [asyncio.Event() for _ in workers]
+        for rank, worker in enumerate(workers):
+            worker.sender_loop = asyncio.get_running_loop()
+            worker.async_zmq_ctx = context
+            worker.is_kv_producer = True
+            worker.pcp_rank = rank
+            worker.reqs_need_send = {}
+            worker._prefill_handoff = None
+            worker._l3_store = None
+            worker.is_kv_consumer = False
+            # Owner 2 misses the fast message. It must still receive the table
+            # and must only publish once via the normal scheduler metadata.
+            endpoints = (*publisher.endpoints[:2], publisher.endpoints[2] + '-unused')
+            worker.bind_prefill_handoff(endpoints)
+
+            publish = worker._publish_prefill_handoff
+
+            async def published(message, publish=publish, done=completions[rank]):
+                await publish(message)
+                done.set()
+
+            worker._prefill_handoff._publish = published
+        try:
+            await wait_until(lambda: all(s.poll(0, zmq.POLLOUT) for s in publisher._sockets[:2]))
+            assert engine.step_with_batch_queue() == (None, True)
+            assert engine.step_with_batch_queue() == ({}, True)
+            assert second.kv_connector_metadata.reqs_to_send == {}
+            await wait_until(lambda: all(1 in w._prefill_handoff._submitted for w in workers[:2]))
+            assert all(not done.is_set() for done in completions)
+            assert all(not worker.reqs_need_send for worker in workers)
+
+            # On rank 1 the draft stores are still in-flight even when rank 0
+            # is ready and the worker FIFO already has the next forward.
+            for rank in (0, 1):
+                connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
+                connector.connector_worker = workers[rank]
+                connector.bind_connector_metadata(first.kv_connector_metadata)
+                queried = asyncio.Event()
+
+                def is_written(fence=fences[rank], queried=queried):
+                    queried.set()
+                    return fence.is_set()
+
+                with patch.object(m.torch.cuda, 'Event', return_value=NS(
+                        record=lambda: None, query=is_written)):
+                    connector.wait_for_save()
+                await wait_until(queried.is_set)
+                assert not completions[rank].is_set()
+                fences[rank].set()
+                await wait_until(completions[rank].is_set)
+                send = workers[rank].reqs_need_send.pop('finished')
+                assert send.ready.is_set() and send.local_block_ids == [[5]]
+                assert not workers[rank].reqs_need_send
+                assert not model_outputs[1].done()
+
+            # Verify the real FIFO fallback maps only the eligible request to
+            # the old batch. The two unqualified completions remain queued.
+            later = owner_scheduler.build_connector_meta(NS(total_num_scheduled_tokens=0))
+            assert later.hcu_pd_ready_steps == {'finished': 1}
+            assert later.reqs_not_processed == {'aborted'}
+            assert set(later.reqs_to_send) == {'finished', 'stale', 'next_write'}
+            # Ignore unrelated legacy transfers while exercising exactly-once
+            # delivery of the finished request on all three owners.
+            later.reqs_to_send = {'finished': later.reqs_to_send['finished']}
+            later.reqs_not_processed = set()
+            with patch.object(m.torch.cuda, 'Event', return_value=NS(
+                    record=lambda: None, query=lambda: True)):
+                for worker in workers:
+                    worker.start_load_kv(later)
+            await wait_until(completions[2].is_set)
+            assert not workers[0].reqs_need_send and not workers[1].reqs_need_send
+            assert workers[2].reqs_need_send['finished'].ready.is_set()
+        finally:
+            for worker in workers:
+                await worker._prefill_handoff.close()
+                worker._prefill_handoff = None
+                del worker.async_zmq_ctx
+            publisher.close()
+            context.term()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(('load', 'save', 'publish_pd'), [
