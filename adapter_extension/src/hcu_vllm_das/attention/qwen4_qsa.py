@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
 
+import logging
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
-import logging
 from types import ModuleType
 
 import torch
@@ -13,6 +13,10 @@ from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
 
 from hcu_vllm_das.attention import qwen4_graph_dispatch
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+from hcu_vllm_das.attention.qwen4_mixed_prefill import (
+    MIN_QUERY_LENGTH,
+    raw_state_backend,
+)
 
 # Core's QSA imports its model module. Start with the model, as Core's
 # registry does, so both modules finish defining their classes.
@@ -136,6 +140,8 @@ def install():
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
+            if kv_cache_dtype == _E4M3:
+                self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
         elif (
@@ -208,6 +214,7 @@ def install():
                 width = (max_seq_len + 15) // 16 * 16
                 logical_indices = logical_indices[:, :width]
             attention_query, attention_output = query[:n], output[:n]
+            start = 0
             use_mmac = False
             if (
                 self.kv_cache_dtype == _E4M3
@@ -219,6 +226,21 @@ def install():
             ):
                 side = layer.indexer._metadata()
                 use_mmac = side is not None and side[0].num_prefill_tokens == n
+                if (
+                    side is not None
+                    and not use_mmac
+                    and getattr(layer, "is_draft_layer", None) is False
+                ):
+                    offset = getattr(side[0], "_hcu_mixed_prefill_start", None)
+                    if (
+                        type(offset) is int
+                        and side[0].num_actual_tokens == n
+                        and 0 < offset <= n - MIN_QUERY_LENGTH
+                        and not qwen4_graph_dispatch.in_target_full_capture()
+                        and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())
+                    ):
+                        start = offset
+                        use_mmac = True
             if (
                 qwen4_graph_dispatch.in_target_full_capture()
                 and self.kv_cache_dtype == _E4M3
@@ -233,6 +255,16 @@ def install():
                     and getattr(side[0], "num_prefill_tokens", None) == 0
                     and getattr(side[0], "num_decode_tokens", None) == n
                 )
+            if start:
+                vendor(
+                    attention_query[:start], key_cache, value_cache,
+                    logical_indices[:start], attn_metadata.block_table,
+                    token_to_req[:start], out=attention_output[:start],
+                    k_scale=layer._k_scale, v_scale=layer._v_scale,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                attention_query = attention_query[start:]
+                logical_indices = logical_indices[start:]
             if use_mmac:
                 # The native E4M3 MMAC reader takes twelve query heads per
                 # KV head. Each query head's attention is independent.
@@ -240,12 +272,12 @@ def install():
                 attention_output = torch.empty_like(attention_query)
             vendor(
                 attention_query, key_cache, value_cache, logical_indices,
-                attn_metadata.block_table, token_to_req[:n], out=attention_output,
+                attn_metadata.block_table, token_to_req[start:n], out=attention_output,
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
             if use_mmac:
-                output[:n].copy_(attention_output[:, :8])
+                output[start:n].copy_(attention_output[:, :8])
                 if (
                     n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                     and qwen4_graph_dispatch.in_target_full_warmup()
