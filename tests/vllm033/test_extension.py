@@ -30,6 +30,7 @@ def context(version: str | None = "0.33.0") -> ExtensionContext:
 def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(extension, "_activated", False)
     monkeypatch.setattr(extension, "_provider_health", None)
+    monkeypatch.setattr(extension, "_gdn_prefill_module", None)
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
@@ -117,6 +118,9 @@ def successful_importer(calls: list[str]):
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
+            install=lambda: True, check_health=lambda: None,
+        ),
+        "hcu_vllm_das.gdn_prefill": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.moe.int8_oracle": Int8Oracle,
@@ -249,6 +253,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_prefill",
     ]
 
 
@@ -464,15 +469,16 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:6] == [
+    assert calls[:7] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_prefill",
     ]
-    assert set(calls[6:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[7:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -707,6 +713,7 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
                      "vllm.envs", "hcu_vllm_das.rms_norm",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
+                     "hcu_vllm_das.gdn_prefill",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
@@ -927,4 +934,24 @@ def test_extension_health_checks_tie_guard_after_activation(monkeypatch):
 
     guard.check_health = fail
     with pytest.raises(RuntimeError, match="constructor replaced"):
+        extension.check_health()
+
+
+def test_gdn_prefill_health_failure_propagates_through_check_health(monkeypatch):
+    base = successful_importer([])
+    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.gdn_prefill":
+            return gdn_mod
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    def fail():
+        raise RuntimeError("GDN prefill kernel replaced")
+
+    gdn_mod.check_health = fail
+    with pytest.raises(RuntimeError, match="GDN prefill kernel replaced"):
         extension.check_health()
