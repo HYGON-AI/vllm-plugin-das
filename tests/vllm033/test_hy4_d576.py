@@ -89,14 +89,18 @@ def test_pcp_metadata_snapshots_exact_cpu_prefix_and_preserves_delegate():
     assert snapshot.get_extra_attn_kwargs(NS(supports_pcp_actual_tokens=True), 2)['pcp_actual_tokens_cpu'].tolist() == [3, 0]
 
 
-def test_real_033_common_metadata_and_builder_receive_exact_prefix_separately():
+@pytest.mark.parametrize('delegated', [False, True])
+def test_real_033_common_metadata_and_builder_receive_exact_prefix_separately(delegated):
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
     from hcu_vllm_das.hy4_d576_backend import wrap_backend
 
     batch = NS(num_computed_tokens_np=np.array([4096, 0], dtype=np.int32),
                num_scheduled_tokens=np.array([3, 0], dtype=np.int32))
-    snapshot = owned.PCPMetadata(batch)
+    extra_value = object()
+    delegate = NS(get_extra_common_attn_kwargs=lambda *a: {},
+                  get_extra_attn_kwargs=lambda *a: {'model_metadata': extra_value}) if delegated else None
+    snapshot = owned.PCPMetadata(batch, delegate)
     starts = torch.tensor([0, 3, 3], dtype=torch.int32)
     common = CommonAttentionMetadata(
         query_start_loc=starts, query_start_loc_cpu=starts,
@@ -111,8 +115,9 @@ def test_real_033_common_metadata_and_builder_receive_exact_prefix_separately():
         vllm_config = NS(model_config=NS(enforce_eager=True),
                          parallel_config=NS(decode_context_parallel_size=1))
 
-        def build(self, common_prefix_len, common_attn_metadata, fast_build):
+        def build(self, common_prefix_len, common_attn_metadata, fast_build, *, model_metadata=None):
             assert common_attn_metadata is common
+            assert model_metadata is (extra_value if delegated else None)
             return metadata()
 
     class Backend:

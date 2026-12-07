@@ -26,6 +26,12 @@ def validate_config(config, moe, *, w4a8):
     from .. import static_eplb_runtime as static
     from ..quantization.hy4_ct_policy import is_hy4
 
+    offload = getattr(config, 'offload_config', None)
+    if offload is not None and (
+            offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size):
+        raise ValueError('HY4 MegaMoE does not support model weight offloading')
+    if getattr(config.model_config, 'enable_sleep_mode', False):
+        raise ValueError('HY4 MegaMoE IPC buffers do not support sleep mode')
     p = config.parallel_config
     actual = moe.moe_parallel_config
     common = (

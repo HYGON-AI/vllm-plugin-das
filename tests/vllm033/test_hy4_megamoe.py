@@ -148,6 +148,28 @@ def test_admission_uses_033_static_ownership(monkeypatch, w4, decode, r16):
         validate_config(cfg, moe, w4a8=w4)
 
 
+@pytest.mark.parametrize('w4,decode,r16', [(True, False, True), (False, False, True), (False, True, False)])
+@pytest.mark.parametrize('mode', ['sleep', 'cpu_offload', 'prefetch_offload'])
+def test_megamoe_rejects_sleep_and_weight_offload(monkeypatch, w4, decode, r16, mode):
+    from hcu_vllm_das import static_eplb_runtime as static
+    from hcu_vllm_das.moe.hy4_megamoe_method import validate_config
+    monkeypatch.setattr(static, 'enabled', lambda cfg: r16)
+    monkeypatch.setattr(static, 'read_options', lambda cfg: NS(recording=False, num_redundant_experts=16))
+    monkeypatch.setattr(static, 'validate_config', lambda cfg: True)
+    cfg, moe = config(w4=w4, decode=decode, r16=r16)
+    cfg.model_config.enable_sleep_mode = False
+    cfg.offload_config = NS(uva=NS(cpu_offload_gb=0), prefetch=NS(offload_group_size=0))
+    assert validate_config(cfg, moe, w4a8=w4) == decode
+    if mode == 'sleep':
+        cfg.model_config.enable_sleep_mode = True
+    elif mode == 'cpu_offload':
+        cfg.offload_config.uva.cpu_offload_gb = 1
+    else:
+        cfg.offload_config.prefetch.offload_group_size = 1
+    with pytest.raises(ValueError, match='sleep mode' if mode == 'sleep' else 'offloading'):
+        validate_config(cfg, moe, w4a8=w4)
+
+
 def test_w4_without_r16_requires_hangfix(monkeypatch):
     from hcu_vllm_das import static_eplb_runtime as static
     from hcu_vllm_das.moe.hy4_megamoe_method import validate_config

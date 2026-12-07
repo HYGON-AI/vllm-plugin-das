@@ -31,8 +31,8 @@ def wrap_backend(base):
         supports_pcp_num_computed_tokens = True
 
         def build(self, common_prefix_len, common_attn_metadata, fast_build=False,
-                  pcp_actual_tokens_cpu=None, pcp_num_computed_tokens_cpu=None):
-            metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+                  pcp_actual_tokens_cpu=None, pcp_num_computed_tokens_cpu=None, **kwargs):
+            metadata = super().build(common_prefix_len, common_attn_metadata, fast_build, **kwargs)
             cfg = self.vllm_config
             metadata.hyv4_long_d576_prefill = (
                 policy.enabled() and cfg.model_config.enforce_eager
