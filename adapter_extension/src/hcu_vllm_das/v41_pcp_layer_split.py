@@ -146,6 +146,11 @@ class LayerSplitAttentionMixin:
                 self._compressed_kv_cache(),
             )
 
+    # The adapter may hand off the FlashMLA result to this layer's owned
+    # output when the native prefill reader fills it in one call. The
+    # prepared-KV, sparse-dequant and selector-reuse routes share that ABI.
+    _hcu_flashmla_prefill_storage_swap = True
+
     def forward_mqa(self, q, kv, positions, output):
         if get_forward_context().attn_metadata is not None:
             # Empty query ranks must enter the same cache collectives.
