@@ -72,13 +72,15 @@ assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
 
-for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM',
+             'VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D']:
     os.environ.pop(name, None)
 default_hash = aot_compile_hash_factors(config)
-for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM',
+             'VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D']:
     os.environ[name] = '1'
 assert aot_compile_hash_factors(config) == default_hash
-for name in ['VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM']:
+for name in ['VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM', 'VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D']:
     os.environ[name] = '0'
     assert aot_compile_hash_factors(config) != default_hash
     os.environ[name] = '1'
@@ -121,6 +123,8 @@ def test_compile_factor_conflict_does_not_publish_partial_state(factor):
 @pytest.mark.parametrize("child,getter_name,factor", (
     ("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "gemma_rms_norm_enabled",
      "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"),
+    ("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "causal_conv1d_enabled",
+     "VLLM_HCU_DAS_CAUSAL_CONV1D_ENABLED"),
 ))
 @pytest.mark.parametrize("master,value,expected", (
     (None, None, True), ("1", None, True), (None, "1", True),
@@ -148,9 +152,10 @@ def test_qwen35_defaults_leave_legacy_opt_in_policy_unchanged(monkeypatch):
 
     for name in ("VLLM_HCU_USE_CUSTOM_OPS", "VLLM_HCU_USE_CUSTOM_RMS_NORM",
                  "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM",
-):
+                 "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"):
         monkeypatch.delenv(name, raising=False)
     assert environment.gemma_rms_norm_enabled()
+    assert environment.causal_conv1d_enabled()
     assert environment.fp8_fusions_enabled()
     assert not environment.custom_ops_enabled()
     assert not environment.rms_norm_enabled()

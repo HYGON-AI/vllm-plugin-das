@@ -30,6 +30,7 @@ def context(version: str | None = "0.33.0") -> ExtensionContext:
 def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(extension, "_activated", False)
     monkeypatch.setattr(extension, "_provider_health", None)
+    monkeypatch.setattr(extension, "_gdn_conv1d_module", None)
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
@@ -122,6 +123,7 @@ def successful_importer(calls: list[str]):
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
         "hcu_vllm_das.gemma_rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda: True),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -256,6 +258,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
 
 
@@ -471,7 +474,7 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:7] == [
+    assert calls[:8] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
@@ -479,8 +482,9 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_conv1d",
     ]
-    assert set(calls[7:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -716,7 +720,8 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
                      "vllm.envs", "hcu_vllm_das.rms_norm",
                      "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
-                                  "hcu_vllm_das.qwen3_vl_tie_embeddings"]
+                     "hcu_vllm_das.gdn_conv1d",
+                     "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
 
@@ -1059,3 +1064,25 @@ def test_gemma_keyword_out_native_documentation_is_admitted(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
     extension._validate_lightop_norm(vendor)
 
+
+def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
+    calls = []
+    base = successful_importer(calls)
+    gdn = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.gdn_conv1d":
+            calls.append(name)
+            return gdn
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+    extension.check_health()
+
+    def fail():
+        raise RuntimeError("causal_conv1d_fn replaced")
+
+    gdn.check_health = fail
+    with pytest.raises(RuntimeError, match="causal_conv1d_fn replaced"):
+        extension.check_health()
