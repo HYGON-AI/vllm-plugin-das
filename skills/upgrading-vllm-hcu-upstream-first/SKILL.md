@@ -10,6 +10,12 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
+
 ## Choose an owner before carrying a patch
 
 - Core owns models, algorithms, scheduling, cache allocation and official
@@ -325,6 +331,24 @@ bound separately; preserve the original evaluation and normalization protocol.
 
 For explicit FP8 KV names, writer bytes, mixed query/cache dtypes and native
 Flash prefill/decode boundaries, read [Flash KV formats](references/flash-kv-formats.md).
+
+### v0.33 DeepSeek-V3 W4A8 with dense FlashMLA
+
+On gfx936 use `--attention-backend FLASHMLA`, `--moe-backend aiter`, and
+`--dtype bfloat16`. Adapter registers the native DTK dense FlashMLA backend.
+Plugin supplies the SlimQuant W4A8 AITER `moe_c` path. Core owns scheduling,
+KV allocation, and MTP. A BF16 model uses BF16 KV with the default `auto`.
+Add `--kv-cache-dtype fp8_e5m2` to use E5M2 KV with BF16 queries.
+[Adapter BF16](https://github.com/HYGON-AI/adapter-das/pull/284) and
+[Adapter FP8](https://github.com/HYGON-AI/adapter-das/pull/273) describe the two routes.
+
+For a paired qualification run, retain TP8, prefix caching, and
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
+Change only the KV dtype and verify the resolved dtype, `FULL_AND_PIECEWISE`,
+and the native MoE path in each run. Exercise a shared-prefix repeat and a
+near-limit context request. Compare the same HumanEval 64 tasks at concurrency
+64 with fixed generation settings. Record Pass@1, per-task failures, accepted
+and drafted MTP tokens, and the engine's reported KV capacity for each dtype.
 
 Graph capture or HTTP health alone does not establish successful generation.
 When workspace planning moves to construction, build the real layer in CPU

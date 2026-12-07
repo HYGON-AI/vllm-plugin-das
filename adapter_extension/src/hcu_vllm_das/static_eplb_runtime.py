@@ -143,7 +143,12 @@ def validate_config(cfg) -> bool:
         and cfg.model_config.quantization == 'hcu_dsv41_ct_w4a8'
         and not is_hy4_static(cfg)
     )
-    if cfg.kernel_config.moe_backend != 'deep_gemm' and not w4a8_mega:
+    hy4_mega = (
+        cfg.kernel_config.moe_backend == 'deep_gemm_mega_moe'
+        and is_hy4_static(cfg)
+        and cfg.model_config.quantization in ('hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8')
+    )
+    if cfg.kernel_config.moe_backend != 'deep_gemm' and not (w4a8_mega or hy4_mega):
         errors.append('static EPLB requires the owned DeepGEMM expert path')
     if options.recording and p.enable_dbo:
         errors.append('calibration cannot attribute load across DBO ubatches')

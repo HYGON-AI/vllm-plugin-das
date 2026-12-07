@@ -95,9 +95,10 @@ def make_static_backbone(*, vllm_config, prefix=''):
         cls = HYV4StandardStaticModel
     else:
         cls = HcuHY4StaticLaunchBackbone if ihc_launch.selected(vllm_config) else HcuHY4StaticBackbone
-    return fused_routing.attach(
+    from ..moe.hy4_megamoe import attach_forward
+    return attach_forward(fused_routing.attach(
         dense_fusion.attach(ihc_launch.attach_vendor(
-            cls(vllm_config=vllm_config, prefix=prefix), vllm_config), vllm_config), vllm_config)
+            cls(vllm_config=vllm_config, prefix=prefix), vllm_config), vllm_config), vllm_config), vllm_config)
 
 
 _OUTER_INIT = bind_constructor(native.HYV4ForCausalLM.__init__,
@@ -207,6 +208,8 @@ class HcuHY4StaticForCausalLM(_StaticProtocol, native.HYV4ForCausalLM):
         super().process_weights_after_loading()
         self._bind_static(bind_weight_loaders=False)
         runtime.install_routing(self, self._hcu_static_cfg)
+        from ..moe.hy4_megamoe_method import install_fused_routing
+        install_fused_routing(self)
         if is_standard(self._hcu_static_cfg):
             self.model._hcu_static_eplb_session = runtime.record_session(self)
 
@@ -228,3 +231,5 @@ class HcuHY4StaticMTP(_StaticProtocol, HcuHY4CTMTP):
     def process_weights_after_loading(self):
         self._bind_static(bind_weight_loaders=False)
         runtime.install_routing(self, self._hcu_static_cfg)
+        from ..moe.hy4_megamoe_method import install_fused_routing
+        install_fused_routing(self)

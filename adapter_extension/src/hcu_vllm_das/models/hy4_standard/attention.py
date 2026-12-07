@@ -10,6 +10,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.models.hy_v4.nvidia import attention as native
 
 from ...hy4_constructor import bind_constructor
+from ...hy4_d576_backend import make_attention
 from ..hy_v4_flash.dfly_rotary import HYV4StandardRotaryEmbedding
 
 
@@ -152,6 +153,7 @@ _BOUND_INIT = bind_stock_constructor(
         "get_rope": standard_rope,
         "Indexer": HYV4SnapshotIndexer,
         "compute_skip_topk_layers": standard_skip_topk,
+        "MLAAttention": make_attention,
     },
 )
 

@@ -126,6 +126,8 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             for name, layer in layers.items()
         }
         # Keep the unpacked placement as a reference for the memory boundary.
+        # HiSparse is selected by the public connector/config; the retired
+        # environment flag is not a gate.
         with patch.object(planner, "_can_pack_graph_indexpool", return_value=False):
             worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
         # Exercise the external connector's builder and Core's cross-worker planner.
@@ -263,9 +265,9 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
 
         resident = [g for g in groups if isinstance(g.kv_cache_spec, HiSparseResidentSpec)]
         hot = [g for g in groups if isinstance(g.kv_cache_spec, HiSparseHotSpec)]
-        self.assertEqual([len(g.layer_names) for g in resident], [4, 4, 4])
-        self.assertEqual([len(g.layer_names) for g in hot], [4, 4, 4])
-        self.assertEqual([g.kv_cache_spec.blocks_per_request for g in hot], [224] * 3)
+        self.assertEqual([len(g.layer_names) for g in resident], [12])
+        self.assertEqual([len(g.layer_names) for g in hot], [12])
+        self.assertEqual([g.kv_cache_spec.blocks_per_request for g in hot], [224])
         self.assertEqual([[n.removesuffix(".hisparse_resident") for n in g.layer_names] for g in resident],
                          [[n.removesuffix(".hisparse_hot") for n in g.layer_names] for g in hot])
 
@@ -278,7 +280,7 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
         manager = KVCacheManager(schedule, 65792, 256, 64, max_in_flight_tokens=16512,
                                  enable_caching=False)
         coordinator = get_hisparse_coordinator(manager)
-        self.assertEqual((len(coordinator.resident_managers), len(coordinator.hot_managers)), (3, 3))
+        self.assertEqual((len(coordinator.resident_managers), len(coordinator.hot_managers)), (1, 1))
         self.assertEqual(coordinator.transition_watermark, 930)
 
         # Aliases are added after planning, only to their target source group.
@@ -309,7 +311,49 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
                 self.assertEqual(resident_view.stride(), hot_view.stride())
                 self.assertEqual(hot_view.untyped_storage().data_ptr(), raw.data_ptr())
                 pointers.append(resident_view.data_ptr())
-            self.assertEqual(pointers, [raw.data_ptr() + i * 41984 for i in range(4)])
+            self.assertEqual(pointers, [raw.data_ptr() + i * 41984 for i in range(len(group.layer_names))])
+            self.assertLessEqual(len(group.layer_names) * 41984, 1385472)
+
+        self._assert_rocm_allocation_tail(config, groups)
+
+    def _assert_rocm_allocation_tail(self, config, groups):
+        """Use actual Core allocation/view code on meta tensors, without GPU RAM."""
+        from copy import copy
+        import torch
+        from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import connector
+        from vllm.v1.core import kv_cache_planning
+        from vllm.v1.hisparse import layout
+        from vllm.v1.hisparse.runtime import PagedCacheView
+        from vllm.v1.worker import utils as cache_utils
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+
+        _, builder_type = planner._make_types(kv_cache_planning, layout, connector)
+        for blocks in (9300, 21884, 21885, 21886, 21887):
+            with self.subTest(blocks=blocks):
+                with patch.object(planner, "_validate_owned", return_value=None):
+                    plan = builder_type().get_kv_cache_config_from_groups(config, groups, blocks)
+                self.assertEqual(plan.num_blocks, blocks)
+                device_plan = copy(plan)
+                device_plan.kv_cache_tensors = [t for t in plan.kv_cache_tensors if not t.host_resident]
+                # Only the hardware workspace warmup is suppressed. Allocation,
+                # ROCm page rounding and PagedCacheView.bind are real Core code.
+                with (patch.object(cache_utils.current_platform, "is_rocm", return_value=True),
+                      patch.object(cache_utils, "warmup_rocm_skinny_gemm_workspaces")):
+                    caches = cache_utils.allocate_kv_cache(
+                        device_plan, torch.device("meta"),
+                        config.cache_config.get_resolved_kv_cache_layout())
+                for tensor in device_plan.kv_cache_tensors:
+                    for index, name in enumerate(tensor.layers):
+                        if not name.endswith((".hisparse_resident", ".hisparse_hot")):
+                            continue
+                        offset = tensor.offset + index * tensor.layer_stride
+                        view = PagedCacheView.bind(
+                            caches[name], dtype=torch.uint8, row_width=656,
+                            byte_offset=offset, block_stride=tensor.block_stride,
+                            num_blocks=blocks, block_size=64)
+                        self.assertEqual(view.cache.shape, (blocks, 64, 656))
+                        self.assertEqual(view.cache.storage_offset(), offset)
+                        self.assertEqual(view.cache.stride(), (1385472, 656, 1))
 
 
 if __name__ == "__main__":
