@@ -249,13 +249,29 @@ def test_fp8_buffer_precedes_packing_and_postload_is_one_time(monkeypatch):
     assert method._failure is not None
 
 
-def test_w4_native_ct_storage_is_repacked_once_with_persistent_scales():
+@pytest.mark.parametrize('missing', [
+    None,
+    ('w1', 'weight_packed'), ('w1', 'weight_scale'),
+    ('w3', 'weight_packed'), ('w3', 'weight_scale'),
+    ('w2', 'weight_packed'), ('w2', 'weight_scale'),
+])
+def test_w4_native_ct_storage_is_repacked_once_with_persistent_scales(missing):
+    from hcu_vllm_das.moe.dsv41_w4a8_megamoe import _MegaMoEPackedParameters
     from hcu_vllm_das.moe.hy4_megamoe_method import HcuHY4W4A8MegaMoEMethod
     method = HcuHY4W4A8MegaMoEMethod.__new__(HcuHY4W4A8MegaMoEMethod)
     method._processed, method._failure = False, None
-    method._packed = NS(state='loaded')
+    method._prefix = 'model.layers.3.mlp.experts'
+    method._packed = _MegaMoEPackedParameters.__new__(_MegaMoEPackedParameters)
+    method._packed.state = 'loaded'
+    method._packed._missing = {(0, *missing)} if missing else set()
     method.moe = NS(hidden_dim=8, intermediate_size_per_partition=8)
-    method._buffer = lambda layer: object()
+
+    def buffer(layer):
+        if missing:
+            pytest.fail('Incomplete checkpoint must fail before buffer allocation')
+        return object()
+
+    method._buffer = buffer
     calls = []
 
     def transform(l1, l2, *, mode):
@@ -280,6 +296,17 @@ def test_w4_native_ct_storage_is_repacked_once_with_persistent_scales():
                w2_weight_scale=torch.nn.Parameter(torch.full((1, 8, 1), 16.)),
                w13_weight_shape=torch.tensor([[8, 8]]), w2_weight_shape=torch.tensor([[8, 8]]))
     original = layer.w13_weight_packed
+    if missing:
+        before = {name: value.clone() for name, value in vars(layer).items()}
+        shard, field = missing
+        projection = method._packed._projections[shard]
+        with pytest.raises(RuntimeError, match=rf'model.layers.3.mlp.experts.*local expert 0, projection {projection}, missing {field}'):
+            method.process_weights_after_loading(layer)
+        assert method._packed.state == 'loaded' and not method._processed
+        assert method._failure is not None and not calls
+        for name, value in before.items():
+            assert torch.equal(getattr(layer, name), value)
+        return
     method.process_weights_after_loading(layer)
     assert method._packed.state == 'ready' and layer.w13_weight_packed is original
     assert original.dtype == torch.int8 and original.shape == (1, 16, 4)

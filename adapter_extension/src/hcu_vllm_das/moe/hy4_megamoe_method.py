@@ -178,6 +178,7 @@ class HcuHY4W4A8MegaMoEMethod(HY4MegaMoEMethodMixin, HcuDSV41W4A8MegaMoEMethod):
     def _process_weights(self, layer):
         if self._processed or self._packed.state != 'loaded':
             raise RuntimeError('Restart HY4 MegaMoE before reloading packed weights')
+        self._packed.require_complete(self._prefix)
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
         for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
             if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
