@@ -30,6 +30,7 @@ INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',)
 GDN_DEVICE_TESTS = ('tests/vllm033/test_gdn_prefill_hcu.py',
                    'tests/vllm033/test_gdn_decode_hcu.py',
+                   'tests/vllm033/test_gdn_lifecycle_hcu.py',
                    'tests/vllm033/test_rms_norm_gated_hcu.py')
 
 

@@ -41,6 +41,9 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rms_provider, "_lifecycle", ProcessLocalLifecycle(
         runtime_action=rms_provider._ACTION, error_type=extension.DasExtensionError))
     monkeypatch.setattr(rms_provider, "_provider", None)
+    monkeypatch.setattr(rms_provider, "_gated_provider", None)
+    monkeypatch.setattr(rms_provider, "_gated_lifecycle", ProcessLocalLifecycle(
+        runtime_action=rms_provider._GATED_ACTION, error_type=extension.DasExtensionError))
 
 
 def successful_importer(calls: list[str]):
@@ -761,6 +764,64 @@ def test_default_gated_policy_does_not_require_lightop_at_activation(monkeypatch
     with pytest.raises(extension.DasExtensionError, match="No module named 'lightop'"):
         extension.get_lightop_norm()
     assert calls.count("lightop.norm") == 1
+
+
+def test_plain_rms_activation_does_not_require_an_unused_gated_symbol(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
+    calls = []
+    monkeypatch.setattr(extension, "_import_module", successful_importer(calls))
+    extension.activate_extension(context())
+    extension.check_health()
+    assert extension._activated
+    assert calls.count("lightop.norm") == 1
+
+
+def test_cached_plain_provider_cannot_bypass_gated_abi_admission(monkeypatch):
+    calls = []
+    base = successful_importer(calls)
+    provider = base("lightop.norm")
+    provider.layer_norm_fwd_1pass_opt = lambda wrong: None
+    monkeypatch.setattr(extension, "_import_module",
+                        lambda name: provider if name == "lightop.norm" else base(name))
+    assert extension.get_lightop_norm() is provider
+    extension.activate_extension(context())
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "1")
+    for _ in range(2):
+        with pytest.raises(extension.DasExtensionError, match="layer_norm_fwd_1pass_opt"):
+            extension.get_lightop_gated_norm()
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
+    with pytest.raises(extension.DasExtensionError, match="layer_norm_fwd_1pass_opt"):
+        extension.check_health()
+
+
+@pytest.mark.parametrize("include_plain_exports", [True, False])
+def test_concurrent_gated_first_use_validates_its_abi_once(monkeypatch, include_plain_exports):
+    calls = []
+    base = successful_importer(calls)
+    provider = base("lightop.norm")
+
+    def gated(x, out, weight, bias, z, mean, rstd, stride_x, stride_out,
+              stride_z, rows, width, eps, group_size, rows_per_block,
+              elementwise_bias, norm_before_gate, is_rms_norm, has_z, activation):
+        raise AssertionError("ABI admission must not execute a kernel")
+
+    provider.layer_norm_fwd_1pass_opt = gated
+    if not include_plain_exports:
+        del provider.rms_norm
+        del provider.fused_add_rms_norm
+    monkeypatch.setattr(extension, "_import_module", lambda _: provider)
+    validated = []
+    validate = extension._validate_lightop_gated_norm
+
+    def validate_once(candidate):
+        validated.append(candidate)
+        validate(candidate)
+
+    monkeypatch.setattr(extension, "_validate_lightop_gated_norm", validate_once)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        providers = tuple(pool.map(lambda _: extension.get_lightop_gated_norm(), range(32)))
+    assert all(value is provider for value in providers)
+    assert validated == [provider]
 
 
 @pytest.mark.parametrize("requirement", ("extension", "capability"))

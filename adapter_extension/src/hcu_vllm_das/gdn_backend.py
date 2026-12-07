@@ -81,6 +81,11 @@ def require_exact_signature(
     defaults: Mapping[str, object] | None = None,
 ) -> None:
     """Validate the audited positional-or-keyword ABI without invoking code."""
+    implementations = (function, getattr(function, "__call__", None))
+    if any(check(implementation) for implementation in implementations for check in (
+        inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction,
+    )):
+        raise GdnAbiError(f"target {target} must be synchronous")
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as exc:

@@ -834,3 +834,7 @@ model smoke, and isolated HumanEval64 result are recorded in the
 - `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
 - `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
 - `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5 BF16 gated RMSNorm shapes through LightOp. LightOp is loaded and ABI-checked on first eligible use; this switch alone does not require LightOp during extension activation.
+
+Plain and gated RMSNorm ABIs are admitted independently: enabling ordinary
+RMSNorm does not require an unused gated export, and a previously cached plain
+provider cannot bypass the gated ABI check on first use.

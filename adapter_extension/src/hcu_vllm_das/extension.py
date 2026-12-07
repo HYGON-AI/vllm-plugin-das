@@ -17,7 +17,6 @@ from hcu_adapter.extensions import (
 from .environment import (
     register_compile_factors,
     rms_norm_enabled,
-    rms_norm_gated_enabled,
 )
 from .version import TARGET_VLLM_RELEASE
 
@@ -94,18 +93,23 @@ def _require_rms_call_arity(function, name, arguments):
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    signatures = [
+    _validate_lightop_functions(lightop_norm, (
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ]
-    if rms_norm_gated_enabled():
-        signatures.append((
-            "layer_norm_fwd_1pass_opt",
-            (
-                object(), object(), object(), None, object(), None, object(),
-                128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
-            ),
-        ))
+    ))
+
+
+def _validate_lightop_gated_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, ((
+        "layer_norm_fwd_1pass_opt",
+        (
+            object(), object(), object(), None, object(), None, object(),
+            128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+        ),
+    ),))
+
+
+def _validate_lightop_functions(lightop_norm, signatures):
     for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
@@ -117,8 +121,9 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
         try:
             _require_rms_call_arity(function, name, arguments)
         except (TypeError, ValueError) as error:
+            arity = "four" if len(arguments) == 4 else str(len(arguments))
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {arity}-positional-argument RMS ABI unavailable: lightop.norm.{name}"
             ) from error
 
 
@@ -129,6 +134,15 @@ def get_lightop_norm():
     global _provider_health
     _provider_health = check_provider_health
     return get_provider(_import_module, _validate_lightop_norm)
+
+
+def get_lightop_gated_norm():
+    """Admit the gated ABI independently, even after plain RMS was cached."""
+    from .rms_provider import get_gated_provider, check_provider_health
+
+    global _provider_health
+    _provider_health = check_provider_health
+    return get_gated_provider(_import_module, _validate_lightop_gated_norm)
 
 
 def check_health() -> None:

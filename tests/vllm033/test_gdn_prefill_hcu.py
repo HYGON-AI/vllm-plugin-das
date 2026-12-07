@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import sys
 
@@ -17,25 +18,26 @@ PLUGIN_SOURCE_ROOT = (
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 
 from hcu_vllm_das import gdn_backend, gdn_prefill
+from tests.vllm033.gdn_device_utils import (
+    assert_executed, canonical_gdn_runtime, track_required_kernels,
+)
 
 pytestmark = pytest.mark.hcu
 
 
 @pytest.fixture(autouse=True)
 def reset_gdn_prefill_state(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(gdn_prefill, "_installed", None)
-    monkeypatch.setattr(gdn_prefill, "_installing", False)
-    monkeypatch.setattr(gdn_prefill, "_failure", None)
-    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
-    gdn_backend.reset_captured_prefill_config()
-    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.delenv("VLLM_HCU_GDN_PREFILL_BACKEND", raising=False)
+    with canonical_gdn_runtime():
+        yield
 
 
 @pytest.mark.parametrize("backend", ["hcu-aiter", "hcu-boltops"])
 def test_hcu_gdn_prefill_matches_official_triton_with_nonzero_row0_state(
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    record_property,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("HCU GPU required")
@@ -76,26 +78,72 @@ def test_hcu_gdn_prefill_matches_official_triton_with_nonzero_row0_state(
     )
 
     monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", backend)
-    orig_h = chunk_mod.chunk_gated_delta_rule_fwd_h
-    orig_o = chunk_mod.chunk_fwd_o
-    orig_w = chunk_mod.recompute_w_u_fwd
-    try:
-        assert gdn_prefill.install()
-        cand_out, cand_state = chunk_mod.chunk_gated_delta_rule(
-            q, k, v, g, beta,
-            initial_state=init_state.clone(),
-            output_final_state=True,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_offsets=chunk_offsets,
-            use_qk_l2norm_in_kernel=True,
-        )
-    finally:
-        chunk_mod.chunk_gated_delta_rule_fwd_h = orig_h
-        chunk_mod.chunk_fwd_o = orig_o
-        chunk_mod.recompute_w_u_fwd = orig_w
-        gdn_prefill._installed = None
+    ops = ("chunk_gated_delta_rule_fwd_h", "chunk_fwd_o")
+    counts = track_required_kernels(monkeypatch, backend, ops)
+    recompute_counts = track_required_kernels(
+        monkeypatch, gdn_backend.BOLTOPS, ("recompute_w_u_fwd",)
+    )
+    assert gdn_prefill.install()
+    identity = gdn_prefill.compile_identity()
+    assert all(f"{op}={backend}:" in identity for op in ops), identity
+    cand_out, cand_state = chunk_mod.chunk_gated_delta_rule(
+        q, k, v, g, beta,
+        initial_state=init_state.clone(),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert_executed(counts)
+    assert_executed(recompute_counts)
 
     assert cand_out.abs().max().item() > 0.01
     torch.testing.assert_close(cand_out, ref_out, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(cand_state, ref_state, atol=2e-2, rtol=2e-2)
+
+    # Warmup, capture, then replay with different inputs and a fresh state.
+    graph_q, graph_k, graph_v = q.clone(), k.clone(), v.clone()
+    graph_state = init_state.clone()
+
+    def run():
+        return chunk_mod.chunk_gated_delta_rule(
+            graph_q, graph_k, graph_v, g, beta,
+            initial_state=graph_state, output_final_state=True,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets, use_qk_l2norm_in_kernel=True,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph_state.copy_(init_state)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out, graph_final = run()
+    new_q, new_k, new_v = (torch.randn_like(t) * 0.25 for t in (q, k, v))
+    graph_q.copy_(new_q)
+    graph_k.copy_(new_k)
+    graph_v.copy_(new_v)
+    graph_state.copy_(init_state)
+    graph.replay()
+    torch.cuda.synchronize()
+    calls_before_reference = dict(counts), dict(recompute_counts)
+    with monkeypatch.context() as reference:
+        for name, leaf_module in gdn_prefill._CANONICAL_LEAVES:
+            from importlib import import_module
+            reference.setattr(chunk_mod, name, getattr(import_module(leaf_module), name))
+        expected_out, expected_state = chunk_mod.chunk_gated_delta_rule(
+            new_q, new_k, new_v, g, beta,
+            initial_state=init_state.clone(), output_final_state=True,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets, use_qk_l2norm_in_kernel=True,
+        )
+    assert (counts, recompute_counts) == calls_before_reference
+    torch.testing.assert_close(graph_out, expected_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(graph_final, expected_state, atol=2e-2, rtol=2e-2)
+    gdn_prefill.check_health()
+    record_property("requested_backend", backend)
+    record_property("compile_identity", identity)
+    record_property("native_calls", json.dumps({
+        backend: counts, "hcu-boltops-recompute": recompute_counts,
+    }, sort_keys=True))

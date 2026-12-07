@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import wraps
 from pathlib import Path
 import sys
 
@@ -36,6 +37,7 @@ def _reference_rms_norm_gated(
 
 def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
     monkeypatch: pytest.MonkeyPatch,
+    record_property,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("HCU GPU required")
@@ -49,6 +51,18 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
         HcuRMSNormGated,
         _hcu_lightop_qwen_rmsnorm_gated_impl,
     )
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls = []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(args[10])
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
 
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
@@ -69,7 +83,9 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
             x = torch.randn((rows, 128), dtype=torch.bfloat16, device=device)
             z = torch.randn((rows, 128), dtype=torch.bfloat16, device=device)
             ref = _reference_rms_norm_gated(x, z, layer.weight, layer.eps)
+            before = len(calls)
             out = _hcu_lightop_qwen_rmsnorm_gated_impl(x, z, layer.weight, layer.eps)
+            assert len(calls) == before + (rows != 37)
             torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
         # 2. CUDA Graph capture & changed-input replay on verified shape (64, 128)
@@ -90,3 +106,5 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
         torch.cuda.synchronize()
         ref2 = _reference_rms_norm_gated(new_x, new_z, layer.weight, layer.eps)
         torch.testing.assert_close(g_out, ref2, atol=2e-2, rtol=2e-2)
+    assert calls
+    record_property("lightop_native_calls", len(calls))

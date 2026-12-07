@@ -149,7 +149,7 @@ def _recurrent_tensors():
         dt_bias=_FakeTensor(torch.zeros(16, dtype=torch.bfloat16)),
         scale=128 ** -0.5,
         initial_state=_FakeTensor(torch.zeros((4, 16, 128, 128), dtype=torch.float32)),
-        out=_FakeTensor(torch.zeros((2, 16, 128), dtype=torch.bfloat16)),
+        out=_FakeTensor(torch.zeros((2, 1, 16, 128), dtype=torch.bfloat16)),
         ssm_state_indices=_FakeTensor(torch.tensor([3, 0], dtype=torch.int32)),
     )
 

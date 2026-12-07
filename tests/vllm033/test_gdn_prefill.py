@@ -27,7 +27,7 @@ def reset_gdn_prefill_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gdn_prefill, "_installing", False)
     monkeypatch.setattr(gdn_prefill, "_failure", None)
     monkeypatch.setattr(gdn_prefill, "_plan_state", None)
-    gdn_backend.reset_captured_prefill_config()
+    monkeypatch.setattr(gdn_backend, "_captured_config_triton_prefill", None)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_GDN_PREFILL_BACKEND", raising=False)
 

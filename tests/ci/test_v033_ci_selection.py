@@ -131,6 +131,13 @@ class SelectionTests(unittest.TestCase):
                 for tier in ('device', 'device-gfx938'):
                     self.assertIn(device, test_files(tier))
                     self.assertNotIn(cpu, test_files(tier))
+        contracts = 'tests/vllm033/test_gdn_device_contracts.py'
+        lifecycle = 'tests/vllm033/test_gdn_lifecycle_hcu.py'
+        self.assertIn(contracts, test_files('portable'))
+        self.assertNotIn(lifecycle, test_files('portable'))
+        for tier in ('device', 'device-gfx938'):
+            self.assertIn(lifecycle, test_files(tier))
+            self.assertNotIn(contracts, test_files(tier))
 
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))

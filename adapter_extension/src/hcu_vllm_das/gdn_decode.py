@@ -370,6 +370,8 @@ def install(
         _installing = True
         try:
             qwen = importer(_TARGET_MODULE)
+            if _failure is not None:
+                raise RuntimeError(_failure)
             if backend == TRITON:
                 # Explicit VLLM_HCU_GDN_DECODE_BACKEND=triton keeps Core's
                 # official Triton decode leaves untouched, but still disables
@@ -401,6 +403,8 @@ def install(
             frozen_identities[active_requested] = resolve_stage_compile_identity(
                 "decode", _DECODE_OPS, resolvers_by_op
             )
+            if _failure is not None:
+                raise RuntimeError(_failure)
             try:
                 # Disable Core's ROCm AITER single-token fast path so single-token
                 # decode routes through our HCU decode wrappers and slot-0 guard.
