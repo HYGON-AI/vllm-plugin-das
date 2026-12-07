@@ -31,6 +31,7 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(extension, "_activated", False)
     monkeypatch.setattr(extension, "_provider_health", None)
     monkeypatch.setattr(extension, "_gdn_prefill_module", None)
+    monkeypatch.setattr(extension, "_gdn_decode_module", None)
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
@@ -121,6 +122,9 @@ def successful_importer(calls: list[str]):
             install=lambda: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.gdn_prefill": SimpleNamespace(
+            install=lambda: True, check_health=lambda: None,
+        ),
+        "hcu_vllm_das.gdn_decode": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.moe.int8_oracle": Int8Oracle,
@@ -254,6 +258,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
         "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
     ]
 
 
@@ -469,7 +474,7 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:7] == [
+    assert calls[:8] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
@@ -477,8 +482,9 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
         "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
     ]
-    assert set(calls[7:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -714,6 +720,7 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
                      "vllm.envs", "hcu_vllm_das.rms_norm",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
                      "hcu_vllm_das.gdn_prefill",
+                     "hcu_vllm_das.gdn_decode",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
@@ -954,4 +961,24 @@ def test_gdn_prefill_health_failure_propagates_through_check_health(monkeypatch)
 
     gdn_mod.check_health = fail
     with pytest.raises(RuntimeError, match="GDN prefill kernel replaced"):
+        extension.check_health()
+
+
+def test_gdn_decode_health_failure_propagates_through_check_health(monkeypatch):
+    base = successful_importer([])
+    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.gdn_decode":
+            return gdn_mod
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    def fail():
+        raise RuntimeError("GDN decode kernel replaced")
+
+    gdn_mod.check_health = fail
+    with pytest.raises(RuntimeError, match="GDN decode kernel replaced"):
         extension.check_health()
