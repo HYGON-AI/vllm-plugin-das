@@ -11,6 +11,8 @@ _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
+_RMS_NORM_GATED_SWITCH = "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED"
+_RMS_NORM_GATED_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_GATED_ENABLED"
 _GDN_PREFILL_BACKEND_SWITCH = "VLLM_HCU_GDN_PREFILL_BACKEND"
 _GDN_PREFILL_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_PREFILL_BACKEND"
 _GDN_DECODE_BACKEND_SWITCH = "VLLM_HCU_GDN_DECODE_BACKEND"
@@ -47,6 +49,17 @@ def rms_norm_enabled() -> bool:
 
     master_enabled = custom_ops_enabled()
     child_enabled = _flag(_RMS_NORM_SWITCH, default=False)
+    return master_enabled and child_enabled
+
+
+def rms_norm_gated_enabled() -> bool:
+    """Return whether the LightOp Qwen gated RMSNorm path is enabled.
+
+    Enabled by default for Qwen3.5 GDN; explicit master or child OFF
+    values retain the official FLA Triton path.
+    """
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_RMS_NORM_GATED_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
@@ -152,6 +165,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         raise RuntimeError("vLLM environment compile-factor registry is unavailable")
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
+        _RMS_NORM_GATED_COMPILE_FACTOR: rms_norm_gated_enabled,
         _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_backend,
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_backend,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
@@ -165,7 +179,7 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "gdn_prefill_backend", "gdn_decode_backend", "fp8_fusions_enabled", "register_compile_factors"]
+           "rms_norm_enabled", "rms_norm_gated_enabled", "gdn_prefill_backend", "gdn_decode_backend", "fp8_fusions_enabled", "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:

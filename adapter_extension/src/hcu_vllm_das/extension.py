@@ -14,7 +14,11 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    register_compile_factors,
+    rms_norm_enabled,
+    rms_norm_gated_enabled,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -90,10 +94,19 @@ def _require_rms_call_arity(function, name, arguments):
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    signatures = [
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ]
+    if rms_norm_gated_enabled():
+        signatures.append((
+            "layer_norm_fwd_1pass_opt",
+            (
+                object(), object(), object(), None, object(), None, object(),
+                128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+            ),
+        ))
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -138,6 +151,7 @@ def activate_extension(context: ExtensionContext) -> None:
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
+            or rms_norm_gated_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
@@ -171,6 +185,7 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.rms_norm_gated")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
             _gdn_prefill_module = _import_module("hcu_vllm_das.gdn_prefill")
             _gdn_prefill_module.install()

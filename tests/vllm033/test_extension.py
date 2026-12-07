@@ -35,6 +35,7 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
     from hcu_vllm_das import rms_provider
     ProcessLocalLifecycle = _adapter_module('runtime_lifecycle').ProcessLocalLifecycle
     monkeypatch.setattr(rms_provider, "_lifecycle", ProcessLocalLifecycle(
@@ -118,6 +119,7 @@ def successful_importer(calls: list[str]):
             aiter_moe=aiter_moe,
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.rms_norm_gated": SimpleNamespace(),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -256,6 +258,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
         "hcu_vllm_das.gdn_prefill",
         "hcu_vllm_das.gdn_decode",
@@ -474,17 +477,18 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:8] == [
+    assert calls[:9] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
         "hcu_vllm_das.gdn_prefill",
         "hcu_vllm_das.gdn_decode",
     ]
-    assert set(calls[8:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[9:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -718,6 +722,7 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
                      "vllm.envs", "hcu_vllm_das.rms_norm",
+                     "hcu_vllm_das.rms_norm_gated",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
                      "hcu_vllm_das.gdn_prefill",
                      "hcu_vllm_das.gdn_decode",
