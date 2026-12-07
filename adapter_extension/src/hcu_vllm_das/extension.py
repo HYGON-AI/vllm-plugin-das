@@ -56,6 +56,26 @@ def _require_callable(owner: object, name: str, qualified_name: str) -> None:
         raise DasExtensionError(f"required callable is unavailable: {qualified_name}")
 
 
+def _require_oot_norm_class(vllm_layernorm: object, class_name: str) -> None:
+    qualified = f"vllm.model_executor.layers.layernorm.{class_name}"
+    norm_cls = getattr(vllm_layernorm, class_name, None)
+    _require_callable(norm_cls, "register_oot", f"{qualified}.register_oot")
+    if not isinstance(norm_cls, type):
+        raise DasExtensionError(f"required class is unavailable: {qualified}")
+    register_oot = getattr(norm_cls, "register_oot")
+    try:
+        signature = inspect.signature(register_oot)
+    except (TypeError, ValueError):
+        return
+    try:
+        signature.bind(object())
+    except TypeError as error:
+        raise DasExtensionError(
+            f"required one-argument decorator ABI unavailable: "
+            f"{qualified}.register_oot"
+        ) from error
+
+
 def _require_rms_call_arity(function, name, arguments, keyword_arguments=None):
     keyword_arguments = keyword_arguments or {}
     try:
@@ -192,12 +212,8 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot import required vLLM 0.33 operator API: {error}"
             ) from error
-        rms_norm = getattr(vllm_layernorm, "RMSNorm", None)
-        _require_callable(
-            rms_norm,
-            "register_oot",
-            "vllm.model_executor.layers.layernorm.RMSNorm.register_oot",
-        )
+        _require_oot_norm_class(vllm_layernorm, "RMSNorm")
+        _require_oot_norm_class(vllm_layernorm, "GemmaRMSNorm")
         _require_callable(
             torch_utils,
             "direct_register_custom_op",

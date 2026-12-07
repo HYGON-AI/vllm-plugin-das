@@ -48,6 +48,9 @@ def successful_importer(calls: list[str]):
     class RMSNorm:
         register_oot = staticmethod(lambda value: value)
 
+    class GemmaRMSNorm:
+        register_oot = staticmethod(lambda value: value)
+
     class MoeQuantType:
         W8A8 = "int8_w8a8"
 
@@ -109,7 +112,9 @@ def successful_importer(calls: list[str]):
             gemma_rmsnorm=lambda x, weight, eps, *, out: None,
             gemma_fused_add_rmsnorm=lambda x, residual, weight, eps: None,
         ),
-        "vllm.model_executor.layers.layernorm": SimpleNamespace(RMSNorm=RMSNorm),
+        "vllm.model_executor.layers.layernorm": SimpleNamespace(
+            RMSNorm=RMSNorm, GemmaRMSNorm=GemmaRMSNorm,
+        ),
         "vllm.utils.torch_utils": SimpleNamespace(
             direct_register_custom_op=lambda **kwargs: None
         ),
@@ -331,7 +336,11 @@ def test_missing_lightop_rmsnorm_symbol_fails_before_product_imports(
     with pytest.raises(extension.DasExtensionError, match=message):
         extension.activate_extension(context())
 
+    assert "vllm.envs" not in calls
+    assert "hcu_vllm_das.gdn_conv1d" not in calls
     assert "hcu_vllm_das.rms_norm" not in calls
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls
+    assert "hcu_vllm_das.qwen3_vl_tie_embeddings" not in calls
     assert extension._activated is False
 
 
@@ -433,6 +442,29 @@ def test_changed_aiter_abi_does_not_affect_rms_activation(
             "RMSNorm.register_oot",
         ),
         (
+            "vllm.model_executor.layers.layernorm",
+            SimpleNamespace(
+                RMSNorm=type("RMSNorm", (), {"register_oot": staticmethod(lambda value: value)}),
+            ),
+            "GemmaRMSNorm.register_oot",
+        ),
+        (
+            "vllm.model_executor.layers.layernorm",
+            SimpleNamespace(
+                RMSNorm=type("RMSNorm", (), {"register_oot": staticmethod(lambda value: value)}),
+                GemmaRMSNorm=SimpleNamespace(register_oot=lambda value: value),
+            ),
+            "required class is unavailable.*GemmaRMSNorm",
+        ),
+        (
+            "vllm.model_executor.layers.layernorm",
+            SimpleNamespace(
+                RMSNorm=type("RMSNorm", (), {"register_oot": staticmethod(lambda value: value)}),
+                GemmaRMSNorm=type("GemmaRMSNorm", (), {"register_oot": staticmethod(lambda a, b: a)}),
+            ),
+            "decorator ABI unavailable.*GemmaRMSNorm.register_oot",
+        ),
+        (
             "vllm.utils.torch_utils",
             SimpleNamespace(direct_register_custom_op=None),
             "direct_register_custom_op",
@@ -459,7 +491,11 @@ def test_changed_vllm_api_fails_before_capability_registration(
     with pytest.raises(extension.DasExtensionError, match=message):
         extension.activate_extension(context())
 
+    assert "vllm.envs" not in calls
+    assert "hcu_vllm_das.gdn_conv1d" not in calls
     assert "hcu_vllm_das.rms_norm" not in calls
+    assert "hcu_vllm_das.gemma_rms_norm" not in calls
+    assert "hcu_vllm_das.qwen3_vl_tie_embeddings" not in calls
     assert extension._activated is False
 
 

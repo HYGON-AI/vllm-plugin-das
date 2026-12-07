@@ -109,6 +109,7 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
             return False
         if (
             not x.is_cuda
+            or x.ndim < 1
             or x.dtype not in {torch.bfloat16, torch.float16}
             or x.shape[-1] != self.weight.shape[0]
             or not x.is_contiguous()

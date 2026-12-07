@@ -67,6 +67,10 @@ def _claims(
         return False
     if not isinstance(pad_slot_id, int) or isinstance(pad_slot_id, bool):
         return False
+    if null_block_id is not None and (
+        not isinstance(null_block_id, int) or isinstance(null_block_id, bool)
+    ):
+        return False
     if (
         not isinstance(x, torch.Tensor)
         or x.dim() != 2
