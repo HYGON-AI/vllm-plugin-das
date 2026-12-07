@@ -95,3 +95,43 @@ def test_actual_fp8_wo_b_consumes_identical_values(rows, native_config):
             graph.replay()
             expected = layout._O_PROJ(owner, x, None)
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('rows', [128, 256])
+def test_prefill_int8_wo_b_consumes_identical_values(rows, native_config):
+    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import Int8ScaledMMLinearLayerConfig
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+
+    torch.manual_seed(20261207 + rows)
+    assert layout.qualify_wo_a_layout(torch.device('cuda', 0))
+    config = Int8ScaledMMLinearLayerConfig(
+        is_static_input_scheme=False, is_channelwise=True, input_symmetric=True)
+    kernel = TritonInt8ScaledMMLinearKernel(
+        config, ('weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj'))
+    down = torch.nn.Module()
+    down.weight = torch.nn.Parameter(
+        torch.randint(-8, 9, (5120, 8192), device='cuda', dtype=torch.int8).T,
+        requires_grad=False)
+    down.weight_scale = torch.full((5120, 1), .02, device='cuda')
+    owner = NS(n_local_heads=64, n_local_groups=8, o_lora_rank=1024,
+               rotary_emb=None, rope_head_dim=64, _wo_b_scale=None,
+               wo_a=NS(weight=torch.randn(8192, 4096, device='cuda', dtype=torch.bfloat16) / 64),
+               wo_b=lambda x: kernel.apply_weights(down, x))
+    owner._wo_b_after_wo_a = MethodType(layout._CONSUMER, owner)
+    x = torch.randn(rows, 64, 512, device='cuda', dtype=torch.bfloat16)
+    with torch.inference_mode():
+        assert layout.supported(owner, x)
+
+        def candidate():
+            return owner._wo_b_after_wo_a(layout.project(owner, x))
+
+        torch.testing.assert_close(candidate(), layout._O_PROJ(owner, x, None), rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = candidate()
+        for magnitude in (0., .1, 8.):
+            x.normal_().mul_(magnitude)
+            graph.replay()
+            torch.testing.assert_close(captured, layout._O_PROJ(owner, x, None), rtol=0, atol=0)
+        # Larger prefill chunks retain the native projection path.
+        assert not layout.supported(owner, torch.empty(257, 64, 512, device='cuda', dtype=torch.bfloat16))
