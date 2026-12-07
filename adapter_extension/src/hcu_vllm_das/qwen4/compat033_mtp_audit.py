@@ -12,9 +12,12 @@ def audit(worker):
     actual=head._hcu_head_int8_weight.index_select(1,ix).t().cpu()
     scale=head._hcu_head_int8_scale.index_select(0,ix).cpu()
     amax=bf.abs().amax(1,keepdim=True)
-    inv=torch.where(amax==0,0.,127./amax)
+    # Scalar reciprocal multiplication may round differently from tl.div_rn.
+    inv=torch.where(amax==0,0.,torch.div(torch.full_like(amax,127.),amax))
     expected=(bf*inv).round().clamp(-128,127).to(torch.int8)
     scale_expected=amax/127.
+    head_quant_bitexact = bool(torch.equal(expected, actual))
+    head_scale_bitexact = bool(torch.equal(scale_expected, scale))
     target_buffers={m.topk_indices_buffer.data_ptr() for m in target.modules() if hasattr(m,'topk_indices_buffer')}
     aliases=[]
     for name,m in draft.named_modules():
@@ -59,8 +62,8 @@ def audit(worker):
     assert len(weight_checks)==164 and all(r['bitexact'] for r in weight_checks),weight_checks
     return dict(target_and_draft_bf16_weight_same_object=head.weight is target.lm_head.weight,
         target_method=type(target.lm_head.quant_method).__name__,draft_method=type(head.quant_method).__name__,
-        head_sample_token_ids=ids,head_int8_matches_cpu_round_to_even=bool(torch.equal(expected,actual)),
-        head_scale_matches_cpu=bool(torch.equal(scale_expected,scale)),head_scale_max_abs=float((scale_expected-scale).abs().max()),
+        head_sample_token_ids=ids,head_int8_matches_cpu_round_to_even=head_quant_bitexact,
+        head_scale_matches_cpu=head_scale_bitexact,head_scale_max_abs=float((scale_expected-scale).abs().max()),
         draft_vocab_limit=getattr(head,'_hcu_draft_vocab_limit',None),index_buffer_aliases=aliases,
         checkpoint_parameter_sample_checks=weight_checks,all_checkpoint_samples_bitexact=all(r['bitexact'] for r in weight_checks),
         draft_metadata_groups=groups,supports_decode_metadata_update=spec.supports_decode_metadata_update,
