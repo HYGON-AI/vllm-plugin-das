@@ -224,3 +224,14 @@ def enable_qwen4_decode_lm_head(module, dtype):
     if head is not None and type(head.quant_method) in methods:
         head.quant_method = methods[type(head.quant_method)]()
         logger.info("Enabled HCU Qwen4 BF16 small-row LM-head kernels (%s)", arch)
+    if os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") == "1":
+        from .low_latency_int8_head import enable_int8_head
+
+        enable_int8_head(module)
+    elif os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") == "draft":
+        from .low_latency_draft_int8_head import install_draft_int8_head
+
+        install_draft_int8_head()
+    if os.getenv('HCU_QWEN4_CERTIFIED_GREEDY_HEAD', '0') == '1':
+        from .low_latency_head_certified import install
+        install(module)
