@@ -36,6 +36,10 @@ def _small_mm(
 ) -> torch.Tensor:
     m, k = q.shape
     n = w.shape[1]
+    # Keep small-M selection opaque to broad symbolic prefill compile ranges.
+    if not 1 <= m <= 4:
+        from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import triton_scaled_mm
+        return triton_scaled_mm(q, w, qs, ws, dtype)
     if m == 1:
         out = torch.empty((m, n), device=q.device, dtype=dtype)
         if os.getenv("HCU_QWEN4_PACKED_DENSE_M1", "0") == "1":
@@ -49,6 +53,11 @@ def _small_mm(
             q, w, qs, ws, out, n, k, num_warps=4
         )
         return out
+    if os.getenv("HCU_QWEN4_DENSE_MFMA", "0") == "1" and (
+        (k == 2048 and n in (12288, 9216)) or (k == 512 and n == 2048)
+    ):
+        from .low_latency_w8a8_splitk_candidate import small_int8_mfma
+        return small_int8_mfma(q, w, qs, ws, bn=64, bk=256, stages=2)
     # The processed Core KN storage transposes to contiguous NK without a copy.
     from lightop._lmslim_native.quantize.quant_ops import (
         hipblaslt_w8a8_channelwise_gemm,
@@ -77,6 +86,24 @@ direct_register_custom_op(
 )
 
 
+def _qkv_quant_mm(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    if (x.shape[0] == 4 and x.stride(1) == 1
+            and torch.cuda.get_device_properties(x.device).gcnArchName.split(":", 1)[0] == "gfx938"):
+        from .low_latency_qkv_quant_candidate import quantized_qkv
+        return quantized_qkv(x, w, ws)
+    q, qs, zp = ops.scaled_int8_quant(x.contiguous(), None, None, symmetric=True)
+    if zp is not None:
+        raise RuntimeError("Unexpected zero point for symmetric QKV input")
+    return _small_mm(q, w, qs, ws, x.dtype)
+
+
+def _qkv_quant_mm_fake(x, w, ws):
+    return torch.empty((x.shape[0], w.shape[1]), device=x.device, dtype=x.dtype)
+
+
+direct_register_custom_op("hcu_qwen4_qkv_quant_mm", _qkv_quant_mm, fake_impl=_qkv_quant_mm_fake)
+
+
 class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
     def apply_weights(self, layer, x, bias=None):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
@@ -90,7 +117,6 @@ class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
             }
         if (
             x.ndim != 2
-            or not 1 <= x.shape[0] <= 4
             or x.dtype != torch.bfloat16
             or not x.is_cuda
             or bias is not None
@@ -109,6 +135,9 @@ class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
             or ws.device != x.device
         ):
             return super().apply_weights(layer, x, bias)
+        if (os.getenv("HCU_QWEN4_QKV_QUANT_FUSION", "0") == "1"
+                and w.shape in ((2048, 12288), (2048, 9216))):
+            return torch.ops.vllm.hcu_qwen4_qkv_quant_mm(x, w, ws)
         q, qs, zp = ops.scaled_int8_quant(x.contiguous(), None, None, symmetric=True)
         if zp is not None:
             raise RuntimeError("Unexpected zero point for symmetric W8A8 input")
@@ -142,6 +171,8 @@ def enable_qwen4_decode_w8a8(module):
         ):
             scheme.kernel = Qwen4DecodeInt8Kernel(kernel.config, kernel.layer_param_names)
             count += 1
+    from .low_latency_quant_ba import enable_qwen4_quant_ba
+    enable_qwen4_quant_ba(module)
     init_logger("vllm.hcu_qwen4").info(
         "Enabled HCU Qwen4 W8A8 decode kernels on %d dense layers",
         count,
