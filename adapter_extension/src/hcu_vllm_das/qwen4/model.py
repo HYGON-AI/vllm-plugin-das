@@ -47,3 +47,15 @@ if current_platform.is_rocm():
 
     from .startup_reservation import install_startup_reservation
     install_startup_reservation(_amd_model.Qwen4ExpForCausalLM)
+
+    from .low_latency_greedy_rejection import enable as _enable_greedy_rejection
+    _enable_greedy_rejection()
+
+    from .low_latency_draft_counts import enable as _enable_draft_counts
+    _enable_draft_counts()
+
+    from .low_latency_input_prep import enable as _enable_input_prep_fusion
+    _enable_input_prep_fusion()
+
+    from .low_latency_step_metadata import enable as _enable_step_metadata_fusion
+    _enable_step_metadata_fusion()
