@@ -167,14 +167,21 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
         self._hy4_pd_role = None
+        self._flash_pd = False
         from ..hy4_standard.decode_graph import enabled as standard_decode_graph
         self._allows_graph_target = standard_decode_graph(vllm_config)
         if not hisparse and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
         ):
-            from ..hy4_standard.pd_policy import classify_standard_hy4_role
-            self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
+            if spec.target_model_config.hf_text_config.model_type == "hy_v4_flash":
+                from .pd_runtime import experimental_pd_enabled
+                if not experimental_pd_enabled(vllm_config):
+                    raise ValueError("Flash DFly PD requires explicit experimental admission")
+                self._flash_pd = True
+            else:
+                from ..hy4_standard.pd_policy import classify_standard_hy4_role
+                self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
         if (
             vllm_config.lora_config is not None
             or vllm_config.parallel_config.use_ubatching
@@ -206,7 +213,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if self._hy4_pd_role == "producer":
             from ..hy4_standard.pcp_draft import make_producer_draft_parallel
             config.parallel_config = make_producer_draft_parallel(vllm_config.parallel_config)
-        if self._hy4_pd_role is not None:
+        if self._hy4_pd_role is not None or self._flash_pd:
             # The connector belongs to the actual target runner. Dense draft
             # construction and metadata must never acquire a second PD owner.
             config.kv_transfer_config = None
@@ -273,7 +280,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             )
         context = (
             set_current_vllm_config(config)
-            if self._hy4_pd_role is not None else nullcontext()
+            if self._hy4_pd_role is not None or self._flash_pd else nullcontext()
         )
         with scope, context:
             draft = get_model(
@@ -344,7 +351,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     ) -> None:
         context = (
             set_current_vllm_config(self._draft_vllm_config)
-            if self._hy4_pd_role is not None else nullcontext()
+            if self._hy4_pd_role is not None or self._flash_pd else nullcontext()
         )
         with context:
             super().set_attn(

@@ -226,8 +226,13 @@ def validate_dfly_runtime(vllm_config) -> None:
     if getattr(vllm_config, "lora_config", None) is not None:
         raise ValueError("DFly does not admit LoRA")
     if getattr(vllm_config, "kv_transfer_config", None) is not None and not hisparse:
-        from ..hy4_standard.pd_runtime import runtime_role
-        runtime_role(vllm_config)
+        if target.hf_text_config.model_type == "hy_v4_flash":
+            from .pd_runtime import experimental_pd_enabled
+            if not experimental_pd_enabled(vllm_config):
+                raise ValueError("Flash DFly PD requires explicit experimental admission")
+        else:
+            from ..hy4_standard.pd_runtime import runtime_role
+            runtime_role(vllm_config)
     if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):
         raise ValueError("DFly requires BF16 or fp8_ds_mla KV cache")
     return None

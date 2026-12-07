@@ -224,6 +224,8 @@ def _admits_image_prefix_graph(cfg, *, breakable):
         else "HYV4FlashVLForConditionalGeneration"
     )
     spec = cfg.speculative_config
+    from .pd_runtime import experimental_pd_enabled
+
     return (
         model.architectures == [arch]
         and cfg.use_v2_model_runner
@@ -239,7 +241,7 @@ def _admits_image_prefix_graph(cfg, *, breakable):
             and not spec.enforce_eager
             and spec.kv_cache_dtype in (None, "fp8_ds_mla")
         ))
-        and cfg.kv_transfer_config is None
+        and (cfg.kv_transfer_config is None or experimental_pd_enabled(cfg))
         and cfg.attention_config.hisparse_config is None
         and cfg.cache_config.cache_dtype == "fp8_ds_mla"
         and cfg.cache_config.enable_prefix_caching is True

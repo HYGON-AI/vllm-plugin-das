@@ -58,7 +58,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash requires the V2 model runner")
     hisparse = _admits_hisparse_graph(vllm_config)
-    if ((vllm_config.kv_transfer_config is not None and not hisparse)
+    from .pd_runtime import experimental_pd_enabled
+
+    experimental_pd = experimental_pd_enabled(vllm_config)
+    if ((vllm_config.kv_transfer_config is not None and not hisparse and not experimental_pd)
             or vllm_config.lora_config is not None):
         raise ValueError("HYV4 Flash does not support KV transfer or LoRA")
     if vllm_config.attention_config.hisparse_config is not None and not hisparse:
