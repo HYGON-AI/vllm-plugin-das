@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -352,6 +353,66 @@ def test_abi_drift_fails_preflight_before_publication() -> None:
         )
     assert chunk.chunk_gated_delta_rule_fwd_h is orig_fwd_h
     assert gdn_prefill._installed is None
+
+
+@pytest.mark.parametrize("positional_only_count", [1, None], ids=["mixed", "all"])
+@pytest.mark.parametrize(
+    "provider,attribute,with_full_chunks",
+    [
+        ("aiter", "chunk_gated_delta_rule_fwd_vllm_hip_blockdim64", True),
+        ("aiter", "chunk_fwd_o_vllm_hip_blockdim64", True),
+        ("boltops", "chunk_gated_delta_rule_fwd_h", True),
+        ("boltops", "chunk_fwd_o", False),
+        ("boltops", "chunk_fwd_o", True),
+    ],
+)
+def test_positional_only_vendor_abi_fails_before_publication(
+    provider: str,
+    attribute: str,
+    with_full_chunks: bool,
+    positional_only_count: int | None,
+) -> None:
+    chunk, core_mods = _make_fake_core([])
+    originals = {
+        name: getattr(chunk, name) for name in gdn_prefill._PREFILL_OPS
+    }
+    qwen = core_mods[gdn_prefill._CHUNK_OP_MODULE]
+    original_resolver = qwen._resolve_gdn_prefill_backend
+    aiter_mod = _make_fake_aiter([])
+    boltops_mod = _make_fake_boltops([], with_full_chunks=with_full_chunks)
+    vendor = aiter_mod if provider == "aiter" else boltops_mod
+    signature = inspect.signature(getattr(vendor, attribute))
+    parameters = list(signature.parameters.values())
+    count = (
+        len(parameters) if positional_only_count is None else positional_only_count
+    )
+    signature = signature.replace(parameters=[
+        param.replace(kind=inspect.Parameter.POSITIONAL_ONLY)
+        if index < count else param
+        for index, param in enumerate(parameters)
+    ])
+    namespace = {}
+    exec(
+        f"def kernel{signature}:\n"
+        "    raise AssertionError('ABI preflight must not execute the kernel')\n",
+        namespace,
+    )
+    setattr(vendor, attribute, namespace["kernel"])
+
+    with pytest.raises(gdn_backend.GdnAbiError, match=f"target .*{attribute}"):
+        gdn_prefill.install(
+            importer=lambda name: core_mods[name],
+            aiter_importer=lambda _: aiter_mod,
+            boltops_importer=lambda _: boltops_mod,
+        )
+
+    assert all(
+        getattr(chunk, name) is original for name, original in originals.items()
+    )
+    assert qwen._resolve_gdn_prefill_backend is original_resolver
+    assert core_mods[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot == {}
+    assert gdn_prefill._installed is None
+    assert gdn_prefill._plan_state is None
 
 
 def test_foreign_owner_refused_and_health_detects_drift() -> None:

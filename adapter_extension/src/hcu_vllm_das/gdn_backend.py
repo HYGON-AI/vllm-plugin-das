@@ -80,7 +80,7 @@ def require_exact_signature(
     positional: tuple[str, ...],
     defaults: Mapping[str, object] | None = None,
 ) -> None:
-    """Validate parameter names, kinds, and defaults without invoking code."""
+    """Validate the audited positional-or-keyword ABI without invoking code."""
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as exc:
@@ -94,10 +94,9 @@ def require_exact_signature(
         )
     expected_defaults = dict(defaults or {})
     for param in params:
-        if param.kind not in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
+        # GDN wrappers mix positional and keyword calls, so matching names and
+        # defaults alone cannot make a positional-only provider compatible.
+        if param.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD:
             raise GdnAbiError(
                 f"target {target} parameter {param.name!r} has unsupported kind "
                 f"{param.kind}"
