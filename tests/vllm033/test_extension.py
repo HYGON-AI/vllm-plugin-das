@@ -730,6 +730,39 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     assert extension._activated
 
 
+def test_default_gated_policy_does_not_require_lightop_at_activation(monkeypatch):
+    from hcu_vllm_das import environment
+
+    for key in (
+        "VLLM_HCU_USE_CUSTOM_OPS",
+        "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+        "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert not environment.rms_norm_enabled()
+    assert environment.rms_norm_gated_enabled()
+    calls = []
+    base = successful_importer(calls)
+
+    def importer(name):
+        if name == "lightop.norm":
+            calls.append(name)
+            raise ModuleNotFoundError("No module named 'lightop'", name="lightop")
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+    extension.check_health()
+    extension.activate_extension(context())
+    assert extension._activated
+    assert "lightop.norm" not in calls
+
+    # A real request for the provider still performs the strict ABI admission.
+    with pytest.raises(extension.DasExtensionError, match="No module named 'lightop'"):
+        extension.get_lightop_norm()
+    assert calls.count("lightop.norm") == 1
+
+
 @pytest.mark.parametrize("requirement", ("extension", "capability"))
 @pytest.mark.parametrize("after_disabled_activation", (False, True))
 def test_required_rms_is_preflighted_even_when_switches_are_off(

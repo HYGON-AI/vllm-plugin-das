@@ -151,10 +151,11 @@ def activate_extension(context: ExtensionContext) -> None:
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
-            or rms_norm_gated_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
+        # Gated RMSNorm is enabled by default for eligible Qwen calls. Its
+        # runtime path loads and validates LightOp only when it is actually used.
         if provider_required:
             get_lightop_norm()
         if _activated:

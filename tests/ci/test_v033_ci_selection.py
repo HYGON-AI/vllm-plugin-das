@@ -119,6 +119,19 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_gdn_and_gated_rmsnorm_cpu_and_device_suites_are_selected(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        for name in ('gdn_prefill', 'gdn_decode', 'rms_norm_gated'):
+            cpu = f'tests/vllm033/test_{name}.py'
+            device = f'tests/vllm033/test_{name}_hcu.py'
+            with self.subTest(operator=name):
+                self.assertIn(cpu, test_files('portable'))
+                self.assertNotIn(device, test_files('portable'))
+                for tier in ('device', 'device-gfx938'):
+                    self.assertIn(device, test_files(tier))
+                    self.assertNotIn(cpu, test_files(tier))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import validate_result, test_files
