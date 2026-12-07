@@ -86,10 +86,15 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1
-            for name in ("pcp_size", "dp_size", "sp_size")
+            for name in ("pcp_size", "sp_size")
         )
+        # Preserve Core's supported DP all-gather/reduce-scatter dispatch.
+        if parallel.dp_size > 1:
+            unsupported |= not parallel.use_ag_rs_all2all_kernels
         unsupported |= bool(parallel.enable_eplb)
         if parallel.use_ep:
+            # Local AITER outputs require a reducing dispatcher even for DP1.
+            unsupported |= parallel.all2all_backend != "allgather_reducescatter"
             unsupported |= parallel.ep_size <= 1 or parallel.tp_size != 1
             unsupported |= moe.num_local_experts < moe.experts_per_token
         else:
@@ -113,8 +118,9 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         unsupported |= not moe.is_act_and_mul or moe.moe_backend != "aiter"
         if unsupported:
             raise ValueError(
-                "Packed SlimQuant requires SiLU with plain TP or DP1 rank-local "
-                "EP, without bias, activation overrides, LoRA, PCP, SP or EPLB"
+                "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
+                "using allgather_reducescatter for EP/DP, without bias, "
+                "activation overrides, LoRA, PCP, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
         self._provider = None
