@@ -29,6 +29,7 @@ _activated = False
 _provider_health = None
 _gdn_conv1d_module = None
 _gdn_prefill_module = None
+_gdn_decode_module = None
 
 
 class DasExtensionError(RuntimeError):
@@ -159,7 +160,7 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
-    for mod in (_gdn_conv1d_module, _gdn_prefill_module):
+    for mod in (_gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module):
         mod_health = getattr(mod, "check_health", None)
         if mod_health is not None:
             mod_health()
@@ -169,7 +170,7 @@ def check_health() -> None:
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
-    global _activated, _gdn_conv1d_module, _gdn_prefill_module
+    global _activated, _gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
@@ -235,6 +236,16 @@ def activate_extension(context: ExtensionContext) -> None:
                 f"cannot install the HCU GDN prefill provider: {error}"
             ) from error
         _gdn_prefill_module = gdn_prefill
+        try:
+            gdn_decode = _import_module("hcu_vllm_das.gdn_decode")
+            gdn_decode.install()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU GDN decode provider: {error}"
+            ) from error
+        _gdn_decode_module = gdn_decode
         _activated = True
 
 
