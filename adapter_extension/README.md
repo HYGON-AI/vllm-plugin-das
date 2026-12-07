@@ -9,6 +9,16 @@ activation dependencies are independent of the optional RMS provider.
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
+Qwen GDN H prefill uses the AITER provider by default on HCU gfx936 when a
+device is visible, AITER is at least 0.1.9 and its native wrapper has the
+supported ABI. The version floor limits automatic activation to the validated
+release family; it does not replace native symbol, ownership or device checks.
+Other environments retain Core. Set `HCU_VLLM_QWEN_GDN_PREFILL_HIP=0` to disable
+it, or `VLLM_HCU_USE_CUSTOM_OPS=0` for master rollback. Explicit `=1` retains
+strict provider preparation, including rejection of unsupported hardware/ABIs.
+Set the policy before startup and restart when changing it. See the
+[GDN scope and validation](../docs/validation/qwen38-gdn-prefill-v033.md).
+
 Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.

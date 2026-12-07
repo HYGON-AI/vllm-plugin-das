@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional AITER H recurrence inside Core's unchanged Qwen GDN pipeline."""
 
-from functools import wraps
+from functools import lru_cache, wraps
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
 import ctypes
 import hashlib
 import inspect
@@ -54,14 +55,59 @@ _getenv.restype = ctypes.c_char_p
 
 
 def enabled():
-    requested = _flag(SWITCH, default=False)
-    return requested and _flag("VLLM_HCU_USE_CUSTOM_OPS", default=True)
+    if not _flag("VLLM_HCU_USE_CUSTOM_OPS", default=True):
+        return False
+    if SWITCH in os.environ:
+        return _flag(SWITCH, default=False)
+    return _default_enabled()
+
+
+@lru_cache(maxsize=1)
+def _default_enabled():
+    """Admit the default only on the qualified device/provider combination."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm() or current_platform.device_name != "hcu":
+        return False
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if device.gcnArchName.split(":")[0] != "gfx936":
+        return False
+    return _default_provider_supported()
+
+
+def _default_provider_supported():
+    from packaging.version import Version
+
+    try:
+        if Version(version("aiter")) < Version("0.1.9"):
+            return False
+    except PackageNotFoundError:
+        return False
+    try:
+        vendor = import_module("aiter.ops.fla")
+    except ModuleNotFoundError as error:
+        if error.name in {"aiter", "aiter.ops", "aiter.ops.fla"}:
+            return False
+        raise
+    native = getattr(vendor, _NATIVE, None)
+    if not callable(native) or not callable(getattr(vendor, "_" + _NATIVE, None)):
+        return False
+    parameters = inspect.signature(native).parameters
+    return tuple(parameters) == _NATIVE_PARAMETERS and all(
+        p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        for p in parameters.values()
+    )
 
 
 def _after_fork():
     global _lock, _failure
     _lock = RLock()
     _failure |= _publishing or bool(_policy)
+    _default_enabled.cache_clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -166,6 +212,38 @@ def _admitted(k, w, u, g, gk, initial_state, chunk_size, save_new_value):
     )
 
 
+def _make_recurrence(original, native):
+    import torch
+
+    @wraps(original)
+    def recurrence(k, w, u, g=None, gk=None, initial_state=None,
+                   output_final_state=False, chunk_size=64, save_new_value=True,
+                   cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+                   use_exp2=False):
+        global _native_calls
+        check_health()
+        arguments = dict(k=k, w=w, u=u, g=g, gk=gk, initial_state=initial_state,
+                         output_final_state=output_final_state, chunk_size=chunk_size,
+                         save_new_value=save_new_value, cu_seqlens=cu_seqlens,
+                         chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
+                         use_exp2=use_exp2)
+        if (not _model_scope or not output_final_state
+                or not _admitted(k, w, u, g, gk, initial_state, chunk_size, save_new_value)):
+            return original(**arguments)
+        # Core supplies dense per-sequence state, including a valid row 0.
+        # No indexed-decode NULL-slot mapping or extra transpose belongs here.
+        if chunk_offsets is not None:
+            arguments["chunk_offsets"] = chunk_offsets.to(torch.int64).contiguous()
+        _native_calls += 1
+        try:
+            return native(**arguments, initial_state_indices=None,
+                          transpose_state_layout=True, kernel_cfg=None)
+        except BaseException as error:
+            _fatal(error)
+
+    return recurrence
+
+
 def _prepare():
     import torch
 
@@ -195,29 +273,7 @@ def _prepare():
     if not callable(getattr(native_module, _NATIVE, None)):
         raise RuntimeError("AITER native GDN H symbol is unavailable")
 
-    @wraps(original)
-    def recurrence(k, w, u, g=None, gk=None, initial_state=None,
-                   output_final_state=False, chunk_size=64, save_new_value=True,
-                   cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
-                   use_exp2=False):
-        global _native_calls
-        check_health()
-        arguments = dict(k=k, w=w, u=u, g=g, gk=gk, initial_state=initial_state,
-                         output_final_state=output_final_state, chunk_size=chunk_size,
-                         save_new_value=save_new_value, cu_seqlens=cu_seqlens,
-                         chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
-                         use_exp2=use_exp2)
-        if (not _model_scope or not output_final_state
-                or not _admitted(k, w, u, g, gk, initial_state, chunk_size, save_new_value)):
-            return original(**arguments)
-        # Core supplies dense per-sequence state, including a valid row 0.
-        # No indexed-decode NULL-slot mapping or extra transpose belongs here.
-        _native_calls += 1
-        try:
-            return native(**arguments, initial_state_indices=None,
-                          transpose_state_layout=True, kernel_cfg=None)
-        except BaseException as error:
-            _fatal(error)
+    recurrence = _make_recurrence(original, native)
 
     bindings = ((consumer, _H, recurrence), (canonical, _H, original),
                 (vendor, _NATIVE, native), (vendor, "_" + _NATIVE, dispatch),
@@ -231,7 +287,7 @@ def _prepare():
 
 
 def activate(context):
-    global _pid, _policy, _publishing, _bindings, _files, _identity, _registration, _tiling
+    global _publishing
     with _lock:
         if _failure:
             _fatal()
@@ -245,54 +301,62 @@ def activate(context):
             check_health()
             return
         _require_vllm_033_release_line(context.vllm_version)
-        from vllm import envs
-        from vllm.platforms import current_platform
-
-        policy = enabled()
-        registry = envs.environment_variables
-        if (registry.get(FACTOR) not in (None, compile_factor)
-                or (FACTOR not in registry and envs._is_envs_cache_enabled())):
-            raise RuntimeError("register Qwen GDN compile factor before environment caching")
-        files = {"provider": Path(__file__)}
-        prepared = None
-        tiling = None
-        if policy:
-            tiling = _getenv(b"AITER_FLA_FORCE_BV")
-            if tiling not in (None, b"0", b"auto"):
-                raise RuntimeError("Qwen GDN HIP requires the default AITER BV policy")
-            if not current_platform.is_rocm() or current_platform.device_name != "hcu":
-                raise RuntimeError("Qwen GDN HIP requires the HCU platform")
-            prepared = _prepare()
-            files = prepared[3]
-            from hcu_adapter.bridges.vllm_model_runner import register_model_runner_factory
-
-        digest = hashlib.sha256()
-        stamps = []
-        for name, path in sorted(files.items()):
-            stamp = _stamp(path)
-            with path.open("rb") as stream:
-                digest.update(name.encode())
-                digest.update(hashlib.file_digest(stream, "sha256").digest())
-            if _stamp(path) != stamp:
-                raise RuntimeError("GDN provider changed while preparing identity")
-            stamps.append((path, stamp))
         _publishing = True
         try:
-            _policy, _identity, _files = policy, digest.hexdigest(), tuple(stamps)
-            _tiling = tiling
-            if prepared is not None:
-                consumer, recurrence, _bindings, _ = prepared
-                setattr(consumer, _H, recurrence)
-                _registration = register_model_runner_factory(
-                    OWNER, matches=_matches, create=_create_runner,
-                )
-            registry[FACTOR] = compile_factor
-            _pid = os.getpid()
-            check_health()
-        except BaseException as error:
-            _fatal(error)
+            _activate_in_process()
         finally:
             _publishing = False
+
+
+def _activate_in_process():
+    global _pid, _policy, _bindings, _files, _identity, _registration, _tiling
+    from vllm import envs
+    from vllm.platforms import current_platform
+
+    policy = enabled()
+    registry = envs.environment_variables
+    if (registry.get(FACTOR) not in (None, compile_factor)
+            or (FACTOR not in registry and envs._is_envs_cache_enabled())):
+        raise RuntimeError("register Qwen GDN compile factor before environment caching")
+    files = {"provider": Path(__file__)}
+    prepared = None
+    tiling = None
+    if policy:
+        tiling = _getenv(b"AITER_FLA_FORCE_BV")
+        if tiling not in (None, b"0", b"auto"):
+            raise RuntimeError("Qwen GDN HIP requires the default AITER BV policy")
+        if not current_platform.is_rocm() or current_platform.device_name != "hcu":
+            raise RuntimeError("Qwen GDN HIP requires the HCU platform")
+        prepared = _prepare()
+        files = prepared[3]
+        from hcu_adapter.bridges.vllm_model_runner import register_model_runner_factory
+
+    digest = hashlib.sha256()
+    stamps = []
+    for name, path in sorted(files.items()):
+        stamp = _stamp(path)
+        with path.open("rb") as stream:
+            digest.update(name.encode())
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+        if _stamp(path) != stamp:
+            raise RuntimeError("GDN provider changed while preparing identity")
+        stamps.append((path, stamp))
+    if _failure:
+        _fatal()
+    try:
+        _policy, _identity, _files = policy, digest.hexdigest(), tuple(stamps)
+        _tiling = tiling
+        if prepared is not None:
+            consumer, recurrence, _bindings, _ = prepared
+            setattr(consumer, _H, recurrence)
+            _registration = register_model_runner_factory(
+                OWNER, matches=_matches, create=_create_runner,
+            )
+        registry[FACTOR] = compile_factor
+        _pid = os.getpid()
+        check_health()
+    except BaseException as error:
+        _fatal(error)
 
 
 def provider_state():

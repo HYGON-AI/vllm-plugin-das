@@ -24,6 +24,7 @@ def clean(monkeypatch):
 
     monkeypatch.delenv(provider.SWITCH, raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    provider._default_enabled.cache_clear()
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     envs.environment_variables.pop(provider.FACTOR, None)
     for name, value in {
@@ -76,12 +77,81 @@ def context():
     (None, None, False), ("1", None, True), ("true", "1", True),
     ("1", "0", False), ("off", "1", False),
 ])
-def test_opt_in_and_master_rollback(clean, monkeypatch, child, master, expected):
+def test_explicit_policy_and_master_rollback(clean, monkeypatch, child, master, expected):
+    monkeypatch.setattr(provider, "_default_enabled", lambda: False)
     if child is not None:
         monkeypatch.setenv(provider.SWITCH, child)
     if master is not None:
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     assert provider.enabled() is expected
+
+
+@pytest.mark.parametrize("child,master,expected", [
+    (None, None, True), (None, "0", False), ("0", None, False),
+    ("1", None, True), ("1", "0", False),
+])
+def test_default_admission_preserves_explicit_rollback(
+    clean, monkeypatch, child, master, expected,
+):
+    # Double only admission; no device is fabricated in this CPU protocol test.
+    monkeypatch.setattr(provider, "_default_enabled", lambda: True)
+    if child is not None:
+        monkeypatch.setenv(provider.SWITCH, child)
+    if master is not None:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    assert provider.enabled() is expected
+
+
+def test_qualified_default_publishes_without_an_environment_override(prepared, monkeypatch):
+    monkeypatch.delenv(provider.SWITCH)
+    monkeypatch.setattr(provider, "_default_enabled", lambda: True)
+    provider.activate(context())
+    assert provider.provider_state()["enabled"]
+    prepared[4].require_model_runner_factory(provider._registration)
+
+
+def test_default_on_non_hcu_does_not_import_a_native_provider(clean, monkeypatch):
+    from vllm import platforms
+
+    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(
+        is_rocm=lambda: False, device_name="cpu",
+    ))
+
+    def forbidden(*args):
+        raise AssertionError("unsupported host must not load native code")
+
+    monkeypatch.setattr(provider, "import_module", forbidden)
+    assert not provider.enabled()
+
+
+def test_default_without_visible_devices_does_not_prepare_native_code(clean, monkeypatch):
+    import torch
+    from vllm import platforms
+
+    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(
+        is_rocm=lambda: True, device_name="hcu",
+    ))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provider, "import_module", lambda *args: pytest.fail(
+        "GPU-hidden admission must not load native code",
+    ))
+    assert not provider.enabled()
+
+
+def test_unqualified_older_aiter_is_not_enabled_by_default(clean, monkeypatch):
+    monkeypatch.setattr(provider, "version", lambda name: "0.1.8+vendor")
+    monkeypatch.setattr(provider, "import_module", lambda *args: pytest.fail(
+        "older default provider must not load native code",
+    ))
+    assert not provider._default_provider_supported()
+
+
+def test_missing_aiter_is_not_enabled_by_default(clean, monkeypatch):
+    def missing(name):
+        raise provider.PackageNotFoundError(name)
+
+    monkeypatch.setattr(provider, "version", missing)
+    assert not provider._default_provider_supported()
 
 
 def test_default_activation_does_not_prepare_a_native_provider(clean, monkeypatch):
@@ -115,6 +185,99 @@ def test_enabled_publication_keeps_the_canonical_leaf_and_has_a_runner_guard(pre
     assert leaf.chunk_gated_delta_rule_fwd_h is canonical
     registry.require_model_runner_factory(provider._registration)
     assert provider.extension_spec().check_health is provider.check_health
+
+
+@pytest.mark.parametrize("dtype", [None, "int32", "int64"])
+def test_native_recurrence_receives_dense_int64_offsets(prepared, monkeypatch, dtype):
+    import torch
+
+    provider.activate(context())
+    monkeypatch.setattr(provider, "_model_scope", True)
+    monkeypatch.setattr(provider, "_admitted", lambda *args: True)
+    received = []
+    result = object()
+
+    def native(**kwargs):
+        received.append(kwargs["chunk_offsets"])
+        return result
+
+    def unused_core(**kwargs):
+        pytest.fail("admitted metadata must reach the native provider")
+
+    recurrence = provider._make_recurrence(unused_core, native)
+    offsets = None if dtype is None else torch.tensor(
+        [0, 99, 1, 99, 3, 99], dtype=getattr(torch, dtype),
+    )[::2]
+    value = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
+    assert recurrence(value, value, value, output_final_state=True,
+                      chunk_offsets=offsets) is result
+    actual = received[0]
+    if offsets is None:
+        assert actual is None
+    else:
+        assert actual.dtype == torch.int64 and actual.is_contiguous()
+        assert actual.device == offsets.device
+        assert actual.tolist() == [0, 1, 3]
+
+
+def test_reentry_during_native_preparation_is_fatal_before_publication(prepared, monkeypatch):
+    chunk, _, canonical, _, _, _ = prepared
+    original = provider._prepare
+    calls = []
+
+    def prepare():
+        calls.append(True)
+        if len(calls) == 1:
+            with pytest.raises(ExtensionCommitError):
+                provider.activate(context())
+        return original()
+
+    monkeypatch.setattr(provider, "_prepare", prepare)
+    with pytest.raises(ExtensionCommitError):
+        provider.activate(context())
+    assert len(calls) == 1
+    assert chunk.chunk_gated_delta_rule_fwd_h is canonical
+    assert provider._registration is None
+    assert provider._failure and not provider._publishing
+
+
+def test_fork_during_native_preparation_cannot_activate_a_partial_provider(prepared, monkeypatch):
+    original = provider._prepare
+    parent = os.getpid()
+    read_fd, write_fd = os.pipe()
+
+    def prepare():
+        if os.getpid() != parent:
+            os.write(write_fd, b"entered-native-preparation")
+            return original()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            try:
+                provider.activate(context())
+            except ExtensionCommitError:
+                os.write(write_fd, b"refused")
+            finally:
+                os._exit(0)
+        ready = []
+        try:
+            ready, _, _ = select.select([read_fd], [], [], 10)
+            assert ready, "child activation hung during native preparation"
+            assert os.read(read_fd, 64) == b"refused"
+        finally:
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        return original()
+
+    monkeypatch.setattr(provider, "_prepare", prepare)
+    try:
+        provider.activate(context())
+        assert provider.provider_state()["enabled"]
+        assert not provider._failure and not provider._publishing
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_context_version_cannot_change_after_publication(prepared):
