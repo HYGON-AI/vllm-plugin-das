@@ -36,8 +36,8 @@ def check_health():
 
 def activate(context):
     global _active, _compose
-    if Version(context.vllm_version).release[:2] != (0, 35):
-        raise RuntimeError("Qwen4 plugin requires the vLLM 0.35 release line")
+    if Version(context.vllm_version).release[:2] not in ((0, 33), (0, 35)):
+        raise RuntimeError("Qwen4 plugin requires the vLLM 0.33 or 0.35 release line")
     with _lock:
         if _active:
             check_health()

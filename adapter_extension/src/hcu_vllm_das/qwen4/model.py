@@ -28,6 +28,15 @@ from vllm.models.qwen4_exp import (  # noqa: E402, F401
     Qwen4ExpMTP,
 )
 
+# Keep 0.33 engine/cache ownership while publishing FP8 QSA from the plugin.
+import vllm as _vllm
+from packaging.version import Version as _Version
+if current_platform.is_rocm() and _Version(_vllm.__version__).release[:2] == (0, 33):
+    from .compat033_qsa import install as _install_compat033_qsa
+    _install_compat033_qsa()
+    from .compat033_weights import install as _install_compat033_weights
+    _install_compat033_weights()
+
 # Install the plugin-owned HCU decode hook before either model is constructed.
 if current_platform.is_rocm():
     from vllm.models.qwen4_exp.amd import model as _amd_model, mtp as _amd_mtp

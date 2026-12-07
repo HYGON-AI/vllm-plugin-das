@@ -5,8 +5,21 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import parse_chat_messages, parse_chat_messages_async
 from vllm.utils.async_utils import make_async
 
-from vllm.renderers.base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
-from vllm.renderers.hf import BaseHfRenderer
+from vllm.renderers import base as _renderer_base
+
+# vLLM 0.33 predates the shared renderer constant. Keep the same native
+# chat-encoder keyword ownership when running on either supported release.
+SERVER_OWNED_CHAT_TEMPLATE_KWARGS = getattr(
+    _renderer_base, "SERVER_OWNED_CHAT_TEMPLATE_KWARGS",
+    frozenset({"tokenize", "padding", "max_length", "tokenizer_kwargs"}),
+)
+from vllm.renderers import hf as _hf_renderer
+
+# These HF-compatible tokenization methods still live on BaseRenderer in
+# vLLM 0.33, before their extraction into BaseHfRenderer.
+BaseHfRenderer = getattr(
+    _hf_renderer, "BaseHfRenderer", _renderer_base.BaseRenderer,
+)
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
 
 
