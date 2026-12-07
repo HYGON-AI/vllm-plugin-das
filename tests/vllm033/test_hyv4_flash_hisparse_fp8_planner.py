@@ -125,8 +125,9 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             name: customize_attention_spec(layer.get_attn_backend(), layer.get_kv_cache_spec(config))
             for name, layer in layers.items()
         }
-        # Keep the unpacked placement as a reference. HiSparse is selected by
-        # the public connector/config now, so the retired env flag is not a gate.
+        # Keep the unpacked placement as a reference for the memory boundary.
+        # HiSparse is selected by the public connector/config; the retired
+        # environment flag is not a gate.
         with patch.object(planner, "_can_pack_graph_indexpool", return_value=False):
             worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
         # Exercise the external connector's builder and Core's cross-worker planner.

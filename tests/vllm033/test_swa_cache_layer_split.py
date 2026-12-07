@@ -297,7 +297,8 @@ def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4, planned_fr
     runner = DecoderReplayLayers(128, trimmed,
         lambda hidden: obj.forward_kv(torch.arange(len(hidden)), hidden), {name}, name)
     runner.replay_batch = ReplayBatch(torch.tensor([2, 3]), inner)
-    pages = (PrefillPages({name: torch.tensor([1])}, {}, complete_prompts=True, replay_layers=runner)
+    pages = (PrefillPages({name: torch.tensor([1])}, {}, complete_prompts=True,
+                          replay_layers=runner, swa_history_by_prefix={name: None})
              if planned_fresh else None)
     with patch.object(runtime, '_state', (2, (2, 8, 14, 20), rank)), \
          patch.object(common, 'get_pcp_group', return_value=NS(all_gather=gather)), \
