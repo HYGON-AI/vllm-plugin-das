@@ -53,10 +53,10 @@ def enable_qwen4_quant_ba(module):
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention,_encode_layer_name
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
     from .low_latency_w8a8 import Qwen4DecodeInt8Kernel
     ctx=get_current_vllm_config_or_none()
-    if envs.VLLM_BATCH_INVARIANT or ctx is None or not isinstance(ctx.quant_config,SlimQuantW8A8Config):return
+    if envs.VLLM_BATCH_INVARIANT or ctx is None or not isinstance(ctx.quant_config,SlimQuantConfig):return
     p=ctx.parallel_config
     if p.tensor_parallel_size!=1 or p.pipeline_parallel_size!=1 or p.data_parallel_size!=1 or p.enable_expert_parallel:return
     if 'Qwen4ExpForConditionalGeneration' not in (getattr(ctx.model_config.hf_config,'architectures',None) or []):return

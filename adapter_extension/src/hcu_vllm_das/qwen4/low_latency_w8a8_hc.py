@@ -101,7 +101,7 @@ def enable_qwen4_hc_fusion(module):
     from types import MethodType
     from vllm import envs
     from vllm.config import get_current_vllm_config_or_none
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
     from vllm.model_executor.layers.linear import (
         MergedColumnParallelLinear, ReplicatedLinear, UnquantizedLinearMethod,
     )
@@ -110,7 +110,7 @@ def enable_qwen4_hc_fusion(module):
     if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_HC_FUSION", "0") != "1":
         return
     context = get_current_vllm_config_or_none()
-    if not isinstance(getattr(context, "quant_config", None), SlimQuantW8A8Config):
+    if not isinstance(getattr(context, "quant_config", None), SlimQuantConfig):
         return
     if "Qwen4ExpForConditionalGeneration" not in (getattr(context.model_config.hf_config, "architectures", None) or []):
         return

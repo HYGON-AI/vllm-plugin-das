@@ -20,7 +20,7 @@ def metadata_mappings(layer, mapping):
 def install():
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
@@ -34,10 +34,10 @@ def install():
         ctx = get_current_vllm_config_or_none()
         if (
             ctx is not None
-            and isinstance(ctx.quant_config, (SlimQuantW8A8Config, CompressedTensorsConfig))
-            and "Qwen4ExpForConditionalGeneration" in (
+            and isinstance(ctx.quant_config, (SlimQuantConfig, CompressedTensorsConfig))
+            and bool({"Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"}.intersection(
                 getattr(ctx.model_config.hf_config, "architectures", None) or []
-            )
+            ))
         ):
             return metadata_mappings(self, result)
         return result

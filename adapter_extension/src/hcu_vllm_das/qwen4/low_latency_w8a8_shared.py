@@ -88,10 +88,10 @@ def enable_qwen4_shared_fusion(module):
     from vllm.model_executor.models.qwen3_next import Qwen3NextMLP
     from vllm.model_executor.layers.activation import SiluAndMul
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
     context=get_current_vllm_config_or_none()
     if os.getenv('HCU_QWEN4_SHARED_ACT_QUANT','0')!='1' or envs.VLLM_BATCH_INVARIANT:return
-    if context is None or not isinstance(context.quant_config,SlimQuantW8A8Config) or context.lora_config is not None:return
+    if context is None or not isinstance(context.quant_config,SlimQuantConfig) or context.lora_config is not None:return
     if 'Qwen4ExpForConditionalGeneration' not in (getattr(context.model_config.hf_config,'architectures',None) or []):return
     if torch.cuda.get_device_properties(0).gcnArchName.split(':',1)[0]!='gfx938':return
     parallel=context.parallel_config

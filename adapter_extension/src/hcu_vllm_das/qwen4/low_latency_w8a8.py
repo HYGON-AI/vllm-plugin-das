@@ -152,11 +152,11 @@ def enable_qwen4_decode_w8a8(module):
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
         CompressedTensorsW8A8Int8,
     )
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
 
     # Do not change another model's or another quantization scheme's policy.
     context = get_current_vllm_config_or_none()
-    if not isinstance(getattr(context, "quant_config", None), SlimQuantW8A8Config):
+    if not isinstance(getattr(context, "quant_config", None), SlimQuantConfig):
         return
     count = 0
     for name, layer in module.named_modules():

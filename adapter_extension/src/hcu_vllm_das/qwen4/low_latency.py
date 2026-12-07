@@ -221,6 +221,8 @@ def enable_qwen4_decode_lm_head(module, dtype):
     enable_qwen4_tiny_router()
     from .low_latency_moe_dual_quant import enable_qwen4_moe_dual_quant
     enable_qwen4_moe_dual_quant(module)
+    from .low_latency_w4a8 import enable as enable_qwen4_w4a8
+    enable_qwen4_w4a8(module)
     logger = init_logger("vllm.hcu_qwen4")
     if os.getenv("HCU_QWEN4_SKINNY_GDN", "0") == "1":
         count = 0

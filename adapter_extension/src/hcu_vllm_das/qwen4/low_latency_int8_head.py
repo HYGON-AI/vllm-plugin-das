@@ -16,6 +16,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .low_latency_int8_head_candidate import project, quantize_weight
 
 
+_w4a8_m1_profile = False
+
+
 def _decode_int8_head(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -32,6 +35,8 @@ def _decode_int8_head(
         and bias is None
     ):
         if x.shape[0] == 1:
+            if _w4a8_m1_profile and quantized_weight.shape[1] == 248320:
+                return project(x, quantized_weight, weight_scale, kind="packed", bn=8, warps=1)
             return project(x, quantized_weight, weight_scale, kind="packed", bn=4, warps=2)
         return project(x, quantized_weight, weight_scale, bn=64, bk=256, warps=4, stages=2)
     from .low_latency import decode_lm_head
@@ -89,11 +94,11 @@ def enable_int8_head(module):
         return False
     from vllm.config import get_current_vllm_config_or_none
     from vllm.logger import init_logger
-    from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from hcu_vllm_das.slimquant import SlimQuantConfig
     from .low_latency import DecodeLMHeadMethod, DecodeLinearLMHeadMethod
 
     config = get_current_vllm_config_or_none()
-    if not isinstance(getattr(config, "quant_config", None), SlimQuantW8A8Config):
+    if not isinstance(getattr(config, "quant_config", None), SlimQuantConfig):
         return False
     parallel = config.parallel_config
     if any(
