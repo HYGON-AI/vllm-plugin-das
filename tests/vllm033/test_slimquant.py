@@ -642,7 +642,8 @@ def test_packed_aiter_ep_loads_global_shards_into_local_slots(monkeypatch):
     from hcu_vllm_das import slimquant_packed_aiter as packed
 
     parallel = NS(pcp_size=1, dp_size=1, ep_size=2, tp_size=1, sp_size=1,
-                  use_ep=True, enable_eplb=False)
+                  use_ep=True, enable_eplb=False,
+                  all2all_backend="allgather_reducescatter")
     moe = NS(moe_parallel_config=parallel, num_local_experts=2, num_experts=4,
              experts_per_token=2, activation="silu", is_act_and_mul=True,
              moe_backend="aiter")
