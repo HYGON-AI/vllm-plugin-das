@@ -230,10 +230,49 @@ def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> 
     assert environment.gdn_decode_backend() == "triton"
     assert gdn_decode.install(importer=lambda _: (_ for _ in ()).throw(AssertionError())) is False
 
+    # Explicit VLLM_HCU_GDN_DECODE_BACKEND=triton leaves Triton decode leaves
+    # untouched, but clears Core's ROCm AITER single-token bypass flag if set.
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "triton")
     assert environment.gdn_decode_backend() == "triton"
-    assert gdn_decode.install(importer=lambda _: (_ for _ in ()).throw(AssertionError())) is False
+    qwen, core_mods = _make_fake_core([])
+    orig_sig = qwen.fused_sigmoid_gating_delta_rule_update
+    orig_rec = qwen.fused_recurrent_gated_delta_rule_packed_decode
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    assert gdn_decode.install(importer=lambda name: core_mods[name]) is True
+    assert qwen.GDN_AITER_TRITON_AVAILABLE is False
+    assert qwen.fused_sigmoid_gating_delta_rule_update is orig_sig
+    assert qwen.fused_recurrent_gated_delta_rule_packed_decode is orig_rec
+    assert gdn_decode.check_owned()
+    gdn_decode.check_health()
+
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    assert not gdn_decode.check_owned()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_decode.check_health()
+
+
+@pytest.mark.parametrize("backend", ["hcu-aiter", "hcu-boltops"])
+def test_install_disables_core_rocm_aiter_single_token_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", backend)
+    qwen, core_mods = _make_fake_core([])
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    assert gdn_decode.install(
+        importer=lambda name: core_mods[name],
+        aiter_importer=lambda _: _make_fake_aiter([]),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    assert qwen.GDN_AITER_TRITON_AVAILABLE is False
+    assert gdn_decode.check_owned()
+    gdn_decode.check_health()
+
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    assert not gdn_decode.check_owned()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_decode.check_health()
 
 
 def test_abi_drift_foreign_owner_and_health_drift() -> None:

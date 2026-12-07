@@ -83,6 +83,11 @@ def gdn_prefill_backend() -> str:
     )
 
 
+def gdn_master_enabled() -> bool:
+    """Return whether the process-wide custom-ops master gate allows GDN routing."""
+    return _flag(_MASTER_SWITCH, default=True)
+
+
 def gdn_decode_backend() -> str:
     """Return the HCU GDN decode backend under the master gate.
 
@@ -193,7 +198,7 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "rms_norm_gated_enabled", "gdn_prefill_backend", "gdn_decode_backend", "gdn_prefill_compile_identity", "gdn_decode_compile_identity", "fp8_fusions_enabled", "register_compile_factors"]
+           "rms_norm_enabled", "rms_norm_gated_enabled", "gdn_master_enabled", "gdn_prefill_backend", "gdn_decode_backend", "gdn_prefill_compile_identity", "gdn_decode_compile_identity", "fp8_fusions_enabled", "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:

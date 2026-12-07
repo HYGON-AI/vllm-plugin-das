@@ -123,6 +123,12 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
         ),
         gdn_prefill._CHUNK_OP_MODULE: SimpleNamespace(
             ChunkGatedDeltaRule=FakeChunkGatedDeltaRule,
+            _resolve_gdn_prefill_backend=lambda cfg: (
+                str((getattr(cfg, "additional_config", None) or {}).get("gdn_prefill_backend", "auto")).strip().lower(),
+                "triton"
+                if str((getattr(cfg, "additional_config", None) or {}).get("gdn_prefill_backend", "auto")).strip().lower() == "triton"
+                else "aiter_flydsl",
+            ),
         ),
         gdn_prefill._CUSTOM_OP_MODULE: SimpleNamespace(
             op_registry_oot=op_registry_oot,
@@ -427,9 +433,68 @@ def test_compile_factor_tracks_gdn_prefill_backend(
     id_aiter_v2 = getter()
     assert id_aiter_v2 != id_aiter_and_boltops
 
-    # 5) Explicit master OFF produces the Triton compile identity.
+    # 5) BoltOPs chunk_fwd_o with newer full_chunks=None ABI is wrapped via
+    # functools.partial; changing the underlying callable MUST change identity.
+    def alt_boltops_partial():
+        ns = _make_fake_boltops([], with_full_chunks=True)
+        def chunk_o_v2(
+            q, k, v, h, g=None, g_gamma=None, scale=None, cu_seqlens=None,
+            chunk_size=64, chunk_indices=None, use_exp2=False,
+            transpose_state_layout=False, kernel_cfg=None, full_chunks=None,
+        ):
+            return ("boltops_chunk_o_v2", full_chunks)
+        ns.chunk_fwd_o = chunk_o_v2
+        return ns
+
+    monkeypatch.setattr(gdn_prefill, "_installed", None)
+    monkeypatch.setattr(gdn_prefill, "_plan_state", None)
+    _, core5 = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=lambda name: core5[name],
+        aiter_importer=missing,
+        boltops_importer=lambda _: alt_boltops_partial(),
+    )
+    id_boltops_partial_v2 = getter()
+    assert id_boltops_partial_v2 != id_boltops_fallback
+    assert "chunk_fwd_o=hcu-boltops:" in id_boltops_partial_v2
+
+    # 6) Explicit master OFF produces the Triton compile identity.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert getter() == id_triton_fallback
+
+
+def test_upstream_prefill_resolver_pinned_to_fla_for_hcu_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict]] = []
+    _, core_mods = _make_fake_core(calls)
+    qwen_mod = core_mods[gdn_prefill._CHUNK_OP_MODULE]
+
+    # Before install, simulated Core resolver selects 'aiter_flydsl' for auto.
+    auto_cfg = SimpleNamespace(additional_config={"gdn_prefill_backend": "auto"})
+    assert qwen_mod._resolve_gdn_prefill_backend(auto_cfg) == ("auto", "aiter_flydsl")
+
+    assert gdn_prefill.install(
+        importer=lambda name: core_mods[name],
+        aiter_importer=lambda _: _make_fake_aiter(calls),
+        boltops_importer=lambda _: _make_fake_boltops(calls),
+    )
+    # With HCU backend active (default hcu-aiter or hcu-boltops), upstream
+    # resolver MUST pin Core's frontend to FLA ('triton').
+    assert qwen_mod._resolve_gdn_prefill_backend(auto_cfg) == ("auto", "triton")
+    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "hcu-boltops")
+    assert qwen_mod._resolve_gdn_prefill_backend(auto_cfg) == ("auto", "triton")
+
+    # Explicit model config triton delegates cleanly and captures Triton choice.
+    triton_cfg = SimpleNamespace(additional_config={"gdn_prefill_backend": "triton"})
+    assert qwen_mod._resolve_gdn_prefill_backend(triton_cfg) == ("triton", "triton")
+    assert gdn_backend.requested_backend("prefill") == "triton"
+
+    # Ownership drift on _resolve_gdn_prefill_backend is detected by check_health.
+    qwen_mod._resolve_gdn_prefill_backend = lambda cfg: ("auto", "aiter_flydsl")
+    assert not gdn_prefill.check_owned()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_prefill.check_health()
 
 
 def test_explicit_triton_prefill_config_survives_cleared_vllm_config_context(

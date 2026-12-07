@@ -495,10 +495,19 @@ def provider_source_fingerprint(provider: str, kernel: Callable | None) -> str:
     """Return a deterministic cross-process fingerprint for a resolved kernel."""
     if provider == TRITON or kernel is None:
         return TRITON
+    bound_args: list[str] = []
+    bound_kwargs: dict[str, str] = {}
+    target: object = kernel
+    while isinstance(target, partial):
+        bound_args = [repr(arg) for arg in target.args] + bound_args
+        if target.keywords:
+            for key, value in target.keywords.items():
+                bound_kwargs.setdefault(str(key), repr(value))
+        target = target.func
     try:
-        unwrapped = inspect.unwrap(kernel)
+        unwrapped = inspect.unwrap(target)
     except Exception:
-        unwrapped = kernel
+        unwrapped = target
     mod_name = getattr(unwrapped, "__module__", "") or ""
     qualname = (
         getattr(unwrapped, "__qualname__", None)
@@ -536,6 +545,8 @@ def provider_source_fingerprint(provider: str, kernel: Callable | None) -> str:
         "qualname": qualname,
         "file_hash": file_hash,
         "code_hash": code_hash,
+        "bound_args": bound_args,
+        "bound_kwargs": bound_kwargs,
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

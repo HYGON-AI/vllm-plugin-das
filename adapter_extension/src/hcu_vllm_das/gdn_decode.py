@@ -25,7 +25,7 @@ from types import ModuleType
 
 import torch
 
-from .environment import gdn_decode_backend
+from .environment import gdn_decode_backend, gdn_master_enabled
 from .gdn_backend import (
     AITER,
     BOLTOPS,
@@ -363,14 +363,26 @@ def install(
         if _installed is not None:
             check_health()
             return True
-        if gdn_decode_backend() == TRITON:
+        if not gdn_master_enabled():
             return False
 
+        backend = gdn_decode_backend()
         _installing = True
         try:
+            qwen = importer(_TARGET_MODULE)
+            if backend == TRITON:
+                # Explicit VLLM_HCU_GDN_DECODE_BACKEND=triton keeps Core's
+                # official Triton decode leaves untouched, but still disables
+                # Core's ROCm AITER single-token fast path (GDN_AITER_TRITON_AVAILABLE)
+                # so VLLM_ROCM_USE_AITER=1 cannot bypass the explicit Triton choice.
+                if getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
+                    setattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
+                    _installed = (qwen, {}, {})
+                    return True
+                return False
+
             vendor_aiter = importer if aiter_importer is None else aiter_importer
             vendor_boltops = importer if boltops_importer is None else boltops_importer
-            qwen = importer(_TARGET_MODULE)
             originals = _validate_core_targets(qwen, importer)
             preflight_vendor_abis(
                 _DECODE_OPS,
@@ -390,6 +402,10 @@ def install(
                 "decode", _DECODE_OPS, resolvers_by_op
             )
             try:
+                # Disable Core's ROCm AITER single-token fast path so single-token
+                # decode routes through our HCU decode wrappers and slot-0 guard.
+                if hasattr(qwen, "GDN_AITER_TRITON_AVAILABLE"):
+                    setattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
                 for name, wrapper in wrappers.items():
                     setattr(qwen, name, wrapper)
             except BaseException as exc:
@@ -410,6 +426,8 @@ def check_owned() -> bool:
     if _installed is None:
         return False
     qwen, _, wrappers = _installed
+    if getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
+        return False
     return all(
         getattr(qwen, name, None) is wrapper
         for name, wrapper in wrappers.items()
