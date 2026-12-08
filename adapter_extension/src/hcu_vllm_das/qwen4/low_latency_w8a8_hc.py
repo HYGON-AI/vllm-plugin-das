@@ -17,6 +17,9 @@ from vllm.models.qwen4_exp.amd.ops.hc import (
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
+_w4a8_down_2warps = False
+
+
 @triton.jit
 def _hc_down_gemv_silu(X, W, Y, SX: tl.constexpr):
     n = tl.program_id(0)
@@ -64,7 +67,10 @@ def hc_projection_mix(
         lowrank = down[:, :256]
     elif (m == 4 or (m == 3 and os.getenv("HCU_QWEN4_HC_M3_MFMA", "0") == "1")) and os.getenv("HCU_QWEN4_HC_TILE_BUNDLE", "0") == "1":
         from .low_latency_hc_down_mfma_candidate import project
-        down = project(x, w_down, bn=32, bk=128, split=16, warps=4, stages=2)
+        down = project(
+            x, w_down, bn=32, bk=128, split=16,
+            warps=2 if m == 3 and _w4a8_down_2warps else 4, stages=2,
+        )
         lowrank = down[:, :256]
     else:
         down = rocm_unquantized_gemm_impl(x, w_down)

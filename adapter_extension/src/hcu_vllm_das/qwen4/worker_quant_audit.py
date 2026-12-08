@@ -183,6 +183,9 @@ class QuantizationAuditWorker:
         }
         return {
             "draft_decode": draft_decode,
+            "hc_down_m3_warps": 2 if getattr(
+                sys.modules.get("hcu_vllm_das.qwen4.low_latency_w8a8_hc"),
+                "_w4a8_down_2warps", False) else 4,
             "speculative_method": config.speculative_config.method,
             "periodic_runtime_modules_loaded": sorted(name for name in sys.modules if name.startswith("hcu_vllm_das.qwen4.periodic_")),
             "async_scheduling": config.scheduler_config.async_scheduling,

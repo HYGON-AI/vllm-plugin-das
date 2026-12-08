@@ -150,6 +150,10 @@ def enable(module):
     # head after the W4A8 model/TP/architecture admission above.
     from . import low_latency_int8_head
     low_latency_int8_head._w4a8_m1_profile = True
+    from . import low_latency_w8a8_hc
+    low_latency_w8a8_hc._w4a8_down_2warps = (
+        os.getenv("HCU_QWEN4_W4A8_HC_DOWN_2WARPS", "0") == "1"
+    )
     count = 0
     for name, block in module.named_modules():
         if type(block) is not Qwen4ExpSparseMoeBlock or hasattr(block, "_hcu_original_w4a8_forward"):

@@ -117,3 +117,70 @@ Runbook, isolated environment, launchers and experimental evidence:
 benchmark files, two HumanEval directories, worker audits, source manifests
 and trace retain the validation evidence. Experimental candidates remain
 outside the repository.
+
+
+## HC M3 MFMA follow-up, 2026-12-08
+
+Latest verified service: `/pod/workspace/qwen4/logs/w4a8-bs1/20261208-102013` on GPU3 / port 8001.
+
+The strictly admitted W4A8 TP1/gfx938 profile can use two warps for M3 HC
+down MFMA with `HCU_QWEN4_W4A8_HC_DOWN_2WARPS=1`. The flag defaults to off
+and permits identical-source A/B and rollback. BN32, BK128, split16,
+stages2, BF16 rounding, SiLU boundaries and stream sum order are retained.
+W8A8 and M4 MFMA retain four warps. The runtime audit reports the selected
+M3 warp count. All three source changes are confined to this plugin.
+
+Actual target W4 checkpoint HC weights pass 144 dynamic bitexact states
+across three target/MTP mixers, M3/M4 and strides 8192/8224, including NaN
+padding. The 830472192-byte down+up weight bank measures 16.097476 ->
+15.098315 us (6.21% lower component time). The three HC weight sets match
+the earlier local W8 fixtures by SHA. The retained split and numerical
+boundaries distinguish this tuning from the rejected HC GEMV experiment.
+
+A calibrated graph read reaches 2.079 TB/s effective payload bandwidth;
+this is a measured kernel reference, not theoretical peak or serving HBM
+utilization. Idle mem_busy_percent=100 is unsuitable for that purpose.
+Calibrated hipprof TCC read counters show about 4.508 MB per cold HC down
+dispatch for both profiles, supporting a scheduling benefit without lower
+weight traffic. rocprofv2 counters failed calibration and are discarded.
+
+The fresh independent 24-iteration trace has the same 22968 kernels and
+1968 HC down calls. Mean HC down time changes from
+7.771678 to 7.018507 us
+(-9.69%). Total profiler kernel time changes from
+242854.572 to 242190.869 us.
+These samples verify execution and component timing; profiler sums are
+not serving TPOT, and changes in other kernels are not attributed to HC.
+
+| Measurement | Decode TPS | Mean TPOT, ms | MTP acceptance length | Full HumanEval |
+| --- | ---: | ---: | ---: | ---: |
+| HC two-warps | 270.875263 | 3.691736154 | 2.631055 | 154/164 (93.90%) |
+| Same-configuration repeat | 272.766862 | 3.666134485 | 2.641558 | 154/164 (93.90%) |
+
+Both official benchmarks use the unchanged n40 8192/1024 protocol above.
+The two equal-size runs pool to 271.817771 TPS from their mean TPOT;
+TPS remains 1000 / official mean_tpot_ms. Approximate iteration times
+(mean TPOT multiplied by the official measured-request acceptance length)
+are 9.713160 / 9.684307 ms.
+Metrics deltas also include warmups and are recorded separately.
+
+Both complete164 evaluations have zero truncations and byte-identical
+completion files versus the previous accepted baseline. All prior slower
+benchmarks remain recorded above. The previous five-run pooled reference
+is 268.550883 TPS; small serving differences remain
+within historical run/acceptance variation. The evidence supports the HC
+component tuning, not a large or statistically isolated whole-model gain.
+
+Container vLLM 0.33.0, native learned MTP2, full vocabulary 248320, main
+FP8 E4M3 KV, FP8 indexer KV, GPU PLE and decode graph settings remain the
+same. All 2993 installed vLLM Python files, the private native library and
+the HumanEval runner match their recorded SHA manifests. The original
+plugin checkout and its concurrent QSA edits are untouched.
+
+Evidence: `/pod/workspace/qwen4/experiments/w4a8-bs1-20261207/trace-bandwidth-20261208/hc-serving-analysis.json`,
+`hc-trace-comparison.json`, `hc-w4-weight-qualification.json`, calibrated
+counter files, and this run's source manifests, runtime audits, benchmark
+JSONs, full HumanEval responses and trace. Reproduce with
+`/pod/workspace/qwen4/experiments/w4a8-bs1-20261207/trace-bandwidth-20261208/start_hc_service.py` while GPU3 / 8001 is free; the launcher explicitly
+enables the flag. Use the same launcher with flag 0 for the original HC
+geometry. Do not modify installed vLLM or native libraries.
