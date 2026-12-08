@@ -695,8 +695,11 @@ def test_quant_config_is_prepared_for_dense_and_moe(monkeypatch):
 @pytest.mark.parametrize("eager", [False,True])
 def test_channel_w4a8_checks_execution_at_quantization_boundary(monkeypatch,eager):
     h = _Harness(monkeypatch)
-    current = SimpleNamespace(parallel_config=h.parallel,lora_config=None,
-                              model_config=SimpleNamespace(enforce_eager=eager))
+    current = SimpleNamespace(
+        parallel_config=h.parallel, lora_config=None,
+        compilation_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=eager, multimodal_config=None),
+    )
     monkeypatch.setattr(sys.modules["vllm.config"],"get_current_vllm_config",lambda:current)
     ct_type = sys.modules["vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors"].CompressedTensorsConfig
     quant = ct_type()

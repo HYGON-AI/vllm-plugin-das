@@ -138,6 +138,10 @@ def route(monkeypatch):
     exec(compile((_SRC / 'environment.py').read_text(), str(_SRC / 'environment.py'), 'exec'),
          vars(env))
     monkeypatch.setitem(sys.modules, env.__name__, env)
+    qnorm = ModuleType('int8_test.qnorm_token_fp8')
+    qnorm.configure = lambda attention, config: None
+    qnorm.try_split = lambda attention, qr_kv: None
+    monkeypatch.setitem(sys.modules, qnorm.__name__, qnorm)
     env_key = 'VLLM_HCU_DSV41_INT8_WQ_B'
     monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv('HCU_DSV41_WQ_B_INT8_DIRECT', '0')

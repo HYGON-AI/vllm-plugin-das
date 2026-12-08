@@ -8,6 +8,18 @@ from .pcp_manager import HYV4PCPProducerManager
 
 
 class HYV4PCPProducerModelState(DefaultModelState):
+    def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+                     attn_groups, kv_cache_config, for_capture=False, ubatch_idx=0,
+                     model_specific_attn_metadata=None):
+        from ...hy4_d576 import PCPMetadata, enabled
+
+        metadata = model_specific_attn_metadata
+        if enabled() and not for_capture:
+            metadata = PCPMetadata(input_batch, metadata)
+        return super().prepare_attn(
+            input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups,
+            kv_cache_config, for_capture, ubatch_idx, metadata)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._hy4_pcp_manager = None
