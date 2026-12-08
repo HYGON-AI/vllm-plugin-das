@@ -15,22 +15,39 @@ the fallback for every call this provider does not claim.
 
 from __future__ import annotations
 
+import importlib
+from functools import wraps
+import os
+import threading
+
 import torch
 
 from .environment import causal_conv1d_enabled
+from .gdn_backend import require_exact_signature
 
 _OWNER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
+_CANONICAL = "vllm.model_executor.layers.mamba.ops.causal_conv1d"
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _UNSUPPORTED_ACTIVATION = object()
-
 _installed = None
+_installing = False
+_failure = None
+_lock = threading.RLock()
+
+
+def _after_fork_child():
+    global _lock, _failure
+    _lock = threading.RLock()
+    if _installing and _failure is None:
+        _failure = "inherited incomplete HCU causal conv1d activation; spawn a fresh process"
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_child)
 
 
 def _hcu_conv1d_fn():
-    """Import the vendor kernel lazily so discovery stays framework-free."""
-
     from causal_conv1d import causal_conv1d_fn_hcu
-
     return causal_conv1d_fn_hcu
 
 
@@ -44,108 +61,100 @@ def _normalize_activation(activation: object) -> str | None | object:
     return _UNSUPPORTED_ACTIVATION
 
 
-def _claims(
-    x: object,
-    weight: object,
-    bias: object,
-    conv_states: object,
-    query_start_loc: object,
-    cache_indices: object,
-    has_initial_state: object,
-    activation: object,
-    pad_slot_id: object,
-    null_block_id: object,
-) -> bool:
-    """Claim only the layouts and dtypes the vendor kernel accepts."""
+def _matches(value, x, ndim, dtype):
+    return (
+        isinstance(value, torch.Tensor) and value.ndim == ndim
+        and value.is_cuda and value.device == x.device and value.dtype == dtype
+    )
 
+
+def _claims(x, weight, bias, conv_states, query_start_loc, cache_indices,
+            has_initial_state, activation, pad_slot_id, null_block_id,
+            validate_data=False) -> bool:
+    """Admit only the audited tensor, metadata and layout contract."""
     if not causal_conv1d_enabled():
         return False
     if _normalize_activation(activation) is _UNSUPPORTED_ACTIVATION:
         return False
     if not isinstance(pad_slot_id, int) or isinstance(pad_slot_id, bool):
         return False
-    if (
-        not isinstance(x, torch.Tensor)
-        or x.dim() != 2
-        or not x.is_cuda
-        or x.dtype not in _SUPPORTED_DTYPES
+    if null_block_id is not None and (
+        not isinstance(null_block_id, int) or isinstance(null_block_id, bool)
     ):
         return False
-    if (
-        not isinstance(weight, torch.Tensor)
-        or not weight.is_cuda
-        or weight.dtype != x.dtype
-    ):
+    if not isinstance(x, torch.Tensor) or x.ndim != 2 or not x.is_cuda:
+        return False
+    if x.dtype not in _SUPPORTED_DTYPES or min(x.shape) <= 0:
+        return False
+    if x.stride(0) != 1 and x.stride(1) != 1:
+        return False
+    if validate_data and not (x.stride(0) == 1 and x.stride(1) > 1):
+        # Preserve Core's explicit channel-last validation rather than silently
+        # accepting a layout it would reject under validate_data=True.
+        return False
+    if not _matches(weight, x, 2, x.dtype) or weight.shape[0] != x.shape[0]:
+        return False
+    if weight.shape[1] not in (2, 3, 4) or weight.stride(1) != 1:
         return False
     if bias is not None and (
-        not isinstance(bias, torch.Tensor)
-        or not bias.is_cuda
-        or bias.dtype != x.dtype
+        not _matches(bias, x, 1, x.dtype) or bias.shape[0] != x.shape[0]
+        or not bias.is_contiguous()
     ):
+        return False
+    if not _matches(query_start_loc, x, 1, torch.int32):
+        return False
+    batch = query_start_loc.numel() - 1
+    if batch <= 0 or not query_start_loc.is_contiguous():
         return False
     if conv_states is not None and (
-        not isinstance(conv_states, torch.Tensor)
-        or not conv_states.is_cuda
-        or conv_states.dtype != x.dtype
-    ):
-        return False
-    if (
-        not isinstance(query_start_loc, torch.Tensor)
-        or not query_start_loc.is_cuda
-        or query_start_loc.dim() != 1
-        or query_start_loc.numel() < 2
+        not _matches(conv_states, x, 3, x.dtype)
+        or conv_states.shape[1] != x.shape[0]
+        or conv_states.shape[2] < weight.shape[1] - 1
+        or (conv_states.stride(1) != 1 and conv_states.stride(2) != 1)
     ):
         return False
     if has_initial_state is not None and (
-        not isinstance(has_initial_state, torch.Tensor)
-        or not has_initial_state.is_cuda
+        conv_states is None or not _matches(has_initial_state, x, 1, torch.bool)
+        or has_initial_state.numel() != batch or not has_initial_state.is_contiguous()
     ):
         return False
     if cache_indices is not None:
-        if not isinstance(cache_indices, torch.Tensor) or not cache_indices.is_cuda:
+        if (not _matches(cache_indices, x, 1, torch.int32)
+                or cache_indices.numel() != batch or not cache_indices.is_contiguous()):
             return False
-    elif null_block_id is not None and null_block_id != pad_slot_id:
+    elif ((null_block_id is not None and null_block_id != pad_slot_id)
+          or (conv_states is not None and conv_states.shape[0] < batch)):
         return False
     return True
 
 
 def _seq_lens_cpu(query_start_loc: torch.Tensor) -> torch.Tensor:
-    """Per-sequence lengths, matching Core's own metadata-free derivation."""
-
     return query_start_loc.diff().to("cpu")
 
 
-def install() -> bool:
-    """Rebind the GDN module's conv1d symbol once. Returns True when owned.
+def _validate_abis(official, kernel, pad_slot_id, null_block_id):
+    require_exact_signature(
+        official, f"{_OWNER}.causal_conv1d_fn",
+        positional=("x", "weight", "bias", "conv_states", "query_start_loc",
+                    "cache_indices", "has_initial_state", "activation", "pad_slot_id",
+                    "null_block_id", "metadata", "validate_data"),
+        defaults={"cache_indices": None, "has_initial_state": None, "activation": "silu",
+                  "pad_slot_id": pad_slot_id, "null_block_id": null_block_id,
+                  "metadata": None, "validate_data": False},
+    )
+    require_exact_signature(
+        kernel, "causal_conv1d.causal_conv1d_fn_hcu",
+        positional=("x", "weight", "bias", "initial_states", "query_start_loc",
+                    "cache_indices", "has_initial_state", "seq_lens_cpu", "activation",
+                    "pad_slot_id"),
+        defaults={"bias": None, "initial_states": None, "query_start_loc": None,
+                  "cache_indices": None, "has_initial_state": None, "seq_lens_cpu": None,
+                  "activation": None, "pad_slot_id": -1},
+    )
 
-    Rebinding rather than editing the checkout keeps Core's source untouched
-    and makes the official function the fallback for every unclaimed call.
-    """
 
-    global _installed
-
-    if _installed is not None:
-        return True
-    if not causal_conv1d_enabled():
-        return False
-
-    from importlib import import_module
-
-    module = import_module(_OWNER)
-    official = getattr(module, "causal_conv1d_fn", None)
-    if official is None:
-        raise RuntimeError(f"{_OWNER}.causal_conv1d_fn is unavailable")
-
-    try:
-        _hcu_conv1d_fn()
-    except Exception as error:
-        raise RuntimeError(
-            "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D is enabled but the HCU kernel "
-            "causal_conv1d.causal_conv1d_fn_hcu is unavailable"
-        ) from error
-
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
+def _build_wrapper(official, kernel, PAD_SLOT_ID, NULL_BLOCK_ID):
+    @wraps(official)
     def hcu_causal_conv1d_fn(
         x,
         weight,
@@ -178,6 +187,7 @@ def install() -> bool:
             activation,
             pad_slot_id,
             null_block_id,
+            validate_data,
         ):
             return official(
                 x,
@@ -205,7 +215,7 @@ def install() -> bool:
             vendor_cache_indices = cache_indices.masked_fill(
                 cache_indices == null_block_id, pad_slot_id
             )
-        return _hcu_conv1d_fn()(
+        return kernel(
             x,
             weight,
             bias,
@@ -213,17 +223,53 @@ def install() -> bool:
             query_start_loc=query_start_loc,
             cache_indices=vendor_cache_indices,
             has_initial_state=has_initial_state,
-            seq_lens_cpu=_seq_lens_cpu(query_start_loc),
+            # During Graph capture, total tokens is a safe static upper bound
+            # for every sequence; avoid a forbidden device-to-host copy.
+            seq_lens_cpu=([x.shape[-1]] if torch.cuda.is_current_stream_capturing()
+                          else _seq_lens_cpu(query_start_loc)),
             activation=_normalize_activation(activation),
             pad_slot_id=pad_slot_id,
         )
 
-    hcu_causal_conv1d_fn.__doc__ = official.__doc__
-    hcu_causal_conv1d_fn.__wrapped__ = official
+    return hcu_causal_conv1d_fn
 
-    module.causal_conv1d_fn = hcu_causal_conv1d_fn
-    _installed = (module, official, hcu_causal_conv1d_fn)
-    return True
+
+def install(*, importer=importlib.import_module) -> bool:
+    """Preflight and publish the single Core binding once per process."""
+    global _installed, _installing, _failure
+    with _lock:
+        if _failure is not None:
+            raise RuntimeError(_failure)
+        if _installing:
+            _failure = "recursive HCU causal conv1d activation"
+            raise RuntimeError(_failure)
+        if _installed is not None:
+            check_health()
+            return True
+        if not causal_conv1d_enabled():
+            return False
+        _installing = True
+        try:
+            module = importer(_OWNER)
+            official = getattr(module, "causal_conv1d_fn", None)
+            if official is not getattr(importer(_CANONICAL), "causal_conv1d_fn", None):
+                raise RuntimeError(f"{_OWNER}.causal_conv1d_fn has a foreign owner")
+            kernel = _hcu_conv1d_fn()
+            constants = importer("vllm.v1.attention.backends.utils")
+            _validate_abis(official, kernel, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
+            wrapper = _build_wrapper(official, kernel, constants.PAD_SLOT_ID,
+                                     constants.NULL_BLOCK_ID)
+            if _failure is not None:
+                raise RuntimeError(_failure)
+            try:
+                module.causal_conv1d_fn = wrapper
+            except BaseException as error:
+                _failure = f"HCU causal conv1d publication failed: {type(error).__name__}"
+                raise RuntimeError(_failure) from error
+            _installed = (module, official, wrapper)
+            return True
+        finally:
+            _installing = False
 
 
 def check_owned() -> bool:
@@ -238,6 +284,8 @@ def check_owned() -> bool:
 def check_health() -> None:
     """Confirm an installed rebinding is still owned without repairing it."""
 
+    if _failure is not None:
+        raise RuntimeError(_failure)
     if _installed is not None and not check_owned():
         raise RuntimeError(
             f"{_OWNER}.causal_conv1d_fn is no longer owned by hcu_vllm_das"

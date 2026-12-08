@@ -28,11 +28,11 @@ _VERIFIED_QWEN_WIDTHS = frozenset({128, 256})
 
 
 def _lightop_layer_norm_fwd_1pass_opt():
-    """Resolve the already-validated LightOp norm provider."""
-    from .extension import get_lightop_norm
+    """Resolve and validate the gated ABI on its first eligible use."""
+    from .extension import get_lightop_gated_norm
 
-    provider = get_lightop_norm()
-    return getattr(provider, "layer_norm_fwd_1pass_opt", None)
+    provider = get_lightop_gated_norm()
+    return provider.layer_norm_fwd_1pass_opt
 
 
 def _rows_per_block(rows: int, compute_units: int) -> int:

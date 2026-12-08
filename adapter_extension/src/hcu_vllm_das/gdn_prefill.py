@@ -579,6 +579,8 @@ def install(
         _installing = True
         try:
             qwen_mod, resolver_wrapper = _prepare_prefill_resolver(importer)
+            if _failure is not None:
+                raise RuntimeError(_failure)
             if backend == TRITON:
                 # Explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton keeps Core's FLA
                 # leaf ops untouched, but pins Core's resolver to FLA so ROCm
@@ -620,6 +622,8 @@ def install(
             frozen_identities[active_requested] = resolve_stage_compile_identity(
                 "prefill", _PREFILL_OPS, resolvers_by_op
             )
+            if _failure is not None:
+                raise RuntimeError(_failure)
             try:
                 if register_target is not None:
                     register_target.register_oot(oot_cls)

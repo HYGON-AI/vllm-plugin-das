@@ -119,6 +119,21 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_qwen_cpu_and_device_contracts_reach_their_standard_tiers(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        for name in ('gdn_prefill', 'gdn_decode', 'gdn_conv1d',
+                     'gemma_rms_norm', 'rms_norm_gated'):
+            cpu, device = (f'tests/vllm033/test_{name}{suffix}.py'
+                           for suffix in ('', '_hcu'))
+            self.assertIn(cpu, test_files('portable'))
+            self.assertNotIn(device, test_files('portable'))
+            for tier in ('device', 'device-gfx938'):
+                self.assertIn(device, test_files(tier))
+                self.assertNotIn(cpu, test_files(tier))
+        for tier in ('device', 'device-gfx938'):
+            self.assertIn('tests/vllm033/test_gdn_lifecycle_hcu.py', test_files(tier))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import validate_result, test_files

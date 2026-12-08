@@ -45,49 +45,9 @@ def _loaded_layers():
     return VllmConfig, set_current_vllm_config, GemmaRMSNorm, HcuGemmaRMSNorm
 
 
-def test_disabled_switch_falls_back_to_official_forward(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    VllmConfig, set_config, GemmaRMSNorm, HcuGemmaRMSNorm = _loaded_layers()
-
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
-
-    with set_config(VllmConfig()):
-        layer = GemmaRMSNorm(256)
-        # The OOT owner still replaces the class, but dispatch must stay on the
-        # official native path so the disabled switch costs nothing.
-        assert isinstance(layer, HcuGemmaRMSNorm)
-        assert layer._forward_method.__name__ == "forward_native"
-
-        value = torch.randn((4, 256), dtype=torch.float32)
-        expected = layer.forward_native(value)
-        torch.testing.assert_close(layer(value), expected)
-
-
-def test_master_switch_off_disables_gemma_kernel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    from hcu_vllm_das.environment import gemma_rms_norm_enabled
-
-    VllmConfig, set_config, GemmaRMSNorm, _ = _loaded_layers()
-
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
-    assert gemma_rms_norm_enabled() is False
-
-    with set_config(VllmConfig()):
-        layer = GemmaRMSNorm(256)
-        value = torch.randn((4, 256), dtype=torch.float32)
-        torch.testing.assert_close(layer(value), layer.forward_native(value))
-
-
 def test_installed_lightop_gemma_rms_norm_matches_reference(
     monkeypatch: pytest.MonkeyPatch,
+    record_property,
 ) -> None:
     import torch
 
@@ -105,6 +65,19 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", raising=False)
     torch.manual_seed(20261204)
+    from functools import wraps
+    from hcu_vllm_das.extension import get_lightop_gemma_norm
+
+    provider = get_lightop_gemma_norm()
+    counts = {name: 0 for name in ("gemma_rmsnorm", "gemma_fused_add_rmsnorm")}
+    def instrument(function, name):
+        @wraps(function)
+        def call(*args, **kwargs):
+            counts[name] += 1
+            return function(*args, **kwargs)
+        return call
+    for name in counts:
+        monkeypatch.setattr(provider, name, instrument(getattr(provider, name), name))
 
     with set_config(VllmConfig()):
         for dtype in (torch.bfloat16, torch.float16):
@@ -150,46 +123,31 @@ def test_installed_lightop_gemma_rms_norm_matches_reference(
                 qk_got.float(), qk_expected, rtol=4e-2, atol=4e-2
             )
 
-
-def test_keyword_only_gemma_provider_returns_owned_output(monkeypatch):
-    import torch
-    from types import SimpleNamespace
-    from hcu_vllm_das import gemma_rms_norm as provider
-
-    def gemma(value, weight, epsilon, *, out):
-        out.copy_(_reference(value, weight, epsilon).to(value.dtype))
-        return None
-    monkeypatch.setattr(provider, "_lightop", lambda: SimpleNamespace(gemma_rmsnorm=gemma))
-    value = torch.randn(3, 256)
-    before = value.clone()
-    weight = torch.randn(256)
-    result = provider._gemma_rms_norm_impl(value, weight, 1e-6, False)
-    assert result.data_ptr() != value.data_ptr()
-    torch.testing.assert_close(result, _reference(before, weight, 1e-6))
-    torch.testing.assert_close(value, before)
-
-
-@pytest.mark.parametrize("dtype_name", ("bfloat16", "float16"))
-def test_default_enabled_gemma_falls_back_cleanly_on_cpu_tensors(
-    monkeypatch: pytest.MonkeyPatch, dtype_name: str,
-) -> None:
-    import torch
-
-    dtype = getattr(torch, dtype_name)
-    VllmConfig, set_config, GemmaRMSNorm, HcuGemmaRMSNorm = _loaded_layers()
-
-    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", raising=False)
-
-    with set_config(VllmConfig()):
-        layer = GemmaRMSNorm(256).to(dtype=dtype)
-        assert isinstance(layer, HcuGemmaRMSNorm)
-        assert layer._forward_method.__name__ == "forward_hip"
-        value = torch.randn((4, 256), dtype=dtype)
-        residual = torch.randn((4, 256), dtype=dtype)
-
-        torch.testing.assert_close(layer(value), layer.forward_native(value))
-        out, res = layer(value.clone(), residual.clone())
-        exp_out, exp_res = layer.forward_native(value.clone(), residual.clone())
-        torch.testing.assert_close(out, exp_out)
-        torch.testing.assert_close(res, exp_res)
+            # Both functional and fused paths must survive changed-input replay
+            # while preserving the caller's input/residual buffers.
+            for fused in (False, True):
+                graph_x = value.clone()
+                graph_residual = torch.randn_like(value) if fused else None
+                layer(graph_x, graph_residual)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    graph_result = layer(graph_x, graph_residual)
+                new_x = torch.randn_like(value) * 1.5
+                graph_x.copy_(new_x)
+                if fused:
+                    new_residual = torch.randn_like(value) * 1.5
+                    graph_residual.copy_(new_residual)
+                graph.replay()
+                torch.cuda.synchronize()
+                summed = new_x.float() + new_residual.float() if fused else new_x
+                expected = _reference(summed, layer.weight.data, layer.variance_epsilon)
+                output = graph_result[0] if fused else graph_result
+                torch.testing.assert_close(output.float(), expected, rtol=4e-2, atol=4e-2)
+                torch.testing.assert_close(graph_x, new_x)
+                if fused:
+                    torch.testing.assert_close(graph_residual, new_residual)
+                    torch.testing.assert_close(graph_result[1].float(), summed, rtol=4e-2, atol=4e-2)
+    assert all(value > 0 for value in counts.values()), counts
+    import json
+    record_property("gemma_native_calls", json.dumps(counts, sort_keys=True))

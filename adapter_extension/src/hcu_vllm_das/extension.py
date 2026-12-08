@@ -15,10 +15,8 @@ from hcu_adapter.extensions import (
 )
 
 from .environment import (
-    gemma_rms_norm_enabled,
     register_compile_factors,
     rms_norm_enabled,
-    rms_norm_gated_enabled,
 )
 from .version import TARGET_VLLM_RELEASE
 
@@ -110,23 +108,30 @@ def _require_rms_call_arity(function, name, arguments, keyword_arguments=None):
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    signatures = [
+    _validate_lightop_functions(lightop_norm, (
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ]
-    if gemma_rms_norm_enabled():
-        signatures.extend([
-            ("gemma_rmsnorm", (object(), object(), 1e-6)),
-            ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
-        ])
-    if rms_norm_gated_enabled():
-        signatures.append((
-            "layer_norm_fwd_1pass_opt",
-            (
-                object(), object(), object(), None, object(), None, object(),
-                128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
-            ),
-        ))
+    ))
+
+
+def _validate_lightop_gemma_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, (
+        ("gemma_rmsnorm", (object(), object(), 1e-6)),
+        ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
+    ))
+
+
+def _validate_lightop_gated_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, ((
+        "layer_norm_fwd_1pass_opt",
+        (
+            object(), object(), object(), None, object(), None, object(),
+            128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+        ),
+    ),))
+
+
+def _validate_lightop_functions(lightop_norm, signatures):
     for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
@@ -144,7 +149,7 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
             expected_abi = (
                 "(x, weight, epsilon, out=out) Gemma RMS ABI"
                 if name == "gemma_rmsnorm"
-                else "four-positional-argument RMS ABI"
+                else f"{'four' if len(arguments) == 4 else len(arguments)}-positional-argument RMS ABI"
             )
             raise DasExtensionError(
                 f"required {expected_abi} unavailable: lightop.norm.{name}"
@@ -153,15 +158,23 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
 
 def get_lightop_norm():
     """Resolve and validate the vendor only when its capability is requested."""
-    from .rms_provider import get_provider, check_provider_health, validate_gemma_provider
+    return _get_lightop_provider("rms", _validate_lightop_norm)
+
+
+def get_lightop_gemma_norm():
+    return _get_lightop_provider("gemma", _validate_lightop_gemma_norm)
+
+
+def get_lightop_gated_norm():
+    return _get_lightop_provider("gated", _validate_lightop_gated_norm)
+
+
+def _get_lightop_provider(capability, validate):
+    from .rms_provider import get_provider, check_provider_health
 
     global _provider_health
     _provider_health = check_provider_health
-    provider = get_provider(_import_module, _validate_lightop_norm)
-    # Recheck optional APIs if Gemma was enabled after provider admission.
-    if gemma_rms_norm_enabled() or rms_norm_gated_enabled():
-        validate_gemma_provider(provider, _validate_lightop_norm)
-    return provider
+    return get_provider(_import_module, validate, capability=capability)
 
 
 def check_health() -> None:
@@ -184,11 +197,11 @@ def activate_extension(context: ExtensionContext) -> None:
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
-            or gemma_rms_norm_enabled()
-            or rms_norm_gated_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
+        # Default-enabled model optimizations admit their own APIs on first
+        # eligible use. They must not require unused optional exports at startup.
         if provider_required:
             get_lightop_norm()
         if _activated:

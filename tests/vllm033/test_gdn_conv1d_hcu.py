@@ -32,12 +32,34 @@ def _provider_and_module(monkeypatch: pytest.MonkeyPatch, enabled: bool):
 
     # Extension activation may already have installed it; reset so the switch
     # under test actually decides.
-    original = gdn.causal_conv1d_fn
-    while hasattr(original, "__wrapped__"):
-        original = original.__wrapped__
+    from importlib import import_module
+    original = import_module(provider._CANONICAL).causal_conv1d_fn
     monkeypatch.setattr(gdn, "causal_conv1d_fn", original)
     monkeypatch.setattr(provider, "_installed", None)
+    monkeypatch.setattr(provider, "_installing", False)
+    monkeypatch.setattr(provider, "_failure", None)
     return provider, gdn
+
+
+def _replace_official(monkeypatch, provider, gdn, function):
+    from functools import wraps
+    from importlib import import_module
+    canonical = import_module(provider._CANONICAL)
+    function = wraps(canonical.causal_conv1d_fn)(function)
+    monkeypatch.setattr(canonical, "causal_conv1d_fn", function)
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", function)
+
+
+def _track_native(monkeypatch, provider):
+    from functools import wraps
+    native = provider._hcu_conv1d_fn()
+    calls = []
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(kwargs.get("seq_lens_cpu"))
+        return native(*args, **kwargs)
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn", lambda: tracked)
+    return calls
 
 
 def test_disabled_switch_leaves_core_symbol_untouched(
@@ -87,8 +109,11 @@ def test_seq_lens_derivation_matches_core_metadata_free_path() -> None:
     assert _seq_lens_cpu(query_start_loc).tolist() == [7, 8, 7]
 
 
+@pytest.mark.parametrize("width", [2, 3, 4])
 def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    record_property,
+    width,
 ) -> None:
     import torch
 
@@ -98,6 +123,7 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     from vllm.platforms import current_platform
 
     provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = _track_native(monkeypatch, provider)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", raising=False)
 
@@ -108,7 +134,7 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     assert provider.install() is True
 
     torch.manual_seed(20261204)
-    dim, width = 128, 4
+    dim = 128
     seqlens = [7, 8, 7]
     query_start_loc = torch.tensor(
         [0, 7, 15, 22], dtype=torch.int32, device="cuda"
@@ -116,7 +142,7 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     total = int(query_start_loc[-1])
     batch = len(seqlens)
 
-    for dtype in (torch.bfloat16, torch.float16):
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
         # Cover both contiguous (dim, total) and Qwen3.5's transposed
         # channel-last layout (total, dim).T with SD-transposed conv_states,
         # plus boolean activation normalization (True -> "silu", False -> None).
@@ -177,6 +203,8 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
             torch.testing.assert_close(
                 got_states.cpu().float(), expected_states.float(), rtol=4e-2, atol=4e-2
             )
+    assert len(calls) == 12
+    record_property("conv1d_native_calls", len(calls))
 
 
 @pytest.mark.parametrize("null_id", (None, 0, 5))
@@ -261,7 +289,7 @@ def test_disabled_fallback_preserves_core_default_null_block_id(
         calls.append((args, kwargs))
         return sentinel
 
-    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    _replace_official(monkeypatch, provider, gdn, official)
     assert provider.install() is True
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
 
@@ -302,7 +330,7 @@ def test_unclaimed_call_preserves_all_official_arguments(monkeypatch, reason):
         calls.append((args, kwargs))
         return sentinel
 
-    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    _replace_official(monkeypatch, provider, gdn, official)
     assert provider.install()
     if reason == "disabled":
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
@@ -368,7 +396,7 @@ def test_compiled_gdn_refuses_instead_of_using_official(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("compiled GDN must not silently fall back")
 
-    monkeypatch.setattr(gdn, "causal_conv1d_fn", forbidden)
+    _replace_official(monkeypatch, provider, gdn, forbidden)
     assert provider.install()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     with pytest.raises(RuntimeError, match="use --enforce-eager"):
@@ -385,7 +413,7 @@ def test_real_dynamo_gdn_trace_cannot_reach_official(monkeypatch):
         calls.append(True)
         return args[0]
 
-    monkeypatch.setattr(gdn, "causal_conv1d_fn", official)
+    _replace_official(monkeypatch, provider, gdn, official)
     assert provider.install()
 
     def forward(x):
@@ -397,3 +425,62 @@ def test_real_dynamo_gdn_trace_cannot_reach_official(monkeypatch):
     with pytest.raises((Unsupported, RuntimeError)):
         torch.compile(forward, backend="eager", fullgraph=True)(torch.zeros(2, 4))
     assert calls == []
+
+
+@pytest.mark.parametrize("transposed_state", [False, True])
+def test_conv1d_changed_metadata_graph_replay_matches_cpu_oracle(
+    monkeypatch, transposed_state, record_property,
+):
+    import torch
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import causal_conv1d_fn_cpu
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = _track_native(monkeypatch, provider)
+    assert provider.install()
+    torch.manual_seed(20261208)
+    x = torch.randn((22, 128), device="cuda", dtype=torch.bfloat16).T
+    weight = torch.randn((128, 4), device="cuda", dtype=x.dtype) * 0.3
+    bias = torch.randn((128,), device="cuda", dtype=x.dtype) * 0.1
+    shape = (5, 3, 128) if transposed_state else (5, 128, 3)
+    state = torch.randn(shape, device="cuda", dtype=x.dtype)
+    if transposed_state:
+        state = state.transpose(1, 2)
+    state[0].fill_(3.75)
+    loc = torch.tensor([0, 3, 19, 22], device="cuda", dtype=torch.int32)
+    indices = torch.tensor([0, 2, 3], device="cuda", dtype=torch.int32)
+    indices_before = indices.clone()
+    initial = torch.tensor([True, False, True], device="cuda")
+    graph_x, graph_state, graph_loc = x.clone(), state.clone(), loc.clone()
+    def run():
+        return gdn.causal_conv1d_fn(
+            graph_x, weight, bias, graph_state, graph_loc,
+            cache_indices=indices, has_initial_state=initial, activation="silu",
+        )
+    run()
+    torch.cuda.synchronize()
+    graph_state.copy_(state)
+    graph = torch.cuda.CUDAGraph()
+    with monkeypatch.context() as capture:
+        capture.setattr(provider, "_seq_lens_cpu", lambda _: (_ for _ in ()).throw(
+            AssertionError("capture must not copy GPU lengths to the host")))
+        with torch.cuda.graph(graph):
+            output = run()
+    new_x = torch.randn_like(x) * 1.5
+    new_loc = torch.tensor([0, 8, 15, 22], device="cuda", dtype=torch.int32)
+    graph_x.copy_(new_x)
+    graph_loc.copy_(new_loc)
+    graph_state.copy_(state)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_state = state.cpu().clone()
+    expected = causal_conv1d_fn_cpu(
+        new_x.cpu(), weight.cpu(), bias.cpu(), expected_state, new_loc.cpu(),
+        cache_indices=indices.cpu().masked_fill(indices.cpu() == 0, -1),
+        has_initial_state=initial.cpu(), activation="silu", pad_slot_id=-1,
+    )
+    torch.testing.assert_close(output[:, 8:].cpu(), expected[:, 8:], rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(graph_state.cpu(), expected_state, rtol=4e-2, atol=4e-2)
+    torch.testing.assert_close(graph_state[0], state[0], rtol=0, atol=0)
+    torch.testing.assert_close(indices, indices_before, rtol=0, atol=0)
+    assert calls and calls[-1] == [22]
+    provider.check_health()
+    record_property("conv1d_native_calls", len(calls))

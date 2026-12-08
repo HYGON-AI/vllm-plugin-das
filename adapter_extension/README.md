@@ -836,3 +836,14 @@ model smoke, and isolated HumanEval64 result are recorded in the
 - `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
 - `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
 - `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5/3.6 BF16 gated RMSNorm shapes through LightOp.
+
+Plain RMSNorm, GemmaRMSNorm and gated RMSNorm admit their LightOp APIs
+independently on first eligible use. Default-enabled model optimizations do not
+require unused LightOp exports during extension activation. Explicit requests
+for the advertised RMS capability still receive startup preflight, and a failed
+admission remains visible to aggregate health checks even after disabling a switch.
+
+The causal conv1d provider validates the Core and vendor ABIs before publication.
+CUDA Graph capture uses total token capacity as a safe sequence-length upper
+bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
+of this native path remains rejected.

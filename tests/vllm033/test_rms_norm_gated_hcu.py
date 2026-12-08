@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""CPU contracts, HCU numerics, and Graph replay tests for HcuRMSNormGated."""
+"""HCU numerics and Graph replay tests for HcuRMSNormGated."""
 
 from __future__ import annotations
 
 import os
+from functools import wraps
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,7 +18,7 @@ PLUGIN_SOURCE_ROOT = (
 )
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 
-from hcu_vllm_das import environment
+pytestmark = pytest.mark.hcu
 
 
 def _reference_rms_norm_gated(
@@ -35,52 +35,9 @@ def _reference_rms_norm_gated(
     return (normed * F.silu(zf)).to(x.dtype)
 
 
-def test_environment_policy_and_compile_factor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
-    assert environment.rms_norm_gated_enabled() is True
-
-    envs = SimpleNamespace(environment_variables={}, compile_factors=dict)
-    environment.register_compile_factors(envs)
-    getter = envs.environment_variables["VLLM_HCU_DAS_RMS_NORM_GATED_ENABLED"]
-    assert getter() is True
-
-    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
-    assert environment.rms_norm_gated_enabled() is False
-    assert getter() is False
-
-    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "1")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert environment.rms_norm_gated_enabled() is False
-    assert getter() is False
-
-
-def test_disabled_switch_uses_official_native_or_cuda(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
-    from vllm.model_executor.layers.layernorm import RMSNormGated
-    from vllm.plugins import load_general_plugins
-
-    load_general_plugins()
-    from hcu_vllm_das.rms_norm_gated import HcuRMSNormGated
-
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
-    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
-    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
-        layer = RMSNormGated(128, eps=1e-6, norm_before_gate=True, activation="silu")
-        assert isinstance(layer, HcuRMSNormGated)
-        x = torch.randn((4, 128), dtype=torch.bfloat16)
-        z = torch.randn((4, 128), dtype=torch.bfloat16)
-        expected = layer.forward_native(x, z)
-        torch.testing.assert_close(layer(x, z), expected)
-
-
-@pytest.mark.hcu
 def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
     monkeypatch: pytest.MonkeyPatch,
+    record_property,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("HCU GPU required")
@@ -94,6 +51,18 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
         HcuRMSNormGated,
         _hcu_lightop_qwen_rmsnorm_gated_impl,
     )
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls = []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(args[10])
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
 
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
@@ -114,7 +83,9 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
             x = torch.randn((rows, 128), dtype=torch.bfloat16, device=device)
             z = torch.randn((rows, 128), dtype=torch.bfloat16, device=device)
             ref = _reference_rms_norm_gated(x, z, layer.weight, layer.eps)
+            before = len(calls)
             out = _hcu_lightop_qwen_rmsnorm_gated_impl(x, z, layer.weight, layer.eps)
+            assert len(calls) == before + (rows != 37)
             torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
         # 2. CUDA Graph capture & changed-input replay on verified shape (64, 128)
@@ -135,3 +106,5 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
         torch.cuda.synchronize()
         ref2 = _reference_rms_norm_gated(new_x, new_z, layer.weight, layer.eps)
         torch.testing.assert_close(g_out, ref2, atol=2e-2, rtol=2e-2)
+    assert calls
+    record_property("lightop_native_calls", len(calls))

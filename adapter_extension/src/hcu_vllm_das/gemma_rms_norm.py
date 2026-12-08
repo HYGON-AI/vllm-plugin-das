@@ -22,9 +22,9 @@ from .environment import gemma_rms_norm_enabled
 def _lightop() -> object:
     """Resolve the already-validated LightOp norm provider."""
 
-    from .extension import get_lightop_norm
+    from .extension import get_lightop_gemma_norm
 
-    return get_lightop_norm()
+    return get_lightop_gemma_norm()
 
 
 def _gemma_rms_norm_impl(
@@ -109,6 +109,9 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
             return False
         if (
             not x.is_cuda
+            or x.ndim < 1
+            or self.weight.ndim != 1
+            or self.weight.numel() == 0
             or x.dtype not in {torch.bfloat16, torch.float16}
             or x.shape[-1] != self.weight.shape[0]
             or not x.is_contiguous()
