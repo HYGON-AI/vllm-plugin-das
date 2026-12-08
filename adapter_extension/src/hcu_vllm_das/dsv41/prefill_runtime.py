@@ -57,11 +57,15 @@ def slice_prefill_chunk_query(chunk, query_slice):
 def _build_indexer_metadata_with_reuse(build):
     # Keep the original PCP/DCP planning and all non-prefill code in the
     # installed builder. The cache belongs to one build and one request range.
-    return _rewrite_method(
-        build,
+    edits = (
         (_INDEXER_LOOP, _INDEXER_REUSE_LOOP),
         (_INDEXER_BUILD, _INDEXER_REUSE_BUILD),
     )
+    if "_build_pcp_prefill_chunks" in build.__code__.co_names:
+        # Core handles PCP chunks directly. Patch only its nested fallback.
+        edits = tuple((textwrap.indent(old, "    "), textwrap.indent(new, "    "))
+                      for old, new in edits)
+    return _rewrite_method(build, *edits)
 
 
 _INDEXER_LOOP = """\
