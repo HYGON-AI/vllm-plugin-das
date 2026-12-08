@@ -48,3 +48,12 @@ fallback by max_abs0.4306640625 and fails the existing comparison tolerance.
 No independent oracle verdict, performance or native ASM acceptance is claimed.
 This execution change remains a candidate pending independent numerical,
 changed-input Graph, checkpoint-weight and final installed-combination checks.
+
+## Review correction: production remains fallback
+
+The subsequent028-contract early execution branch was removed from production after review.
+It bypassed the unqualified-plan guard and omitted solution-specific expert-map and shuffle contracts.
+The exact028 helper is retained only at tools/diagnostics/hy3_dispatch_028.py for comparison, not imported by production.
+All Hy3 native plans remain refused until independently qualified; original canonical tensors reach Core fallback.
+The150/164 report describes the removed experimental path only, not the current production route.
+The independent811 tool candidate is unchanged and remains experimental.

@@ -268,45 +268,6 @@ def apply_aiter_int8_moe(
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
     problem = (m, e, n1, n2, k, top_k)
-    parallel = getattr(moe_config, "moe_parallel_config", None)
-    if (getattr(parallel, "use_ep", False)
-            and getattr(parallel, "ep_size", 1) == 8
-            and global_num_experts == 192
-            and problem[1:] == (24, 3072, 4096, 4096, 8)):
-        # Isolated migration candidate: exact 028 selector/layout/execution contract.
-        from .hy3_dispatch_028 import (
-            AiterMoeProblem, select_aiter_moe_config,
-            prepare_aiter_moe_weights, prepare_aiter_moe_scales,
-            execute_aiter_moe,
-        )
-        candidate_problem = AiterMoeProblem(
-            M=m, E=e, N1=n1, N2=n2, K=k, top_k=top_k, block_size=0,
-            dtype=hidden_states.dtype, device=hidden_states.device,
-            quant_type=import_module("aiter.moe").MoeQuantType.W8A8,
-            activation=activation_name, use_shuffle=True,
-        )
-        selected = select_aiter_moe_config(candidate_problem, cache_owner=w1)
-        if selected is None:
-            return _triton_fallback(
-                hidden_states=hidden_states, w1=w1, w2=w2,
-                topk_weights=topk_weights, topk_ids=topk_ids,
-                activation=activation_name, global_num_experts=global_num_experts,
-                expert_map=expert_map, quant_config=quant_config,
-            )
-        _record_once(logging.WARNING, "candidate-028-contract",
-                     problem, getattr(selected, "solution_type", None), selected)
-        packed1, packed2 = prepare_aiter_moe_weights(
-            w1, w2, selected, cache_owner=w1, preserve_inputs=True)
-        scale1, scale2 = prepare_aiter_moe_scales(
-            quant_config.w1_scale, quant_config.w2_scale,
-            selected, cache_owner=w1)
-        return execute_aiter_moe(
-            selected, hidden_states=hidden_states, w1=packed1, w2=packed2,
-            topk_weights=topk_weights, topk_ids=topk_ids,
-            activation=activation_name, w1_scale=scale1, w2_scale=scale2,
-            global_num_experts=global_num_experts, expert_map=expert_map,
-            output_dtype=output_dtype,
-        )
     api = _load_aiter_api()
     found, selected = api.get_config(
         m,
