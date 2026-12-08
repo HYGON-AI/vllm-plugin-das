@@ -88,6 +88,15 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             if type(latent) is not int or latent <= 0:
                 raise ValueError("routed_expert_hidden_size must be a positive integer")
             parallel = get_current_vllm_config().parallel_config
+            from .deepep1536_runtime import requested, validate_config
+
+            current = get_current_vllm_config()
+            native_ll = requested(current.model_config)
+            if native_ll:
+                validate_config(current, enable_eplb=enable_eplb)
+                from .deepep1536_phase import prepare_runner_binding
+
+                prepare_runner_binding(current)
             if (
                 parallel.enable_expert_parallel
                 or parallel.enable_elastic_ep
@@ -98,7 +107,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.enable_eplb
                 or enable_eplb
                 or parallel.eplb_config.num_redundant_experts != 0
-            ):
+            ) and not native_ll:
                 raise NotImplementedError(
                     "Core033 Flash latent MoE currently requires ordinary TP "
                     "(no EP/DP/PCP/DCP/SP/EPLB)"

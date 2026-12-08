@@ -31,7 +31,9 @@ class FlashDeepEP1536Config(HYV4FlashW4A8Config):
         self._validate_expert_scheme(layer, prefix)
         if not hasattr(self, '_transport'):
             raise RuntimeError('Flash native1536 LL requires an explicitly owned transport')
-        return FlashDeepEP1536Method(layer.moe_config, self._transport, self._capacity)
+        method = FlashDeepEP1536Method(layer.moe_config, self._transport, self._capacity)
+        method._runner_owned = getattr(self, '_runner_owned', False)
+        return method
 
 
 class Native1536LLPrepare(DeepEPLLPrepareAndFinalize):
@@ -227,6 +229,14 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
             raise RuntimeError('Flash LL weights and kernel are not ready')
         if shared_experts is not None or shared_experts_input is not None:
             raise ValueError('Flash shared experts execute outside the latent routed factory')
+        if getattr(self, '_runner_owned', False):
+            from .deepep1536_phase import is_active
+
+            if not is_active():
+                # An idle DP rank participates with Core's physical dummy row.
+                x = torch.zeros_like(x)
+                topk_weights = torch.zeros_like(topk_weights)
+                topk_ids = torch.full_like(topk_ids, -1)
         return self.moe_kernel.apply(hidden_states=x, w1=layer.w13_weight_packed, w2=layer.w2_weight_packed,
             topk_weights=topk_weights, topk_ids=topk_ids, activation=layer.activation,
             global_num_experts=layer.global_num_experts, expert_map=layer.expert_map,

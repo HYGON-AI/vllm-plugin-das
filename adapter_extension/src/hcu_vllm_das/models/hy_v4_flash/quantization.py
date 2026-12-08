@@ -185,6 +185,11 @@ _validate_channel_w4a8_config = validate_channel_w4a8_config
 
 def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
     """Admission only: ordinary TP; not an assertion of distributed acceptance."""
+    from .deepep1536_runtime import requested, validate_config
+
+    if requested(vllm_config.model_config):
+        validate_config(vllm_config, enable_eplb=enable_eplb)
+        return
     p = vllm_config.parallel_config
     if (
         p.enable_expert_parallel
@@ -359,6 +364,13 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         )
     if family == "channel_w4a8":
         from .runtime import is_hcu_platform
+        from .deepep1536_runtime import requested, make_quant_config
+
+        if requested(current.model_config):
+            if backend != 'disabled' or not is_hcu_platform():
+                raise ValueError('Native1536 LL requires the ordinary HCU checkpoint recipe')
+            validate_w4a8_execution(current)
+            return make_quant_config(quant_config, current) if for_moe else quant_config
 
         aiter_requested = (
             getattr(getattr(current, "kernel_config", None), "moe_backend", "auto")
