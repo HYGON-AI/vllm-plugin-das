@@ -1,0 +1,46 @@
+diff --git a/vllm/v1/attention/backends/triton_attn_diffkv.py b/vllm/v1/attention/backends/triton_attn_diffkv.py
+index 2fff3226d6..95f4248f73 100644
+--- a/vllm/v1/attention/backends/triton_attn_diffkv.py
++++ b/vllm/v1/attention/backends/triton_attn_diffkv.py
+@@ -74,6 +74,7 @@ class TritonAttentionDiffKVBackend(TritonAttentionBackend):
+         "bfloat16",
+         "fp8",
+         "fp8_e4m3",
++        "fp8_e5m2",
+     ]
+ 
+     @classmethod
+@@ -110,13 +111,18 @@ class TritonAttentionDiffKVImpl(TritonAttentionImpl):
+ 
+     def __init__(self, *args, **kwargs) -> None:
+         super().__init__(*args, **kwargs)
++        if self.kv_cache_dtype == "fp8_e5m2":
++            self.fp8_dtype = torch.float8_e5m2
++            # Core QuantFP8 produces the platform default format, not E5M2.
++            # Keep BF16/FP16 Q; the DiffKV kernel independently descales E5M2 KV.
++            self.supports_quant_query_input = False
+         if (
+             is_quantized_kv_cache(self.kv_cache_dtype)
+             and self.kv_cache_dtype
+             not in TritonAttentionDiffKVBackend.supported_kv_cache_dtypes
+         ):
+             raise NotImplementedError(
+-                "TritonAttentionDiffKVBackend supports only fp8/fp8_e4m3 quantized "
++                "TritonAttentionDiffKVBackend supports only fp8/fp8_e4m3/fp8_e5m2 quantized "
+                 f"KV cache (got kv_cache_dtype={self.kv_cache_dtype!r})."
+             )
+         if self.chunk_lookback > -1:
+diff --git a/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py b/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
+index b79a931f42..c9d99bf1c0 100644
+--- a/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
++++ b/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
+@@ -582,7 +582,8 @@ def triton_reshape_and_cache_flash_diffkv(
+     head_stride = kv_cache.stride()[2]
+ 
+     kv_cache_torch_dtype = (
+-        current_platform.fp8_dtype()
++        (torch.float8_e5m2 if kv_cache_dtype == "fp8_e5m2"
++         else current_platform.fp8_dtype())
+         if is_quantized_kv_cache(kv_cache_dtype)
+         else kv_cache.dtype
+     )
