@@ -24,13 +24,13 @@ revalidation remain separate. Do not interpret the model score as native-plan ac
 Effective model length in engine log:262144. See original run's test.sh for source overlay and native selection.
 AI-assisted preparation; original full-model evaluation manually executed by user.
 
-## 028 contract migration candidate (subsequent run)
+## Historical withdrawn 028-contract experiment
 
-Hy3 EP8 now uses the52c7bf4 selector, weight and scale layout preparation
-and public AITER execution contract; no solution keeps Core fallback.
-This supersedes the earlier unconditional Hy3 fallback for this exact geometry.
-Core loading and communication owners are unchanged. Vendor helper caches
-are retained; runtime Graph/reload qualification is not inferred from eager.
+A previous experimental branch used the52c7bf4 selector, layout preparation
+and public AITER execution contract. That early execution branch was removed
+from production by e6ea5f3. Current Hy3 EP8 production always uses Core Triton
+fallback with canonical weights, scales and expert_map. The028 helper is only
+a diagnostic under tools/diagnostics, outside the wheel source directory.
 
 Service run20261208_152525 reached readiness with the isolated candidate source.
 HumanEval150/164 (91.46%),164 requests succeeded, no request errors.
@@ -46,8 +46,8 @@ produce bitwise-equal outputs for each shuffle request. Both select Triton,
 need_shuffle=false and need_shuffle_scale=false; each differs from Core
 fallback by max_abs0.4306640625 and fails the existing comparison tolerance.
 No independent oracle verdict, performance or native ASM acceptance is claimed.
-This execution change remains a candidate pending independent numerical,
-changed-input Graph, checkpoint-weight and final installed-combination checks.
+Reintroducing this experiment requires independent numerical, changed-input
+Graph, checkpoint-weight and final installed-combination qualification.
 
 ## Review correction: production remains fallback
 
