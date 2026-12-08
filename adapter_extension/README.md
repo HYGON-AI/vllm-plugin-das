@@ -906,6 +906,9 @@ for the audited two-dimensional native ABI, strided inputs/gates are made
 contiguous, and the original output shape is restored. The verified row limit
 applies to the product of leading dimensions. Explicit Core
 `custom_ops=[..., "-rms_norm_gated"]` takes precedence over the Plugin default.
+The custom op returns contiguous output in both vendor and fallback paths;
+its fake implementation advertises the same strides for compiled consumers.
+The model compile factor also invalidates graphs using the old fake layout.
 
 HCU decode also registers Core's Qwen attention OOT implementation. Its model
 frontend prevents the independent fused MTP kernel from bypassing the selected

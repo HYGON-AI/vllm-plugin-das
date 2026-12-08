@@ -110,6 +110,42 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
 
 
 @pytest.mark.parametrize("width", [128, 256])
+def test_hcu_gated_norm_opcheck_transposed_input(monkeypatch, record_property, width):
+    if not torch.cuda.is_available():
+        pytest.skip("HCU GPU required")
+
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    import hcu_vllm_das.rms_norm_gated  # Register the actual vLLM custom op.
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls = []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(tuple(args[0].shape))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
+    x = torch.randn(4, 16, width, device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+    z = torch.randn(16, 4, width * 2, device="cuda", dtype=x.dtype)[..., ::2]
+    weight = torch.randn(width, device="cuda", dtype=x.dtype)
+    op = torch.ops.vllm.hcu_lightop_qwen_rmsnorm_gated.default
+    output = op(x, z, weight, 1e-6)
+    assert x.stride() == (width, 16 * width, 1)
+    assert output.stride() == (4 * width, width, 1)
+    torch.testing.assert_close(output, _reference_rms_norm_gated(x, z, weight, 1e-6),
+                               rtol=2e-2, atol=2e-2)
+    result = torch.library.opcheck(op, (x, z, weight, 1e-6), rtol=2e-2, atol=2e-2)
+    assert set(result.values()) == {"SUCCESS"}
+    assert calls and set(calls) == {(64, width)}
+    record_property("lightop_native_calls", len(calls))
+
+
+@pytest.mark.parametrize("width", [128, 256])
 @pytest.mark.parametrize("layout", ["contiguous", "split-gate", "strided-last"])
 def test_core_output_projection_hits_lightop_for_three_dimensional_inputs(
     monkeypatch, record_property, width, layout,

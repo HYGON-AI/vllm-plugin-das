@@ -124,8 +124,8 @@ def gdn_decode_compile_identity() -> str:
 
 
 def gdn_model_routing_compile_identity() -> str:
-    """Invalidate pre-3D-norm/fused-MTP model graphs even with identical vendors."""
-    return "qwen-gdn-model-v2"
+    """Invalidate model graphs when routing or gated-norm metadata changes."""
+    return "qwen-gdn-model-v3"
 
 
 def fp8_fusions_enabled() -> bool:

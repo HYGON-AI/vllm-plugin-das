@@ -60,7 +60,7 @@ def _vllm_qwen_rmsnorm_gated_fallback(
         group_size=None,
         norm_before_gate=True,
         activation="silu",
-    )
+    ).contiguous()
 
 
 def _is_lightop_runtime_tensor_eligible(
@@ -141,7 +141,9 @@ def _hcu_lightop_qwen_rmsnorm_gated_fake(
     eps: float,
 ) -> torch.Tensor:
     del z, weight, eps
-    return torch.empty_like(x)
+    # The native ABI materializes contiguous rows, including for transposed x.
+    # Match that layout instead of preserving x's strides in compiled graphs.
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 direct_register_custom_op(

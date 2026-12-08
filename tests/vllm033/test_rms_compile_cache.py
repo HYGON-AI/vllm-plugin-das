@@ -72,7 +72,7 @@ assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
 route_factor = 'VLLM_HCU_DAS_GDN_MODEL_ROUTING'
-assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v2'
+assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v3'
 current_route_hash = aot_compile_hash_factors(config)
 getter = envs.environment_variables.pop(route_factor)
 assert aot_compile_hash_factors(config) != current_route_hash
