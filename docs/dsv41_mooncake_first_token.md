@@ -23,7 +23,7 @@ python -u tools/mooncake_first_token_proxy.py \
 The feature covers single-prompt, single-choice streaming `/v1/completions`
 with explicit `max_tokens`. Other request forms use the base path. This
 includes chat, nonstreaming requests, explicit seeds with stochastic sampling,
-logprobs, string stops and structured outputs.
+logprobs, weight-version tracking, string stops and structured outputs.
 
 P computes the original N prompt tokens and samples one output token. The
 Router sends that token immediately as SSE. D pulls the N-token context and
@@ -31,7 +31,10 @@ consumes the token as its next input, with the first token already counted
 in its output history. This preserves D's prompt boundary, token budget,
 incremental text state and position numbering. A one-token request completes
 on the P token and uses an asynchronous release notification to free P's
-retained cache. The legacy path preserves its original N-1 context boundary.
+retained cache. D applies the native output budget before scheduling. If the
+context or server limit leaves room for one token, the response ends on the P
+token and uses the same release notification. The legacy path preserves its
+original N-1 context boundary.
 
 The first SSE event carries `hcu_first_token` with its version, token ID and
 prompt length. The load generator can record TTFT on that event even if the

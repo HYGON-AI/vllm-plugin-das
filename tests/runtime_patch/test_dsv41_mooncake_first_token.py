@@ -24,13 +24,14 @@ REQUEST = {"prompt": [13, 14], "model": "dsv41", "stream": True,
            "stream_options": {"include_usage": True}}
 
 
-def prefill_reply():
+def prefill_reply(prompt=None):
+    prompt = [13, 14] if prompt is None else prompt
     return httpx.Response(200, json={
         "id": "cmpl-p", "created": 100, "model": "dsv41",
-        "kv_transfer_params": {protocol.FIRST_TOKEN_KEY: {**HANDOFF, "terminal": False}},
-        "choices": [{"text": "", "prompt_token_ids": [13, 14], "token_ids": [17],
+        "kv_transfer_params": {protocol.FIRST_TOKEN_KEY: dict(HANDOFF, prompt_tokens=len(prompt), terminal=False)},
+        "choices": [{"text": "", "prompt_token_ids": prompt, "token_ids": [17],
                      "finish_reason": "length"}],
-        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        "usage": {"prompt_tokens": len(prompt), "completion_tokens": 1, "total_tokens": len(prompt) + 1},
     })
 
 
@@ -53,6 +54,8 @@ def test_gate(monkeypatch):
     assert not proxy.eligible("/v1/chat/completions", REQUEST)
     assert not proxy.eligible(ENDPOINT, {**REQUEST, "seed": 4, "temperature": 0.7})
     assert not proxy.eligible(ENDPOINT, {**REQUEST, "stream": False})
+    assert not proxy.eligible(ENDPOINT, {**REQUEST, "return_weight_versions": True})
+    assert proxy.eligible(ENDPOINT, {**REQUEST, "return_weight_versions": False})
 
 
 def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
@@ -217,6 +220,76 @@ def test_single_token_releases_prefill_without_running_decode():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("prompt_len", "override_max_tokens"), [(127, None), (2, 1)])
+def test_decoder_budget_of_one_finishes_on_prefill_token(prompt_len, override_max_tokens):
+    prompt = [13] * prompt_len
+    requested = {**REQUEST, "prompt": prompt}
+    releases = []
+
+    class Completion:
+        model_config = NS(max_model_len=128)
+        default_sampling_params = {}
+
+        def _extract_prompt_len(self, engine_input):
+            return len(engine_input)
+
+        async def create_completion(self, request):
+            pytest.fail("Expected the stream hook after Core creates the result iterator")
+
+        async def completion_stream_generator(self, *args, **kwargs):
+            pytest.fail("D must not run the native stream with a consumed budget")
+            yield
+
+    class OutputProcessor:
+        def add_request(self, request):
+            pytest.fail("D must not admit a request with a consumed budget")
+
+    def get_max_tokens(model_len, max_tokens, input_len, defaults, override, *, truncate_prompt_tokens):
+        assert (model_len, max_tokens, input_len, defaults, override, truncate_prompt_tokens) == (
+            128, 2, prompt_len, {}, override_max_tokens, None,
+        )
+        return min(model_len - input_len, max_tokens, override or max_tokens)
+
+    frontend.install(Completion, OutputProcessor, get_max_tokens)
+    completion = Completion()
+    completion.override_max_tokens = override_max_tokens
+
+    async def native_results():
+        pytest.fail("D must not begin generation with a consumed budget")
+        yield
+
+    async def send_d(request):
+        body = json.loads(request.content)
+        params = body["kv_transfer_params"]
+        if params[protocol.FIRST_TOKEN_KEY].get("release_only"):
+            releases.append(params["transfer_id"])
+            return httpx.Response(200, json={})
+        assert body["prompt"] == prompt
+        request = NS(kv_transfer_params=params, max_tokens=body["max_tokens"], truncate_prompt_tokens=None)
+        stream = completion.completion_stream_generator(request, [prompt], native_results())
+        return httpx.Response(200, text="".join([chunk async for chunk in stream]))
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p",
+                              transport=httpx.MockTransport(lambda _: prefill_reply(prompt))) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            chunks = [chunk async for chunk in proxy.stream_first_token(
+                prefill, 0, decode, ENDPOINT, requested, "req")]
+            assert frame(chunks[0])["choices"][0]["token_ids"] == [17]
+            assert frame(chunks[1])["choices"] == [{"index": 0, "text": "", "logprobs": None,
+                                                    "finish_reason": "length"}]
+            assert frame(chunks[2])["usage"] == {"prompt_tokens": prompt_len, "completion_tokens": 1,
+                                                 "total_tokens": prompt_len + 1}
+            assert chunks[3:] == ["data: [DONE]\n\n"]
+            await asyncio.gather(*tuple(proxy._cleanup_tasks))
+            assert releases == ["xfer-req"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("ending", "acknowledged", "message"), [
     ("done", False, "acknowledging"),
     ("error", False, "D rejected request"),
@@ -285,14 +358,21 @@ def test_frontend_seeds_text_state_once_and_confirms_decoder_stream():
                 self.request_states[request.request_id] = NS(detokenizer=Detokenizer())
 
     class Completion:
+        model_config = NS(max_model_len=128)
+        default_sampling_params = {}
+        override_max_tokens = None
+
+        def _extract_prompt_len(self, engine_input):
+            return len(engine_input)
+
         async def create_completion(self, request):
             return request
 
-        async def completion_stream_generator(self, request):
+        async def completion_stream_generator(self, request, engine_inputs, result_generator):
             yield proxy._sse({"choices": [{"text": "B", "token_ids": [18]}]})
             yield "data: [DONE]\n\n"
 
-    frontend.install(Completion, OutputProcessor)
+    frontend.install(Completion, OutputProcessor, lambda *a, **kw: 2)
     req = NS(request_id="req", prompt_token_ids=[13, 14], resumable=False,
              sampling_params=NS(extra_args={"kv_transfer_params": params}, detokenize=True,
                                 logprobs=None, prompt_logprobs=None, stop=None))
@@ -304,7 +384,7 @@ def test_frontend_seeds_text_state_once_and_confirms_decoder_stream():
 
     async def run():
         chunks = [chunk async for chunk in Completion().completion_stream_generator(
-            NS(kv_transfer_params=params))]
+            NS(kv_transfer_params=params, max_tokens=2, truncate_prompt_tokens=None), [[13, 14]], None)]
         assert frame(chunks[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
 
     asyncio.run(run())

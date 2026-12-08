@@ -68,6 +68,7 @@ def eligible(endpoint, data):
                 "use_beam_search",
                 "return_token_offsets",
                 "return_routed_experts",
+                "return_weight_versions",
                 "bad_words",
             )
         )
@@ -167,6 +168,12 @@ def _sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
+def _end_completion(response_identity, usage):
+    if usage is not None:
+        yield _sse(dict(response_identity, object="text_completion", choices=[], usage=usage))
+    yield "data: [DONE]\n\n"
+
+
 async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
     decode = dict(decode, model=data.get("model"))
@@ -209,25 +216,19 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         if data.get("return_token_ids"):
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
+        usage = result["usage"] if options.get("include_usage") else None
+        continuous_usage = usage if options.get("continuous_usage_stats") else None
         chunk = dict(response_identity, object="text_completion", choices=[first_choice])
         # Detokenization can hide a sampled special token or buffer a partial
         # UTF-8 character. Identify the generated token without requiring clients
         # to request (and receive) the entire prompt's token IDs.
         chunk[FIRST_TOKEN_KEY] = identity(handoff)
-        if options.get("include_usage") and options.get("continuous_usage_stats"):
-            chunk["usage"] = result["usage"]
+        if continuous_usage is not None:
+            chunk["usage"] = continuous_usage
         yield _sse(chunk)
         if finished:
-            if options.get("include_usage"):
-                yield _sse(
-                    dict(
-                        response_identity,
-                        object="text_completion",
-                        choices=[],
-                        usage=result["usage"],
-                    )
-                )
-            yield "data: [DONE]\n\n"
+            for frame in _end_completion(response_identity, usage):
+                yield frame
             return
 
         body = dict(data)
@@ -259,9 +260,20 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                     yield "data: [DONE]\n\n"
                     return
                 if not decoder_acknowledged:
-                    if not chunk.get("choices"):
-                        continue
                     ack = chunk.pop(FIRST_TOKEN_KEY, None)
+                    if not chunk.get("choices"):
+                        if ack == dict(identity(handoff), output_budget=1):
+                            final_choice = {"index": 0, "text": "", "logprobs": None,
+                                            "finish_reason": "length"}
+                            final_chunk = dict(response_identity, object="text_completion",
+                                               choices=[final_choice])
+                            if continuous_usage is not None:
+                                final_chunk["usage"] = continuous_usage
+                            yield _sse(final_chunk)
+                            for frame in _end_completion(response_identity, usage):
+                                yield frame
+                            return
+                        continue
                     if ack != identity(handoff):
                         raise ValueError(
                             "Decoder lacks HCU first-token support; upgrade D before enabling the proxy"

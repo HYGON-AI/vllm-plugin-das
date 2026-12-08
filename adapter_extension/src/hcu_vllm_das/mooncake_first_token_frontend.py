@@ -36,7 +36,8 @@ def validate_request(request, config):
     if not config.use_v2_model_runner:
         raise ValueError("Mooncake first-token handoff requires the V2 model runner")
     if (request.n not in (None, 1) or request.stop or request.echo
-            or request.logprobs is not None or request.prompt_logprobs is not None):
+            or request.logprobs is not None or request.prompt_logprobs is not None
+            or request.return_weight_versions):
         raise ValueError("Unsupported Mooncake first-token completion options")
     if is_producer:
         if handoff.get("release_only") or request.max_tokens != 1:
@@ -59,7 +60,7 @@ def validate_request(request, config):
         raise ValueError("Mooncake first-token handoff ID exceeds the model vocabulary")
 
 
-def install(completion, output_processor):
+def install(completion, output_processor, get_max_tokens):
     original_create = completion.create_completion
     original_stream = completion.completion_stream_generator
     original_add = output_processor.add_request
@@ -74,11 +75,29 @@ def install(completion, output_processor):
         return await original_create(self, request, *args, **kwargs)
 
     @wraps(original_stream)
-    async def completion_stream_generator(self, request, *args, **kwargs):
+    async def completion_stream_generator(self, request, engine_inputs, result_generator, *args, **kwargs):
         params = request.kv_transfer_params
         handoff = handoff_params(params)
         pending_ack = handoff is not None and params.get("do_remote_prefill") is True
-        stream = original_stream(self, request, *args, **kwargs)
+        if pending_ack:
+            max_tokens = get_max_tokens(
+                self.model_config.max_model_len,
+                request.max_tokens,
+                self._extract_prompt_len(engine_inputs[0]),
+                self.default_sampling_params,
+                self.override_max_tokens,
+                truncate_prompt_tokens=request.truncate_prompt_tokens,
+            )
+            if max_tokens == 1:
+                # D's budget is already consumed by P's token. The native
+                # iterator submits work only once iterated, so close it here.
+                await result_generator.aclose()
+                marker = dict(identity(handoff), output_budget=max_tokens)
+                yield "data: " + json.dumps({FIRST_TOKEN_KEY: marker}) + "\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+        stream = original_stream(self, request, engine_inputs, result_generator, *args, **kwargs)
         try:
             async for chunk in stream:
                 if pending_ack and chunk.startswith("data: ") and chunk[6:].strip() != "[DONE]":
@@ -128,7 +147,9 @@ def activate(context):
         return
     completion = import_module("vllm.entrypoints.openai.completion.serving")
     output = import_module("vllm.v1.engine.output_processor")
-    _installed = install(completion.OpenAIServingCompletion, output.OutputProcessor)
+    _installed = install(
+        completion.OpenAIServingCompletion, output.OutputProcessor, completion.get_max_tokens,
+    )
 
 
 def check_health():
