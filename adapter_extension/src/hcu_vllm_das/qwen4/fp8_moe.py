@@ -150,29 +150,44 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         logger.info_once("Using Qwen4 HCU AITER channel-FP8 MoE with canonical weights")
 
 
+def _is_channel_fp8_scheme(scheme, quant_format):
+    if scheme is None:
+        return False
+    w, a = scheme.get("weights"), scheme.get("input_activations")
+    return (
+        (scheme.get("format") or quant_format) == "float-quantized"
+        and scheme.get("output_activations") is None
+        and w is not None and a is not None
+        and w.type == a.type == "float" and w.num_bits == a.num_bits == 8
+        and w.strategy == "channel" and a.strategy == "token"
+        and w.symmetric and a.symmetric and not w.dynamic and a.dynamic
+        and w.block_structure is None and a.block_structure is None
+    )
+
+
 class Qwen4ChannelConfig(CompressedTensorsConfig):
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
             return super().get_quant_method(layer, prefix)
-        _validate(layer.moe_config)
         schemes = [
             self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
             for expert in range(layer.moe_config.num_logical_experts)
             for projection in (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                                layer.ckpt_down_proj_name)
         ]
+        # Dense FP8 targets do not imply that routed experts use FP8 as well.
+        # Let Core retain dispatch (and validation) for every other scheme.
+        if not all(_is_channel_fp8_scheme(s, self.quant_format) for s in schemes):
+            return super().get_quant_method(layer, prefix)
         if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
             raise ValueError("Qwen4 HCU AITER requires identical non-ignored expert schemes")
+        if (self.kv_cache_scheme is not None or self.transform_config is not None
+                or self.online_quantization_config is not None
+                or self._qwen4_pipeline_parallel_size != 1):
+            raise ValueError("Qwen4 HCU FP8 AITER requires PP1 without CT KV, transforms or online quantization")
+        _validate(layer.moe_config)
         scheme = schemes[0]
         w, a = scheme["weights"], scheme["input_activations"]
-        if not (
-            scheme["format"] == "float-quantized" and scheme.get("output_activations") is None
-            and a is not None and w.type == a.type == "float" and w.num_bits == a.num_bits == 8
-            and w.strategy == "channel" and a.strategy == "token"
-            and w.symmetric and a.symmetric and not w.dynamic and a.dynamic
-            and w.block_structure is None and a.block_structure is None
-        ):
-            raise ValueError("Qwen4 HCU AITER requires channel FP8 weights and dynamic token FP8 inputs")
         return Qwen4ChannelMethod(w, a, layer.moe_config)
 
 
@@ -184,15 +199,18 @@ def local_config(config):
     source = config.quant_config
     if not isinstance(source, CompressedTensorsConfig) or not _is_hcu_gfx938():
         return config
-    if (source.kv_cache_scheme is not None or source.transform_config is not None
-            or source.online_quantization_config is not None
-            or config.parallel_config.pipeline_parallel_size != 1):
-        raise ValueError("Qwen4 HCU FP8 AITER requires PP1 without CT KV, transforms or online quantization")
+    if not any(_is_channel_fp8_scheme(s, source.quant_format)
+               for s in source.target_scheme_map.values()):
+        return config
     quant = Qwen4ChannelConfig(
         target_scheme_map=deepcopy(source.target_scheme_map), ignore=deepcopy(source.ignore),
         quant_format=source.quant_format, config=deepcopy(source.config),
+        kv_cache_scheme=deepcopy(source.kv_cache_scheme),
         total_num_heads=source.total_num_heads, total_num_kv_heads=source.total_num_kv_heads,
     )
+    quant.transform_config = deepcopy(source.transform_config)
+    quant.online_quantization_config = deepcopy(source.online_quantization_config)
+    quant._qwen4_pipeline_parallel_size = config.parallel_config.pipeline_parallel_size
     quant.packed_modules_mapping = deepcopy(source.packed_modules_mapping)
     quant._add_fused_moe_to_target_scheme_map()
     result = copy(config)
