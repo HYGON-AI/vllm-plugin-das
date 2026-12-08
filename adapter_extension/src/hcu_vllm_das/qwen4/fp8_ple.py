@@ -8,6 +8,45 @@ from pathlib import Path
 
 
 @functools.lru_cache(maxsize=16)
+def _resolve_weight_directory(model_path, revision, download_dir, ignore_patterns):
+    if Path(model_path).is_dir():
+        return model_path
+
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    loader = DefaultModelLoader(
+        LoadConfig(
+            load_format="safetensors",
+            download_dir=download_dir,
+            ignore_patterns=list(ignore_patterns),
+        )
+    )
+    directory, _, _, _ = loader._prepare_weights(
+        model_path,
+        subfolder=None,
+        revision=revision,
+        fall_back_to_pt=False,
+        allow_patterns_overrides=None,
+    )
+    return directory
+
+
+def _checkpoint_directory(vllm_config):
+    model_config = vllm_config.model_config
+    load_config = vllm_config.load_config
+    ignore_patterns = load_config.ignore_patterns or ()
+    if isinstance(ignore_patterns, str):
+        ignore_patterns = (ignore_patterns,)
+    return _resolve_weight_directory(
+        str(model_config.model_weights or model_config.model),
+        model_config.revision,
+        load_config.download_dir,
+        tuple(ignore_patterns),
+    )
+
+
+@functools.lru_cache(maxsize=16)
 def checkpoint_has_bf16_ple_projection(model_path: str, layer_idx: int) -> bool:
     """Inspect safetensors metadata, without materializing model weights.
 
@@ -20,9 +59,15 @@ def checkpoint_has_bf16_ple_projection(model_path: str, layer_idx: int) -> bool:
 
     directory = Path(model_path)
     index_path = directory / "model.safetensors.index.json"
-    if not index_path.is_file():
-        return False
-    weight_map = json.loads(index_path.read_text())["weight_map"]
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+    else:
+        # Hub repositories may store the whole checkpoint in a single file.
+        weights = list(directory.glob("*.safetensors"))
+        if len(weights) != 1:
+            return False
+        with safe_open(str(weights[0]), framework="pt", device="cpu") as f:
+            weight_map = dict.fromkeys(f.keys(), weights[0].name)
     keys = []
     for projection in ("key_proj", "value_proj"):
         suffix = f"layers.{layer_idx}.ple.{projection}.weight"
@@ -69,7 +114,7 @@ def install(ple_layer_cls):
         if isinstance(
             quant_config, CompressedTensorsConfig
         ) and checkpoint_has_bf16_ple_projection(
-            str(vllm_config.model_config.model), layer_idx
+            _checkpoint_directory(vllm_config), layer_idx
         ):
             quant_config = copy.copy(quant_config)
             # Include serialized shard names for fused-module ignore matching.
