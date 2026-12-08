@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from types import SimpleNamespace as NS
+import sys
 
 import pytest
 
@@ -27,12 +28,82 @@ def configuration(ranks=8):
         offload_config=None)
 
 
-@pytest.mark.parametrize('ranks', [4, 8])
-def test_eager_admission_preserves_owners(ranks):
-    cfg = configuration(ranks)
+@pytest.mark.parametrize('tp,dp', [(1, 4), (1, 8), (2, 2), (2, 4), (4, 2)])
+def test_eager_admission_preserves_owners(tp, dp):
+    cfg = configuration(dp)
+    cfg.parallel_config.tensor_parallel_size = tp
     before = deepcopy(cfg)
     runtime.validate_config(cfg)
     assert cfg == before
+
+
+@pytest.mark.parametrize('tp,dp', [(1, 4), (1, 8), (2, 2), (2, 4), (4, 2)])
+def test_transport_uses_ep_world_and_keeps_dp_ownership(monkeypatch, tp, dp):
+    from vllm.model_executor.layers.fused_moe import all2all_utils
+
+    cfg = configuration(dp)
+    cfg.parallel_config.tensor_parallel_size = tp
+    calls = []
+    buffer = object()
+
+    class Buffer:
+        @staticmethod
+        def get_low_latency_rdma_size_hint(*args, **kwargs):
+            calls.append(('hint', args, kwargs))
+            return 4096
+
+    def make_kwargs(*args):
+        calls.append(('kwargs', args))
+        return {'num_rdma_bytes': 1024}
+
+    def create(kwargs, cls):
+        assert cls is Buffer and kwargs == {'num_rdma_bytes': 4096}
+        return buffer
+
+    manager = NS(world_size=tp * dp, dp_world_size=dp, internode=False,
+        _make_all2all_kwargs=make_kwargs, handle_cache=NS(get_or_create=create))
+    monkeypatch.setattr(all2all_utils, 'get_ep_all2all_manager', lambda: manager)
+    monkeypatch.setitem(sys.modules, 'deep_ep', NS(Buffer=Buffer))
+
+    def with_transport(source, actual_buffer, *, capacity):
+        assert source == 'source' and actual_buffer is buffer and capacity == 384
+        return NS()
+
+    name = 'hcu_vllm_das.models.hy_v4_flash.deepep1536_w4a8_moe'
+    monkeypatch.setitem(sys.modules, name, NS(FlashDeepEP1536Config=NS(with_transport=with_transport)))
+    result = runtime.make_quant_config('source', cfg)
+    assert result._runner_owned
+    assert calls[0] == ('kwargs', (384, 1536, tp * dp, 512, 512 // (tp * dp)))
+    assert calls[1][1] == (384, 1536, tp * dp, 512)
+    manager.dp_world_size = tp * dp + 1
+    with pytest.raises(ValueError, match='manager'):
+        runtime.make_quant_config('source', cfg)
+
+
+@pytest.mark.parametrize('tp,dp', [(1, 4), (1, 8), (2, 2), (2, 4), (4, 2)])
+def test_core_expert_partition_preserves_dense_tp_and_dp(monkeypatch, tp, dp):
+    import torch
+    from vllm.model_executor.layers.fused_moe import config as core
+    from hcu_vllm_das.models.hy_v4_flash.deepep1536_w4a8_moe import FlashDeepEP1536Method
+
+    cfg = configuration(dp)
+    cfg.parallel_config.tensor_parallel_size = tp
+    for rank in range(tp * dp):
+        monkeypatch.setattr(core, 'get_dp_group', lambda: NS(rank_in_group=rank // tp))
+        monkeypatch.setattr(core, 'get_tensor_model_parallel_rank', lambda: rank % tp)
+        parallel = core.FusedMoEParallelConfig.make(tp, 1, dp, 1, cfg.parallel_config)
+        assert (parallel.tp_size, parallel.dp_size, parallel.ep_size, parallel.ep_rank) == (1, dp, tp * dp, rank)
+        moe = NS(moe_parallel_config=parallel, moe_backend='deep_gemm', num_experts=512,
+            num_logical_experts=512, num_local_experts=512 // (tp * dp), hidden_dim=1536,
+            intermediate_size=1536, experts_per_token=16, in_dtype=torch.bfloat16,
+            activation=NS(value='silu'), has_bias=False, is_lora_enabled=False,
+            swiglu_limit=10, swiglu_alpha=None, swiglu_beta=None,
+            apply_router_weight_on_input=False, max_num_tokens=384)
+        buffer = NS(group=NS(size=lambda: tp * dp, rank=lambda: rank),
+            runtime=NS(get_num_rdma_ranks=lambda: 1), low_latency_mode=True, num_rdma_bytes=4096)
+        method = FlashDeepEP1536Method(moe, buffer, 384)
+        assert method._ranks == tp * dp and method._local == 512 // (tp * dp)
+        assert (cfg.parallel_config.tensor_parallel_size, cfg.parallel_config.data_parallel_size) == (tp, dp)
 
 
 @pytest.mark.parametrize('section,field,value', [

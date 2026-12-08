@@ -13,18 +13,19 @@ def validate_config(config, *, enable_eplb=False):
     model, parallel = config.model_config, config.parallel_config
     if not requested(model):
         raise ValueError('Native1536 LL requires explicit flash_deepep_native1536=true')
-    ranks = parallel.data_parallel_size
-    if (ranks not in (4, 8) or parallel.tensor_parallel_size != 1
+    dp = parallel.data_parallel_size
+    topology = parallel.tensor_parallel_size, dp
+    if (topology not in ((1, 4), (1, 8), (2, 2), (2, 4), (4, 2))
             or not parallel.enable_expert_parallel
             or parallel.all2all_backend != 'deepep_low_latency'
-            or not 0 <= parallel.data_parallel_rank < ranks
+            or not 0 <= parallel.data_parallel_rank < dp
             or any(getattr(parallel, name) != 1 for name in (
                 'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
             or any(getattr(parallel, name, False) for name in (
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep',
                 'use_sequence_parallel_moe', 'enable_fault_tolerance'))
             or enable_eplb or parallel.eplb_config.num_redundant_experts != 0):
-        raise ValueError('Native1536 LL trial requires intranode TP1/DP4-8/EP4-8')
+        raise ValueError('Native1536 LL trial requires intranode TP1DP4/8, TP2DP2/4 or TP4DP2 with EP=TP*DP')
     if (not model.enforce_eager or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash'
             or model.quantization != 'compressed-tensors'
@@ -51,9 +52,10 @@ def make_quant_config(source, config):
     from .deepep1536_w4a8_moe import FlashDeepEP1536Config
 
     validate_config(config)
-    ranks = config.parallel_config.data_parallel_size
+    dp = config.parallel_config.data_parallel_size
+    ranks = config.parallel_config.tensor_parallel_size * dp
     manager = get_ep_all2all_manager()
-    if manager.world_size != ranks or manager.dp_world_size != ranks or manager.internode:
+    if manager.world_size != ranks or manager.dp_world_size != dp or manager.internode:
         raise ValueError('Native1536 LL transport requires one intranode Core EP manager')
     kwargs = manager._make_all2all_kwargs(384, 1536, ranks, 512, 512 // ranks)
     kwargs['num_rdma_bytes'] = max(kwargs['num_rdma_bytes'],

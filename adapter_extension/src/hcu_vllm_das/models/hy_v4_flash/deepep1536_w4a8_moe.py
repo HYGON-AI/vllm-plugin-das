@@ -125,7 +125,8 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
         ranks = parallel.ep_size
         local = 512 // ranks if ranks in (4, 8) else 0
         if (sys.byteorder != 'little' or ranks not in (4, 8)
-                or (parallel.tp_size, parallel.dp_size, parallel.pcp_size) != (1, ranks, 1)
+                or parallel.tp_size != 1 or parallel.pcp_size != 1
+                or (ranks, parallel.dp_size) not in ((4, 4), (8, 8), (4, 2), (8, 4), (8, 2))
                 or not parallel.use_ep or parallel.enable_eplb or parallel.is_sequence_parallel
                 or parallel.all2all_backend != 'deepep_low_latency' or moe.moe_backend != 'deep_gemm'
                 or (moe.num_experts, moe.num_logical_experts, moe.num_local_experts,
@@ -136,7 +137,7 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
                 or moe.apply_router_weight_on_input or type(moe.max_num_tokens) is not int
                 or type(capacity) is not int or capacity not in (64, 384)
                 or not capacity <= moe.max_num_tokens <= 8192):
-            raise ValueError('Flash native1536 LL requires TP1/DP4-8/EP4-8 and latent W4A8 geometry')
+            raise ValueError('Flash native1536 LL requires EP4/8 with unsharded latent W4A8 experts and matching DP')
         if (buffer.group.size() != ranks or buffer.group.rank() != parallel.ep_rank
                 or buffer.runtime.get_num_rdma_ranks() != 1
                 or not buffer.low_latency_mode or buffer.num_rdma_bytes <= 0):
