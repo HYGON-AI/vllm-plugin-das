@@ -373,7 +373,12 @@ def apply_aiter_int8_moe(
         "triton",
         "moe_c",
     )
-    unsupported_provider = asm_only and solution != "asm"
+    # Hy3 EP8 currently qualifies only AITER's raw-layout Triton plan.
+    # Do not silently admit a future ASM/MOE_C packing plan for this geometry.
+    hy3_ep8 = (getattr(parallel, 'use_ep', False)
+               and getattr(parallel, 'ep_size', 1)==8
+               and global_num_experts==192 and problem[1:]==(24,3072,4096,4096,8))
+    unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
         reason = (
             "config-miss"
