@@ -53,3 +53,16 @@ def validate_moe_config(config, moe):
     p = moe.moe_parallel_config
     if (moe.tp_size, moe.dp_size, moe.ep_size, moe.pcp_size) != (8, 4, 1, 1) or p.use_ep:
         raise ValueError("Mixed TP/DP requires Core's eight-way routed weight sharding")
+
+
+def moe_input_capacity(config, moe):
+    """Account for Core's DP all-gather before routed expert execution."""
+    capacity = moe.max_num_tokens
+    if type(capacity) is not int or capacity <= 0:
+        raise ValueError("MoE token capacity must be a positive integer")
+    if requested(config):
+        validate_moe_config(config, moe)
+        # max_num_tokens is the scheduler's per-DP budget. AgRs dispatch gathers
+        # DP inputs; TP replicas have identical tokens and add no further factor.
+        return capacity * moe.dp_size
+    return capacity

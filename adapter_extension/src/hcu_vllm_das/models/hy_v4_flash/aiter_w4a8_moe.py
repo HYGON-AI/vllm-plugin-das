@@ -135,12 +135,16 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise ValueError('Flash AITER W4A8 requires explicit moe_backend=aiter')
         from vllm.config import get_current_vllm_config
         from .quantization import _validate_aiter_w4a8_weight_residency
+        from .tp_dp_runtime import moe_input_capacity
 
         # Core only guarantees its current config while constructing weights.
+        config = get_current_vllm_config()
         self._raw_offload = _validate_aiter_w4a8_weight_residency(
-            get_current_vllm_config()
+            config
         )
-        return super().create_weights(layer, *args, **kwargs)
+        result = super().create_weights(layer, *args, **kwargs)
+        self._max_input_tokens = moe_input_capacity(config, self.moe)
+        return result
 
     def process_weights_after_loading(self, layer):
         if getattr(self, '_weights_processed', False) or getattr(self, '_prepared', None) is not None:
@@ -175,7 +179,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 raise RuntimeError('AITER has no W4A8 configuration for these experts')
         else:
             self._vendor_config = self._config_for_tokens(1)
-            self._config_for_tokens(self.moe.max_num_tokens)
+            self._config_for_tokens(getattr(self, '_max_input_tokens', self.moe.max_num_tokens))
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
         w2 = ct_to_aiter_packed(packed_byte_view(layer.w2_weight_packed))
         if raw_offload:
@@ -245,13 +249,20 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise RuntimeError('AITER W4A8 raw offload parameter schema/device changed')
         if x.dtype != torch.bfloat16 or not _device_supported(x):
             raise ValueError('AITER W4A8 requires gfx938 or gfx936 BF16 activations')
-        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self.moe.max_num_tokens
+        capacity = getattr(self, '_max_input_tokens', self.moe.max_num_tokens)
+        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > capacity
                 or topk_ids.shape != topk_weights.shape or topk_ids.ndim != 2
                 or topk_ids.shape != (x.shape[0], self.moe.experts_per_token)
                 or topk_ids.dtype not in (torch.int32, torch.int64)
                 or topk_weights.dtype != torch.float32
                 or topk_ids.device != x.device or topk_weights.device != x.device):
-            raise ValueError('Invalid AITER W4A8 activation/router shape, dtype or capacity')
+            raise ValueError(
+                'Invalid AITER W4A8 activation/router shape, dtype or capacity: '
+                f'x={tuple(x.shape)}/{x.dtype}, hidden={self.hidden}, '
+                f'ids={tuple(topk_ids.shape)}/{topk_ids.dtype}, '
+                f'weights={tuple(topk_weights.shape)}/{topk_weights.dtype}, '
+                f'topk={self.moe.experts_per_token}, capacity={capacity}, '
+                f'devices={x.device}/{topk_ids.device}/{topk_weights.device}')
         if torch.cuda.is_current_stream_capturing() and not self._graph_admitted:
             raise RuntimeError('Eager AITER W4A8 configuration cannot capture a Graph')
         if x.shape[0] == 0:
