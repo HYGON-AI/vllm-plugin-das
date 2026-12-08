@@ -223,12 +223,18 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         p = self.moe.moe_parallel_config
+        from .tp_dp_runtime import requested, validate_moe_config
+
+        config = get_current_vllm_config()
+        mixed_tp_dp = requested(config)
+        if mixed_tp_dp:
+            validate_moe_config(config, self.moe)
         if (
             sys.byteorder != "little"
             or params_dtype != torch.bfloat16
             or self.moe.in_dtype != torch.bfloat16
             or self.moe.ep_size != 1
-            or self.moe.dp_size != 1
+            or (self.moe.dp_size != 1 and not mixed_tp_dp)
             or self.moe.pcp_size != 1
             or p.use_ep
             or p.enable_eplb

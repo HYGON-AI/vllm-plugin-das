@@ -186,7 +186,11 @@ _validate_channel_w4a8_config = validate_channel_w4a8_config
 def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
     """Admission only: ordinary TP; not an assertion of distributed acceptance."""
     from .deepep1536_runtime import requested, validate_config
+    from .tp_dp_runtime import requested as tp_dp_requested, validate_config as validate_tp_dp
 
+    if tp_dp_requested(vllm_config):
+        validate_tp_dp(vllm_config, enable_eplb=enable_eplb)
+        return
     if requested(vllm_config.model_config):
         validate_config(vllm_config, enable_eplb=enable_eplb)
         return

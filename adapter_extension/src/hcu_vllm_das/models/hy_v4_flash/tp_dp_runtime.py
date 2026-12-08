@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in eager TP2/DP4 trials using Core's native gather/reduce-scatter."""
+
+
+def requested(config):
+    value = (getattr(config, "additional_config", None) or {}).get("hy4_flash_tp_dp", False)
+    if type(value) is not bool:
+        raise ValueError("hy4_flash_tp_dp must be a boolean")
+    return value
+
+
+def validate_config(config, *, enable_eplb=False):
+    model, parallel = config.model_config, config.parallel_config
+    if not requested(config):
+        raise ValueError("Mixed TP/DP requires explicit hy4_flash_tp_dp=true")
+    if (
+        (parallel.tensor_parallel_size, parallel.data_parallel_size) != (2, 4)
+        or not 0 <= parallel.data_parallel_rank < 4
+        or parallel.all2all_backend != "allgather_reducescatter"
+        or any(getattr(parallel, field) != 1 for field in (
+            "pipeline_parallel_size", "prefill_context_parallel_size",
+            "decode_context_parallel_size"))
+        or any(getattr(parallel, field, False) for field in (
+            "enable_expert_parallel", "enable_elastic_ep", "enable_eplb",
+            "enable_dbo", "use_sequence_parallel_moe", "enable_fault_tolerance"))
+        or enable_eplb or parallel.eplb_config.num_redundant_experts != 0
+    ):
+        raise ValueError("Mixed TP/DP trial requires TP2/DP4 without EP/PP/CP/SP")
+    if (
+        not model.enforce_eager or not config.use_v2_model_runner
+        or model.hf_text_config.model_type != "hy_v4_flash"
+        or getattr(model.hf_text_config, "flash_deepep_native1536", False)
+        or model.quantization != "compressed-tensors"
+        or config.kernel_config.moe_backend != "aiter"
+        or config.speculative_config is not None
+        or config.kv_transfer_config is not None
+        or config.attention_config.hisparse_config is not None
+        or config.lora_config is not None
+    ):
+        raise ValueError("Mixed TP/DP trial requires eager AITER W4A8 and local KV")
+    mm = model.multimodal_config
+    if mm is not None and not mm.language_model_only:
+        raise ValueError("Mixed TP/DP initial trial requires language-model-only")
+    from .quantization import _validate_aiter_w4a8_weight_residency
+
+    if _validate_aiter_w4a8_weight_residency(config):
+        raise ValueError("Mixed TP/DP trial requires resident expert weights")
+
+
+def validate_moe_config(config, moe):
+    """Core shards routed FFN width across TP*DP, but attention stays TP2."""
+    validate_config(config)
+    p = moe.moe_parallel_config
+    if (moe.tp_size, moe.dp_size, moe.ep_size, moe.pcp_size) != (8, 4, 1, 1) or p.use_ep:
+        raise ValueError("Mixed TP/DP requires Core's eight-way routed weight sharding")
