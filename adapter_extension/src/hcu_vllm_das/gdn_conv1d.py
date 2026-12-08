@@ -32,13 +32,15 @@ _UNSUPPORTED_ACTIVATION = object()
 _installed = None
 _installing = False
 _failure = None
+_kernel = None
+_resolving = False
 _lock = threading.RLock()
 
 
 def _after_fork_child():
     global _lock, _failure
     _lock = threading.RLock()
-    if _installing and _failure is None:
+    if (_installing or _resolving) and _failure is None:
         _failure = "inherited incomplete HCU causal conv1d activation; spawn a fresh process"
 
 
@@ -132,7 +134,7 @@ def _seq_lens_cpu(query_start_loc: torch.Tensor) -> torch.Tensor:
     return query_start_loc.diff().to("cpu")
 
 
-def _validate_abis(official, kernel, pad_slot_id, null_block_id):
+def _validate_core_abi(official, pad_slot_id, null_block_id):
     require_exact_signature(
         official, f"{_OWNER}.causal_conv1d_fn",
         positional=("x", "weight", "bias", "conv_states", "query_start_loc",
@@ -142,6 +144,9 @@ def _validate_abis(official, kernel, pad_slot_id, null_block_id):
                   "pad_slot_id": pad_slot_id, "null_block_id": null_block_id,
                   "metadata": None, "validate_data": False},
     )
+
+
+def _validate_vendor_abi(kernel):
     require_exact_signature(
         kernel, "causal_conv1d.causal_conv1d_fn_hcu",
         positional=("x", "weight", "bias", "initial_states", "query_start_loc",
@@ -153,7 +158,37 @@ def _validate_abis(official, kernel, pad_slot_id, null_block_id):
     )
 
 
-def _build_wrapper(official, kernel, PAD_SLOT_ID, NULL_BLOCK_ID):
+def _get_kernel():
+    """Admit the optional vendor once, only for a claimed call; latch failure."""
+    global _kernel, _resolving, _failure
+    with _lock:
+        check_health()
+        if _resolving:
+            _failure = "recursive HCU causal conv1d provider admission"
+            raise RuntimeError(_failure)
+        if _kernel is None:
+            _resolving = True
+            try:
+                candidate = _hcu_conv1d_fn()
+                _validate_vendor_abi(candidate)
+                if _failure is not None:
+                    raise RuntimeError(_failure)
+                _kernel = candidate
+            except BaseException as error:
+                if _failure is None:
+                    _failure = "HCU causal conv1d provider admission failed"
+                    # Publish refusal before formatting an arbitrary exception.
+                    try:
+                        _failure += f": {type(error).__name__}: {error}"
+                    except BaseException:
+                        pass
+                raise RuntimeError(_failure) from error
+            finally:
+                _resolving = False
+        return _kernel
+
+
+def _build_wrapper(official, PAD_SLOT_ID, NULL_BLOCK_ID):
     @wraps(official)
     def hcu_causal_conv1d_fn(
         x,
@@ -203,6 +238,7 @@ def _build_wrapper(official, kernel, PAD_SLOT_ID, NULL_BLOCK_ID):
                 metadata=metadata,
                 validate_data=validate_data,
             )
+        kernel = _get_kernel()
         vendor_cache_indices = cache_indices
         if (
             cache_indices is not None
@@ -235,7 +271,7 @@ def _build_wrapper(official, kernel, PAD_SLOT_ID, NULL_BLOCK_ID):
 
 
 def install(*, importer=importlib.import_module) -> bool:
-    """Preflight and publish the single Core binding once per process."""
+    """Validate and publish the Core wrapper without importing the optional vendor."""
     global _installed, _installing, _failure
     with _lock:
         if _failure is not None:
@@ -254,10 +290,9 @@ def install(*, importer=importlib.import_module) -> bool:
             official = getattr(module, "causal_conv1d_fn", None)
             if official is not getattr(importer(_CANONICAL), "causal_conv1d_fn", None):
                 raise RuntimeError(f"{_OWNER}.causal_conv1d_fn has a foreign owner")
-            kernel = _hcu_conv1d_fn()
             constants = importer("vllm.v1.attention.backends.utils")
-            _validate_abis(official, kernel, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
-            wrapper = _build_wrapper(official, kernel, constants.PAD_SLOT_ID,
+            _validate_core_abi(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
+            wrapper = _build_wrapper(official, constants.PAD_SLOT_ID,
                                      constants.NULL_BLOCK_ID)
             if _failure is not None:
                 raise RuntimeError(_failure)

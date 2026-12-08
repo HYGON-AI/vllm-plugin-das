@@ -38,6 +38,8 @@ def _provider_and_module(monkeypatch: pytest.MonkeyPatch, enabled: bool):
     monkeypatch.setattr(provider, "_installed", None)
     monkeypatch.setattr(provider, "_installing", False)
     monkeypatch.setattr(provider, "_failure", None)
+    monkeypatch.setattr(provider, "_kernel", None)
+    monkeypatch.setattr(provider, "_resolving", False)
     return provider, gdn
 
 

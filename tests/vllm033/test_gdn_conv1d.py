@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Portable contracts for conv1d admission, routing and metadata safety."""
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+import sys
 
 import pytest
 import torch
@@ -24,6 +25,8 @@ def runtime(monkeypatch):
     monkeypatch.setattr(provider, "_installed", None)
     monkeypatch.setattr(provider, "_installing", False)
     monkeypatch.setattr(provider, "_failure", None)
+    monkeypatch.setattr(provider, "_kernel", None)
+    monkeypatch.setattr(provider, "_resolving", False)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "1")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -54,6 +57,7 @@ def runtime(monkeypatch):
     def load():
         imports.append(True)
         return native
+    original_loader = provider._hcu_conv1d_fn
     monkeypatch.setattr(provider, "_hcu_conv1d_fn", load)
     inputs = dict(
         x=CudaTensor(torch.zeros(4, 7)), weight=CudaTensor(torch.zeros(4, 4)),
@@ -65,17 +69,19 @@ def runtime(monkeypatch):
     return SimpleNamespace(owner=owner, modules=modules, native=native,
                            official=official, inputs=inputs, imports=imports,
                            native_calls=native_calls, official_calls=official_calls,
-                           native_result=native_result, official_result=official_result)
+                           native_result=native_result, official_result=official_result,
+                           original_loader=original_loader)
 
 
 def test_conv1d_serialized_admission_and_out_of_place_null_mapping(runtime):
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert all(pool.map(lambda _: provider.install(importer=runtime.modules.__getitem__), range(32)))
-    assert runtime.imports == [True]
+    assert runtime.imports == []
     assert not runtime.native_calls
     indices = runtime.inputs["cache_indices"]
     before = indices.clone()
     assert runtime.owner.causal_conv1d_fn(**runtime.inputs) is runtime.native_result
+    assert runtime.imports == [True]
     call = runtime.native_calls[-1]
     assert call["cache_indices"].tolist() == [-1, 2]
     assert torch.equal(indices, before)
@@ -85,7 +91,8 @@ def test_conv1d_serialized_admission_and_out_of_place_null_mapping(runtime):
 
 @pytest.mark.parametrize("bad", ["metadata_dtype", "metadata_shape", "indices_dtype",
     "indices_shape", "initial_dtype", "initial_shape", "weight_shape", "bias_shape",
-    "state_shape", "invalid_null", "invalid_pad", "nonunit_stride", "validation_layout"])
+    "state_shape", "invalid_null", "invalid_pad", "nonunit_stride", "validation_layout",
+    "cpu_input"])
 def test_conv1d_unclaimed_metadata_preserves_the_official_call(runtime, bad):
     values = dict(runtime.inputs)
     if bad == "metadata_dtype": values["query_start_loc"] = values["query_start_loc"].float()
@@ -101,9 +108,11 @@ def test_conv1d_unclaimed_metadata_preserves_the_official_call(runtime, bad):
     if bad == "invalid_pad": values["pad_slot_id"] = True
     if bad == "nonunit_stride": values["x"] = CudaTensor(torch.zeros(8, 14)[::2, ::2])
     if bad == "validation_layout": values["validate_data"] = True
+    if bad == "cpu_input": values["x"] = torch.zeros(4, 7)
     assert provider.install(importer=runtime.modules.__getitem__)
     assert runtime.owner.causal_conv1d_fn(**values) is runtime.official_result
     assert not runtime.native_calls
+    assert not runtime.imports
     assert runtime.official_calls[-1][0] is values["x"]
 
 
@@ -115,28 +124,31 @@ def test_conv1d_capture_uses_a_static_bound_without_host_copy(runtime, monkeypat
     assert runtime.native_calls[-1]["seq_lens_cpu"] == [7]
 
 
-@pytest.mark.parametrize("bad", ["core", "vendor"])
-def test_conv1d_abi_drift_is_rejected_before_publication(runtime, monkeypatch, bad):
-    original = runtime.owner.causal_conv1d_fn
-    if bad == "core":
-        foreign = lambda wrong: None
-        runtime.owner.causal_conv1d_fn = foreign
-    else:
-        monkeypatch.setattr(provider, "_hcu_conv1d_fn", lambda: (lambda wrong: None))
+def test_conv1d_foreign_owner_is_rejected_before_publication(runtime):
+    runtime.owner.causal_conv1d_fn = lambda wrong: None
     with pytest.raises(RuntimeError, match="foreign owner|incompatible parameters"):
         provider.install(importer=runtime.modules.__getitem__)
     assert provider._installed is None
-    if bad == "vendor": assert runtime.owner.causal_conv1d_fn is original
+    assert not runtime.imports
+
+
+def test_conv1d_core_abi_drift_is_rejected_without_loading_vendor(runtime):
+    foreign = lambda wrong: None
+    runtime.owner.causal_conv1d_fn = foreign
+    runtime.modules[provider._CANONICAL].causal_conv1d_fn = foreign
+    with pytest.raises(RuntimeError, match="incompatible parameters"):
+        provider.install(importer=runtime.modules.__getitem__)
+    assert provider._installed is None
+    assert not runtime.imports
 
 
 def test_conv1d_reentry_failure_cannot_be_suppressed(runtime, monkeypatch):
-    def load():
+    def importer(name):
         with pytest.raises(RuntimeError, match="recursive"):
             provider.install(importer=runtime.modules.__getitem__)
-        return runtime.native
-    monkeypatch.setattr(provider, "_hcu_conv1d_fn", load)
+        return runtime.modules[name]
     with pytest.raises(RuntimeError, match="recursive"):
-        provider.install(importer=runtime.modules.__getitem__)
+        provider.install(importer=importer)
     assert runtime.owner.causal_conv1d_fn is runtime.official
     with pytest.raises(RuntimeError, match="recursive"):
         provider.check_health()
@@ -147,3 +159,74 @@ def test_conv1d_repeated_install_checks_ownership(runtime):
     runtime.owner.causal_conv1d_fn = runtime.official
     with pytest.raises(RuntimeError, match="no longer owned"):
         provider.install(importer=runtime.modules.__getitem__)
+
+
+def test_conv1d_concurrent_first_calls_admit_the_vendor_once(runtime):
+    assert provider.install(importer=runtime.modules.__getitem__)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = tuple(pool.map(
+            lambda _: runtime.owner.causal_conv1d_fn(**runtime.inputs), range(32)))
+    assert all(value is runtime.native_result for value in results)
+    assert runtime.imports == [True]
+    assert len(runtime.native_calls) == 32
+    assert not runtime.official_calls
+
+
+@pytest.mark.parametrize("failure", ["missing_module", "missing_export", "bad_abi"])
+def test_conv1d_first_use_failure_is_latched_without_official_fallback(
+    runtime, monkeypatch, failure,
+):
+    loads = []
+    if failure == "missing_module":
+        monkeypatch.setitem(sys.modules, "causal_conv1d", None)
+    elif failure == "missing_export":
+        monkeypatch.setitem(sys.modules, "causal_conv1d", ModuleType("causal_conv1d"))
+
+    def load():
+        loads.append(True)
+        return (lambda wrong: None) if failure == "bad_abi" else runtime.original_loader()
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn", load)
+    assert provider.install(importer=runtime.modules.__getitem__)
+    provider.check_health()
+    assert not loads
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="provider admission failed"):
+            runtime.owner.causal_conv1d_fn(**runtime.inputs)
+    assert loads == [True]
+    assert provider._kernel is None
+    assert not runtime.native_calls and not runtime.official_calls
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
+    with pytest.raises(RuntimeError, match="provider admission failed"):
+        provider.check_health()
+    with pytest.raises(RuntimeError, match="provider admission failed"):
+        provider.install(importer=runtime.modules.__getitem__)
+
+
+def test_conv1d_disabled_call_never_resolves_vendor(runtime, monkeypatch):
+    assert provider.install(importer=runtime.modules.__getitem__)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "0")
+    assert runtime.owner.causal_conv1d_fn(**runtime.inputs) is runtime.official_result
+    assert not runtime.imports
+    provider.check_health()
+
+
+def test_conv1d_swallowed_recursive_admission_cannot_publish_kernel(runtime, monkeypatch):
+    def load():
+        with pytest.raises(RuntimeError, match="recursive.*admission"):
+            runtime.owner.causal_conv1d_fn(**runtime.inputs)
+        return runtime.native
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn", load)
+    assert provider.install(importer=runtime.modules.__getitem__)
+    with pytest.raises(RuntimeError, match="recursive.*admission"):
+        runtime.owner.causal_conv1d_fn(**runtime.inputs)
+    assert provider._kernel is None
+    assert not runtime.native_calls and not runtime.official_calls
+    with pytest.raises(RuntimeError, match="recursive.*admission"):
+        provider.check_health()
+
+
+def test_conv1d_fork_reset_refuses_inherited_incomplete_admission(runtime, monkeypatch):
+    monkeypatch.setattr(provider, "_resolving", True)
+    provider._after_fork_child()
+    with pytest.raises(RuntimeError, match="inherited incomplete"):
+        provider.check_health()

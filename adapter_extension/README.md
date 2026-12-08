@@ -904,7 +904,11 @@ require unused LightOp exports during extension activation. Explicit requests
 for the advertised RMS capability still receive startup preflight, and a failed
 admission remains visible to aggregate health checks even after disabling a switch.
 
-The causal conv1d provider validates the Core and vendor ABIs before publication.
+The causal conv1d wrapper validates the Core ABI before publication, without
+importing the optional vendor. The first eligible GDN call resolves and validates
+the vendor once. A missing or incompatible vendor fails that call and remains
+visible to aggregate health checks; it never silently selects Core's fallback.
+Disabled or ineligible calls keep Core's fallback without resolving the vendor.
 CUDA Graph capture uses total token capacity as a safe sequence-length upper
 bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
 of this native path remains rejected.

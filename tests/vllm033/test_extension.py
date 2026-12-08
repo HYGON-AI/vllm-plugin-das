@@ -8,7 +8,7 @@ import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
@@ -1161,6 +1161,45 @@ def test_default_policy_without_lightop_activates_without_loading_it(monkeypatch
     extension.activate_extension(context())
     extension.check_health()
     assert "lightop.norm" not in calls
+
+
+@pytest.mark.parametrize("vendor", [None, ModuleType("causal_conv1d")])
+@pytest.mark.parametrize("explicit_rms", [False, True])
+def test_activation_with_real_conv_wrapper_does_not_need_vendor(monkeypatch, vendor, explicit_rms):
+    from hcu_vllm_das import gdn_conv1d as conv
+    for key in ("VLLM_HCU_USE_CUSTOM_OPS", "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+                "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"):
+        monkeypatch.delenv(key, raising=False)
+    if explicit_rms:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
+    monkeypatch.setitem(sys.modules, "causal_conv1d", vendor)
+    for name, value in (("_installed", None), ("_installing", False), ("_failure", None),
+                        ("_kernel", None), ("_resolving", False)):
+        monkeypatch.setattr(conv, name, value)
+
+    def official(x, weight, bias, conv_states, query_start_loc, cache_indices=None,
+                 has_initial_state=None, activation="silu", pad_slot_id=-1,
+                 null_block_id=0, metadata=None, validate_data=False):
+        raise AssertionError("activation must not execute a conv kernel")
+
+    core = SimpleNamespace(causal_conv1d_fn=official)
+    modules = {conv._OWNER: core, conv._CANONICAL: core,
+               "vllm.v1.attention.backends.utils": SimpleNamespace(PAD_SLOT_ID=-1, NULL_BLOCK_ID=0)}
+    install = conv.install
+    monkeypatch.setattr(conv, "install", lambda: install(importer=modules.__getitem__))
+    base = successful_importer([])
+    monkeypatch.setattr(extension, "_import_module",
+                        lambda name: conv if name == "hcu_vllm_das.gdn_conv1d" else base(name))
+    extension.activate_extension(context())
+    extension.check_health()
+    assert conv.check_owned()
+    assert conv._kernel is None
+    assert extension._activated
+    with pytest.raises(RuntimeError, match="provider admission failed"):
+        conv._get_kernel()
+    with pytest.raises(RuntimeError, match="provider admission failed"):
+        extension.check_health()
 
 
 def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
