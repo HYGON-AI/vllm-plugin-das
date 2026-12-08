@@ -9,6 +9,72 @@ No framework import or device initialization is needed for this policy.
 import os
 
 
+def parallel_pd_enabled(config):
+    """Admit bounded eager topology trials using Core's native DP-aware PD.
+
+    This adds no connector, routing or KV-layout override. Each topology's own
+    validator still owns expert geometry, token capacity and local execution.
+    """
+    transfer = config.kv_transfer_config
+    if (transfer is None
+            or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1"
+            or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD") != "1"):
+        return False
+    if (transfer.kv_connector != "MooncakeConnector"
+            or transfer.kv_connector_module_path is not None
+            or transfer.kv_role not in ("kv_producer", "kv_consumer")):
+        raise ValueError("Parallel Flash PD requires a native Mooncake producer or consumer")
+    model, p = config.model_config, config.parallel_config
+    additional = getattr(config, "additional_config", None) or {}
+    hf = model.hf_text_config
+    modes = (getattr(hf, "flash_deepep_native1536", False),
+             getattr(hf, "flash_deepep_ht", False),
+             additional.get("hy4_flash_tp_dp", False),
+             additional.get("hy4_flash_pp", False))
+    if any(type(value) is not bool for value in modes) or sum(modes) != 1:
+        raise ValueError("Parallel Flash PD requires one explicit topology mode")
+    dimensions = (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size)
+    if (any(type(value) is not int for value in dimensions)
+            or p.data_parallel_size_local != p.data_parallel_size
+            or type(p.data_parallel_rank) is not int
+            or not 0 <= p.data_parallel_rank < p.data_parallel_size
+            or any(getattr(p, field) != 1 for field in (
+                "prefill_context_parallel_size", "decode_context_parallel_size"))
+            or any(getattr(p, field, False) for field in (
+                "enable_eplb", "enable_dbo", "enable_elastic_ep",
+                "enable_fault_tolerance", "use_ubatching"))):
+        raise ValueError("Parallel Flash PD requires one intranode topology without CP/EPLB/DBO")
+    ll, ht, tp_dp, pp = modes
+    if ll or ht:
+        topologies = ((1, 1, 4), (1, 1, 8), (2, 1, 2), (2, 1, 4), (4, 1, 2)) if ll else (
+            (2, 1, 2), (2, 1, 4))
+        backend = "deepep_low_latency" if ll else "deepep_high_throughput"
+        moe = "deep_gemm"
+        valid = p.enable_expert_parallel is True and p.all2all_backend == backend
+    else:
+        topologies = ((2, 1, 2), (2, 1, 3), (2, 1, 4), (4, 1, 2)) if tp_dp else (
+            (1, 7, 1), (2, 4, 1), (4, 2, 1))
+        moe = "aiter"
+        valid = (p.enable_expert_parallel is False
+                 and p.all2all_backend == "allgather_reducescatter"
+                 and not getattr(p, "use_sequence_parallel_moe", False))
+    if dimensions not in topologies or not valid:
+        raise ValueError("Parallel Flash PD topology does not match its local execution mode")
+    priority = config.kernel_config.ir_op_priority
+    mm = model.multimodal_config
+    if (model.enforce_eager is not True or not config.use_v2_model_runner
+            or hf.model_type != "hy_v4_flash" or model.quantization != "compressed-tensors"
+            or (mm is not None and mm.language_model_only is not True)
+            or config.kernel_config.moe_backend != moe
+            or config.speculative_config is not None or config.lora_config is not None
+            or config.attention_config.hisparse_config is not None
+            or config.cache_config.cache_dtype != "fp8_ds_mla"
+            or not priority.rms_norm or priority.rms_norm[0] != "native"
+            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+        raise ValueError("Parallel Flash PD requires eager W4A8, native norms and FP8 MLA without DFly/HiSparse")
+    return True
+
+
 def _validate_parallel(parallel):
     expected = {
         "tensor_parallel_size": 4,
@@ -39,6 +105,8 @@ def experimental_pd_enabled(config):
     transfer = config.kv_transfer_config
     if transfer is None or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1":
         return False
+    if parallel_pd_enabled(config):
+        return True
     if (
         transfer.kv_connector != "MooncakeConnector"
         or transfer.kv_connector_module_path is not None

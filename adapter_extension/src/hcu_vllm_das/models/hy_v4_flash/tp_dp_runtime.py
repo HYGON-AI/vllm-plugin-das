@@ -10,6 +10,8 @@ def requested(config):
 
 
 def validate_config(config, *, enable_eplb=False):
+    from .pd_runtime import parallel_pd_enabled
+
     model, parallel = config.model_config, config.parallel_config
     if not requested(config):
         raise ValueError("Mixed TP/DP requires explicit hy4_flash_tp_dp=true")
@@ -33,7 +35,7 @@ def validate_config(config, *, enable_eplb=False):
         or model.quantization != "compressed-tensors"
         or config.kernel_config.moe_backend != "aiter"
         or config.speculative_config is not None
-        or config.kv_transfer_config is not None
+        or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
         or config.attention_config.hisparse_config is not None
         or config.lora_config is not None
     ):
