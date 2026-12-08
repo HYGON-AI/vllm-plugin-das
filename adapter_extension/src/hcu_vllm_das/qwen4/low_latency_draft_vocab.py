@@ -115,7 +115,7 @@ def configure_private_head(head,target):
     if limit==0:return False
     if limit not in (65536,131072,196608):
         raise ValueError('Draft vocabulary limit must be 0/65536/131072/196608')
-    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD','0')!='draft'
+    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD','draft')!='draft'
             or os.getenv('HCU_QWEN4_DRAFT_INT4_HEAD','0')!='0'
             or head is target or head.weight is not target.weight
             or not getattr(head,'_hcu_draft_int8_head',False)):

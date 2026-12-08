@@ -87,7 +87,7 @@ direct_register_custom_op('hcu_qwen4_qkv_conv_core',projection_core,fake_impl=_f
 
 
 def audit():
-    return dict(enabled=os.getenv('HCU_QWEN4_QKV_CONV_FUSION','0')=='1',
+    return dict(enabled=os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')=='1',
                 prepared_gates_enabled=os.getenv('HCU_QWEN4_GDN_PREPARED_GATES','0')=='1',
                 m4_enabled=os.getenv('HCU_QWEN4_QKV_CONV_M4','0')=='1',
                 scope='Eager and graph capture call counts; replay does not execute Python',
@@ -95,7 +95,7 @@ def audit():
 
 
 def enable(module):
-    if os.getenv('HCU_QWEN4_QKV_CONV_FUSION','0')!='1':return
+    if os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')!='1':return
     from .low_latency_quant_ba import _layers as ba_layers
     count=0
     module_ids={id(m) for m in module.modules()}

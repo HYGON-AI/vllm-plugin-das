@@ -69,7 +69,7 @@ def rewrite(original):
 
 def enable():
     global _original
-    if os.getenv('HCU_QWEN4_GREEDY_REJECTION','0')!='1' or _audit['enabled']:return
+    if os.getenv('HCU_QWEN4_GREEDY_REJECTION','1')!='1' or _audit['enabled']:return
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler as native
     replacement,sha=rewrite(native.RejectionSampler._verify)
     _original=native.rejection_sample

@@ -8,6 +8,7 @@ Only in-memory Qwen4 class/function bindings are replaced by install().
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
+import os
 from typing import ClassVar, cast
 import torch
 from torch import nn
@@ -235,7 +236,8 @@ class Qwen4ExpQSAAttention(native.Qwen4ExpQSAAttention):
         mm_config = model_config.multimodal_config
         text_only = mm_config is None or mm_config.language_model_only
         self.use_fused_qk_norm_rope_gate = (
-            self.attn_output_gate
+            os.getenv("HCU_QWEN4_QSA_FUSED_QK_NORM_ROPE_GATE", "0") == "1"
+            and self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
             and current_platform.is_cuda()
             and text_only
@@ -274,10 +276,12 @@ class Qwen4ExpQSAAttention(native.Qwen4ExpQSAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        # Fused prepare is opt-in until mixed prefill/MTP VMFault is resolved.
         # The fused prepare writes bf16 or platform-fp8 K/V; an Octave cache
         # is packed by do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
-            self.attn_output_gate
+            os.getenv("HCU_QWEN4_QSA_FUSED_PREPARE", "0") == "1"
+            and self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES

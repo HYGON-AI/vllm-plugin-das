@@ -7,7 +7,7 @@ import triton.language as tl
 
 def serving_packed_enabled(moe_config):
     import os
-    if os.getenv('HCU_QWEN4_PACKED_INT8_MOE','0')!='1':
+    if os.getenv('HCU_QWEN4_PACKED_INT8_MOE','1')!='1':
         return False
     from vllm.config import get_current_vllm_config_or_none
     from hcu_vllm_das.slimquant import SlimQuantW8A8Config
@@ -151,7 +151,7 @@ def packed_int8_moe(x,w1,w2,s1,s2,weights,ids,output=None,*,gate_bn=8,down_bn=No
     packed_gate_route_swizzle[(1024//gate_bn,m*8)](q.view(torch.int32),qs,w1.view(torch.int32),s1,ids,first,gate_bn,m,swizzle,num_warps=gate_warps)
     if fused_activation is None:
         import os
-        fused_activation=os.getenv('HCU_QWEN4_FUSED_INT8_ACTIVATION','0')=='1'
+        fused_activation=os.getenv('HCU_QWEN4_FUSED_INT8_ACTIVATION','1')=='1'
     if fused_activation:
         from .low_latency_w8a8_fused import fused_silu_quant
         bq,bs=fused_silu_quant(first)

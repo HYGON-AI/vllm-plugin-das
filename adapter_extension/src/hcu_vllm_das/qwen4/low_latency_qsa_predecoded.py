@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 def requested():
-    return os.getenv("HCU_QWEN4_QSA_PREDECODED", "0") == "1"
+    return os.getenv("HCU_QWEN4_QSA_PREDECODED", '0') == "1"
 
 
 def cache_spec(layer, spec):
@@ -28,7 +28,7 @@ def cache_spec(layer, spec):
         and layer.num_heads == 16 and layer.num_kv_heads == 2
         and layer.head_dim == 256 and spec.dtype == torch.uint8
         and spec.state_content_bytes is None and spec.page_size_padded is None
-        and os.getenv("HCU_QWEN4_QSA_PROFILE", "1") == "1"
+        and os.getenv("HCU_QWEN4_QSA_PROFILE", '0') == "1"
         and torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx938"
     ):
         raise ValueError("Predecoded QSA requires gfx938 FP8 16/2/D256 QSA profiles")

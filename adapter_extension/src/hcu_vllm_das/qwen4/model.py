@@ -36,6 +36,8 @@ if current_platform.is_rocm() and _Version(_vllm.__version__).release[:2] == (0,
     _install_compat033_qsa()
     from .compat033_weights import install as _install_compat033_weights
     _install_compat033_weights()
+    from .compat033_mtp_padding import install as _install_compat033_mtp_padding
+    _install_compat033_mtp_padding()
 
 # Install the plugin-owned HCU decode hook before either model is constructed.
 if current_platform.is_rocm():

@@ -90,7 +90,7 @@ def enable_qwen4_shared_fusion(module):
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
     from hcu_vllm_das.slimquant import SlimQuantW8A8Config
     context=get_current_vllm_config_or_none()
-    if os.getenv('HCU_QWEN4_SHARED_ACT_QUANT','0')!='1' or envs.VLLM_BATCH_INVARIANT:return
+    if os.getenv('HCU_QWEN4_SHARED_ACT_QUANT','1')!='1' or envs.VLLM_BATCH_INVARIANT:return
     if context is None or not isinstance(context.quant_config,SlimQuantW8A8Config) or context.lora_config is not None:return
     if 'Qwen4ExpForConditionalGeneration' not in (getattr(context.model_config.hf_config,'architectures',None) or []):return
     if torch.cuda.get_device_properties(0).gcnArchName.split(':',1)[0]!='gfx938':return
@@ -100,7 +100,7 @@ def enable_qwen4_shared_fusion(module):
     def forward(mlp,x):
         gate_up,_=mlp.gate_up_proj(x)
         q,s=torch.ops.vllm.hcu_qwen4_shared_silu_quant(gate_up)
-        if os.getenv('HCU_QWEN4_SHARED_DOWN_GATE','0')=='1' and getattr(mlp,'_hcu_shared_gate_compatible',False):
+        if os.getenv('HCU_QWEN4_SHARED_DOWN_GATE','1')=='1' and getattr(mlp,'_hcu_shared_gate_compatible',False):
             w,ws,_,_,_=mlp.down_proj.scheme.kernel._get_layer_params(mlp.down_proj)
             return torch.ops.vllm.hcu_qwen4_shared_down_gate(q,s,w,ws,x,mlp.expert_gate.weight)
         activation=QuantizedActivation(q,s,gate_up.dtype,torch.Size((gate_up.shape[0],512)),kInt8DynamicTokenSym)
@@ -141,7 +141,7 @@ def enable_qwen4_shared_fusion(module):
             and mlp.expert_gate.input_size==2048 and mlp.expert_gate.output_size==1
             and mlp.expert_gate.bias is None
         )
-        if os.getenv('HCU_QWEN4_SHARED_DOWN_GATE','0')=='1':
+        if os.getenv('HCU_QWEN4_SHARED_DOWN_GATE','1')=='1':
             from . import low_latency_shared_down_gate
         mlp._hcu_original_shared_forward=mlp.forward
         mlp.forward=MethodType(forward,mlp)

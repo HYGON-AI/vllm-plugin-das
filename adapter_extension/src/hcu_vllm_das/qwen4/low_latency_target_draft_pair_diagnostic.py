@@ -55,7 +55,8 @@ def record(x):
 
 
 def _directory():
-    p = Path(os.environ['VLLM_CACHE_ROOT']).parent / 'paired-target-draft'
+    from vllm import envs
+    p = Path(envs.VLLM_CACHE_ROOT).expanduser().parent / 'paired-target-draft'
     p.mkdir(exist_ok=True)
     return p
 

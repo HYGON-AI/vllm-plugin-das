@@ -41,14 +41,14 @@ direct_register_custom_op('hcu_qwen4_quant_ba_projection',projection,fake_impl=_
 
 
 def audit():
-    return {'enabled':os.getenv('HCU_QWEN4_QUANT_BA','0')=='1',
+    return {'enabled':os.getenv('HCU_QWEN4_QUANT_BA','1')=='1',
             'registry_kind':'Model module references only; no input or activation cache',
             'counts_scope':'Eager/graph-capture Python calls; graph replay does not rerun counters',
             'layers':[{'key':k,**v,'selected_m':dict(v['selected_m'])} for k,v in _stats.items()]}
 
 
 def enable_qwen4_quant_ba(module):
-    if os.getenv('HCU_QWEN4_QUANT_BA','0')!='1':return
+    if os.getenv('HCU_QWEN4_QUANT_BA','1')!='1':return
     from vllm import envs
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention,_encode_layer_name
@@ -70,7 +70,13 @@ def enable_qwen4_quant_ba(module):
                 and ba.weight.shape==(64,2048) and qkv.weight.shape==(12288,2048)
                 and getattr(layer, '_ba_stream', None) is None and not layer.gqa_interleaved_layout
                 and layer.tp_size==1 and layer.num_v_heads==32 and layer.head_v_dim==128):continue
-        key=f'{layer.prefix}:{id(layer)}';_layers[key]=layer;_stats[key]={'name':name,'selected_eager_or_capture_calls':0,'fallback_eager_or_capture_calls':0,'selected_m':Counter()}
+        # Custom-op string arguments are persisted by vLLM's AOT cache.
+        # A process-local object id would point at a missing registry entry
+        # after the next cold start using the same cache directory.
+        key=layer.prefix
+        if key in _layers and _layers[key] is not layer:
+            raise RuntimeError(f'Duplicate Qwen4 GDN layer prefix: {key}')
+        _layers[key]=layer;_stats[key]={'name':name,'selected_eager_or_capture_calls':0,'fallback_eager_or_capture_calls':0,'selected_m':Counter()}
         layer._hcu_quant_ba_key=key;layer._hcu_original_quant_ba_forward_cuda=layer.forward_cuda
         def fused_forward(self,hidden_states,qkvz_input=None):
             # Keep the existing core-attention/out-projection contract verbatim.
@@ -86,6 +92,6 @@ def enable_qwen4_quant_ba(module):
         layer.forward_cuda=MethodType(fused_forward,layer);count+=1
     from vllm.logger import init_logger
     init_logger('vllm.hcu_qwen4').info('Enabled Qwen4 input quantization + BA projection on %d GDN modules',count)
-    if os.getenv('HCU_QWEN4_QKV_CONV_FUSION','0')=='1':
+    if os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')=='1':
         from .low_latency_qkv_conv import enable
         enable(module)

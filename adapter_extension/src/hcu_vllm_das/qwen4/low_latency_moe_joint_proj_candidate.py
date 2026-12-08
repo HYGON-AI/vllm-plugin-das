@@ -46,7 +46,7 @@ def joint_down(SQ,SS,RQ,RS,W,WS,D,DS,SG,IDS,TW,SECOND,SHARED,M:tl.constexpr,BN:t
 def moe(x,gate,w1,w2,s1,s2,up,ups,down,downs,shared_gate,*,renormalize=True,padding=None,joint_up=True,joint_down_enabled=None,gate_bn=4,gate_warps=1,down_bn=16,down_warps=4,resources=None,pair_quant=True,diagnostic_key=None):
     from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
     import os
-    if os.getenv('HCU_QWEN4_ROUTE_QUANT_PARALLEL','0')=='1':
+    if os.getenv('HCU_QWEN4_ROUTE_QUANT_PARALLEL','1')=='1':
         from .low_latency_route_quant_parallel_candidate import quantize
     else:
         from .low_latency_route_shared_gate_candidate import quantize
@@ -64,7 +64,7 @@ def moe(x,gate,w1,w2,s1,s2,up,ups,down,downs,shared_gate,*,renormalize=True,padd
         observe(diagnostic_key,x,ids,weights)
     # Only change launch scheduling for the qualified M3 projection profile.
     # All quantization, routing, BF16 boundaries and reductions remain unchanged.
-    tile_group = int(os.getenv('HCU_QWEN4_MOE_SCHEDULE_GROUP', '0'))
+    tile_group = int(os.getenv('HCU_QWEN4_MOE_SCHEDULE_GROUP', '32'))
     scheduled = (tile_group in (16, 32) and m == 3 and joint_up
                  and joint_down_enabled and gate_bn == 4 and gate_warps == 1
                  and down_bn == 32 and down_warps == 4)

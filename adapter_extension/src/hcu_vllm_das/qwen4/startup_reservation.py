@@ -15,7 +15,7 @@ def install_startup_reservation(model_class):
 
     @functools.wraps(original)
     def initialize(self, *args, **kwargs):
-        gib = float(os.getenv("HCU_QWEN4_STARTUP_RESERVE_GIB", "0"))
+        gib = float(os.getenv("HCU_QWEN4_STARTUP_RESERVE_GIB", '68'))
         if gib > 0 and torch.cuda.is_initialized():
             device = torch.cuda.current_device()
             arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]

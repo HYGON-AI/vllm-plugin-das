@@ -39,7 +39,7 @@ def dispatch(owner,batch):
 
 def enable():
     global _original
-    if os.getenv('HCU_QWEN4_DRAFT_COUNTS','0')!='1' or _audit['enabled']:return
+    if os.getenv('HCU_QWEN4_DRAFT_COUNTS','1')!='1' or _audit['enabled']:return
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     if not hasattr(GPUModelRunner, '_get_num_drafted_and_verified'):
         # vLLM 0.33 does not produce these newer per-request counters, so

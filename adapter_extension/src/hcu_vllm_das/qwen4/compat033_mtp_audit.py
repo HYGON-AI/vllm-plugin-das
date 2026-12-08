@@ -60,7 +60,8 @@ def audit(worker):
                     expected=torch.stack([src[e:e+1,r:r+1,c:c+1].reshape(()) for e,r,c in samples])
                 weight_checks.append(dict(scope=scope,layer=layer,parameter=attr,checkpoint_key=key,samples=len(samples),bitexact=bool(torch.equal(actual,expected))))
     assert len(weight_checks)==164 and all(r['bitexact'] for r in weight_checks),weight_checks
-    return dict(target_and_draft_bf16_weight_same_object=head.weight is target.lm_head.weight,
+    from .compat033_mtp_padding import audit as padding_audit
+    return dict(prefill_padding=padding_audit(),target_and_draft_bf16_weight_same_object=head.weight is target.lm_head.weight,
         target_method=type(target.lm_head.quant_method).__name__,draft_method=type(head.quant_method).__name__,
         head_sample_token_ids=ids,head_int8_matches_cpu_round_to_even=head_quant_bitexact,
         head_scale_matches_cpu=head_scale_bitexact,head_scale_max_abs=float((scale_expected-scale).abs().max()),

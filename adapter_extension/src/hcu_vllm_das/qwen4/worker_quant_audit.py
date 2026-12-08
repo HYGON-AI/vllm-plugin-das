@@ -53,7 +53,7 @@ class QuantizationAuditWorker:
                     t=getattr(head,attr,None)
                     if t is not None:tensors[attr]=dict(dtype=str(t.dtype),shape=list(t.shape),stride=list(t.stride()),device=str(t.device),data_ptr=t.data_ptr())
                 heads.append(dict(scope=scope,name=name,method=type(head.quant_method).__name__,head_id=id(head),tensors=tensors))
-        return dict(enabled=os.getenv('HCU_QWEN4_INT8_LM_HEAD','0')!='0',mode=os.getenv('HCU_QWEN4_INT8_LM_HEAD','0'),heads=heads)
+        return dict(enabled=os.getenv('HCU_QWEN4_INT8_LM_HEAD','draft')!='0',mode=os.getenv('HCU_QWEN4_INT8_LM_HEAD','draft'),heads=heads)
 
     def qwen4_moe_dual_quant_audit(self):
         from .low_latency_moe_dual_quant import audit
@@ -156,18 +156,25 @@ class QuantizationAuditWorker:
                                   "logits_dtype": str(processor.head_dtype),
                                   "skinny_fp32_hook": bool(getattr(processor._apply_head, "_hcu_fp32_logits", False))})
         caches = []
-        for name, module in self.model_runner.get_model().named_modules():
-            kind = type(module).__name__
-            if kind not in {"Qwen4ExpQSAAttention", "QSARawKeyCache", "QSACompressedKeyCache"}:
-                continue
-            tensor = getattr(module, "kv_cache", None)
-            caches.append({
-                "name": name, "kind": kind,
-                "configured_dtype": str(getattr(module, "kv_cache_dtype", getattr(module, "dtype", None))),
-                "actual_dtype": str(getattr(tensor, "dtype", None)),
-                "shape": list(tensor.shape) if hasattr(tensor, "shape") else None,
-                "stride": list(tensor.stride()) if hasattr(tensor, "stride") else None,
-            })
+        gdn_layers = []
+        for scope, model in models:
+            for name, module in model.named_modules():
+                if hasattr(module, "gdn_decode_kernel"):
+                    gdn_layers.append({"scope": scope, "name": name,
+                                       "decode_kernel": module.gdn_decode_kernel,
+                                       "fused_spec_decode": bool(module.enable_fused_gdn_spec_decode)})
+                kind = type(module).__name__
+                if kind not in {"Qwen4ExpQSAAttention", "QSARawKeyCache", "QSAKeyStateCache", "QSACompressedKeyCache"}:
+                    continue
+                tensor = getattr(module, "kv_cache", None)
+                caches.append({
+                    "scope": scope, "name": name, "kind": kind,
+                    "cache_rope_positions": getattr(module, "cache_rope_positions", None),
+                    "configured_dtype": str(getattr(module, "kv_cache_dtype", getattr(module, "dtype", None))),
+                    "actual_dtype": str(getattr(tensor, "dtype", None)),
+                    "shape": list(tensor.shape) if hasattr(tensor, "shape") else None,
+                    "stride": list(tensor.stride()) if hasattr(tensor, "stride") else None,
+                })
         import sys
         speculator = getattr(self.model_runner, "speculator", None)
         draft_decode = None if speculator is None else {
@@ -189,6 +196,7 @@ class QuantizationAuditWorker:
             "main_kv_dtype": config.cache_config.cache_dtype,
             "head_dtype": str(config.model_config.head_dtype),
             "heads": heads,
+            "gdn_layers": gdn_layers,
             "block_size": config.cache_config.block_size,
             "effective_attention_block_size": config.cache_config.effective_attention_block_size,
             "indexer_kv_dtype": config.attention_config.indexer_kv_dtype,

@@ -62,14 +62,14 @@ def hc_projection_mix(
         down = x.new_empty((m, 272))
         _hc_down_gemv_silu[(272,)](x, w_down, down, x.stride(0), num_warps=4)
         lowrank = down[:, :256]
-    elif (m == 4 or (m == 3 and os.getenv("HCU_QWEN4_HC_M3_MFMA", "0") == "1")) and os.getenv("HCU_QWEN4_HC_TILE_BUNDLE", "0") == "1":
+    elif (m == 4 or (m == 3 and os.getenv("HCU_QWEN4_HC_M3_MFMA", '1') == "1")) and os.getenv("HCU_QWEN4_HC_TILE_BUNDLE", '1') == "1":
         from .low_latency_hc_down_mfma_candidate import project
         down = project(x, w_down, bn=32, bk=128, split=16, warps=4, stages=2)
         lowrank = down[:, :256]
     else:
         down = rocm_unquantized_gemm_impl(x, w_down)
         lowrank = _hc_silu(down[:, :256], 4)
-    if 1 <= m <= 4 and os.getenv("HCU_QWEN4_HC_TILE_BUNDLE", "0") == "1":
+    if 1 <= m <= 4 and os.getenv("HCU_QWEN4_HC_TILE_BUNDLE", '1') == "1":
         from .low_latency_hc_up_tiled_candidate import hc_up_mix_tiled
         output = x.new_empty((m, 2048))
         hc_up_mix_tiled[(256,)](
@@ -107,7 +107,7 @@ def enable_qwen4_hc_fusion(module):
     )
     from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
-    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_HC_FUSION", "0") != "1":
+    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_HC_FUSION", '1') != "1":
         return
     context = get_current_vllm_config_or_none()
     if not isinstance(getattr(context, "quant_config", None), SlimQuantW8A8Config):

@@ -85,7 +85,7 @@ class Int8DecodeLinearLMHeadMethod(_Int8HeadMixin, UnquantizedLinearMethod):
 
 
 def enable_int8_head(module):
-    if os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") != "1":
+    if os.getenv("HCU_QWEN4_INT8_LM_HEAD", 'draft') != "1":
         return False
     from vllm.config import get_current_vllm_config_or_none
     from vllm.logger import init_logger

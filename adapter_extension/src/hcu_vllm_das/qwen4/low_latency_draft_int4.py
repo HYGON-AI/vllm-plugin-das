@@ -22,7 +22,7 @@ _counts = dict(selected_eager_or_capture=0, fallback_eager_or_capture=0)
 
 
 def _observe(x, packed):
-    if os.getenv('HCU_QWEN4_DRAFT_HEAD_INPUT_REFS', '0') != '1':
+    if os.getenv('HCU_QWEN4_DRAFT_HEAD_INPUT_REFS', '1') != '1':
         return
     key = (x.data_ptr(), tuple(x.shape), tuple(x.stride()), packed.data_ptr())
     # Startup can capture more than16 head input addresses. Keep a bounded
@@ -87,7 +87,7 @@ class DraftInt4LinearLMHeadMethod(_DraftInt4Mixin, Int8DecodeLinearLMHeadMethod)
 def configure_private_head(head, target):
     if os.getenv('HCU_QWEN4_DRAFT_INT4_HEAD', '0') != '1':
         return False
-    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD', '0') != 'draft'
+    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD', 'draft') != 'draft'
             or head is target or head.weight is not target.weight
             or not getattr(head, '_hcu_draft_int8_head', False)):
         raise RuntimeError('W4A8 is restricted to the isolated existing MTP draft head')
@@ -107,7 +107,7 @@ def configure_private_head(head, target):
 
 def audit():
     return dict(enabled=os.getenv('HCU_QWEN4_DRAFT_INT4_HEAD', '0') == '1',
-                input_refs_enabled=os.getenv('HCU_QWEN4_DRAFT_HEAD_INPUT_REFS', '0') == '1',
+                input_refs_enabled=os.getenv('HCU_QWEN4_DRAFT_HEAD_INPUT_REFS', '1') == '1',
                 **_counts, reference_count=len(_references),
                 scope='Private MTP proposals only. Counters run at eager/capture, not replay. Target BF16/certified path is independent.',
                 heads=[dict(private_id=id(h), target_id=id(t), shared_bf16_weight=h.weight is t.weight,

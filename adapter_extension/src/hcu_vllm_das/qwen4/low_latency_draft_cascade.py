@@ -49,7 +49,7 @@ def configure_private_head(head,target):
     enabled=os.getenv('HCU_QWEN4_DRAFT_CASCADE','0')
     if enabled=='0':return False
     if enabled!='512x32':raise ValueError('Private draft cascade must be0 or512x32')
-    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD','0')!='draft'
+    if (os.getenv('HCU_QWEN4_INT8_LM_HEAD','draft')!='draft'
             or os.getenv('HCU_QWEN4_DRAFT_INT4_HEAD','0')!='0'
             or os.getenv('HCU_QWEN4_DRAFT_VOCAB_LIMIT','0')!='0'
             or head is target or head.weight is not target.weight

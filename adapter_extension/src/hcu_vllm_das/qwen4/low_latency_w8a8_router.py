@@ -77,7 +77,7 @@ def enable_qwen4_tiny_router():
     from vllm.config import get_current_vllm_config_or_none
     from hcu_vllm_das.slimquant import SlimQuantW8A8Config
 
-    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_TINY_ROUTER", "0") != "1":
+    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_TINY_ROUTER", '1') != "1":
         return
     context = get_current_vllm_config_or_none()
     if not isinstance(getattr(context, "quant_config", None), SlimQuantW8A8Config):

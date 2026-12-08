@@ -63,8 +63,8 @@ def admitted(runner, batch, grammar):
 
 
 def audit():
-    return dict(enabled=os.getenv('HCU_QWEN4_CERTIFIED_GREEDY_HEAD', '0') == '1',
-                tile_tail_enabled=os.getenv('HCU_QWEN4_CERTIFIED_HEAD_TILE_TAIL', '0') == '1',
+    return dict(enabled=os.getenv('HCU_QWEN4_CERTIFIED_GREEDY_HEAD', '1') == '1',
+                tile_tail_enabled=os.getenv('HCU_QWEN4_CERTIFIED_HEAD_TILE_TAIL', '1') == '1',
                 m4_enabled=os.getenv('HCU_QWEN4_CERTIFIED_HEAD_M4', '0') == '1',
                 allowed_rows=list(allowed_rows()),
                 installed=_installed, **_stats,
@@ -72,7 +72,7 @@ def audit():
                 heads=[dict(id=id(h), weight_ptr=h.weight.data_ptr(),
                             shape=list(h.weight.shape), dtype=str(h.weight.dtype),
                             q_shape=list(h._hcu_certified_qweight.shape)) for h in _heads],
-                verification_budget=int(os.getenv('HCU_QWEN4_CERTIFIED_HEAD_VERIFY_STEPS', '0')))
+                verification_budget=int(os.getenv('HCU_QWEN4_CERTIFIED_HEAD_VERIFY_STEPS', '32')))
 
 
 def install(module):
@@ -80,13 +80,13 @@ def install(module):
     head = getattr(module, 'lm_head', None)
     if head is not None and type(module).__name__ != 'Qwen4ExpMTP':
         head._hcu_certified_target = True
-    if _installed or os.getenv('HCU_QWEN4_CERTIFIED_GREEDY_HEAD', '0') != '1':
+    if _installed or os.getenv('HCU_QWEN4_CERTIFIED_GREEDY_HEAD', '1') != '1':
         return
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from .low_latency import DecodeLMHeadMethod, DecodeLinearLMHeadMethod
     from .low_latency_head_certified_candidate import prepare
     from .low_latency_head_certified_compact_candidate import project
-    if os.getenv('HCU_QWEN4_CERTIFIED_HEAD_TILE_TAIL', '0') == '1':
+    if os.getenv('HCU_QWEN4_CERTIFIED_HEAD_TILE_TAIL', '1') == '1':
         from .low_latency_head_certified_tune_candidate import project as tuned_project
         project = functools.partial(tuned_project, screen_stages=1)
 
@@ -133,7 +133,7 @@ def install(module):
                 return original_apply(self, layer, x, bias)
             _stats['selected_calls'] += 1
             bank = tuple(getattr(layer, '_hcu_certified_' + n) for n in ['qweight', 'scale', 'error', 'norm'])
-            budget = int(os.getenv('HCU_QWEN4_CERTIFIED_HEAD_VERIFY_STEPS', '0'))
+            budget = int(os.getenv('HCU_QWEN4_CERTIFIED_HEAD_VERIFY_STEPS', '32'))
             if _stats['verified_calls'] < budget:
                 y, center, radius, selected = project(x, layer.weight, bank, diagnostics=True)
                 ref = original_apply(self, layer, x, bias)
@@ -143,8 +143,9 @@ def install(module):
                            candidates_exact=bool(torch.equal(ref[selected], y[selected])),
                            argmax_equal=bool(torch.equal(ref.argmax(1), y.argmax(1))),
                            candidates_per_row=selected.sum(1).tolist())
-                directory = Path(os.environ['VLLM_CACHE_ROOT']).parent/'head-certification'
-                directory.mkdir(exist_ok=True)
+                from vllm import envs
+                directory = Path(envs.VLLM_CACHE_ROOT).expanduser().parent/'head-certification'
+                directory.mkdir(parents=True, exist_ok=True)
                 if row['index'] < 12:
                     torch.save(dict(hidden_states=x.detach().cpu(), reference_top1=ref.argmax(1).cpu(),
                                     request_id=_request.get(), source='real_request'),

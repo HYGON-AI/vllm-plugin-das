@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in gfx938 small-row QSA score packing and native 1024-thread top-k."""
+"""gfx938 small-row QSA score packing with the installed native top-k."""
 import os
 from functools import wraps
-from pathlib import Path
 import torch
 
 _stats = {'selected_eager_or_capture_calls': 0, 'fallback_eager_or_capture_calls': 0, 'profiles': {}}
@@ -11,7 +10,7 @@ _original = None
 
 def audit():
     return dict(enabled=os.getenv('HCU_QWEN4_QSA_HEADPACK_NATIVE', '0') == '1',
-                native_mode=4, native_library=os.getenv('QWEN4_TOPK_NATIVE_LIB'),
+                native_mode='installed-vllm', native_library=None,
                 counts_scope='Python eager/capture calls; graph replay does not increment counters',
                 **{k:v for k,v in _stats.items() if k != 'profiles'}, profiles=list(_stats['profiles'].values()))
 
@@ -68,15 +67,7 @@ def enable():
     from vllm import envs
     if envs.VLLM_BATCH_INVARIANT or torch.cuda.get_device_properties(0).gcnArchName.split(':',1)[0]!='gfx938':return
     from vllm.models.qwen4_exp.amd.ops import qsa
-    from . import low_latency_qsa_topk_native_candidate as native
-    import ctypes
-    lib=Path(os.environ['QWEN4_TOPK_NATIVE_LIB'])
-    if not lib.is_file():raise RuntimeError(f'QSA native library absent: {lib}')
-    # Load outside graph capture; keep the ABI identical to the qualified offline probe.
-    if native._lib is None:
-        native._lib=ctypes.CDLL(str(lib))
-        native._lib.qwen4_topk_variant.argtypes=[ctypes.c_void_p]*3+[ctypes.c_int]*4+[ctypes.c_void_p]
-        native._lib.qwen4_topk_variant.restype=ctypes.c_int
+    # Use the container's native operator. No external rebuilt library is loaded.
     original=qsa.qsa_select_paged_tokens
     if getattr(original,'_hcu_headpack_native',False):return
     _original=original
@@ -90,7 +81,7 @@ def enable():
         _stats['selected_eager_or_capture_calls']+=1
         key=(tuple(q.shape),tuple(q.stride()),str(q.dtype),str(k_cache.dtype),page_table.shape[1],max_seq_len)
         _stats['profiles'].setdefault(key,dict(q_shape=list(q.shape),q_stride=list(q.stride()),q_dtype=str(q.dtype),cache_dtype=str(k_cache.dtype),table_width=page_table.shape[1],max_seq_len=max_seq_len))
-        if os.getenv('HCU_QWEN4_QSA_LIVE_DIAGNOSTIC','0')=='1' and torch.cuda.is_current_stream_capturing():
+        if os.getenv('HCU_QWEN4_QSA_LIVE_DIAGNOSTIC','1')=='1' and torch.cuda.is_current_stream_capturing():
             live_key=(q.shape[0],str(q.dtype),str(k_cache.dtype))
             if live_key in _live or len(_live)<4:_live[live_key]=args
         return _select(*args)

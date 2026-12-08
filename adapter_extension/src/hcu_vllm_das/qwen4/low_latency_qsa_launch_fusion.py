@@ -60,7 +60,7 @@ def make_owner_run(original, attention):
 
 
 def enable():
-    mode = os.getenv("HCU_QWEN4_QSA_LAUNCH_FUSION", "0")
+    mode = os.getenv("HCU_QWEN4_QSA_LAUNCH_FUSION", '0')
     if mode == "0":
         return
     if mode not in ("clear", "combo"):

@@ -42,7 +42,7 @@ def _small_mm(
         return triton_scaled_mm(q, w, qs, ws, dtype)
     if m == 1:
         out = torch.empty((m, n), device=q.device, dtype=dtype)
-        if os.getenv("HCU_QWEN4_PACKED_DENSE_M1", "0") == "1":
+        if os.getenv("HCU_QWEN4_PACKED_DENSE_M1", '1') == "1":
             from .low_latency_int8_packed import packed_dense
             packed_dense[(triton.cdiv(n, 8),)](
                 q.view(torch.int32), w.t().view(torch.int32), qs, ws,
@@ -53,7 +53,7 @@ def _small_mm(
             q, w, qs, ws, out, n, k, num_warps=4
         )
         return out
-    if os.getenv("HCU_QWEN4_DENSE_MFMA", "0") == "1" and (
+    if os.getenv("HCU_QWEN4_DENSE_MFMA", '1') == "1" and (
         (k == 2048 and n in (12288, 9216)) or (k == 512 and n == 2048)
     ):
         from .low_latency_w8a8_splitk_candidate import small_int8_mfma
@@ -145,7 +145,7 @@ class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
 
 
 def enable_qwen4_decode_w8a8(module):
-    if os.getenv("HCU_QWEN4_DECODE_W8A8", "0") != "1":
+    if os.getenv("HCU_QWEN4_DECODE_W8A8", '1') != "1":
         return
     from vllm.logger import init_logger
     from vllm.config import get_current_vllm_config_or_none

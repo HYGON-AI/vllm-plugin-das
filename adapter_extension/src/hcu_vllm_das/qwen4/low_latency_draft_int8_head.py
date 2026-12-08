@@ -44,7 +44,7 @@ def draft_head_copy(target):
 
 
 def install_draft_int8_head():
-    if os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") != "draft":
+    if os.getenv("HCU_QWEN4_INT8_LM_HEAD", 'draft') != "draft":
         return False
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.worker.gpu.spec_decode.eagle import utils
@@ -67,7 +67,7 @@ def install_draft_int8_head():
     def share(draft_model, target_lm_head, quantization, can_share=True):
         head = original(draft_model, target_lm_head, quantization, can_share)
         if (
-            os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") != "draft"
+            os.getenv("HCU_QWEN4_INT8_LM_HEAD", 'draft') != "draft"
             or type(draft_model).__name__ != "Qwen4ExpMTP"
             or head is None
             or head is not target_lm_head
@@ -99,7 +99,7 @@ def _install_033_draft_head(utils):
     def load(target_model, vllm_config):
         draft = original(target_model, vllm_config)
         if (
-            os.getenv("HCU_QWEN4_INT8_LM_HEAD", "0") != "draft"
+            os.getenv("HCU_QWEN4_INT8_LM_HEAD", 'draft') != "draft"
             or type(draft).__name__ != "Qwen4ExpMTP"
             or vllm_config.speculative_config.draft_lm_head_quantization is not None
         ):

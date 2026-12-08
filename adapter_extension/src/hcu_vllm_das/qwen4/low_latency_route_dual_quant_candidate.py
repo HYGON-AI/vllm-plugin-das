@@ -31,7 +31,7 @@ def route_dual_quant(X,G,DQ,DS,RQ,RS,TW,TI,PAD,SX:tl.constexpr,SG:tl.constexpr,R
         tl.store(TI+row*8+expert,ids,expert<8);tl.store(TW+row*8+expert,values,expert<8)
 
 def quantize(x,logits=None,*,renormalize=True,padding=None,int64_ids=False,warps=4):
-    if os.getenv('HCU_QWEN4_ROUTE_SELECT','0')=='1':
+    if os.getenv('HCU_QWEN4_ROUTE_SELECT','1')=='1':
         from .low_latency_route_select_candidate import quantize as selected
         return selected(x,logits,renormalize=renormalize,padding=padding,int64_ids=int64_ids,warps=warps,select=True)
     assert x.ndim==2 and x.shape[1]==2048 and x.dtype==torch.bfloat16 and x.stride(1)==1 and x.is_cuda
