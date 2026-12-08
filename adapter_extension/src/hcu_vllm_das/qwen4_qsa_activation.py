@@ -15,13 +15,17 @@ def activate(context):
 
     from .attention.qwen4_qsa import install
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
+    from .attention.qwen4_mtp_prefill import install as install_mtp_prefill
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
+    from .moe.qwen4_shared_activation import install_qwen4_shared_activation
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
 
     install()
     install_bf16_reader()
     install_qwen4_packed_dp_router()
+    install_qwen4_shared_activation()
     install_mtp_local_argmax()
+    install_mtp_prefill()
 
 
 def extension_spec():
