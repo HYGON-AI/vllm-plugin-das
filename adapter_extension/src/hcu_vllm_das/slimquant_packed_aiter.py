@@ -88,12 +88,13 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             getattr(parallel, name, 1) != 1
             for name in ("pcp_size", "sp_size")
         )
-        # Core's all-gather/reduce-scatter runner dispatches global routes
-        # and combines the rank-local AITER outputs for DP expert parallelism.
+        # Preserve Core's supported DP all-gather/reduce-scatter dispatch.
         if parallel.dp_size > 1:
             unsupported |= not parallel.use_ag_rs_all2all_kernels
         unsupported |= bool(parallel.enable_eplb)
         if parallel.use_ep:
+            # Local AITER outputs require a reducing dispatcher even for DP1.
+            unsupported |= parallel.all2all_backend != "allgather_reducescatter"
             unsupported |= parallel.ep_size <= 1 or parallel.tp_size != 1
             unsupported |= moe.num_local_experts < moe.experts_per_token
         else:
@@ -118,8 +119,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if unsupported:
             raise ValueError(
                 "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
-                "using allgather_reducescatter for DP, without bias, activation "
-                "overrides, LoRA, PCP, SP or EPLB"
+                "using allgather_reducescatter for EP/DP, without bias, "
+                "activation overrides, LoRA, PCP, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
         self._provider = None
@@ -305,10 +306,11 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             dtype=self.moe.in_dtype,
             topk=self.moe.experts_per_token,
             activation="silu",
-            backend="moe_c",
+            backend="auto",
         )
-        if prepared.decision.family != "moe_c" or prepared.layout != "marlin":
-            raise RuntimeError("packed SlimQuant expected native AITER moe_c")
+        contract = (prepared.decision.family, prepared.layout)
+        if contract not in (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw")):
+            raise RuntimeError(f"unsupported packed SlimQuant AITER layout: {contract}")
         # Rebind storage after preparation. The uint8 representation keeps the
         # logical int4 contract. Retain the PreparedMoe tensor owners, so there
         # is only one resident weight layout.
@@ -319,7 +321,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         # The raw parameter storage is now inactive. Reclaim it before lazy
         # attention and hipBLASLt initialization in a highly occupied rank.
         torch.cuda.empty_cache()
-        logger.info("SlimQuant AITER moe_c prepared INT4 weights with Marlin layout")
+        logger.info("SlimQuant AITER prepared packed INT4: family=%s layout=%s", prepared.decision.family, prepared.layout)
 
 
     def apply(
