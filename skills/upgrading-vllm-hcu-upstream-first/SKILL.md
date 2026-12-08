@@ -10,6 +10,12 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## Hy3 Channel INT8 EP8
+
+For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
+Do not generalize the EP2 native plan or describe the AITER backend label as proof
+of native execution. Retain failed component evidence alongside model results.
+
 ## Choose an owner before carrying a patch
 
 - Core owns models, algorithms, scheduling, cache allocation and official
