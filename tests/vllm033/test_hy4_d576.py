@@ -89,6 +89,39 @@ def test_pcp_metadata_snapshots_exact_cpu_prefix_and_preserves_delegate():
     assert snapshot.get_extra_attn_kwargs(NS(supports_pcp_actual_tokens=True), 2)['pcp_actual_tokens_cpu'].tolist() == [3, 0]
 
 
+@pytest.mark.parametrize('phases,capture,enabled,expected', [
+    ([True], False, True, True), ([False], False, True, False),
+    ([True, False], False, True, False), ([True], True, True, False),
+    ([True], False, False, False), ([], False, True, False),
+])
+def test_standard_dp_metadata_publishes_only_exact_prefill_prefixes(monkeypatch, phases, capture, enabled, expected):
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    from hcu_vllm_das.models.hy4_standard import d576_model_state as states
+    monkeypatch.setattr(states, 'enabled', lambda: enabled)
+    count = len(phases)
+    batch = NS(num_reqs=count, is_prefilling_np=np.array(phases, dtype=np.bool_),
+               num_computed_tokens_np=np.full(count, 2048, dtype=np.int32),
+               num_scheduled_tokens=np.full(count, 2048, dtype=np.int32))
+    delegate = NS(get_extra_attn_kwargs=lambda *a: {'keep': 7})
+    monkeypatch.setattr(DefaultModelState, 'prepare_attn', lambda self, *args: args[-1])
+    state = states.HYV4D576ModelState.__new__(states.HYV4D576ModelState)
+    metadata = state.prepare_attn(batch, None, None, None, None, None,
+                                  for_capture=capture, model_specific_attn_metadata=delegate)
+    if expected:
+        batch.num_computed_tokens_np[:] = 0
+        assert isinstance(metadata, owned.PCPMetadata)
+        assert metadata.prefix.tolist() == [2048] * count
+        assert metadata.get_extra_attn_kwargs(NS(), count) == {'keep': 7}
+    else:
+        assert metadata is delegate
+
+
+def test_standard_decode_model_selects_exact_prefill_metadata_state():
+    from hcu_vllm_das.models.hy4_standard.vl_model import HYV4VLForConditionalGeneration
+    from hcu_vllm_das.models.hy4_standard.d576_model_state import HYV4D576ModelState
+    assert HYV4VLForConditionalGeneration.get_model_state_cls(NS(_hy4_role='decode')) is HYV4D576ModelState
+
+
 @pytest.mark.parametrize('delegated', [False, True])
 def test_real_033_common_metadata_and_builder_receive_exact_prefix_separately(delegated):
     from vllm.v1.attention.backend import CommonAttentionMetadata
