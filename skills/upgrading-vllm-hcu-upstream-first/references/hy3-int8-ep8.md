@@ -20,8 +20,8 @@ owner. Do not fake framework capability or add an all-reduce on top of Core.
 ## Why the native plan is refused
 
 The recorded AITER component recheck failed numerical comparison: 77.1% of
-elements mismatched. Preserve that RED result. This Plugin profile forces the
-existing whole-call Core Triton fallback, even if vendor lookup returns a plan.
+elements mismatched. Preserve that RED result. The initial Plugin profile forced the
+existing whole-call Core Triton fallback, even if vendor lookup returned a plan.
 Do not remove that guard based on a successful model startup, admit a future
 packing plan implicitly, or reuse the EP2 global ASM profile for EP8.
 
@@ -44,3 +44,15 @@ before reproducing. Freeze actual Core/Adapter/Plugin commits, native library
 identity and checkpoint bytes for a new run. Record runtime provider/fallback
 and MTP/Graph settings, not only --moe-backend aiter.
 Preserve old evidence scope after a code or package update.
+
+
+## Subsequent 028 contract candidate
+
+The exact Hy3 geometry now has an early028-contract branch before the legacy
+fallback guard. It selects the vendor plan and prepares weights/scales as028 did;
+no solution keeps Core fallback. This is a candidate, not independent numerical
+qualification: actual028 and033 AITER agree on saved synthetic inputs, but both
+differ from Core fallback. Preserve both findings. Later HumanEval150/164 is a
+separate cohort with two additional failures; do not claim improved precision,
+ASM acceleration or equivalence. See the subsequent-run section in the linked
+validation record. Keep the helper source provenance and existing EP2 branch.
