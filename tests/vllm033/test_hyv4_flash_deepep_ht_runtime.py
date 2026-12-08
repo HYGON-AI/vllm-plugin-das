@@ -128,6 +128,17 @@ def test_real_ct_selector_preserves_dense_recipe_and_local_ht_override(monkeypat
     assert method.maybe_roundup_sizes(1536, 1536, torch.bfloat16, actual) == (1536, 1536)
 
 
+def test_fp8_cannot_satisfy_explicit_ht_request(monkeypatch):
+    import vllm.config
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from hcu_vllm_das.models.hy_v4_flash.quantization import prepare_flash_quant_config
+
+    monkeypatch.setattr(vllm.config, 'get_current_vllm_config', configuration)
+    with pytest.raises(ValueError, match='INT4/token INT8'):
+        prepare_flash_quant_config(NS(), Fp8Config(is_checkpoint_fp8_serialized=True,
+            activation_scheme='dynamic', weight_block_size=[128, 128]), for_moe=True)
+
+
 def fixture(monkeypatch, *, failure=None):
     from hcu_vllm_das.models.hy_v4_flash import deepep_ht_w4a8_moe as module
     from hcu_vllm_das.moe import ct_w4a8_runtime as providers, ct_w4a8_prepare

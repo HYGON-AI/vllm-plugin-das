@@ -368,11 +368,13 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         raise NotImplementedError(
             "Flash requires real Core FP8 or compressed-tensors config"
         )
+    from .deepep_ht_runtime import requested as ht_requested, make_quant_config as make_ht_config
+
+    if ht_requested(current.model_config) and family != 'channel_w4a8':
+        raise ValueError('Flash HT requires serialized channel INT4/token INT8 weights')
     if family == "channel_w4a8":
         from .runtime import is_hcu_platform
         from .deepep1536_runtime import requested, make_quant_config
-        from .deepep_ht_runtime import requested as ht_requested, make_quant_config as make_ht_config
-
         if ht_requested(current.model_config):
             if backend != 'disabled' or not is_hcu_platform():
                 raise ValueError('Flash HT requires the ordinary HCU checkpoint recipe')
