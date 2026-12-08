@@ -185,6 +185,7 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
     from contextlib import contextmanager
     import torch
     from vllm import distributed
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
     from hcu_vllm_das import fp4_workspace
     from hcu_vllm_das.moe import dsv41_forward_pool as fp
     monkeypatch.setattr(fp4_workspace, "uses_bounded_workspace", lambda _: bounded_profile)
@@ -218,10 +219,22 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free_bytes, 96 * 1024**3))
     monkeypatch.setattr(distributed, "get_pcp_group", lambda: NS(rank_in_group=0))
     monkeypatch.setattr(fp, "_reserve_attention_workspace", lambda runner: events.append("reserve"))
-    def batch(tokens, prompt_len=None):
-        return NS(total_num_scheduled_tokens=tokens, num_scheduled_tokens={"req": tokens},
-                  scheduled_new_reqs=[NS(prompt_len=prompt_len or tokens)],
-                  scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]))
+    # Some Core versions expose only the wire fields on NewRequestData.
+    monkeypatch.delattr(NewRequestData, "prompt_len", raising=False)
+
+    def batch(tokens, prompt_len=None, *, embeds=False):
+        length = tokens if prompt_len is None else prompt_len
+        request = NewRequestData(
+            req_id="req", prompt_token_ids=None if embeds else [0] * length,
+            prompt_embeds=torch.empty(length, 1, device="meta") if embeds else None,
+            mm_features=[], sampling_params=None, pooling_params=None,
+            block_ids=([],), num_computed_tokens=0, lora_request=None,
+        )
+        output = SchedulerOutput.make_empty()
+        output.scheduled_new_reqs.append(request)
+        output.num_scheduled_tokens["req"] = tokens
+        output.total_num_scheduled_tokens = tokens
+        return output
 
     speculator = NS(_hcu_context_tile_rows=8192)
     runner = NS(device=torch.device("cpu"), execute_model=lambda n: n.total_num_scheduled_tokens,
@@ -273,11 +286,19 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         # A different prompt geometry and higher non-Torch pressure still
         # receive the existing headroom reclaim.
         clock += fp._RUNTIME_MEMORY_CHECK_SECONDS
-        assert runner.execute_model(batch(8, prompt_len=51200)) == 8
+        assert runner.execute_model(batch(8, prompt_len=51200, embeds=True)) == 8
         assert events == ["sync", "trim"]
 
         clock += fp._RUNTIME_MEMORY_CHECK_SECONDS
         events.clear()
+        continued = batch(8)
+        continued.scheduled_new_reqs.clear()
+        continued.scheduled_cached_reqs.req_ids.append("req")
+        continued.scheduled_cached_reqs.num_computed_tokens.append(51200 - 8)
+        assert runner.execute_model(continued) == 8
+        assert not events
+
+        clock += fp._RUNTIME_MEMORY_CHECK_SECONDS
         reserved_bytes -= 2 * 1024**3
         assert runner.execute_model(batch(8, prompt_len=51200)) == 8
         assert events == ["sync", "trim"]

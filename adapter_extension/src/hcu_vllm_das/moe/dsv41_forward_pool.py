@@ -78,8 +78,12 @@ def _kv_budget_with_runtime_margin(worker, available_bytes):
 
 def _runtime_batch_geometry(scheduler_output):
     scheduled = scheduler_output.num_scheduled_tokens
-    longest = max((request.prompt_len for request in scheduler_output.scheduled_new_reqs),
-                  default=0)
+    longest = 0
+    for request in scheduler_output.scheduled_new_reqs:
+        if request.prompt_token_ids is not None:
+            longest = max(longest, len(request.prompt_token_ids))
+        elif request.prompt_embeds is not None:
+            longest = max(longest, request.prompt_embeds.shape[0])
     cached = scheduler_output.scheduled_cached_reqs
     for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
         longest = max(longest, computed + scheduled.get(req_id, 0))
