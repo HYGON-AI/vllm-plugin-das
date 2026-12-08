@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for DSV4.1 sparse KV dequantization small-Q padding and op loading."""
+from __future__ import annotations
+
+import sys
+import types
+
+import pytest
+import torch
+
+
+def _import_sparse_kv_dequant():
+    """Import sparse_kv_dequant even on minimal CPU envs lacking vllm/psutil."""
+    try:
+        import vllm.triton_utils  # noqa: F401
+    except Exception:
+        vllm_pkg = sys.modules.setdefault('vllm', types.ModuleType('vllm'))
+        triton_utils = types.ModuleType('vllm.triton_utils')
+        triton_utils.tl = types.SimpleNamespace(constexpr=int)
+        triton_utils.triton = types.SimpleNamespace(
+            jit=lambda fn: fn,
+            cdiv=lambda a, b: (a + b - 1) // b,
+        )
+        vllm_pkg.triton_utils = triton_utils
+        sys.modules['vllm.triton_utils'] = triton_utils
+
+    from hcu_vllm_das.dsv41 import sparse_kv_dequant
+    return sparse_kv_dequant
+
+
+sparse_kv_dequant = _import_sparse_kv_dequant()
+
+
+_ORIG_LOAD_OPS = sparse_kv_dequant._load_ops
+_ORIG_SUPPORTED_SPARSE_DEVICE = sparse_kv_dequant._supported_sparse_device
+
+
+@pytest.fixture(autouse=True)
+def _reset_caches(monkeypatch):
+    _ORIG_LOAD_OPS.cache_clear()
+    _ORIG_SUPPORTED_SPARSE_DEVICE.cache_clear()
+    monkeypatch.delenv(sparse_kv_dequant.SPARSE_ENV, raising=False)
+    monkeypatch.delenv(sparse_kv_dequant.PAGED_ENV, raising=False)
+    monkeypatch.delenv(sparse_kv_dequant.PAD_SMALL_Q_ENV, raising=False)
+    yield
+    _ORIG_LOAD_OPS.cache_clear()
+    _ORIG_SUPPORTED_SPARSE_DEVICE.cache_clear()
+
+
+def _setup_sparse_mocks(monkeypatch, *, total_rows: int, recorded_calls: list):
+    cache_2d = torch.zeros((4, 584 * 64), dtype=torch.uint8)
+
+    def fake_sparse_op(
+        cache_arg,
+        full_ids,
+        indices,
+        lens,
+        out_flat,
+        topk,
+        block_size,
+        *,
+        fp8_fnuz=False,
+    ):
+        recorded_calls.append(
+            {
+                'cache_2d': cache_arg,
+                'full_ids': full_ids,
+                'indices': indices,
+                'lens': lens,
+                'out_flat': out_flat,
+                'topk': topk,
+                'block_size': block_size,
+                'fp8_fnuz': fp8_fnuz,
+            }
+        )
+
+    monkeypatch.setattr(sparse_kv_dequant, '_load_ops', lambda: (fake_sparse_op, None))
+    monkeypatch.setattr(
+        sparse_kv_dequant,
+        '_validate_common',
+        lambda out, cache, seq_lens, block_table, block_size, max_gather_len: (
+            cache_2d,
+            total_rows,
+        ),
+    )
+    monkeypatch.setattr(sparse_kv_dequant, '_supported_sparse_device', lambda idx: True)
+    monkeypatch.setattr(
+        sparse_kv_dequant,
+        '_build_full_ids',
+        lambda seq_lens, block_table, rows, stride, max_len, block_size, fill: torch.arange(
+            rows, dtype=torch.int32
+        ),
+    )
+    return cache_2d
+
+
+def _make_dummy_inputs(total_rows: int):
+    out = torch.empty((1, total_rows, 512), dtype=torch.bfloat16)
+    cache = torch.empty((1, 64, 584), dtype=torch.uint8)
+    seq_lens = torch.tensor([total_rows], dtype=torch.int32)
+    block_table = torch.zeros((1, (total_rows + 63) // 64), dtype=torch.int32)
+    return out, cache, seq_lens, block_table
+
+
+@pytest.mark.parametrize(
+    ('num_queries', 'width', 'topk', 'total_rows', 'expected_q_pad'),
+    [
+        (4, 2560, 2048, 98304, 48),
+        (4, 2048, 2048, 98305, 49),
+    ],
+)
+def test_pad_small_q_enabled_by_default(
+    monkeypatch, num_queries, width, topk, total_rows, expected_q_pad
+):
+    recorded = []
+    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
+
+    combined_indices = torch.arange(num_queries * width, dtype=torch.int32).view(
+        num_queries, width
+    )
+    combined_lens = torch.tensor([100, 2048, 512, 1024][:num_queries], dtype=torch.int32)
+    orig_indices = combined_indices.clone()
+    orig_lens = combined_lens.clone()
+
+    ok = sparse_kv_dequant.try_sparse_dequant_compressed(
+        out,
+        cache,
+        seq_lens,
+        block_table,
+        block_size=64,
+        max_gather_len=total_rows,
+        combined_indices=combined_indices,
+        combined_lens=combined_lens,
+        topk=topk,
+        min_rows=1,
+    )
+
+    assert ok is True
+    assert len(recorded) == 1
+    call = recorded[0]
+    padded_indices = call['indices']
+    padded_lens = call['lens']
+
+    assert padded_indices is not combined_indices
+    assert padded_lens is not combined_lens
+    assert padded_indices.shape == (expected_q_pad, width)
+    assert padded_indices.dtype == torch.int32
+    assert padded_indices.stride(1) == 1
+    assert torch.equal(padded_indices[:num_queries], orig_indices)
+
+    assert padded_lens.shape == (expected_q_pad,)
+    assert padded_lens.dtype == torch.int32
+    assert padded_lens.is_contiguous()
+    assert torch.equal(padded_lens[:num_queries], orig_lens)
+    assert torch.all(padded_lens[num_queries:] == 0)
+
+    # Native precondition n <= q * topk is satisfied.
+    assert total_rows <= padded_indices.shape[0] * topk
+    assert call['out_flat'].shape == (total_rows, 1, 512)
+    assert call['topk'] == topk
+    assert call['fp8_fnuz'] is False
+
+    # Caller inputs are untouched.
+    assert combined_indices.shape == orig_indices.shape
+    assert combined_lens.shape == orig_lens.shape
+    assert torch.equal(combined_indices, orig_indices)
+    assert torch.equal(combined_lens, orig_lens)
+
+
+def test_pad_small_q_disabled_rejects_small_q(monkeypatch):
+    monkeypatch.setenv(sparse_kv_dequant.PAD_SMALL_Q_ENV, '0')
+    recorded = []
+    total_rows = 98304
+    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
+
+    combined_indices = torch.zeros((4, 2560), dtype=torch.int32)
+    combined_lens = torch.tensor([128, 128, 128, 128], dtype=torch.int32)
+
+    ok = sparse_kv_dequant.try_sparse_dequant_compressed(
+        out,
+        cache,
+        seq_lens,
+        block_table,
+        block_size=64,
+        max_gather_len=total_rows,
+        combined_indices=combined_indices,
+        combined_lens=combined_lens,
+        topk=2048,
+        min_rows=1,
+    )
+
+    assert ok is False
+    assert recorded == []
+
+
+def test_regular_path_does_not_copy_or_pad(monkeypatch):
+    recorded = []
+    total_rows = 8192
+    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
+
+    combined_indices = torch.arange(4 * 2560, dtype=torch.int32).view(4, 2560)
+    combined_lens = torch.tensor([2048, 2048, 2048, 2048], dtype=torch.int32)
+
+    ok = sparse_kv_dequant.try_sparse_dequant_compressed(
+        out,
+        cache,
+        seq_lens,
+        block_table,
+        block_size=64,
+        max_gather_len=total_rows,
+        combined_indices=combined_indices,
+        combined_lens=combined_lens,
+        topk=2048,
+        min_rows=1,
+    )
+
+    assert ok is True
+    assert len(recorded) == 1
+    assert recorded[0]['indices'] is combined_indices
+    assert recorded[0]['lens'] is combined_lens
+
+
+def _install_fake_lightop(
+    monkeypatch,
+    *,
+    workspace_native,
+    paged_native,
+    get_workspace_native_exc: Exception | None = None,
+):
+    lightop_pkg = types.ModuleType('lightop')
+    kvcache_pkg = types.ModuleType('lightop.kvcache')
+    topk_mod = types.ModuleType('lightop.kvcache.topk_workspace')
+    paged_mod = types.ModuleType('lightop.kvcache.dequantize_k_cache_paged')
+
+    def sparse_wrapper(*args, **kwargs):
+        return None
+
+    def paged_wrapper(*args, **kwargs):
+        return None
+
+    def get_workspace_native():
+        if get_workspace_native_exc is not None:
+            raise get_workspace_native_exc
+        return workspace_native
+
+    topk_mod.dsv4_dequantize_sparse_topk_out = sparse_wrapper
+    topk_mod._get_workspace_native = get_workspace_native
+    paged_mod.dsv4_dequantize_k_cache_paged_out = paged_wrapper
+    paged_mod.lightop_native = paged_native
+
+    kvcache_pkg.topk_workspace = topk_mod
+    kvcache_pkg.dequantize_k_cache_paged = paged_mod
+    kvcache_pkg.dsv4_dequantize_sparse_topk_out = sparse_wrapper
+    kvcache_pkg.dsv4_dequantize_k_cache_paged_out = paged_wrapper
+    lightop_pkg.kvcache = kvcache_pkg
+
+    monkeypatch.setitem(sys.modules, 'lightop', lightop_pkg)
+    monkeypatch.setitem(sys.modules, 'lightop.kvcache', kvcache_pkg)
+    monkeypatch.setitem(sys.modules, 'lightop.kvcache.topk_workspace', topk_mod)
+    monkeypatch.setitem(sys.modules, 'lightop.kvcache.dequantize_k_cache_paged', paged_mod)
+    return sparse_wrapper, paged_wrapper
+
+
+def test_load_ops_returns_none_when_native_symbols_missing(monkeypatch):
+    sparse_wrapper, paged_wrapper = _install_fake_lightop(
+        monkeypatch,
+        workspace_native=types.SimpleNamespace(),  # Missing sparse native symbol
+        paged_native=types.SimpleNamespace(
+            dsv4_dequantize_k_cache_paged_out=lambda *a, **k: None
+        ),
+    )
+
+    sparse_op, paged_op = sparse_kv_dequant._load_ops()
+    assert sparse_op is None
+    assert paged_op is paged_wrapper
+    assert sparse_kv_dequant.sparse_dequant_enabled() is False
+    assert sparse_kv_dequant.paged_dequant_enabled() is True
+
+    sparse_kv_dequant._load_ops.cache_clear()
+    sparse_wrapper, paged_wrapper = _install_fake_lightop(
+        monkeypatch,
+        workspace_native=types.SimpleNamespace(
+            dsv4_dequantize_sparse_topk_out=lambda *a, **k: None
+        ),
+        paged_native=types.SimpleNamespace(),  # Missing paged native symbol
+    )
+
+    sparse_op, paged_op = sparse_kv_dequant._load_ops()
+    assert sparse_op is sparse_wrapper
+    assert paged_op is None
+    assert sparse_kv_dequant.sparse_dequant_enabled() is True
+    assert sparse_kv_dequant.paged_dequant_enabled() is False
+
+
+def test_load_ops_handles_native_loader_exception(monkeypatch):
+    _, paged_wrapper = _install_fake_lightop(
+        monkeypatch,
+        workspace_native=None,
+        paged_native=types.SimpleNamespace(
+            dsv4_dequantize_k_cache_paged_out=lambda *a, **k: None
+        ),
+        get_workspace_native_exc=RuntimeError('broken native extension'),
+    )
+
+    sparse_op, paged_op = sparse_kv_dequant._load_ops()
+    assert sparse_op is None
+    assert paged_op is paged_wrapper
+    assert sparse_kv_dequant.sparse_dequant_enabled() is False
+    assert sparse_kv_dequant.paged_dequant_enabled() is True
+
+
+def test_load_ops_returns_both_when_native_symbols_present(monkeypatch):
+    sparse_wrapper, paged_wrapper = _install_fake_lightop(
+        monkeypatch,
+        workspace_native=types.SimpleNamespace(
+            dsv4_dequantize_sparse_topk_out=lambda *a, **k: None
+        ),
+        paged_native=types.SimpleNamespace(
+            dsv4_dequantize_k_cache_paged_out=lambda *a, **k: None
+        ),
+    )
+
+    sparse_op, paged_op = sparse_kv_dequant._load_ops()
+    assert sparse_op is sparse_wrapper
+    assert paged_op is paged_wrapper
+    assert sparse_kv_dequant.sparse_dequant_enabled() is True
+    assert sparse_kv_dequant.paged_dequant_enabled() is True

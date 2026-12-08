@@ -10,6 +10,7 @@ from vllm.triton_utils import tl, triton
 
 SPARSE_ENV = 'VLLM_HCU_DSV41_SPARSE_KV_DEQUANT'
 MIN_ROWS_ENV = 'VLLM_HCU_DSV41_SPARSE_KV_MIN_ROWS'
+PAD_SMALL_Q_ENV = 'VLLM_HCU_DSV41_SPARSE_KV_PAD_SMALL_Q'
 PAGED_ENV = 'VLLM_HCU_DSV41_PAGED_KV_DEQUANT'
 PAGED_MIN_ROWS_ENV = 'VLLM_HCU_DSV41_PAGED_KV_MIN_ROWS'
 
@@ -62,6 +63,10 @@ def sparse_dequant_enabled() -> bool:
         return False
     sparse_op, _ = _load_ops()
     return sparse_op is not None
+
+
+def sparse_pad_small_q_enabled() -> bool:
+    return os.environ.get(PAD_SMALL_Q_ENV, '1') == '1'
 
 
 def paged_dequant_enabled() -> bool:
@@ -234,9 +239,35 @@ def try_sparse_dequant_compressed(
             or combined_lens.shape[0] != combined_indices.shape[0]):
         return False
     num_queries, width = combined_indices.shape
-    if (num_queries <= 0 or width <= 0 or topk <= 0 or topk > width
-            or total_rows > num_queries * topk):
+    if (num_queries <= 0 or num_queries > _MAX_INT32
+            or width <= 0 or width > _MAX_INT32
+            or topk <= 0 or topk > width):
         return False
+    sparse_indices = combined_indices
+    sparse_lens = combined_lens
+    if total_rows > num_queries * topk:
+        if not sparse_pad_small_q_enabled():
+            return False
+        padded_queries = (total_rows + topk - 1) // topk
+        if padded_queries <= num_queries or padded_queries > _MAX_INT32:
+            return False
+        # Native dsv4_mark_bitmap_* skips rows whose length is 0 without reading
+        # indices or updating selected_rows, so zero-length padding satisfies
+        # the native n <= q * topk check without altering selection semantics.
+        padded_indices = torch.empty(
+            (padded_queries, width),
+            dtype=combined_indices.dtype,
+            device=combined_indices.device,
+        )
+        padded_indices[:num_queries].copy_(combined_indices)
+        padded_lens = torch.zeros(
+            (padded_queries,),
+            dtype=combined_lens.dtype,
+            device=combined_lens.device,
+        )
+        padded_lens[:num_queries].copy_(combined_lens)
+        sparse_indices = padded_indices
+        sparse_lens = padded_lens
     # Fill inactive/SWA slots with physical token 0 so any in-range SWA index
     # in a multi-request chunk stays in-bounds before SWA gather overwrites it.
     full_ids = _build_full_ids(
@@ -246,8 +277,8 @@ def try_sparse_dequant_compressed(
     sparse_op(
         cache_2d,
         full_ids,
-        combined_indices,
-        combined_lens,
+        sparse_indices,
+        sparse_lens,
         out_flat,
         topk,
         block_size,
