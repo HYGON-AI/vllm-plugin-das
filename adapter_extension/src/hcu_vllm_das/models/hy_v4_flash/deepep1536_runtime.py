@@ -10,6 +10,8 @@ def requested(model):
 
 
 def validate_config(config, *, enable_eplb=False):
+    from .pd_runtime import parallel_pd_enabled
+
     model, parallel = config.model_config, config.parallel_config
     if not requested(model):
         raise ValueError('Native1536 LL requires explicit flash_deepep_native1536=true')
@@ -29,7 +31,8 @@ def validate_config(config, *, enable_eplb=False):
             or model.hf_text_config.model_type != 'hy_v4_flash'
             or model.quantization != 'compressed-tensors'
             or config.kernel_config.moe_backend != 'deep_gemm'
-            or config.speculative_config is not None or config.kv_transfer_config is not None
+            or config.speculative_config is not None
+            or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
             or config.lora_config is not None or config.attention_config.hisparse_config is not None):
         raise ValueError('Native1536 LL model trial requires eager W4A8, native MRV2 and local KV')
     mm = model.multimodal_config

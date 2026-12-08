@@ -10,6 +10,7 @@ def requested(model):
 
 
 def validate_config(config):
+    from .pd_runtime import parallel_pd_enabled
     from .deepep1536_runtime import requested as ll_requested
     from .quantization import _validate_aiter_w4a8_weight_residency
 
@@ -29,7 +30,8 @@ def validate_config(config):
     if (not model.enforce_eager or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash'
             or model.quantization != 'compressed-tensors' or config.kernel_config.moe_backend != 'deep_gemm'
-            or config.speculative_config is not None or config.kv_transfer_config is not None
+            or config.speculative_config is not None
+            or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
             or config.lora_config is not None or config.attention_config.hisparse_config is not None
             or (model.multimodal_config is not None and not model.multimodal_config.language_model_only)
             or _validate_aiter_w4a8_weight_residency(config)):
