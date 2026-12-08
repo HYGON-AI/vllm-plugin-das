@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Load Core Qwen4 after installing checkpoint-format compatibility."""
+
+from vllm.models.qwen4_exp.common import ngram_embedding
+from vllm.platforms import current_platform
+
+from . import ple
+
+ngram_embedding.Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(
+    ple.from_quant_config
+)
+if current_platform.is_rocm():
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    from .fp8_ple import install as install_ple_precision
+    from .ple_amd import HcuQwen4NGramEmbedding
+
+    ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
+    install_ple_precision(ple_layer.Qwen4ExpPLELayer)
+
+from vllm.models.qwen4_exp import (  # noqa: F401
+    Qwen4ExpForCausalLM,
+    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpMTP,
+)
+
+from .compat033_weights import install as install_expert_metadata
+
+install_expert_metadata()

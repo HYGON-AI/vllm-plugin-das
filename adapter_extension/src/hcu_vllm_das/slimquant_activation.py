@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from importlib import import_module
-from contextlib import contextmanager
 import os
+from contextlib import contextmanager
+from importlib import import_module
 from threading import RLock
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
@@ -14,6 +14,7 @@ from .extension import _require_vllm_033_release_line
 
 CAPABILITY = "hcu-slimquant-w4a8"
 METHOD = "slimquant_w4a8"
+W8_METHOD = "slimquant_w8a8"
 _SPECIALIZED_EXTENSIONS = frozenset({"minimax31_slimquant", "kimi31_slimquant_exp"})
 _SPECIALIZED_CAPABILITIES = frozenset({
     "minimax31-slimquant", "kimi31-slimquant-preload-experimental",
@@ -65,19 +66,26 @@ def activate(context):
         if _published is not None:
             check_health()
             return
-        config = import_module("hcu_vllm_das.slimquant").SlimQuantConfig
+        implementation = import_module("hcu_vllm_das.slimquant")
+        configs = {
+            METHOD: implementation.SlimQuantConfig,
+            W8_METHOD: implementation.SlimQuantW8A8Config,
+        }
         registry = import_module("vllm.model_executor.layers.quantization")
+        # Check both names before publishing either one.
+        for method, config in configs.items():
+            try:
+                existing = registry.get_quantization_config(method)
+            except ValueError:
+                existing = None
+            if existing is not None and existing is not config:
+                raise RuntimeError(
+                    f"SlimQuant quantization method {method} already has another owner"
+                )
         try:
-            existing = registry.get_quantization_config(METHOD)
-        except ValueError:
-            existing = None
-        if existing is not None and existing is not config:
-            raise RuntimeError(
-                "SlimQuant quantization method already has another owner"
-            )
-        try:
-            registry.register_quantization_config(METHOD)(config)
-            _published = config
+            for method, config in configs.items():
+                registry.register_quantization_config(method)(config)
+            _published = configs
             check_health()
         except BaseException as error:
             _failure = True
@@ -90,16 +98,17 @@ def check_health():
     if _failure or _published is None:
         raise RuntimeError("SlimQuant has no healthy publication")
     registry = import_module("vllm.model_executor.layers.quantization")
-    try:
-        owner = registry.get_quantization_config(METHOD)
-    except BaseException as error:
-        raise ExtensionCommitError(
-            "SlimQuant registry unavailable; restart the process"
-        ) from error
-    if owner is not _published:
-        raise ExtensionCommitError(
-            "SlimQuant registry owner changed; restart the process"
-        )
+    for method, config in _published.items():
+        try:
+            owner = registry.get_quantization_config(method)
+        except BaseException as error:
+            raise ExtensionCommitError(
+                "SlimQuant registry unavailable; restart the process"
+            ) from error
+        if owner is not config:
+            raise ExtensionCommitError(
+                "SlimQuant registry owner changed; restart the process"
+            )
 
 
 def extension_spec():
@@ -107,7 +116,7 @@ def extension_spec():
         name="das-hcu-slimquant",
         api_version=1,
         priority=70,
-        capabilities=frozenset({CAPABILITY}),
+        capabilities=frozenset({CAPABILITY, "hcu-slimquant-w8a8"}),
         activate=activate,
         check_health=check_health,
     )
