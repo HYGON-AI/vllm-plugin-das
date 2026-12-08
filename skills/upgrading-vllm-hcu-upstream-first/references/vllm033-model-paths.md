@@ -58,6 +58,25 @@ and four successful eight-card chat requests with 204/351 MTP drafts accepted.
 
 ## HY4 Flash W4A8, text 64K FP8 KV with HiSparse and DFly5
 
+For the DMA/capacity candidate, see
+[`docs/validation/hy4-hisparse-dma-capacity.md`](../../../docs/validation/hy4-hisparse-dma-capacity.md).
+Keep the physical block stride and distinct resident/hot layer offsets intact;
+do not trade a smaller hot union for capacity. Check ROCm's 4096-byte allocation
+tail against the actual MLA page width, and refresh DMA address geometry on
+native cache rebinding. Instance batching belongs only to HCUHiSparseConnector.
+Compare warmed serving results with identical model length, memory policy and
+request counts. Inspect preemptions and running concurrency alongside tokens/s;
+CPU descriptor gains alone do not qualify end-to-end performance.
+The paired source evidence and server/client commands are in
+[Plugin #606](https://github.com/HYGON-AI/vllm-plugin-das/pull/606), with the
+large-registration native dependency in
+[Adapter #295](https://github.com/HYGON-AI/adapter-das/pull/295).
+Retain both 64-request repeats; do not compare them with the older 128-request
+cohort. A 64K workload can finish without any host reads, so require nonzero
+native H2D evidence. The 3GiB forced-host budget is functional coverage rather
+than a deployment recommendation. Keep CPU suites outside timed windows;
+suspending them can invalidate subprocess-timeout tests.
+
 The paired gfx936 TP4 profile uses `FLASHMLA_SPARSE`, `fp8_ds_mla`, AITER,
 DFly5 and `FULL_AND_PIECEWISE`. Use `--attention-config` with a `hisparse_config`
 object and `--kv-transfer-config` with `HCUHiSparseConnector`. The reference 64K

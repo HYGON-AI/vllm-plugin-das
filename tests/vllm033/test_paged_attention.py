@@ -217,3 +217,152 @@ def test_stride_aware_fp8_query_and_cache_descales_reach_core(monkeypatch, dtype
         "max_seqlen_q": 1, "max_seqlen_k": 64,
         "block_table": torch.tensor([[0], [1]], dtype=torch.int32)})
     assert result.dtype == torch.bfloat16 and bool((result == 5).all())
+
+
+class _CPUBackedCudaCache(torch.Tensor):
+    """Expose cache placement for dispatch tests without allocating on a GPU."""
+
+    @property
+    def device(self):
+        return torch.device('cuda:7')
+
+
+@pytest.mark.parametrize('layout', ['bhsd', 'bshd'])
+@pytest.mark.parametrize('arch', ['gfx928', 'gfx936:sramecc+:xnack-', 'gfx938', 'gfx950'])
+def test_e5m2_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch):
+    from hcu_vllm_das.attention import paged_attention
+
+    paged_attention._cache_arch.cache_clear()
+    inspected = []
+
+    def properties(device):
+        from types import SimpleNamespace
+        inspected.append(device)
+        return SimpleNamespace(gcnArchName=arch)
+
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', properties)
+    shape = (3, 2, 64, 64) if layout == 'bhsd' else (3, 64, 2, 64)
+    # Packed K/V pages expose a dense virtual view with doubled page IDs.
+    key = torch.empty((6, *shape[1:]), dtype=torch.float8_e5m2)[::2]
+    key = key.as_subclass(_CPUBackedCudaCache)
+    table = torch.tensor([[2], [1]], dtype=torch.int32)
+    kwargs = dict(q=torch.empty(2, 4, 64), k=key, v=key,
+                  block_table=table, max_seqlen_q=1, layout=layout)
+    calls = []
+
+    def stride(arguments):
+        assert arguments is kwargs
+        assert arguments['k'] is key and arguments['block_table'] is table
+        calls.append('stride')
+        return 'stride'
+
+    def vendor(**arguments):
+        assert arguments['k'].data_ptr() == key.data_ptr()
+        torch.testing.assert_close(arguments['block_table'], table * 2)
+        calls.append('vendor')
+        return 'vendor'
+
+    monkeypatch.setattr(paged_attention, 'run_stride_aware_paged_attention', stride)
+    expected = 'vendor' if arch.split(':')[0] in ('gfx928', 'gfx936') else 'stride'
+    assert paged_attention.run_paged_attention(vendor, kwargs) == expected
+    assert paged_attention.run_paged_attention(vendor, kwargs) == expected
+    assert calls == [expected, expected]
+    assert inspected == [torch.device('cuda:7')]
+    paged_attention._cache_arch.cache_clear()
+
+
+@pytest.mark.parametrize('kind', ['cpu', 'e4m3', 'page32', 'unequal', 'prefill'])
+def test_e5m2_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
+    from hcu_vllm_das.attention.paged_attention import run_paged_attention
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('this path must not query a GPU or use stride fallback')
+
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', unexpected)
+    page = 32 if kind == 'page32' else 64
+    dtype = torch.float8_e4m3fn if kind == 'e4m3' else torch.float8_e5m2
+    key = torch.empty(3, page, 2, 64, dtype=dtype)
+    if kind != 'cpu':
+        key = key.as_subclass(_CPUBackedCudaCache)
+    value = (torch.empty(3, page, 2, 128, dtype=dtype).as_subclass(_CPUBackedCudaCache)
+             if kind == 'unequal' else key)
+    arguments = dict(q=torch.empty(2, 4, 64), k=key, v=value,
+                     block_table=torch.zeros(2, 1, dtype=torch.int32),
+                     max_seqlen_q=2 if kind == 'prefill' else 1, layout='bshd')
+    result = run_paged_attention(lambda **kwargs: kwargs, arguments)
+    assert result['k'] is key and result['v'] is value
+
+
+def test_unsupported_e5m2_lse_preserves_original_views_and_tuple(monkeypatch):
+    from types import SimpleNamespace
+    from hcu_vllm_das.attention import paged_attention
+
+    paged_attention._cache_arch.cache_clear()
+    monkeypatch.setattr(torch.cuda, 'get_device_properties',
+                        lambda device: SimpleNamespace(gcnArchName='gfx938'))
+    key = torch.empty(6, 64, 2, 64, dtype=torch.float8_e5m2)[::2]
+    key = key.as_subclass(_CPUBackedCudaCache)
+    arguments = dict(q=torch.empty(2, 4, 64), k=key, v=key,
+                     block_table=torch.tensor([[2], [1]], dtype=torch.int32),
+                     max_seqlen_q=1, layout='bshd', return_softmax_lse=True)
+    result = (object(), object(), object())
+
+    def gathered(vendor, kwargs):
+        assert kwargs is arguments
+        return result
+
+    monkeypatch.setattr(paged_attention, '_run_gathered_fallback', gathered)
+    assert paged_attention.run_paged_attention(
+        lambda **kwargs: pytest.fail('vendor direct PA must not run'), arguments) is result
+    paged_attention._cache_arch.cache_clear()
+
+
+@pytest.mark.parametrize('output_kind', ['none', 'contiguous', 'strided'])
+@pytest.mark.parametrize('query_dtype', [torch.float16, torch.bfloat16])
+def test_stride_aware_preserves_requested_output_dtype(monkeypatch, output_kind, query_dtype):
+    import sys
+    from types import SimpleNamespace
+    from hcu_vllm_das.attention.oversized_pa import run_stride_aware_paged_attention
+
+    query = torch.ones(2, 4, 64, dtype=query_dtype)
+    key = torch.ones(3, 64, 2, 64).to(torch.float8_e5m2)
+    backing = torch.full((2, 8, 64), -9., dtype=torch.float16)
+    output = (None if output_kind == 'none' else backing[:, ::2]
+              if output_kind == 'strided' else torch.empty(query.shape, dtype=torch.float16))
+    expected_dtype = query_dtype if output is None else output.dtype
+
+    def unified(**kwargs):
+        assert kwargs['q'].dtype == query_dtype
+        assert kwargs['out'].dtype == expected_dtype
+        kwargs['out'].fill_(7)
+
+    monkeypatch.setitem(sys.modules, 'vllm.v1.attention.ops.triton_unified_attention',
+                        SimpleNamespace(unified_attention=unified))
+    arguments = dict(q=query, k=key, v=key, out=output,
+                     cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+                     seqused_k=torch.tensor([64, 64], dtype=torch.int32),
+                     max_seqlen_q=1, max_seqlen_k=64,
+                     block_table=torch.tensor([[0], [1]], dtype=torch.int32))
+    result = run_stride_aware_paged_attention(arguments)
+    assert result.dtype == expected_dtype and bool((result == 7).all())
+    if output is not None:
+        assert result is output
+    if output_kind == 'strided':
+        assert bool((backing[:, 1::2] == -9).all())
+
+
+def test_e5m2_page_validation_precedes_arch_admission(monkeypatch):
+    from hcu_vllm_das.attention.paged_attention import run_paged_attention
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('invalid pages must fail before GPU discovery or execution')
+
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', unexpected)
+    key = torch.empty(6, 64, 2, 64, dtype=torch.float8_e5m2)[::2]
+    value = torch.empty(9, 64, 2, 64, dtype=torch.float8_e5m2)[::3]
+    kwargs = dict(q=torch.empty(2, 4, 64), k=key.as_subclass(_CPUBackedCudaCache),
+                  v=value.as_subclass(_CPUBackedCudaCache),
+                  block_table=torch.zeros(2, 1, dtype=torch.int32),
+                  max_seqlen_q=1, layout='bshd')
+    with pytest.raises(ValueError, match='same page stride'):
+        run_paged_attention(unexpected, kwargs)

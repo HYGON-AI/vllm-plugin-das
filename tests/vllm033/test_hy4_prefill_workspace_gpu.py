@@ -6,6 +6,8 @@ import pytest
 import torch
 from types import SimpleNamespace as NS
 
+pytestmark = pytest.mark.hcu
+
 
 @pytest.mark.parametrize('lengths,queries,request_ids,capacity,padded,decode_queries', [
     ([115,257], [2,3], [7,7], 512, False, 0),

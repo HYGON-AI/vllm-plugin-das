@@ -192,6 +192,9 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     impl = FlashSparseImpl.__new__(FlashSparseImpl)
                     impl._hcu_ops = provider
                     impl._hcu_window_device = device
+                    # Keep this window-prefix probe on Core's H64 padding path;
+                    # the real constructor initializes this optional fusion state.
+                    impl._hcu_small_head_device = None
                     impl._indexer = owner if width == 512 else None
                     impl._topk_indices_buffer = source
                     impl.fp8_decode_padded_heads = 64

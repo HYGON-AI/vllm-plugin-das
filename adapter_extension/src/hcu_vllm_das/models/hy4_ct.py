@@ -36,9 +36,10 @@ def make_ct_backbone(*, vllm_config, prefix=''):
         cls = HYV4StandardModel
     else:
         cls = HcuHY4CTLaunchBackbone if ihc_launch.selected(vllm_config) else HcuHY4CTBackbone
-    return fused_routing.attach(
+    from ..moe.hy4_megamoe import attach_forward
+    return attach_forward(fused_routing.attach(
         dense_fusion.attach(ihc_launch.attach_vendor(
-            cls(vllm_config=vllm_config, prefix=prefix), vllm_config), vllm_config), vllm_config)
+            cls(vllm_config=vllm_config, prefix=prefix), vllm_config), vllm_config), vllm_config), vllm_config)
 
 
 def make_ct_predictor(*, vllm_config, prefix=''):

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import httpx
 import torch
+import zmq
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -38,6 +39,9 @@ from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 
 from .layer_split_config import layer_split_enabled
 from .dsa_cache_layout import _owner, _specs
+from .mooncake_prefill_handoff import (
+    PrefillHandoff, PrefillHandoffPublisher, PrefillHandoffReceiver,
+)
 from .dsv41.mooncake_l3 import (
     OwnerBuffers, PrefixLayout, SchedulerStore, StoreOptions, WorkerStore, open_l3_store,
 )
@@ -279,6 +283,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._owner_bootstrap = None
         self._owner_peers = {}
         self._l3_store: WorkerStore | None = None
+        self._prefill_handoff = None
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -298,6 +303,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap.start()
 
     def shutdown(self):
+        handoff = getattr(self, '_prefill_handoff', None)
+        if handoff is not None:
+            self._prefill_handoff = None
+            asyncio.run_coroutine_threadsafe(handoff.close(), self.sender_loop).result()
         self.close_l3_store()
         if getattr(self, '_owner_bootstrap', None) is not None:
             self._owner_bootstrap.shutdown()
@@ -425,6 +434,31 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             ready = torch.cuda.Event()
             ready.record()
             l3.submit(metadata.hcu_l3_loads, metadata.hcu_l3_saves, ready)
+        handoff = getattr(self, '_prefill_handoff', None)
+        retired = getattr(metadata, 'hcu_pd_retired_step', 0)
+        if handoff is not None and retired:
+            fallback = {}
+            steps = metadata.hcu_pd_ready_steps
+            if steps:
+                normal = copy.copy(metadata)
+                normal.reqs_to_send = {}
+                for req_id, table in metadata.reqs_to_send.items():
+                    step = steps.get(req_id)
+                    if step is None:
+                        normal.reqs_to_send[req_id] = table
+                    else:
+                        fallback.setdefault(step, {})[req_id] = table
+                metadata = normal
+            # A queued message can recover even if the earlier step's fence
+            # is absent. This event is ordered after all previously issued writes.
+            written = None
+            if fallback:
+                written = torch.cuda.Event()
+                written.record()
+            self.sender_loop.call_soon_threadsafe(
+                handoff.retire, retired,
+                [PrefillHandoff(step, tables) for step, tables in fallback.items()],
+                written)
         if self.is_kv_producer and any(ids for _, ids in metadata.reqs_to_send.values()):
             # Publishing before the next forward must still wait for stores
             # from the completed request on every owner. This also covers
@@ -433,6 +467,29 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             written.record()
             written.synchronize()
         return super().start_load_kv(metadata)
+
+    def bind_prefill_handoff(self, endpoints):
+        if self._prefill_handoff is None:
+            handoff = self._prefill_handoff = PrefillHandoffReceiver(self._publish_prefill_handoff)
+            self.sender_loop.call_soon_threadsafe(
+                handoff.start, self.async_zmq_ctx, endpoints[self.pcp_rank])
+
+    def record_prefill_fence(self, step):
+        written = torch.cuda.Event()
+        written.record()
+        self.sender_loop.call_soon_threadsafe(self._prefill_handoff.record_fence, step, written)
+
+    async def _publish_prefill_handoff(self, handoff):
+        metadata = core.MooncakeConnectorMetadata()
+        metadata.reqs_to_send = handoff.tables
+        for req_id, (transfer_id, _) in handoff.tables.items():
+            if transfer_id not in self.reqs_need_send:
+                self.reqs_need_send[transfer_id] = core.SendBlockMeta(
+                    p_req_id=req_id, transfer_id=transfer_id, local_block_ids=[],
+                    ready=asyncio.Event())
+        await self.record_send_reqs(metadata)
+        core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
+                          handoff.step, self.pcp_rank, list(handoff.tables))
 
     def get_transfer_results(self):
         results = super().get_transfer_results()
@@ -582,6 +639,30 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
         self._draft_context = draft_context_enabled(vllm_config)
         self._draft_groups = draft_transfer_groups(kv_cache_config, self._draft_context)
+        self._handoff_publisher = None
+        self._handoff_step = self._handoff_retired_step = 0
+        self._handoff_ready_steps = {}
+        parallel = vllm_config.parallel_config
+        if (self.is_kv_producer and layer_split_enabled(vllm_config)
+                and vllm_config.use_v2_model_runner
+                and vllm_config.scheduler_config.async_scheduling
+                and parallel.distributed_executor_backend == 'mp' and parallel.nnodes == 1):
+            try:
+                self._handoff_publisher = PrefillHandoffPublisher(
+                    parallel.prefill_context_parallel_size)
+            except (OSError, zmq.ZMQError):
+                core.logger.exception('Local KV handoff unavailable. Using queued handoffs')
+
+    def publish_prefill_handoffs(self, step, eligible):
+        tables = {}
+        for req_id, (request, blocks) in self._reqs_need_send.items():
+            if req_id in eligible and blocks:
+                tables[req_id] = request.kv_transfer_params['transfer_id'], blocks
+                self._handoff_ready_steps[req_id] = step
+        self._handoff_retired_step = step
+        if tables:
+            core.logger.debug('PCP Mooncake confirmed step=%d requests=%s', step, list(tables))
+            self._handoff_publisher.send(PrefillHandoff(step, tables))
 
     def _select_draft_window(self, raw, selected, request, boundary, *, cached_pages=None):
         """Pick the draft SWA pages covering the live tail of the handoff.
@@ -685,6 +766,13 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
 
     def build_connector_meta(self, scheduler_output):
         metadata = super().build_connector_meta(scheduler_output)
+        if getattr(self, '_handoff_publisher', None) is not None:
+            if scheduler_output.total_num_scheduled_tokens:
+                self._handoff_step += 1
+                metadata.hcu_pd_step = self._handoff_step
+            metadata.hcu_pd_endpoints = self._handoff_publisher.endpoints
+            metadata.hcu_pd_retired_step = self._handoff_retired_step
+            metadata.hcu_pd_ready_steps, self._handoff_ready_steps = self._handoff_ready_steps, {}
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
             l3.record_scheduled_forward(scheduler_output)
@@ -732,6 +820,9 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
         worker = self.connector_worker
         if worker is None or not worker.is_kv_producer:
             return
+        endpoints = getattr(connector_metadata, 'hcu_pd_endpoints', None)
+        if endpoints is not None:
+            worker.bind_prefill_handoff(endpoints)
         has_pd_send = any(blocks for _, blocks in connector_metadata.reqs_to_send.values())
         if (has_pd_send or getattr(connector_metadata, 'hcu_l3_loads', None)
                 or getattr(connector_metadata, 'hcu_l3_saves', None)):
@@ -750,6 +841,12 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
     def clear_connector_metadata(self):
         super().clear_connector_metadata()
         self._early_transfer_metadata = None
+
+    def wait_for_save(self):
+        # MRV2 finalizes after the DSpark proposer has issued its KV stores.
+        step = getattr(self._connector_metadata, 'hcu_pd_step', 0)
+        if step:
+            self.connector_worker.record_prefill_fence(step)
 
     def register_kv_caches(self, kv_caches):
         super().register_kv_caches(kv_caches)
@@ -789,6 +886,10 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
 
     def shutdown(self):
         if self.connector_scheduler is not None:
+            publisher = self.connector_scheduler._handoff_publisher
+            if publisher is not None:
+                self.connector_scheduler._handoff_publisher = None
+                publisher.close()
             store = self.connector_scheduler._l3_store
             if store is not None:
                 self.connector_scheduler._l3_store = None
