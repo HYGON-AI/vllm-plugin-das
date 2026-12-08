@@ -165,8 +165,7 @@ def gpu_mask(value):
 def commands(args):
     pd_scripts = args.pd_scripts.resolve()
     serve = pd_scripts / "serve_pd.sh"
-    base_proxy = pd_scripts / "mooncake_connector_proxy.py"
-    require(serve.is_file() and base_proxy.is_file(), f"Missing historical PD scripts in {pd_scripts}")
+    require(serve.is_file(), f"Missing serving script {serve}")
     env = os.environ.copy()
     for name in ("PD_P_PROFILER_DIR", "PD_PID_FILE", "PD_TTFT_PROBE",
                  "VLLM_HCU_MOONCAKE_FIRST_TOKEN"):
@@ -196,7 +195,7 @@ def commands(args):
         "D": (["bash", str(serve), "d"], env | {"PD_GPU_SET": ",".join(map(str, args.d_gpus))}),
         "Router": ([
             sys.executable, "-u", str(ROOT / "tools/mooncake_first_token_proxy.py"),
-            "--base-proxy", str(base_proxy), "--prefill", p_url, str(args.bootstrap_port),
+            "--prefill", p_url, str(args.bootstrap_port),
             "--decode", d_url, "--host", "127.0.0.1", "--port", str(args.router_port),
         ], env),
     }

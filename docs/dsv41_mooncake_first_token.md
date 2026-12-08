@@ -10,12 +10,11 @@ D to `kv_consumer`. The D connector uses PCP1 with Layer Split disabled. Use
 compatible cache layouts and the same DSpark context-transfer setting on the
 two servers.
 
-Run the Router with the existing Mooncake proxy script as its base. The wrapper
-retains the base script's addresses, bootstrap port and CLI options.
+Run the standalone Router from this checkout with the DAS adapter extension
+installed in its Python environment.
 
 ```bash
 python -u tools/mooncake_first_token_proxy.py \
-    --base-proxy /path/to/mooncake_connector_proxy.py \
     --prefill http://P:6541 29019 \
     --decode http://D:8020 \
     --host 127.0.0.1 --port 10470
@@ -47,9 +46,9 @@ Use the existing eight-card test container and the historical `pd_overlap`
 launch files. The NMZ30 defaults are P GPUs 0-3 (PCP4/EP4), D GPUs 4-7
 (DP4/EP4), RDMA 12.12.12.30 on ens30f1np1/mlx5_1, and ports
 16541 (P), 18020 (D), 28998 (bootstrap), and 10470 (Router). The runner reuses
-`serve_pd.sh` for both roles and loads the historical Router through the
-first-token wrapper. Keep the checkpoint and the matching EP4 expert map
-mounted at the paths expected by that launcher.
+`serve_pd.sh` for both roles and starts the standalone Router. Keep the
+checkpoint and the matching EP4 expert map mounted at the paths expected by
+that launcher.
 
 From the new Plugin checkout inside the container:
 
@@ -68,5 +67,6 @@ and finish reason, and records first-token and first-to-second-token times.
 service processes. Model accuracy and latency percentiles are evaluated
 in separate runs.
 
-The protocol is adapted from [the Mooncake first-token implementation](https://github.com/guanyu1998/vllm-plugin-das/commit/1824d05fa340875252209e27bf18ec243d70352b)
+The standalone Router incorporates the Mooncake proxy used in the prior PD
+smoke tests. The protocol is adapted from [the Mooncake first-token implementation](https://github.com/guanyu1998/vllm-plugin-das/commit/1824d05fa340875252209e27bf18ec243d70352b)
 and [the empty-text TTFT marker](https://github.com/guanyu1998/vllm-plugin-das/commit/8caed89323d1a1f3e8990fc226d769236df09070).

@@ -2,7 +2,11 @@
 """CPU regression tests for the first-token handoff's HTTP and output contracts."""
 
 import asyncio
+from itertools import cycle
 import json
+from pathlib import Path
+import runpy
+import sys
 from types import SimpleNamespace as NS
 
 import httpx
@@ -98,6 +102,76 @@ def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
             assert await anext(stream) == "data: [DONE]\n\n"
             with pytest.raises(StopAsyncIteration):
                 await anext(stream)
+
+    asyncio.run(run())
+
+
+def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatch):
+    import uvicorn
+
+    script = Path(__file__).resolve().parents[2] / "tools/mooncake_first_token_proxy.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--prefill", "http://p:8080", "8998",
+                                      "--decode", "http://d:8081", "--port", "10470"])
+    monkeypatch.delenv(protocol.FLAG, raising=False)
+    cli = {}
+
+    def capture_launch(app, *, host, port):
+        assert (host, port) == ("127.0.0.1", 10470)
+        cli["app"] = app
+
+    monkeypatch.setattr(uvicorn, "run", capture_launch)
+    runpy.run_path(str(script), run_name="__main__")
+    app = cli["app"]
+
+    async def run():
+        prefill_called = asyncio.Event()
+        prefill_modes = []
+
+        def send_p(request):
+            body = json.loads(request.content)
+            assert body["max_tokens"] == 1
+            prefill_modes.append(protocol.FIRST_TOKEN_KEY in body["kv_transfer_params"])
+            prefill_called.set()
+            return prefill_reply()
+
+        async def send_d(request):
+            await asyncio.wait_for(prefill_called.wait(), timeout=2)
+            params = json.loads(request.content)["kv_transfer_params"]
+            assert params["remote_bootstrap_addr"] == "http://p:8998"
+            assert params["remote_engine_id"] == "p-engine"
+            chunk = {"id": "cmpl-d", "choices": [{"text": "B", "token_ids": [18],
+                                                    "finish_reason": "length"}]}
+            if protocol.FIRST_TOKEN_KEY in params:
+                chunk[protocol.FIRST_TOKEN_KEY] = HANDOFF
+            return httpx.Response(200, text=proxy._sse(chunk) + "data: [DONE]\n\n")
+
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            app.state.ready = asyncio.Event()
+            app.state.ready.set()
+            app.state.prefill_iterator = cycle([(prefill, 0)])
+            app.state.decode_iterator = cycle([0])
+            app.state.decode_clients = [decode]
+
+            response = await router.post(ENDPOINT, json=REQUEST)
+            response.raise_for_status()
+            events = response.text.split("\n\n")
+            assert frame(events[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            assert frame(events[1])["choices"][0]["token_ids"] == [18]
+            assert events[2] == "data: [DONE]"
+
+            monkeypatch.setenv(protocol.FLAG, "0")
+            prefill_called.clear()
+            response = await router.post(ENDPOINT, json=REQUEST)
+            response.raise_for_status()
+            events = response.text.split("\n\n")
+            assert frame(events[0])["choices"][0]["token_ids"] == [18]
+            assert events[1] == "data: [DONE]"
+            assert prefill_modes == [True, False]
 
     asyncio.run(run())
 
