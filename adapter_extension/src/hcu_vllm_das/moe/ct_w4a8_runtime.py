@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4W4A8StaticChannelSym, kInt8DynamicTokenSym
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from .ct_w4a8_hints import expected_m, masked_gemm
 from .ct_w4a8_prepare import (
@@ -28,6 +29,7 @@ from .ct_w4a8_prepare import (
     HcuCTLLPrepareAndFinalize,
 )
 
+_logger = init_logger("vllm." + __name__)
 
 def _accepts_device_count(clamp_quant):
     try:
@@ -180,7 +182,8 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
                 factory_args['all2all_manager'].has_model_entry_reset(moe.num_experts)),
             preserve_agrs_quantization=shared_ipc and moe.num_experts == 128)
     if isinstance(native,DeepEPHTPrepareAndFinalize):
-        if native.num_dispatchers()!=moe.moe_parallel_config.ep_size:
+        dispatchers = native.num_dispatchers()
+        if dispatchers != moe.moe_parallel_config.ep_size:
             raise RuntimeError('DeepEP HT group disagrees with loaded MoE')
         capacity = _fixed_receive_capacity(config, moe, native.buffer)
         buffer = native.buffer
@@ -189,22 +192,29 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
             from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
             buffer = _isolated_draft_ht_buffer(get_ep_all2all_manager(), moe.hidden_dim)
         prepare = HcuCTHTPrepareAndFinalize(
-            buffer, native.num_dispatchers(), native.dp_size,
+            buffer, dispatchers, native.dp_size,
             native.rank_expert_offset, fixed_receive_tokens=capacity,
             fixed_sender_int8=_fixed_sender_int8(config, capacity, buffer),
         )
-        if (prepare.fixed_sender_int8 and native.num_dispatchers() == 4 and moe.hidden_dim == 5120 and torch.cuda.is_available()
+        if (prepare.fixed_sender_int8 and dispatchers in (4, 8) and moe.hidden_dim == 5120 and torch.cuda.is_available()
                 and torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] == "gfx938"):
             # Keep configuration local to the target HT handle. DeepEP's
             # class-wide num_sms would change the draft and unrelated groups.
             import deep_ep
-            if getattr(deep_ep.Buffer, "num_sms", None) == 24:
-                for threshold, sms in ((4096, 64), (16384, 64)):
-                    dispatch = deep_ep.Config(sms, 6, 256, 6, 128)
-                    combine = deep_ep.Config(sms, 9, 256, 6, 128)
-                    needed = max(c.get_nvl_buffer_size_hint(5120 * 2, 4) for c in (dispatch, combine))
-                    if needed <= buffer.num_nvl_bytes:
-                        prepare.prefill_configs[threshold] = (dispatch, combine)
+            extra = getattr(config, "additional_config", None) or {}
+            tune_ep8 = extra.get("hcu_dsv41_ep8_ht_large_prefill_tuning", True)
+            if dispatchers == 8 and type(tune_ep8) is not bool:
+                raise ValueError("hcu_dsv41_ep8_ht_large_prefill_tuning must be a boolean")
+            if getattr(deep_ep.Buffer, "num_sms", None) == 24 and (dispatchers == 4 or tune_ep8):
+                sms, combine_chunk = (64, 9) if dispatchers == 4 else (40, 4)
+                dispatch = deep_ep.Config(sms, 6, 256, 6, 128)
+                combine = deep_ep.Config(sms, combine_chunk, 256, 6, 128)
+                needed = max(c.get_nvl_buffer_size_hint(5120 * 2, dispatchers)
+                             for c in (dispatch, combine))
+                if needed <= buffer.num_nvl_bytes:
+                    prepare.prefill_configs = {4096: (dispatch, combine), 16384: (dispatch, combine)}
+                    _logger.info_once("W4A8 PCP%d DeepEP HT large-prefill plan uses %d SMs",
+                                      dispatchers, sms)
         from hcu_vllm_das.hy4_ht_int8 import select_prepare
         return select_prepare(prepare, config, moe)
     raise RuntimeError('HCU W4A8 requires a fixed native HT/LL prepare object')
