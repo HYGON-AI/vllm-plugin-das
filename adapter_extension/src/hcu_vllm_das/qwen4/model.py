@@ -19,11 +19,25 @@ if current_platform.is_rocm():
     install_ple_precision(ple_layer.Qwen4ExpPLELayer)
 
 from vllm.models.qwen4_exp import (  # noqa: F401
-    Qwen4ExpForCausalLM,
-    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpForCausalLM as CoreQwen4ExpForCausalLM,
+    Qwen4ExpForConditionalGeneration as CoreQwen4ExpForConditionalGeneration,
     Qwen4ExpMTP,
 )
 
 from .compat033_weights import install as install_expert_metadata
 
 install_expert_metadata()
+
+
+class Qwen4ExpForCausalLM(CoreQwen4ExpForCausalLM):
+    def __init__(self, *, vllm_config, prefix=""):
+        from .fp8_moe import local_config
+
+        super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
+
+
+class Qwen4ExpForConditionalGeneration(CoreQwen4ExpForConditionalGeneration):
+    def __init__(self, *, vllm_config, prefix=""):
+        from .fp8_moe import local_config
+
+        super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
