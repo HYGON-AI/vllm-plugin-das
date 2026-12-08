@@ -66,8 +66,7 @@ def configured(config, device):
     from .adapter_api import adapter_module
 
     channel_fp8 = adapter_module('dsv41_channel_fp8').HcuDSV41ChannelFP8Config
-    if _BLAS_OVERRIDDEN or not isinstance(
-            config.quant_config, (HcuDSV41CTW4A8Config, channel_fp8)):
+    if not isinstance(config.quant_config, (HcuDSV41CTW4A8Config, channel_fp8)):
         return False
     parallel = config.parallel_config
     mc = config.model_config
@@ -86,8 +85,8 @@ def configured(config, device):
 
 
 def qualify_wo_a_layout(device):
-    if _BLAS_OVERRIDDEN:
-        return False
+    # An override invalidates the source-only shortcut, not the layout itself.
+    # Qualify the installed BLAS numerically before admitting its output.
     if _SOURCE_MATCHES:
         return True
     device = torch.device(device)
@@ -123,7 +122,10 @@ def _qualify_layout(device, cache, transposed):
                     rotary_emb=None, rope_head_dim=64,
                     wo_a=SimpleNamespace(weight=physical_weight),
                     _wo_b_after_wo_a=lambda value: value)
-                for rows in (1, 2, 8, 17, 32, 48, 64, 65, 128, 192, 255, 256):
+                # Override catalogs can choose a distinct solution for every
+                # row count. Device-wide admission requires the entire domain
+                # accepted by supported(), including both padded head strides.
+                for rows in range(1, 257):
                     for heads in (64, 128):
                         attn_out = torch.randn((rows, heads, 512), dtype=torch.bfloat16,
                                                device=device, generator=generator)
