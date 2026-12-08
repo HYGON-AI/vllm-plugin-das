@@ -137,6 +137,10 @@ class HYV4FlashW4A8Config(CompressedTensorsConfig):
         if not isinstance(layer, RoutedExperts):
             return super().get_quant_method(layer, prefix)
         validate_flash_quant_parallelism(get_current_vllm_config())
+        self._validate_expert_scheme(layer, prefix)
+        return HYV4FlashChannelW4A8Method(layer.moe_config)
+
+    def _validate_expert_scheme(self, layer, prefix):
         schemes = [
             self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
             for expert in range(layer.moe_config.num_logical_experts)
@@ -177,7 +181,6 @@ class HYV4FlashW4A8Config(CompressedTensorsConfig):
             raise ValueError(
                 "Flash W4A8 requires channel INT4 / dynamic token INT8 experts"
             )
-        return HYV4FlashChannelW4A8Method(layer.moe_config)
 
 
 class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
