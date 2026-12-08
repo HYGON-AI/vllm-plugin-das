@@ -139,6 +139,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_fp8_grouped_batch = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
+        self._hcu_query_concat_heads = self._hcu_small_head_counts
         if self._hcu_ops is not None and torch.cuda.is_available():
             device = torch.cuda.current_device()
             properties = torch.cuda.get_device_properties(device)
@@ -167,6 +168,15 @@ class FlashSparseImpl(CoreSinkImpl):
                     self._hcu_query_concat_device = self._hcu_window_device
                 if fp8_fusions_enabled():
                     self._hcu_small_head_device = self._hcu_window_device
+            self._hcu_query_concat_heads = self._hcu_small_head_counts
+            if (arch == "gfx936" and properties.multi_processor_count == 80
+                    and parallel.tensor_parallel_size in (1, 2)
+                    and self.kv_cache_dtype == "fp8_ds_mla"
+                    and self.num_heads in (16, 32, 64)):
+                # Core's concat leaf leaves this HCU output unwritten. Reuse
+                # the owned BF16 copy without enabling real-head MLA kernels.
+                self._hcu_query_concat_device = torch.device("cuda", device)
+                self._hcu_query_concat_heads = (16, 32, 64)
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -351,7 +361,7 @@ class FlashSparseImpl(CoreSinkImpl):
         if not (
             nope.ndim == 3 and rope.ndim == 3
             and nope.shape[:2] == rope.shape[:2]
-            and nope.shape[1] == self.num_heads and self.num_heads in self._hcu_small_head_counts
+            and nope.shape[1] == self.num_heads and self.num_heads in self._hcu_query_concat_heads
             and nope.shape[2] == 512 and rope.shape[2] == 64
             and nope.dtype == rope.dtype == torch.bfloat16
             and nope.device == rope.device == device
