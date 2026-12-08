@@ -38,6 +38,13 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 
 from .layer_split_config import layer_split_enabled
+from .mooncake_first_token import (
+    FIRST_TOKEN_KEY,
+    FIRST_TOKEN_VERSION,
+    enabled as first_token_enabled,
+    handoff_params,
+    seed_token,
+)
 from .dsa_cache_layout import _owner, _specs
 from .mooncake_prefill_handoff import (
     PrefillHandoff, PrefillHandoffPublisher, PrefillHandoffReceiver,
@@ -625,12 +632,11 @@ def draft_transfer_groups(cache_config, enabled):
 
 
 class OwnerScheduler(core.MooncakeConnectorScheduler):
-    """Transfer the state before the token D recomputes for its first logits.
+    """Transfer the context ending immediately before D's next input.
 
-    PCP only retains the open ratio-2 compressor row. Computing all N tokens
-    on P can close/discard the row needed when D recomputes token N-1. The
-    native recurrent-state truncation helper already handles this lifecycle;
-    apply it to CircularBufferSpec as well as Core's Mamba/bounded-SWA cases.
+    Legacy handoffs transfer N-1 prompt tokens for recurrent state. When P
+    returns the first output token, it transfers all N prompt tokens and D
+    consumes the first output token as its next input.
     """
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -708,6 +714,13 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             blocks.get_unhashed_block_ids_all_groups())
         return {i: len(raw[i]) - len(unhashed[i]) for i in self._draft_groups}
 
+    @staticmethod
+    def _first_token_handoff(request):
+        params = request.kv_transfer_params
+        if params and FIRST_TOKEN_KEY in params and first_token_enabled():
+            return handoff_params(params)
+        return None
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         l3 = getattr(self, '_l3_store', None)
@@ -717,13 +730,26 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             pending = self._reqs_need_recv.get(request.request_id)
             if pending is not None:
                 raw = self.kv_cache_config.select_transfer_block_ids(blocks.get_block_ids())
+                boundary = request.num_prompt_tokens
+                if self._first_token_handoff(request) is None:
+                    boundary -= 1
                 self._select_draft_window(
-                    raw, pending[1], request, request.num_prompt_tokens - 1,
+                    raw, pending[1], request, boundary,
                     cached_pages=self._cached_draft_pages(blocks))
 
     def on_new_request(self, request):
-        super().on_new_request(request)
         params = request.kv_transfer_params
+        handoff = self._first_token_handoff(request)
+        if handoff is not None:
+            if params.get('do_remote_prefill') and self.is_kv_consumer:
+                if handoff.get('release_only') or request.abort_immediately:
+                    request.abort_immediately = True
+                elif not request.output_token_ids:
+                    request.append_output_token_ids(seed_token(params, request.num_prompt_tokens))
+            # P must compute all N prompt tokens. D already has y1 in its
+            # output history and should admit the original prompt at length N.
+            return
+        super().on_new_request(request)
         if self._has_compressor_state and params is not None and params.get('do_remote_decode'):
             self._truncate_mamba_request_for_prefill(request)
 
@@ -745,11 +771,25 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             result = delay_free_blocks, None
         else:
             result = super().request_finished(request, block_ids)
-        if self._draft_context and self.is_kv_producer and params and params.get('_p_side_truncated'):
-            pending = self._reqs_need_send.get(request.request_id)
-            if result[0] and pending is not None:
-                raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
-                self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+        handoff = self._first_token_handoff(request)
+        if (params and params.get('do_remote_decode')
+                and (self._draft_context or handoff is not None) and self.is_kv_producer):
+            if self._draft_context and (params.get('_p_side_truncated') or handoff is not None):
+                pending = self._reqs_need_send.get(request.request_id)
+                if result[0] and pending is not None:
+                    raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
+                    self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+            stopped = request.status == core.RequestStatus.FINISHED_STOPPED
+            if (handoff is not None
+                    and (stopped or request.status == core.RequestStatus.FINISHED_LENGTH_CAPPED)
+                    and request.num_computed_tokens >= request.num_prompt_tokens
+                    and len(request.output_token_ids) == 1):
+                result = result[0], {FIRST_TOKEN_KEY: {
+                    'version': FIRST_TOKEN_VERSION,
+                    'token_id': request.output_token_ids[0],
+                    'prompt_tokens': request.num_prompt_tokens,
+                    'terminal': stopped,
+                }}
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
             save = request.status in (core.RequestStatus.FINISHED_STOPPED,
@@ -759,6 +799,11 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         return result
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        params = request.kv_transfer_params
+        if (params and params.get('do_remote_prefill')
+                and self._first_token_handoff(request) is not None and self.is_kv_consumer):
+            remaining = max(0, request.num_prompt_tokens - num_computed_tokens)
+            return remaining, remaining > 0
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
             return l3.lookup(request, num_computed_tokens)

@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU regression tests for the first-token handoff's HTTP and output contracts."""
+
+import asyncio
+import json
+from types import SimpleNamespace as NS
+
+import httpx
+import pytest
+
+from hcu_vllm_das import mooncake_first_token as protocol
+from hcu_vllm_das import mooncake_first_token_frontend as frontend
+from hcu_vllm_das import mooncake_first_token_proxy as proxy
+
+
+ENDPOINT = "/v1/completions"
+HANDOFF = {"version": 1, "token_id": 17, "prompt_tokens": 2}
+REQUEST = {"prompt": [13, 14], "model": "dsv41", "stream": True,
+           "max_tokens": 2, "temperature": 0, "return_token_ids": True,
+           "stream_options": {"include_usage": True}}
+
+
+def prefill_reply():
+    return httpx.Response(200, json={
+        "id": "cmpl-p", "created": 100, "model": "dsv41",
+        "kv_transfer_params": {protocol.FIRST_TOKEN_KEY: {**HANDOFF, "terminal": False}},
+        "choices": [{"text": "", "prompt_token_ids": [13, 14], "token_ids": [17],
+                     "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    })
+
+
+def frame(chunk):
+    return json.loads(chunk.split("data: ", 1)[1])
+
+
+def install_router_clients(prefill, decode):
+    return ({"client": prefill, "bootstrap_addr": "http://p:8998",
+             "dp_engine_id": {0: "p-engine"}}, {"client": decode})
+
+
+def test_gate(monkeypatch):
+    monkeypatch.delenv(protocol.FLAG, raising=False)
+    assert proxy.eligible(ENDPOINT, REQUEST)
+    monkeypatch.setenv(protocol.FLAG, "0")
+    assert not proxy.eligible(ENDPOINT, REQUEST)
+    monkeypatch.setenv(protocol.FLAG, "1")
+    assert proxy.eligible(ENDPOINT, REQUEST)
+    assert not proxy.eligible("/v1/chat/completions", REQUEST)
+    assert not proxy.eligible(ENDPOINT, {**REQUEST, "seed": 4, "temperature": 0.7})
+    assert not proxy.eligible(ENDPOINT, {**REQUEST, "stream": False})
+
+
+def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
+    monkeypatch.delenv(protocol.FLAG, raising=False)
+    calls = []
+
+    def send_p(request):
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 1 and not body["stream"]
+        assert body["return_token_ids"]
+        assert body["kv_transfer_params"]["do_remote_decode"]
+        calls.append("prefill")
+        return prefill_reply()
+
+    def send_d(request):
+        body = json.loads(request.content)
+        assert body["prompt"] == [13, 14]
+        assert body["max_tokens"] == 2 and not body["add_special_tokens"]
+        assert protocol.identity(body["kv_transfer_params"][protocol.FIRST_TOKEN_KEY]) == HANDOFF
+        calls.append("decode")
+        second = {"id": "cmpl-d", "choices": [{"text": "B", "token_ids": [18],
+                   "prompt_token_ids": [13, 14], "finish_reason": "length"}],
+                  protocol.FIRST_TOKEN_KEY: HANDOFF}
+        usage = {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1,
+                                          "total_tokens": 3}}
+        return httpx.Response(200, text=proxy._sse(second) + proxy._sse(usage)
+                                           + "data: [DONE]\n\n")
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            stream = proxy.stream_first_token(prefill, 0, decode, ENDPOINT, REQUEST, "req")
+            first = frame(await anext(stream))
+            assert calls == ["prefill"]
+            assert first["choices"][0]["text"] == ""
+            assert first[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            second = frame(await anext(stream))
+            assert calls == ["prefill", "decode"]
+            assert second["id"] == first["id"]
+            assert second["choices"][0]["token_ids"] == [18]
+            assert "prompt_token_ids" not in second["choices"][0]
+            assert protocol.FIRST_TOKEN_KEY not in second
+            assert frame(await anext(stream))["usage"]["completion_tokens"] == 2
+            assert await anext(stream) == "data: [DONE]\n\n"
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+
+    asyncio.run(run())
+
+
+def test_single_token_releases_prefill_without_running_decode():
+    releases = []
+
+    def send_d(request):
+        body = json.loads(request.content)
+        release = body["kv_transfer_params"][protocol.FIRST_TOKEN_KEY]
+        assert release["release_only"] is True
+        assert not body["stream"] and body["max_tokens"] == 1
+        releases.append(body["kv_transfer_params"]["transfer_id"])
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p",
+                              transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            result = [item async for item in proxy.stream_first_token(
+                prefill, 0, decode, ENDPOINT, {**REQUEST, "max_tokens": 1}, "req")]
+            assert frame(result[0])["choices"][0]["token_ids"] == [17]
+            assert frame(result[1])["usage"]["completion_tokens"] == 1
+            assert result[-1] == "data: [DONE]\n\n"
+            await asyncio.gather(*tuple(proxy._cleanup_tasks))
+            assert releases == ["xfer-req"]
+
+    asyncio.run(run())
+
+
+def test_decode_done_without_confirmation_surfaces_error():
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p",
+                              transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d",
+                              transport=httpx.MockTransport(
+                                  lambda _: httpx.Response(200, text="data: [DONE]\n\n"))) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            chunks = [item async for item in proxy.stream_first_token(
+                prefill, 0, decode, ENDPOINT, REQUEST, "req")]
+            assert "acknowledging" in frame(chunks[1])["error"]["message"]
+            assert chunks[2] == "data: [DONE]\n\n"
+
+    asyncio.run(run())
+
+
+def test_frontend_seeds_text_state_once_and_confirms_decoder_stream():
+    params = {"do_remote_prefill": True, protocol.FIRST_TOKEN_KEY: HANDOFF}
+    updated = []
+
+    class Detokenizer:
+        def update(self, tokens, stop_terminated):
+            updated.extend(tokens)
+
+        def get_next_output_text(self, finished, delta):
+            assert not finished and delta
+            return ""
+
+    class OutputProcessor:
+        request_states = {}
+
+        def add_request(self, request):
+            if request.request_id not in self.request_states:
+                self.request_states[request.request_id] = NS(detokenizer=Detokenizer())
+
+    class Completion:
+        async def create_completion(self, request):
+            return request
+
+        async def completion_stream_generator(self, request):
+            yield proxy._sse({"choices": [{"text": "B", "token_ids": [18]}]})
+            yield "data: [DONE]\n\n"
+
+    frontend.install(Completion, OutputProcessor)
+    req = NS(request_id="req", prompt_token_ids=[13, 14], resumable=False,
+             sampling_params=NS(extra_args={"kv_transfer_params": params}, detokenize=True,
+                                logprobs=None, prompt_logprobs=None, stop=None))
+    processor = OutputProcessor()
+    processor.add_request(req)
+    processor.add_request(req)
+    assert updated == [17]
+    assert processor.request_states["req"].sent_tokens_offset == 1
+
+    async def run():
+        chunks = [chunk async for chunk in Completion().completion_stream_generator(
+            NS(kv_transfer_params=params))]
+        assert frame(chunks[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
+
+    asyncio.run(run())

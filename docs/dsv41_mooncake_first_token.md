@@ -1,0 +1,72 @@
+# DSV4.1 P-sampled first token with Layer Split Mooncake
+
+First-token handoff is enabled by default for eligible requests sent
+through the first-token Router. Install the updated DAS adapter extension
+on P and D and keep the vLLM V2 model runner enabled.
+
+Use `HcuLayerSplitMooncakeConnector` from
+`hcu_vllm_das.mooncake_layer_split` on both P and D. Set P to `kv_producer` and
+D to `kv_consumer`. The D connector uses PCP1 with Layer Split disabled. Use
+compatible cache layouts and the same DSpark context-transfer setting on the
+two servers.
+
+Run the Router with the existing Mooncake proxy script as its base. The wrapper
+retains the base script's addresses, bootstrap port and CLI options.
+
+```bash
+python -u tools/mooncake_first_token_proxy.py \
+    --base-proxy /path/to/mooncake_connector_proxy.py \
+    --prefill http://P:6541 29019 \
+    --decode http://D:8020 \
+    --host 127.0.0.1 --port 10470
+```
+
+The feature covers single-prompt, single-choice streaming `/v1/completions`
+with explicit `max_tokens`. Other request forms use the base path. This
+includes chat, nonstreaming requests, explicit seeds with stochastic sampling,
+logprobs, string stops and structured outputs.
+
+P computes the original N prompt tokens and samples one output token. The
+Router sends that token immediately as SSE. D pulls the N-token context and
+consumes the token as its next input, with the first token already counted
+in its output history. This preserves D's prompt boundary, token budget,
+incremental text state and position numbering. A one-token request completes
+on the P token and uses an asynchronous release notification to free P's
+retained cache. The legacy path preserves its original N-1 context boundary.
+
+The first SSE event carries `hcu_first_token` with its version, token ID and
+prompt length. The load generator can record TTFT on that event even if the
+token's text is empty. Record the time between the first and second generated
+tokens separately. To run the same workload through the legacy path for
+comparison or rollback, start the Router with
+`VLLM_HCU_MOONCAKE_FIRST_TOKEN=0`.
+
+## Same-node smoke test with four cards per role
+
+Use the existing eight-card test container and the historical `pd_overlap`
+launch files. The NMZ30 defaults are P GPUs 0-3 (PCP4/EP4), D GPUs 4-7
+(DP4/EP4), RDMA 12.12.12.30 on ens30f1np1/mlx5_1, and ports
+16541 (P), 18020 (D), 28998 (bootstrap), and 10470 (Router). The runner reuses
+`serve_pd.sh` for both roles and loads the historical Router through the
+first-token wrapper. Keep the checkpoint and the matching EP4 expert map
+mounted at the paths expected by that launcher.
+
+From the new Plugin checkout inside the container:
+
+```bash
+python -m pip install --no-deps -e adapter_extension
+python tools/smoke_dsv41_pd_first_token.py run --plan
+python tools/smoke_dsv41_pd_first_token.py run --output /workspace/pd_first_token_smoke
+```
+
+Use `--pd-scripts` and `--expert-map` when those files are mounted elsewhere.
+Use `probe --router-url http://127.0.0.1:10470` to test a stack started
+separately. The smoke sends streaming requests with output limits 1, 2 and
+16. It checks the P marker and Token ID, the continued stream, final usage
+and finish reason, and records first-token and first-to-second-token times.
+`run` saves the P, D and Router logs plus `result.json` and shuts down its
+service processes. Model accuracy and latency percentiles are evaluated
+in separate runs.
+
+The protocol is adapted from [the Mooncake first-token implementation](https://github.com/guanyu1998/vllm-plugin-das/commit/1824d05fa340875252209e27bf18ec243d70352b)
+and [the empty-text TTFT marker](https://github.com/guanyu1998/vllm-plugin-das/commit/8caed89323d1a1f3e8990fc226d769236df09070).

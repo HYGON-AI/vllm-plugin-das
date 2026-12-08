@@ -1247,3 +1247,67 @@ def test_non_handoff_stops_and_aborts_keep_native_cleanup(status_name, truncated
     assert scheduler.request_finished(request, ([1],)) == (False, None)
     assert scheduler._reqs_not_processed == {'x'}
     assert not scheduler._reqs_need_send
+
+
+def first_token_scheduler(producer):
+    scheduler = bare_scheduler()
+    scheduler.is_kv_producer = producer
+    scheduler.is_kv_consumer = not producer
+    scheduler._has_mamba = False
+    scheduler._has_compressor_state = True
+    scheduler._bounded_replay = True
+    scheduler._reqs_need_send = {}
+    scheduler._reqs_need_recv = {}
+    scheduler._reqs_not_processed = set()
+    scheduler._is_hma_required = False
+    return scheduler
+
+
+@pytest.mark.parametrize('finished_by_stop', [False, True])
+def test_first_token_producer_uses_complete_prompt(monkeypatch, finished_by_stop):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+    scheduler = first_token_scheduler(producer=True)
+    scheduler._draft_context = True
+    scheduler.kv_cache_config = NS(transfer_group_ids=(0,), select_transfer_block_ids=lambda blocks: blocks)
+    windows = []
+    scheduler._select_draft_window = lambda raw, selected, request, boundary: windows.append(boundary)
+    req = NS(kv_transfer_params={'do_remote_decode': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1}},
+             request_id='r', num_prompt_tokens=65, num_computed_tokens=65,
+             output_token_ids=[19], status=m.core.RequestStatus.FINISHED_STOPPED
+             if finished_by_stop else m.core.RequestStatus.FINISHED_LENGTH_CAPPED)
+    scheduler.on_new_request(req)
+    assert req.num_prompt_tokens == 65
+    delayed, result = scheduler.request_finished(req, ([8, 9],))
+    assert delayed is not finished_by_stop
+    assert result['hcu_first_token'] == {'version': 1, 'token_id': 19,
+                                         'prompt_tokens': 65, 'terminal': finished_by_stop}
+    assert windows == ([] if finished_by_stop else [65])
+
+
+def test_first_token_consumer_uses_full_prompt_as_remote_context(monkeypatch):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'token_id': 19,
+                                                     'prompt_tokens': 65}},
+             request_id='r', num_prompt_tokens=65, abort_immediately=False, output_token_ids=[])
+    req.append_output_token_ids = req.output_token_ids.append
+    scheduler.on_new_request(req)
+    scheduler.on_new_request(req)
+    assert req.output_token_ids == [19]
+    assert scheduler.get_num_new_matched_tokens(req, 64) == (1, True)
+    assert scheduler.get_num_new_matched_tokens(req, 65) == (0, False)
+
+
+def test_first_token_release_only_aborts_before_allocating(monkeypatch):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'release_only': True}},
+             request_id='r-release', abort_immediately=False,
+             status=m.core.RequestStatus.FINISHED_ABORTED)
+    scheduler.on_new_request(req)
+    assert req.abort_immediately
+    assert scheduler.request_finished(req, ()) == (False, None)
+    assert scheduler._reqs_need_recv['r-release'] == (req, [])

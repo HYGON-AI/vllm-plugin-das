@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Frontend hooks for first-token handoff with the vLLM 0.33 adapter."""
+
+from functools import wraps
+from importlib import import_module
+import json
+
+from hcu_adapter.extensions import ExtensionSpec
+
+from .mooncake_first_token import (
+    FIRST_TOKEN_KEY,
+    enabled,
+    handoff_params,
+    identity,
+    seed_output_state,
+    seed_token,
+)
+
+_installed = ()
+
+
+def validate_request(request, config):
+    params = request.kv_transfer_params
+    handoff = handoff_params(params)
+    if handoff is None:
+        return
+    transfer = config.kv_transfer_config
+    if transfer is None or transfer.kv_connector != "HcuLayerSplitMooncakeConnector":
+        raise ValueError("Mooncake first-token handoff requires HcuLayerSplitMooncakeConnector")
+    is_producer = params.get("do_remote_decode") is True
+    is_consumer = params.get("do_remote_prefill") is True
+    if is_producer == is_consumer or not params.get("transfer_id"):
+        raise ValueError("Invalid Mooncake first-token handoff direction")
+    if transfer.kv_role != ("kv_producer" if is_producer else "kv_consumer"):
+        raise ValueError("Mooncake first-token handoff direction does not match the connector role")
+    if not config.use_v2_model_runner:
+        raise ValueError("Mooncake first-token handoff requires the V2 model runner")
+    if (request.n not in (None, 1) or request.stop or request.echo
+            or request.logprobs is not None or request.prompt_logprobs is not None):
+        raise ValueError("Unsupported Mooncake first-token completion options")
+    if is_producer:
+        if handoff.get("release_only") or request.max_tokens != 1:
+            raise ValueError("Mooncake first-token producer must generate exactly one token")
+        return
+    if not params.get("remote_bootstrap_addr") or not params.get("remote_engine_id"):
+        raise ValueError("Mooncake first-token consumer is missing its remote producer")
+    if handoff.get("release_only") is True:
+        if request.stream or request.max_tokens != 1:
+            raise ValueError("Invalid Mooncake first-token release request")
+        return
+    prompt = request.prompt
+    if (not request.stream or request.max_tokens is None or request.max_tokens <= 1
+            or not isinstance(prompt, list) or not prompt
+            or any(type(token_id) is not int for token_id in prompt)
+            or request.add_special_tokens or request.truncate_prompt_tokens is not None):
+        raise ValueError("Mooncake first-token consumer requires the original tokenized prompt")
+    token_id = seed_token(params, len(prompt))
+    if token_id >= config.model_config.get_vocab_size():
+        raise ValueError("Mooncake first-token handoff ID exceeds the model vocabulary")
+
+
+def install(completion, output_processor):
+    original_create = completion.create_completion
+    original_stream = completion.completion_stream_generator
+    original_add = output_processor.add_request
+
+    @wraps(original_create)
+    async def create_completion(self, request, *args, **kwargs):
+        if request.kv_transfer_params and FIRST_TOKEN_KEY in request.kv_transfer_params:
+            try:
+                validate_request(request, self.engine_client.vllm_config)
+            except ValueError as exc:
+                return self.create_error_response(str(exc))
+        return await original_create(self, request, *args, **kwargs)
+
+    @wraps(original_stream)
+    async def completion_stream_generator(self, request, *args, **kwargs):
+        params = request.kv_transfer_params
+        handoff = handoff_params(params)
+        pending_ack = handoff is not None and params.get("do_remote_prefill") is True
+        stream = original_stream(self, request, *args, **kwargs)
+        try:
+            async for chunk in stream:
+                if pending_ack and chunk.startswith("data: ") and chunk[6:].strip() != "[DONE]":
+                    payload = json.loads(chunk[6:])
+                    if payload.get("choices"):
+                        payload[FIRST_TOKEN_KEY] = identity(handoff)
+                        chunk = "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                        pending_ack = False
+                yield chunk
+        finally:
+            await stream.aclose()
+
+    @wraps(original_add)
+    def add_request(self, request, *args, **kwargs):
+        sampling = request.sampling_params
+        params = ((sampling.extra_args if sampling is not None else None) or {}).get(
+            "kv_transfer_params"
+        )
+        handoff = handoff_params(params)
+        token_id = None
+        if handoff is not None:
+            if (not sampling.detokenize or sampling.stop or request.resumable
+                    or sampling.logprobs is not None or sampling.prompt_logprobs is not None):
+                raise ValueError("Unsupported Mooncake first-token sampling options")
+            if params.get("do_remote_prefill") and not handoff.get("release_only"):
+                token_id = seed_token(params, len(request.prompt_token_ids or ()))
+        already_added = request.request_id in self.request_states
+        result = original_add(self, request, *args, **kwargs)
+        if token_id is not None and not already_added:
+            seed_output_state(self.request_states[request.request_id], token_id)
+        return result
+
+    completion.create_completion = create_completion
+    completion.completion_stream_generator = completion_stream_generator
+    output_processor.add_request = add_request
+    return (
+        (completion, "create_completion", create_completion),
+        (completion, "completion_stream_generator", completion_stream_generator),
+        (output_processor, "add_request", add_request),
+    )
+
+
+def activate(context):
+    del context
+    global _installed
+    if _installed or not enabled():
+        return
+    completion = import_module("vllm.entrypoints.openai.completion.serving")
+    output = import_module("vllm.v1.engine.output_processor")
+    _installed = install(completion.OpenAIServingCompletion, output.OutputProcessor)
+
+
+def check_health():
+    if enabled() and (not _installed or any(
+        getattr(owner, method) is not wrapper for owner, method, wrapper in _installed
+    )):
+        raise RuntimeError("Mooncake first-token frontend hooks are unavailable")
+
+
+def extension_spec():
+    return ExtensionSpec(
+        name="das-hcu-mooncake-first-token",
+        api_version=1,
+        priority=80,
+        capabilities=frozenset({"mooncake-first-token"}),
+        activate=activate,
+        check_health=check_health,
+    )
