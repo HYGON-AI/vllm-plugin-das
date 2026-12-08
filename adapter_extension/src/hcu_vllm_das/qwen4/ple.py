@@ -38,6 +38,37 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
+def _compressed_tensors_embedding_method(quant_config, prefix, split_ngram_parts):
+    if split_ngram_parts <= 0:
+        raise ValueError("split_ngram_parts must be positive")
+    linear = nn.Linear(1, 1, bias=False, device="meta")
+    schemes = [
+        quant_config.get_scheme_dict(linear, layer_name=f"{prefix}.shard_{index}")
+        for index in range(split_ngram_parts)
+    ]
+    if all(scheme is None for scheme in schemes):
+        return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+    scheme = schemes[0]
+    if scheme is None or any(
+        other is None
+        or other.get("weights") != scheme.get("weights")
+        or other.get("format") != scheme.get("format")
+        for other in schemes[1:]
+    ):
+        raise ValueError("PLE shards must use the same weight scheme and format")
+    weight_quant = scheme.get("weights")
+    if (
+        isinstance(weight_quant, QuantizationArgs)
+        and weight_quant.type == "float"
+        and weight_quant.num_bits == 8
+        and weight_quant.strategy == "channel"
+        and not weight_quant.dynamic
+        and weight_quant.symmetric
+    ):
+        return Qwen4ExpPLEChannelFp8EmbeddingMethod()
+    return None
+
+
 def from_quant_config(
     quant_config: QuantizationConfig | None,
     prefix: str,
@@ -48,14 +79,16 @@ def from_quant_config(
     """Select the concrete PLE embedding format for a layer."""
     if embedding_dtype == "nvfp4":
         return Qwen4ExpPLENvFp4EmbeddingMethod()
-    # Fused compressed-tensors checkpoints label their row-scaled E4M3
-    # tables with the runtime dtype alias. Preserve their channel scales by
-    # resolving the shard scheme below instead of choosing scalar FP8 PLE.
-    if embedding_dtype == "fp8_e4m3" and isinstance(
-        quant_config, CompressedTensorsConfig
-    ):
-        embedding_dtype = None
     if embedding_dtype in ("float8_e4m3fn", "fp8_e4m3"):
+        # Only proven channel-scaled tables override the explicit scalar dtype.
+        if embedding_dtype == "fp8_e4m3" and isinstance(
+            quant_config, CompressedTensorsConfig
+        ):
+            method = _compressed_tensors_embedding_method(
+                quant_config, prefix, split_ngram_parts
+            )
+            if isinstance(method, Qwen4ExpPLEChannelFp8EmbeddingMethod):
+                return method
         return Qwen4ExpPLEFp8EmbeddingMethod()
     if embedding_dtype == "int8":
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
@@ -95,33 +128,11 @@ def from_quant_config(
                 )
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
     if isinstance(quant_config, CompressedTensorsConfig):
-        if split_ngram_parts <= 0:
-            raise ValueError("split_ngram_parts must be positive")
-        linear = nn.Linear(1, 1, bias=False, device="meta")
-        schemes = [
-            quant_config.get_scheme_dict(linear, layer_name=f"{prefix}.shard_{index}")
-            for index in range(split_ngram_parts)
-        ]
-        if all(scheme is None for scheme in schemes):
-            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
-        scheme = schemes[0]
-        if scheme is None or any(
-            other is None
-            or other.get("weights") != scheme.get("weights")
-            or other.get("format") != scheme.get("format")
-            for other in schemes[1:]
-        ):
-            raise ValueError("PLE shards must use the same weight scheme and format")
-        weight_quant = scheme.get("weights")
-        if (
-            isinstance(weight_quant, QuantizationArgs)
-            and weight_quant.type == "float"
-            and weight_quant.num_bits == 8
-            and weight_quant.strategy == "channel"
-            and not weight_quant.dynamic
-            and weight_quant.symmetric
-        ):
-            return Qwen4ExpPLEChannelFp8EmbeddingMethod()
+        method = _compressed_tensors_embedding_method(
+            quant_config, prefix, split_ngram_parts
+        )
+        if method is not None:
+            return method
     if (
         isinstance(quant_config, INCConfig)
         and not quant_config.config_parser.resolve(None, prefix).quantized
