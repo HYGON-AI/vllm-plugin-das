@@ -132,3 +132,55 @@ def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode):
         assert snapshot[0].block_ids == ((1, 4, 7), (0, 2, 8))
         full_ids[1][-1] = 99
         assert output.hcu_prefill_continuations == snapshot
+
+
+@pytest.mark.parametrize(
+    ("is_decode", "placeholders", "expect_attached"),
+    [
+        (False, 0, True),
+        (False, 1, False),
+        (True, 0, False),
+    ],
+)
+def test_async_scheduler_attaches_prefill_continuations_only_for_pure_prefill(
+    is_decode, placeholders, expect_attached
+):
+    import pickle
+
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    obj = object.__new__(sched.IndependentAsyncScheduler)
+    req = SimpleNamespace(
+        num_prompt_tokens=65536,
+        replay_start=0,
+        prompt_token_ids=[1],
+        mm_features=[],
+        sampling_params=None,
+        num_output_placeholders=placeholders,
+    )
+    obj.requests = {"a": req}
+    obj.use_v2_model_runner = True
+    obj.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+        kv_transfer_config=None,
+    )
+    full_ids = ([1, 4, 7], [0, 2, 8])
+    obj.kv_cache_manager = SimpleNamespace(get_block_ids=lambda rid: full_ids)
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["a"] = 512
+    output.scheduled_cached_reqs.req_ids = ["a"]
+    output.scheduled_cached_reqs.num_computed_tokens = [
+        65024 if not is_decode else 65536
+    ]
+    output.scheduled_cached_reqs.num_output_tokens = [int(is_decode)]
+    output.scheduled_cached_reqs.new_block_ids = [([7], [8])]
+    with patch.object(sched.AsyncScheduler, "_update_after_schedule") as update:
+        obj._update_after_schedule(output)
+        update.assert_called_once_with(output)
+    transmitted = pickle.loads(pickle.dumps(output))
+    snapshot = getattr(transmitted, "hcu_prefill_continuations", ())
+    if not expect_attached:
+        assert not snapshot
+    else:
+        assert snapshot[0].num_computed_tokens == 65024
+        assert snapshot[0].block_ids == ((1, 4, 7), (0, 2, 8))
