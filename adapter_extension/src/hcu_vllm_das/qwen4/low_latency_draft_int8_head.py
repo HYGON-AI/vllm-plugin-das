@@ -49,9 +49,15 @@ def install_draft_int8_head():
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.worker.gpu.spec_decode.eagle import utils
     from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
 
     config = get_current_vllm_config_or_none()
-    if not isinstance(getattr(config, "quant_config", None), SlimQuantW8A8Config):
+    if not isinstance(
+        getattr(config, "quant_config", None),
+        (SlimQuantW8A8Config, CompressedTensorsConfig),
+    ):
         return False
     if any(getattr(config.parallel_config, k) != 1 for k in (
         "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size"

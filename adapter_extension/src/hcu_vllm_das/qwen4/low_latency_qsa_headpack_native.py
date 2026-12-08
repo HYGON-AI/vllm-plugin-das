@@ -40,6 +40,9 @@ def _select(q,k,table,req,pos,lens,token_topk,ratio,out,single_row_decode,max_se
     if max_seq_len is not None: cols=min(cols,-(-max_seq_len//ratio))
     logits,visible=score(q,k,table,req,pos,lens,ratio,num_columns=cols,bn=32,warps=2,stages=2)
     blocks=topk(logits,visible,mode=4)
+    if os.getenv('HCU_QWEN4_QSA_DETERMINISTIC', '0') == '1':
+        from .low_latency_qsa_deterministic import repair_expand
+        return repair_expand(logits,visible,blocks,pos,lens,req,out)
     return qsa.expand_qsa_block_indices_cuda(blocks,pos,lens,req,ratio,token_topk,out)
 
 def validate_live():

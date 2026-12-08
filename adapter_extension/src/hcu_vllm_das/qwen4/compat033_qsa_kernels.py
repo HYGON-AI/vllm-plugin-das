@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -1014,15 +1015,28 @@ def qsa_select_paged_tokens(
                 logits.stride(1),
                 block_topk,
             )
-        expand_qsa_block_indices_cuda(
-            blocks,
-            query_positions[row_slice],
-            sequence_lengths,
-            token_to_req[row_slice],
-            compress_ratio,
-            token_topk,
-            out[row_slice],
-        )
+        if (
+            os.getenv("HCU_QWEN4_QSA_DETERMINISTIC", "0") == "1"
+            and compress_ratio == 4
+            and token_topk == 2048
+            and not current_platform.is_cuda()
+        ):
+            from .low_latency_qsa_deterministic import repair_expand
+
+            repair_expand(
+                logits, visible_blocks, blocks, query_positions[row_slice],
+                sequence_lengths, token_to_req[row_slice], out[row_slice],
+            )
+        else:
+            expand_qsa_block_indices_cuda(
+                blocks,
+                query_positions[row_slice],
+                sequence_lengths,
+                token_to_req[row_slice],
+                compress_ratio,
+                token_topk,
+                out[row_slice],
+            )
     return out
 
 

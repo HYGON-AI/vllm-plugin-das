@@ -15,6 +15,9 @@ if current_platform.is_rocm():
     from .ple_amd import HcuQwen4NGramEmbedding
 
     ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
+    from .fp8_ple import install as _install_fp8_ple
+
+    _install_fp8_ple(ple_layer.Qwen4ExpPLELayer)
 else:
     from vllm.models.qwen4_exp.nvidia import ngram_embedding as nvidia_ngram
 

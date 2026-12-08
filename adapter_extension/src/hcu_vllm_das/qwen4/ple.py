@@ -37,19 +37,28 @@ def from_quant_config(
     """Select the concrete PLE embedding format for a layer."""
     if embedding_dtype == "nvfp4":
         return Qwen4ExpPLENvFp4EmbeddingMethod()
-    if embedding_dtype == "float8_e4m3fn":
+    # Fused compressed-tensors checkpoints label their row-scaled E4M3
+    # tables with the runtime dtype alias. Preserve their channel scales by
+    # resolving the shard scheme below instead of choosing scalar FP8 PLE.
+    if embedding_dtype == "fp8_e4m3" and isinstance(
+        quant_config, CompressedTensorsConfig
+    ):
+        embedding_dtype = None
+    if embedding_dtype in ("float8_e4m3fn", "fp8_e4m3"):
         return Qwen4ExpPLEFp8EmbeddingMethod()
     if embedding_dtype == "int8":
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
-            "ple_embedding_dtype must be 'nvfp4', 'float8_e4m3fn' or 'int8', "
+            "ple_embedding_dtype must be 'nvfp4', 'float8_e4m3fn', 'fp8_e4m3' or 'int8', "
             f"got {embedding_dtype!r}"
         )
     if quant_config is None:
         return Qwen4ExpPLEUnquantizedEmbeddingMethod()
-    custom_method = quant_config.get_embedding_method(
-        prefix, Qwen4ExpPLEEmbeddingMethod
+    get_embedding_method = getattr(quant_config, "get_embedding_method", None)
+    custom_method = (
+        get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+        if callable(get_embedding_method) else None
     )
     if custom_method is not None:
         if not isinstance(custom_method, Qwen4ExpPLEEmbeddingMethod):

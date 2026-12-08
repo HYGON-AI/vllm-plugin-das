@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.models.qwen4_exp.amd import model, qsa as native
 from vllm.models.qwen4_exp.common.qsa_cache import QSAForwardMetadata
 from .compat033_qsa_indexer import QSAIndexer
+from . import low_latency_qsa_predecoded as predecoded
 
 _QSA_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3")
 _OCTAVE_CACHE_DTYPES = native._OCTAVE_CACHE_DTYPES
@@ -112,7 +113,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
 
     def do_kv_cache_update(self, layer: torch.nn.Module, key: torch.Tensor, value: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor, *, positions: torch.Tensor | None=None) -> None:
         """Store BF16 K/V directly or use the existing Octave cache writer."""
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = predecoded.native_cache(kv_cache).transpose(1, 2).split(self.head_size, dim=-1)
         ops.reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping, self.kv_cache_dtype, layer._k_scale, layer._v_scale)
         return
 
@@ -127,7 +128,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
             raise RuntimeError('QSA owner did not provide its top-k buffer')
         logical_indices = topk_buffer[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = predecoded.native_cache(kv_cache).transpose(1, 2).split(self.head_size, dim=-1)
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if self.kv_cache_dtype in ('fp8', 'fp8_e4m3'):
@@ -139,6 +140,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
             raise NotImplementedError('Qwen4Exp QSA requires BF16 queries')
         if key_cache.dtype != torch.bfloat16 and (layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0):
             raise NotImplementedError("Qwen4Exp QSA with an FP8 KV cache requires unit scales on the AMD path (the NVIDIA port's host-side dequant fold is not yet ported here). Use bf16 KV caches or unit scales.")
+        mirrors = predecoded.decoded_views(kv_cache)
+        if mirrors is not None:
+            key_cache, value_cache = mirrors
         from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
         qsa_sparse_paged_attention(query[:num_tokens], key_cache, value_cache, logical_indices, attn_metadata.block_table, token_to_req, output[:num_tokens])
         return output
@@ -294,6 +298,9 @@ class Qwen4ExpQSAAttention(native.Qwen4ExpQSAAttention):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
 
+    def get_kv_cache_spec(self, vllm_config):
+        return predecoded.cache_spec(self, super().get_kv_cache_spec(vllm_config))
+
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
@@ -329,6 +336,7 @@ class Qwen4ExpQSAAttention(native.Qwen4ExpQSAAttention):
             assert gate is not None
             gate[num_tokens:].zero_()
         assert query is not None
+        predecoded.publish(self.kv_cache, main_metadata.slot_mapping[:num_tokens])
         impl.forward(self, query, self.kv_cache, main_metadata, output, token_to_req=side_metadata.token_to_req)
 
 

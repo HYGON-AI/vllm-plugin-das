@@ -199,12 +199,25 @@ def enable_qwen4_decode_lm_head(module, dtype):
     from .low_latency_w8a8 import enable_qwen4_decode_w8a8
 
     enable_qwen4_decode_w8a8(module)
+    from .low_latency_fp8 import enable_qwen4_decode_fp8
+    from .low_latency_fp8_moe import enable_qwen4_fp8_experts
+
+    enable_qwen4_decode_fp8(module)
+    from .low_latency_fp8_qkv_conv import enable as enable_fp8_qkv_conv
+    enable_fp8_qkv_conv(module)
+    enable_qwen4_fp8_experts()
+    from .low_latency_fp8_quant import enable_qwen4_fp8_shared_quant
+    enable_qwen4_fp8_shared_quant(module)
+    from .low_latency_fp8_joint_moe import enable_qwen4_fp8_joint_moe
+    enable_qwen4_fp8_joint_moe(module)
     from .low_latency_w8a8_shared import enable_qwen4_shared_fusion
     from .low_latency_w8a8_hc import enable_qwen4_hc_fusion
     from .low_latency_w8a8_router import enable_qwen4_tiny_router
 
     enable_qwen4_shared_fusion(module)
     enable_qwen4_hc_fusion(module)
+    from .low_latency_fp8_hc import enable as enable_fp8_hc
+    enable_fp8_hc(module)
     enable_qwen4_tiny_router()
     from .low_latency_moe_dual_quant import enable_qwen4_moe_dual_quant
     enable_qwen4_moe_dual_quant(module)

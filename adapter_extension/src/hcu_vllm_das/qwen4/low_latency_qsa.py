@@ -10,12 +10,14 @@ from vllm.models.qwen4_exp.amd.ops import qsa as upstream
 _m3_launch_profiles = {}
 
 def qsa_launch_audit():
+    from .low_latency_qsa_predecoded import audit as predecoded_audit
     from .low_latency_qsa_headpack_native import audit as indexer_audit
     from .low_latency_qsa_launch_fusion import audit as launch_fusion_audit
     return {'m3_splits': int(os.getenv('HCU_QWEN4_QSA_M3_SPLITS','16')),
             'scope':'Python eager/graph-capture launch profiles; graph replay does not rerun counters',
             'profiles':list(_m3_launch_profiles.values()),
-            'headpack_native':indexer_audit(), 'launch_fusion':launch_fusion_audit()}
+            'headpack_native':indexer_audit(), 'launch_fusion':launch_fusion_audit(),
+            'predecoded':predecoded_audit()}
 
 
 
@@ -125,8 +127,11 @@ def enable_qwen4_qsa_profile():
             and k_cache.shape[0] > 0
             and k_cache.shape[1] > 0
             and k_cache.shape[2:] == (2, 256)
-            and k_cache.dtype == v_cache.dtype
-            and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and ((k_cache.dtype == v_cache.dtype
+                  and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn))
+                 or (os.getenv("HCU_QWEN4_QSA_PREDECODED", "0") == "1"
+                     and k_cache.dtype == torch.bfloat16
+                     and v_cache.dtype == torch.float16))
             and k_cache.stride(3) == v_cache.stride(3) == 1
             and logical_indices.ndim == 2
             and logical_indices.shape[0] == q.shape[0]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused SlimQuant expert metadata names for the original vLLM 0.33 loader."""
+"""Fused expert metadata names for the original vLLM 0.33 loader."""
 import functools
 
 
@@ -21,6 +21,9 @@ def install():
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from hcu_vllm_das.slimquant import SlimQuantW8A8Config
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
     original = RoutedExperts.get_expert_mapping
     if getattr(original, "_hcu_qwen4_metadata033", False):
         return
@@ -31,7 +34,7 @@ def install():
         ctx = get_current_vllm_config_or_none()
         if (
             ctx is not None
-            and isinstance(ctx.quant_config, SlimQuantW8A8Config)
+            and isinstance(ctx.quant_config, (SlimQuantW8A8Config, CompressedTensorsConfig))
             and "Qwen4ExpForConditionalGeneration" in (
                 getattr(ctx.model_config.hf_config, "architectures", None) or []
             )
