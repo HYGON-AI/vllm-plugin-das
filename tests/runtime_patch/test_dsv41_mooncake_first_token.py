@@ -205,20 +205,50 @@ def test_single_token_releases_prefill_without_running_decode():
     asyncio.run(run())
 
 
-def test_decode_done_without_confirmation_surfaces_error():
+@pytest.mark.parametrize(("ending", "acknowledged", "message"), [
+    ("done", False, "acknowledging"),
+    ("error", False, "D rejected request"),
+    ("disconnect", False, "D disconnected"),
+    ("error", True, "D rejected request"),
+])
+def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged, message):
+    releases = []
+
+    class Disconnect(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            raise httpx.ReadError("D disconnected")
+
+    def send_d(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        if params[protocol.FIRST_TOKEN_KEY].get("release_only"):
+            releases.append(params["transfer_id"])
+            return httpx.Response(200, json={})
+        if ending == "disconnect":
+            return httpx.Response(200, stream=Disconnect())
+        chunks = []
+        if acknowledged:
+            chunks.append(proxy._sse({"choices": [{"text": "B", "token_ids": [18]}],
+                                      protocol.FIRST_TOKEN_KEY: HANDOFF}))
+        if ending == "error":
+            chunks.append(proxy._sse({"error": {"message": message}}))
+        chunks.append("data: [DONE]\n\n")
+        return httpx.Response(200, text="".join(chunks))
+
     async def run():
         async with (
             httpx.AsyncClient(base_url="http://p",
                               transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
-            httpx.AsyncClient(base_url="http://d",
-                              transport=httpx.MockTransport(
-                                  lambda _: httpx.Response(200, text="data: [DONE]\n\n"))) as d,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
         ):
             prefill, decode = install_router_clients(p, d)
             chunks = [item async for item in proxy.stream_first_token(
                 prefill, 0, decode, ENDPOINT, REQUEST, "req")]
-            assert "acknowledging" in frame(chunks[1])["error"]["message"]
-            assert chunks[2] == "data: [DONE]\n\n"
+            assert frame(chunks[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            assert message in frame(chunks[-2])["error"]["message"]
+            assert chunks[-1] == "data: [DONE]\n\n"
+            await asyncio.gather(*tuple(proxy._cleanup_tasks))
+            assert releases == ([] if acknowledged else ["xfer-req"])
 
     asyncio.run(run())
 

@@ -160,8 +160,11 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
 
 
-def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
+@pytest.mark.parametrize('first_token', [False, True])
+def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch, first_token):
     from hcu_vllm_das.dsa_cache_scheduler import AsyncScheduler, IndependentAsyncScheduler
+
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
 
     async def wait_until(predicate):
         async with asyncio.timeout(3):
@@ -171,12 +174,7 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
     async def run():
         context = zmq.asyncio.Context()
         publisher = m.PrefillHandoffPublisher(3)
-        owner_scheduler = bare_scheduler()
-        owner_scheduler.is_kv_producer = True
-        owner_scheduler.is_kv_consumer = False
-        owner_scheduler._has_compressor_state = True
-        owner_scheduler._reqs_need_send = {}
-        owner_scheduler._reqs_not_processed = set()
+        owner_scheduler = first_token_scheduler(producer=True)
         owner_scheduler._handoff_publisher = publisher
         owner_scheduler._handoff_step = owner_scheduler._handoff_retired_step = 0
         owner_scheduler._handoff_ready_steps = {}
@@ -185,10 +183,14 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
         scheduler.connector = NS(connector_scheduler=owner_scheduler)
 
         def request(transfer_id, status=m.core.RequestStatus.RUNNING, stale=0, inflight=1):
+            params = {'transfer_id': transfer_id, 'do_remote_decode': True}
+            if first_token:
+                params[m.FIRST_TOKEN_KEY] = {'version': m.FIRST_TOKEN_VERSION}
+            else:
+                params['_p_side_truncated'] = True
             return NS(request_id=transfer_id, status=status, num_stale_output_tokens=stale,
-                      num_in_flight_tokens=inflight, kv_transfer_params={
-                          'transfer_id': transfer_id, 'do_remote_decode': True,
-                          '_p_side_truncated': True})
+                      num_in_flight_tokens=inflight, kv_transfer_params=params,
+                      num_prompt_tokens=65, num_computed_tokens=65, output_token_ids=[19])
 
         requests = [request('finished'), request('aborted'), request('stale', stale=1),
                     request('next_write', inflight=2)]
@@ -200,10 +202,15 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
             assert output is model_outputs[0].result()
             assert engine.batch_queue[0][1] is second
             assert not model_outputs[1].done()
+            completed = (m.core.RequestStatus.FINISHED_LENGTH_CAPPED if first_token
+                         else m.core.RequestStatus.FINISHED_STOPPED)
             for req in requests:
                 req.status = (m.core.RequestStatus.FINISHED_ABORTED if req.request_id == 'aborted'
-                              else m.core.RequestStatus.FINISHED_STOPPED)
-                owner_scheduler.request_finished(req, ([5],))
+                              else completed)
+                delayed, response = owner_scheduler.request_finished(req, ([5],))
+                if first_token and req.request_id == 'finished':
+                    assert delayed and response[m.FIRST_TOKEN_KEY]['prompt_tokens'] == 65
+                    assert '_p_side_truncated' not in req.kv_transfer_params
             return {}
 
         monkeypatch.setattr(AsyncScheduler, 'update_from_output', update)

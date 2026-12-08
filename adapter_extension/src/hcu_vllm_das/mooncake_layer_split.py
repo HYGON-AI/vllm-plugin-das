@@ -721,6 +721,12 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             return handoff_params(params)
         return None
 
+    def uses_prefill_handoff(self, request):
+        params = request.kv_transfer_params or {}
+        return params.get('_p_side_truncated', False) or (
+            params.get('do_remote_decode', False)
+            and self._first_token_handoff(request) is not None)
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         l3 = getattr(self, '_l3_store', None)

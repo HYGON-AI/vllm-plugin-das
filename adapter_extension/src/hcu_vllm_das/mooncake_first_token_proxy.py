@@ -173,7 +173,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
     prefill_task = asyncio.create_task(
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
-    decode_owns_transfer = False
+    decoder_acknowledged = False
     terminal = False
     try:
         # Keep the P POST alive on disconnect so cleanup can notify it as soon
@@ -243,8 +243,6 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             "POST", endpoint, json=body, headers=_headers(request_id)
         ) as response:
             response.raise_for_status()
-            decode_owns_transfer = True
-            decoder_acknowledged = False
             # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
@@ -285,7 +283,9 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         )
         yield "data: [DONE]\n\n"
     finally:
-        if not decode_owns_transfer and not terminal:
+        # HTTP headers can arrive before D admits the request. Keep cleanup
+        # available until D acknowledges the seeded token in the stream.
+        if not decoder_acknowledged and not terminal:
             _background_release(
                 prefill_task, prefill, dp_rank, decode, endpoint, request_id
             )
