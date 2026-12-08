@@ -499,6 +499,68 @@ def test_changed_vllm_api_fails_before_capability_registration(
     assert extension._activated is False
 
 
+@pytest.mark.parametrize("class_name", ("RMSNorm", "GemmaRMSNorm"))
+@pytest.mark.parametrize("hook_kind", ("invalid_signature", "native"))
+@pytest.mark.parametrize("custom_ops_enabled", (False, True))
+def test_uninspectable_oot_hook_fails_before_publication(
+    monkeypatch, class_name, hook_kind, custom_ops_enabled,
+):
+    class InvalidSignatureHook:
+        __signature__ = 42
+
+        def __call__(self, value, required_extra):
+            raise AssertionError("preflight must not invoke an OOT hook")
+
+    hook = InvalidSignatureHook() if hook_kind == "invalid_signature" else math.log
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(custom_ops_enabled)))
+    calls = []
+    importer = successful_importer(calls)
+    layernorm = importer("vllm.model_executor.layers.layernorm")
+    vllm_envs = importer("vllm.envs")
+    monkeypatch.setattr(getattr(layernorm, class_name), "register_oot", staticmethod(hook))
+    monkeypatch.setattr(extension, "_import_module", importer)
+    calls.clear()
+
+    with pytest.raises(
+        extension.DasExtensionError,
+        match=rf"decorator ABI unavailable.*{class_name}\.register_oot",
+    ) as caught:
+        extension.activate_extension(context())
+
+    expected_cause = TypeError if hook_kind == "invalid_signature" else ValueError
+    assert isinstance(caught.value.__cause__, expected_cause)
+    assert extension._activated is False
+    assert extension._gdn_conv1d_module is None
+    assert vllm_envs.environment_variables == {}
+    assert not any(name == "vllm.envs" or name.startswith("hcu_vllm_das.")
+                   for name in calls)
+
+
+@pytest.mark.parametrize("class_name", ("RMSNorm", "GemmaRMSNorm"))
+@pytest.mark.parametrize("descriptor", (staticmethod, classmethod))
+def test_inspectable_oot_hook_is_admitted_without_invocation(
+    monkeypatch, class_name, descriptor,
+):
+    def static_hook(value):
+        raise AssertionError("preflight must not invoke an OOT hook")
+
+    def class_hook(cls, value):
+        raise AssertionError("preflight must not invoke an OOT hook")
+
+    calls = []
+    importer = successful_importer(calls)
+    layernorm = importer("vllm.model_executor.layers.layernorm")
+    hook = static_hook if descriptor is staticmethod else class_hook
+    monkeypatch.setattr(getattr(layernorm, class_name), "register_oot", descriptor(hook))
+    monkeypatch.setattr(extension, "_import_module", importer)
+
+    extension.activate_extension(context())
+
+    assert extension._activated is True
+    assert "hcu_vllm_das.rms_norm" in calls
+    assert "hcu_vllm_das.gemma_rms_norm" in calls
+
+
 def test_repeated_and_concurrent_activation_registers_capability_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

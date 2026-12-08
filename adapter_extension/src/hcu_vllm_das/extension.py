@@ -64,12 +64,9 @@ def _require_oot_norm_class(vllm_layernorm: object, class_name: str) -> None:
         raise DasExtensionError(f"required class is unavailable: {qualified}")
     register_oot = getattr(norm_cls, "register_oot")
     try:
-        signature = inspect.signature(register_oot)
-    except (TypeError, ValueError):
-        return
-    try:
-        signature.bind(object())
-    except TypeError as error:
+        # Fail closed without invoking a hook that could publish global state.
+        inspect.signature(register_oot).bind(object())
+    except (TypeError, ValueError) as error:
         raise DasExtensionError(
             f"required one-argument decorator ABI unavailable: "
             f"{qualified}.register_oot"
