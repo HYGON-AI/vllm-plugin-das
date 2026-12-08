@@ -41,6 +41,11 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     from .deepep1536_runtime import requested, validate_config
 
     native_ll = requested(vllm_config.model_config)
+    from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+
+    native_ht = ht_requested(vllm_config.model_config)
+    if native_ht:
+        validate_ht(vllm_config)
     if native_ll:
         validate_config(vllm_config)
     for field in (
@@ -49,7 +54,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
-        if getattr(parallel, field) != 1 and not native_ll:
+        if getattr(parallel, field) != 1 and not (native_ll or native_ht):
             raise ValueError(f"HYV4 Flash requires {field}=1; only TP+EP is supported")
     if parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("HYV4 Flash does not support EPLB or dual batch overlap")
