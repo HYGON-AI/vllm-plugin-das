@@ -76,6 +76,50 @@ def test_real_core_hint_keeps_explicit_replicated_rows(monkeypatch, dp):
         runtime.validate_moe(cfg, expert_config(cfg, actual))
 
 
+@pytest.mark.parametrize('dp', [2, 4])
+def test_actual_latent_constructor_admits_ht_before_owned_factory(monkeypatch, dp):
+    from vllm.config.parallel import ParallelConfig
+    from hcu_vllm_das.models.hy_v4_flash import core_moe
+
+    cfg = configuration(dp)
+    cfg.parallel_config = ParallelConfig(tensor_parallel_size=2, data_parallel_size=dp,
+        data_parallel_size_local=dp, enable_expert_parallel=True,
+        all2all_backend='deepep_high_throughput')
+    assert cfg.parallel_config.use_sequence_parallel_moe
+    monkeypatch.setattr(core_moe, 'get_current_vllm_config', lambda: cfg)
+    monkeypatch.setattr(core_moe, '_check_quantization', lambda *a, **k: None)
+    monkeypatch.setattr(core_moe, 'get_tensor_model_parallel_world_size', lambda: 2)
+    monkeypatch.setattr(core_moe, 'get_ep_group', lambda: NS(
+        device_group=NS(size=lambda: 2 * dp), rank_in_group=0))
+    calls = []
+
+    class Linear(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    class Experts(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            calls.append(kwargs)
+            self.router = NS()
+
+    monkeypatch.setattr(core_moe, 'GateLinear', Linear)
+    monkeypatch.setattr(core_moe, 'ReplicatedLinear', Linear)
+    monkeypatch.setattr(core_moe, 'FusedMoEFactory', Experts)
+    model = NS(routed_expert_hidden_size=1536, hidden_size=3072,
+        num_experts=512, num_experts_per_tok=16, num_shared_experts=0,
+        expert_hidden_dim=1536, hidden_act='silu', route_norm=True,
+        router_scaling_factor=1., swiglu_limit=10., sandwich_norm=False)
+    result = core_moe.HYV4FlashMoE(model, None, 'language_model.model.layers.2.mlp')
+    assert result.n_local_physical_experts == 512 // (2 * dp)
+    assert len(calls) == 1 and calls[0]['hidden_size'] == calls[0]['intermediate_size'] == 1536
+    assert calls[0]['reduce_results'] and not calls[0]['is_sequence_parallel']
+    calls.clear()
+    with pytest.raises(ValueError, match='EPLB'):
+        core_moe.HYV4FlashMoE(model, None, enable_eplb=True)
+    assert not calls
+
+
 @pytest.mark.parametrize('section,field,value', [
     ('parallel_config', 'tensor_parallel_size', 4),
     ('parallel_config', 'data_parallel_size', 8),
