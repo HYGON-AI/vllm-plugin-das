@@ -275,6 +275,10 @@ async def send_request_to_service(
     }
     req_data["stream"] = False
     req_data["max_tokens"] = 1
+    # The producer only generates one token. The original minimum stays on D.
+    min_tokens = req_data.get("min_tokens")
+    if isinstance(min_tokens, (int, float)) and min_tokens > req_data["max_tokens"]:
+        req_data["min_tokens"] = req_data["max_tokens"]
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:

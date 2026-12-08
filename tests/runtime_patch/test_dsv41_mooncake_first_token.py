@@ -125,18 +125,21 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
 
     async def run():
         prefill_called = asyncio.Event()
-        prefill_modes = []
+        prefill_requests = []
+        decode_requests = []
 
         def send_p(request):
             body = json.loads(request.content)
             assert body["max_tokens"] == 1
-            prefill_modes.append(protocol.FIRST_TOKEN_KEY in body["kv_transfer_params"])
+            prefill_requests.append(body)
             prefill_called.set()
             return prefill_reply()
 
         async def send_d(request):
             await asyncio.wait_for(prefill_called.wait(), timeout=2)
-            params = json.loads(request.content)["kv_transfer_params"]
+            body = json.loads(request.content)
+            decode_requests.append(body)
+            params = body["kv_transfer_params"]
             assert params["remote_bootstrap_addr"] == "http://p:8998"
             assert params["remote_engine_id"] == "p-engine"
             chunk = {"id": "cmpl-d", "choices": [{"text": "B", "token_ids": [18],
@@ -171,7 +174,16 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
             events = response.text.split("\n\n")
             assert frame(events[0])["choices"][0]["token_ids"] == [18]
             assert events[1] == "data: [DONE]"
-            assert prefill_modes == [True, False]
+
+            monkeypatch.delenv(protocol.FLAG)
+            prefill_called.clear()
+            response = await router.post(ENDPOINT, json={**REQUEST, "max_tokens": 8, "min_tokens": 8})
+            response.raise_for_status()
+            assert response.text.endswith("data: [DONE]\n\n")
+            assert prefill_requests[-1]["min_tokens"] == 1
+            assert decode_requests[-1]["min_tokens"] == decode_requests[-1]["max_tokens"] == 8
+            assert [protocol.FIRST_TOKEN_KEY in body["kv_transfer_params"]
+                    for body in prefill_requests] == [True, False, False]
 
     asyncio.run(run())
 
