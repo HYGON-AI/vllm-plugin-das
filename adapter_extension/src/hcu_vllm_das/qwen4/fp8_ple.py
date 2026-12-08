@@ -111,10 +111,13 @@ def install(ple_layer_cls):
         use_sequence_parallel=False,
     ):
         quant_config = vllm_config.quant_config
-        if isinstance(
-            quant_config, CompressedTensorsConfig
-        ) and checkpoint_has_bf16_ple_projection(
-            _checkpoint_directory(vllm_config), layer_idx
+        # Dummy loading must not fetch weights, even for config-only Hub caches.
+        if (
+            vllm_config.load_config.load_format != "dummy"
+            and isinstance(quant_config, CompressedTensorsConfig)
+            and checkpoint_has_bf16_ple_projection(
+                _checkpoint_directory(vllm_config), layer_idx
+            )
         ):
             quant_config = copy.copy(quant_config)
             # Include serialized shard names for fused-module ignore matching.
