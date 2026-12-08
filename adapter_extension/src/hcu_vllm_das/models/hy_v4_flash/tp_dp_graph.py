@@ -1,6 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit local TP4/DP2 target-only trial using Core's Graph manager."""
 
+import os
+
+
+def native_pd_consumer_requested(config):
+    transfer = config.kv_transfer_config
+    return (transfer is not None
+            and all(os.environ.get(name) == "1" for name in (
+                "HCU_HY4_FLASH_EXPERIMENTAL_PD",
+                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD",
+                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH"))
+            and transfer.kv_connector == "MooncakeConnector"
+            and transfer.kv_connector_module_path is None
+            and transfer.kv_role == "kv_consumer")
+
 
 def requested(config):
     value = (getattr(config, "additional_config", None) or {}).get(
@@ -26,7 +40,8 @@ def validate_config(config, *, breakable=False):
             or config.kernel_config.moe_backend != "aiter"
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or config.cache_config.enable_prefix_caching is not True
-            or config.speculative_config is not None or config.kv_transfer_config is not None
+            or config.speculative_config is not None
+            or (config.kv_transfer_config is not None and not native_pd_consumer_requested(config))
             or config.attention_config.hisparse_config is not None or config.lora_config is not None
             or compilation.mode.name != "VLLM_COMPILE"
             or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
@@ -34,6 +49,7 @@ def validate_config(config, *, breakable=False):
             or not priority.rms_norm or priority.rms_norm[0] != "native"
             or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
         raise ValueError(
-            "TP/DP Graph trial requires explicit local TP4/DP2, APC, native norms "
-            "and target-only FULL_AND_PIECEWISE AITER W4A8 without PD/DFly/HiSparse")
+            "TP/DP Graph trial requires explicit TP4/DP2, APC, native norms "
+            "and target-only FULL_AND_PIECEWISE AITER W4A8; native PD consumers "
+            "require a separate opt-in, and DFly/HiSparse remain unsupported")
 

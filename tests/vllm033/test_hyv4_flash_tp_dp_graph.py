@@ -95,3 +95,57 @@ def test_default_eager_and_explicit_opt_in_remain_separate():
 def test_breakable_graph_is_not_admitted():
     with pytest.raises(ValueError):
         graph.validate_config(configuration(), breakable=True)
+
+
+def native_pd_configuration(monkeypatch):
+    cfg = configuration()
+    cfg.kv_transfer_config = FIXTURE.configuration('tp_dp', 4, 1, 2).kv_transfer_config
+    cfg.kv_transfer_config.kv_role = 'kv_consumer'
+    for name in ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
+                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
+                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH'):
+        monkeypatch.setenv(name, '1')
+    return cfg
+
+
+def test_native_pd_graph_keeps_core_owners_and_configuration(monkeypatch):
+    from hcu_vllm_das.models.hy_v4_flash import pd_runtime
+    from vllm.compilation import breakable_cudagraph
+
+    monkeypatch.setattr(breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
+    cfg = native_pd_configuration(monkeypatch)
+    before = deepcopy(cfg)
+    assert pd_runtime.parallel_pd_enabled(cfg)
+    runtime.validate_config(cfg)
+    assert quantization.validate_w4a8_execution(cfg)
+    assert cfg == before
+
+
+@pytest.mark.parametrize('name', [
+    'HCU_HY4_FLASH_EXPERIMENTAL_PD',
+    'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
+    'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH',
+])
+def test_native_pd_graph_requires_each_explicit_gate(monkeypatch, name):
+    cfg = native_pd_configuration(monkeypatch)
+    monkeypatch.delenv(name)
+    with pytest.raises(ValueError):
+        runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('kv_role', 'kv_producer'),
+    ('kv_role', 'kv_both'),
+    ('kv_connector', 'NixlConnector'),
+    ('kv_connector_module_path', 'private.connector'),
+])
+def test_native_pd_graph_rejects_other_roles_and_transports(monkeypatch, field, value):
+    cfg = native_pd_configuration(monkeypatch)
+    setattr(cfg.kv_transfer_config, field, value)
+    with pytest.raises(ValueError):
+        runtime.validate_config(cfg)
+
+
+def test_native_pd_graph_keeps_breakable_graph_excluded(monkeypatch):
+    with pytest.raises(ValueError):
+        graph.validate_config(native_pd_configuration(monkeypatch), breakable=True)
