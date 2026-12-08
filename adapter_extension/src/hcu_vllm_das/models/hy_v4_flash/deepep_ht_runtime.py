@@ -22,7 +22,7 @@ def validate_config(config):
             or any(getattr(p, field) != 1 for field in (
                 'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
             or any(getattr(p, field, False) for field in (
-                'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'use_sequence_parallel_moe',
+                'enable_dbo', 'enable_eplb', 'enable_elastic_ep',
                 'enable_fault_tolerance', 'use_ubatching'))
             or p.eplb_config.num_redundant_experts != 0):
         raise ValueError('Flash HT requires TP2DP2EP4 or TP2DP4EP8 without PP/CP/SP/EPLB/DBO')

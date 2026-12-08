@@ -54,6 +54,28 @@ def test_core_ep_partition_keeps_full_experts(monkeypatch, dp):
     assert cfg == before
 
 
+@pytest.mark.parametrize('dp', [2, 4])
+def test_real_core_hint_keeps_explicit_replicated_rows(monkeypatch, dp):
+    from vllm.config.parallel import ParallelConfig
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory, config as core
+
+    cfg = configuration(dp)
+    cfg.parallel_config = ParallelConfig(tensor_parallel_size=2, data_parallel_size=dp,
+        data_parallel_size_local=dp, enable_expert_parallel=True,
+        all2all_backend='deepep_high_throughput')
+    assert cfg.parallel_config.use_sequence_parallel_moe
+    monkeypatch.setattr(core, 'get_dp_group', lambda: NS(rank_in_group=0))
+    monkeypatch.setattr(core, 'get_tensor_model_parallel_rank', lambda: 0)
+    factory = FusedMoEFactory.__globals__['make_parallel_config']
+    actual = factory(tp_size=2, dp_size=dp, pcp_size=1,
+                     is_sequence_parallel=False, parallel_config=cfg.parallel_config)
+    runtime.validate_moe(cfg, expert_config(cfg, actual))
+    assert not actual.is_sequence_parallel
+    actual.sp_size = 2
+    with pytest.raises(ValueError, match='geometry'):
+        runtime.validate_moe(cfg, expert_config(cfg, actual))
+
+
 @pytest.mark.parametrize('section,field,value', [
     ('parallel_config', 'tensor_parallel_size', 4),
     ('parallel_config', 'data_parallel_size', 8),
