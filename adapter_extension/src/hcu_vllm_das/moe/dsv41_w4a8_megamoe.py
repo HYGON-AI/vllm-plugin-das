@@ -155,6 +155,7 @@ class _W4A8MegaTile(MegaExperts):
 
 class W4A8MegaExperts(_W4A8MegaTile):
     short_tile = None
+    descriptorless_extent = 0
 
     def run(self, output, x, ids, weights):
         # Core pads PCP inputs to the largest rank. Profile/replay may carry a
@@ -165,6 +166,10 @@ class W4A8MegaExperts(_W4A8MegaTile):
         desc = context.batch_descriptor if context is not None else None
         if desc is not None:
             extent = desc.num_tokens
+        elif self.descriptorless_extent:
+            # Without a descriptor the old single-launch bound still applies.
+            # All ranks must run the same number of collectives, even empty ones.
+            extent = self.descriptorless_extent
         if extent < x.shape[0]:
             raise ValueError("PCP batch descriptor is smaller than the W4A8 input")
         if context is not None and desc is not None:
@@ -175,7 +180,7 @@ class W4A8MegaExperts(_W4A8MegaTile):
         cap = self.buffer.num_max_tokens_per_rank
         if extent <= cap:
             return super().run(output, x, ids, weights)
-        if desc is None:
+        if desc is None and not self.descriptorless_extent:
             raise ValueError("Oversize PCP batches require a common batch descriptor")
         for start in range(0, max(1, extent), cap):
             tile = slice(start, start + cap)
@@ -235,18 +240,38 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
     supports_swa_bounded_replay = True
     supports_dspark = True
 
-    @staticmethod
-    def _buffer_capacity(config, moe):
+    descriptorless_extent = 0
+    short_capacity = 256
+
+    def _buffer_capacity(self, config, moe):
         sched = config.scheduler_config
-        return min(moe.max_num_tokens, local_token_bound(
+        capacity = min(moe.max_num_tokens, local_token_bound(
             sched.max_num_batched_tokens, sched.max_num_seqs, moe.pcp_size))
+        device_config = getattr(config, "device_config", None)
+        if (moe.pcp_size == 8 and getattr(config.model_config, "enforce_eager", False)
+                and device_config is not None):
+            from ..fp4_workspace import uses_bounded_workspace
+
+            if uses_bounded_workspace(device_config.device):
+                # Preserve the original aligned maximum for descriptorless
+                # collectives when a bounded worker splits the dispatch.
+                alignment = 128 * moe.pcp_size
+                tiles = (sched.max_num_batched_tokens + alignment - 1) // alignment
+                capacity = min(capacity, tiles * 128)
+                if self.hang_fix:
+                    self.short_capacity = 0
+                    if capacity > 2048:
+                        self.descriptorless_extent = capacity
+                        capacity = 2048
+                return capacity
+        return capacity
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
-        super().__init__(weight_quant, input_quant, moe, prefix)
         hang_fix = os.getenv("W4A8_HANG_FIX", "0")
         if hang_fix not in ("0", "1"):
             raise ValueError("W4A8_HANG_FIX must be 0 or 1")
         self.hang_fix = hang_fix == "1"
+        super().__init__(weight_quant, input_quant, moe, prefix)
         self.mega = native_w4a8_provider(hang_fix=self.hang_fix)
         self.experts_cls = W4A8MegaExperts
 
@@ -307,12 +332,11 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             experts = self.experts_cls(
                 self.moe, quant, buf, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
             )
-            # The provider sizes its route scans and GEMM workspaces from
-            # buffer capacity. Use a shared short tile for bounded replay.
-            # Large batches and ranks without a common descriptor retain the
-            # original buffer and tiling. Both buffers enter memory profiling.
-            if self.buffer_capacity > 256:
-                with _layer_buffer(ep, self.mega, w1.device, self.moe, 256, "w4a8") as short:
+            experts.descriptorless_extent = self.descriptorless_extent
+            # On memory-bounded hang-fix workers the main slot pair can also
+            # serve replay. Other configurations retain their short workspace.
+            if 0 < self.short_capacity < self.buffer_capacity:
+                with _layer_buffer(ep, self.mega, w1.device, self.moe, self.short_capacity, "w4a8") as short:
                     tile = _W4A8MegaTile(
                         self.moe, quant, short, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
                     )

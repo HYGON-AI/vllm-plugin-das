@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from hcu_vllm_das.fp4_indexer_lightop import decode_rows
+from hcu_vllm_das.fp4_indexer_lightop import decode_rows, staging_plan
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
@@ -37,6 +37,20 @@ def test_unsharded_and_nonspeculative_capacities_preserved():
     cfg.parallel_config.prefill_context_parallel_size = 8
     cfg.speculative_config = None
     assert decode_rows(cfg) == 128
+
+
+def test_fused_pcp8_stages_requests_instead_of_all_verification_rows():
+    cfg = NS(scheduler_config=NS(max_num_seqs=256, max_num_batched_tokens=32768),
+             parallel_config=NS(pcp_shard_decode_requests=True, prefill_context_parallel_size=8),
+             speculative_config=NS(num_speculative_tokens=5),
+             cache_config=NS(block_size=64))
+
+    ordinary = staging_plan(cfg, 524288, 2)
+    fused = staging_plan(cfg, 524288, 2, fused=True)
+    assert decode_rows(cfg) == 192
+    assert ordinary['shape'] == (192, 8192, 4352)
+    assert fused['shape'] == (32, 8192, 4352)
+    assert fused['transient'] == 32 * 8192 * 4
 
 
 @pytest.mark.parametrize('sharded,speculative,expected',

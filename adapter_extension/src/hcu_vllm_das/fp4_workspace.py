@@ -9,6 +9,20 @@ is required before treating this estimate as a complete memory guarantee.
 # Bound per-row selection scratch even when the gathered K window is short.
 # This is the row capacity of the widest dense LightOp Top512 input.
 _PREFILL_CHUNK_WIDTH_FLOOR = 32768
+_PREFILL_KV_RECORDS_96G = 3 * 1024**2
+
+
+def uses_bounded_workspace(device):
+    import torch
+    from hcu_adapter.kernels.fp4_staging_triton import supports_staging_device
+
+    return (supports_staging_device(device)
+            and torch.cuda.get_device_properties(device).total_memory <= 96 * 1024**3)
+
+
+def bounded_prefill_rows(max_rows, max_context_len):
+    # The core chunker must still be able to include one full-length request.
+    return min(max_rows, max(max_context_len, _PREFILL_KV_RECORDS_96G))
 
 
 def query_chunk_rows(max_model_len: int, max_logits_bytes: int) -> int:
@@ -26,7 +40,9 @@ def prefill_chunk_rows(max_model_len: int, live_width: int, max_logits_bytes: in
 def workspace_bytes(*, query_rows: int, decode_rows: int, max_model_len: int,
                     total_seq_lens: int, topk_tokens: int, num_query_heads: int,
                     max_logits_bytes: int, physical_page_size: int,
-                    persistent_staging: bool = False) -> int:
+                    persistent_staging: bool = False,
+                    fused_staging: bool = False,
+                    decode_group_rows: int | None = None) -> int:
     """Bound the explicit gather, selection and optional decode-staging peaks.
 
     Prefill and decode execute sequentially and release temporaries between
@@ -53,14 +69,25 @@ def workspace_bytes(*, query_rows: int, decode_rows: int, max_model_len: int,
     prefill = total_seq_lens * 76 + prefill_elements * 10 + width * 8
     prefill += rows * (topk_tokens * 96 + num_query_heads * 128 * 2)
     staging = pool = 0
-    if physical_page_size != 64 and decode_rows:
+    # The fused staging kernel writes directly into its reserved pool.
+    # reserve_staging_plan accounts for its separate block table.
+    if physical_page_size != 64 and decode_rows and not fused_staging:
         staging = decode_rows * staging_width * (2 * 68 + 3 * 8 + 1)
         staging += staging_width * 40 + decode_rows * (staging_width // 64) * 4
         pool = decode_rows * staging_width * 68
     if persistent_staging:
         staging -= pool
         pool = 0
-    decode = pool + decode_rows * (decode_width * 10 + topk_tokens * 96)
+    decode_elements = decode_rows * decode_width
+    if decode_group_rows is not None:
+        # At most one extra-wide request group is needed to preserve native
+        # dSpark row grouping. Per-row scratch still uses the original bound.
+        decode_elements = min(decode_elements, max(max_logits_bytes // 4,
+                                                   decode_group_rows * decode_width))
+    decode = pool + decode_elements * 10 + decode_rows * topk_tokens * 96
     decode += decode_width * 8
     decode += decode_rows * num_query_heads * 68
+    if fused_staging:
+        # The scorer can hold both the per-request table and its expanded rows.
+        decode += 2 * decode_rows * (staging_width // 64) * 4
     return max(prefill, staging, decode)

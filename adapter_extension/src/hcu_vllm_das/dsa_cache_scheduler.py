@@ -9,6 +9,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
 from .dsa_cache_pools import IndependentKVCacheConfig
@@ -63,7 +64,12 @@ class IndependentAdmission:
         apply_admission_cap=False, prefill_end=0,
     ):
         # All supported DSA groups use the native attention/state signatures.
-        # Preflight *every* pool before Core can mutate any request allocation.
+        # Preflight every pool before Core can mutate any request allocation.
+        # The extra SWA pages let complete cold prefills use the whole token
+        # budget. Cached/partial prefills keep the original admission ceiling.
+        complete_cold_prefill = (
+            total_computed_tokens == 0 and 0 < prefill_end == num_tokens_main_model
+        )
         if self.retention_interval != 0:
             prefill_end = 0
         total = 0
@@ -73,7 +79,10 @@ class IndependentAdmission:
                 total_computed_tokens, num_local_computed_tokens,
                 num_tokens_main_model, apply_admission_cap=apply_admission_cap,
                 prefill_end=prefill_end)
-            if need > manager.block_pool.get_num_free_blocks():
+            free = manager.block_pool.get_num_free_blocks()
+            if not complete_cold_prefill:
+                free = max(0, free - self.cold_prefill_swa_pages[i])
+            if need > free:
                 return self.block_pool.get_num_free_blocks() + 1
             total += need
         return total
@@ -110,6 +119,14 @@ def install_independent_pools(manager, config):
         single.block_pool = pool
         single._null_block = pool.null_block
     coordinator.block_pool = PoolCollection(pools, config.pool_pitches)
+    bundles = config.num_blocks // sum(config.pool_demands)
+    coordinator.cold_prefill_swa_pages = tuple(
+        max(0, count - bundles * demand - 1)
+        if isinstance(single, SlidingWindowManager) else 0
+        for single, count, demand in zip(
+            coordinator.single_type_managers, config.pool_blocks, config.pool_demands, strict=True,
+        )
+    )
     if isinstance(coordinator, HybridKVCacheCoordinator):
         coordinator.verify_and_split_kv_cache_groups()
     manager.coordinator = coordinator
@@ -173,6 +190,10 @@ class IndependentScheduler(Scheduler):
                     keeps_prompt_rows(req.sampling_params)))
             else:
                 output.hcu_prefill_continuations = tuple(continuations)
+        if (self.use_v2_model_runner and config.parallel_config.prefill_context_parallel_size > 1
+                and getattr(config.model_config, "quantization", None) == "hcu_dsv41_ct_w4a8"):
+            from .dsv41.prefill_tokens import compact_prefill_tokens
+            compact_prefill_tokens(output.scheduled_new_reqs)
         return super()._update_after_schedule(output)
 
     def _should_wait_for_prefill(self):

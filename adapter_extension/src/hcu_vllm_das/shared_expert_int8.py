@@ -72,6 +72,13 @@ def bind_shared_expert(config, moe):
     max_rows = 4096 if pcp == 8 else 256
     mlp.forward = partial(_forward, mlp, mlp.forward, fuse_silu_mul_clamp_quant,
                           max_rows=max_rows)
+    if pcp == 8:
+        # Avoid HIP event handoffs between the shared INT8 GEMMs and the
+        # routed experts. Core still runs and combines the shared expert.
+        shared = moe.experts.shared_experts
+        if shared is not None and shared._layer is mlp and shared._stream is not None:
+            shared._stream = None
+            _LOG.info_once('HCU DSV4.1 PCP8 MegaMoE shared INT8 uses the main stream')
     _LOG.warning_once('HCU DSV4.1 shared expert INT8 fusion bound to MLP')
 
 

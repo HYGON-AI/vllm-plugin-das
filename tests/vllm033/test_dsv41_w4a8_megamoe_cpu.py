@@ -393,3 +393,19 @@ def test_native_gate_up_packing_matches_scale_tiles(monkeypatch):
     torch.testing.assert_close(scales, order.expand_as(scales).float())
     expected = ((order ^ 8) * 0x11).to(torch.uint8)[None, :, None]
     assert torch.equal(packed.view(torch.uint8), expected.expand_as(packed))
+
+
+@pytest.mark.parametrize("local,counts", [(0, [0, 0]), (2, [2, 0]), (7, [4, 3]), (8, [4, 4])])
+def test_descriptorless_bounded_tiles_participate_with_empty_rows(monkeypatch, local, counts):
+    monkeypatch.setattr(w4, "is_forward_context_available", lambda: False)
+    calls = []
+    def run(self, out, x, ids, weights):
+        calls.append(x.shape[0])
+        assert out.shape[0] == ids.shape[0] == weights.shape[0] == x.shape[0]
+    monkeypatch.setattr(w4.MegaExperts, "run", run)
+    ex = object.__new__(w4.W4A8MegaExperts)
+    ex.descriptorless_extent = 8
+    ex.buffer = NS(num_max_tokens_per_rank=4)
+    x = torch.empty(local, 1)
+    ex.run(x, x, x, x)
+    assert calls == counts

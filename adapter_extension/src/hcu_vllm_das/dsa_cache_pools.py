@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from math import lcm
 
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _get_layer_block_stride
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec, KVCacheConfig, KVCacheTensor, MLAAttentionSpec,
@@ -131,11 +132,45 @@ def pool_geometry(config, groups):
     return offsets, pitches, tuple(costs), tuple(demands)
 
 
+def _pool_minimums(config, groups):
+    scheduler = config.scheduler_config
+    peers = config.parallel_config.prefill_context_parallel_size
+    speculation = getattr(config, 'speculative_config', None)
+    lookahead = (
+        config.num_lookahead_tokens
+        if (peers == 8 and getattr(config.model_config, 'quantization', None) == 'hcu_dsv41_ct_w4a8'
+            and getattr(speculation, 'method', None) == 'dspark')
+        else 0
+    )
+    minimums = []
+    for group in groups:
+        spec = next(iter(_specs(group)))[1]
+        if isinstance(spec, CircularBufferSpec):
+            # The compressor ring holds one page per live request.
+            minimum = scheduler.max_num_seqs
+        elif lookahead and isinstance(spec, SlidingWindowMLASpec):
+            # The native SWA demand covers a single full-budget query. A batch
+            # of complete PCP prefills reserves lookahead and rounds each
+            # request to pages independently, in both target and draft pools.
+            tokens = scheduler.max_num_batched_tokens
+            shortest = 2 * peers * spec.sliding_window
+            requests = min(scheduler.max_num_seqs, tokens // shortest)
+            minimum = cdiv(tokens + requests * (lookahead + spec.block_size - 1),
+                           spec.block_size)
+        else:
+            minimum = 0
+        minimums.append(minimum)
+    return tuple(minimums)
+
+
 def unit_cost(config, groups):
     _, _, costs, demands = pool_geometry(config, groups)
-    # Include one null page per pool in *every* bundle's budget. Only one set
-    # is allocated, so this is conservative, linear, and replan-idempotent.
-    bundle_bytes = sum(c * (d + 1) for c, d in zip(costs, demands)) + BACKING_ALIGNMENT - 1
+    minimums = _pool_minimums(config, groups)
+    # Charge each bundle for the minimums and null pages. They are only
+    # reserved once, keeping the estimate conservative and replan-idempotent.
+    bundle_bytes = sum(c * (max(d, floor) + 1)
+                       for c, d, floor in zip(costs, demands, minimums))
+    bundle_bytes += BACKING_ALIGNMENT - 1
     units = sum(demands)
     return (bundle_bytes + units - 1) // units + WIRE_BYTES_PER_UNIT
 
@@ -147,7 +182,8 @@ def materialize(config, groups, num_blocks, rank):
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
     num_blocks = bundles * units
-    counts = tuple(bundles * d + 1 for d in demands)  # a distinct null page per pool
+    minimums = _pool_minimums(config, groups)
+    counts = tuple(max(bundles * d, floor) + 1 for d, floor in zip(demands, minimums))
     starts, cursor = [], 0
     for count, cost in zip(counts, costs):
         starts.append(cursor)

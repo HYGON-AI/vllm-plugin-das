@@ -65,8 +65,11 @@ def test_shared_int8_binding_preserves_existing_scope(
         quant_method=SimpleNamespace(),
     )
     mlp.act_fn = SimpleNamespace(swiglu_limit=10.0, alpha=1.0, beta=0.0)
+    stream = object()
+    shared = SimpleNamespace(_layer=mlp, _stream=stream)
     moe = SimpleNamespace(shared_experts=mlp, use_mega_moe=False,
-                          fuse_heterogeneous_shared_expert=False)
+                          fuse_heterogeneous_shared_expert=False,
+                          experts=SimpleNamespace(shared_experts=shared))
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, prefill_context_parallel_size=pcp,
@@ -96,6 +99,7 @@ def test_shared_int8_binding_preserves_existing_scope(
     else:
         assert isinstance(mlp.forward, partial)
         assert mlp.forward.keywords["max_rows"] == max_rows
+    assert shared._stream is (None if pcp == 8 and max_rows else stream)
 
 
 @pytest.mark.parametrize("rows, max_rows, fused", [

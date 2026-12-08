@@ -68,3 +68,16 @@ def test_persistent_decode_pool_is_excluded_from_transient_budget():
     combined = workspace_bytes(**args)
     pool_bytes = 128 * 65536 * 68
     assert combined - transient == pool_bytes
+
+
+def test_bounded_profile_covers_one_million_token_context_without_giant_scratch():
+    from hcu_vllm_das.fp4_workspace import bounded_prefill_rows
+
+    length = 1024**2
+    kwargs = dict(query_rows=4608, decode_rows=192, max_model_len=length,
+                  total_seq_lens=bounded_prefill_rows(16 * length, length),
+                  topk_tokens=512, num_query_heads=32, max_logits_bytes=32 * 1024**2,
+                  physical_page_size=64, persistent_staging=True)
+    assert kwargs['total_seq_lens'] == 3 * length
+    assert workspace_bytes(**kwargs) > 1024**3
+    assert workspace_bytes(**kwargs, decode_group_rows=6) < 340 * 1024**2

@@ -143,12 +143,19 @@ class HcuV41SparseAttnIndexer(_api['base']):
             import torch
             from vllm import envs
             from .fp4_indexer_lightop import decode_rows, staging_plan
+            from .fp4_workspace import bounded_prefill_rows, uses_bounded_workspace
             cfg = current_config()
             self.fp4_max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
             self.fp4_decode_rows = min(
                 cfg.scheduler_config.max_num_batched_tokens,
                 decode_rows(cfg))
             self.fp4_page_records = cfg.cache_config.block_size // self.compress_ratio
+            self.fp4_decode_group_rows = None
+            if uses_bounded_workspace(cfg.device_config.device):
+                spec = cfg.speculative_config
+                self.fp4_decode_group_rows = 1 + (spec.num_speculative_tokens if spec else 0)
+                self.max_total_seq_len = bounded_prefill_rows(
+                    self.max_total_seq_len, cfg.model_config.max_model_len)
             from hcu_adapter.kernels.fp4_staging_triton import supports_staging_device
 
             self.fp4_staging_plan = staging_plan(

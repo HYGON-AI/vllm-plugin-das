@@ -150,6 +150,83 @@ def test_real_manager_atomic_exhaustion_and_deferred_free():
     assert manager.usage == 0
 
 
+def test_short_requests_fill_batch_when_only_two_full_contexts_fit():
+    cfg, _, plan = setup()
+    cfg.model_config.max_model_len = 1048576
+    cfg.scheduler_config.max_num_seqs = 64
+    groups = plan.kv_cache_groups
+    demand = sum(pools.pool_geometry(cfg, groups)[3])
+    plan = pools.materialize(cfg, groups, 2 * demand, 0)
+    assert plan.pool_blocks[-1] == 65
+    assert plan.kv_cache_tensors[0].size <= plan.num_blocks * pools.unit_cost(cfg, groups)
+    assert get_kv_cache_capacity(cfg, plan)[1] == 2
+    manager = manager_for(plan, pcp=8)
+    for index in range(8):
+        req = request(f'short-{index}', 4096)
+        assert manager.allocate_slots(req, 4096) is not None
+
+
+def test_pcp8_swa_pool_admits_all_lookahead_slots_for_full_cold_batch():
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    cfg, _, old = setup(replay=True)
+    cfg.max_in_flight_tokens = 32768
+    cfg.model_config.max_model_len = 1048576
+    cfg.scheduler_config.max_num_seqs = 256
+    cfg.scheduler_config.max_num_batched_tokens = 32768
+    cfg.num_lookahead_tokens = 5
+    groups = []
+    for group in old.kv_cache_groups:
+        specs = {
+            name: replace(spec, block_size=32, dcp_sharded=False)
+            if isinstance(spec, SlidingWindowMLASpec) else spec
+            for name, spec in placement._specs(group)
+        }
+        groups.append(replace(group, kv_cache_spec=type(group.kv_cache_spec).from_specs(specs)))
+    demand = sum(pools.pool_geometry(cfg, groups)[3])
+    legacy = pools.materialize(cfg, groups, demand, 0)
+    cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    cfg.speculative_config = NS(
+        method='dspark', num_speculative_tokens=5,
+        draft_model_config=NS(enforce_eager=True, hf_config=NS(model_type='deepseek_v41')),
+    )
+    cost = pools.unit_cost(cfg, groups)
+    plan = pools.materialize(cfg, groups, demand, 0)
+    assert plan.pool_demands == legacy.pool_demands
+    assert plan.kv_cache_tensors[0].size <= demand * cost
+    assert get_kv_cache_capacity(cfg, plan)[1] == 1
+    def build_manager(case):
+        scheduler_plan = generate_scheduler_kv_cache_config([case])
+        manager = KVCacheManager(
+            scheduler_plan, 1048576, 64, 8,
+            max_in_flight_tokens=32768, enable_caching=False, pcp_world_size=8,
+        )
+        install_independent_pools(manager, scheduler_plan)
+        return manager
+
+    for case, expected in ((legacy, 7), (plan, 8)):
+        manager = build_manager(case)
+        admitted = [
+            manager.allocate_slots(request(f'cold-{index}', 4096), 4096, num_lookahead_tokens=5)
+            for index in range(8)
+        ]
+        assert sum(slots is not None for slots in admitted) == expected
+
+    for case in (legacy, plan):
+        manager = build_manager(case)
+        for index in range(6):
+            admitted = manager.allocate_slots(
+                request(f'cached-{index}', 51200), 5120,
+                num_external_computed_tokens=46080, num_lookahead_tokens=5,
+            )
+            assert admitted is not None
+        admitted = manager.allocate_slots(
+            request('partial', 51200), 2048,
+            num_external_computed_tokens=46080, num_lookahead_tokens=5,
+        )
+        assert admitted is None
+
+
 def test_reported_capacity_is_backed_by_native_admission():
     cfg, _, plan = setup()
     manager = manager_for(plan)
