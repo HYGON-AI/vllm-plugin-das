@@ -450,7 +450,8 @@ def execute(layer, hidden, query, weights):
             max_logits_bytes=layer.fp4_max_logits_bytes,
             physical_page_size=layer.fp4_page_records, persistent_staging=True,
             fused_staging=plan is not None and plan['fused'],
-            decode_group_rows=layer.fp4_decode_group_rows)
+            decode_group_rows=layer.fp4_decode_group_rows,
+            widen_short_prefill=layer.fp4_widen_short_prefill)
         # The real decode reuses the teacher's ratio-specific reserved pool.
         # Profile only the scratch that coexists with that pool.
         reserve_staging_plan(plan, hidden.device)
@@ -500,7 +501,8 @@ def execute(layer, hidden, query, weights):
                 if prefill_width == live < old_width:
                     prefill_width = min(old_width, prefill_width + 4)
             rows = prefill_chunk_rows(
-                layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
+                layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes,
+                widen_short_prefill=layer.fp4_widen_short_prefill)
             if gathered is None:
                 gathered = _gather_prefill_chunk(flat, chunk, page_records, p.gather)
             for row_start in range(start, end, rows):

@@ -64,6 +64,7 @@ def chain(monkeypatch):
     hf.compress_ratios = [1, 0]
     cfg.compilation_config = NS(static_forward_context={})
     cfg.quant_config = None
+    cfg.model_config.quantization = None
     cfg.cache_config.cache_dtype = 'fp8_ds_mla'
     cfg.cache_config.swa_bounded_replay = False
     cfg.cache_config.enable_prefix_caching = False

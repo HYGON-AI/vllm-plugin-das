@@ -81,3 +81,28 @@ def test_bounded_profile_covers_one_million_token_context_without_giant_scratch(
     assert kwargs['total_seq_lens'] == 3 * length
     assert workspace_bytes(**kwargs) > 1024**3
     assert workspace_bytes(**kwargs, decode_group_rows=6) < 340 * 1024**2
+
+
+def test_high_memory_short_prefill_uses_larger_row_batches_within_budget():
+    logits_budget = 32 * 1024**2
+    assert prefill_chunk_rows(524288, 1024, logits_budget) == 256
+    assert prefill_chunk_rows(524288, 1024, logits_budget,
+                              widen_short_prefill=True) == 2048
+    assert prefill_chunk_rows(524288, 4096, logits_budget,
+                              widen_short_prefill=True) == 256
+    assert prefill_chunk_rows(524288, 1024, 4 * 1024 * 4,
+                              widen_short_prefill=True) == 4
+    assert prefill_chunk_rows(524288, 1024, 512 * 1024**2,
+                              widen_short_prefill=True) == 4096
+
+
+def test_profile_covers_larger_short_prefill_batches():
+    query_rows, short_width = 4096, 2048
+    logits_budget = 32 * 1024**2
+    rows = prefill_chunk_rows(524288, short_width, logits_budget,
+                              widen_short_prefill=True)
+    minimum_bytes = rows * (10 * short_width + 512 * 96 + 32 * 128 * 2)
+    assert budget(query_rows=query_rows, decode_rows=0, max_model_len=524288,
+                  total_seq_lens=0, topk_tokens=512,
+                  max_logits_bytes=logits_budget,
+                  widen_short_prefill=True) >= minimum_bytes

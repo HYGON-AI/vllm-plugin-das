@@ -151,7 +151,13 @@ class HcuV41SparseAttnIndexer(_api['base']):
                 decode_rows(cfg))
             self.fp4_page_records = cfg.cache_config.block_size // self.compress_ratio
             self.fp4_decode_group_rows = None
-            if uses_bounded_workspace(cfg.device_config.device):
+            device = cfg.device_config.device
+            self.fp4_widen_short_prefill = (
+                cfg.model_config.quantization == "hcu_dsv41_ct_w4a8"
+                and cfg.parallel_config.prefill_context_parallel_size == 8
+                and torch.cuda.get_device_properties(device).total_memory >= 128 * 1024**3
+            )
+            if uses_bounded_workspace(device):
                 spec = cfg.speculative_config
                 self.fp4_decode_group_rows = 1 + (spec.num_speculative_tokens if spec else 0)
                 self.max_total_seq_len = bounded_prefill_rows(
