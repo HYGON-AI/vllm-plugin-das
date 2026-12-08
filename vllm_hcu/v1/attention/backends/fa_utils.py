@@ -766,8 +766,22 @@ def run_paged_attention(
                 for cache in caches
             ):
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
-    # Match the vendor's 64-token direct-PA admission, including uniform MTP.
-    if not _uses_direct_paged_attention(kwargs):
+    # gfx946's E4M3 prefix ABI handles 64- and 128-token pages natively. It
+    # dispatches on Q dtype and consumes all three descales; the older mixed
+    # B16-Q/FP8-KV PA adapter below must not dequantize Q or fold its scales.
+    query, value_cache = kwargs.get("q"), kwargs.get("v")
+    native_fp8_prefix = (
+        isinstance(query, torch.Tensor)
+        and isinstance(key_cache, torch.Tensor)
+        and isinstance(value_cache, torch.Tensor)
+        and query.dtype == key_cache.dtype == value_cache.dtype
+        and query.dtype == torch.float8_e4m3fn
+        and callable(getattr(flash_attn_2_cuda, "fp8_prefix_prefill_varlen_fwd", None))
+        and callable(getattr(flash_attn_2_cuda, "fp8_prefix_decode_varlen_fwd", None))
+        and _device_arch() == "gfx946"
+    )
+    # Match the older vendor's 64-token direct-PA admission, including MTP.
+    if native_fp8_prefix or not _uses_direct_paged_attention(kwargs):
         prefill = _gather_prefill_pages(kwargs)
         if prefill is not None:
             return vendor(**prefill)
