@@ -50,7 +50,7 @@ class _PrefillDeferred(Exception):
 
 
 def supported_config(config: object) -> bool:
-    """Support P-only TP/PP/CP=1, DP>1, AgRs EP, V2 runner, prefill interval=1."""
+    """Support P-only TP/PP/CP=1, DP>1, AgRs or fixed DeepEP HT EP, V2 runner."""
     transfer = getattr(config, "kv_transfer_config", None)
     if getattr(transfer, "kv_role", None) != "kv_producer":
         return False
@@ -58,7 +58,8 @@ def supported_config(config: object) -> bool:
     return bool(
         parallel.enable_expert_parallel
         and parallel.data_parallel_size > 1
-        and parallel.all2all_backend == "allgather_reducescatter"
+        and parallel.all2all_backend
+        in ("allgather_reducescatter", "deepep_high_throughput")
         and not parallel.enable_dbo
         and not getattr(parallel, "enable_eplb", False)
         and all(
@@ -465,8 +466,9 @@ def apply_to_module(module: ModuleType) -> bool:
         role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
         if enabled and role == "kv_producer" and not supported_config(vllm_config):
             raise ValueError(
-                "HCU prefill delayer requires P-only TP/PP/CP=1, "
-                "DP>1, AgRs EP, V2 runner, no DBO/EPLB, prefill interval=1"
+                "HCU prefill delayer requires P-only TP/PP/PCP/DCP=1, DP>1, EP, "
+                "all2all backend allgather_reducescatter or deepep_high_throughput, "
+                "V2 runner, no DBO/EPLB, prefill interval=1"
             )
         result = original(self, vllm_config, *args, **kwargs)
         if enabled and supported_config(vllm_config):

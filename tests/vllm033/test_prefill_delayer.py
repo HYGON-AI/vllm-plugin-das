@@ -17,14 +17,14 @@ from hcu_vllm_das import prefill_delayer as pd
 from hcu_vllm_das import prefill_dp_activation as activation
 
 
-def _protocol_worker(rank, init_path, output_dir):
+def _protocol_worker(rank, world_size, init_path, output_dir):
     from vllm.distributed.utils import init_gloo_process_group
 
     # EngineCore uses a stateless group, without a default global process group.
-    store = dist.FileStore(init_path, 2)
-    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
+    store = dist.FileStore(init_path, world_size)
+    group = init_gloo_process_group(store, rank, world_size, timedelta(seconds=120))
     now = [0.0]
-    controller = pd.PrefillDelayer(group, rank, 2, 100, clock=lambda: now[0])
+    controller = pd.PrefillDelayer(group, rank, world_size, 100, clock=lambda: now[0])
     results = []
     # Late peer, all idle, timeout with a real/dummy pair, then cancellation.
     cases = [
@@ -51,16 +51,19 @@ def _protocol_worker(rank, init_path, output_dir):
         json.dump(results, stream)
 
 
-def test_two_rank_late_arrival_timeout_cancel_and_collective_order(tmp_path):
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_multi_rank_late_arrival_timeout_cancel_and_collective_order(
+    tmp_path, world_size
+):
     mp.spawn(
         _protocol_worker,
-        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
-        nprocs=2,
+        args=(world_size, str(tmp_path / f"rendezvous-{world_size}"), str(tmp_path)),
+        nprocs=world_size,
         join=True,
     )
     rows = [
         json.loads((tmp_path / f"protocol-{rank}.json").read_text())
-        for rank in range(2)
+        for rank in range(world_size)
     ]
     assert [row["reason"] for row in rows[0]] == [
         "wait",
@@ -73,11 +76,14 @@ def test_two_rank_late_arrival_timeout_cancel_and_collective_order(tmp_path):
         "none_ready",
         "wait",
     ]
-    assert rows[0][2]["tokens"] == rows[1][2]["tokens"] == [100, 101]
+    expected_tokens = [100 + r for r in range(world_size)]
+    for rank in range(world_size):
+        assert rows[rank][2]["tokens"] == expected_tokens
+        assert rows[rank][1]["action"] == "idle"
+        assert rows[rank][8]["waited_ms"] == 0
     assert rows[0][5]["action"] == "real"
-    assert rows[1][5]["action"] == "dummy"
-    assert rows[0][1]["action"] == rows[1][1]["action"] == "idle"
-    assert rows[0][8]["waited_ms"] == rows[1][8]["waited_ms"] == 0
+    for rank in range(1, world_size):
+        assert rows[rank][5]["action"] == "dummy"
 
 
 def _manager():
@@ -268,7 +274,16 @@ def test_native_async_step_submits_without_draining_previous_work(monkeypatch):
     future.result.assert_not_called()
 
 
-def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch):
+@pytest.mark.parametrize(
+    ("dp_size", "backend"),
+    [
+        (2, "allgather_reducescatter"),
+        (4, "deepep_high_throughput"),
+    ],
+)
+def test_adapter_default_off_consumer_ignored_and_supported_producer(
+    monkeypatch, dp_size, backend
+):
     class Core:
         def __init__(self, vllm_config):
             self.initialized = True
@@ -289,8 +304,8 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch
     config.kv_transfer_config.kv_role = "kv_producer"
     config.parallel_config = SimpleNamespace(
         enable_expert_parallel=True,
-        data_parallel_size=2,
-        all2all_backend="allgather_reducescatter",
+        data_parallel_size=dp_size,
+        all2all_backend=backend,
         enable_dbo=False,
     )
     config.scheduler_config = SimpleNamespace(prefill_schedule_interval=1)
@@ -307,6 +322,12 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch
     config.use_v2_model_runner = False
     with pytest.raises(ValueError, match="V2 runner"):
         Core(config)
+    config.use_v2_model_runner = True
+    for unsupported_backend in ("deepep_low_latency", "deepep_auto"):
+        config.parallel_config.all2all_backend = unsupported_backend
+        with pytest.raises(ValueError, match="all2all backend"):
+            Core(config)
+    installed.assert_not_called()
 
 
 def test_real_scheduler_defers_running_chunk_without_preemption(tmp_path):

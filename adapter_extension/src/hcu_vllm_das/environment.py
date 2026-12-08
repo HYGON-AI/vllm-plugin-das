@@ -19,6 +19,7 @@ _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
 _PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
+_DEEPEP_NUM_SMS_ENV = "VLLM_HCU_DEEPEP_NUM_SMS"
 _MAMBA_PREFILL_CHECKPOINT_SWITCH = "VLLM_HCU_MAMBA_PREFILL_CHECKPOINT"
 _GDN_CHECKPOINT_BACKEND_ENV = "VLLM_HCU_GDN_CHECKPOINT_BACKEND"
 _GDN_PREFILL_BACKEND_FALLBACK_ENVS = (
@@ -164,6 +165,32 @@ def prefill_delayer_max_wait_ms() -> float:
 def prefill_delayer_trace_dir() -> str | None:
     """Optional per-rank JSONL trace directory for prefill delayer decisions."""
     return os.environ.get(_PREFILL_DELAYER_TRACE_DIR)
+
+
+def deepep_num_sms() -> int | None:
+    """Optional SM budget override for DeepEP high-throughput kernels.
+
+    Returns None when unset/blank or when VLLM_HCU_USE_CUSTOM_OPS=0.
+    DeepEP asserts even SM counts and multiples of 3 on internode HT paths, so
+    explicit values must be positive multiples of 6.
+    """
+    if not _flag(_MASTER_SWITCH, default=True):
+        return None
+    raw = os.environ.get(_DEEPEP_NUM_SMS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{_DEEPEP_NUM_SMS_ENV} must be a positive integer multiple of 6, got {raw!r}"
+        ) from exc
+    if value <= 0 or value % 6 != 0:
+        raise ValueError(
+            f"{_DEEPEP_NUM_SMS_ENV} must be a positive even multiple of 3 "
+            f"(divisible by 6), got {value}"
+        )
+    return value
 
 
 def mamba_prefill_checkpoint_enabled() -> bool:
