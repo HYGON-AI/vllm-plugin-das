@@ -4,6 +4,7 @@
 from copy import copy, deepcopy
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -108,6 +109,12 @@ class Qwen4ChannelExperts(AiterFp8ChannelExperts):
 class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe):
         _validate(moe)
+        config = get_current_vllm_config_or_none()
+        if config is not None and (
+            config.offload_config.uva.cpu_offload_gb
+            or config.offload_config.prefetch.offload_group_size
+        ):
+            raise ValueError("Qwen4 HCU FP8 AITER requires resident expert weights")
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self.weight_block_size = None
