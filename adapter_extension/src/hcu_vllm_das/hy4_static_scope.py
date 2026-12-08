@@ -75,8 +75,11 @@ def validate_scope(cfg, options, *, routing_simulation=''):
         else:
             if role != 'producer':
                 errors.append('standard static placement requires its producer')
-        if getattr(cfg.speculative_config, 'method', None) != 'dfly':
-            errors.append('standard static producer requires native DFly metadata')
+        standalone_no_spec = (cfg.kv_transfer_config is None
+                              and cfg.speculative_config is None)
+        if (getattr(cfg.speculative_config, 'method', None) != 'dfly'
+                and not standalone_no_spec):
+            errors.append('standard static producer requires native DFly metadata for PD or speculative execution')
         if cfg.scheduler_config.async_scheduling:
             errors.append('standard static producer requires synchronous scheduling')
         mm = cfg.model_config.multimodal_config

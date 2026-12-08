@@ -12,6 +12,7 @@ strided pages and never materializes the allocated cache.
 """
 
 from collections.abc import Callable
+from functools import lru_cache
 from math import prod
 from typing import Any
 
@@ -41,6 +42,29 @@ def _page_view(cache: torch.Tensor) -> tuple[torch.Tensor, int | None]:
     return view, ratio
 
 
+@lru_cache(maxsize=None)
+def _cache_arch(device: torch.device) -> str:
+    properties = torch.cuda.get_device_properties(device)
+    return getattr(properties, "gcnArchName", "").split(":")[0]
+
+
+def _unsupported_e5m2_direct_decode(arguments: dict[str, Any]) -> bool:
+    key, value = arguments["k"], arguments["v"]
+    page_axis = 2 if arguments.get("layout") == "bhsd" else 1
+    # Match the vendor's single-token direct-PA geometry. Its E5M2 kernel
+    # only qualifies gfx928/gfx936; other geometries retain vendor routing.
+    if (
+        key.device.type != "cuda"
+        or key.dtype != torch.float8_e5m2
+        or value.dtype != torch.float8_e5m2
+        or key.shape[page_axis] != 64
+        or arguments["q"].shape[-1] != key.shape[-1]
+        or key.shape[-1] != value.shape[-1]
+    ):
+        return False
+    return _cache_arch(key.device) not in ("gfx928", "gfx936")
+
+
 def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     # The Plugin bumps rectangular short-prefill's upper bound before this
     # seam. Restrict normalization to ordinary single-token paged decode.
@@ -51,10 +75,15 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
     value, vratio = _page_view(arguments["v"])
     if kratio != vratio:
         raise ValueError("HCU PA requires K and V to have the same page stride")
-    if kratio is None or exceeds_vendor_int32_span(key, value):
+    if (
+        kratio is None
+        or exceeds_vendor_int32_span(key, value)
+        or _unsupported_e5m2_direct_decode(kwargs)
+    ):
         # A subpage padding gap cannot be represented by integer PA page IDs,
         # and virtual pages double the addressable span for fused K/V storage.
-        # Both cases must stay off the vendor's signed-32-bit indexing. The
+        # Unsupported native E5M2 decode also uses this qualified consumer.
+        # The oversized cases must stay off vendor signed-32-bit indexing. The
         # stride-aware consumer keeps the *original* strided pages, so it takes
         # the un-remapped cache and block table.
         if kwargs.get("return_softmax_lse", False):

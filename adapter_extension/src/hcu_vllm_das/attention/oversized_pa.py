@@ -77,11 +77,7 @@ def run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
         scales["q_descale"] = None
 
     output = arguments.get("out")
-    dtype = (
-        torch.bfloat16
-        if key.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-        else query.dtype
-    )
+    dtype = output.dtype if output is not None else query.dtype
     native_output = (
         output
         if output is not None and output.is_contiguous()

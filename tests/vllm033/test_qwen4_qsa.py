@@ -8,6 +8,28 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def restore_qsa_installation(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    originals = [
+        (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
+        (provider.QSAIndexer, '_select'),
+        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
+        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
+        (CudaGraphManager, 'capture'),
+        (GPUModelRunner, 'gather_batch_req_state'),
+    ]
+    originals = [(owner, name, getattr(owner, name)) for owner, name in originals]
+    for owner, name, value in originals:
+        monkeypatch.setattr(owner, name, value)
+    yield
+    monkeypatch.undo()
+    assert all(getattr(owner, name) is value for owner, name, value in originals)
+
+
 @pytest.mark.parametrize(
     ("num_speculative_tokens", "aligned_block_size", "ring_capacity"),
     [(3, 3200, 8), (7, 2208, 12)],
@@ -21,6 +43,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     cache_dtype, arch,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
+    from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
     from vllm.models.qwen4_exp.common.qsa_cache import (
         QSACompressedKeyCache,
         QSAKeyStateCache,
@@ -83,6 +106,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert layer.impl.kv_cache_dtype == cache_dtype
     assert not layer.use_fused_qsa_prepare
     assert layer.attn_backend.supports_kv_cache_dtype(cache_dtype)
+    assert layer.indexer.raw_key_cache.get_attn_backend() is HcuMixedPrefillStateBackend
 
     # Core resolves the hybrid attention block size after model construction.
     cache_config.block_size = aligned_block_size
@@ -105,7 +129,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         block_table=compressed_pages, token_to_req=token_to_req,
         logical_positions=positions, seq_lens=lengths,
     )
-    main = SimpleNamespace(block_table=main_pages, num_actual_tokens=2)
+    main = SimpleNamespace(
+        block_table=main_pages, num_actual_tokens=2, max_seq_len=32,
+    )
     index_query = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
     assert indexer._select(layer.indexer, index_query, side, idx) is idx
     assert select.call_args.args[2] is compressed_pages
@@ -137,6 +163,47 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.kwargs["k_scale"] is layer._k_scale
     assert reader.call_args.kwargs["v_scale"] is layer._v_scale
     assert reader.call_args.kwargs["out"].data_ptr() == out.data_ptr()
+
+    selected = reader.call_args.args[3]
+    assert selected.shape == (2, 32)
+    assert selected.data_ptr() == idx.data_ptr()
+    assert selected.stride(0) == idx.stride(0)
+
+    # FULL replay reserves the full model-length capacity.
+    main.max_seq_len = 32768
+    implementation.forward_qsa(
+        layer.impl, layer, q, None, None, kv, main, out, token_to_req,
+    )
+    assert reader.call_args.args[3].shape == idx.shape
+
+    # The native FP8 G12 path preserves the real eight Q heads and scales.
+    main.max_seq_len = 2144
+    main.max_query_len = 512
+    side.num_prefill_tokens = 512
+    layer.indexer._metadata = lambda: (side, side)
+    layer.topk_indices_buffer = torch.zeros((512, 2051), dtype=torch.int32)
+    query = torch.ones((512, 8, 256), dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    requests = torch.zeros(512, dtype=torch.int32)
+    main.num_actual_tokens = 512
+    kv = torch.zeros((2, 1, 16, 512), dtype=torch.uint8)
+    reader.side_effect = lambda q, *args, out, **kwargs: out.copy_(q)
+    implementation.forward_qsa(
+        layer.impl, layer, query, None, None, kv, main, output, requests,
+    )
+    sent = reader.call_args.args[0]
+    assert sent.shape[1] == 12
+    torch.testing.assert_close(output, query, rtol=0, atol=0)
+    assert not sent[:, 8:].count_nonzero()
+
+    # Mixed and short steps retain the original eight-head caller.
+    for context, prefill in ((4096, 511), (1024, 512)):
+        main.max_seq_len = context
+        side.num_prefill_tokens = prefill
+        implementation.forward_qsa(
+            layer.impl, layer, query, None, None, kv, main, output, requests,
+        )
+        assert reader.call_args.args[0].shape[1] == 8
 
 
 @pytest.mark.parametrize(

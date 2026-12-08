@@ -31,4 +31,6 @@ def test_channel_fp8_admission_and_fallback(monkeypatch, dp_size):
     assert not layout.configured(cfg, 'cpu')
     cfg.parallel_config.tensor_parallel_size = 1
     monkeypatch.setattr(layout, '_BLAS_OVERRIDDEN', True)
+    assert layout.configured(cfg, 'cpu')
+    monkeypatch.setattr(layout, 'qualify_wo_a_layout', lambda _: False)
     assert not layout.configured(cfg, 'cpu')

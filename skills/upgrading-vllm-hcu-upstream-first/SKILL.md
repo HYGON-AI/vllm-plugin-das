@@ -16,6 +16,12 @@ For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-
 Do not generalize the EP2 native plan or describe the AITER backend label as proof
 of native execution. Retain failed component evidence alongside model results.
 
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
+
 ## Choose an owner before carrying a patch
 
 - Core owns models, algorithms, scheduling, cache allocation and official
