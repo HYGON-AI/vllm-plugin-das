@@ -45,7 +45,7 @@ _ABI = {
     'vllm.v1.attention.backends.utils': 'cdaacd4b63f0e0d215db8b261ed320f33ef351d2bd8dc1934e2d758d11981c5c',
     'vllm.v1.worker.utils': '8577c2dc843834984a56b36c0f7c9763c1bf16504e4ac0eb0eab3ba77716fca0',
     'vllm.v1.worker.gpu.attn_utils': 'bcf208ac8151fe4790c00d7691a9a5734d1e8b4f3e8ba866fcc5550544487826',
-    'hcu_vllm_das.models.hy_v4_flash.indexpool_cache': '3107cf1b034405f371b925c766629d41f7f6e7eed0ec7ed5164c6609dc6c184f',
+    'hcu_vllm_das.models.hy_v4_flash.indexpool_cache': '6d7c30392c79080db9fe43f191e679a3b68e9677488f4e6296e144eb77d92c87',
     'vllm.v1.hisparse.coordinator': '02253de971df732fb6219b832fc5d09d2af5587934d68c904a02eafd0c9c75ab',
     'vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker': '60db48ec478e7fb1da067ad6da0d875a3d580646a911f375eb6d71e9ee42530a',
 }
@@ -381,11 +381,12 @@ def _indexpool_groups(config, specs):
                config.model_config.hf_text_config.index_topk for v in source.values())
     resolved = ResolvedHiSparseConfig.from_vllm_config(config, topk, 64)
     if packed:
-        # Four per group fits the existing physical stride and supplies four
-        # 64K contexts at the 12 GiB budget without reducing the hot union.
-        # Keep the same order in the resident/hot groups for identical offsets.
+        # The qualified twelve source pages fit inside the existing physical
+        # stride. One group avoids reserving the full hot union three times
+        # per request. Layer byte offsets remain distinct inside each block.
+        # Keep the same order in resident/hot groups for identical aliases.
         ordered = list(source.items())
-        units = [ordered[i:i + 4] for i in range(0, len(ordered), 4)]
+        units = [ordered]
     else:
         units = []
         for name, spec in source.items():
@@ -487,6 +488,26 @@ def resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers):
     return _resolve_indexpool_specs(vllm_config, kv_cache_spec, attn_layers)
 
 
+def _align_device_backing(result, page_sizes):
+    """Keep Core's ROCm allocation tail compatible with every HiSparse page.
+
+    Block counts, strides, offsets and host backing remain unchanged. The one
+    shared device allocation gets bounded end padding before Core rounds it to
+    4 KiB; otherwise PagedCacheView cannot view that byte tail as MLA pages.
+    """
+    alignment = math.lcm(4096, *page_sizes)
+    sizes = {tensor.size for tensor in result.kv_cache_tensors if not tensor.host_resident}
+    if not sizes:
+        return result
+    size, = sizes
+    aligned_size = ((size + alignment - 1) // alignment) * alignment
+    if aligned_size == size:
+        return result
+    return replace(result, kv_cache_tensors=[
+        tensor if tensor.host_resident else replace(tensor, size=aligned_size)
+        for tensor in result.kv_cache_tensors])
+
+
 def _make_types(planning, layout, native_connector):
     class HCUHiSparseConnector(native_connector.HiSparseConnector):
         def __init__(self, vllm_config, role, kv_cache_config):
@@ -495,12 +516,20 @@ def _make_types(planning, layout, native_connector):
             from .hisparse_config_compat import arm_hisparse_engine_handshake, validate_hisparse_runtime
             validate_hisparse_runtime(vllm_config)
             super().__init__(vllm_config, role, kv_cache_config)
+            if role is native_connector.KVConnectorRole.WORKER:
+                from .hisparse_dma import install_row_dma_batching
+                install_row_dma_batching(self.connector_worker)
             if role is native_connector.KVConnectorRole.SCHEDULER:
                 arm_hisparse_engine_handshake(vllm_config)
 
                 self._defer_hy4_draft_rows = (
                     vllm_config.attention_config.hisparse_config.eager_host_mirror is False
                 )
+
+        def start_load_kv(self, forward_context, **kwargs):
+            from .hisparse_dma import check_row_dma_batching
+            check_row_dma_batching(self.connector_worker)
+            return super().start_load_kv(forward_context, **kwargs)
 
         def build_connector_meta(self, scheduler_output):
             metadata = super().build_connector_meta(scheduler_output)
@@ -545,7 +574,10 @@ def _make_types(planning, layout, native_connector):
                 _host_bytes(vllm_config.kv_transfer_config))
             if result.num_blocks != num_blocks:
                 raise ValueError("HiSparse planner num_blocks/override contract conflict")
-            return result
+            from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+            pages = {group.kv_cache_spec.page_size_bytes for group in kv_cache_groups
+                if isinstance(group.kv_cache_spec, (HiSparseHotSpec, HiSparseResidentSpec))}
+            return _align_device_backing(result, pages)
 
     return HCUHiSparseConnector, HCUHiSparsePlanner
 

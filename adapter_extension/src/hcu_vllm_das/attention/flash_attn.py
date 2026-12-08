@@ -19,6 +19,8 @@ _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
 _E4M3_KV_CACHE_DTYPE = "fp8_e4m3"
 _KERNEL_BLOCK_SIZE = 64
+# DTK FlashAttention fixes the total gathered KV workspace at this size in a graph.
+_CAPTURE_GATHER_KV_TOKENS = 16384
 
 
 def _vendor_varlen_func() -> Callable[..., Any]:
@@ -51,6 +53,37 @@ def _e5m2_byte_view(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.dtype == torch.float8_e5m2:
         return tensor
     return tensor.view(torch.float8_e5m2)
+
+
+def _run_e5m2_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    key, value = kwargs["k"], kwargs["v"]
+    if kwargs["layout"] == "bhsd":
+        key, value = key.transpose(1, 2), value.transpose(1, 2)
+    out = kwargs["out"]
+    unified_attention(
+        q=kwargs["q"],
+        k=key,
+        v=value,
+        out=out,
+        cu_seqlens_q=kwargs["cu_seqlens_q"],
+        max_seqlen_q=kwargs["max_seqlen_q"],
+        seqused_k=kwargs["seqused_k"],
+        max_seqlen_k=kwargs["max_seqlen_k"],
+        softmax_scale=kwargs["softmax_scale"],
+        causal=kwargs["causal"],
+        window_size=kwargs["window_size"],
+        block_table=kwargs["block_table"],
+        softcap=kwargs["softcap"],
+        alibi_slopes=kwargs["alibi_slopes"],
+        q_descale=kwargs["q_descale"],
+        k_descale=kwargs["k_descale"],
+        v_descale=kwargs["v_descale"],
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    return out
 
 
 def _reshape_and_cache_e5m2(
@@ -320,6 +353,23 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         max_query_len = kwargs.get("max_seqlen_q")
         query = kwargs.get("q")
         cu_query_lens = kwargs.get("cu_seqlens_q")
+        kwargs["layout"] = (
+            "bhsd" if self.kv_cache_layout == KVCacheLayout.LBHNC else "bshd"
+        )
+        if self.kv_cache_dtype == _E5M2_KV_CACHE_DTYPE:
+            kwargs["k"] = _e5m2_byte_view(kwargs["k"])
+            kwargs["v"] = _e5m2_byte_view(kwargs["v"])
+            block_table = kwargs.get("block_table")
+            if (
+                block_table is not None
+                and isinstance(max_query_len, int)
+                and max_query_len > 1
+                # Page IDs may be shared by multiple contexts. Use the entire
+                # padded table as the bound for all lengths during replay.
+                and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return _run_e5m2_paged_graph(kwargs)
         if (
             kwargs.get("block_table") is not None
             and isinstance(max_query_len, int)
@@ -333,13 +383,18 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             # max_seqlen_q is an upper bound, so incrementing it preserves the
             # ragged sequence contract while selecting the regular prefill path.
             kwargs["max_seqlen_q"] = max_query_len + 1
-        kwargs["layout"] = (
-            "bhsd" if self.kv_cache_layout == KVCacheLayout.LBHNC else "bshd"
-        )
-        if self.kv_cache_dtype == _E5M2_KV_CACHE_DTYPE:
-            kwargs["k"] = _e5m2_byte_view(kwargs["k"])
-            kwargs["v"] = _e5m2_byte_view(kwargs["v"])
         kwargs["fa_version"] = 2
+        key = kwargs.get("k")
+        page_axis = 2 if kwargs["layout"] == "bhsd" else 1
+        if (kwargs.get("block_table") is not None
+                and isinstance(key, torch.Tensor) and key.ndim == 4
+                and key.dtype == torch.bfloat16 and key.shape[page_axis] == 128):
+            # The vendor wrapper only normalizes ordinary 64-token pages.
+            # Preserve Core's 128-token mixed-attention pages and gather
+            # active contexts through the existing bounded native composition.
+            from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+            return _prefill(_vendor_varlen_func(), kwargs)
         if self.kv_cache_dtype == _E4M3_KV_CACHE_DTYPE:
             from hcu_vllm_das.attention.e4m3_attention import run_e4m3_attention
 
@@ -451,7 +506,17 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def get_supported_kernel_block_sizes(cls, kv_cache_spec: Any = None) -> list[int]:
-        del kv_cache_spec
+        # M3 mixes 128-token sparse pages with ordinary dense BF16 layers.
+        # The HCU vendor paged gather supports 32/64/128-token pages; keep
+        # the established 64-token contract for other storage dtypes.
+        config = get_current_vllm_config_or_none()
+        model = getattr(config, "model_config", None)
+        hf = getattr(model, "hf_config", None)
+        architectures = getattr(hf, "architectures", ()) or ()
+        if (getattr(kv_cache_spec, "dtype", None) == torch.bfloat16
+                and getattr(hf, "model_type", None) == "minimax_m3_vl"
+                and architectures == ["MiniMaxM3SparseForConditionalGeneration"]):
+            return [_KERNEL_BLOCK_SIZE, 128]
         return [_KERNEL_BLOCK_SIZE]
 
     @classmethod

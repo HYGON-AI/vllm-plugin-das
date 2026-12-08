@@ -20,7 +20,7 @@ from vllm.models.deepseek_v4.amd import model as native_v4
 from vllm.models.deepseek_v41.amd import model as native
 from vllm.models.deepseek_v41.amd import vl_model as native_vl
 from .. import static_eplb_runtime as static_eplb
-from ..v41_pcp import attention_class, validate_config, validate_layer_split_policy
+from ..v41_pcp import attention_class, pcp_mode_for_config, validate_config, validate_layer_split_policy
 from ..v41_engram import HcuV41PcpEngram
 from ..v41_target_engram import HcuV41HostEngram, use_host_target, validate_host_config
 
@@ -71,10 +71,8 @@ def select_attention(cfg):
     is what makes `HCU_VLLM_PCP_IMPL=stock` (the default) and
     `HCU_DISABLE_OPS=vllm_pcp` actually mean something at construction time.
     """
-    from hcu_adapter.kernels import pcp_fork
-
     validate_layer_split_policy(cfg)
-    admitted = pcp_fork.selected_mode() != 'stock' and validate_config(cfg)
+    admitted = pcp_mode_for_config(cfg) != 'stock' and validate_config(cfg)
     if not admitted:
         return native._select_dsv4_attn_cls(cfg)
     return attention_class(cfg, dspark=cfg.speculative_config is not None)
@@ -255,9 +253,16 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         return super().get_model_state_cls()
 
     def __init__(self, *, vllm_config, prefix=''):
+        from ..v41_pcp_activation import pcp_enabled_for, registration_is_auto_only
+
         self._hcu_pcp_config = vllm_config
         self._hcu_static_eplb_config = None
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        pcp_enabled = uses_pcp and pcp_enabled_for(vllm_config)
+        if uses_pcp and not pcp_enabled and registration_is_auto_only():
+            validate_layer_split_policy(vllm_config)
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            return
         if uses_pcp:
             from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
 
@@ -272,8 +277,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
             from ..fp4_indexer import preflight
             preflight(vllm_config)
             if uses_pcp:
-                from ..v41_pcp_activation import pcp_enabled
-                if not pcp_enabled():
+                if not pcp_enabled:
                     raise ValueError('FP4 PCP attention requires VLLM_HCU_DSV41_PCP_ATTENTION=1')
                 validate_config(vllm_config)
             from ..v41_pcp_activation import check_health
@@ -286,10 +290,8 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
             from ..v41_pcp_activation import check_health
             check_health()
             check_native_contract()
-            if uses_pcp:
-                from ..v41_pcp_activation import pcp_enabled
-                if not pcp_enabled():
-                    raise ValueError('PCP attention requires VLLM_HCU_DSV41_PCP_ATTENTION=1')
+            if uses_pcp and not pcp_enabled:
+                raise ValueError('PCP attention requires VLLM_HCU_DSV41_PCP_ATTENTION=1')
             if self._hcu_static_eplb_config is not None:
                 _EPLB_OUTER_INIT(self, vllm_config=vllm_config, prefix=prefix)
             elif validate_config(vllm_config):

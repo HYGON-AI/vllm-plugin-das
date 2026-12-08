@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+"""HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
+
+import logging
+from copy import copy
+from functools import lru_cache, wraps
+from importlib import import_module
+from types import ModuleType
+
+import torch
+from vllm.models.qwen4_exp.amd import model as core_model
+from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+
+from hcu_vllm_das.attention import qwen4_graph_dispatch
+from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+from hcu_vllm_das.attention.qwen4_mixed_prefill import (
+    MIN_QUERY_LENGTH,
+    raw_state_backend,
+)
+
+# Core's QSA imports its model module. Start with the model, as Core's
+# registry does, so both modules finish defining their classes.
+qsa = import_module(core_model.Qwen4ExpQSAAttention.__module__)
+_E5M2 = "fp8_e5m2"
+_E4M3 = "fp8_e4m3"
+_FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
+# Small decode batches are faster with the Core selector on gfx938.
+_BF16_FUSED_MIN_ROWS = 512
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _load_vendor_qsa():
+    from flash_attn import (
+        qsa_paged_select_tokens_func,
+        sparse_gqa_paged_attn_fp8_func,
+    )
+    from flash_attn.flash_attn_interface import flash_attn_cuda
+
+    if not (
+        callable(getattr(flash_attn_cuda, "qsa_paged_select_tokens", None))
+        and callable(
+            getattr(flash_attn_cuda, "sparse_gqa_paged_attention_fp8", None)
+        )
+    ):
+        raise RuntimeError("FlashAttention wheel lacks the native QSA selector or FP8 reader")
+    logger.info("Qwen4Exp QSA selected FlashAttention FP8 and fused token selection")
+    return qsa_paged_select_tokens_func, sparse_gqa_paged_attn_fp8_func
+
+
+@lru_cache(maxsize=1)
+def _load_native_selector():
+    try:
+        flash_attn = import_module("flash_attn")
+        interface = import_module("flash_attn.flash_attn_interface")
+    except ImportError:
+        return None
+    # Inspect real exports because the Adapter stub fabricates callable names.
+    selector = vars(flash_attn).get("qsa_paged_select_tokens_func")
+    native = vars(interface).get("flash_attn_cuda")
+    if (
+        not callable(selector)
+        or not isinstance(native, ModuleType)
+        or not callable(vars(native).get("qsa_paged_select_tokens"))
+    ):
+        return None
+    logger.info(
+        "Qwen4Exp BF16 QSA enabled FlashAttention token selection for batches "
+        "of at least %d rows", _BF16_FUSED_MIN_ROWS,
+    )
+    return selector
+
+
+class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
+    supported_kv_cache_dtypes = list(_FP8_ARCHES)
+
+    @staticmethod
+    def get_name():
+        return "QWEN4_EXP_QSA_HCU_FLASH_ATTN"
+
+    @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype):
+        return kv_cache_dtype is None or kv_cache_dtype in cls.supported_kv_cache_dtypes
+
+    @classmethod
+    def supports_combination(
+        cls, head_size, dtype, kv_cache_dtype, block_size, use_mla, has_sink,
+        use_sparse, use_mm_prefix, device_capability,
+    ):
+        if has_sink or use_mla or use_mm_prefix:
+            return "HCU QSA FP8 uses sparse GQA without sinks or MM prefix attention"
+        return None
+
+
+def _cache_views(kv_cache, head_size):
+    return kv_cache.transpose(1, 2).split(head_size, dim=-1)
+
+
+def install():
+    attention = qsa.Qwen4ExpQSAAttention
+    impl = qsa.Qwen4ExpQSAFlashAttentionImpl
+    if getattr(attention.__init__, "_hcu_vendor_qsa", False):
+        return
+
+    init_attention = attention.__init__
+    select_tokens = QSAIndexer._select
+    update_cache = impl.do_kv_cache_update
+    run_attention = impl.forward_qsa
+
+    @wraps(init_attention)
+    def initialize(self, *, vllm_config, config, layer_id, quant_config=None,
+                   reduce_results=True, prefix=""):
+        cache = vllm_config.cache_config
+        kv_cache_dtype = cache.cache_dtype if cache is not None else None
+        fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
+        if fp8_arch is not None:
+            device = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if device.gcnArchName.split(":")[0] != fp8_arch:
+                raise NotImplementedError(
+                    f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}"
+                )
+            select, read = _load_vendor_qsa()
+            # Give the released constructor its accepted BF16 view. Its side
+            # caches keep the Core layout, and the shared config keeps the requested dtype.
+            vllm_config = copy(vllm_config)
+            vllm_config.cache_config = copy(cache)
+            vllm_config.cache_config.cache_dtype = "auto"
+        init_attention(
+            self, vllm_config=vllm_config, config=config, layer_id=layer_id,
+            quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
+        )
+        if fp8_arch is not None:
+            # The indexer specifies BF16 independently. Read the final block
+            # size from the shared config after Core aligns the hybrid caches.
+            self.indexer.raw_key_cache.cache_config = cache
+            self.indexer.compressed_key_cache.cache_config = cache
+            self.kv_cache_dtype = kv_cache_dtype
+            self.kv_cache_torch_dtype = torch.uint8
+            self.attn_backend = HcuFP8QSAFlashAttentionBackend
+            self.impl.kv_cache_dtype = kv_cache_dtype
+            self.impl._hcu_qsa_reader = read
+            self.indexer._hcu_qsa_selector = select
+            self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
+            # The fused Core preparation stores BF16 rows directly.
+            self.use_fused_qsa_prepare = False
+        elif (
+            cache is not None
+            and cache.cache_dtype in ("auto", "bfloat16")
+            and torch.cuda.is_available()
+        ):
+            device = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
+                self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
+
+    @wraps(select_tokens)
+    def select(self, query, metadata, out):
+        vendor = getattr(self, "_hcu_qsa_selector", None)
+        if vendor is None:
+            large_batch_selector = getattr(self, "_hcu_qsa_large_batch_selector", None)
+            if (
+                large_batch_selector is None
+                or query.shape[0] < _BF16_FUSED_MIN_ROWS
+                or query.shape[1:] != (4, 128)
+                or query.dtype != torch.bfloat16
+                or self.token_topk != 2048
+                or self.compress_ratio != 4
+                or out is None
+                or not out.is_contiguous()
+            ):
+                return select_tokens(self, query, metadata, out)
+            vendor = large_batch_selector
+        return vendor(
+            query, self.compressed_key_cache.kv_cache, metadata.block_table,
+            metadata.token_to_req, metadata.logical_positions, metadata.seq_lens,
+            self.token_topk, self.compress_ratio, out=out,
+        )
+
+    @wraps(update_cache)
+    def update(self, layer, key, value, kv_cache, slot_mapping):
+        if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
+            return update_cache(self, layer, key, value, kv_cache, slot_mapping)
+        if slot_mapping.numel():
+            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            reshape_and_cache_e5m2(
+                key, value, key_cache, value_cache, slot_mapping,
+                layer._k_scale, layer._v_scale,
+            )
+
+    @wraps(run_attention)
+    def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
+               token_to_req, output_scale=None, output_block_scale=None):
+        vendor = getattr(self, "_hcu_qsa_reader", None)
+        if vendor is None:
+            return run_attention(
+                self, layer, query, key, value, kv_cache, attn_metadata, output,
+                token_to_req, output_scale, output_block_scale,
+            )
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError("HCU QSA does not support fused output quantization")
+        if self.alibi_slopes is not None or self.sinks is not None:
+            raise NotImplementedError("HCU QSA does not support ALiBi or sinks")
+        if self.sliding_window != (-1, -1):
+            raise NotImplementedError("HCU QSA does not support sliding-window attention")
+        n = attn_metadata.num_actual_tokens
+        output.zero_()
+        if n:
+            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            logical_indices = layer.topk_indices_buffer[:n]
+            max_seq_len = attn_metadata.max_seq_len
+            if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
+                # The native selector packs valid tokens, including the causal
+                # tail, before padding. FULL capture uses the model length bound.
+                width = (max_seq_len + 15) // 16 * 16
+                logical_indices = logical_indices[:, :width]
+            attention_query, attention_output = query[:n], output[:n]
+            start = 0
+            use_mmac = False
+            if (
+                self.kv_cache_dtype in _FP8_ARCHES
+                and n >= 512
+                and max_seq_len >= 2048
+                and attn_metadata.max_query_len >= 512
+                and query.shape[1:] == (8, 256)
+                and key_cache.shape[-2:] == (1, 256)
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = side is not None and side[0].num_prefill_tokens == n
+                if (
+                    side is not None
+                    and not use_mmac
+                    and getattr(layer, "is_draft_layer", None) is False
+                ):
+                    offset = getattr(side[0], "_hcu_mixed_prefill_start", None)
+                    if (
+                        type(offset) is int
+                        and side[0].num_actual_tokens == n
+                        and 0 < offset <= n - MIN_QUERY_LENGTH
+                        and not qwen4_graph_dispatch.in_target_full_capture()
+                        and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())
+                    ):
+                        start = offset
+                        use_mmac = True
+            if (
+                qwen4_graph_dispatch.in_target_full_capture()
+                and self.kv_cache_dtype in _FP8_ARCHES
+                and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+                and query.shape[1:] == (8, 256)
+                and key_cache.shape[-2:] == (1, 256)
+                and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = (
+                    side is not None
+                    and getattr(side[0], "num_prefill_tokens", None) == 0
+                    and getattr(side[0], "num_decode_tokens", None) == n
+                )
+            if start:
+                vendor(
+                    attention_query[:start], key_cache, value_cache,
+                    logical_indices[:start], attn_metadata.block_table,
+                    token_to_req[:start], out=attention_output[:start],
+                    k_scale=layer._k_scale, v_scale=layer._v_scale,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                attention_query = attention_query[start:]
+                logical_indices = logical_indices[start:]
+            if use_mmac:
+                # The native FP8 MMAC reader takes twelve query heads per
+                # KV head. Each query head's attention is independent.
+                attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
+                attention_output = torch.empty_like(attention_query)
+            vendor(
+                attention_query, key_cache, value_cache, logical_indices,
+                attn_metadata.block_table, token_to_req[start:n], out=attention_output,
+                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
+            if use_mmac:
+                output[start:n].copy_(attention_output[:, :8])
+                if (
+                    n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+                    and qwen4_graph_dispatch.in_target_full_warmup()
+                    and query.device.type == "cuda"
+                    and not getattr(self, "_hcu_qsa_g12_warmup_logged", False)
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    qwen4_graph_dispatch.logger.info(
+                        "Qwen4 G12 warmup vendor receipt layer=%s n=%s heads=%s "
+                        "side_decode=%s side_prefill=%s scope=%s",
+                        getattr(layer, "layer_name", None), n, attention_query.shape[1],
+                        side[0].num_decode_tokens, side[0].num_prefill_tokens,
+                        qwen4_graph_dispatch.in_target_full_capture(),
+                    )
+                    self._hcu_qsa_g12_warmup_logged = True
+        return output
+
+    qwen4_graph_dispatch.install(
+        (core_model.Qwen4ExpForConditionalGeneration, core_model.Qwen4ExpForCausalLM),
+        attention,
+    )
+    initialize._hcu_vendor_qsa = True
+    attention.__init__ = initialize
+    QSAIndexer._select = select
+    impl.do_kv_cache_update = update
+    impl.forward_qsa = attend

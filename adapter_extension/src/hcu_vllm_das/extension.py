@@ -18,7 +18,7 @@ from .environment import register_compile_factors, rms_norm_enabled
 from .version import TARGET_VLLM_RELEASE
 
 
-_CAPABILITIES = frozenset({"lightop-rms-norm"})
+_CAPABILITIES = frozenset({"lightop-rms-norm", "qwen3vl-tie-word-embeddings"})
 _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
@@ -121,6 +121,7 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
@@ -164,6 +165,7 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
                 raise

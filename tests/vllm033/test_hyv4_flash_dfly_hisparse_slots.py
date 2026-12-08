@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ def make_speculator(enabled, *, scheduler=None):
                     for t in node.targets))
     constructor.body = constructor.body[:tail]
     tree.body = [target]
-    scope = dict(DraftModelSpeculator=DraftModelSpeculator,
+    scope = dict(__package__="hcu_vllm_das.models.hy_v4_flash",
+                 DraftModelSpeculator=DraftModelSpeculator, nullcontext=nullcontext,
                  torch=SimpleNamespace(int64="int64", full=lambda shape, *_a, **_k: SlotMappings(*shape)),
                  copy=copy, _admits_hisparse_graph=lambda _: enabled,
                  PAD_SLOT_ID=-1, write_dfly_query_slots=lambda dst, *_: calls.append(dst))
@@ -73,9 +75,16 @@ def make_speculator(enabled, *, scheduler=None):
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=object() if enabled else None),
         cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
-        speculative_config=SimpleNamespace(kv_cache_dtype=None, num_speculative_tokens=5),
+        speculative_config=SimpleNamespace(
+            kv_cache_dtype=None,
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        model_config=SimpleNamespace(enforce_eager=True),
         compilation_config=SimpleNamespace(cudagraph_mode=object()),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, use_ubatching=False,
+        ),
         scheduler_config=scheduler, kv_transfer_config=None, lora_config=None,
     )
     instance = scope[target.name](vllm_config, "device")

@@ -66,6 +66,11 @@ class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
 
 
 class IndexPoolBackend(DeepseekV32IndexerBackend):
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # Pool groups and scoring rows use the live device query offsets.
+        return True
+
     @staticmethod
     def get_name():
         return "HYV4_FLASH_INDEXPOOL"
@@ -97,6 +102,11 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
 
 
 class IndexPoolTailBackend(KpoolTailBackend):
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # Tail writes use the same device offsets to mask unused rows.
+        return True
+
     @staticmethod
     def get_name():
         return "HYV4_FLASH_INDEXPOOL_TAIL"

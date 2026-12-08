@@ -209,8 +209,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                        else self.enforce_eager)
         if target.enforce_eager and not draft_eager:
             raise ValueError("DFly draft graphs require target graphs to be enabled")
+        if self.enable_adaptive_verification and (
+            family != "hy_v4_flash" or draft_eager
+            or self.rejection_sample_method != "standard"
+        ):
+            raise ValueError("Adaptive DFly requires HYV4 Flash with graphs and standard verification")
         if (self.parallel_drafting
-                or self.enable_adaptive_verification
                 or self.rejection_sample_method not in ("standard", "synthetic")
                 or self.use_local_argmax_reduction
                 or self.draft_lm_head_quantization is not None
@@ -246,7 +250,9 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             raise ValueError("DFly draft weights must come from the target checkpoint")
         if self.quantization not in (None, target.quantization):
             raise ValueError("DFly must preserve checkpoint quantization")
-        if target.quantization not in (None, "fp8", "compressed-tensors", "hcu_hy4_ct_w4a8"):
+        if target.quantization not in (None, "fp8", "compressed-tensors", "hcu_hy4_ct_w4a8") and not (
+            family == "hy_v4" and target.quantization == "hcu_hy4_channel_fp8"
+        ):
             raise ValueError("Unsupported HCU DFly target quantization")
         if family == "hy_v4_flash":
             if target.quantization is not None:
@@ -256,8 +262,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             from ..hy4_standard.dfly_config import derive_standard_dfly_config
             if target.quantization is not None:
                 from ...quantization.hy4_ct_policy import accepts_checkpoint
-                if not accepts_checkpoint(target.model_arch_config.quantization_config,
-                                          target.quantization, target.hf_config):
+                from ...quantization.hy4_channel_fp8 import HcuHY4ChannelFP8Config
+                recipe = target.model_arch_config.quantization_config
+                if not (accepts_checkpoint(recipe, target.quantization, target.hf_config)
+                        or HcuHY4ChannelFP8Config.override_quantization_method(
+                            recipe, target.quantization, target.hf_config)
+                        == HcuHY4ChannelFP8Config.get_name()):
                     raise ValueError("Standard DFly requires the admitted HY4 CT checkpoint recipe")
             derived = derive_standard_dfly_config(target.hf_config)
         for size in (derived.num_attention_heads, derived.dfly_intermediate_size,

@@ -33,13 +33,18 @@ def validate_config(cfg):
 def validate_layer_split_policy(cfg):
     if not layer_split_selected(cfg):
         return
-    from .environment import _flag
-    if not _flag('VLLM_HCU_DSV41_PCP_ATTENTION', default=False):
+    from .v41_pcp_activation import pcp_enabled_for
+    if not pcp_enabled_for(cfg):
         raise ValueError('Layer Split requires VLLM_HCU_DSV41_PCP_ATTENTION=1')
-    if pcp_fork.selected_mode() != 'native':
+    if pcp_mode_for_config(cfg) != 'native':
         raise ValueError('Layer Split requires native PCP; stock/kill-switch cannot shard caches')
     if adapter_hooks() is None:
         raise ValueError('Layer Split requires the companion HCU Adapter CLI and KV layout hooks')
+
+
+def pcp_mode_for_config(cfg):
+    resolve = getattr(pcp_fork, 'mode_for_config', None)
+    return resolve(cfg) if resolve is not None else pcp_fork.selected_mode()
 
 
 def _validate_transfer(cfg):

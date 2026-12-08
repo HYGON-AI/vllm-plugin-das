@@ -23,7 +23,8 @@ def native_config():
 def config():
     return NS(model_config=NS(dtype=torch.bfloat16,
         hf_config=NS(model_type='hy_v4')), lora_config=None,
-        use_v2_model_runner=True, compilation_config=NS(mode=0))
+        use_v2_model_runner=True, compilation_config=NS(mode=0),
+        speculative_config=None)
 
 
 @pytest.mark.parametrize('master,child,expected', [(None,None,False),

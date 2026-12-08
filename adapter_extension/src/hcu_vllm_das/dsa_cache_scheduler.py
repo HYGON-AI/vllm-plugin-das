@@ -9,6 +9,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.request import RequestStatus
 
 from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
@@ -201,3 +202,24 @@ class IndependentAsyncScheduler(AsyncScheduler):
                 "Use --no-async-scheduling or set hcu_prefill_batch_wait_ms to 0."
             )
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        step = getattr(scheduler_output.kv_connector_metadata, 'hcu_pd_step', 0)
+        if not step:
+            return super().update_from_output(scheduler_output, model_runner_output)
+
+        # A request preempted after this batch was queued can have stale output.
+        # Check before Core drains its in-flight and stale token counters.
+        eligible = set()
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            request = self.requests.get(req_id)
+            if (request is not None
+                    and request.status == RequestStatus.RUNNING
+                    and request.num_stale_output_tokens == 0
+                    and request.num_in_flight_tokens == tokens
+                    and (request.kv_transfer_params or {}).get('_p_side_truncated')):
+                eligible.add(req_id)
+
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        self.connector.connector_scheduler.publish_prefill_handoffs(step, eligible)
+        return outputs

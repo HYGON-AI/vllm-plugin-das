@@ -102,34 +102,39 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
     if plan is None:
         return
     cached = [req for req in requests.values() if req.num_computed_tokens]
-    if replay is not None:
-        pages.replay_reads_history = any(
-            batch.num_scheduled_tokens[req.req_id] <= replay.window
-            or keep_prompt_rows
-            or req.keep_prompt_rows
-            for req in cached)
     pages.replay_layers = replay
     for group in groups:
         full, first_replay, later_replay = plan[group.slot]
         # The native all-gather writes the suffix on every rank. Only pages
         # intersecting the preceding window still need the owner's contents.
         history = set()
+        replay_history = set()
         for req in cached:
             start = req.num_computed_tokens
             first = max(0, start - group.sliding_window + 1) // group.block_size
             stop = (start + group.block_size - 1) // group.block_size
-            history.update(req.block_ids[group.slot][first:stop])
+            previous = req.block_ids[group.slot][first:stop]
+            history.update(previous)
+            if replay is not None and (
+                batch.num_scheduled_tokens[req.req_id] <= replay.window
+                or keep_prompt_rows or req.keep_prompt_rows
+            ):
+                replay_history.update(previous)
         history = tuple(sorted(history)) if history else None
-        uploaded = _upload_page_lists((full, first_replay, later_replay, history), device)
+        replay_history = tuple(sorted(replay_history)) if replay_history else None
+        uploaded = _upload_page_lists(
+            (full, first_replay, later_replay, history, replay_history), device
+        )
         history_ids = uploaded.get(history)
         for prefix in group.prefixes:
-            if history_ids is not None:
-                pages.swa_history_by_prefix[prefix] = history_ids
+            pages.swa_history_by_prefix[prefix] = history_ids
             pages.by_prefix[prefix] = uploaded[full]
             if replay is not None:
                 ids = first_replay if prefix == replay.first_swa_prefix else later_replay
                 if ids is not None:
                     pages.swa_replay_by_prefix[prefix] = uploaded[ids]
+                    if prefix != replay.first_swa_prefix:
+                        pages.swa_replay_history_by_prefix[prefix] = uploaded.get(replay_history)
                 elif prefix == replay.first_swa_prefix:
                     if pages.complete_prompts:
                         # The full plan covers the first replay's zero-query halos.

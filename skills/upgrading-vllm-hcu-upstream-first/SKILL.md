@@ -10,6 +10,12 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
+
 ## Choose an owner before carrying a patch
 
 - Core owns models, algorithms, scheduling, cache allocation and official
@@ -18,6 +24,11 @@ For v0.33, `adapter_extension` is the production project; repository-root
   lifecycle. Do not copy an admission fix into every optional provider.
 - Plugin owns optional providers through Adapter extensions. Check defaults,
   explicit enablement, required-owner failures and the existing kill switch.
+
+For model-specific v0.33 port checks, use the [serving profiles](references/vllm033-model-paths.md)
+for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
+validated server commands, provider ownership and the evidence to repeat after
+a Core, Adapter, Plugin or DTK upgrade.
 
 ## v0.33 hybrid Mamba prefix caching
 
@@ -320,6 +331,24 @@ bound separately; preserve the original evaluation and normalization protocol.
 
 For explicit FP8 KV names, writer bytes, mixed query/cache dtypes and native
 Flash prefill/decode boundaries, read [Flash KV formats](references/flash-kv-formats.md).
+
+### v0.33 DeepSeek-V3 W4A8 with dense FlashMLA
+
+On gfx936 use `--attention-backend FLASHMLA`, `--moe-backend aiter`, and
+`--dtype bfloat16`. Adapter registers the native DTK dense FlashMLA backend.
+Plugin supplies the SlimQuant W4A8 AITER `moe_c` path. Core owns scheduling,
+KV allocation, and MTP. A BF16 model uses BF16 KV with the default `auto`.
+Add `--kv-cache-dtype fp8_e5m2` to use E5M2 KV with BF16 queries.
+[Adapter BF16](https://github.com/HYGON-AI/adapter-das/pull/284) and
+[Adapter FP8](https://github.com/HYGON-AI/adapter-das/pull/273) describe the two routes.
+
+For a paired qualification run, retain TP8, prefix caching, and
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
+Change only the KV dtype and verify the resolved dtype, `FULL_AND_PIECEWISE`,
+and the native MoE path in each run. Exercise a shared-prefix repeat and a
+near-limit context request. Compare the same HumanEval 64 tasks at concurrency
+64 with fixed generation settings. Record Pass@1, per-task failures, accepted
+and drafted MTP tokens, and the engine's reported KV capacity for each dtype.
 
 Graph capture or HTTP health alone does not establish successful generation.
 When workspace planning moves to construction, build the real layer in CPU
@@ -727,3 +756,12 @@ record this as a deployment condition for the tested runtime; do not generalize
 it to other builds or claim a native source fix. Keep P/D model output, Graph,
 accuracy, performance and server lifecycle gates separate; changing SDMA or
 transport would be a distinct diagnostic.
+
+For GLM DSA channel-FP8 with explicit AITER on HCU, do not globally admit the
+ROCm/CDNA helpers. Retain Core models, CT loading and TP, and qualify a scoped
+expert provider. Audit vendor MOE_C packing separately from execution MODE/M
+tiles; PADDED_K affects storage and unknown packing fields stay strict. Preserve
+raw canonical weights until post-load packing, include the provider policy in
+compile factors, and keep metadata/shuffle checks separate from GPU numerics,
+changing-input Graph and full GLM/MTP/HumanEval qualification. See
+../../docs/validation/glm53-channel-fp8-candidate.md.

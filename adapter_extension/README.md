@@ -29,6 +29,17 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## Qwen4-35B-A3B
+
+The Adapter loads the Qwen4 MoE compatibility extension at startup. The
+released `qwen4_moe` checkpoint uses Core 0.33's Qwen4Exp execution path.
+The default tokenizer mode selects Qwen4's native chat encoder for this
+checkpoint. Enable the Qwen4 output protocol with `--reasoning-parser qwen4`
+and `--enable-auto-tool-choice --tool-call-parser qwen4`.
+
+Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
+with prefix caching, FULL_AND_PIECEWISE, and MTP3.
+
 ## V4.1 indexer cache default
 
 With the paired Adapter's V4.1 default policy, `indexer_kv_dtype=auto` resolves
@@ -115,6 +126,67 @@ other model types and quantization formats keep their original selection.
 Require `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=hy4-ct-w4a8` for HY4 validation.
 This is a source candidate: offline-R16 model binding, native ABI, checkpoint
 accuracy and performance remain open in the ledger.
+
+### HY4 EP16 MegaMoE and D576 MLS
+
+The active 0.33 `hcu_vllm_das` path ports the HY4 behavior from
+[`99307de`](https://github.com/HYGON-AI/vllm-plugin-das/commit/99307dee875f1572c1aa3f97409d56eaa52fc2ff),
+[`d7b61c5`](https://github.com/HYGON-AI/vllm-plugin-das/commit/d7b61c514ddf3be407d6f02fe775b37eea20a745)
+and [`646085a`](https://github.com/HYGON-AI/vllm-plugin-das/commit/646085a34c3aadcd81686899bc5c8b0ed3e58ce4).
+It uses the existing Adapter registration transaction, Core CT loaders and
+owned HY4 constructors. The legacy `vllm_hcu` runtime is not required.
+
+For compressed-tensors W4A8 checkpoints, retain `--quantization hcu_hy4_ct_w4a8`
+and select `--moe-backend deep_gemm_mega_moe`. For compressed-tensors channel
+FP8 weights with dynamic token FP8 activations, use
+`--quantization hcu_hy4_channel_fp8 --moe-backend deep_gemm_mega_moe`.
+Both names are published by the paired Adapter's CT config registration seam;
+retain the existing `hy4-ct-w4a8` model capability and the VL/DFly capabilities
+required by the chosen model. This does not convert checkpoint weight formats.
+
+Admission requires BF16, TP1/PP1/DCP1, EP16, linear placement, separate shared
+experts, output routing and SwiGLU clamp 10. Eager PCP16/DP1 HT prefill uses the
+existing deployed static R16 map (`hcu_static_eplb`, 272 physical experts), with
+Core dynamic EPLB disabled. Channel FP8 also supports PCP1/DP16 LL decode with
+256 experts. W4A8 without R16 requires `W4A8_HANG_FIX=1` and 256 experts.
+DBO, microbatching, dynamic/elastic EPLB, LoRA and incompatible expert shapes
+are rejected before kernel installation.
+
+`W4A8_HANG_FIX=1` requires a DeepGEMM extension exposing
+`w4a8_mega_moe_hang_fix` and a symmetric buffer with the matching `begin/launch`
+staging protocol. Every rank begins and launches even when it has no tokens.
+`HY4_MEGA_FUSE_EPLB=1` optionally combines static R16 mapping and INT8 input
+staging for W4A8. Prefill chunk counts are agreed across EP ranks once per
+backbone forward; decode launches once without a CPU collective. Buffers are
+shared by the EP group and destroyed with it. Packed weights cannot be reloaded
+in the same process.
+
+With `VLLM_HCU_USE_CUSTOM_OPS=1`, D576 MLS is enabled by
+`VLLM_HCU_HYV4_D576_MLS=1` (default; set `0` to retain the Adapter kernel path).
+The owned HY4 attention constructor composes with the Adapter sparse backend
+on gfx938. It admits eager, pure long-context prefill with DCP1, TopK2048,
+64 padded heads, BF16 resident KV and exact host prefixes of at least 2048
+tokens for every real request. The standard VL PCP producer publishes exact
+prefixes and actual row occupancy through Core's metadata seam. Missing or
+incompatible metadata retains the existing attention path. Padding alone
+cannot make a cold request eligible. Native FlashMLA applies the sink once;
+the wrapper masks invalid TopK entries and folds the sink into the returned
+LSE, including empty rows.
+
+CPU contract tests are `tests/vllm033/test_hy4_megamoe.py` and
+`tests/vllm033/test_hy4_d576.py`. Run them with the existing HY4 static-model,
+static-runtime, static-scope, prefill-workspace and PCP-producer CPU tests.
+Use `HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ VLLM_TARGET_DEVICE=cpu`
+and empty `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
+with `PYTHONPATH=adapter_extension/src` and the paired Core/Adapter installed.
+On 2026-12-03, gfx938 with DeepGEMM `1c322d8` passed eager W4A8 PCP16/R16
+startup and two 4096-input/1-output requests (cold and prefix-cache hit).
+Logs confirmed hang-fix, fused R16 staging and native D576 MLS execution.
+The hang-fix workspace is capped at 2560 rows to preserve KV capacity with
+88000 context, a 65536-token scheduler budget and memory utilization 0.70;
+larger local batches retain the existing coordinated chunking path.
+This is functional smoke coverage. Numerical accuracy, throughput and channel
+FP8 GPU coverage remain open. Older DeepGEMM `3413a60` lacks the hang-fix entry.
 
 Standard `hy_v4_vl` checkpoints use the Plugin-owned VL wrapper on unchanged
 Core `c440c089`, retaining their original INT4/INT8 recipes. Native checkpoint DFly is selected separately with the
@@ -273,8 +345,10 @@ unverified. See [target loading and empty-row validation](../docs/validation/dsv
 ## PCP Channel-FP8 providers
 
 `das_hcu_v41_pcp` remains the sole owner of the V4.1 target model registration;
-`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. Select
-PCP with `VLLM_HCU_DSV41_PCP_ATTENTION=1` and `HCU_VLLM_PCP_IMPL=native`.
+`das_hcu_dsv41` independently owns Channel-FP8 quantization admission. With the
+companion Adapter, eager DeepSeek V4.1 Flash on the V2 runner selects native PCP
+by default for PCP4/EP4 and PCP8/EP8 with TP, DP, PP, and DCP all set to 1.
+`VLLM_HCU_DSV41_PCP_ATTENTION` and `HCU_VLLM_PCP_IMPL` remain explicit overrides.
 The enabled PCP owner also advertises the `dsv41-pcp-megamoe` capability from
 #399; requiring that capability does not enable PCP by itself.
 
@@ -463,6 +537,9 @@ the selected backend, config provenance and raw/shuffled layout. Component
 qualification is not full-model accuracy or performance acceptance.
 
 ## AITER INT8 backend
+
+MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton
+fallback boundaries: [validation record](../docs/validation/vllm033-minimax-m25-int8-tp8.md).
 
 Select `--moe-backend aiter`. On compatible gfx936 and gfx938 hosts the
 independent extension registers automatically; neither

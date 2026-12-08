@@ -4,8 +4,9 @@ Execute the production functions with controlled backend collaborators. GPU
 arithmetic and capture remain covered by the separate HCU kernel tests.
 """
 import ast
+from contextlib import nullcontext
 from collections import defaultdict
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from types import MethodType, ModuleType
 from types import SimpleNamespace as NS
@@ -40,7 +41,8 @@ def module(monkeypatch, name, **attributes):
 
 @pytest.mark.parametrize('dp_size', [1, 2, 4, 8, 16])
 @pytest.mark.parametrize('quant_kind', ['ct', 'fp8'])
-def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
+@pytest.mark.parametrize('blas_overridden', [False, True])
+def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind, blas_overridden):
     ct, fp8 = type('CT', (), {}), type('FP8', (), {})
     module(monkeypatch, 'hcu_vllm_das.environment',
            WO_A_TOKEN_MAJOR_SWITCH='layout', _flag=lambda *a, **k: True)
@@ -49,7 +51,7 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
            adapter_module=lambda _: NS(HcuDSV41ChannelFP8Config=fp8))
     qualify = Mock(return_value=True)
     code = functions('wo_a_layout.py', ['configured'],
-                     _BLAS_OVERRIDDEN=False, _cache_contract=lambda _: (True, False),
+                     _BLAS_OVERRIDDEN=blas_overridden, _cache_contract=lambda _: (True, False),
                      native=NS(_get_cached_wo_a_bf16=object()),
                      qualify_wo_a_layout=qualify)
     config = NS(quant_config=(ct if quant_kind == 'ct' else fp8)(),
@@ -68,6 +70,61 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind):
     config.parallel_config.tensor_parallel_size = 1
     config.quant_config = object()
     assert not code.configured(config, 'cuda:0')
+
+
+@pytest.mark.parametrize('qualified', [False, True])
+def test_custom_blas_requires_numeric_layout_preflight(qualified):
+    qualify = Mock(return_value=qualified)
+    cache = object()
+    code = functions('wo_a_layout.py', ['qualify_wo_a_layout'],
+                     _SOURCE_MATCHES=False, _BLAS_OVERRIDDEN=True,
+                     _cache_contract=lambda _: (True, False),
+                     native=NS(_get_cached_wo_a_bf16=cache), _qualify_layout=qualify)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(
+            gcnArchName='gfx938', multi_processor_count=64))
+        assert code.qualify_wo_a_layout('cuda:0') is qualified
+    qualify.assert_called_once_with(torch.device('cuda:0'), cache, False)
+
+
+@pytest.mark.parametrize('transposed', [False, True])
+@pytest.mark.parametrize('mismatch', [None, (3, 64), (96, 128)])
+def test_numeric_preflight_covers_unsampled_shapes(monkeypatch, transposed, mismatch):
+    # Keep arithmetic small while executing the real qualification loop. The
+    # collaborator differs only at a formerly untested row/head combination.
+    seen = defaultdict(int)
+    device = torch.device('cuda:0')
+
+    def random_values(shape, **kwargs):
+        if shape == (8192, 4096):
+            return torch.zeros((1, 1), dtype=torch.bfloat16)
+        rows, heads, _ = shape
+        return torch.zeros((rows, heads, 1), dtype=torch.bfloat16)
+
+    def expected(owner, value, positions):
+        return torch.zeros((value.shape[0], 1), dtype=torch.bfloat16)
+
+    def actual(cache, weight, value):
+        shape = value.shape[:2]
+        seen[shape] += 1
+        return torch.full((shape[0], 1), float(shape == mismatch), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch, 'randn', random_values)
+    monkeypatch.setattr(torch, 'Generator', lambda **kw: NS(manual_seed=lambda _: None))
+    monkeypatch.setattr(torch.cuda, 'device', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    qualified = set()
+    code = functions('wo_a_layout.py', ['_qualify_layout'],
+                     lru_cache=lru_cache, SimpleNamespace=NS,
+                     _qualified_devices=qualified, _O_PROJ=expected, _project=actual,
+                     _LOG=NS(warning=Mock(), info=Mock()))
+    assert code._qualify_layout(device, object(), transposed) is (mismatch is None)
+    assert (device in qualified) is (mismatch is None)
+    if mismatch is None:
+        assert set(seen) == {(rows, heads) for rows in range(1, 257) for heads in (64, 128)}
+        assert set(seen.values()) == {2 if transposed else 1}
+    else:
+        assert seen[mismatch] > 0
 
 
 @pytest.fixture

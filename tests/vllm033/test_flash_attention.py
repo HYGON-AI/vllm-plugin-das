@@ -894,6 +894,63 @@ def test_e5m2_paged_descale_adapter_handles_decode_and_prefill(monkeypatch, quer
 
 
 @pytest.mark.parametrize(
+    "query_len,pages_per_seq,capturing,layout,should_route",
+    (
+        (4, 129, True, "LBHNC", True),  # Two contexts exceed the total 16K workspace.
+        (4, 129, True, "LBNHC", True),
+        (4, 128, True, "LBHNC", False),
+        (4, 129, False, "LBHNC", False),
+        (1, 2048, True, "LBHNC", False),
+    ),
+)
+def test_e5m2_long_graph_uses_paged_kernel(
+    monkeypatch, query_len, pages_per_seq, capturing, layout, should_route,
+):
+    flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    calls = []
+    scales = ModuleType("hcu_vllm_das.attention.e5m2_scales")
+    scales.run_e5m2_attention = lambda vendor, kw: calls.append(("vendor", kw))
+    monkeypatch.setitem(sys.modules, scales.__name__, scales)
+    ops = ModuleType("vllm.v1.attention.ops.triton_unified_attention")
+    ops.unified_attention = lambda **kw: calls.append(("paged", kw))
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+    kv = ModuleType("vllm.v1.kv_cache_interface")
+    quant_mode = object()
+    kv.KVQuantMode = SimpleNamespace(FP8_PER_TENSOR=quant_mode)
+    monkeypatch.setitem(sys.modules, kv.__name__, kv)
+
+    impl = make_impl(flash, kv_cache_dtype="fp8_e5m2")
+    query = torch.empty((2 * query_len, 12, 64), dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    table = torch.zeros((2, pages_per_seq), dtype=torch.int32)
+    shape = (1, 1, 64, 64) if layout == "LBHNC" else (1, 64, 1, 64)
+    key, value = (torch.zeros(shape, dtype=torch.uint8) for _ in range(2))
+    k_descale, v_descale = torch.tensor(0.5), torch.tensor(0.25)
+    kwargs = dict(
+        q=query, k=key, v=value, out=output, block_table=table,
+        cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
+        seqused_k=torch.tensor([64, 64], dtype=torch.int32),
+        max_seqlen_q=query_len, max_seqlen_k=64, softmax_scale=0.125,
+        causal=True, alibi_slopes=None, window_size=(-1, -1), softcap=0.0,
+        q_descale=None, k_descale=k_descale, v_descale=v_descale,
+    )
+
+    result = impl._run_flash_attention(**kwargs)
+    path, used = calls[0]
+    assert path == ("paged" if should_route else "vendor")
+    if should_route:
+        assert result is output
+        assert used["k"].shape == used["v"].shape == (1, 64, 1, 64)
+        assert used["k"].dtype == used["v"].dtype == torch.float8_e5m2
+        assert used["k"].data_ptr() == key.data_ptr()
+        assert used["block_table"] is table
+        assert used["max_seqlen_q"] == query_len
+        assert used["k_descale"] is k_descale and used["v_descale"] is v_descale
+        assert used["kv_quant_mode"] is quant_mode
+
+
+@pytest.mark.parametrize(
     ("max_seqlen_q", "query_tokens", "batch_size", "has_block_table"),
     (
         (1, 1, 1, True),
@@ -947,3 +1004,87 @@ def test_varlen_boundary_rejects_active_fa4_options(monkeypatch, name):
 
     with pytest.raises(NotImplementedError, match=name):
         impl._run_flash_attention(q="q", k="k", v="v", **{name: object()})
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.uint8))
+def test_m3_mixed_attention_page_selection(monkeypatch, dtype):
+    """Exercise Core's actual selector against dense and sparse contracts."""
+    import __future__
+
+    flash = load_flash_attention(monkeypatch)
+    root = Path(os.environ["VLLM_TARGET_ROOT"])
+    source = root / "vllm/v1/worker/utils.py"
+    definitions = [node for node in ast.parse(source.read_text()).body
+                   if isinstance(node, ast.FunctionDef)
+                   and node.name in {"_block_size_is_supported", "select_common_block_size"}]
+    namespace = {"MultipleOf": type("MultipleOf", (), {})}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source),
+                 "exec", flags=__future__.annotations.compiler_flag), namespace)
+
+    class SparseBackend:
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, spec=None):
+            return [128]
+
+        @classmethod
+        def get_name(cls):
+            return "MINIMAX_M3_SPARSE"
+
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(
+            model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"]))))
+    spec = SimpleNamespace(dtype=dtype)
+    backend = flash.HcuFlashAttentionBackend
+    monkeypatch.setattr(backend, "get_name", classmethod(lambda cls: "FLASH_ATTN"), raising=False)
+    assert backend.get_supported_kernel_block_sizes() == [64]
+    if dtype == torch.bfloat16:
+        assert namespace["select_common_block_size"](
+            128, [backend, SparseBackend, SparseBackend], [spec, spec, spec]) == 128
+    else:
+        assert backend.get_supported_kernel_block_sizes(spec) == [64]
+        with pytest.raises(ValueError, match="No common block size"):
+            namespace["select_common_block_size"](
+                128, [backend, SparseBackend], [spec, spec])
+
+
+@pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
+@pytest.mark.parametrize("max_q", (1, 8, 32))
+def test_bf16_128_pages_use_bounded_gather(monkeypatch, layout, max_q):
+    flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    impl = make_impl(flash, kv_cache_dtype="bfloat16")
+    calls = []
+    vendor = lambda **kwargs: None
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    module = ModuleType("hcu_vllm_das.attention.e4m3_attention")
+    marker = object()
+    def gather(fn, kwargs):
+        calls.append((fn, kwargs))
+        return marker
+    module._prefill = gather
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    shape = (2, 1, 128, 128) if layout == "LBHNC" else (2, 128, 1, 128)
+    key = torch.zeros(shape, dtype=torch.bfloat16)
+    arguments = dict(q=torch.zeros((max_q, 8, 128), dtype=torch.bfloat16),
+                     k=key, v=key, block_table=torch.zeros((1, 1), dtype=torch.int32),
+                     max_seqlen_q=max_q, cu_seqlens_q=torch.tensor([0, max_q]))
+    assert impl._run_flash_attention(**arguments) is marker
+    assert calls[0][0] is vendor
+    assert calls[0][1]["k"] is key
+    assert calls[0][1]["layout"] == ("bhsd" if layout == "LBHNC" else "bshd")
+
+
+@pytest.mark.parametrize("model_type,architectures", [
+    ("qwen3", ["Qwen3ForCausalLM"]),
+    ("minimax_m3_vl", ["OtherModel"]),
+    ("other", ["MiniMaxM3SparseForConditionalGeneration"]),
+])
+def test_non_m3_bf16_retains_64_token_kernel(monkeypatch, model_type, architectures):
+    flash = load_flash_attention(monkeypatch)
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(
+            model_type=model_type, architectures=architectures))))
+    assert flash.HcuFlashAttentionBackend.get_supported_kernel_block_sizes(
+        SimpleNamespace(dtype=torch.bfloat16)) == [64]
+    monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: None)
+    assert flash.HcuFlashAttentionBackend.get_supported_kernel_block_sizes(
+        SimpleNamespace(dtype=torch.bfloat16)) == [64]

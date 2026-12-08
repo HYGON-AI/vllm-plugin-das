@@ -23,6 +23,8 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu": "hcu_vllm_das.extension:extension_spec",
         "das_hcu_flash": "hcu_vllm_das.flash_activation:extension_spec",
         "das_hcu_slimquant": "hcu_vllm_das.slimquant_activation:extension_spec",
+        "das_hcu_qwen4_qsa": "hcu_vllm_das.qwen4_qsa_activation:extension_spec",
+        "das_hcu_qwen4_moe": "hcu_vllm_das.qwen4_moe_activation:extension_spec",
         "das_hcu_aiter_int8": "hcu_vllm_das.int8_activation:extension_spec",
         "das_hcu_dsv41": "hcu_vllm_das.dsv41_activation:extension_spec",
         "das_hcu_ct_w4a8": "hcu_vllm_das.ct_w4a8_activation:extension_spec",
@@ -33,6 +35,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_hyv4_flash_config": "hcu_vllm_das.hyv4_flash_config_activation:extension_spec",
         "das_hcu_hyv4_flash_model": "hcu_vllm_das.hyv4_flash_model_activation:extension_spec",
         "das_hcu_hyv4_flash_hisparse": "hcu_vllm_das.models.hy_v4_flash.hisparse_config_compat:extension_spec",
+        "das_hcu_glm53_fp8": "hcu_vllm_das.glm53_fp8_activation:extension_spec",
         "das_hcu_hy4_frontend": "hcu_vllm_das.hy4_frontend:extension_spec",
         "das_hcu_hy4_ct_w4a8": "hcu_vllm_das.hy4_quant_activation:extension_spec",
         "das_hcu_hy4_dfly": "hcu_vllm_das.hy4_dfly_activation:extension_spec",
@@ -134,6 +137,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         names = set(archive.namelist())
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
+        assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names
         installed = tmp_path / "installed"
