@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from math import lcm
+from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _get_layer_block_stride
@@ -20,7 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .dsa_cache_layout import _owner, _specs
-from .dsa_cache_layer_split import split_config
+from .dsa_cache_layer_split import split_config, transport_payload_offset
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
@@ -163,35 +164,77 @@ def _pool_minimums(config, groups):
     return tuple(minimums)
 
 
-def unit_cost(config, groups):
+class _PoolLayout(NamedTuple):
+    counts: tuple[int, ...]
+    wire_offset: int
+    wire_bytes: int
+    total_bytes: int
+
+
+@dataclass(frozen=True)
+class _PoolSizing:
+    costs: tuple[int, ...]
+    demands: tuple[int, ...]
+    minimums: tuple[int, ...]
+
+    @property
+    def units(self):
+        return sum(self.demands)
+
+    def counts(self, bundles):
+        return tuple(max(bundles * demand, floor) + 1
+                     for demand, floor in zip(self.demands, self.minimums))
+
+    def layout(self, bundles):
+        counts = self.counts(bundles)
+        wire_offset = sum(n * cost for n, cost in zip(counts, self.costs))
+        # Keep the normal transfer chunk even for a small admission budget.
+        # Floor and null pages have physical IDs and also need header slots.
+        payload_start = transport_payload_offset(wire_offset, max(counts))
+        wire_bytes = max(WIRE_BYTES_PER_UNIT * bundles * self.units,
+                         payload_start - wire_offset + WIRE_BYTES_PER_UNIT)
+        total = cdiv(wire_offset + wire_bytes, BACKING_ALIGNMENT) * BACKING_ALIGNMENT
+        return _PoolLayout(counts, wire_offset, wire_bytes, total)
+
+    def blocks_for_budget(self, budget):
+        # Without floors, null pages and alignment this is a lower bound on
+        # the price of each additional maximum-length request.
+        slope = sum(c * d for c, d in zip(self.costs, self.demands))
+        slope += WIRE_BYTES_PER_UNIT * self.units
+        low, high = 0, budget // slope
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.layout(mid).total_bytes <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        return low * self.units
+
+
+def _sizing(config, groups):
     _, _, costs, demands = pool_geometry(config, groups)
-    minimums = _pool_minimums(config, groups)
-    # Charge each bundle for the minimums and null pages. They are only
-    # reserved once, keeping the estimate conservative and replan-idempotent.
-    bundle_bytes = sum(c * (max(d, floor) + 1)
-                       for c, d, floor in zip(costs, demands, minimums))
-    bundle_bytes += BACKING_ALIGNMENT - 1
-    units = sum(demands)
-    return (bundle_bytes + units - 1) // units + WIRE_BYTES_PER_UNIT
+    return _PoolSizing(costs, demands, _pool_minimums(config, groups))
+
+
+def unit_cost(config, groups):
+    # Scalar quotation for callers of Core's bytes-per-block interface.
+    # The initial byte-budget plan uses the actual nonlinear layout below.
+    sizing = _sizing(config, groups)
+    return cdiv(sizing.layout(1).total_bytes, sizing.units)
 
 
 def materialize(config, groups, num_blocks, rank):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
-    units = sum(demands)
-    bundles = num_blocks // units
+    sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups))
+    bundles = num_blocks // sizing.units
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
-    num_blocks = bundles * units
-    minimums = _pool_minimums(config, groups)
-    counts = tuple(max(bundles * d, floor) + 1 for d, floor in zip(demands, minimums))
+    num_blocks = bundles * sizing.units
+    counts, wire_offset, wire_bytes, total = sizing.layout(bundles)
     starts, cursor = [], 0
     for count, cost in zip(counts, costs):
         starts.append(cursor)
         cursor += count * cost
-    wire_offset = cursor
-    wire_bytes = WIRE_BYTES_PER_UNIT * num_blocks
-    total = (cursor + wire_bytes + BACKING_ALIGNMENT - 1) // BACKING_ALIGNMENT * BACKING_ALIGNMENT
-    assert total <= num_blocks * unit_cost(config, groups)
     tensors, layer_pool = [], {}
     layout = config.cache_config.get_resolved_kv_cache_layout()
     for pool, group in enumerate(groups):

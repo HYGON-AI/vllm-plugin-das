@@ -62,16 +62,15 @@ def _segment_allocator_library():
 
 def _kv_budget_with_runtime_margin(worker, available_bytes):
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    from ..dsa_cache_pools import IndependentDSACacheBuilder, pool_geometry, unit_cost
+    from ..dsa_cache_pools import IndependentDSACacheBuilder, _sizing
 
     config = worker.vllm_config
     builder = get_kv_cache_config_builder(config)
     if not isinstance(builder, IndependentDSACacheBuilder):
         return available_bytes
     groups = builder.get_kv_cache_groups(config, worker.get_kv_cache_spec())
-    _, _, _, demands = pool_geometry(config, groups)
-    # Leave Core's null block and one complete maximum-length request.
-    minimum_bytes = (sum(demands) + 1) * unit_cost(config, groups)
+    # The backing for one request already includes every physical null page.
+    minimum_bytes = _sizing(config, groups).layout(1).total_bytes
     return min(available_bytes, max(minimum_bytes,
                                    available_bytes - _RUNTIME_PROFILE_MARGIN_BYTES))
 

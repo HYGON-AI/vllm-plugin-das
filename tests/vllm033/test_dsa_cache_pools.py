@@ -636,3 +636,148 @@ def test_pd_different_groups_native_byte_transfer():
         raw = torch.empty(0, dtype=torch.uint8).set_(storage, 0, (storage.nbytes(),), (1,))
         assert torch.all(raw[~touched] == 173)
     asyncio.run(run())
+
+
+def _bounded_pool_case(length, draft):
+    from test_dspark_pcp import dspark_config
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+
+    cfg = dspark_config()
+    cfg.additional_config = {'hcu_layer_split': {'enabled': True}}
+    cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    cfg.model_config.max_model_len = length
+    cfg.max_in_flight_tokens = cfg.scheduler_config.max_num_batched_tokens
+    cfg.scheduler_config.max_num_seqs = 256
+    cfg.num_lookahead_tokens = 5 if draft else 0
+    if not draft:
+        cfg.speculative_config = None
+        cfg.num_prefill_lookahead_tokens = 0
+    groups = pools.merge_swa_groups(real_groups())
+    if draft:
+        swa = next(s for g in groups for name, s in placement._specs(g)
+                   if name.endswith('.swa_cache'))
+        specs = {f'model.layers.{i}.attn.swa_cache': replace(
+            swa, is_draft=True, extra_retained_tokens=5) for i in range(40, 43)}
+        groups.append(KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs.from_specs(specs),
+                                      is_eagle_group=True))
+    return cfg, groups
+
+
+def _budget_plans(cfg, groups, budgets):
+    from vllm.v1.core import kv_cache_planning as planning
+    specs = {n: s for group in groups for n, s in placement._specs(group)}
+    placement.builder_for_config(cfg)
+    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+               return_value=pools.IndependentDSACacheBuilder()):
+        return planning.get_kv_cache_configs(
+            vllm_config=cfg, kv_cache_specs=[specs] * len(budgets),
+            available_memory=budgets, global_kv_cache_groups=groups,
+        )
+
+
+@pytest.mark.parametrize('draft', [False, True])
+def test_largest_affordable_pool_layout_and_cross_rank_replan(draft):
+    cfg, groups = _bounded_pool_case(16384, draft)
+    budget = 8 * 1024**3
+    one, = _budget_plans(cfg, groups, [budget])
+    units = sum(one.pool_demands)
+    assert one.kv_cache_tensors[0].size <= budget
+    larger = pools.materialize(cfg, groups, one.num_blocks + units, 0)
+    assert larger.kv_cache_tensors[0].size > budget
+
+    # Boundary within one byte of the next bundle, in both worker orders.
+    boundary = larger.kv_cache_tensors[0].size
+    for budgets in ([boundary - 1, boundary], [boundary, boundary - 1]):
+        for plan in _budget_plans(cfg, groups, budgets):
+            assert plan.num_blocks == one.num_blocks
+            assert plan.pool_blocks == one.pool_blocks
+            assert plan.wire_bytes == one.wire_bytes
+    exact, = _budget_plans(cfg, groups, [boundary])
+    assert exact.num_blocks == one.num_blocks + units
+
+
+def test_engine_uses_exact_plan_through_platform_builder(monkeypatch):
+    from vllm.platforms import current_platform
+    from vllm.v1.engine import core as engine
+
+    cfg, fixture = _bounded_pool_case(16384, True)
+    cfg.speculative_config.use_eagle_block_drop = lambda: False  # DSpark retains the block.
+    specs = {name: spec for group in fixture for name, spec in placement._specs(group)}
+    monkeypatch.setattr(current_platform, 'get_kv_cache_config_builder_cls', placement.builder_for_config)
+    groups = engine.get_global_kv_cache_groups(cfg, [specs] * 2)
+    budget = 8 * 1024**3
+    a, b = engine.get_kv_cache_configs(cfg, [specs] * 2, [budget * 2, budget], groups)
+    assert a.pool_blocks == b.pool_blocks
+    assert a.kv_cache_tensors[0].size <= budget
+    bigger = pools.materialize(cfg, groups, b.num_blocks + sum(b.pool_demands), 0)
+    assert bigger.kv_cache_tensors[0].size > budget
+
+
+def test_exact_minimum_budget_and_logical_block_override():
+    cfg, groups = _bounded_pool_case(16384, True)
+    cfg.device_config = NS(device_type='cpu')
+    units = sum(pools.pool_geometry(cfg, groups)[3])
+    minimum = pools.materialize(cfg, groups, units, 0).kv_cache_tensors[0].size
+    plan, = _budget_plans(cfg, groups, [minimum])
+    assert plan.num_blocks == units
+    with pytest.raises(ValueError, match='To serve at least one request'):
+        _budget_plans(cfg, groups, [minimum - 1])
+
+    cfg.cache_config.num_gpu_blocks_override = 2 * units - 1
+    plan, = _budget_plans(cfg, groups, [1])
+    assert plan.num_blocks == units
+    cfg.cache_config.num_gpu_blocks_override = units - 1
+    with pytest.raises(ValueError, match='logical blocks'):
+        _budget_plans(cfg, groups, [minimum])
+
+
+def test_budget_auto_fit_uses_physical_bytes():
+    cfg, groups = _bounded_pool_case(16384, True)
+    cfg.model_config.max_model_len = 8192
+    units = sum(pools.pool_geometry(cfg, groups)[3])
+    budget = pools.materialize(cfg, groups, units, 0).kv_cache_tensors[0].size
+    cfg.model_config.max_model_len = 16384
+    cfg.model_config.original_max_model_len = -1
+    plan, = _budget_plans(cfg, groups, [budget])
+    assert 8192 <= cfg.model_config.max_model_len < 16384
+    assert plan.kv_cache_tensors[0].size == budget
+    cfg.model_config.max_model_len += 1
+    units = sum(pools.pool_geometry(cfg, groups)[3])
+    assert pools.materialize(cfg, groups, units, 0).kv_cache_tensors[0].size > budget
+
+
+def test_small_budget_swa_broadcast_prefill_then_decode(monkeypatch):
+    from test_swa_cache_layer_split import swa_meta
+    from hcu_vllm_das.v41_pcp_layer_split import LayerSplitAttentionMixin
+
+    cfg, groups = _bounded_pool_case(256, True)
+    units = sum(pools.pool_geometry(cfg, groups)[3])
+    plan = pools.materialize(cfg, groups, units, rank=0)
+    name = next(n for g in groups if not g.is_eagle_group for n in g.layer_names
+                if n.endswith('.swa_cache'))
+    rank = (runtime.swa_cache_owner_rank(name, 8) + 1) % 8
+    local = pools.localize(cfg, plan, rank)
+    with patch.object(utils.current_platform, 'is_rocm', return_value=False):
+        cache = utils.allocate_kv_cache(local, torch.device('cpu'), KVCacheLayout.BLHNC)[name]
+    cache.zero_()
+    last = cache.shape[0] - 1
+    assert last > units
+    layer = NS(swa_cache_layer=NS(prefix=name, kv_cache=cache))
+    context = NS(attn_metadata={name: swa_meta([1], end=32, gather=32)})
+    peer = NS(rank_in_group=rank, device_group=None, broadcast=lambda wire, src: wire.fill_(17))
+    monkeypatch.setattr(runtime, '_state', (8, (2, 8, 14, 20), rank))
+    monkeypatch.setattr(runtime, '_source_block_sizes', {name: 32})
+    monkeypatch.setattr(runtime, 'get_forward_context', lambda: context)
+    monkeypatch.setattr(runtime, 'get_pcp_group', lambda: peer)
+    monkeypatch.setattr(runtime.dist, 'all_reduce', lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    LayerSplitAttentionMixin._broadcast_swa_cache(layer)
+    assert torch.all(cache[1] == 17) and torch.all(cache[last] == 0)
+    decode = swa_meta(decode=True)
+    decode.decode_swa_indices = torch.tensor([[last * 32]])
+    decode.decode_swa_lens = torch.tensor([1])
+    context.attn_metadata = {name: decode}
+    peer.broadcast = lambda wire, src: wire.fill_(29)
+    LayerSplitAttentionMixin._broadcast_swa_cache(layer)
+    assert torch.all(cache[last] == 29) and torch.all(cache[1] == 17)
+    assert not cache[0].count_nonzero()

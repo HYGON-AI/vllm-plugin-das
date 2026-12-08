@@ -143,7 +143,9 @@ def builder_for_config(config):
                 validate_config(config)
                 return 'hcu_vllm_das.dsa_cache_pools.DSparkConsumerCacheBuilder'
         return None
+    from .dsa_cache_planning import install_budget_planner
     from .dsa_cache_pools import select_scheduler
+    install_budget_planner()
     select_scheduler(config)
     return 'hcu_vllm_das.dsa_cache_pools.IndependentDSACacheBuilder'
 
