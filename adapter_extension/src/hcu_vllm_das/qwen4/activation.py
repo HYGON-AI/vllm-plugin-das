@@ -49,9 +49,9 @@ def activate(context):
     }.items():
         os.environ.setdefault(name, value)
     if Version(context.vllm_version).release[:2] == (0, 33):
-        # The stock 0.33 fused MTP norm faulted in the C16 decode-graph sweep.
-        # Select vLLM's supported unfused recurrent path for this container.
-        os.environ.setdefault("VLLM_GDN_DECODE_KERNEL", "triton")
+        # Keep the established single-request fused decode path. The plugin
+        # attention wrapper owns its graph boundary and output-buffer ABI.
+        os.environ.setdefault("VLLM_GDN_DECODE_KERNEL", "cuda")
     from .compile_policy import register_compile_policy
     register_compile_policy()
     with _lock:

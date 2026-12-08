@@ -86,7 +86,7 @@ def enable_qwen4_quant_ba(module):
                     return self._hcu_original_quant_ba_forward_cuda(hidden_states)
                 return self._hcu_original_quant_ba_forward_cuda(hidden_states,qkvz_input)
             mixed_qkvz,ba=torch.ops.vllm.hcu_qwen4_quant_ba_projection(hidden_states,self._hcu_quant_ba_key)
-            core=torch.empty((hidden_states.size(0),self.num_v_heads//self.tp_size,self.head_v_dim),dtype=hidden_states.dtype,device=hidden_states.device)
+            core=torch.zeros((hidden_states.size(0),self.num_v_heads//self.tp_size,self.head_v_dim),dtype=hidden_states.dtype,device=hidden_states.device)
             torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed_qkvz,ba,core,layer_name=_encode_layer_name(self.prefix))
             return self.out_proj(core.flatten(-2))[0]
         layer.forward_cuda=MethodType(fused_forward,layer);count+=1

@@ -4,9 +4,11 @@ import os
 from types import MethodType
 import torch
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
 _layers={}
 _stats={}
+_compile_boundaries=[]
 
 
 def eligible(x,layer,metadata):
@@ -27,7 +29,7 @@ def eligible(x,layer,metadata):
             and layer._can_use_fused_gdn_mtp_decode(metadata))
 
 
-def fused_projection_core(x,layer,metadata,w,ws):
+def fused_projection_core(x,layer,metadata,w,ws,core_out):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
     from .low_latency_quant_ba_candidate import project as quant_ba
     from .low_latency_qkv_conv_candidate import project as qkv_conv
@@ -39,14 +41,14 @@ def fused_projection_core(x,layer,metadata,w,ws):
     mixed=qkv_conv(q,w,scale,ws,conv,layer.conv1d.weight.view(8192,4),
                    metadata.spec_state_indices_tensor[:,0],metadata.num_accepted_tokens)
     b,a=layer.split_ba(ba)
-    core=x.new_empty((m,32,128))
     layer._forward_core_decode_spec_post_conv_fused_norm(
         mixed_qkv=mixed[:,:8192],b=b,a=a,output_gate=mixed[:,8192:].view(m,32,128),
-        core_attn_out=core,attn_metadata=metadata)
-    return core
+        core_attn_out=core_out,attn_metadata=metadata)
+    return
 
 
-def projection_core(x:torch.Tensor,key:str)->torch.Tensor:
+@eager_break_during_capture
+def projection_core(x:torch.Tensor,core_out:torch.Tensor,key:str)->None:
     from vllm.forward_context import get_forward_context
     from . import low_latency_quant_ba as ba_module
     layer=_layers[key];stats=_stats[key]
@@ -70,32 +72,56 @@ def projection_core(x:torch.Tensor,key:str)->torch.Tensor:
                         and layer.dt_bias.dtype in (torch.bfloat16,torch.float32)):
                     from .low_latency_gdn_prepared_gates_candidate import fused_projection_core as prepared_core
                     stats['prepared_gates_eager_or_capture_calls']+=1
-                    return prepared_core(x,layer,metadata,w,ws)
-                return fused_projection_core(x,layer,metadata,w,ws)
+                    core_out.copy_(prepared_core(x,layer,metadata,w,ws))
+                    return
+                fused_projection_core(x,layer,metadata,w,ws,core_out)
+                return
     stats['fallback_eager_or_capture_calls']+=1
     mixed,ba=ba_module.projection(x,layer._hcu_quant_ba_key)
-    core=x.new_empty((x.shape[0],32,128))
     from vllm.utils.torch_utils import _encode_layer_name
-    torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed,ba,core,layer_name=_encode_layer_name(layer.prefix))
-    return core
+    torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed,ba,core_out,layer_name=_encode_layer_name(layer.prefix))
+    return
 
 
-def _fake(x,key):return x.new_empty((x.shape[0],32,128))
+def _fake(x,core_out,key):return None
 
 
-direct_register_custom_op('hcu_qwen4_qkv_conv_core',projection_core,fake_impl=_fake)
+direct_register_custom_op('hcu_qwen4_qkv_conv_core_out',projection_core,
+                          mutates_args=['core_out'],fake_impl=_fake)
 
 
 def audit():
-    return dict(enabled=os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')=='1',
+    return dict(compile_boundaries=list(_compile_boundaries),
+                multi_request_fused_enabled=os.getenv('HCU_QWEN4_GDN_FUSED_MULTI_REQUEST','0')=='1',
+                enabled=os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')=='1',
                 prepared_gates_enabled=os.getenv('HCU_QWEN4_GDN_PREPARED_GATES','0')=='1',
                 m4_enabled=os.getenv('HCU_QWEN4_QKV_CONV_M4','0')=='1',
                 scope='Eager and graph capture call counts; replay does not execute Python',
                 layers=[dict(key=k,**v) for k,v in _stats.items()])
 
 
+def _register_compile_boundary():
+    # This opaque op calls attention and reads ForwardContext metadata. Keep it
+    # outside ordinary piecewise CUDA graphs, just like native GDN attention.
+    from vllm.config import get_current_vllm_config_or_none
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return  # Standalone numerical fixtures have no serving configuration.
+    compilation = config.compilation_config
+    if compilation.splitting_ops is None:
+        if not config.model_config.enforce_eager:
+            raise RuntimeError("QKV convolution fusion requires initialized attention splitting ops")
+        return
+    name = "vllm::hcu_qwen4_qkv_conv_core_out"
+    if name not in compilation.splitting_ops:
+        compilation.splitting_ops = [*compilation.splitting_ops, name]
+    _compile_boundaries.append({"splitting_ops": list(compilation.splitting_ops),
+                                "cudagraph_mode": str(compilation.cudagraph_mode)})
+
+
 def enable(module):
     if os.getenv('HCU_QWEN4_QKV_CONV_FUSION','1')!='1':return
+    _register_compile_boundary()
     from .low_latency_quant_ba import _layers as ba_layers
     count=0
     module_ids={id(m) for m in module.modules()}
@@ -106,13 +132,28 @@ def enable(module):
                 and layer.conv1d.weight.shape==(8192,1,4)):
             continue
         _layers[key]=layer;_stats[key]=dict(name=layer.prefix,selected_eager_or_capture_calls=0,fallback_eager_or_capture_calls=0,prepared_gates_eager_or_capture_calls=0,gate_parameter_contract=dict(a_log_shape=list(layer.A_log.shape),a_log_dtype=str(layer.A_log.dtype),dt_bias_shape=list(layer.dt_bias.shape),dt_bias_dtype=str(layer.dt_bias.dtype)))
+        # Keep fused recurrence/norm on the established single-request path.
+        # With stock 0.33, the concurrent smoke differs numerically from the
+        # native unfused baseline. Use its existing fallback for larger batches.
+        if os.getenv('HCU_QWEN4_GDN_FUSED_MULTI_REQUEST','0')!='1':
+            layer._hcu_original_can_use_fused_gdn_mtp_decode=layer._can_use_fused_gdn_mtp_decode
+            def single_request_fused_decode(self,metadata):
+                return (metadata.num_spec_decodes==1
+                        and self._hcu_original_can_use_fused_gdn_mtp_decode(metadata))
+            layer._can_use_fused_gdn_mtp_decode=MethodType(single_request_fused_decode,layer)
         layer._hcu_original_qkv_conv_forward_cuda=layer.forward_cuda
         layer._hcu_qkv_conv_key=key
         def forward(self,hidden_states,qkvz_input=None):
             if not (self.enable_fused_gdn_spec_decode and hidden_states.dtype==torch.bfloat16
                     and self.norm.weight.dtype in (torch.bfloat16,torch.float32) and qkvz_input is None):
                 return self._hcu_original_qkv_conv_forward_cuda(hidden_states,qkvz_input)
-            core=torch.ops.vllm.hcu_qwen4_qkv_conv_core(hidden_states,self._hcu_qkv_conv_key)
+            # Allocate the output in the compiled partition, as native GDN
+            # does. The opaque attention boundary only mutates this buffer.
+            # A new allocation returned from the boundary would leave the
+            # following piecewise graph dependent on an unstable address.
+            core=hidden_states.new_zeros((hidden_states.shape[0],32,128))
+            torch.ops.vllm.hcu_qwen4_qkv_conv_core_out(
+                hidden_states,core,self._hcu_qkv_conv_key)
             return self.out_proj(core.flatten(-2))[0]
         layer.forward_cuda=MethodType(forward,layer);count+=1
     from vllm.logger import init_logger

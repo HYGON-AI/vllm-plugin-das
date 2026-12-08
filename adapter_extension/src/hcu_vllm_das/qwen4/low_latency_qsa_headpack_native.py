@@ -9,7 +9,7 @@ _live = {}
 _original = None
 
 def audit():
-    return dict(enabled=os.getenv('HCU_QWEN4_QSA_HEADPACK_NATIVE', '0') == '1',
+    return dict(enabled=os.getenv('HCU_QWEN4_QSA_HEADPACK_NATIVE', '1') == '1',
                 native_mode='installed-vllm', native_library=None,
                 counts_scope='Python eager/capture calls; graph replay does not increment counters',
                 **{k:v for k,v in _stats.items() if k != 'profiles'}, profiles=list(_stats['profiles'].values()))
@@ -63,7 +63,7 @@ def validate_live():
 
 def enable():
     global _original
-    if os.getenv('HCU_QWEN4_QSA_HEADPACK_NATIVE','0') != '1':return
+    if os.getenv('HCU_QWEN4_QSA_HEADPACK_NATIVE','1') != '1':return
     from vllm import envs
     if envs.VLLM_BATCH_INVARIANT or torch.cuda.get_device_properties(0).gcnArchName.split(':',1)[0]!='gfx938':return
     from vllm.models.qwen4_exp.amd.ops import qsa

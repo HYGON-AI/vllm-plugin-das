@@ -1,29 +1,35 @@
 # Qwen4 插件默认配置与原生依赖
 
-Qwen4 插件沿用已保留的低延迟配置；启动脚本不再逐项导出 `HCU_QWEN4_*`。默认值由 Qwen4 扩展提供，每个开关仍允许显式环境变量覆盖；全局运行默认值在启用该扩展时应用。
+Qwen4 扩展在插件内提供运行默认值，启动脚本无需逐项导出 `HCU_QWEN4_*`。显式环境变量仍优先，影响模型绑定的开关进入 vLLM 普通/AOT 编译缓存标识。
 
-- 开启：W8A8 小行数投影、共享专家激活量化、HC 投影融合、路由/双量化融合、QKV 卷积融合、精确贪心拒绝采样。
-- QSA 默认降级：关闭 fused prepare、QK norm/RoPE/gate 融合、预解码缓存、head-pack、launch 合并、稀疏注意力定制 profile，以及 0.33 QSA 草稿元数据原地更新。保留 FP8 兼容层，使用独立投影、压缩、归一化、RoPE 与缓存写入；元数据使用原生 builder。关闭项使用代码默认值，不增加启动环境变量。
-- 输出头：目标头仍使用原 BF16 完整词表；草稿头使用私有 INT8 权重；认证贪心头只进入已限定的无额外 logits 处理场景，并对首 32 次真实调用核对区间、候选值和 argmax。
-- 保持关闭：周期投机、词表裁剪、INT4 草稿头、额外共享专家 stream、未保留的试验融合项。默认值为关闭的开关无需写入启动脚本。
-- Qwen4 激活入口提供运行默认值：V2 runner、MoE 无额外 padding、共享专家不另开 stream、`HIP_GRAPH_ACCUMULATE_DISPATCH=0`；显式设置仍优先。
-- vLLM 0.33 默认选择原装 `VLLM_GDN_DECODE_KERNEL=triton` 回退路径，关闭其融合 MTP recurrence/norm 路径；依赖这个融合路径的插件 QKV 卷积融合自动回退。显式环境设置仍优先，GDN 内核选择也进入插件编译缓存标识。
-- QSA head-pack 默认关闭；可选 top-k 路径仅调用当前容器已安装的 vLLM 算子，不再加载 `QWEN4_TOPK_NATIVE_LIB` 指向的外部编译库。
-- 认证与可选成对诊断的目录使用 vLLM 自身的默认缓存配置；未设置 `VLLM_CACHE_ROOT` 也可运行。
-- GDN 与 MoE 融合算子的模型注册键使用稳定层名称，避免将 Python 对象 ID 序列化到 AOT 图后导致重启失败。Qwen4 配置通过 vLLM 官方环境编译因子注册表进入普通/AOT 缓存标识，旧的对象 ID 图不会复用。
+- 保留 W8A8 小行数投影、共享专家量化、HC 投影、路由/双量化、QKV 卷积融合，以及精确贪心拒绝采样。
+- QSA 默认恢复 fused prepare、定制 profile、预解码缓存、原装 head-pack、combo launch 合并，以及 0.33 草稿元数据原地更新。QK norm/RoPE/gate 开关也默认开启，但保留原平台和形状资格检查；不会强制调用不支持 HCU 的 CUDA 路径。
+- vLLM 0.33 默认选择原装 `VLLM_GDN_DECODE_KERNEL=cuda`。符合插件 QKV/卷积融合条件的 GDN 层只在单个推测请求时使用融合 recurrence/norm，多请求使用原生非融合回退；`HCU_QWEN4_GDN_FUSED_MULTI_REQUEST=1` 可显式恢复多请求融合。此限制来自批量 smoke 对照，不代表已证明原生内核的普遍精度缺陷。
+- 使用原模型内 learned MTP，当前验证配置为 2 个草稿 token。目标头保留 BF16 完整词表，草稿头使用私有 INT8 权重。认证贪心头限于已支持的 logits 处理条件，并核对首 32 次真实调用的区间、候选值与 argmax。
+- 周期投机、词表裁剪、INT4 草稿头、额外共享专家 stream 和未保留试验项保持关闭。运行默认值还包括 V2 runner、MoE 无额外 padding、`HIP_GRAPH_ACCUMULATE_DISPATCH=0`。
 
-QSA 的上述可选路径可通过对应 `HCU_QWEN4_QSA_*` 和 `HCU_QWEN4_033_QSA_METADATA_UPDATE` 显式启用；融合准备曾在混合 Prefill/Decode 的 MTP 层触发 VMFault，因此默认采用独立路径。降级是稳定性措施，尚不将故障归因于某个未经隔离证明的边界检查或生命周期问题。编译策略版本同步更新，避免旧图沿用旧的可选路径。
+## Attention 图边界与输出生命周期
 
-0.33 MTP 的拒绝填充：原生 AR prefill 维持目标批次的完整行数，但只写入有效行的输入和位置。插件仅在 Qwen4ExpMTP 的 propose 入口预先从目标批次复制完整输入与位置，随后仍由原生准备函数覆盖有效行的移位输入、bonus token 与采样索引。这样拒绝位置保持合法的填充值，QSA 更新完整元数据形状时不会读到上一轮打包位置或未初始化内容。该兼容处理不修改目标模型或验收采样。原生 GPU 准备内核验证覆盖零拒绝、部分拒绝、347 行混合批次及 128 请求：所有有效行和元数据逐位相同，仅补齐拒绝尾部；完整服务验证另行记录。
+QKV/卷积包装会读取当前 attention 元数据，因此作为 attention splitting op 注册，并沿用 vLLM 的 `eager_break_during_capture` 机制。输出在编译调用方分配并初始化为零，自定义 attention op 只原地写入输出、返回 None，显式声明 `mutates_args`；不从图边界内部返回新分配的输出缓冲区。Quant/BA 路径同样保留原生的零填充输出约定。
 
-纯文本 QSA 的位置历史缓存也降级：使用目标模型配置判断服务是否为纯文本（包括 `language_model_only`），此时三个 RoPE 坐标均等于逻辑 token 位置，压缩组位置直接由逻辑位置计算，不再在原始 K 环缓存尾部保存/读取冗余 int64 坐标。原始 K 和压缩 K 缓存仍按原规则更新，多模态服务继续保留真实坐标历史。原生压缩内核五组对比覆盖分块 prefill、组边界、347 行混合批次与 128 请求，压缩键和位置逐位相同。此前仅关闭融合、或仅补齐拒绝填充都仍复现故障，不能单独视为 VMFault 修复；最终结论以本配置的完整服务验证为准。
+GDN 和 MoE 模型注册键使用稳定层名称，避免把进程内对象 ID 固化到 AOT 图。包装算子的 ABI 变更也更新编译策略版本，防止复用旧图。
 
-上述 QSA 降级后的无额外同步测试已通过 C1/C2/C4/C8，但 C16 首个未完成内核变为容器原装 `_gdn_mtp_gated_rmsnorm_kernel`，日志报告的非法地址越过门控输入所属分配区。该内核按 `cu_seqlens` 推导行号，尚未隔离证明错误行范围的来源。插件使用官方 GDN triton 回退配置规避此融合路径，不修改其依赖源码，也不将这个选择宣称为完整根因证明；完整并发、精度和重启结果另外保留。
+## 保留的 0.33 兼容处理
 
-只以源码接入本插件及其自身 entry-point 元数据。vLLM、Torch、Triton、AITER、hcu-adapter 和原生动态库保留容器原版；不安装、替换或手工重编译这些依赖。正常的 Triton/torch.compile JIT 属于运行过程，生成缓存不等于替换依赖包。
+原生 MTP AR prefill 只覆盖有效行，拒绝尾部可能保留旧输入和位置。插件仅在 Qwen4ExpMTP propose 入口从目标批次预填完整输入和位置，随后仍由原生准备函数覆盖有效移位输入、bonus token 与采样索引；目标验证和验收采样不变。
 
-启动与测试工具位于插件仓库外。标准短测为 `vllm bench serve`，random 输入 8192、固定输出 1024、并发和请求数同为 1/2/4/8/16/32/64/128，temperature=0、ignore_eos、seed=42。须同时核对全部请求成功及每条完整输出；断流后客户端显示的部分成功不能通过验收。
+纯文本 QSA 使用逻辑 token 位置计算压缩组位置，不保存冗余的原始 K RoPE 坐标历史。原始 K 与压缩 K 按原规则更新，多模态继续保留真实坐标历史。这两项兼容处理各有原生 GPU 内核对照证据，不能单独宣称为 VMFault 的完整根因修复。
 
-为尽快回归最新故障档，本轮实际顺序为 C16、C1、C2、C4、C8、C32、C64、C128；每档只测一次，档间仍间隔 2 秒并清理前缀缓存。汇总按并发排序，原始命令、日志和 `benchmark-order.json` 保留真实执行顺序。
+## 依赖与缓存容量
 
-Decode TPS 按每请求 `(输出 token 数 - 1) / (请求延迟 - TTFT)` 统计；`1000 / mean TPOT(ms)` 单独列示。原生 `Output token throughput` 包含 Prefill、排队和排空，保留为另一项指标。低并发短测样本很少，不能作为稳定性统计。
+仅以源码接入插件及其自身 entry-point 元数据。vLLM、Torch、Triton、AITER、hcu-adapter 和依赖动态库均保留容器原版；不安装、替换或手工重编译依赖。QSA head-pack 只调用已安装的 vLLM 算子，不加载旧的外部 top-k 库。正常 Triton/torch.compile JIT 生成缓存属于运行过程。
+
+QSA 预解码缓存将每个单元由 512 字节扩展到 1536 字节，额外表示计入调度器缓存规格。它用显存容量换取解码速度；相同 KV 字节预算下可容纳的 token 数会下降，大并发可能出现抢占。验证启动采用显存比例 0.9，不额外固定 KV 容量。
+
+## 验证口径
+
+启动脚本、压测和精度工具在插件仓库外。短测使用原生 `vllm bench serve`：random 输入 8192、固定输出 1024、range 0、temperature 0、ignore_eos、seed 42；C1/2/4/8/16/32/64 每档请求数等于并发数。核对每条完整输出和全部请求成功，同时检查 VMFault、服务健康及抢占。当前 C128 按用户要求暂缓。
+
+精度使用同一组固定 10 题 HumanEval smoke；失败结果必须保留，不能以单并发通过掩盖批量失败。单请求短测不能证明稳定性，持续 BS1 另跑三轮、每轮 10 条请求。
+
+`1000 / mean TPOT(ms)` 是此处单独列示的纯 Decode TPS；原生 `Output token throughput` 包含 Prefill、排队和排空，作为另一项指标保留。具体请求的 Decode 速度按 `(输出 token 数 - 1) / (请求延迟 - TTFT)` 计算。

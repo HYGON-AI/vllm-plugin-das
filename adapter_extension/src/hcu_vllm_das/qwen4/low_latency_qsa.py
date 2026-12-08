@@ -98,7 +98,7 @@ def enable_qwen4_qsa_profile():
     enable()
     from vllm import envs
 
-    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_QSA_PROFILE", '0') != "1":
+    if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_QSA_PROFILE", '1') != "1":
         return
     if torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] != "gfx938":
         return
@@ -127,7 +127,7 @@ def enable_qwen4_qsa_profile():
             and k_cache.shape[2:] == (2, 256)
             and ((k_cache.dtype == v_cache.dtype
                   and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn))
-                 or (os.getenv("HCU_QWEN4_QSA_PREDECODED", '0') == "1"
+                 or (os.getenv("HCU_QWEN4_QSA_PREDECODED", '1') == "1"
                      and k_cache.dtype == torch.bfloat16
                      and v_cache.dtype == torch.float16))
             and k_cache.stride(3) == v_cache.stride(3) == 1

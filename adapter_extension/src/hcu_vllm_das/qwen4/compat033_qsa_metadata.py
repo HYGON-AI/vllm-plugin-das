@@ -306,7 +306,7 @@ def install():
     import vllm
     from packaging.version import Version
     if (Version(vllm.__version__).release[:2] != (0, 33)
-            or os.getenv('HCU_QWEN4_033_QSA_METADATA_UPDATE', '0') != '1'
+            or os.getenv('HCU_QWEN4_033_QSA_METADATA_UPDATE', '1') != '1'
             or not HAS_TRITON):
         return False
     if getattr(native.QSAMetadataBuilder, '_hcu_decode_update033', False):
