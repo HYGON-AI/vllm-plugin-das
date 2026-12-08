@@ -134,10 +134,13 @@ class SelectionTests(unittest.TestCase):
         contracts = 'tests/vllm033/test_gdn_device_contracts.py'
         lifecycle = 'tests/vllm033/test_gdn_lifecycle_hcu.py'
         self.assertIn(contracts, test_files('portable'))
+        model = 'tests/vllm033/test_qwen_gdn_model_routing.py'
+        self.assertIn(model, test_files('portable'))
         self.assertNotIn(lifecycle, test_files('portable'))
         for tier in ('device', 'device-gfx938'):
             self.assertEqual(test_files(tier).count(lifecycle), 1)
             self.assertNotIn(contracts, test_files(tier))
+            self.assertNotIn(model, test_files(tier))
 
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
