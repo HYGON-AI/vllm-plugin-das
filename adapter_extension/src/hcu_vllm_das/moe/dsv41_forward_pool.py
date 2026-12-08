@@ -141,7 +141,10 @@ def configure_forward_pool(context):
     @wraps(execute)
     def execute_in_native_pool(scheduler_output, *args, **kwargs):
         nonlocal last_batch_end, next_memory_check
-        if profiling:
+        # Core takes dummy_run after intermediate_tensors; callers can pass
+        # it positionally or by keyword during post-allocation warmup.
+        dummy_run = args[1] if len(args) > 1 else kwargs.get("dummy_run", False)
+        if profiling or scheduler_output is None or dummy_run:
             return execute(scheduler_output, *args, **kwargs)
 
         started = monotonic()

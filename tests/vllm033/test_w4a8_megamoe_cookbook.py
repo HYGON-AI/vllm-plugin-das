@@ -237,7 +237,13 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         return output
 
     speculator = NS(_hcu_context_tile_rows=8192)
-    runner = NS(device=torch.device("cpu"), execute_model=lambda n: n.total_num_scheduled_tokens,
+    def execute(batch, intermediate_tensors=None, dummy_run=False):
+        if dummy_run:
+            events.append("dummy")
+            return "warmup"
+        return batch.total_num_scheduled_tokens
+
+    runner = NS(device=torch.device("cpu"), execute_model=execute,
                 sample_tokens=lambda: "sampled", speculator=speculator)
 
     def profile():
@@ -275,6 +281,12 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         assert runner.execute_model(batch(8)) == 8
         assert not events
         clock = fp._RUNTIME_MEMORY_CHECK_SECONDS
+        # Dummy forwards outside profile_run must not consume the next real
+        # batch's memory poll, even if Core supplies a scheduler payload.
+        assert runner.execute_model(None, dummy_run=True) == "warmup"
+        assert runner.execute_model(batch(8), None, True) == "warmup"
+        assert events == ["dummy", "dummy"]
+        events.clear()
         assert runner.execute_model(batch(8)) == 8
         assert events == ["sync", "trim"]
 
