@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in four/eight-GPU TP/DP trials using Core's gather/reduce-scatter."""
+"""Opt-in four/six/eight-GPU TP/DP trials using Core's gather/reduce-scatter."""
 
 
 def requested(config):
@@ -14,7 +14,7 @@ def validate_config(config, *, enable_eplb=False):
     if not requested(config):
         raise ValueError("Mixed TP/DP requires explicit hy4_flash_tp_dp=true")
     if (
-        (parallel.tensor_parallel_size, parallel.data_parallel_size) not in ((2, 2), (2, 4), (4, 2))
+        (parallel.tensor_parallel_size, parallel.data_parallel_size) not in ((2, 2), (2, 3), (2, 4), (4, 2))
         or not 0 <= parallel.data_parallel_rank < parallel.data_parallel_size
         or parallel.all2all_backend != "allgather_reducescatter"
         or any(getattr(parallel, field) != 1 for field in (
@@ -25,7 +25,7 @@ def validate_config(config, *, enable_eplb=False):
             "enable_dbo", "use_sequence_parallel_moe", "enable_fault_tolerance"))
         or enable_eplb or parallel.eplb_config.num_redundant_experts != 0
     ):
-        raise ValueError("Mixed TP/DP trial requires TP2/DP2, TP2/DP4 or TP4/DP2 without EP/PP/CP/SP")
+        raise ValueError("Mixed TP/DP trial requires TP2/DP2, TP2/DP3, TP2/DP4 or TP4/DP2 without EP/PP/CP/SP")
     if (
         not model.enforce_eager or not config.use_v2_model_runner
         or model.hf_text_config.model_type != "hy_v4_flash"
