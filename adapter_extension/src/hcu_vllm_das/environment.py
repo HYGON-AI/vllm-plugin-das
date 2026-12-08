@@ -26,6 +26,7 @@ _GDN_PREFILL_BACKEND_FALLBACK_ENVS = (
     "VLLM_HCU_GDN_PREFILL_BACKEND",
     "VLLM_HCU_GDN_BACKEND",
 )
+_QWEN4_PCP_GDN_PREFIX_SCAN_SWITCH = "VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN"
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -229,3 +230,14 @@ def mamba_prefill_checkpoint_backend() -> str:
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
     return _flag("VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL", default=False)
+
+
+def qwen4_pcp_gdn_prefix_scan_enabled() -> bool:
+    """Opt-in token-owned GDN prefix scan mode under Qwen4Exp PCP.
+
+    Disabled by default (head-sharded mode is the default); honors
+    VLLM_HCU_USE_CUSTOM_OPS=0 as a master kill switch.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _QWEN4_PCP_GDN_PREFIX_SCAN_SWITCH, default=False
+    )

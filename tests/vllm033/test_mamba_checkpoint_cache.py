@@ -408,3 +408,51 @@ def test_scheduler_schedule_stays_inspectable_for_prefill_delayer():
 
     assert Scheduler.schedule.__closure__ is None
     assert inspect.getsource(Scheduler.schedule)
+
+
+def test_checkpoint_builder_handles_mixed_decode_and_prefill_request_rows():
+    """Prefill rows after decode rows (row != i) must index all_query_lens[row]."""
+    from types import SimpleNamespace
+    import torch
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointBuilder,
+    )
+    from hcu_vllm_das import mamba_checkpoint_step as step
+
+    step.apply_checkpoint_builder()
+
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            hash_block_size=16,
+            cache_hit_alignment_tokens=16,
+        ),
+        num_hash_lookahead_tokens=0,
+        speculative_config=None,
+    )
+    kv_spec = SimpleNamespace(
+        block_size=64,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=16,
+    )
+    builder = MambaPrefillCheckpointBuilder(vllm_config, kv_spec)
+    # 2 decode rows (len 1 each) followed by 1 prefill row (row=2, start=0, end=80, pos=64).
+    common = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 1, 2, 82], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2, 82], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([10, 20, 80], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[1, 2, 0], [3, 4, 0], [5, 6, 0]], dtype=torch.int32),
+    )
+    sched_out = SimpleNamespace()
+    setattr(
+        sched_out,
+        step.TARGETS_ATTRIBUTE,
+        {"gdn.0": {"req-prefill": (99, 0, 80, 64)}},
+    )
+    with step.checkpoint_step_scope(sched_out):
+        step.bind_checkpoint_requests(["req-dec0", "req-dec1", "req-prefill"])
+        with step.checkpoint_layers_scope(("gdn.0",)):
+            meta = builder.build(common, [2])
+    assert meta is not None
+    assert meta.checkpoint_offsets.tolist() == [64]
+    assert meta.state_indices.tolist() == [99]

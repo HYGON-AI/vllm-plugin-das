@@ -84,13 +84,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 "packed SlimQuant requires Core derived-buffer reload APIs and weight-update preflight"
             )
         parallel = moe.moe_parallel_config
-        unsupported = any(
-            getattr(parallel, name, 1) != 1
-            for name in ("pcp_size", "sp_size")
-        )
+        unsupported = getattr(parallel, "sp_size", 1) != 1
         # Core's all-gather/reduce-scatter runner dispatches global routes
-        # and combines the rank-local AITER outputs for DP expert parallelism.
-        if parallel.dp_size > 1:
+        # and combines the rank-local AITER outputs for DP/PCP expert parallelism.
+        if parallel.dp_size > 1 or getattr(parallel, "pcp_size", 1) > 1:
             unsupported |= not parallel.use_ag_rs_all2all_kernels
         unsupported |= bool(parallel.enable_eplb)
         if parallel.use_ep:
@@ -118,8 +115,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if unsupported:
             raise ValueError(
                 "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
-                "using allgather_reducescatter for DP, without bias, activation "
-                "overrides, LoRA, PCP, SP or EPLB"
+                "using allgather_reducescatter for DP/PCP, without bias, activation "
+                "overrides, LoRA, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
         self._provider = None

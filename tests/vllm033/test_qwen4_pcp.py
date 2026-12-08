@@ -1,0 +1,687 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+"""Unit tests for Qwen4Exp long-context PCP on vLLM 0.33."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from hcu_vllm_das import deepep_ht_sm, qwen4_pcp, qwen4_pcp_config, qwen4_pcp_mtp, qwen4_pcp_pd
+
+
+def _make_config(
+    *,
+    archs=("Qwen4ExpForConditionalGeneration",),
+    pcp=4,
+    tp=1,
+    pp=1,
+    dcp=1,
+    ep=True,
+    eager=True,
+    use_v2=True,
+    is_mm=True,
+    language_model_only=True,
+    indexer_n_heads=4,
+    num_k_heads=16,
+    num_v_heads=32,
+    spec=None,
+    lora=None,
+    eplb=False,
+    kv_transfer=None,
+    additional_config=None,
+):
+    hf_text_config = SimpleNamespace(
+        indexer_n_heads=indexer_n_heads,
+        linear_num_key_heads=num_k_heads,
+        linear_key_head_dim=128,
+        linear_num_value_heads=num_v_heads,
+        linear_value_head_dim=128,
+    )
+    return SimpleNamespace(
+        use_v2_model_runner=use_v2,
+        model_config=SimpleNamespace(
+            architectures=list(archs),
+            enforce_eager=eager,
+            is_multimodal_model=is_mm,
+            multimodal_config=SimpleNamespace(
+                language_model_only=language_model_only
+            ),
+            hf_text_config=hf_text_config,
+        ),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp,
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            decode_context_parallel_size=dcp,
+            enable_expert_parallel=ep,
+            enable_eplb=eplb,
+        ),
+        speculative_config=spec,
+        lora_config=lora,
+        kv_transfer_config=kv_transfer,
+        additional_config=additional_config,
+    )
+
+
+def test_qwen4_pcp_config_recognition_and_validation(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", raising=False)
+    shared_extra = {}
+    cfg = _make_config(additional_config=shared_extra)
+    assert qwen4_pcp_config.is_qwen4_pcp(cfg)
+    assert qwen4_pcp_config.qwen4_gdn_mode(cfg) == "head"
+    assert qwen4_pcp_config.qwen4_gdn_head_size(cfg) == 4
+    assert qwen4_pcp_config.qwen4_qsa_mode(cfg) == "local"
+
+    qwen4_pcp_config.validate_qwen4_pcp(cfg)
+    assert cfg.additional_config == {
+        "qwen4_pcp_gdn_mode": "head",
+        "qwen4_pcp_qsa_mode": "local",
+    }
+    assert shared_extra == {}  # Did not mutate shared mapping in place.
+
+    # Recognizes Qwen4ExpMTP and Qwen4Moe architectures.
+    assert qwen4_pcp_config.is_qwen4_pcp(_make_config(archs=("Qwen4ExpMTP",), pcp=2))
+    assert qwen4_pcp_config.is_qwen4_pcp(
+        _make_config(archs=("Qwen4MoeForCausalLM",), pcp=2)
+    )
+    assert not qwen4_pcp_config.is_qwen4_pcp(_make_config(pcp=1))
+    assert not qwen4_pcp_config.is_qwen4_pcp(
+        _make_config(archs=("DeepseekV3ForCausalLM",), pcp=4)
+    )
+
+    # Accepts valid MTP (greedy, fixed verification) and MooncakeConnector.
+    cfg_mtp_pd = _make_config(
+        spec=SimpleNamespace(
+            method="mtp",
+            draft_sample_method="greedy",
+            enable_adaptive_verification=False,
+        ),
+        kv_transfer=SimpleNamespace(kv_connector="MooncakeConnector"),
+    )
+    qwen4_pcp_config.validate_qwen4_pcp(cfg_mtp_pd)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"use_v2": False}, "Model Runner V2"),
+        ({"eager": False}, "enforce-eager"),
+        ({"tp": 2}, "TP1"),
+        ({"pp": 2}, "PP1 and DCP1"),
+        ({"dcp": 2}, "PP1 and DCP1"),
+        ({"ep": False}, "expert parallelism"),
+        ({"language_model_only": False}, "language-model-only"),
+        ({"indexer_n_heads": None}, "QSA indexer"),
+        ({"num_k_heads": 6, "pcp": 4}, "divisible by PCP"),
+        (
+            {
+                "spec": SimpleNamespace(
+                    method="mtp",
+                    draft_sample_method="top_p",
+                    enable_adaptive_verification=False,
+                )
+            },
+            "greedy",
+        ),
+        (
+            {
+                "spec": SimpleNamespace(
+                    method="mtp",
+                    draft_sample_method="greedy",
+                    enable_adaptive_verification=True,
+                )
+            },
+            "fixed verification",
+        ),
+        ({"lora": object()}, "LoRA or EPLB"),
+        ({"eplb": True}, "LoRA or EPLB"),
+        (
+            {"kv_transfer": SimpleNamespace(kv_connector="NixlConnector")},
+            "MooncakeConnector",
+        ),
+        ({"additional_config": {"qwen4_pcp_gdn_mode": "bad"}}, "qwen4_pcp_gdn_mode"),
+        ({"additional_config": {"qwen4_pcp_qsa_mode": "bad"}}, "qwen4_pcp_qsa_mode"),
+    ],
+)
+def test_qwen4_pcp_config_rejections(overrides, match, monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", raising=False)
+    cfg = _make_config(**overrides)
+    with pytest.raises(ValueError, match=match):
+        qwen4_pcp_config.validate_qwen4_pcp(cfg)
+
+
+@pytest.mark.parametrize("dim_first", [False, True])
+@pytest.mark.parametrize(
+    ("source_size", "dest_size"),
+    [(2, 2), (4, 4), (4, 1), (4, 2), (2, 4), (1, 4)],
+)
+def test_gdn_transfer_segments_reconstructs_full_page(
+    dim_first, source_size, dest_size
+):
+    key_channels = 2048
+    value_channels = 4096
+    head_v = 32
+    head_dim = 128
+    window = 4
+    total_conv_channels = 2 * key_channels + value_channels
+
+    rng = torch.Generator().manual_seed(42)
+    full_q = torch.randn((window, key_channels), generator=rng, dtype=torch.bfloat16)
+    full_k = torch.randn((window, key_channels), generator=rng, dtype=torch.bfloat16)
+    full_v = torch.randn((window, value_channels), generator=rng, dtype=torch.bfloat16)
+    full_ssm = torch.randn(
+        (head_v, head_dim, head_dim), generator=rng, dtype=torch.float32
+    )
+
+    def pack_rank_page(world, rank):
+        q_slice = full_q[:, rank * (key_channels // world) : (rank + 1) * (key_channels // world)]
+        k_slice = full_k[:, rank * (key_channels // world) : (rank + 1) * (key_channels // world)]
+        v_slice = full_v[:, rank * (value_channels // world) : (rank + 1) * (value_channels // world)]
+        conv = torch.cat((q_slice, k_slice, v_slice), dim=1)
+        if dim_first:
+            conv = conv.transpose(0, 1).contiguous()
+        else:
+            conv = conv.contiguous()
+        h_local = head_v // world
+        ssm = full_ssm[rank * h_local : (rank + 1) * h_local].contiguous()
+        conv_bytes = conv.view(torch.uint8).reshape(-1)
+        ssm_bytes = ssm.view(torch.uint8).reshape(-1)
+        page = torch.cat((conv_bytes, ssm_bytes), dim=0)
+        layout = (list(conv.shape), conv.element_size(), list(ssm.shape), ssm.element_size())
+        return page, layout
+
+    src_pages = [pack_rank_page(source_size, r) for r in range(source_size)]
+    expected_dst = [pack_rank_page(dest_size, r) for r in range(dest_size)]
+
+    for d_rank, (expected_page, dst_layout) in enumerate(expected_dst):
+        actual_page = torch.zeros_like(expected_page)
+        written = torch.zeros(expected_page.numel(), dtype=torch.int32)
+        for s_rank, (src_page, src_layout) in enumerate(src_pages):
+            segs = qwen4_pcp_pd.gdn_transfer_segments(
+                src_layout,
+                dst_layout,
+                source_size,
+                s_rank,
+                dest_size,
+                d_rank,
+                key_channels,
+                value_channels,
+            )
+            for s_off, d_off, nbytes in segs:
+                actual_page[d_off : d_off + nbytes] = src_page[s_off : s_off + nbytes]
+                written[d_off : d_off + nbytes] += 1
+        assert torch.all(written == 1), "every destination byte must be written exactly once"
+        assert torch.equal(actual_page, expected_page)
+
+
+def test_gdn_transfer_segments_rejects_mismatches():
+    # Window mismatch (MTP difference between P and D).
+    src = ([3, 2048], 2, [8, 128, 128], 4)
+    dst = ([6, 8192], 2, [32, 128, 128], 4)
+    with pytest.raises(ValueError, match="conv windows differ"):
+        qwen4_pcp_pd.gdn_transfer_segments(src, dst, 4, 0, 1, 0, 2048, 4096)
+
+    # Conv orientation mismatch.
+    src_df = ([2048, 4], 2, [8, 128, 128], 4)
+    dst_wf = ([4, 8192], 2, [32, 128, 128], 4)
+    with pytest.raises(ValueError, match="matching conv state layouts"):
+        qwen4_pcp_pd.gdn_transfer_segments(src_df, dst_wf, 4, 0, 1, 0, 2048, 4096)
+
+
+def test_mooncake_qwen4_head_transfer_regions_handles_padded_pages():
+    from dataclasses import dataclass
+
+    @dataclass
+    class FakeRegion:
+        layer_name: str
+        base_addr: int
+        block_len: int
+        kv_block_len: int
+
+    hf_cfg = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+    )
+    src_gdn = ([4, 2048], 2, [8, 128, 128], 4)
+    dst_gdn = ([4, 8192], 2, [32, 128, 128], 4)
+    src_content = 4 * 2048 * 2 + 8 * 128 * 128 * 4
+    dst_content = 4 * 8192 * 2 + 32 * 128 * 128 * 4
+
+    local_regions = [
+        FakeRegion("layer.0.qsa", 1000, 4096, 4096),
+        FakeRegion("layer.1.gdn", 2000, src_content + 256, src_content + 256),
+    ]
+    remote_regions = [
+        FakeRegion("layer.0.qsa", 9000, 4096, 4096),
+        FakeRegion("layer.1.gdn", 10000, dst_content + 512, dst_content + 512),
+    ]
+    meta = SimpleNamespace(
+        remote_tp_size=1,
+        qwen4_gdn_head_size=1,
+        qwen4_gdn_head_rank=0,
+        qwen4_gdn_layouts={"layer.1.gdn": dst_gdn},
+    )
+
+    # Rank 0 sends replicated QSA + its GDN head slice.
+    worker0 = SimpleNamespace(
+        tp_size=1,
+        pcp_rank=0,
+        _qwen4_gdn_head_size=4,
+        _qwen4_gdn_layouts={"layer.1.gdn": src_gdn},
+        model_config=SimpleNamespace(hf_text_config=hf_cfg),
+    )
+    src0, dst0 = qwen4_pcp_pd._build_qwen4_head_transfer_regions(
+        worker0, meta, local_regions, remote_regions
+    )
+    assert src0[0].layer_name == "layer.0.qsa"
+    assert len(src0) == len(dst0) > 1
+
+    # Rank 1 skips replicated QSA and sends ONLY its GDN head slice.
+    worker1 = SimpleNamespace(
+        tp_size=1,
+        pcp_rank=1,
+        _qwen4_gdn_head_size=4,
+        _qwen4_gdn_layouts={"layer.1.gdn": src_gdn},
+        model_config=SimpleNamespace(hf_text_config=hf_cfg),
+    )
+    src1, dst1 = qwen4_pcp_pd._build_qwen4_head_transfer_regions(
+        worker1, meta, local_regions, remote_regions
+    )
+    assert all(r.layer_name == "layer.1.gdn" for r in src1)
+    assert len(src1) == len(dst1) == len(src0) - 1
+
+
+def test_qwen4_pcp_batch_gather_respects_shard_decode_requests():
+    restore_calls = []
+
+    class FakeManager:
+        def __init__(self, has_prefill, shard_decode):
+            self.pcp_world_size = 2
+            self.pcp_rank = 1
+            self.shard_decode_requests = shard_decode
+            self._global_batch = SimpleNamespace(num_tokens=4, has_prefill=has_prefill)
+            self._padded_gather_idx = torch.tensor([0, 3, 1, 2], dtype=torch.int64)
+
+        def restore_hidden_states(self, x):
+            restore_calls.append(tuple(x.shape))
+            return torch.arange(12, dtype=x.dtype).view(4, 3)
+
+    local_batch = SimpleNamespace(num_tokens_after_padding=2)
+
+    # Pure decode with shard_decode_requests=True MUST still gather via manager!
+    mgr_sharded = FakeManager(has_prefill=False, shard_decode=True)
+    with qwen4_pcp.qwen4_pcp_step_scope():
+        batch = qwen4_pcp.bind_qwen4_pcp_batch(mgr_sharded, local_batch)
+        assert batch.is_decode is True
+        assert batch.is_replicated_decode is False
+        out = batch.gather(torch.zeros((2, 3)))
+        assert out.shape == (4, 3)
+        assert len(restore_calls) == 1
+        loc = batch.localize(out)
+        assert torch.equal(loc, out.index_select(0, torch.tensor([1, 2])))
+
+    # Pure decode with shard_decode_requests=False skips restore_hidden_states.
+    restore_calls.clear()
+    mgr_rep = FakeManager(has_prefill=False, shard_decode=False)
+    with qwen4_pcp.qwen4_pcp_step_scope():
+        batch = qwen4_pcp.bind_qwen4_pcp_batch(mgr_rep, local_batch)
+        assert batch.is_replicated_decode is True
+        x = torch.arange(18, dtype=torch.float32).view(6, 3)
+        out = batch.gather(x)
+        assert torch.equal(out, x[:4])
+        assert restore_calls == []
+
+
+def test_query_metadata_and_full_cache_backend():
+    meta = SimpleNamespace(
+        num_actual_tokens=4,
+        token_to_req=torch.tensor([0, 0, 1, 1]),
+        logical_positions=torch.tensor([0, 1, 0, 1]),
+        visible_blocks=torch.tensor([1, 1, 2, 2]),
+        block_table=torch.tensor([[10, 11], [20, 21]]),
+    )
+    batch = qwen4_pcp.Qwen4PCPBatch(
+        manager=None,
+        local_batch=None,
+        indices=torch.tensor([0, 3], dtype=torch.int64),
+    )
+    local = qwen4_pcp.query_metadata(meta, batch)
+    assert local.num_actual_tokens == 2
+    assert local.token_to_req.tolist() == [0, 1]
+    assert local.logical_positions.tolist() == [0, 1]
+    assert local.visible_blocks.tolist() == [1, 2]
+    assert torch.equal(local.block_table, meta.block_table)
+
+    class BaseBackend:
+        @classmethod
+        def supports_pcp(cls):
+            return False
+
+    wrapped = qwen4_pcp.full_cache_backend(BaseBackend)
+    assert wrapped.supports_pcp() is True
+    assert qwen4_pcp.full_cache_backend(BaseBackend) is wrapped
+
+
+def test_qwen4_pcp_mtp_sync_and_draft_scope(monkeypatch):
+    broadcasts = []
+
+    class FakeGroup:
+        world_size = 2
+        rank_in_group = 1
+
+        def broadcast(self, tensor, src=0):
+            broadcasts.append((src, tensor.clone()))
+            # Simulate rank-0 authoritative values overwriting rank 1.
+            if tensor.ndim == 1 and tensor.numel() == 2 * 3 + 2 + 2:
+                # 2 requests, width 3: rank 0 accepted=[2, 1], rejected=[1, 2],
+                # tokens=[[10, 11, -1], [20, -1, -1]].
+                return torch.tensor(
+                    [10, 11, -1, 20, -1, -1, 2, 1, 1, 2], dtype=tensor.dtype
+                )
+            return torch.full_like(tensor, 77)
+
+    fake_group = FakeGroup()
+    import vllm.distributed as dist_mod
+
+    monkeypatch.setattr(dist_mod, "get_pcp_group", lambda: fake_group)
+
+    seen_scopes = []
+
+    class FakeSpeculator:
+        def __init__(self):
+            self.pcp_manager = SimpleNamespace(draft_prefill_batch=None)
+
+        def sample_draft(self):
+            return torch.tensor([1, 2], dtype=torch.int64)
+
+        def _run_model(self):
+            seen_scopes.append(qwen4_pcp.current_qwen4_pcp_batch())
+            return "ok"
+
+    spec = FakeSpeculator()
+    fake_batch = SimpleNamespace(tag="step0_pcp")
+    runner = SimpleNamespace(
+        vllm_config=_make_config(pcp=2),
+        speculator=spec,
+        _qwen4_pcp_last_batch=fake_batch,
+    )
+    qwen4_pcp_mtp.install_qwen4_pcp_mtp(runner)
+
+    # sample_draft broadcasts rank-0 tokens.
+    assert spec.sample_draft().tolist() == [77, 77]
+
+    # _run_model binds step-0 PCP batch ONLY when draft_prefill_batch is set.
+    spec.pcp_manager.draft_prefill_batch = SimpleNamespace(num_tokens=2)
+    assert spec._run_model() == "ok"
+    spec.pcp_manager.draft_prefill_batch = None
+    assert spec._run_model() == "ok"
+    assert seen_scopes == [fake_batch, None]
+
+    # sync_qwen4_pcp_sampler_output copies rank-0 tokens, accepted, rejected.
+    tokens = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    accepted = torch.tensor([1, 2], dtype=torch.int32)
+    rejected = torch.tensor([2, 1], dtype=torch.int32)
+    sampler_out = SimpleNamespace(
+        sampled_token_ids=tokens,
+        num_sampled=accepted,
+        num_rejected=rejected,
+    )
+    qwen4_pcp_mtp.sync_qwen4_pcp_sampler_output(
+        runner, (sampler_out, accepted, rejected)
+    )
+    assert tokens.tolist() == [[10, 11, -1], [20, -1, -1]]
+    assert accepted.tolist() == [2, 1]
+    assert rejected.tolist() == [1, 2]
+
+
+def test_deepep_ht_empty_sender_fix():
+    mod = ModuleType(deepep_ht_sm.HT_PREPARE_MODULE)
+    seen = []
+
+    class FakePrepareAndFinalize:
+        def prepare_async(
+            self,
+            a1,
+            topk_weights,
+            topk_ids,
+            num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            quant_config,
+            defer_input_quant=False,
+        ):
+            seen.append(
+                (
+                    topk_ids.untyped_storage().data_ptr(),
+                    topk_weights.untyped_storage().data_ptr(),
+                    topk_ids.shape,
+                )
+            )
+            return "dispatched"
+
+    mod.DeepEPHTPrepareAndFinalize = FakePrepareAndFinalize
+    assert deepep_ht_sm.apply_ht_empty_sender_fix_to_module(mod) is True
+    assert deepep_ht_sm.apply_ht_empty_sender_fix_to_module(mod) is False
+
+    inst = FakePrepareAndFinalize()
+    # Empty slice from a non-empty backing tensor retains a non-zero storage ptr.
+    backing_ids = torch.zeros((4, 8), dtype=torch.int32)
+    empty_slice_ids = backing_ids[:0]
+    assert empty_slice_ids.untyped_storage().data_ptr() != 0
+    empty_weights = torch.empty((0, 8), dtype=torch.float32)
+
+    res = inst.prepare_async(
+        torch.empty((0, 16)),
+        empty_weights,
+        empty_slice_ids,
+        64,
+        None,
+        False,
+        SimpleNamespace(),
+    )
+    assert res == "dispatched"
+    ids_ptr, weights_ptr, shape = seen[-1]
+    assert shape == (0, 8)
+    assert ids_ptr == weights_ptr == 0
+
+    # Non-empty tensors pass through unchanged.
+    non_empty_ids = torch.ones((2, 8), dtype=torch.int32)
+    non_empty_w = torch.ones((2, 8), dtype=torch.float32)
+    inst.prepare_async(
+        torch.ones((2, 16)),
+        non_empty_w,
+        non_empty_ids,
+        64,
+        None,
+        False,
+        SimpleNamespace(),
+    )
+    assert seen[-1] == (
+        non_empty_ids.untyped_storage().data_ptr(),
+        non_empty_w.untyped_storage().data_ptr(),
+        (2, 8),
+    )
+
+
+@pytest.mark.parametrize(
+    ("pcp_size", "backend", "sp_size", "supported"),
+    [
+        (4, "allgather_reducescatter", 1, True),
+        (4, "passthrough", 1, False),
+        (4, "allgather_reducescatter", 2, False),
+    ],
+)
+def test_slimquant_packed_aiter_pcp_admission(pcp_size, backend, sp_size, supported):
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=pcp_size,
+        dp_size=1,
+        ep_size=pcp_size,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=sp_size,
+        use_ep=True,
+        all2all_backend=backend,
+        enable_eplb=False,
+    )
+    moe = SimpleNamespace(
+        moe_parallel_config=parallel,
+        num_local_experts=512 // pcp_size,
+        num_experts=512,
+        experts_per_token=10,
+        activation="silu",
+        is_act_and_mul=True,
+        moe_backend="aiter",
+    )
+    if supported:
+        method = SlimQuantPackedAiterExperts(moe)
+        assert method._use_ep is True
+    else:
+        with pytest.raises(ValueError, match="Packed SlimQuant requires"):
+            SlimQuantPackedAiterExperts(moe)
+
+
+def test_gdn_head_linear_sharding_matches_full_linear(monkeypatch):
+    from vllm.distributed import parallel_state
+    from hcu_vllm_das.qwen4_gdn_cp import Qwen4HeadMergedLinear, Qwen4HeadRowLinear
+
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+
+    torch.manual_seed(0)
+    hidden = 16
+    key_dim = 8
+    val_dim = 16
+    x = torch.randn(5, hidden, dtype=torch.float32)
+
+    # 1. Qwen4HeadMergedLinear: 4 shards [Q, K, V, Z] across head_size=2.
+    full_weights = [
+        torch.randn(key_dim, hidden),
+        torch.randn(key_dim, hidden),
+        torch.randn(val_dim, hidden),
+        torch.randn(val_dim, hidden),
+    ]
+    rank_outputs = []
+    for rank in range(2):
+        lin = Qwen4HeadMergedLinear(
+            hidden,
+            [key_dim, key_dim, val_dim, val_dim],
+            head_size=2,
+            head_rank=rank,
+            bias=False,
+            params_dtype=torch.float32,
+        )
+        for idx, w in enumerate(full_weights):
+            lin.weight.weight_loader(lin.weight, w, idx)
+        out, _ = lin(x)
+        rank_outputs.append(out)
+
+    # Reconstruct Q, K, V, Z from rank 0 and rank 1 halves.
+    r0_parts = rank_outputs[0].split([4, 4, 8, 8], dim=-1)
+    r1_parts = rank_outputs[1].split([4, 4, 8, 8], dim=-1)
+    for idx, w in enumerate(full_weights):
+        reconstructed = torch.cat((r0_parts[idx], r1_parts[idx]), dim=-1)
+        expected = x @ w.T
+        assert torch.allclose(reconstructed, expected, atol=1e-5)
+
+    # 2. Qwen4HeadRowLinear: sum of per-rank partial projections equals full linear.
+    full_o = torch.randn(hidden, val_dim)
+    y_full = torch.randn(5, val_dim)
+    partial_sum = torch.zeros(5, hidden)
+    for rank in range(2):
+        row_lin = Qwen4HeadRowLinear(
+            val_dim,
+            hidden,
+            head_size=2,
+            head_rank=rank,
+            bias=False,
+            params_dtype=torch.float32,
+        )
+        row_lin.weight.weight_loader(row_lin.weight, full_o)
+        y_local = y_full[:, rank * 8 : (rank + 1) * 8]
+        part, _ = row_lin(y_local)
+        partial_sum += part
+    assert torch.allclose(partial_sum, y_full @ full_o.T, atol=1e-5)
+
+
+def test_mooncake_pcp_bootstrap_server_registers_and_queries_json():
+    """FastAPI must parse Qwen4PCPRegisterWorkerPayload from JSON body (HTTP 200, not 422)."""
+    from fastapi.testclient import TestClient
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_utils
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    server = mooncake_utils.MooncakeBootstrapServer("127.0.0.1", 0)
+    client = TestClient(server.app)
+
+    for pcp_rank in range(2):
+        payload = mooncake_utils.RegisterWorkerPayload(
+            engine_id="p-engine",
+            dp_rank=0,
+            tp_rank=pcp_rank,
+            pp_rank=0,
+            addr=f"tcp://10.0.0.1:{5000 + pcp_rank}",
+            pcp_size=2,
+            qwen4_gdn_head_sharded=True,
+        )
+        resp = client.post("/register", json=payload.model_dump())
+        assert resp.status_code == 200, resp.text
+
+    query_resp = client.get("/query")
+    assert query_resp.status_code == 200, query_resp.text
+    data = query_resp.json()
+    assert data["0"]["pcp_size"] == 2
+    assert data["0"]["qwen4_gdn_head_sharded"] is True
+    assert set(data["0"]["worker_addr"].keys()) == {"0", "1"}
+
+
+def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(monkeypatch):
+    """receive_kv uses vLLM 0.33 transfer_topo.handshake_target_ranks and fans out across PCP."""
+    import asyncio
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    scheduled = []
+
+    def fake_create_task(coro):
+        scheduled.append(coro)
+        coro.close()
+        return MagicMock()
+
+    monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+    seen_addrs = []
+
+    async def fake_recv(addr, pull_metas):
+        seen_addrs.append(addr)
+
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.pp_size = 1
+    worker.pp_rank = 0
+    worker._tp_size = {"eng-p": 1}
+    worker._remote_pcp_info = {"eng-p": 2}
+    worker._remote_qwen4_head_sharded = {"eng-p": True}
+    worker._remote_agents = {
+        "eng-p": {0: {0: "tcp://p:5000"}, 1: {0: "tcp://p:5001"}}
+    }
+    worker.transfer_topo = SimpleNamespace(
+        handshake_target_ranks=lambda remote_tp: [0]
+    )
+    worker.receive_kv_from_single_worker = fake_recv
+
+    pull_meta = SimpleNamespace(pull_tasks_count=0)
+    worker.receive_kv("eng-p", {"req-1": pull_meta})
+    assert pull_meta.pull_tasks_count == 2
+    assert len(scheduled) == 2

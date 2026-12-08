@@ -226,7 +226,7 @@ def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
             if tgt is None:
                 continue
             _, start, end, position = tgt
-            if int(seq_lens[row]) != end or query_lens[row] != end - start:
+            if int(seq_lens[row]) != end or all_query_lens[row] != end - start:
                 raise RuntimeError("Checkpoint address does not match worker query")
             if not start < position < end:
                 raise RuntimeError("Checkpoint position is outside the worker query")
@@ -242,7 +242,7 @@ def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
                 "Mamba checkpoint metadata: layers=%s starts=%s ends=%s "
                 "offsets=%s columns=%s targets=%s",
                 layer_names,
-                [int(seq_lens[row]) - query_lens[row] for row in request_rows],
+                [int(seq_lens[row]) - all_query_lens[row] for row in request_rows],
                 [int(seq_lens[row]) for row in request_rows],
                 checkpoint_offsets,
                 checkpoint_cols,
