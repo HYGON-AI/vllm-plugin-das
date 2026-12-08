@@ -187,8 +187,11 @@ def test_admission_probe_does_not_replace_a_pending_checkpoint():
         (96, 150, 144, 16, True),
         (96, 192, 176, 16, True),
         (96, 230, 224, 16, True),
-        (128, 150, 144, 16, False),
-        (0, 63, 48, 16, False),
+        # Short-tail and single-block positions are valid independently of
+        # legacy in-table column layout; physical safety is enforced by
+        # MambaManager._needs_internal_checkpoint and legacy fallback.
+        (128, 150, 144, 16, True),
+        (0, 63, 48, 16, True),
         (97, 150, 144, 16, False),
         (96, 150, 144, None, False),
         (96, 150, 150, 16, False),
@@ -261,9 +264,147 @@ def test_scheduler_adapter_rejects_an_unknown_stop_condition():
         ):
             return num_new_tokens
 
+        def _update_after_schedule(self, scheduler_output):
+            return None
+
     module = ModuleType(cache_fix.SCHEDULER_MODULE)
     module.Scheduler = ChangedScheduler
     with pytest.raises(
         cache_fix.MambaCheckpointCompatibilityError, match="one resumed-block stop"
     ):
         cache_fix.apply_scheduler(module)
+
+
+def test_short_tail_allocates_independent_checkpoint_and_exports_via_builder():
+    """Short tail [128, 150) with block_size=64 uses an independent slot at 144."""
+    from vllm.model_executor.layers.mamba import checkpoint as core_ckpt
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    from hcu_vllm_das import mamba_checkpoint_step as step_mod
+
+    step_mod.apply_checkpoint_builder()
+
+    # Legacy compute_mamba_prefill_checkpoints declines [128, 150) without explicit target
+    legacy_offsets, legacy_cols = core_ckpt.compute_mamba_prefill_checkpoints(
+        seq_lens=[150],
+        query_lens=[22],
+        hash_block_size=16,
+        mamba_block_size=64,
+        checkpoint_alignment=16,
+        drop_eagle_block=False,
+        cache_hit_alignment_tokens=16,
+    )
+    assert legacy_offsets == [0]
+    assert legacy_cols == [-1]
+
+    manager = _manager(speculative=3, mamba_groups=2)
+    # Seed prefix cache at 128 tokens (2 full blocks of 64)
+    owner = _request("owner-128", list(range(128)))
+    assert manager.allocate_slots(owner, 128) is not None
+    manager.free(owner)
+    manager.new_step_starts()
+    manager.take_boundary_state_offloads()
+
+    # Short-tail request resumes at 128 and runs to 150 -> checkpoint at 144
+    req = _request("short-tail", list(range(150)))
+    computed, hit, _ = manager.get_computed_blocks(req)
+    assert hit == 128
+    free_before = manager.block_pool.get_num_free_blocks()
+    assert manager.allocate_slots(req, 22, hit, computed) is not None
+
+    mamba1, mamba2 = manager.coordinator.single_type_managers[1:]
+    assert req.request_id not in mamba1._checkpoints
+    assert req.request_id in mamba1._hcu_checkpoint_targets
+    assert req.request_id in mamba2._hcu_checkpoint_targets
+    blk1, s1, e1, pos1 = mamba1._hcu_checkpoint_targets[req.request_id]
+    blk2, s2, e2, pos2 = mamba2._hcu_checkpoint_targets[req.request_id]
+    assert (s1, e1, pos1) == (128, 150, 144)
+    assert (s2, e2, pos2) == (128, 150, 144)
+    assert blk1.block_id != blk2.block_id
+    # Both independent blocks were published at exact position 144 and offered for offload
+    assert blk1.block_hash_num_tokens == 144
+    assert blk2.block_hash_num_tokens == 144
+    offloads = manager.take_boundary_state_offloads().get(req.request_id, [])
+    assert (1, blk1.block_id, 144) in offloads
+    assert (2, blk2.block_id, 144) in offloads
+
+    # Collect physical targets onto scheduler_output and verify builder + regather
+    sched_out = SimpleNamespace(num_scheduled_tokens={req.request_id: 22})
+    step_mod.collect_checkpoint_targets(
+        sched_out,
+        manager.kv_cache_config,
+        manager.coordinator.single_type_managers,
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            hash_block_size=16,
+            cache_hit_alignment_tokens=16,
+        ),
+        speculative_config=None,
+        num_hash_lookahead_tokens=0,
+    )
+    builder = core_ckpt.MambaPrefillCheckpointBuilder(
+        vllm_cfg, mamba1.kv_cache_spec
+    )
+    common = CommonAttentionMetadata(
+        query_start_loc=torch.tensor([0, 22], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 22], dtype=torch.int32),
+        seq_lens=torch.tensor([150], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([150], dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=22,
+        max_query_len=22,
+        max_seq_len=150,
+        block_table_tensor=torch.tensor([[1, 2, 3, 4]], dtype=torch.int32),
+        slot_mapping=torch.zeros(22, dtype=torch.int64),
+    )
+    with step_mod.checkpoint_step_scope(sched_out):
+        step_mod.bind_checkpoint_requests([req.request_id])
+        with step_mod.checkpoint_layers_scope(["layer1"]):
+            meta1 = builder.build(common, [0])
+        assert meta1 is not None
+        assert meta1.offsets == [16]
+        assert meta1.state_indices.tolist() == [blk1.block_id]
+        # Second Mamba group reusing metadata via regather gets its own physical slot
+        with step_mod.checkpoint_layers_scope(["layer2"]):
+            meta2 = meta1.regather_state_indices(
+                torch.tensor([[10, 20, 30, 40]], dtype=torch.int32)
+            )
+        assert meta2.state_indices.tolist() == [blk2.block_id]
+
+    # Free releases independent checkpoint blocks back to pool while preserving hash
+    manager.free(req)
+    manager.new_step_starts()
+    assert req.request_id not in mamba1._hcu_checkpoint_targets
+    assert req.request_id not in mamba1._hcu_checkpoint_blocks
+    assert manager.block_pool.get_num_free_blocks() == free_before
+
+    # Next request sharing the 144-token prefix hits the cached independent block!
+    follower = _request("follower", list(range(144)) + [777] * 16)
+    _, hit2, _ = manager.get_computed_blocks(follower)
+    assert hit2 == 144
+
+
+def test_mtp_intermediate_scratch_columns_excluded_from_full_block_cache():
+    """Columns strictly between start_idx and last_idx are never published as full blocks."""
+    manager = _manager(speculative=3)
+    req = _request("mtp-chunked", list(range(256)))
+    # First chunk: [0, 64) allocates column 0 + 3 speculative scratch blocks at cols 1, 2, 3
+    assert manager.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    # Second chunk: [64, 256) skips col 1 & 2 (writes only final state at col 3 and checkpoint at col 2)
+    assert manager.allocate_slots(req, 192) is not None
+    mamba = manager.coordinator.single_type_managers[1]
+    # Col 1 was never materialized by a kernel even if a scratch block sat there
+    assert 1 in mamba._mid_block_states[req.request_id]
+    assert manager.block_pool.get_cached_block(req.block_hashes[7], [1]) is None
+    # Final full block col 3 (256) IS cleared from _mid_block_states
+    assert 3 not in mamba._mid_block_states[req.request_id]
+
+
+def test_scheduler_schedule_stays_inspectable_for_prefill_delayer():
+    import inspect
+
+    assert Scheduler.schedule.__closure__ is None
+    assert inspect.getsource(Scheduler.schedule)

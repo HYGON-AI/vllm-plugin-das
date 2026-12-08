@@ -20,9 +20,12 @@ import functools
 from importlib import import_module
 import inspect
 import linecache
+import logging
 import sys
 import textwrap
 from types import ModuleType
+
+logger = logging.getLogger(f"vllm.{__name__}")
 
 INTERFACE_MODULE = "vllm.v1.kv_cache_interface"
 CACHE_MODULE = "vllm.v1.core.single_type_kv_cache_manager"
@@ -80,16 +83,12 @@ def is_mamba_prefill_checkpoint_valid(
     mamba_block_size: int,
     checkpoint_alignment: int | None,
 ) -> bool:
-    """Allow an internal checkpoint to reuse a private resumed Mamba slot."""
+    """Validate checkpoint token positions independently of physical placement."""
     if checkpoint_alignment is None:
         return False
     assert checkpoint_alignment > 0
-    checkpoint_col = (query_end + mamba_block_size - 1) // mamba_block_size - 2
     return (
         query_start % hash_block_size == 0
-        # The initial state is consumed before this private slot is exported.
-        # A column before it, including -1 for a one-block query, is unsafe.
-        and checkpoint_col >= query_start // mamba_block_size
         and query_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0
@@ -148,8 +147,10 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         "__init__",
         "_needs_internal_checkpoint",
         "get_num_blocks_to_allocate",
+        "allocate_new_blocks",
         "pop_blocks_for_free",
         "cache_blocks",
+        "_cache_partial_tail_block",
     )
     wrapped = ((base, "cache_blocks"),) + tuple(
         (mamba, name) for name in names + ("_record_mid_block_states", "_refine_block_mask")
@@ -188,6 +189,12 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             "apply_admission_cap",
             "prefill_end",
         ),
+        "allocate_new_blocks": (
+            "self",
+            "request_id",
+            "num_tokens",
+            "num_tokens_main_model",
+        ),
         "pop_blocks_for_free": ("self", "request_id"),
         "cache_blocks": (
             "self",
@@ -195,6 +202,12 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             "num_tokens",
             "retention_interval",
             "replay_boundaries",
+        ),
+        "_cache_partial_tail_block": (
+            "self",
+            "request",
+            "num_tokens",
+            "retention_interval",
         ),
     }
     for name, prefix in contracts.items():
@@ -213,6 +226,9 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         if self.mamba_cache_mode == "align":
             self._req_chunk_ranges = {}
             self._mid_block_states = {}
+            self._hcu_checkpoint_plans = {}
+            self._hcu_checkpoint_targets = {}
+            self._hcu_checkpoint_blocks = {}
 
     @functools.wraps(original["_needs_internal_checkpoint"])
     def needs_checkpoint(
@@ -235,7 +251,9 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                 mamba_block_size=self.block_size,
                 checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
             )
-            and checkpoint_idx >= 0
+            # The legacy target lives in the normal, append-only block table.
+            # Earlier columns can contain live or shared input state.
+            and checkpoint_idx >= query_start // self.block_size
             and (
                 reuses_resumed_block
                 or checkpoint_idx >= len(blocks)
@@ -274,14 +292,86 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             len(new_computed_blocks) > 0
             and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
         )
-        if (
-            self.mamba_cache_mode == "align"
-            and not apply_admission_cap
-            and not same_step_hit
-        ):
+        if self.mamba_cache_mode == "align" and not same_step_hit:
+            position = managers.get_mamba_prefill_checkpoint_position(
+                num_tokens_main_model,
+                self.cache_hit_alignment_tokens,
+                self.drop_eagle_checkpoint_block,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            )
+            separate = (
+                self.has_prefill_checkpoint_blocks
+                and num_tokens_main_model >= prefill_end
+                and is_mamba_prefill_checkpoint_valid(
+                    query_start=total_computed_tokens,
+                    query_end=num_tokens_main_model,
+                    checkpoint_position=position,
+                    hash_block_size=self.block_pool.hash_block_size,
+                    mamba_block_size=self.block_size,
+                    checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
+                )
+                and not self._needs_internal_checkpoint(
+                    request_id,
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                    position,
+                    prefill_end,
+                )
+            )
+            # This reservation participates in the native all-group capacity
+            # check. Admission probes must not mutate an in-flight plan.
+            if separate:
+                result = max(result, 0) + 1
+            if apply_admission_cap:
+                return result
+            self._hcu_checkpoint_plans[request_id] = (
+                total_computed_tokens,
+                num_tokens_main_model,
+                position if separate else 0,
+            )
             self._req_chunk_ranges[request_id] = (
                 total_computed_tokens,
                 num_tokens_main_model,
+            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Mamba checkpoint plan: req=%s group=%d query=[%d,%d) "
+                    "legacy=%s independent=%d",
+                    request_id,
+                    self.kv_cache_group_id,
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                    self._checkpoints.get(request_id),
+                    position if separate else 0,
+                )
+        return result
+
+    @functools.wraps(original["allocate_new_blocks"])
+    def allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
+        result = original["allocate_new_blocks"](
+            self, request_id, num_tokens, num_tokens_main_model
+        )
+        plan = getattr(self, "_hcu_checkpoint_plans", {}).get(request_id)
+        # External-cache allocation can precede the main allocation. It must
+        # not consume the checkpoint reservation for the subsequent forward.
+        if plan is None or plan[1] != num_tokens_main_model:
+            return result
+        self._hcu_checkpoint_plans.pop(request_id)
+        self._hcu_checkpoint_targets.pop(request_id, None)
+        start, end, position = plan
+        if position:
+            block = self.block_pool.get_new_blocks(1)[0]
+            self._hcu_checkpoint_blocks.setdefault(request_id, []).append(block)
+            self._hcu_checkpoint_targets[request_id] = (block, start, end, position)
+            logger.debug(
+                "Independent Mamba checkpoint: req=%s group=%d query=[%d,%d) "
+                "state=%d block=%d",
+                request_id,
+                self.kv_cache_group_id,
+                start,
+                end,
+                position,
+                block.block_id,
             )
         return result
 
@@ -289,7 +379,13 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
     def pop_blocks(self, request_id):
         result = original["pop_blocks_for_free"](self, request_id)
         if self.mamba_cache_mode == "align":
-            for state in (self._req_chunk_ranges, self._mid_block_states):
+            result.extend(self._hcu_checkpoint_blocks.pop(request_id, ()))
+            for state in (
+                self._req_chunk_ranges,
+                self._mid_block_states,
+                self._hcu_checkpoint_plans,
+                self._hcu_checkpoint_targets,
+            ):
                 state.pop(request_id, None)
         return result
 
@@ -302,8 +398,14 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         states = self._mid_block_states.setdefault(request_id, {})
         start_idx = query_start // self.block_size
         last_idx = (query_end + self.block_size - 1) // self.block_size - 1
-        if query_start % self.block_size and start_idx < last_idx:
-            states[start_idx] = query_start
+        # A prefill writes only its final state and the explicit checkpoint.
+        # Columns between them can still contain speculative scratch blocks
+        # from an earlier chunk. Non-null does not mean that their nominal
+        # full-block boundary was ever materialized by a kernel.
+        for block_idx in range(start_idx, last_idx):
+            states[block_idx] = query_start
+        if query_end % self.block_size == 0:
+            states.pop(last_idx, None)
         checkpoint = self._checkpoints.get(request_id)
         if checkpoint is not None:
             checkpoint_position, checkpoint_idx = checkpoint
@@ -396,12 +498,68 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             replay_boundaries=replay_boundaries,
         )
 
+    @functools.wraps(original["_cache_partial_tail_block"])
+    def cache_partial_tail(self, request, num_tokens, retention_interval=None):
+        target = getattr(self, "_hcu_checkpoint_targets", {}).get(request.request_id)
+        if target is not None:
+            block, _, _, position = target
+            is_prompt_checkpoint = (
+                position
+                == managers.get_mamba_prefill_checkpoint_position(
+                    request.num_prompt_tokens,
+                    self.cache_hit_alignment_tokens,
+                    self.drop_eagle_checkpoint_block,
+                    num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                )
+            )
+            is_retained_checkpoint = False
+            if position % self.block_size == 0:
+                block_idx = position // self.block_size - 1
+                retained = self.reachable_block_mask(
+                    block_idx,
+                    block_idx + 1,
+                    self.cache_hit_alignment_tokens,
+                    self.kv_cache_spec,
+                    self.drop_eagle_checkpoint_block,
+                    retention_interval=retention_interval,
+                )
+                is_retained_checkpoint = retained is None or retained[0]
+            if (
+                not is_prompt_checkpoint
+                and not is_retained_checkpoint
+                and position != getattr(request, "shared_prefix_boundary", 0)
+            ):
+                self.block_pool._maybe_evict_cached_block(block)
+                return None
+            if block.block_hash_num_tokens == position:
+                return None
+            block_hash = self.block_pool.cache_partial_block(
+                request=request,
+                block=block,
+                num_tokens=position,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+                replace_existing_hashes=True,
+            )
+            if block_hash is not None:
+                # The connector already accepts a physical block plus its
+                # exact state boundary; the slot need not be in the table.
+                self._pending_boundary_state_offloads.append(
+                    (request.request_id, self.kv_cache_group_id, block, position)
+                )
+            return block_hash
+        return original["_cache_partial_tail_block"](
+            self, request, num_tokens, retention_interval
+        )
+
     replacements = {
         "__init__": init,
         "_needs_internal_checkpoint": needs_checkpoint,
         "get_num_blocks_to_allocate": get_num_blocks,
+        "allocate_new_blocks": allocate_new_blocks,
         "pop_blocks_for_free": pop_blocks,
         "cache_blocks": cache_blocks,
+        "_cache_partial_tail_block": cache_partial_tail,
         "_record_mid_block_states": record_mid_block_states,
         "_refine_block_mask": refine_block_mask,
     }
@@ -483,8 +641,11 @@ def apply_scheduler(module: ModuleType | None = None) -> bool:
     scheduler = _require_class(target, "Scheduler", f"{SCHEDULER_MODULE}.Scheduler")
     name = "_mamba_block_aligned_split"
     current = getattr(scheduler, name, None)
-    if getattr(target, _SCHEDULER_MARKER, False) and getattr(
-        current, _SCHEDULER_WRAPPER, False
+    current_update = getattr(scheduler, "_update_after_schedule", None)
+    if (
+        getattr(target, _SCHEDULER_MARKER, False)
+        and getattr(current, _SCHEDULER_WRAPPER, False)
+        and getattr(current_update, _SCHEDULER_WRAPPER, False)
     ):
         return False
     original = _require_callable(
@@ -501,7 +662,32 @@ def apply_scheduler(module: ModuleType | None = None) -> bool:
             "num_external_computed_tokens",
         ),
     )
+    original_update = _require_callable(
+        scheduler,
+        "_update_after_schedule",
+        f"{SCHEDULER_MODULE}.Scheduler._update_after_schedule",
+    )
+    _require_signature_prefix(
+        original_update,
+        f"{SCHEDULER_MODULE}.Scheduler._update_after_schedule",
+        ("self", "scheduler_output"),
+    )
     adapted = _adapt_split(original)
+
+    @functools.wraps(original_update)
+    def update_after_schedule(self, scheduler_output):
+        result = original_update(self, scheduler_output)
+        from .mamba_checkpoint_step import collect_checkpoint_targets
+
+        # The native schedule calls this hook just before returning its output.
+        # Keep schedule itself inspectable: the prefill delayer AST-rewrites it
+        # per EngineCore and deliberately rejects closure wrappers.
+        collect_checkpoint_targets(
+            scheduler_output,
+            self.kv_cache_config,
+            self.kv_cache_manager.coordinator.single_type_managers,
+        )
+        return result
 
     @functools.wraps(original)
     def split(
@@ -520,9 +706,12 @@ def apply_scheduler(module: ModuleType | None = None) -> bool:
         )
 
     setattr(split, _SCHEDULER_WRAPPER, True)
+    setattr(update_after_schedule, _SCHEDULER_WRAPPER, True)
     target.is_mamba_prefill_checkpoint_valid = is_mamba_prefill_checkpoint_valid
     target._hcu_original_checkpoint_split = original
+    target._hcu_original_checkpoint_update_after_schedule = original_update
     setattr(scheduler, name, split)
+    scheduler._update_after_schedule = update_after_schedule
     setattr(target, _SCHEDULER_MARKER, True)
     return True
 

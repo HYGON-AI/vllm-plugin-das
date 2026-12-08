@@ -21,9 +21,10 @@ def activate(context) -> None:
     if not _flag(_MASTER_SWITCH, default=True):
         return
 
-    from . import mooncake_pd
+    from . import mooncake_first_token, mooncake_pd
 
     mooncake_pd.apply()
+    mooncake_first_token.apply()
 
 
 def extension_spec() -> ExtensionSpec:
@@ -31,6 +32,8 @@ def extension_spec() -> ExtensionSpec:
         name="das-hcu-mooncake-pd",
         api_version=1,
         priority=58,
-        capabilities=frozenset({"mooncake-pd-stability", "mooncake-qsa-layout"}),
+        capabilities=frozenset(
+            {"mooncake-pd-stability", "mooncake-qsa-layout", "mooncake-first-token"}
+        ),
         activate=activate,
     )

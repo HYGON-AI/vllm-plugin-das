@@ -48,6 +48,8 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
+
 
 def maybe_wrap_ipv6_address(address: str) -> str:
     try:
@@ -437,6 +439,20 @@ async def _handle_completions(api: str, request: Request):
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info, prefill_dp_rank = get_next_client(request.app, "prefill")
+
+        if eligible(api, req_data):
+            decode_client_info = get_next_client(request.app, "decode")
+            return StreamingResponse(
+                stream_first_token(
+                    prefill_client_info,
+                    prefill_dp_rank,
+                    decode_client_info,
+                    api,
+                    req_data,
+                    request_id,
+                ),
+                media_type="text/event-stream",
+            )
 
         # Send request to prefill service. Fire-and-forget on purpose (it must
         # overlap with the decode leg), but the task is handed to

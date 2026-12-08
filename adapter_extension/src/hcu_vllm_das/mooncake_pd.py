@@ -358,15 +358,19 @@ def apply_to_module(module: ModuleType) -> bool:
         stale_err_reqs = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
-            if pull_meta is None or pull_meta.d_req_id in abandoned:
+            if (
+                pull_meta is None
+                or not any(group for group in pull_meta.local_block_ids)
+                or pull_meta.d_req_id in abandoned
+            ):
                 stale_err_reqs.append(req_id)
             else:
                 live_err_reqs.append(req_id)
         if stale_err_reqs:
             logger.warning(
                 "Ignoring stale Mooncake KV receive error for %s: %s. The "
-                "engine already finished or aborted these requests, so the "
-                "failure is not propagated.",
+                "requests are finished/aborted, notification-only, or "
+                "unknown locally, so the failure is not propagated.",
                 stale_err_reqs,
                 reason,
             )
@@ -374,11 +378,11 @@ def apply_to_module(module: ModuleType) -> bool:
                 pull_meta = pull_metas.pop(req_id, None)
                 if pull_meta is None or pull_meta.pull_tasks_count <= 0:
                     continue
-                if not any(group for group in pull_meta.local_block_ids):
-                    pull_meta.pull_tasks_count = 0
-                    continue
-                pull_meta.pull_tasks_count = 0
-                self.finished_recving_reqs.add(pull_meta.d_req_id)
+                pull_meta.pull_tasks_count -= 1
+                if pull_meta.pull_tasks_count == 0 and any(
+                    group for group in pull_meta.local_block_ids
+                ):
+                    self.finished_recving_reqs.add(pull_meta.d_req_id)
         if live_err_reqs:
             return orig_worker_handle_failed(self, pull_metas, live_err_reqs, reason)
 
