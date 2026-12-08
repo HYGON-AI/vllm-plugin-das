@@ -275,6 +275,11 @@ def validate_w4a8_execution(vllm_config):
     from .fullgraph_runner import is_qualified_config
 
     breakable = is_breakable_cudagraph_enabled()
+    from .tp_dp_graph import requested as tp_dp_graph_requested, validate_config as validate_tp_dp_graph
+
+    if tp_dp_graph_requested(vllm_config):
+        validate_tp_dp_graph(vllm_config, breakable=breakable)
+        return True
     if not (is_qualified_config(vllm_config, breakable=breakable)
             or _admits_image_prefix_graph(vllm_config, breakable=breakable)):
         raise NotImplementedError(

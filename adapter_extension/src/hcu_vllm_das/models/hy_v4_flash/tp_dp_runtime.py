@@ -11,10 +11,13 @@ def requested(config):
 
 def validate_config(config, *, enable_eplb=False):
     from .pd_runtime import parallel_pd_enabled
+    from .tp_dp_graph import requested as graph_requested, validate_config as validate_graph
 
     model, parallel = config.model_config, config.parallel_config
     if not requested(config):
         raise ValueError("Mixed TP/DP requires explicit hy4_flash_tp_dp=true")
+    if graph_requested(config) or not model.enforce_eager:
+        validate_graph(config)
     if (
         (parallel.tensor_parallel_size, parallel.data_parallel_size) not in ((2, 2), (2, 3), (2, 4), (4, 2))
         or not 0 <= parallel.data_parallel_rank < parallel.data_parallel_size
@@ -29,7 +32,7 @@ def validate_config(config, *, enable_eplb=False):
     ):
         raise ValueError("Mixed TP/DP trial requires TP2/DP2, TP2/DP3, TP2/DP4 or TP4/DP2 without EP/PP/CP/SP")
     if (
-        not model.enforce_eager or not config.use_v2_model_runner
+        not config.use_v2_model_runner
         or model.hf_text_config.model_type != "hy_v4_flash"
         or getattr(model.hf_text_config, "flash_deepep_native1536", False)
         or model.quantization != "compressed-tensors"
