@@ -299,6 +299,8 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("op_opt", "patch_activation")),
     _CallbackSpec(_adapter("op_opt", "patch_topk_topp_sampler")),
     _CallbackSpec(_adapter("op_opt", "patch_layers_utils")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen3_vl_patch_embed")),
+    _CallbackSpec(_adapter("op_opt", "patch_mm_encoder_fa")),
     _CallbackSpec(_adapter("op_opt", "patch_deep_gemm")),
     _CallbackSpec(_adapter("op_opt", "patch_deep_gemm_transform")),
     _CallbackSpec(_adapter("op_opt", "patch_scaled_mm_linear_kernel")),
@@ -870,6 +872,9 @@ def apply_worker_patches(vllm_config: object | None = None) -> None:
         from .framework_opt import patch_agrs_int8
 
         patch_agrs_int8.configure(config.dp_int8_allgather)
+        from .op_opt import patch_layers_utils
+
+        patch_layers_utils.configure_gemm_backend(config.gemm_backend)
         if vllm_config is not None:
             if isinstance(vllm_config, dict):
                 parallel_config = vllm_config.get("parallel_config")

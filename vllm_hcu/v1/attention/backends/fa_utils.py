@@ -500,21 +500,26 @@ def _gather_prefill_pages(arguments: dict[str, Any]) -> dict[str, Any] | None:
     max_q = arguments.get("max_seqlen_q")
     if max_q is None or int(max_q) <= 16:
         return None
-    # Only the leading ceil(seqused_k / page) table entries are real; the rest
-    # may hold stale page IDs that must not be pulled into the copy.
-    per_row = (seqused.long() + page - 1) // page
-    used = torch.arange(table.shape[1], device=table.device) < per_row[:, None]
-    ids = table.long()[used]
-    if ids.numel() == 0:
+    # On gfx946, GPU CUB sort/select after native prefix-prefill can hang.
+    # Copy only the per-sequence lengths to the host, then gather valid page
+    # slices without unique or boolean indexing. Shared pages may be copied
+    # more than once; remapping each reference preserves the attention inputs.
+    counts = ((seqused.detach().cpu().long() + page - 1) // page).tolist()
+    counts = [max(0, min(int(n), table.shape[1])) for n in counts]
+    if not sum(counts):
         return None
-    unique, inverse = torch.unique(ids, return_inverse=True)
+    ids = torch.cat([table[row, :count].long() for row, count in enumerate(counts) if count])
     remapped = torch.zeros_like(table)
-    remapped[used] = inverse.to(table.dtype)
+    offset = 0
+    for row, count in enumerate(counts):
+        if count:
+            remapped[row, :count] = torch.arange(offset, offset + count, device=table.device, dtype=table.dtype)
+            offset += count
     prepared = dict(arguments)
     prepared.update(
         q=q.contiguous(),
-        k=k.index_select(0, unique).contiguous(),
-        v=v.index_select(0, unique).contiguous(),
+        k=k.index_select(0, ids).contiguous(),
+        v=v.index_select(0, ids).contiguous(),
         block_table=remapped.contiguous(),
     )
     return prepared
