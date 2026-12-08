@@ -22,8 +22,7 @@ def validate_config(config, *, enable_eplb=False):
             or any(getattr(parallel, name) != 1 for name in (
                 'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
             or any(getattr(parallel, name, False) for name in (
-                'enable_dbo', 'enable_eplb', 'enable_elastic_ep',
-                'use_sequence_parallel_moe', 'enable_fault_tolerance'))
+                'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance'))
             or enable_eplb or parallel.eplb_config.num_redundant_experts != 0):
         raise ValueError('Native1536 LL trial requires intranode TP1DP4/8, TP2DP2/4 or TP4DP2 with EP=TP*DP')
     if (not model.enforce_eager or not config.use_v2_model_runner

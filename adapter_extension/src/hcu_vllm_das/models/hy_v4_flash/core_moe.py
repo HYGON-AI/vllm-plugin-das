@@ -195,6 +195,9 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 e_score_correction_bias=self.expert_bias,
                 shared_experts=None,
                 reduce_results=True,
+                # Keep replicated TP token rows; Core's SP eligibility hint
+                # does not select this model's expert activation layout.
+                is_sequence_parallel=False,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
             )
             if (config.hidden_size, config.num_experts, config.num_experts_per_tok) == (3072, 512, 16):

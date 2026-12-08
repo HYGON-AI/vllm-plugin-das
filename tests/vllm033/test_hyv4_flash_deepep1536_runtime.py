@@ -116,7 +116,6 @@ def test_core_expert_partition_preserves_dense_tp_and_dp(monkeypatch, tp, dp):
     ('parallel_config', 'prefill_context_parallel_size', 2),
     ('parallel_config', 'decode_context_parallel_size', 2),
     ('parallel_config', 'enable_dbo', True),
-    ('parallel_config', 'use_sequence_parallel_moe', True),
     ('model_config', 'enforce_eager', False),
     ('kernel_config', 'moe_backend', 'aiter'),
     ('scheduler_config', 'max_num_batched_tokens', 8192),
@@ -129,6 +128,26 @@ def test_unowned_runtime_rejected(section, field, value):
     setattr(getattr(cfg, section), field, value)
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('tp,dp', [(2, 2), (2, 4), (4, 2)])
+def test_real_parallel_hint_does_not_select_expert_sp(monkeypatch, tp, dp):
+    from vllm.config.parallel import ParallelConfig
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory, config as core
+
+    cfg = configuration(dp)
+    cfg.parallel_config = ParallelConfig(tensor_parallel_size=tp, data_parallel_size=dp,
+        data_parallel_size_local=dp, enable_expert_parallel=True,
+        all2all_backend='deepep_low_latency')
+    assert cfg.parallel_config.use_sequence_parallel_moe
+    runtime.validate_config(cfg)
+    factory = FusedMoEFactory.__globals__['make_parallel_config']
+    monkeypatch.setattr(core, 'get_dp_group', lambda: NS(rank_in_group=0))
+    monkeypatch.setattr(core, 'get_tensor_model_parallel_rank', lambda: 0)
+    actual = factory(tp_size=tp, dp_size=dp, pcp_size=1,
+                     is_sequence_parallel=False, parallel_config=cfg.parallel_config)
+    assert (actual.sp_size, actual.tp_size, actual.dp_size, actual.ep_size) == (1, 1, dp, tp * dp)
+    assert not actual.is_sequence_parallel
 
 
 @pytest.mark.parametrize('field', ['speculative_config', 'kv_transfer_config', 'lora_config'])
