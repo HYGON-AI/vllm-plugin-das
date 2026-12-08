@@ -111,6 +111,7 @@ def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode, k
     scheduler.requests = {'a': req}
     scheduler.use_v2_model_runner = True
     scheduler.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization="hcu_dsv41_ct_w4a8"),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
         kv_transfer_config=(SimpleNamespace(kv_role=kv_role, kv_connector=CONNECTOR,
                                            kv_connector_module_path=MODULE)
