@@ -765,3 +765,5 @@ raw canonical weights until post-load packing, include the provider policy in
 compile factors, and keep metadata/shuffle checks separate from GPU numerics,
 changing-input Graph and full GLM/MTP/HumanEval qualification. See
 ../../docs/validation/glm53-channel-fp8-candidate.md.
+
+For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](references/mimo-v2-flash-int8-v033.md). Preserve MOE_C mapping admission and native/fallback validation boundaries.
