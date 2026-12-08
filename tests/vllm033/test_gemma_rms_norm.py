@@ -33,7 +33,7 @@ def _reference(value, weight, epsilon: float):
 def _loaded_layers():
     import torch  # noqa: F401
 
-    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
     from vllm.plugins import load_general_plugins
 
@@ -41,7 +41,10 @@ def _loaded_layers():
 
     from hcu_vllm_das.gemma_rms_norm import HcuGemmaRMSNorm
 
-    return VllmConfig, set_current_vllm_config, GemmaRMSNorm, HcuGemmaRMSNorm
+    def cpu_config():
+        return VllmConfig(device_config=DeviceConfig(device="cpu"))
+
+    return cpu_config, set_current_vllm_config, GemmaRMSNorm, HcuGemmaRMSNorm
 
 
 def test_disabled_switch_falls_back_to_official_forward(

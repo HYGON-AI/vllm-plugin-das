@@ -904,6 +904,21 @@ require unused LightOp exports during extension activation. Explicit requests
 for the advertised RMS capability still receive startup preflight, and a failed
 admission remains visible to aggregate health checks even after disabling a switch.
 
+Gated RMSNorm normalizes the last dimension of Core's
+`[tokens, local_value_heads, head_dim]` inputs. Leading dimensions are flattened
+for the two-dimensional native ABI, strided inputs/gates are made contiguous,
+and the original output shape is restored. The verified row limit applies to
+the product of leading dimensions. Both vendor and fallback outputs are
+contiguous, matching the custom op's fake output metadata.
+Explicit Core `-rms_norm_gated` and `-gemma_rms_norm` directives take precedence
+over the Plugin defaults; Core still validates conflicting directives.
+
+HCU decode registers Core's Qwen attention OOT implementation to prevent the
+independent fused MTP frontend from bypassing the selected HCU decode leaves.
+Explicit HCU Triton selection or master OFF retains Core's original fused-MTP
+eligibility. `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile
+factor that invalidates graphs using the previous model routes or fake layout.
+
 The causal conv1d wrapper validates the Core ABI before publication, without
 importing the optional vendor. The first eligible GDN call resolves and validates
 the vendor once. A missing or incompatible vendor fails that call and remains

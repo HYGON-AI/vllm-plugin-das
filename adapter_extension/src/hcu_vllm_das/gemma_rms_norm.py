@@ -14,6 +14,7 @@ from __future__ import annotations
 import torch
 
 from vllm import envs
+from vllm.model_executor.custom_op import get_cached_compilation_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -98,7 +99,12 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
         the per-call gate.
         """
 
-        return gemma_rms_norm_enabled() or super().enabled()
+        # Preserve Core's directive validation and explicit native rollback.
+        core_enabled = super().enabled()
+        custom_ops = get_cached_compilation_config().custom_ops
+        return core_enabled or (
+            gemma_rms_norm_enabled() and f"-{cls.name}" not in custom_ops
+        )
 
     def _can_use_lightop(
         self,

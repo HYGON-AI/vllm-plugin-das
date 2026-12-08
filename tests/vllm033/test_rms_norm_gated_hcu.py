@@ -49,7 +49,6 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
     load_general_plugins()
     from hcu_vllm_das.rms_norm_gated import (
         HcuRMSNormGated,
-        _hcu_lightop_qwen_rmsnorm_gated_impl,
     )
     from hcu_vllm_das.extension import get_lightop_gated_norm
 
@@ -84,7 +83,7 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
             z = torch.randn((rows, 128), dtype=torch.bfloat16, device=device)
             ref = _reference_rms_norm_gated(x, z, layer.weight, layer.eps)
             before = len(calls)
-            out = _hcu_lightop_qwen_rmsnorm_gated_impl(x, z, layer.weight, layer.eps)
+            out = layer(x, z)
             assert len(calls) == before + (rows != 37)
             torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
@@ -107,4 +106,102 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
         ref2 = _reference_rms_norm_gated(new_x, new_z, layer.weight, layer.eps)
         torch.testing.assert_close(g_out, ref2, atol=2e-2, rtol=2e-2)
     assert calls
+    record_property("lightop_native_calls", len(calls))
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_hcu_gated_norm_opcheck_transposed_input(monkeypatch, record_property, width):
+    if not torch.cuda.is_available():
+        pytest.skip("HCU GPU required")
+
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    import hcu_vllm_das.rms_norm_gated  # Register the actual vLLM custom op.
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls = []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(tuple(args[0].shape))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
+    x = torch.randn(4, 16, width, device="cuda", dtype=torch.bfloat16).transpose(0, 1)
+    z = torch.randn(16, 4, width * 2, device="cuda", dtype=x.dtype)[..., ::2]
+    weight = torch.randn(width, device="cuda", dtype=x.dtype)
+    op = torch.ops.vllm.hcu_lightop_qwen_rmsnorm_gated.default
+    output = op(x, z, weight, 1e-6)
+    assert x.stride() == (width, 16 * width, 1)
+    assert output.stride() == (4 * width, width, 1)
+    torch.testing.assert_close(output, _reference_rms_norm_gated(x, z, weight, 1e-6),
+                               rtol=2e-2, atol=2e-2)
+    result = torch.library.opcheck(op, (x, z, weight, 1e-6), rtol=2e-2, atol=2e-2)
+    assert set(result.values()) == {"SUCCESS"}
+    assert calls and set(calls) == {(64, width)}
+    record_property("lightop_native_calls", len(calls))
+
+
+@pytest.mark.parametrize("width", [128, 256])
+@pytest.mark.parametrize("layout", ["contiguous", "split-gate", "strided-last"])
+def test_core_output_projection_hits_lightop_for_three_dimensional_inputs(
+    monkeypatch, record_property, width, layout,
+):
+    from types import SimpleNamespace
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+    from vllm.plugins import load_general_plugins
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    load_general_plugins()
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls = []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        assert args[0].ndim == args[4].ndim == 2
+        assert args[0].is_contiguous() and args[4].is_contiguous()
+        calls.append(tuple(args[0].shape))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
+    with set_current_vllm_config(VllmConfig()):
+        norm = RMSNormGated(width, eps=1e-6, norm_before_gate=True, activation="silu",
+                            device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(4, 16, width, device="cuda", dtype=torch.bfloat16)
+        if layout == "split-gate":
+            z = torch.randn(4, 48 * width, device="cuda", dtype=x.dtype)[:, -16 * width:].reshape_as(x)
+        elif layout == "strided-last":
+            z = torch.randn(4, 16, width * 2, device="cuda", dtype=x.dtype)[..., ::2]
+        else:
+            z = torch.randn_like(x)
+        model = SimpleNamespace(norm=norm, out_proj=lambda value: (value, None))
+
+        def forward():
+            return QwenGatedDeltaNetAttention._output_projection(model, x, z)
+
+        before_x, before_z = x.clone(), z.clone()
+        out = forward()
+        expected = _reference_rms_norm_gated(x, z, norm.weight, norm.eps).flatten(-2)
+        torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(x, before_x, rtol=0, atol=0)
+        torch.testing.assert_close(z, before_z, rtol=0, atol=0)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = forward()
+        x.copy_(torch.randn_like(x))
+        z.copy_(torch.randn_like(z))
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = _reference_rms_norm_gated(x, z, norm.weight, norm.eps).flatten(-2)
+        torch.testing.assert_close(graph_out, expected, rtol=2e-2, atol=2e-2)
+    assert calls == [(64, width), (64, width)]
     record_property("lightop_native_calls", len(calls))

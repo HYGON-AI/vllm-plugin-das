@@ -71,6 +71,12 @@ assert hashes[(' yes ','off')] == hashes[('1','0')]
 assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
+route_factor = 'VLLM_HCU_DAS_GDN_MODEL_ROUTING'
+assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v3'
+current_route_hash = aot_compile_hash_factors(config)
+getter = envs.environment_variables.pop(route_factor)
+assert aot_compile_hash_factors(config) != current_route_hash
+envs.environment_variables[route_factor] = getter
 
 for name in ['VLLM_HCU_USE_CUSTOM_OPS', 'VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM',
              'VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D']:
@@ -110,6 +116,7 @@ def test_normal_compile_factor_tracks_fusion_policy(monkeypatch, value, expected
 
 
 @pytest.mark.parametrize("factor", ["VLLM_HCU_DAS_RMS_NORM_ENABLED",
+                                  "VLLM_HCU_DAS_GDN_MODEL_ROUTING",
                                   "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"])
 def test_compile_factor_conflict_does_not_publish_partial_state(factor):
     other = lambda: False

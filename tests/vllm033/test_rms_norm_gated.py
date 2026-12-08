@@ -45,7 +45,7 @@ def test_environment_policy_and_compile_factor(
 def test_disabled_switch_uses_official_native_or_cuda(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNormGated
     from vllm.plugins import load_general_plugins
 
@@ -54,7 +54,7 @@ def test_disabled_switch_uses_official_native_or_cuda(
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
         layer = RMSNormGated(128, eps=1e-6, norm_before_gate=True, activation="silu")
         assert isinstance(layer, HcuRMSNormGated)
         x = torch.randn((4, 128), dtype=torch.bfloat16)

@@ -44,7 +44,23 @@ class _FakeTensor(torch.Tensor):
         return self._fake_cuda
 
 
-def _make_fake_core(calls: list[tuple[str, dict]]):
+def _make_fake_core(calls: list[tuple[str, dict]], *, registry=None):
+    registry = {} if registry is None else registry
+
+    class QwenGatedDeltaNetAttention:
+        def __init__(self, config, vllm_config, prefix="", gqa_interleaved_layout=False,
+                     reduce_results=True):
+            self.enable_fused_gdn_spec_decode = True
+
+        def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
+            return True
+
+        @classmethod
+        def register_oot(cls, candidate):
+            assert cls.__name__ not in registry
+            registry[cls.__name__] = candidate
+            return candidate
+
     def orig_sigmoid(
         A_log, a, b, dt_bias, q, k, v, beta=1.0, threshold=20.0, scale=None,
         initial_state=None, inplace_final_state=True, cu_seqlens=None,
@@ -62,10 +78,13 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
         return (out, initial_state)
 
     qwen = SimpleNamespace(
+        QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention,
         fused_sigmoid_gating_delta_rule_update=orig_sigmoid,
         fused_recurrent_gated_delta_rule_packed_decode=orig_recurrent,
     )
     modules = {
+        gdn_decode._CUSTOM_OP_MODULE: SimpleNamespace(op_registry_oot=registry,
+            op_registry={"qwen_gated_delta_net_attention": QwenGatedDeltaNetAttention}),
         gdn_decode._TARGET_MODULE: qwen,
         "vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating": SimpleNamespace(
             fused_sigmoid_gating_delta_rule_update=orig_sigmoid
@@ -394,3 +413,45 @@ def test_recursive_install_fails_without_deadlock() -> None:
         gdn_decode.install(importer=reentrant_importer)
     with pytest.raises(RuntimeError, match="recursive HCU GDN decode activation"):
         gdn_decode.check_health()
+
+
+@pytest.mark.parametrize("bad", ["foreign_slot", "constructor_abi", "predicate_abi"])
+def test_model_oot_preflight_rejects_drift_before_any_publication(monkeypatch, bad):
+    qwen, modules = _make_fake_core([])
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
+    if bad == "foreign_slot":
+        registry[gdn_decode._ATTENTION_CLASS] = object()
+    elif bad == "constructor_abi":
+        monkeypatch.setattr(qwen.QwenGatedDeltaNetAttention, "__init__", lambda wrong: None)
+    else:
+        monkeypatch.setattr(qwen.QwenGatedDeltaNetAttention, "_can_use_fused_gdn_mtp_decode", lambda wrong: False)
+    original_registry = dict(registry)
+    originals = [getattr(qwen, name) for name in gdn_decode._DECODE_OPS]
+    with pytest.raises(gdn_backend.GdnAbiError):
+        gdn_decode.install(importer=modules.__getitem__,
+            aiter_importer=lambda _: _make_fake_aiter([]),
+            boltops_importer=lambda _: _make_fake_boltops([]))
+    assert registry == original_registry
+    assert qwen.GDN_AITER_TRITON_AVAILABLE is True
+    assert all(getattr(qwen, name) is original
+               for name, original in zip(gdn_decode._DECODE_OPS, originals))
+
+
+@pytest.mark.parametrize("owner", ["oot_registry", "core_registry", "core_alias"])
+def test_model_oot_health_detects_replaced_owner(owner):
+    qwen, modules = _make_fake_core([])
+    assert gdn_decode.install(importer=modules.__getitem__,
+        aiter_importer=lambda _: _make_fake_aiter([]),
+        boltops_importer=lambda _: _make_fake_boltops([]))
+    registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
+    if owner == "oot_registry":
+        registry[gdn_decode._ATTENTION_CLASS] = object()
+    elif owner == "core_registry":
+        modules[gdn_decode._CUSTOM_OP_MODULE].op_registry.clear()
+    else:
+        qwen.QwenGatedDeltaNetAttention = object()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_decode.check_health()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_decode.install()

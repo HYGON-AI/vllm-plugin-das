@@ -133,6 +133,11 @@ class SelectionTests(unittest.TestCase):
                 self.assertNotIn(cpu, test_files(tier))
         for tier in ('device', 'device-gfx938'):
             self.assertEqual(test_files(tier).count('tests/vllm033/test_gdn_lifecycle_hcu.py'), 1)
+        for name in ('test_qwen_gdn_model_routing.py', 'test_rms_norm_gated_opcheck.py'):
+            path = f'tests/vllm033/{name}'
+            self.assertIn(path, test_files('portable'))
+            for tier in ('device', 'device-gfx938'):
+                self.assertNotIn(path, test_files(tier))
 
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))

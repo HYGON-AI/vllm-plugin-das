@@ -22,7 +22,8 @@ def canonical_gdn_runtime(importer=importlib.import_module):
     custom_op = importer(gdn_prefill._CUSTOM_OP_MODULE)
     registry = custom_op.op_registry_oot
     missing = object()
-    oot = registry.get("ChunkGatedDeltaRule", missing)
+    oot = {name: registry.get(name, missing)
+           for name in ("ChunkGatedDeltaRule", gdn_decode._ATTENTION_CLASS)}
     saved = []
 
     def replace(owner, name, value):
@@ -48,13 +49,15 @@ def canonical_gdn_runtime(importer=importlib.import_module):
         replace(qwen, "_resolve_gdn_prefill_backend",
                 inspect.unwrap(qwen._resolve_gdn_prefill_backend))
         replace(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
-        registry.pop("ChunkGatedDeltaRule", None)
+        for name in oot:
+            registry.pop(name, None)
         yield
     finally:
-        if oot is missing:
-            registry.pop("ChunkGatedDeltaRule", None)
-        else:
-            registry["ChunkGatedDeltaRule"] = oot
+        for name, value in oot.items():
+            if value is missing:
+                registry.pop(name, None)
+            else:
+                registry[name] = value
         for owner, name, value in reversed(saved):
             if value is missing:
                 if hasattr(owner, name):

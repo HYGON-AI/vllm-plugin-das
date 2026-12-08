@@ -32,7 +32,8 @@ def test_device_scope_restores_all_incoming_publications_and_state(
     monkeypatch, incoming, raise_in_test,
 ):
     chunk, prefill_modules = prefill_contracts._make_fake_core([])
-    decode_qwen, decode_modules = decode_contracts._make_fake_core([])
+    decode_qwen, decode_modules = decode_contracts._make_fake_core(
+        [], registry=prefill_modules[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot)
     qwen = prefill_modules[gdn_prefill._CHUNK_OP_MODULE]
     vars(qwen).update(vars(decode_qwen))
     qwen.GDN_AITER_TRITON_AVAILABLE = True

@@ -42,6 +42,8 @@ from .gdn_backend import (
 )
 
 _TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
+_CUSTOM_OP_MODULE = "vllm.model_executor.custom_op"
+_ATTENTION_CLASS = "QwenGatedDeltaNetAttention"
 _CANONICAL_LEAVES = (
     (
         "fused_sigmoid_gating_delta_rule_update",
@@ -58,7 +60,7 @@ _AITER_SIGMOID_HEAD_DIMS = frozenset({32, 64, 128, 256, 512})
 _lock = threading.RLock()
 _installing = False
 _failure: str | None = None
-_installed: tuple[ModuleType, dict[str, Callable], dict[str, Callable]] | None = None
+_installed: tuple[ModuleType, dict[str, Callable], dict[str, Callable], object] | None = None
 _plan_state: tuple[dict[str, dict[str, Callable]], dict[str, str]] | None = None
 
 
@@ -327,6 +329,54 @@ def _default_resolvers_by_op(
     }
 
 
+def _prepare_decode_attention_oot(qwen, importer):
+    """Keep Core's independent fused MTP path behind the selected HCU backend."""
+    target = getattr(qwen, _ATTENTION_CLASS, None)
+    if not isinstance(target, type) or not callable(getattr(target, "register_oot", None)):
+        raise GdnAbiError(f"{_TARGET_MODULE}.{_ATTENTION_CLASS}.register_oot is unavailable")
+    require_exact_signature(
+        target.__init__, f"{_ATTENTION_CLASS}.__init__",
+        positional=("self", "config", "vllm_config", "prefix", "gqa_interleaved_layout", "reduce_results"),
+        defaults={"prefix": "", "gqa_interleaved_layout": False, "reduce_results": True},
+    )
+    require_exact_signature(
+        getattr(target, "_can_use_fused_gdn_mtp_decode", None),
+        f"{_ATTENTION_CLASS}._can_use_fused_gdn_mtp_decode",
+        positional=("self", "attn_metadata"),
+    )
+    custom_op = importer(_CUSTOM_OP_MODULE)
+    core_registry = getattr(custom_op, "op_registry", None)
+    if (not isinstance(core_registry, dict)
+            or core_registry.get("qwen_gated_delta_net_attention") is not target):
+        raise GdnAbiError(f"{_ATTENTION_CLASS} has a foreign Core owner")
+    registry = getattr(custom_op, "op_registry_oot", None)
+    if not isinstance(registry, dict):
+        raise GdnAbiError(f"{_CUSTOM_OP_MODULE}.op_registry_oot is unavailable")
+    existing = registry.get(_ATTENTION_CLASS)
+    if existing is not None:
+        if (not isinstance(existing, type) or not issubclass(existing, target)
+                or not getattr(existing, "_hcu_gdn_decode_owner", False)):
+            raise GdnAbiError(f"{_ATTENTION_CLASS} OOT slot has a foreign owner")
+        return custom_op, existing, None
+
+    class HcuQwenGatedDeltaNetAttention(target):
+        _hcu_gdn_decode_owner = True
+
+        @property
+        def enable_fused_gdn_spec_decode(self):
+            return self._hcu_core_fused_spec_decode and gdn_decode_backend() == TRITON
+
+        @enable_fused_gdn_spec_decode.setter
+        def enable_fused_gdn_spec_decode(self, enabled):
+            self._hcu_core_fused_spec_decode = enabled
+
+        def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
+            return (gdn_decode_backend() == TRITON
+                    and super()._can_use_fused_gdn_mtp_decode(attn_metadata))
+
+    return custom_op, HcuQwenGatedDeltaNetAttention, target
+
+
 def compile_identity() -> str:
     """Return the frozen per-op provider/source compile identity for decode."""
     requested = requested_backend("decode")
@@ -379,7 +429,7 @@ def install(
                 # so VLLM_ROCM_USE_AITER=1 cannot bypass the explicit Triton choice.
                 if getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
                     setattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
-                    _installed = (qwen, {}, {})
+                    _installed = (qwen, {}, {}, None)
                     return True
                 return False
 
@@ -391,6 +441,7 @@ def install(
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
+            custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
             wrappers, resolvers_by_op, selectors = _build_wrappers(
                 originals,
                 aiter_importer=vendor_aiter,
@@ -406,6 +457,8 @@ def install(
             if _failure is not None:
                 raise RuntimeError(_failure)
             try:
+                if register_target is not None:
+                    register_target.register_oot(oot_cls)
                 # Disable Core's ROCm AITER single-token fast path so single-token
                 # decode routes through our HCU decode wrappers and slot-0 guard.
                 if hasattr(qwen, "GDN_AITER_TRITON_AVAILABLE"):
@@ -419,7 +472,8 @@ def install(
                 )
                 raise RuntimeError(_failure) from exc
             _plan_state = (resolvers_by_op, frozen_identities)
-            _installed = (qwen, originals, wrappers)
+            _installed = (qwen, originals, wrappers,
+                          (custom_op, oot_cls, getattr(qwen, _ATTENTION_CLASS)))
             return True
         finally:
             _installing = False
@@ -429,9 +483,19 @@ def check_owned() -> bool:
     """Report whether all installed decode rebindings are still owned."""
     if _installed is None:
         return False
-    qwen, _, wrappers = _installed
+    qwen, _, wrappers, oot_state = _installed
     if getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
         return False
+    if oot_state is not None:
+        custom_op, oot_cls, target = oot_state
+        registry = getattr(custom_op, "op_registry_oot", None)
+        if not isinstance(registry, dict) or registry.get(_ATTENTION_CLASS) is not oot_cls:
+            return False
+        core_registry = getattr(custom_op, "op_registry", None)
+        if (getattr(qwen, _ATTENTION_CLASS, None) is not target
+                or not isinstance(core_registry, dict)
+                or core_registry.get("qwen_gated_delta_net_attention") is not target):
+            return False
     return all(
         getattr(qwen, name, None) is wrapper
         for name, wrapper in wrappers.items()

@@ -31,6 +31,7 @@ def test_activated_plugin_survives_gdn_qualification_scope(monkeypatch):
         qwen.fused_sigmoid_gating_delta_rule_update,
         chunk.chunk_gated_delta_rule_fwd_h,
         op_registry_oot["ChunkGatedDeltaRule"],
+        op_registry_oot["QwenGatedDeltaNetAttention"],
     )
     with canonical_gdn_runtime():
         assert gdn_prefill._installed is None
@@ -44,6 +45,7 @@ def test_activated_plugin_survives_gdn_qualification_scope(monkeypatch):
         qwen.fused_sigmoid_gating_delta_rule_update,
         chunk.chunk_gated_delta_rule_fwd_h,
         op_registry_oot["ChunkGatedDeltaRule"],
+        op_registry_oot["QwenGatedDeltaNetAttention"],
     )
     assert all(before is after for before, after in zip(incoming, restored))
     extension.check_health()

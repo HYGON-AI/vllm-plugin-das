@@ -21,6 +21,7 @@ _GDN_PREFILL_BACKEND_SWITCH = "VLLM_HCU_GDN_PREFILL_BACKEND"
 _GDN_PREFILL_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_PREFILL_BACKEND"
 _GDN_DECODE_BACKEND_SWITCH = "VLLM_HCU_GDN_DECODE_BACKEND"
 _GDN_DECODE_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_DECODE_BACKEND"
+_GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
 _GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
@@ -150,6 +151,11 @@ def gdn_decode_compile_identity() -> str:
     return gdn_decode.compile_identity()
 
 
+def gdn_model_routing_compile_identity() -> str:
+    """Invalidate model graphs when routing or gated-norm metadata changes."""
+    return "qwen-gdn-model-v3"
+
+
 def fp8_fusions_enabled() -> bool:
     """Allow qualified FP8 fusions by default; honor every master OFF value.
 
@@ -217,6 +223,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _CAUSAL_CONV1D_COMPILE_FACTOR: causal_conv1d_enabled,
         _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_compile_identity,
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
+        _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.

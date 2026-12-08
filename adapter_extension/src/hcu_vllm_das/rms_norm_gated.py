@@ -9,6 +9,7 @@ import logging
 import torch
 
 from vllm import envs
+from vllm.model_executor.custom_op import get_cached_compilation_config
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -59,7 +60,7 @@ def _vllm_qwen_rmsnorm_gated_fallback(
         group_size=None,
         norm_before_gate=True,
         activation="silu",
-    )
+    ).contiguous()
 
 
 def _is_lightop_runtime_tensor_eligible(
@@ -68,21 +69,18 @@ def _is_lightop_runtime_tensor_eligible(
     weight: torch.Tensor,
 ) -> bool:
     return (
-        x.ndim == 2
-        and z.ndim == 2
+        x.ndim >= 2
         and weight.ndim == 1
-        and x.shape[0] in _VERIFIED_QWEN_ROWS
-        and x.shape[1] in _VERIFIED_QWEN_WIDTHS
+        and x.shape[-1] in _VERIFIED_QWEN_WIDTHS
+        and x.numel() // x.shape[-1] in _VERIFIED_QWEN_ROWS
         and z.shape == x.shape
-        and weight.shape[0] == x.shape[1]
+        and weight.shape[0] == x.shape[-1]
         and x.dtype is torch.bfloat16
         and z.dtype is x.dtype
         and weight.dtype is x.dtype
         and x.is_cuda
         and z.device == x.device
         and weight.device == x.device
-        and x.is_contiguous()
-        and z.is_contiguous()
         and weight.is_contiguous()
     )
 
@@ -100,7 +98,13 @@ def _hcu_lightop_qwen_rmsnorm_gated_impl(
     if layer_norm_fwd_1pass_opt is None:
         return _vllm_qwen_rmsnorm_gated_fallback(x, z, weight, eps)
 
-    rows, width = x.shape
+    output_shape = x.shape
+    width = x.shape[-1]
+    # Core passes [tokens, value_heads, head_dim], including split gate views.
+    # The native ABI normalizes rows; materialize layouts it cannot represent.
+    x = x.reshape(-1, width).contiguous()
+    z = z.reshape(-1, width).contiguous()
+    rows = x.shape[0]
     output = torch.empty_like(x)
     rstd = torch.empty((rows,), dtype=torch.float32, device=x.device)
     compute_units = torch.cuda.get_device_properties(x.device).multi_processor_count
@@ -127,7 +131,7 @@ def _hcu_lightop_qwen_rmsnorm_gated_impl(
             True,
             "silu",
         )
-    return output
+    return output.reshape(output_shape)
 
 
 def _hcu_lightop_qwen_rmsnorm_gated_fake(
@@ -137,7 +141,9 @@ def _hcu_lightop_qwen_rmsnorm_gated_fake(
     eps: float,
 ) -> torch.Tensor:
     del z, weight, eps
-    return torch.empty_like(x)
+    # The native ABI materializes contiguous rows, including for transposed x.
+    # Match that layout instead of preserving x's strides in compiled graphs.
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 direct_register_custom_op(
@@ -155,12 +161,12 @@ def _is_qwen_gated_rmsnorm_eligible(
 ) -> bool:
     if not rms_norm_gated_enabled() or envs.VLLM_BATCH_INVARIANT:
         return False
-    if x.ndim != 2 or x.shape[1] not in _VERIFIED_QWEN_WIDTHS:
+    if x.ndim < 2 or x.shape[-1] not in _VERIFIED_QWEN_WIDTHS:
         return False
-    if z is None or z.ndim != 2 or z.shape[1] != x.shape[1]:
+    if z is None or z.shape != x.shape:
         return False
     weight = layer.weight
-    if not x.is_cuda or weight.ndim != 1 or weight.shape[0] != x.shape[1]:
+    if not x.is_cuda or weight.ndim != 1 or weight.shape[0] != x.shape[-1]:
         return False
     if (
         x.dtype is not torch.bfloat16
@@ -168,7 +174,7 @@ def _is_qwen_gated_rmsnorm_eligible(
         or weight.dtype is not torch.bfloat16
     ):
         return False
-    if not (x.is_contiguous() and z.is_contiguous() and weight.is_contiguous()):
+    if not weight.is_contiguous():
         return False
     if x.device != z.device or x.device != weight.device:
         return False
@@ -189,7 +195,13 @@ class HcuRMSNormGated(RMSNormGated):
 
     @classmethod
     def enabled(cls) -> bool:
-        return rms_norm_gated_enabled() or super().enabled()
+        # Evaluate Core first so conflicting directives retain its error, and
+        # an explicit negative directive always wins over the Plugin default.
+        core_enabled = super().enabled()
+        custom_ops = get_cached_compilation_config().custom_ops
+        return core_enabled or (
+            rms_norm_gated_enabled() and f"-{cls.name}" not in custom_ops
+        )
 
     def forward_hip(
         self,
