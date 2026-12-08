@@ -45,13 +45,19 @@ if hasattr(os, "register_at_fork"):
 
 
 def _owned():
-    _, mapping, classes, core_class = _publication
+    _, mapping, classes, core_class, convertors, convertor = _publication
     module = import_module(_CONFIG_MODULE)
     return (
         import_module("transformers").CONFIG_MAPPING is mapping
         and import_module("vllm.transformers_utils.configs.hy_v4").HYV4Config
         is core_class
         and core_class.model_type == "hy_v4"
+        and import_module("vllm.transformers_utils.model_arch_config_convertor").MODEL_ARCH_CONFIG_CONVERTORS
+        is convertors
+        and import_module("vllm.config.model").MODEL_ARCH_CONFIG_CONVERTORS is convertors
+        and import_module("hcu_vllm_das.models.hy_v4_flash.arch_config").FlashModelArchConfigConvertor
+        is convertor
+        and all(convertors.get(key) is convertor for key, _ in _TYPES)
         and all(mapping[key] is cls and cls.model_type == key
                 and getattr(module, symbol) is cls
                 for (key, symbol), cls in zip(_TYPES, classes))
@@ -118,12 +124,26 @@ def activate(context: ExtensionContext):
             core_class = import_module("vllm.transformers_utils.configs.hy_v4").HYV4Config
             if core_class.model_type != "hy_v4":
                 raise FlashConfigError("official HYV4 config identity is incompatible")
+            # Core's converter imports config.model_arch; initialize its config
+            # package first so fresh spawned workers avoid a circular import.
+            convertors = import_module("vllm.config.model").MODEL_ARCH_CONFIG_CONVERTORS
+            if import_module(
+                "vllm.transformers_utils.model_arch_config_convertor"
+            ).MODEL_ARCH_CONFIG_CONVERTORS is not convertors:
+                raise FlashConfigError("Core architecture converter registry identity differs")
+            if any(key in convertors for key, _ in _TYPES):
+                raise FlashConfigError("Flash already has an architecture converter owner")
+            convertor = import_module(
+                "hcu_vllm_das.models.hy_v4_flash.arch_config"
+            ).FlashModelArchConfigConvertor
             if _failure is not None:
                 _fatal(_failure)
             try:
                 for (key, _), cls in zip(_TYPES, classes):
                     transformers.AutoConfig.register(key, cls)
-                _publication = (os.getpid(), mapping, classes, core_class)
+                for key, _ in _TYPES:
+                    convertors[key] = convertor
+                _publication = (os.getpid(), mapping, classes, core_class, convertors, convertor)
                 check_health()
             except BaseException:
                 _fatal("Flash config registration commit failed; use a fresh process")
