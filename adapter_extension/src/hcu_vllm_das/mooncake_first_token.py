@@ -45,6 +45,12 @@ _COMPLETION_MARKER = "_hcu_first_token_completion_applied"
 _COMPLETION_WRAPPER = "_hcu_first_token_completion_wrapper"
 _MOONCAKE_MARKER = "_hcu_first_token_mooncake_applied"
 _MOONCAKE_WRAPPER = "_hcu_first_token_mooncake_wrapper"
+_ENGINE_RUNNER_MARKER = "_hcu_first_token_engine_runner_applied"
+_ENGINE_RUNNER_WRAPPER = "_hcu_first_token_engine_runner_wrapper"
+_ENGINE_RUNNER_TARGETS = (
+    ("vllm.v1.engine.async_llm", "AsyncLLM"),
+    ("vllm.v1.engine.llm_engine", "LLMEngine"),
+)
 
 
 class FirstTokenCompatibilityError(RuntimeError):
@@ -64,6 +70,53 @@ def _require_signature_prefix(fn, label: str, prefix: tuple[str, ...]) -> None:
         raise FirstTokenCompatibilityError(
             f"{label} signature changed: expected prefix {prefix}, got {params}"
         )
+
+
+def _is_v2_model_runner_enabled(owner) -> bool:
+    flag = getattr(owner, "_hcu_use_v2_model_runner", None)
+    if flag is not None:
+        return bool(flag)
+    vllm_config = getattr(owner, "vllm_config", None)
+    if vllm_config is not None:
+        resolved = getattr(vllm_config, "use_v2_model_runner", None)
+        if resolved is not None:
+            return bool(resolved)
+    from vllm import envs
+
+    return bool(envs.VLLM_USE_V2_MODEL_RUNNER)
+
+
+def apply_engine_runner_binding() -> int:
+    """Propagate resolved vllm_config.use_v2_model_runner onto OutputProcessor."""
+    applied = 0
+    for mod_name, cls_name in _ENGINE_RUNNER_TARGETS:
+        try:
+            mod = import_module(mod_name)
+        except Exception:
+            continue
+        cls = getattr(mod, cls_name, None)
+        if not isinstance(cls, type) or getattr(cls, _ENGINE_RUNNER_MARKER, False):
+            continue
+        orig_init = getattr(cls, "__init__", None)
+        if not callable(orig_init):
+            continue
+
+        @functools.wraps(orig_init)
+        def init_with_runner_flag(self, *args, _orig=orig_init, **kwargs):
+            _orig(self, *args, **kwargs)
+            output_processor = getattr(self, "output_processor", None)
+            vllm_config = getattr(self, "vllm_config", None)
+            if output_processor is not None and vllm_config is not None:
+                resolved = getattr(vllm_config, "use_v2_model_runner", None)
+                if resolved is not None:
+                    output_processor._hcu_use_v2_model_runner = bool(resolved)
+
+        setattr(init_with_runner_flag, _ENGINE_RUNNER_WRAPPER, True)
+        cls._hcu_original_first_token_init = orig_init
+        cls.__init__ = init_with_runner_flag
+        setattr(cls, _ENGINE_RUNNER_MARKER, True)
+        applied += 1
+    return applied
 
 
 def apply_output_processor(module: ModuleType | None = None) -> bool:
@@ -102,8 +155,6 @@ def apply_output_processor(module: ModuleType | None = None) -> bool:
         # Validate before EngineCore admission so malformed internal protocol
         # requests become API errors instead of crashing the scheduler process.
         if handoff is not None:
-            from vllm import envs
-
             sampling = request.sampling_params
             if params.get("do_remote_decode") and sampling.max_tokens != 1:
                 raise ValueError("HCU first-token producer requires max_tokens=1")
@@ -120,7 +171,7 @@ def apply_output_processor(module: ModuleType | None = None) -> bool:
                     # abort_immediately release request and returns immediately
                     # without hanging waiting for an OutputProcessor output.
                     raise ValueError("HCU first-token release-only notification")
-                if not envs.VLLM_USE_V2_MODEL_RUNNER:
+                if not _is_v2_model_runner_enabled(self):
                     raise ValueError("HCU first-token handoff requires V2 model runner")
                 if sampling.max_tokens is None or sampling.max_tokens <= 1:
                     raise ValueError("HCU first-token decode requires max_tokens > 1")
@@ -134,6 +185,8 @@ def apply_output_processor(module: ModuleType | None = None) -> bool:
     cls._hcu_original_add_request = add_request
     cls.add_request = hcu_add_request
     setattr(cls, _OUTPUT_MARKER, True)
+    if module is None:
+        apply_engine_runner_binding()
     return True
 
 
@@ -238,9 +291,7 @@ def apply_mooncake_scheduler(module: ModuleType | None = None) -> bool:
                 # request_finished sends the empty receive notification.
                 request.abort_immediately = True
                 return
-            from vllm import envs
-
-            if not envs.VLLM_USE_V2_MODEL_RUNNER:
+            if not _is_v2_model_runner_enabled(self):
                 raise ValueError("HCU first-token handoff requires V2 model runner")
             token_id = seed_token(params, request.num_prompt_tokens)
             if request.max_tokens is None or request.max_tokens <= 1:

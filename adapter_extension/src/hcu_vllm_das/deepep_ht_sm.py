@@ -227,6 +227,30 @@ def _resolve_hidden_bytes(manager: object) -> int | None:
     return None
 
 
+# DeepEP C++ Buffer constructor enforces num_nvl_bytes / num_rdma_bytes < INT_MAX
+# and alignment to NUM_BUFFER_ALIGNMENT_BYTES. Cap auto-sizing at 2046 MiB
+# (2 MiB aligned, strictly below INT_MAX = 2,147,483,647).
+_MAX_AUTO_BUFFER_BYTES = 2046 * 1024 * 1024
+
+
+def _cap_auto_buffer_bytes(
+    req_bytes: int, kind: str, sms: int, num_ranks: int, hidden_bytes: int
+) -> int:
+    if req_bytes > _MAX_AUTO_BUFFER_BYTES:
+        logger.warning(
+            "HCU DeepEP HT %s hint %d exceeds INT_MAX backend limit; clamping "
+            "auto-sized buffer to %d for sms=%d, ep=%d, hidden_bytes=%d",
+            kind,
+            req_bytes,
+            _MAX_AUTO_BUFFER_BYTES,
+            sms,
+            num_ranks,
+            hidden_bytes,
+        )
+        return _MAX_AUTO_BUFFER_BYTES
+    return req_bytes
+
+
 def _ensure_buffer_capacity(
     manager: object, deep_ep: object, kwargs: dict, sms: int
 ) -> None:
@@ -255,33 +279,39 @@ def _ensure_buffer_capacity(
         int(dispatch_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
         int(combine_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
     )
+    target_nvl = _cap_auto_buffer_bytes(
+        req_nvl, "num_nvl_bytes", sms, num_ranks, hidden_bytes
+    )
     cur_nvl = int(kwargs.get("num_nvl_bytes", 0))
-    if req_nvl > cur_nvl:
+    if target_nvl > cur_nvl:
         logger.info(
             "HCU DeepEP HT raised num_nvl_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
             cur_nvl,
-            req_nvl,
+            target_nvl,
             sms,
             num_ranks,
             hidden_bytes,
         )
-        kwargs["num_nvl_bytes"] = req_nvl
+        kwargs["num_nvl_bytes"] = target_nvl
     cur_rdma = int(kwargs.get("num_rdma_bytes", 0))
     if cur_rdma > 0:
         req_rdma = max(
             int(dispatch_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
             int(combine_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
         )
-        if req_rdma > cur_rdma:
+        target_rdma = _cap_auto_buffer_bytes(
+            req_rdma, "num_rdma_bytes", sms, num_ranks, hidden_bytes
+        )
+        if target_rdma > cur_rdma:
             logger.info(
                 "HCU DeepEP HT raised num_rdma_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
                 cur_rdma,
-                req_rdma,
+                target_rdma,
                 sms,
                 num_ranks,
                 hidden_bytes,
             )
-            kwargs["num_rdma_bytes"] = req_rdma
+            kwargs["num_rdma_bytes"] = target_rdma
 
 
 def _is_missing_deep_ep(exc: ModuleNotFoundError) -> bool:

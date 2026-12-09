@@ -844,3 +844,105 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
         assert release_calls == ["req-ack-test-release"]
     else:
         assert release_calls == []
+
+
+def test_auto_selected_v2_runner_with_unset_env_succeeds(monkeypatch):
+    from types import ModuleType
+    from vllm import envs
+    from vllm.v1.engine import async_llm, llm_engine
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector as mc,
+    )
+
+    mft.apply()
+    # Both AsyncLLM and LLMEngine should propagate resolved use_v2_model_runner.
+    assert getattr(async_llm.AsyncLLM, "_hcu_first_token_engine_runner_applied", False)
+    assert getattr(llm_engine.LLMEngine, "_hcu_first_token_engine_runner_applied", False)
+
+    # Simulate VLLM_USE_V2_MODEL_RUNNER unset (None) while Core auto-selected MRV2=True.
+    monkeypatch.setattr(envs, "VLLM_USE_V2_MODEL_RUNNER", None)
+
+    handoff_params = {
+        "do_remote_prefill": True,
+        ft.FIRST_TOKEN_KEY: {
+            "version": 1,
+            "token_id": 42,
+            "prompt_tokens": 3,
+        },
+    }
+
+    class _FakeDetok:
+        def __init__(self):
+            self.output_token_ids = []
+            self.token_ids = []
+
+        def update(self, new_token_ids, stop_terminated=False):
+            self.output_token_ids.extend(new_token_ids)
+
+        def get_next_output_text(self, finished=False, delta=True):
+            return "" 
+
+    class _FakeOutputProcessor:
+        def __init__(self):
+            self.request_states = {}
+
+        def add_request(self, request, prompt, *args, **kwargs):
+            self.request_states[request.request_id] = SimpleNamespace(
+                detokenizer=_FakeDetok(),
+                stats=SimpleNamespace(num_generation_tokens=0),
+            )
+            return "added"
+
+    fake_op_mod = ModuleType(mft.OUTPUT_PROCESSOR_MODULE)
+    fake_op_mod.OutputProcessor = _FakeOutputProcessor
+    assert mft.apply_output_processor(fake_op_mod) is True
+
+    req_d = SimpleNamespace(
+        request_id="req-auto-v2",
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+        max_tokens=8,
+        abort_immediately=False,
+        resumable=False,
+        kv_transfer_params=handoff_params,
+        output_token_ids=[],
+        append_output_token_ids=lambda tid: req_d.output_token_ids.append(tid),
+        sampling_params=SimpleNamespace(
+            max_tokens=8,
+            stop=None,
+            logprobs=None,
+            extra_args={"kv_transfer_params": handoff_params},
+        ),
+    )
+
+    # OutputProcessor with resolved _hcu_use_v2_model_runner=True accepts request even when env is None.
+    proc = _FakeOutputProcessor()
+    proc._hcu_use_v2_model_runner = True
+    assert proc.add_request(req_d, "hi") == "added"
+    assert proc.request_states["req-auto-v2"].detokenizer.output_token_ids == [42]
+
+    # OutputProcessor with resolved _hcu_use_v2_model_runner=False rejects request.
+    proc_v1 = _FakeOutputProcessor()
+    proc_v1._hcu_use_v2_model_runner = False
+    with pytest.raises(ValueError, match="V2 model runner"):
+        proc_v1.add_request(req_d, "hi")
+
+    # MooncakeConnectorScheduler reads self.vllm_config.use_v2_model_runner.
+    sched = mc.MooncakeConnectorScheduler.__new__(mc.MooncakeConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(use_v2_model_runner=True)
+    sched.on_new_request(req_d)
+    assert req_d.output_token_ids == [42]
+
+    req_v1 = SimpleNamespace(
+        request_id="req-resolved-v1",
+        num_prompt_tokens=3,
+        max_tokens=8,
+        abort_immediately=False,
+        kv_transfer_params=handoff_params,
+        output_token_ids=[],
+        append_output_token_ids=lambda tid: None,
+    )
+    sched_v1 = mc.MooncakeConnectorScheduler.__new__(mc.MooncakeConnectorScheduler)
+    sched_v1.vllm_config = SimpleNamespace(use_v2_model_runner=False)
+    with pytest.raises(ValueError, match="V2 model runner"):
+        sched_v1.on_new_request(req_v1)
