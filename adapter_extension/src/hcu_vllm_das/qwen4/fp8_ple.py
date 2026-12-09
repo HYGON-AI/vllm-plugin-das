@@ -3,7 +3,6 @@
 
 import copy
 import functools
-from pathlib import Path
 
 
 @functools.lru_cache(maxsize=16)
@@ -26,11 +25,14 @@ def _resolve_weight_files(
             )
         )
         files = loader._prepare_weights(model_path, revision)
-        # Object-storage headers require the streamer's backend. The weight
-        # loader guard below still rejects an incompatible projection layout.
-        return tuple(files) if all(Path(path).is_file() for path in files) else None
+        return tuple(files)
     if load_format not in (
-        "auto", "hf", "safetensors", "fastsafetensors", "instanttensor", "mistral"
+        "auto",
+        "hf",
+        "safetensors",
+        "fastsafetensors",
+        "instanttensor",
+        "mistral",
     ):
         return None
 
@@ -70,21 +72,44 @@ def _checkpoint_files(vllm_config):
 def _projection_metadata(weight_files):
     """Read the headers Core selected, including its chosen checkpoint format."""
     from safetensors import safe_open
+    from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 
     metadata = {}
+
+    def record(key, dtype):
+        if not any(
+            key.endswith(f".ple.{projection}.{parameter}")
+            for projection in ("key_proj", "value_proj")
+            for parameter in ("weight", "weight_scale")
+        ):
+            return
+        if key in metadata:
+            raise ValueError(f"Duplicate PLE projection in selected weights: {key}")
+        metadata[key] = dtype
+
+    remote_files = [path for path in weight_files if is_runai_obj_uri(path)]
+    if remote_files:
+        from runai_model_streamer import DistributedStreamer
+        from runai_model_streamer.safetensors_streamer.safetensors_pytorch import (
+            prepare_request,
+        )
+
+        # Use the same backend and header-range reader as Core's RunAI loader;
+        # no tensor payloads are fetched to decide the projection layout.
+        with DistributedStreamer() as streamer:
+            headers = prepare_request(streamer, remote_files, None)
+        for _, tensors, _ in headers:
+            for tensor in tensors:
+                record(tensor.name, tensor.dtype)
+
     for path in weight_files:
+        if is_runai_obj_uri(path):
+            continue
         with safe_open(path, framework="pt", device="cpu") as checkpoint:
             keys = checkpoint.keys()
             for key in keys:
-                if not any(
-                    key.endswith(f".ple.{projection}.{parameter}")
-                    for projection in ("key_proj", "value_proj")
-                    for parameter in ("weight", "weight_scale")
-                ):
-                    continue
-                if key in metadata:
-                    raise ValueError(f"Duplicate PLE projection in selected weights: {key}")
-                metadata[key] = checkpoint.get_slice(key).get_dtype()
+                if ".ple." in key:
+                    record(key, checkpoint.get_slice(key).get_dtype())
     return metadata
 
 

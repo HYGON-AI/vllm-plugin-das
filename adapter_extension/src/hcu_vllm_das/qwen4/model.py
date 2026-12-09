@@ -43,7 +43,7 @@ class _PLECheckpointLoader:
     def load_weights(self, weights):
         from .ple_amd import ple_checkpoint_loading
 
-        with ple_checkpoint_loading():
+        with ple_checkpoint_loading(self):
             return super().load_weights(weights)
 
 

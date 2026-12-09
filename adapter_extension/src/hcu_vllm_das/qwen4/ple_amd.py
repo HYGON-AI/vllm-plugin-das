@@ -38,16 +38,43 @@ _SCALAR_SCALE_LOAD = ContextVar("qwen4_ple_scalar_scale_load", default=None)
 
 
 @contextmanager
-def ple_checkpoint_loading():
+def ple_checkpoint_loading(model=None):
     """Keep shard agreement across Core's repeated child-loader calls."""
     if _SCALAR_SCALE_LOAD.get() is not None:
         yield
         return
     token = _SCALAR_SCALE_LOAD.set({})
     try:
+        if model is not None:
+            from .ple import bind_pending_ple_reload
+
+            bind_pending_ple_reload(model)
         yield
+        if model is not None:
+            from .ple import validate_pending_ple_reload
+
+            validate_pending_ple_reload(model)
+    except Exception:
+        if model is not None:
+            from .ple import restore_pending_reload
+
+            restore_pending_reload(model)
+        raise
     finally:
         _SCALAR_SCALE_LOAD.reset(token)
+
+
+def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
+    """Global and split keys share one replicated scale for the whole table."""
+    if loaded_weight.numel() != 1:
+        raise ValueError("PLE global scale must contain one value")
+    scale = loaded_weight.to(dtype=parameter.dtype).item()
+    if not isfinite(scale) or scale <= 0:
+        raise ValueError("PLE global scale must be positive and finite")
+    if name in scalar_scales and scalar_scales[name] != scale:
+        raise ValueError("PLE scalar FP8 scales must agree across checkpoint shards")
+    scalar_scales[name] = scale
+    parameter.weight_loader(parameter, loaded_weight)
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
@@ -256,21 +283,9 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                 embedding = self.ngram_embedding
                 parameter = embedding.get_parameter(parameter_name)
                 if isinstance(parameter, PerTensorScaleParameter):
-                    # Global FP8 scales use Core's replicated scalar loader.
-                    if loaded_weight.numel() != 1:
-                        raise ValueError("PLE global scale must contain one value")
-                    scale = loaded_weight.to(dtype=parameter.dtype).item()
-                    if not isfinite(scale) or scale <= 0:
-                        raise ValueError("PLE global scale must be positive and finite")
-                    if (
-                        parameter_name in scalar_scales
-                        and scalar_scales[parameter_name] != scale
-                    ):
-                        raise ValueError(
-                            "PLE scalar FP8 scales must agree across checkpoint shards"
-                        )
-                    scalar_scales[parameter_name] = scale
-                    parameter.weight_loader(parameter, loaded_weight)
+                    _load_scalar_scale(
+                        parameter, loaded_weight, parameter_name, scalar_scales
+                    )
                     loaded.add(f"ngram_embedding.{parameter_name}")
                     continue
                 if getattr(parameter, "output_dim", None) != 0:
@@ -307,6 +322,14 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                     loaded_weight,
                     checkpoint_start=checkpoint_start,
                 )
+                continue
+            if name == "ngram_embedding.weight_scale" and isinstance(
+                embedding.weight_scale, PerTensorScaleParameter
+            ):
+                _load_scalar_scale(
+                    embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
+                )
+                loaded.add(name)
                 continue
             regular_weights.append((name, loaded_weight))
 
