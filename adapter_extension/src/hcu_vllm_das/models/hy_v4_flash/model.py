@@ -513,9 +513,9 @@ class HYV4FlashForCausalLM(HYV4ForCausalLMWithFactories):
 
     @staticmethod
     def get_model_state_cls():
-        from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+        from .model_state import HYV4FlashModelState
 
-        return DeepseekV41ModelState
+        return HYV4FlashModelState
 
     def forward(
         self,
