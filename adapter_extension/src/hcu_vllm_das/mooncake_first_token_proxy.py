@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 _cleanup_tasks = set()
 # HTTPX has not sent the request body in any of these three cases.
 BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+RETRYABLE_RELEASE_ERRORS = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+RETRYABLE_RELEASE_STATUS = {408, 429, 500, 502, 503, 504}
+RELEASE_ATTEMPTS = 3
 
 
 def eligible(endpoint, data):
@@ -37,6 +40,7 @@ def eligible(endpoint, data):
     return (
         endpoint == "/v1/completions"
         and data.get("stream") is True
+        and (data.get("return_token_ids") is None or type(data["return_token_ids"]) is bool)
         and (stream_options is None or (
             isinstance(stream_options, dict)
             and all(key in ("include_usage", "continuous_usage_stats") and type(value) is bool
@@ -88,7 +92,7 @@ def eligible(endpoint, data):
     )
 
 
-def _headers(request_id, dp_rank=None):
+def upstream_headers(request_id, dp_rank=None):
     headers = {"X-Request-Id": request_id}
     if key := os.environ.get("OPENAI_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
@@ -119,7 +123,7 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id):
         FIRST_TOKEN_KEY: {"version": FIRST_TOKEN_VERSION},
     }
     response = await prefill["client"].post(
-        endpoint, json=body, headers=_headers(request_id, dp_rank)
+        endpoint, json=body, headers=upstream_headers(request_id, dp_rank)
     )
     try:
         response.raise_for_status()
@@ -146,25 +150,32 @@ async def _release(prefill, dp_rank, decode, request_id, transfer_id):
             },
         ),
     }
-    headers = _headers(f"{request_id}-release")
+    headers = upstream_headers(f"{request_id}-release")
     headers[KV_CLEANUP_HEADER] = transfer_id
-    for attempt in range(3):
+    # Only seeded releases are idempotent at P. For legacy transfers retry
+    # transport failures only when the request could not have reached D.
+    seeded = transfer_id.startswith(SEEDED_TRANSFER_PREFIX)
+    transport_errors = RETRYABLE_RELEASE_ERRORS if seeded else BEFORE_DELIVERY_ERRORS
+    for attempt in range(RELEASE_ATTEMPTS):
+        last_attempt = attempt == RELEASE_ATTEMPTS - 1
         try:
             response = await decode["client"].post(
                 "/v1/completions", json=body, headers=headers, timeout=10
             )
-            break
-        except BEFORE_DELIVERY_ERRORS:
-            if attempt == 2:
+        except transport_errors:
+            if last_attempt:
                 raise
-            await asyncio.sleep(0.25 * (2 ** attempt))
-    try:
-        # An error before submission is a failed release. A matching receipt
-        # means the native handler already submitted the abort to the connector.
-        if not (response.is_error and response.headers.get(KV_CLEANUP_HEADER) == transfer_id):
-            response.raise_for_status()
-    finally:
-        await response.aclose()
+        else:
+            try:
+                if response.is_success or (
+                    response.is_error and response.headers.get(KV_CLEANUP_HEADER) == transfer_id
+                ):
+                    return
+                if last_attempt or not seeded or response.status_code not in RETRYABLE_RELEASE_STATUS:
+                    response.raise_for_status()
+            finally:
+                await response.aclose()
+        await asyncio.sleep(0.25 * (2 ** attempt))
 
 
 def schedule_kv_release(
@@ -250,7 +261,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         }
         if finished and first.get("stop_reason") is not None:
             first_choice["stop_reason"] = first["stop_reason"]
-        if data.get("return_token_ids"):
+        if data.get("return_token_ids") is True:
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
         force_usage = handoff.get(FORCE_USAGE_KEY) is True
@@ -288,7 +299,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         # Only the actual streaming decode gets this sampling argument. vLLM's
         # separate native rejection notification copies just kv_transfer_params.
         body["vllm_xargs"] = {ROUTER_RELEASE_BEFORE_ALLOC: transfer_id}
-        headers = _headers(request_id)
+        headers = upstream_headers(request_id)
         headers[KV_CLEANUP_HEADER] = transfer_id
         async with decode["client"].stream("POST", endpoint, json=body, headers=headers) as response:
             rejection_cleanup_submitted = (

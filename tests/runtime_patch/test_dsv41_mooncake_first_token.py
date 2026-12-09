@@ -85,6 +85,81 @@ def test_gate(monkeypatch):
     assert not proxy.eligible(ENDPOINT, {**REQUEST, "min_tokens": "invalid"})
 
 
+@pytest.mark.parametrize("flag, expected", [("false", False), ("0", False), ("true", True), ("invalid", None)])
+def test_non_boolean_return_token_ids_uses_native_validation(flag, expected):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    decode_values = []
+    native_flag = TypeAdapter(bool | None)
+
+    def send_d(request):
+        body = json.loads(request.content)
+        params = body["kv_transfer_params"]
+        if protocol.FIRST_TOKEN_KEY in params:
+            assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+            return httpx.Response(200, json={})
+        decode_values.append(body["return_token_ids"])
+        try:
+            include = native_flag.validate_python(body["return_token_ids"])
+        except ValidationError:
+            return httpx.Response(400, json={"error": {"param": "return_token_ids"}})
+        choice = {"text": "B"}
+        if include:
+            choice.update(prompt_token_ids=[13, 14], token_ids=[17])
+        return httpx.Response(200, text=proxy._sse({"choices": [choice]}) + "data: [DONE]\n\n",
+                              headers={"content-type": "text/event-stream"})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={**REQUEST, "return_token_ids": flag})
+            await asyncio.gather(*app.state.prefill_tasks, *app.state.kv_release_tasks)
+            assert decode_values == [flag]
+            if expected is None:
+                assert response.status_code == 400
+                assert response.json()["error"]["param"] == "return_token_ids"
+            else:
+                assert response.status_code == 200
+                first = frame(response.text.split("\n\n")[0])
+                assert protocol.FIRST_TOKEN_KEY not in first
+                assert ("prompt_token_ids" in first["choices"][0]) is expected
+                assert ("token_ids" in first["choices"][0]) is expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("key", [None, "", "test-key"])
+def test_legacy_router_sends_authorization_only_when_configured(monkeypatch, key):
+    if key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", key)
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    headers = {}
+
+    def capture(request):
+        headers[request.url.host] = request.headers.get("authorization")
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(capture)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(capture)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            data = {**REQUEST, "stream": False, "stream_options": None}
+            assert (await router.post(ENDPOINT, json=data)).status_code == 200
+            await asyncio.gather(*app.state.prefill_tasks)
+            expected = f"Bearer {key}" if key else None
+            assert headers == {"p": expected, "d": expected}
+
+    asyncio.run(run())
+
+
 def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
     monkeypatch.delenv(protocol.FLAG, raising=False)
     calls = []
@@ -1268,6 +1343,7 @@ def test_full_decode_cache_hit_disconnect_before_ack_releases_once(order):
     owner.finished_sending_reqs = set()
     owner._encoder = msgspec.msgpack.Encoder()
     notices, freed = [], []
+    release_requests = []
     transfer_id = None
 
     async def record(blocks):
@@ -1312,6 +1388,9 @@ def test_full_decode_cache_hit_disconnect_before_ack_releases_once(order):
             scheduler.update_state_after_alloc(NS(request_id="cached", kv_transfer_params=params), None, 0)
             return httpx.Response(200, stream=BrokenStream())
         assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+        release_requests.append(params["transfer_id"])
+        if order == "prefix_first" and len(release_requests) == 1:
+            return httpx.Response(503)
         scheduler.request_finished(NS(request_id="fallback", kv_transfer_params=params,
                                       status=m.core.RequestStatus.FINISHED_ABORTED), ())
         await notify("fallback")
@@ -1336,6 +1415,7 @@ def test_full_decode_cache_hit_disconnect_before_ack_releases_once(order):
                 await record([[7]])
                 freed.extend(owner.finished_sending_reqs)
             assert sorted(notices) == ["cached", "fallback"]
+            assert release_requests == [transfer_id] * (2 if order == "prefix_first" else 1)
             assert freed == ["producer"] and not owner.reqs_need_send
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
@@ -1358,6 +1438,43 @@ def test_release_http_error_requires_matching_submission_receipt(receipt, submit
                 with pytest.raises(httpx.HTTPStatusError):
                     await proxy._release(prefill, 0, decode, "r", "xfer-r")
             assert calls == ["xfer-r"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("steps, succeeds", [
+    ([(503, None), (200, None)], True),
+    ([(503, "other"), (503, "matching")], True),
+    ([(503, None)] * 3, False),
+    ([(400, None)], False),
+    ([httpx.ReadTimeout, (200, None)], True),
+])
+def test_seeded_release_retries_transient_failures_until_matching_receipt(steps, succeeds):
+    transfer_id = "xfer-seeded-retry"
+    attempts = iter(steps)
+    calls = []
+
+    def send(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+        assert params["transfer_id"] == request.headers[protocol.KV_CLEANUP_HEADER] == transfer_id
+        step = next(attempts)
+        calls.append(step)
+        if step is httpx.ReadTimeout:
+            raise httpx.ReadTimeout("reply lost", request=request)
+        status, receipt = step
+        headers = {protocol.KV_CLEANUP_HEADER: transfer_id if receipt == "matching" else receipt} if receipt else {}
+        return httpx.Response(status, headers=headers)
+
+    async def run():
+        async with httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send)) as client:
+            prefill, decode = install_router_clients(None, client)
+            if succeeds:
+                await proxy._release(prefill, 0, decode, "retry", transfer_id)
+            else:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await proxy._release(prefill, 0, decode, "retry", transfer_id)
+            assert calls == steps
 
     asyncio.run(run())
 

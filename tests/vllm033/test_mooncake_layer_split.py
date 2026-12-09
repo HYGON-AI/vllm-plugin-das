@@ -1027,8 +1027,12 @@ def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
-@pytest.mark.parametrize('fail_rank,with_releases', [(None, False), (2, False), (None, True), (0, True)])
-def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_releases):
+@pytest.mark.parametrize('fail_rank,with_releases,release_before_publication', [
+    (None, False, False), (2, False, False), (None, True, False),
+    (0, True, False), (None, True, True),
+])
+def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
+        fail_rank, with_releases, release_before_publication):
     """Exercise Core's actual serialized pull/send/ACK path, no RDMA or GPU."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request, RequestStatus
@@ -1095,7 +1099,14 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
         producers, sockets, tasks, addresses, keepalive = [], [], [], [], []
         last_release = asyncio.Event()
         writing, resume_write = asyncio.Event(), threading.Event()
+        waiting_for_publication = asyncio.Event()
+        owner_zero_replies = []
         loop = asyncio.get_running_loop()
+
+        class PublicationEvent(asyncio.Event):
+            async def wait(self):
+                waiting_for_publication.set()
+                return await super().wait()
 
         async def serve(worker, sock, rank):
             identity, encoded = await sock.recv_multipart()
@@ -1104,7 +1115,12 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             meta = msgspec.msgpack.decode(encoded, type=m.core.MooncakeXferMetadata)
             assert meta.req_blocks == {req_id: (pull.transfer_id, pull.local_block_ids)
                                        for req_id, pull in pulls.items()}
-            await worker.send_kv_to_decode(identity, sock, meta)
+            async def send(parts):
+                if rank == 0:
+                    owner_zero_replies.append(
+                        msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+                await sock.send_multipart(parts)
+            await worker.send_kv_to_decode(identity, NS(send_multipart=send), meta)
 
         receive = decoder.receive_kv_from_single_worker
         receivers = {}
@@ -1127,7 +1143,7 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                     caches[region.layer_name][block].fill_(rank + 21)
                 def transfer(remote, srcs, dsts, sizes, rank=rank):
                     counts[rank] += len(sizes)
-                    if with_releases and rank == 0:
+                    if with_releases and rank == 0 and not release_before_publication:
                         loop.call_soon_threadsafe(writing.set)
                         assert resume_write.wait(10)
                     if rank == fail_rank:
@@ -1145,6 +1161,8 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                 ready = asyncio.Event(); ready.set()
                 worker.reqs_need_send = {tid: m.core.SendBlockMeta(pid, tid, [[1], [2], [3]], ready)
                                          for tid, pid in senders.items()}
+                if rank == 0 and release_before_publication:
+                    worker.reqs_need_send[data_id].ready = PublicationEvent()
                 sock = ctx.socket(zmq.ROUTER)
                 port = sock.bind_to_random_port('tcp://127.0.0.1')
                 addresses.append(f'tcp://127.0.0.1:{port}')
@@ -1156,9 +1174,8 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             assert all(pull.pull_tasks_count == 8 for pull in pulls.values())
             await asyncio.sleep(0)  # Register the tasks created by OwnerWorker.receive_kv.
             if with_releases:
-                await asyncio.wait_for(writing.wait(), timeout=5)
-                # The Router loses the stream while this owner's actual copy
-                # is blocked. The release must not let P recycle its source.
+                blocked = waiting_for_publication if release_before_publication else writing
+                await asyncio.wait_for(blocked.wait(), timeout=5)
                 class Peer:
                     async def send_multipart(self, parts):
                         self.response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
@@ -1167,9 +1184,15 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                     {'fallback': (data_id, [])}, [], [], [])
                 await producers[0].send_kv_to_decode(b'peer', peer, retry)
                 assert peer.response.ok_reqs == ['fallback']
-                assert producers[0].reqs_need_send[data_id].sending == 1
                 assert 'p-request' not in producers[0].finished_sending_reqs
-                resume_write.set()
+                if release_before_publication:
+                    publication = m.core.MooncakeConnectorMetadata()
+                    publication.reqs_to_send['p-request'] = data_id, [[1], [2], [3]]
+                    await producers[0].record_send_reqs(publication)
+                    assert data_id in producers[0].reqs_need_send
+                else:
+                    assert producers[0].reqs_need_send[data_id].sending == 1
+                    resume_write.set()
             await asyncio.wait_for(asyncio.gather(*(receivers[addr] for addr in addresses[:-1])), timeout=15)
             assert all(pull.pull_tasks_count == 1 for pull in pulls.values())
             assert not decoder.finished_recving_reqs
@@ -1177,9 +1200,16 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
             assert decoder.finished_recving_reqs == {'d'}
             assert all(pull.pull_tasks_count == 0 for pull in pulls.values())
-            assert pulls['d'].failed == (fail_rank is not None)
+            assert pulls['d'].failed == (fail_rank is not None or release_before_publication)
             assert not any(pull.failed for req_id, pull in pulls.items() if req_id != 'd')
+            if release_before_publication:
+                assert owner_zero_replies[-1].err_reqs == ['d']
             for rank, worker in enumerate(producers):
+                if rank == 0 and release_before_publication:
+                    assert counts[rank] == 0
+                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert not worker.reqs_need_send
+                    continue
                 assert counts[rank] == len(worker._regions)
                 if rank != fail_rank:
                     assert worker.finished_sending_reqs == set(senders.values())

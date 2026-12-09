@@ -509,11 +509,12 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                           handoff.step, self.pcp_rank, list(handoff.tables))
 
     def _finish_requested_release(self, transfer_id):
-        # All three callers run on the sender loop. Both the local write fence
-        # and any outstanding native RDMA write must have completed.
+        # All callers run on the sender loop. Keep the entry until any pull
+        # awaiting publication has reported its result to D.
         send = self.reqs_need_send.get(transfer_id)
         if (send is not None and getattr(send, 'hcu_release_requested', False)
-                and send.ready.is_set() and not send.sending):
+                and send.ready.is_set() and not send.sending
+                and not getattr(send, 'hcu_pull_pending', False)):
             del self.reqs_need_send[transfer_id]
             self.finished_sending_reqs.add(send.p_req_id)
 
@@ -555,19 +556,27 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 released.append(req)
                 del pending[req]
 
-        # A payload pull racing behind a release must fail, so D never treats
-        # stale pages as transferred. Recheck after each socket await, before
-        # handing the remaining batch to Core's create-if-missing path.
+        # Recheck after each socket await. Core must see the same live entry
+        # for every delegated pull, with at most one payload pull per transfer.
         while True:
-            stale = [req for req in pending if req in seeded and seeded[req] not in self.reqs_need_send]
-            if not released and not stale:
+            rejected = []
+            pulls = {}
+            for req in pending.keys() & seeded.keys():
+                tid = seeded[req]
+                send = self.reqs_need_send.get(tid)
+                if (send is None or tid in pulls or getattr(send, 'hcu_release_requested', False)
+                        or getattr(send, 'hcu_pull_pending', False)):
+                    rejected.append(req)
+                else:
+                    pulls[tid] = send
+            if not released and not rejected:
                 break
-            for req in stale:
+            for req in rejected:
                 del pending[req]
             response = core.MooncakeXferResponse(
                 status=status.CONTINUE if pending else status.FINISH,
-                ok_reqs=released or None, err_reqs=stale or None,
-                err_msg='Prefill transfer is no longer live' if stale else None)
+                ok_reqs=released or None, err_reqs=rejected or None,
+                err_msg='Prefill transfer is unavailable for a data pull' if rejected else None)
             await sock.send_multipart((identity, self._encoder.encode(response)))
             if not pending:
                 return
@@ -575,14 +584,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
         meta = copy.copy(meta)
         meta.req_blocks = pending
+        for send in pulls.values():
+            send.hcu_pull_pending = True
         try:
             await super().send_kv_to_decode(identity, sock, meta)
         finally:
-            # A concurrent release may have arrived while Core was writing.
-            # In particular, a failed write leaves the allocation live.
-            for req in pending:
-                if req in seeded:
-                    self._finish_requested_release(seeded[req])
+            for tid, send in pulls.items():
+                send.hcu_pull_pending = False
+                self._finish_requested_release(tid)
 
     def get_transfer_results(self):
         results = super().get_transfer_results()
@@ -653,6 +662,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         remote_group_count = remote_regions.group_count
         for req_id, send in ready_reqs:
             transfer_id, remote_ids = agent_meta.req_blocks[req_id]
+            if getattr(send, 'hcu_release_requested', False):
+                # Core will report this request as failed and settle D's pull.
+                rejected.append(req_id)
+                continue
             if len(remote_ids) == 0:
                 # Preserve the signal so Core can ACK the request and release
                 # the producer's blocks without building RDMA descriptors.

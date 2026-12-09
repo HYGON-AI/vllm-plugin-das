@@ -28,6 +28,7 @@ from hcu_vllm_das.mooncake_first_token_proxy import (
     eligible,
     schedule_kv_release,
     stream_first_token,
+    upstream_headers,
 )
 
 
@@ -345,11 +346,7 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
-    headers = {
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
-        "X-Request-Id": request_id,
-        "X-data-parallel-rank": str(dp_rank),
-    }
+    headers = upstream_headers(request_id, dp_rank)
 
     started = time.monotonic_ns() if TTFT_PROBE else None
     try:
@@ -456,11 +453,8 @@ async def get_decode_response(
 ):
     """Read D's status before FastAPI sends the downstream response headers."""
     transfer_id = f"xfer-{request_id}"
-    headers = {
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
-        "X-Request-Id": request_id,
-        KV_CLEANUP_HEADER: transfer_id,
-    }
+    headers = upstream_headers(request_id)
+    headers[KV_CLEANUP_HEADER] = transfer_id
 
     req_data["kv_transfer_params"] = {
         "do_remote_decode": False,
