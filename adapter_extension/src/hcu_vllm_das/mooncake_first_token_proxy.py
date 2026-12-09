@@ -288,11 +288,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                     chunk["usage"]["total_tokens"] += 1
                 yield _sse(chunk)
             raise RuntimeError("Decoder stream ended without [DONE]")
-    except Exception as exc:
+    except Exception:
         logger.exception("Mooncake first-token request %s failed", request_id)
-        yield _sse(
-            {"error": {"message": str(exc), "type": "server_error", "code": 500}}
-        )
+        yield _sse({"error": {"message": "Mooncake first-token request failed",
+                              "type": "server_error", "code": 500, "request_id": request_id}})
         yield "data: [DONE]\n\n"
     finally:
         # HTTP headers can arrive before D admits the request. Keep cleanup

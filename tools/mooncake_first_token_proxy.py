@@ -58,16 +58,15 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
                 # Wait for prefill service to be ready
                 response = await prefill_client["client"].get("/health")
                 response.raise_for_status()
-            except Exception:
-                await asyncio.sleep(1)
-                continue
-
-            response = await prefill_client["client"].get(
-                prefill_client["bootstrap_addr"] + "/query"
-            )
-            response.raise_for_status()
-            data = response.json()
-            break
+                response = await prefill_client["client"].get(
+                    prefill_client["bootstrap_addr"] + "/query"
+                )
+                response.raise_for_status()
+                if data := response.json():
+                    break
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(1)
 
         for dp_rank, dp_entry in data.items():
             prefill_client["dp_engine_id"][int(dp_rank)] = dp_entry["engine_id"]
@@ -320,7 +319,7 @@ async def send_request_to_service(
             if TTFT_PROBE:
                 usage = response.json().get("usage") or {}
                 details = usage.get("prompt_tokens_details") or {}
-                trace_ttft("p_http_complete", request_id=req_data.get("request_id"),
+                trace_ttft("p_http_complete", request_id=request_id,
                            transfer_id=f"xfer-{request_id}", started_ns=started,
                            completed_ns=completed, prompt_tokens=usage.get("prompt_tokens"),
                            cached_tokens=details.get("cached_tokens"))
@@ -328,7 +327,7 @@ async def send_request_to_service(
             await response.aclose()
     except Exception as error:
         if TTFT_PROBE:
-            trace_ttft("p_http_error", request_id=req_data.get("request_id"),
+            trace_ttft("p_http_error", request_id=request_id,
                        transfer_id=f"xfer-{request_id}", error=type(error).__name__)
         raise
 
@@ -369,6 +368,12 @@ async def _handle_completions(api: str, request: Request):
 
     try:
         req_data = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(req_data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+    try:
         request_id = str(uuid.uuid4())
         prefill, dp_rank = get_next_client(request.app, "prefill")
         decode = get_next_client(request.app, "decode")
@@ -385,7 +390,7 @@ async def _handle_completions(api: str, request: Request):
         )
 
         if TTFT_PROBE:
-            trace_ttft("router_dispatch", request_id=req_data.get("request_id"),
+            trace_ttft("router_dispatch", request_id=request_id,
                        transfer_id=f"xfer-{request_id}", mono_ns=time.monotonic_ns())
 
         # Send request to prefill service

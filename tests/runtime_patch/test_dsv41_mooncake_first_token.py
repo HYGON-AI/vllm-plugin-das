@@ -18,6 +18,7 @@ from hcu_vllm_das import mooncake_first_token_proxy as proxy
 
 
 ENDPOINT = "/v1/completions"
+ROUTER_SCRIPT = Path(__file__).resolve().parents[2] / "tools/mooncake_first_token_proxy.py"
 HANDOFF = {"version": 1, "token_id": 17, "prompt_tokens": 2}
 REQUEST = {"prompt": [13, 14], "model": "dsv41", "stream": True,
            "max_tokens": 2, "temperature": 0, "return_token_ids": True,
@@ -112,8 +113,7 @@ def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
 def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatch):
     import uvicorn
 
-    script = Path(__file__).resolve().parents[2] / "tools/mooncake_first_token_proxy.py"
-    monkeypatch.setattr(sys, "argv", [str(script), "--prefill", "http://p:8080", "8998",
+    monkeypatch.setattr(sys, "argv", [str(ROUTER_SCRIPT), "--prefill", "http://p:8080", "8998",
                                       "--decode", "http://d:8081", "--port", "10470"])
     monkeypatch.delenv(protocol.FLAG, raising=False)
     cli = {}
@@ -123,7 +123,7 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
         cli["app"] = app
 
     monkeypatch.setattr(uvicorn, "run", capture_launch)
-    runpy.run_path(str(script), run_name="__main__")
+    runpy.run_path(str(ROUTER_SCRIPT), run_name="__main__")
     app = cli["app"]
 
     async def run():
@@ -195,8 +195,7 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
 @pytest.mark.parametrize("phase", ["discovery", "request"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, caplog, phase, fail):
-    script = Path(__file__).resolve().parents[2] / "tools/mooncake_first_token_proxy.py"
-    router = runpy.run_path(str(script), init_globals={
+    router = runpy.run_path(str(ROUTER_SCRIPT), init_globals={
         "global_args": NS(prefill=[("http://p:8080", 8998)], decode=["http://d:8081"]),
     })
     app = router["app"]
@@ -221,7 +220,7 @@ def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, cap
                 assert all(not client.is_closed for client in clients)
                 cancelled.set()
                 raise
-            raise httpx.ConnectError("prefill test failure")
+            raise RuntimeError("prefill test failure")
 
         def backend_client(**kwargs):
             client = async_client(transport=httpx.MockTransport(upstream), **kwargs)
@@ -255,6 +254,78 @@ def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, cap
             assert not errors
 
     asyncio.run(run())
+
+
+def test_prefiller_discovery_retries_bootstrap_after_health_succeeds():
+    discover = runpy.run_path(str(ROUTER_SCRIPT))["get_prefiller_info"]
+    calls = []
+    outcomes = iter((503, "connection error", "empty", "ready"))
+
+    def send(request):
+        calls.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        assert request.url.path == "/query"
+        outcome = next(outcomes)
+        if outcome == "connection error":
+            raise httpx.ConnectError("bootstrap connection failed", request=request)
+        if outcome == "empty":
+            return httpx.Response(200, json={})
+        if outcome == "ready":
+            return httpx.Response(200, json={"0": {"engine_id": "p-engine"}})
+        return httpx.Response(outcome)
+
+    async def run():
+        async with httpx.AsyncClient(base_url="http://p:8080", transport=httpx.MockTransport(send)) as client:
+            prefill, _ = install_router_clients(client, None)
+            prefill.update(url="http://p:8080", dp_engine_id={})
+            ready = asyncio.Event()
+            await asyncio.wait_for(discover([prefill], ready), timeout=6)
+            assert ready.is_set()
+            assert prefill["dp_engine_id"] == {0: "p-engine"}
+            assert prefill["dp_size"] == 1
+            assert calls == ["/health", "/query"] * 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", [ENDPOINT, "/v1/chat/completions"])
+@pytest.mark.parametrize("payload", [b"{", b"[]", b"\xff"])
+def test_router_rejects_invalid_json_before_dispatch(endpoint, payload):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+
+    async def run():
+        app.state.ready = asyncio.Event()
+        app.state.ready.set()
+        async with httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.post(endpoint, content=payload, headers={"Content-Type": "application/json"})
+            assert response.status_code == 400
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status, event", [(200, "p_http_complete"), (503, "p_http_error")])
+def test_prefill_probe_records_forwarded_request_id(monkeypatch, capsys, status, event):
+    monkeypatch.setenv("PD_TTFT_PROBE", "1")
+    send_prefill = runpy.run_path(str(ROUTER_SCRIPT))["send_request_to_service"]
+
+    def send(request):
+        assert request.headers["x-request-id"] == "router-id"
+        return httpx.Response(status, json={"usage": {"prompt_tokens": 2}})
+
+    async def run():
+        async with httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send)) as client:
+            await send_prefill({"client": client}, 0, ENDPOINT, REQUEST, "router-id")
+
+    if status == 200:
+        asyncio.run(run())
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            asyncio.run(run())
+    prefix, payload = capsys.readouterr().out.strip().split(" ", 1)
+    trace = json.loads(payload)
+    assert prefix == "PD_TTFT" and trace["event"] == event
+    assert trace["request_id"] == "router-id" and trace["transfer_id"] == "xfer-router-id"
 
 
 def test_single_token_releases_prefill_without_running_decode():
@@ -359,16 +430,17 @@ def test_decoder_budget_of_one_finishes_on_prefill_token(prompt_len, override_ma
 @pytest.mark.parametrize(("ending", "acknowledged", "message"), [
     ("done", False, "acknowledging"),
     ("error", False, "D rejected request"),
-    ("disconnect", False, "D disconnected"),
+    ("disconnect", False, "D disconnected at http://d.internal:8080"),
+    ("http_status", False, "http://d/v1/completions"),
     ("error", True, "D rejected request"),
 ])
-def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged, message):
+def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged, message, caplog):
     releases = []
 
     class Disconnect(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b": keep-alive\n\n"
-            raise httpx.ReadError("D disconnected")
+            raise httpx.ReadError(message)
 
     def send_d(request):
         params = json.loads(request.content)["kv_transfer_params"]
@@ -377,6 +449,8 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
             return httpx.Response(200, json={})
         if ending == "disconnect":
             return httpx.Response(200, stream=Disconnect())
+        if ending == "http_status":
+            return httpx.Response(503)
         chunks = []
         if acknowledged:
             chunks.append(proxy._sse({"choices": [{"text": "B", "token_ids": [18]}],
@@ -396,7 +470,13 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
             chunks = [item async for item in proxy.stream_first_token(
                 prefill, 0, decode, ENDPOINT, REQUEST, "req")]
             assert frame(chunks[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
-            assert message in frame(chunks[-2])["error"]["message"]
+            error = frame(chunks[-2])["error"]
+            if ending == "error":
+                assert error == {"message": message}
+            else:
+                assert error == {"message": "Mooncake first-token request failed", "type": "server_error",
+                                 "code": 500, "request_id": "req"}
+                assert message in caplog.text
             assert chunks[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
             assert releases == ([] if acknowledged else ["xfer-req"])
