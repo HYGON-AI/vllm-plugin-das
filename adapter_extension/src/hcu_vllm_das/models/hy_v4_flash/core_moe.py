@@ -99,6 +99,11 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 if enable_eplb:
                     raise ValueError("Flash HT does not support EPLB")
                 validate_ht(current)
+            from .tp_dp_runtime import requested as tp_dp_requested, validate_config as validate_tp_dp
+
+            mixed_tp_dp = tp_dp_requested(current)
+            if mixed_tp_dp:
+                validate_tp_dp(current, enable_eplb=enable_eplb)
             if native_ll:
                 validate_config(current, enable_eplb=enable_eplb)
                 from .deepep1536_phase import prepare_runner_binding
@@ -114,7 +119,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.enable_eplb
                 or enable_eplb
                 or parallel.eplb_config.num_redundant_experts != 0
-            ) and not (native_ll or native_ht):
+            ) and not (native_ll or native_ht or mixed_tp_dp):
                 raise NotImplementedError(
                     "Core033 Flash latent MoE currently requires ordinary TP "
                     "(no EP/DP/PCP/DCP/SP/EPLB)"
