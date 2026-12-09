@@ -3,9 +3,9 @@
 
 ``num_blocks`` is an admission accounting unit, not a tensor's page count.
 Each pool has its own native block IDs and an explicitly sized byte interval.
-One reservation bundle holds one maximum-length request in every pool. This
-keeps Core's group-aware capacity formula exact without changing cache specs,
-window lifetimes, or its cross-worker minimum-capacity convergence.
+One reservation bundle holds one maximum-length request in every pool. The
+compressor state pool can hold more requests because its per-request demand
+does not grow with the context length.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .dsa_cache_layer_split import split_config
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
+MIN_COMPRESSOR_SLOTS = 32
 
 
 @dataclass
@@ -131,13 +132,29 @@ def pool_geometry(config, groups):
     return offsets, pitches, tuple(costs), tuple(demands)
 
 
-def unit_cost(config, groups):
-    _, _, costs, demands = pool_geometry(config, groups)
-    # Include one null page per pool in *every* bundle's budget. Only one set
-    # is allocated, so this is conservative, linear, and replan-idempotent.
-    bundle_bytes = sum(c * (d + 1) for c, d in zip(costs, demands)) + BACKING_ALIGNMENT - 1
+def _pool_page_floors(config, groups):
+    scheduler = config.scheduler_config
+    active_limit = getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+    compressor_slots = min(MIN_COMPRESSOR_SLOTS, active_limit)
+    return tuple(
+        compressor_slots if all(isinstance(spec, CircularBufferSpec) for _, spec in _specs(group)) else 0
+        for group in groups
+    )
+
+
+def _unit_cost(costs, demands, floors):
+    # Budget the null pages and compressor reserve even for a single bundle.
+    # Core uses the same linear unit cost for auto-fit and cross-rank replanning.
+    bundle_bytes = sum(cost * (max(demand, floor) + 1)
+                       for cost, demand, floor in zip(costs, demands, floors))
+    bundle_bytes += BACKING_ALIGNMENT - 1
     units = sum(demands)
     return (bundle_bytes + units - 1) // units + WIRE_BYTES_PER_UNIT
+
+
+def unit_cost(config, groups):
+    _, _, costs, demands = pool_geometry(config, groups)
+    return _unit_cost(costs, demands, _pool_page_floors(config, groups))
 
 
 def materialize(config, groups, num_blocks, rank):
@@ -147,7 +164,9 @@ def materialize(config, groups, num_blocks, rank):
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
     num_blocks = bundles * units
-    counts = tuple(bundles * d + 1 for d in demands)  # a distinct null page per pool
+    floors = _pool_page_floors(config, groups)
+    counts = tuple(max(bundles * demand, floor) + 1
+                   for demand, floor in zip(demands, floors))
     starts, cursor = [], 0
     for count, cost in zip(counts, costs):
         starts.append(cursor)
@@ -155,7 +174,7 @@ def materialize(config, groups, num_blocks, rank):
     wire_offset = cursor
     wire_bytes = WIRE_BYTES_PER_UNIT * num_blocks
     total = (cursor + wire_bytes + BACKING_ALIGNMENT - 1) // BACKING_ALIGNMENT * BACKING_ALIGNMENT
-    assert total <= num_blocks * unit_cost(config, groups)
+    assert total <= num_blocks * _unit_cost(costs, demands, floors)
     tensors, layer_pool = [], {}
     layout = config.cache_config.get_resolved_kv_cache_layout()
     for pool, group in enumerate(groups):

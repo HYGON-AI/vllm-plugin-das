@@ -150,6 +150,32 @@ def test_real_manager_atomic_exhaustion_and_deferred_free():
     assert manager.usage == 0
 
 
+@pytest.mark.parametrize('active_limit, slots', [(None, 32), (8, 8)])
+def test_compressor_slots_admit_short_requests_beyond_full_context_capacity(
+        active_limit, slots):
+    cfg, _, original = setup()
+    cfg.scheduler_config.max_num_active_seqs = active_limit
+    groups = original.kv_cache_groups
+    units = sum(original.pool_demands)
+    # Use the budget for exactly one full-context reservation bundle.
+    budget = units * pools.unit_cost(cfg, groups)
+    plan = pools.materialize(cfg, groups, units, 0)
+    assert plan.kv_cache_tensors[0].size <= budget
+    assert plan.pool_blocks[-1] == slots + 1  # includes the null page
+    assert pools.materialize(cfg, groups, units * 40, 0).pool_blocks[-1] == 41
+    manager = manager_for(plan)
+    admitted = [request(f'short-{i}', 32) for i in range(slots)]
+    for req in admitted:
+        assert manager.allocate_slots(req, 32, full_sequence_must_fit=True) is not None
+    extra = request('extra', 32)
+    assert manager.allocate_slots(extra, 32, full_sequence_must_fit=True) is None
+    manager.free(admitted.pop())
+    assert manager.allocate_slots(extra, 32, full_sequence_must_fit=True) is not None
+    for req in [*admitted, extra]:
+        manager.free(req)
+    assert manager.usage == 0
+
+
 def test_reported_capacity_is_backed_by_native_admission():
     cfg, _, plan = setup()
     manager = manager_for(plan)
