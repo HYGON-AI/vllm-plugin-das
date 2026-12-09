@@ -78,11 +78,21 @@ def select_attention(cfg):
     return attention_class(cfg, dspark=cfg.speculative_config is not None)
 
 
+def _bind_fp8_mega_shared_expert(vllm_config, moe):
+    if (vllm_config.model_config.quantization == 'hcu_dsv41_channel_fp8'
+            and vllm_config.kernel_config.moe_backend == 'deep_gemm_mega_moe'):
+        from ..moe.shared_act_quant import bind_shared_expert_fp8
+
+        if bind_shared_expert_fp8(vllm_config, moe):
+            native.logger.info_once('DSV4.1 FP8 MegaMoE shared expert activation fusion enabled')
+
+
 class HcuV41PcpMoE(native.DeepseekV4MoE):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
         # Model protocol fields must describe the actual EP-owned partition.
         self.n_local_physical_experts = self.experts.moe_config.num_local_experts
+        _bind_fp8_mega_shared_expert(vllm_config, self)
 
 
 _DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
@@ -207,6 +217,7 @@ class HcuV41EplbMoE(native.DeepseekV4MoE, _HcuEplbBaseMoE):
         finally:
             _MOE_CONFIG.reset(token)
         static_eplb.publish_physical_metadata(self, vllm_config, prefix)
+        _bind_fp8_mega_shared_expert(vllm_config, self)
 
 
 _EPLB_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],

@@ -224,7 +224,15 @@ def test_pcp_reports_ep_local_expert_count(monkeypatch):
         self.n_local_physical_experts = 384
         self.experts = NS(moe_config=NS(num_local_experts=48))
     monkeypatch.setattr(native.DeepseekV4MoE, "__init__", initialize)
-    assert model.HcuV41PcpMoE().n_local_physical_experts == 48
+    config = NS(model_config=NS(quantization="hcu_dsv41_channel_fp8"),
+                kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+    bound = []
+    from hcu_vllm_das.moe import shared_act_quant
+    monkeypatch.setattr(shared_act_quant, "bind_shared_expert_fp8",
+                        lambda cfg, moe: bound.append((cfg, moe)))
+    moe = model.HcuV41PcpMoE(config)
+    assert moe.n_local_physical_experts == 48
+    assert bound == [(config, moe)]
 
 
 @pytest.mark.parametrize("rows", [0, 2])
