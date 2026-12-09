@@ -138,6 +138,98 @@ def test_cpu_traced_inputs_change_between_active_and_empty_replays():
         assert torch.equal(actual[2], ids if live else torch.full_like(ids, -1))
 
 
+def test_traced_padding_changes_without_mutating_or_sanitizing_real_rows():
+    active = torch.ones((), dtype=torch.bool)
+    padding = torch.zeros(4, dtype=torch.bool)
+    x, weights = torch.ones(4, 1536), torch.ones(4, 16)
+    ids = torch.arange(16).expand(4, -1).clone()
+    traced = torch.jit.trace(phase.mask_graph_inputs, (active, x, weights, ids, padding))
+    for live, rows in ((True, [False, True, False, True]),
+                       (True, [True, False, True, False]),
+                       (False, [False] * 4), (True, [False] * 4)):
+        active.fill_(live)
+        padding.copy_(torch.tensor(rows))
+        x.fill_(2)
+        weights.fill_(3)
+        x[padding] = float('nan')
+        weights[padding] = float('inf')
+        before = tuple(t.clone() for t in (x, weights, ids))
+        actual = traced(active, x, weights, ids, padding)
+        valid = live & ~padding
+        assert torch.equal(actual[0][valid], x[valid])
+        assert torch.equal(actual[1][valid], weights[valid])
+        assert torch.equal(actual[2][valid], ids[valid])
+        assert torch.equal(actual[0][~valid], torch.zeros_like(x[~valid]))
+        assert torch.equal(actual[1][~valid], torch.zeros_like(weights[~valid]))
+        assert torch.equal(actual[2][~valid], torch.full_like(ids[~valid], -1))
+        for source, snapshot in zip((x, weights, ids), before):
+            torch.testing.assert_close(source, snapshot, equal_nan=True)
+    x[0, 0] = float('nan')
+    weights[1, 0] = float('inf')
+    actual = traced(active, x, weights, ids, padding)
+    assert torch.isnan(actual[0][0, 0]) and torch.isinf(actual[1][1, 0])
+
+
+@pytest.mark.parametrize('graph', [False, True])
+def test_runner_owned_method_excludes_padding_before_prepare(monkeypatch, graph):
+    from vllm import forward_context
+    from hcu_vllm_das.models.hy_v4_flash.deepep1536_w4a8_moe import (
+        FlashDeepEP1536Method, Native1536LLPrepare,
+    )
+
+    padding = torch.tensor([False, True])
+    monkeypatch.setattr(forward_context, 'is_forward_context_available', lambda: True)
+    monkeypatch.setattr(forward_context, 'get_forward_context', lambda: NS(is_padding=padding))
+    received = []
+
+    def dispatch(x, ids, weights, *args, **kwargs):
+        assert torch.isfinite(x).all() and torch.isfinite(weights).all()
+        assert torch.equal(ids[1], torch.full_like(ids[1], -1))
+        assert not x[1].any() and not weights[1].any()
+        received.append(x[0].clone())
+        return (torch.zeros(1, 1, 1536, dtype=torch.int8), torch.ones(1, 1, 1)), \
+            torch.ones(1, dtype=torch.int32), object(), NS(event=None), None
+
+    prepare = Native1536LLPrepare.__new__(Native1536LLPrepare)
+    prepare._handle, prepare.max_tokens_per_rank = None, 64
+    prepare.buffer = NS(low_latency_dispatch=dispatch)
+
+    def kernel(**kwargs):
+        return prepare.prepare(kwargs['hidden_states'], kwargs['topk_weights'],
+            kwargs['topk_ids'], 512, None, False,
+            NS(quant_dtype=torch.int8, per_act_token_quant=True, block_shape=None))
+
+    method = object.__new__(FlashDeepEP1536Method)
+    method._failed, method._runner_owned = False, True
+    method._packed, method.moe_kernel = NS(state='ready'), NS(apply=kernel)
+    if graph:
+        method._active_mask = torch.ones((), dtype=torch.bool)
+    layer = NS(w13_weight_packed=None, w2_weight_packed=None, activation=None,
+               global_num_experts=512, expert_map=None)
+    x = torch.ones(2, 1536, dtype=torch.bfloat16)
+    weights = torch.ones(2, 16)
+    ids = torch.arange(16, dtype=torch.int64).expand(2, -1)
+    x[1] = float('nan')
+    weights[1] = float('inf')
+    with phase.request_scope():
+        phase.set_active(1)
+        method.apply(layer, x, weights, ids, None, None)
+        assert len(received) == 1 and torch.equal(received[0], x[0])
+        prepare._handle = None
+        x[0, 0] = float('nan')
+        with pytest.raises(RuntimeError, match='Flash LL input or router weights are nonfinite'):
+            method.apply(layer, x, weights, ids, None, None)
+        assert len(received) == 1
+
+
+@pytest.mark.parametrize('padding', [torch.zeros(1, dtype=torch.bool),
+                                     torch.zeros(2), torch.zeros(2, 1, dtype=torch.bool)])
+def test_dispatch_rejects_incompatible_padding_metadata(padding):
+    with pytest.raises(ValueError, match='unsharded padding'):
+        phase.mask_graph_inputs(None, torch.ones(2, 1536), torch.ones(2, 16),
+                                torch.zeros(2, 16, dtype=torch.int64), padding)
+
+
 def test_bound_device_mask_changes_outside_model_forward():
     from hcu_vllm_das.models.hy_v4_flash.deepep1536_w4a8_moe import FlashDeepEP1536Method
 
