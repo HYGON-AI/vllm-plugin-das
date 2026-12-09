@@ -7,7 +7,7 @@ def compile_policy():
     # Version the opaque custom-op ABI, including stable layer owner names.
     # Explicit tuning overrides also change model construction/forward binding.
     return (
-        "qwen4-fp8-caller-owned-attention-buffers-v11",
+        "qwen4-fp8-batched-projections-moe-qsa-hc-v14",
         sorted((key, value) for key, value in os.environ.items()
                if key.startswith("HCU_QWEN4_") or key == "VLLM_GDN_DECODE_KERNEL"),
     )

@@ -74,7 +74,7 @@ def _joint(Q, W, AS, WS, IDS, P, Y, SQ, SW, SAS, SWS, SY,
     if tl.program_id(0) < M * 8:
         _expert_mmac(Q, W, AS, WS, IDS, P, Y, N, K, FIRST, BN, BK)
     else:
-        rows = tl.arange(0, 16)
+        rows = (tl.program_id(0) - M * 8) * 16 + tl.arange(0, 16)
         cols = tl.program_id(1) * BN + tl.arange(0, BN)
         inner = tl.arange(0, BK)
         acc = tl.zeros((16, BN), tl.float32)
@@ -119,6 +119,11 @@ def moe(block, x, bn=64, stages=2):
     joint_kernel, joint_extra, joint_warps = _joint, (), 4
     up_bn = down_bn = bn
     joint_stages = stages
+    if prepared and m >= 8:
+        from .low_latency_fp8_batch_plan import make_plan, _grouped
+        joint_kernel, joint_extra, joint_warps = _grouped, make_plan(ids), 2
+        up_bn = down_bn = 32 if m <= 8 else 64
+        joint_stages = 1
     if (prepared and m in (3, 4)
             and os.getenv('HCU_QWEN4_FP8_PLANNED_MOE', '0') == '1'):
         from .low_latency_fp8_planned_moe import make_plan, _planned_joint
@@ -129,7 +134,7 @@ def moe(block, x, bn=64, stages=2):
     first = x.new_empty((m * 8, 1024))
     gate_up = x.new_empty((m, 1024))
     up = shared.gate_up_proj
-    joint_kernel[(m * 8 + 1, triton.cdiv(1024, up_bn))](
+    joint_kernel[(m * 8 + triton.cdiv(m, 16), triton.cdiv(1024, up_bn))](
         qc, re.w13_weight, scale, re.w13_weight_scale, ids, weights, first,
         ql, up.weight, scale, up.weight_scale, gate_up,
         *joint_extra, m, 1024, 2048, True, up_bn, 256,
@@ -143,7 +148,7 @@ def moe(block, x, bn=64, stages=2):
     second = x.new_empty((m * 8, 2048))
     shared_out = x.new_empty((m, 2048))
     down = shared.down_proj
-    joint_kernel[(m * 8 + 1, triton.cdiv(2048, down_bn))](
+    joint_kernel[(m * 8 + triton.cdiv(m, 16), triton.cdiv(2048, down_bn))](
         aq, re.w2_weight, asc, re.w2_weight_scale, ids, weights, second,
         qh, down.weight, hs, down.weight_scale, shared_out,
         *joint_extra, m, 2048, 512, False, down_bn, 128,
@@ -182,9 +187,11 @@ def forward(x: torch.Tensor, layer_key: str,
             already_sequence_parallel: bool) -> torch.Tensor:
     block = _layers[layer_key]
     stats = _stats[layer_key]
-    supported = (x.ndim == 2 and 1 <= x.shape[0] <= 4 and x.shape[1] == 2048
+    supported = (x.ndim == 2 and 1 <= x.shape[0] <= 16 and x.shape[1] == 2048
                  and x.dtype == torch.bfloat16 and x.is_cuda
-                 and x.is_contiguous() and _parameters_supported(block, x))
+                 and x.is_contiguous() and _parameters_supported(block, x)
+                 and (x.shape[0] <= 4
+                      or os.getenv("HCU_QWEN4_FP8_MOE_PREPARE", "0") == "1"))
     if supported:
         from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
         kernel = block.experts.routed_experts.quant_method.moe_kernel

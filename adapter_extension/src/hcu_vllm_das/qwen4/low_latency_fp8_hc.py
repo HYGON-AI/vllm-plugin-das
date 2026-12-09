@@ -53,7 +53,7 @@ def projection_mix(low: torch.Tensor, packed: torch.Tensor, weight: torch.Tensor
                    x: torch.Tensor) -> torch.Tensor:
     # Shape dispatch belongs inside this opaque op. A Python shape branch in
     # mix() would be fixed by the initial large prefill torch.compile trace.
-    if not 1 <= x.shape[0] <= 4:
+    if not 1 <= x.shape[0] <= 16:
         from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
         from vllm.models.qwen4_exp.amd.ops.hc import _hc_gate_mix
         return _hc_gate_mix(x, rocm_unquantized_gemm_impl(low, weight), 4)

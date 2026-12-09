@@ -166,6 +166,10 @@ def enable_qwen4_qsa_profile():
             bn, ns = 32, 32
         elif q.shape[0] <= 4:
             bn, ns = 64, 16
+        elif q.shape[0] <= 8:
+            bn, ns = 64, 8
+        elif q.shape[0] <= 32:
+            bn, ns = 64, 4
         else:
             bn, ns = 64, 1
         if (os.getenv('HCU_QWEN4_QSA_M3_SPLITS','16') == '32'

@@ -40,7 +40,7 @@ def _fp8_gemv(
 @triton.jit
 def _fp8_mmac(Q, W, AS, WS, Y, M: tl.constexpr, N: tl.constexpr,
               K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    rows = tl.arange(0, 16)
+    rows = tl.program_id(1) * 16 + tl.arange(0, 16)
     cols = tl.program_id(0) * BN + tl.arange(0, BN)
     inner = tl.arange(0, BK)
     acc = tl.zeros((16, BN), tl.float32)
@@ -67,7 +67,7 @@ def small_fp8_mm(
     shared = (k, n) in ((2048, 1024), (512, 2048))
     qkv = (k, n) in ((2048, 12288), (2048, 9216))
     if not (
-        1 <= m <= 4 and (shared or qkv)
+        1 <= m <= 32 and (shared or qkv)
         and q.dtype == w.dtype == torch.float8_e4m3fn
         and dtype == torch.bfloat16 and bias is None
         and q.is_cuda and q.is_contiguous() and w.stride() == (1, k)
@@ -81,7 +81,7 @@ def small_fp8_mm(
         )
     output = torch.empty((m, n), dtype=dtype, device=q.device)
     bn, bk = (64, 256) if qkv else ((32, 256) if k == 2048 else (32, 128))
-    _fp8_mmac[(triton.cdiv(n, bn),)](
+    _fp8_mmac[(triton.cdiv(n, bn), triton.cdiv(m, 16))](
         q, w, qs, ws, output, m, n, k, bn, bk,
         num_warps=4, num_stages=2,
     )
