@@ -62,8 +62,10 @@ def parallel_pd_enabled(config):
         raise ValueError("Parallel Flash PD topology does not match its local execution mode")
     priority = config.kernel_config.ir_op_priority
     mm = model.multimodal_config
-    from .ep_dfly_graph import enabled as ep_dfly_graph
-    graph = ep_dfly_graph(config)
+    graph = False
+    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY") == "1":
+        from .ep_dfly_graph import enabled as ep_dfly_graph
+        graph = ep_dfly_graph(config)
     if ((model.enforce_eager is not True and not graph) or not config.use_v2_model_runner
             or hf.model_type != "hy_v4_flash" or model.quantization != "compressed-tensors"
             or (mm is not None and mm.language_model_only is not True)

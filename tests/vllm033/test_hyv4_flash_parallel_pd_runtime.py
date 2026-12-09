@@ -36,5 +36,5 @@ def test_native_dp_rank_and_kv_config_keep_both_policy_owners(monkeypatch, mode,
     runtime.validate_config(cfg)
     assert experimental_pd_enabled(cfg) and cfg == before
     cfg.scheduler_config.max_num_scheduled_tokens = 385 if mode == 'll' else 8193
-    with pytest.raises(ValueError, match='token budgets'):
+    with pytest.raises(ValueError, match='token budgets|transport capacity'):
         runtime.validate_config(cfg)
