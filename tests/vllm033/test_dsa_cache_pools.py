@@ -163,6 +163,9 @@ def test_w4a8_short_requests_fill_batch_when_only_two_full_contexts_fit(active_l
     assert plan.pool_blocks[-1] == slots + 1
     assert plan.kv_cache_tensors[0].size <= plan.num_blocks * pools.unit_cost(cfg, groups)
     assert get_kv_cache_capacity(cfg, plan)[1] == 2
+    planned, = _budget_plans(cfg, groups, [plan.kv_cache_tensors[0].size])
+    assert planned.pool_blocks == plan.pool_blocks
+    assert planned.compressor_slot_floor is None
     manager = manager_for(plan, pcp=8)
     for index in range(8):
         req = request(f'short-{index}', 4096)
@@ -566,6 +569,7 @@ def test_core_planning_cross_rank_minimum_and_override(override, exact_core_plan
         assert p.kv_cache_tensors[0].size <= limit
         if override is not None:
             assert p.num_blocks == override // sum(p.pool_demands) * sum(p.pool_demands)
+            assert p.compressor_slot_floor is None
 
 
 def test_compressor_reserve_is_charged_once_against_the_pcp8_budget(exact_core_planner):
@@ -582,6 +586,43 @@ def test_compressor_reserve_is_charged_once_against_the_pcp8_budget(exact_core_p
     assert {result.num_blocks for result in plans} == {56 * units}
     assert all(result.kv_cache_tensors[0].size <= budget for result in plans)
     assert pools.materialize(cfg, groups, 57 * units, 0).kv_cache_tensors[0].size > budget
+
+
+@pytest.mark.parametrize(('active_limit', 'affordable_slots', 'expected_slots'), [
+    (None, 32, 32),
+    (None, 48, 48),
+    (None, 128, 128),
+    (48, 128, 48),
+])
+def test_compressor_slots_use_budget_left_after_full_context_bundles(
+        active_limit, affordable_slots, expected_slots, exact_core_planner):
+    cfg, _, old_plan = setup()
+    cfg.model_config.max_model_len = 1048576
+    cfg.scheduler_config.max_num_active_seqs = active_limit
+    groups = old_plan.kv_cache_groups
+    specs = {name: spec for group in groups for name, spec in placement._specs(group)}
+    sizing = pools._sizing(cfg, groups)
+    bundles = 8
+    budget = sizing.with_compressor_slot_floor(groups, affordable_slots).layout(bundles).total_bytes
+    assert sizing.blocks_for_budget(budget) == bundles * sizing.units
+
+    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+               return_value=pools.IndependentDSACacheBuilder()):
+        plans = exact_core_planner(cfg, [specs] * 8,
+                                   [budget + rank * 1024**2 for rank in range(8)], groups)
+    expected_pages = sizing.counts(bundles)[:-1] + (expected_slots + 1,)
+    assert {plan.pool_blocks for plan in plans} == {expected_pages}
+    assert {plan.num_blocks for plan in plans} == {bundles * sizing.units}
+    assert all(plan.kv_cache_tensors[0].size <= budget for plan in plans)
+
+    plan = pickle.loads(pickle.dumps(plans[0]))
+    local = pools.localize(cfg, plan, rank=7)
+    assert local.pool_blocks == expected_pages
+    assert local.kv_cache_tensors[0].size == plan.kv_cache_tensors[0].size
+    if expected_slots > 32:
+        manager = manager_for(local)
+        for i in range(39):
+            assert manager.allocate_slots(request(f'agent-{i}', 32), 32) is not None
 
 
 def test_core_auto_fit_fits_actual_backing(exact_core_planner):
