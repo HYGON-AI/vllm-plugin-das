@@ -254,6 +254,10 @@ def test_post_model_load_binds_worker_instance_preserving_adapter_guard(enabled)
 
     load_ctx = SimpleNamespace(worker=worker, vllm_config=runner.vllm_config)
     assert idle.on_post_model_load(load_ctx) == 3
+    assert getattr(worker.execute_dummy_batch, idle._WORKER_BOUND, False) is True
+    # Re-binding the same worker instance / re-entering post-model-load is idempotent.
+    assert idle.bind_worker(worker) is False
+    assert idle.on_post_model_load(load_ctx) == 0
     # Adapter Worker class method must remain untouched.
     assert AdapterWorker.execute_dummy_batch is class_method
 
