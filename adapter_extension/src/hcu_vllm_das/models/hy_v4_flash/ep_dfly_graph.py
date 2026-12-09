@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit single-node Flash DP8/EP8 Graph and rank-local DFly policy.
+"""Explicit single-node Flash EP8 Graph and matching dense DFly policy.
 
 Core owns target capture, DP synchronization and KV transfer. The dense draft
 keeps the target's DP identity but never joins its expert collectives.
@@ -8,24 +8,34 @@ keeps the target's DP identity but never joins its expert collectives.
 import os
 
 
+def _topology_enabled(tp, dp):
+    if type(tp) is not int or type(dp) is not int:
+        return False
+    return ((tp, dp) == (1, 8)
+            or (os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_MIXED_EP_DFLY') == '1'
+                and (tp, dp) in ((2, 4), (4, 2))))
+
+
 def requested(model, parallel):
     if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY') != '1':
         return False
     hf = model.hf_text_config
-    expected = dict(tensor_parallel_size=1, data_parallel_size=8,
-                    pipeline_parallel_size=1, prefill_context_parallel_size=1,
+    expected = dict(pipeline_parallel_size=1, prefill_context_parallel_size=1,
                     decode_context_parallel_size=1)
+    dp = parallel.data_parallel_size
     return (
         hf.model_type == 'hy_v4_flash'
         and getattr(hf, 'flash_deepep_native1536', False) is True
         and model.enforce_eager is False
         and str(model.dtype) == 'torch.bfloat16'
         and model.quantization == 'compressed-tensors'
+        and _topology_enabled(parallel.tensor_parallel_size, dp)
         and all(type(getattr(parallel, name, None)) is int
                 and getattr(parallel, name) == value for name, value in expected.items())
-        and parallel.data_parallel_size_local == 8
+        and type(parallel.data_parallel_size_local) is int
+        and parallel.data_parallel_size_local == dp
         and type(parallel.data_parallel_rank) is int
-        and 0 <= parallel.data_parallel_rank < 8
+        and 0 <= parallel.data_parallel_rank < dp
         and parallel.enable_expert_parallel is True
         and parallel.all2all_backend == 'deepep_low_latency'
         and not any(getattr(parallel, name, False) for name in (
@@ -63,7 +73,7 @@ def enabled(config):
             or spec.rejection_sample_method != 'standard'
             or type(config.scheduler_config.max_num_seqs) is not int
             or not 1 <= config.scheduler_config.max_num_seqs * 6 <= capacity):
-        raise ValueError('Flash EP Graph trial requires DP8/EP8, APC, native norms, '
+        raise ValueError('Flash EP Graph trial requires admitted single-node EP8, APC, native norms, '
                          'FULL_AND_PIECEWISE and non-eager DFly5 within token capacity')
     validate_runtime_parallel(config.parallel_config, spec.target_model_config,
                               spec.target_parallel_config)
@@ -82,7 +92,7 @@ def enabled(config):
 
 def validate_runtime_parallel(actual, target_model, target_parallel):
     if not requested(target_model, target_parallel):
-        raise ValueError('Flash EP DFly requires its immutable DP8/EP8 target owner')
+        raise ValueError('Flash EP DFly requires its immutable EP8 target owner')
     for name in ('tensor_parallel_size', 'data_parallel_size', 'data_parallel_size_local',
                  'data_parallel_rank', 'pipeline_parallel_size',
                  'prefill_context_parallel_size', 'decode_context_parallel_size'):
@@ -92,14 +102,15 @@ def validate_runtime_parallel(actual, target_model, target_parallel):
         if actual.enable_expert_parallel:
             raise ValueError('Flash dense DFly draft cannot join target EP')
     elif not requested(target_model, actual):
-        raise ValueError('Flash target lost its DP8/EP8 ownership')
+        raise ValueError('Flash target lost its EP8 ownership')
 
 
-def validate_step(dp_size, dp_rank, state, *, local_reqs, dummy_run):
+def validate_step(dp_size, dp_rank, state, *, local_reqs, dummy_run, target_tp_size=1):
     if dummy_run:
         return
-    if (dp_size != 8 or type(dp_rank) is not int or not 0 <= dp_rank < 8
+    if (not _topology_enabled(target_tp_size, dp_size)
+            or type(dp_rank) is not int or not 0 <= dp_rank < dp_size
             or state is None or type(state.eager) is not bool
-            or len(state.num_tokens_across_dp) != 8
+            or len(state.num_tokens_across_dp) != dp_size
             or type(local_reqs) is not int or not 0 <= local_reqs <= state.num_reqs):
-        raise ValueError('Flash DFly needs the target runner\'s existing DP8 synchronization')
+        raise ValueError('Flash DFly needs its target TP/DP geometry and existing DP synchronization')

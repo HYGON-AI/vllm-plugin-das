@@ -172,6 +172,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self._allows_graph_target = standard_decode_graph(vllm_config)
         from .ep_dfly_graph import enabled as ep_dfly_graph
         self._flash_ep_graph = ep_dfly_graph(vllm_config)
+        self._flash_ep_target_tp_size = spec.target_parallel_config.tensor_parallel_size
         if not hisparse and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
@@ -741,7 +742,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if getattr(self, '_flash_ep_graph', False):
             from .ep_dfly_graph import validate_step
             validate_step(self.dp_size, self.dp_rank, dp_sync_state,
-                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run)
+                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+                          target_tp_size=self._flash_ep_target_tp_size)
         else:
             validate_rank_local_dfly_step(
                 self.dp_size, self.dp_rank, dp_sync_state,
