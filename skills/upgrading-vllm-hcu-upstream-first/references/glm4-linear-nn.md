@@ -1,0 +1,18 @@
+# GLM4 BF16 Linear NN layout
+Default enabled for this model-local Plugin on gfx936, BF16 glm4, PP1. Core logical weight shape, parameter identity and loader metadata remain [N,K]; post-load storage is contiguous [K,N] viewed as [N,K]. Only selected UnquantizedLinearMethod instances use NN matmul/addmm; no global Core GEMM or loader replacement. Model lifecycle uses the paired Adapter synchronous uni/mp post-load seam. Batch invariant execution and PP>1 are refused; quantized GLM4 and other model types are not converted. This model-local extension needs the paired Adapter lifecycle API and installed Plugin entry-point metadata; do not infer arbitrary worker/executor compatibility.
+Rollback in a fresh process: HCU_DISABLE_OPS=glm4_linear_nn bash test.sh. Changing the flag in a running process does not undo packed weights.
+028 source: Plugin52c7bf4 linear.py, feature introduction3e119f0. Reuse official033 loaders and only transform after loading rather than copying the old Linear hierarchy.
+Validation2026-12-09: TP2 FLASH_ATTN service and HumanEval145/164=88.41%, versus prior143/164=87.20%; same max_tokens30000, temperature0, top_p1, batch8, seed42. Full Graph/compile model execution succeeded. Real rank0/rank1 computation graphs reference glm4_nn.nn_gemm for QKV/o_proj/gate_up/down_proj. Component BF16 CPU/GPU, changed-input Graph, parameter identity/reload and actual Core QKV/merged/row parameter loaders at TP2/TP8 passed. Source evidence in model workspace tool/glm4-nn-validation; report run/20261209_151400/20261209_152837/reports/default_model/humaneval.json.
+This qualifies this model/configuration and NN migration, not all028 shared optimizations, other checkpoints/topologies or a performance speedup. No controlled throughput/latency A/B was run. Retain the user's test.sh command array unchanged; test used physical2,3 and port8203 to preserve original service.
+
+
+## Reproduce the validated serving configuration
+Prepare the three-repo source environment and matched gfx936 native extensions first (the model workspace test.sh does this). Command parameters are unchanged by the NN migration:
+
+    vllm serve /public/opendas/DL_DATA/llm-models/GLM-4-32B-0414 --tensor-parallel-size 2 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --attention-backend FLASH_ATTN --enable-prefix-caching --max-model-len 32768 --max-num-batched-tokens 16384 --max-num-seqs 64
+
+Model dtype resolves to BF16 and KV cache dtype to auto, exactly as the user's script. The NN validation used physical GPUs2,3 and port8203 to leave the baseline service alone. Core3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d; Adapter base2a6f61963edd08ea9a3ec8b80c218a830db7dce4; Plugin base3be495445675bd018ebf75fdec6ecdeb71016d8d. Installed/native/source combinations remain separate qualification boundaries.
+
+    evalscope eval --model default_model --api-url http://127.0.0.1:8203/v1 --api-key EMPTY --eval-type openai_api --generation-config '{"timeout":6000,"max_tokens":30000,"temperature":0,"top_p":1}' --eval-batch-size 8 --timeout 6000 --limit 164 --work-dir /path/to/results --datasets humaneval --seed 42
+
+AI assistance was used; human review is required before submission.

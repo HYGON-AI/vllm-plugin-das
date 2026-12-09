@@ -778,3 +778,5 @@ For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](referen
 
 Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
 The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.
+
+For GLM-4-32B-0414 BF16 Linear NN, read [scoped post-load layout and validation](references/glm4-linear-nn.md). Preserve Core logical parameter shapes/loaders, use the paired post-load seam, and keep fresh-process rollback and actual graph evidence distinct from performance qualification.
