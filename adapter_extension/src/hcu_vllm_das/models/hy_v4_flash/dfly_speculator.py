@@ -695,7 +695,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         positions = (
             self.input_buffers.positions[:count]
             if self.mrope_positions is None
-            else self.mrope_positions[:, :count]
+            # A shortened 3-axis view retains the capacity row stride. The
+            # compiled query graph requires densely packed position rows.
+            else self.mrope_positions[:, :count].contiguous()
         )
         model_inputs = dict(
             input_ids=self.input_buffers.input_ids[:count],
