@@ -34,26 +34,29 @@ from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
 
-_SCALAR_SCALE_LOAD = ContextVar("qwen4_ple_scalar_scale_load", default=None)
+_PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
 @contextmanager
 def ple_checkpoint_loading(model=None):
-    """Keep shard agreement across Core's repeated child-loader calls."""
-    if _SCALAR_SCALE_LOAD.get() is not None:
+    """Keep checkpoint coverage and scale agreement across child-loader reentry."""
+    if _PLE_CHECKPOINT_LOAD.get() is not None:
         yield
         return
-    token = _SCALAR_SCALE_LOAD.set({})
+    token = _PLE_CHECKPOINT_LOAD.set({})
     try:
         if model is not None:
-            from .ple import bind_pending_ple_reload
+            from .ple import begin_ple_checkpoint
 
-            bind_pending_ple_reload(model)
+            begin_ple_checkpoint(model)
         yield
         if model is not None:
-            from .ple import validate_pending_ple_reload
+            from .ple import validate_ple_checkpoint
 
-            validate_pending_ple_reload(model)
+            validate_ple_checkpoint(model)
+            for layer in model.modules():
+                if isinstance(layer, HcuQwen4NGramEmbedding):
+                    layer._complete_hash_buffer_reload()
     except Exception:
         if model is not None:
             from .ple import restore_pending_reload
@@ -61,7 +64,11 @@ def ple_checkpoint_loading(model=None):
             restore_pending_reload(model)
         raise
     finally:
-        _SCALAR_SCALE_LOAD.reset(token)
+        if model is not None:
+            from .ple import end_ple_checkpoint
+
+            end_ple_checkpoint(model)
+        _PLE_CHECKPOINT_LOAD.reset(token)
 
 
 def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
@@ -237,6 +244,26 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
         return self._sp_shard_embeddings(output)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        with ple_checkpoint_loading(self):
+            return self._load_weights(weights)
+
+    def _complete_hash_buffer_reload(self):
+        """Keep optional, omitted buffers out of uninitialized staging storage."""
+        info = get_layerwise_info(self)
+        if info.kernel_tensors is None or not info.loaded_weights:
+            return
+        retained = info.kernel_tensors[1]
+        supplied = {name for name, _ in info.loaded_weights}
+        for name in (
+            "layer_multipliers",
+            "ngram_heads_offsets",
+            "ngram_heads_vocab_sizes",
+        ):
+            if name not in supplied:
+                buffer = self.get_buffer(name)
+                buffer.weight_loader(buffer, retained[name])
+
+    def _load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
         persistent_buffers = {
             "layer_multipliers": self.layer_multipliers,
@@ -245,10 +272,13 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
         }
         loaded: set[str] = set()
         regular_weights: list[tuple[str, torch.Tensor]] = []
-        scale_load = _SCALAR_SCALE_LOAD.get()
-        scalar_scales = {} if scale_load is None else scale_load.setdefault(self, {})
+        scale_load = _PLE_CHECKPOINT_LOAD.get()
+        load_state = {} if scale_load is None else scale_load.setdefault(self, {})
+        scalar_scales = load_state.setdefault("scales", {})
+        supplied_buffers = load_state.setdefault("buffers", set())
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
+        record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
             get_layerwise_info(embedding).restore_device = torch.device("cpu")
 
@@ -257,6 +287,9 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
                 continue
             if name in persistent_buffers:
+                if name in supplied_buffers:
+                    raise ValueError(f"Duplicate PLE checkpoint buffer: {name}")
+                supplied_buffers.add(name)
                 buffer = persistent_buffers[name]
                 if buffer.shape != loaded_weight.shape:
                     raise ValueError(
@@ -317,6 +350,10 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                     is None
                 ):
                     continue
+                if record_rows is not None:
+                    record_rows(
+                        embedding, parameter_name, checkpoint_start, expected_rows
+                    )
                 parameter.weight_loader(
                     parameter,
                     loaded_weight,
@@ -331,6 +368,11 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                 )
                 loaded.add(name)
                 continue
+            if record_rows is not None and name in (
+                "ngram_embedding.weight",
+                "ngram_embedding.weight_scale",
+            ):
+                record_rows(embedding, name.removeprefix("ngram_embedding."))
             regular_weights.append((name, loaded_weight))
 
         if regular_weights:

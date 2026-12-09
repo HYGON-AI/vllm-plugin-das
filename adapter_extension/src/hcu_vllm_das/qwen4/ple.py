@@ -46,23 +46,10 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
-def _validate_row_coverage(layer, info):
-    """Validate each parameter before temporary reload rows can be copied back."""
+def _validate_row_intervals(layer, intervals):
+    """Require checkpoint coverage, independently of Core's reload queue."""
     indices = layer.shard_indices
     start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
-    intervals = {"weight": [], "weight_scale": []}
-    for name, args in info.loaded_weights:
-        if name not in intervals:
-            continue
-        checkpoint_start = args.arguments.get("checkpoint_start")
-        if checkpoint_start is None:
-            # The native unsplit loader supplies all locally owned rows.
-            intervals[name].append((start, end))
-        else:
-            checkpoint_end = checkpoint_start + args.arguments["loaded_weight"].shape[0]
-            intervals[name].append(
-                (max(start, checkpoint_start), min(end, checkpoint_end))
-            )
     for name, spans in intervals.items():
         covered = start
         for lo, hi in sorted(spans):
@@ -71,9 +58,26 @@ def _validate_row_coverage(layer, info):
             covered = max(covered, hi)
         if covered < end:
             description = "row scales" if name == "weight_scale" else "embedding rows"
-            raise ValueError(
-                f"Row-scaled PLE checkpoint is missing {description} during reload"
+            raise ValueError(f"Row-scaled PLE checkpoint is missing {description}")
+
+
+def _validate_row_coverage(layer, info):
+    """Also protect direct Core reloads that bypass the NGram checkpoint scope."""
+    indices = layer.shard_indices
+    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    intervals = {"weight": [], "weight_scale": []}
+    for name, args in info.loaded_weights:
+        if name not in intervals:
+            continue
+        checkpoint_start = args.arguments.get("checkpoint_start")
+        if checkpoint_start is None:
+            intervals[name].append((start, end))
+        else:
+            checkpoint_end = checkpoint_start + args.arguments["loaded_weight"].shape[0]
+            intervals[name].append(
+                (max(start, checkpoint_start), min(end, checkpoint_end))
             )
+    _validate_row_intervals(layer, intervals)
 
 
 def restore_pending_reload(model):
@@ -91,26 +95,42 @@ def restore_pending_reload(model):
         model._do_torchao_reload = model._original_do_torchao_reload
 
 
-def bind_pending_ple_reload(model):
-    """Keep cleanup available when Core processes padded rows after load_weights."""
+def begin_ple_checkpoint(model):
+    """Track first loads and reloads with the same checkpoint row contract."""
     for layer in model.modules():
         method = getattr(layer, "quant_method", None)
-        if (
-            isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod)
-            and get_layerwise_info(layer).kernel_tensors is not None
-        ):
-            method._reload_owner = ref(model)
+        if isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
+            method._checkpoint_rows = {"weight": [], "weight_scale": []}
+            staging = get_layerwise_info(layer).kernel_tensors is not None
+            method._initial_checkpoint = (
+                not staging and not method._checkpoint_weights_loaded
+            )
+            method._reload_owner = ref(model) if staging else None
 
 
-def validate_pending_ple_reload(model):
-    """Check incomplete PLE queues before Core finalizes outside load_weights."""
+def validate_ple_checkpoint(model):
+    """Reject incomplete checkpoint rows before returning to the selected loader."""
     for layer in model.modules():
-        if isinstance(
-            getattr(layer, "quant_method", None), Qwen4ExpPLEPerRowEmbeddingMethod
-        ):
-            info = get_layerwise_info(layer)
-            if info.loaded_weights:
-                _validate_row_coverage(layer, info)
+        method = getattr(layer, "quant_method", None)
+        if not isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
+            continue
+        intervals = method._checkpoint_rows
+        if method._initial_checkpoint or any(intervals.values()):
+            _validate_row_intervals(layer, intervals)
+            if get_layerwise_info(layer).kernel_tensors is None:
+                # Direct loads and completed reloads expose the live tensors.
+                method._validate_scales(layer)
+                method._checkpoint_weights_loaded = True
+
+
+def end_ple_checkpoint(model):
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        if isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
+            method._checkpoint_rows = None
+            method._initial_checkpoint = False
+            if get_layerwise_info(layer).kernel_tensors is None:
+                method._reload_owner = None
 
 
 def _compressed_tensors_embedding_method(quant_config, prefix, split_ngram_parts):
@@ -255,6 +275,23 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         self._vllm_config = get_current_vllm_config_or_none()
         self._checkpoint_weights_loaded = False
         self._reload_owner = None
+        self._checkpoint_rows = None
+        self._initial_checkpoint = False
+
+    def record_checkpoint_rows(self, layer, name, checkpoint_start=None, rows=None):
+        if self._checkpoint_rows is None or name not in self._checkpoint_rows:
+            return
+        indices = layer.shard_indices
+        start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+        if checkpoint_start is not None:
+            start = max(start, checkpoint_start)
+            end = min(end, checkpoint_start + rows)
+        if start >= end:
+            return
+        intervals = self._checkpoint_rows[name]
+        if any(start < hi and lo < end for lo, hi in intervals):
+            raise ValueError(f"Row-scaled PLE checkpoint has overlapping {name} rows")
+        intervals.append((start, end))
 
     def create_weights(
         self,
@@ -303,6 +340,8 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
 
     def _process_weights_after_loading(self, layer: nn.Module) -> None:
         info = get_layerwise_info(layer)
+        if self._checkpoint_rows is not None:
+            _validate_row_intervals(layer, self._checkpoint_rows)
         if info.kernel_tensors is not None or info.loaded_weights:
             _validate_row_coverage(layer, info)
         config = get_current_vllm_config_or_none()
@@ -318,6 +357,13 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             # An explicit checkpoint iterator can keep load_format="dummy".
             layer.weight_scale.fill_(1.0)
             return
+        self._validate_scales(layer)
+        if info.loaded_weights:
+            # Only a successful checkpoint load ends the dummy initialization.
+            self._checkpoint_weights_loaded = True
+
+    @staticmethod
+    def _validate_scales(layer):
         indices = layer.shard_indices
         rows = indices.org_vocab_end_index - indices.org_vocab_start_index
         scales = layer.weight_scale[:rows]
@@ -325,9 +371,6 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             raise ValueError(
                 "Row-scaled PLE checkpoint has missing or invalid row scales"
             )
-        if info.loaded_weights:
-            # Only a successful checkpoint load ends the dummy initialization.
-            self._checkpoint_weights_loaded = True
 
     def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
         return layer.params_dtype
