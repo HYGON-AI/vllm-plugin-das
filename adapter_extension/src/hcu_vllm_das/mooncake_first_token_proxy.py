@@ -10,6 +10,8 @@ import json
 import logging
 import os
 
+import httpx
+
 from .mooncake_first_token import (
     FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, enabled, handoff_params, identity, seed_token,
 )
@@ -22,6 +24,7 @@ def eligible(endpoint, data):
     if not enabled():
         return False
     prompt = data.get("prompt")
+    min_tokens = data.get("min_tokens", 0)
     single_prompt = isinstance(prompt, str) or (
         isinstance(prompt, list)
         and bool(prompt)
@@ -38,7 +41,8 @@ def eligible(endpoint, data):
         and (data.get("seed") is None or data.get("temperature") == 0)
         and not data.get("echo")
         and not data.get("stop")
-        and (data.get("min_tokens") or 0) <= 1
+        and type(min_tokens) is int
+        and 0 <= min_tokens <= 1
         and all(
             data.get(key) is None
             for key in (
@@ -97,10 +101,8 @@ def _consumer_params(prefill, dp_rank, request_id, handoff):
 
 async def _prefill(prefill, dp_rank, endpoint, data, request_id):
     body = dict(data)
-    body.update(stream=False, max_tokens=1, return_token_ids=True)
+    body.update(stream=False, return_token_ids=True)
     body.pop("stream_options", None)
-    if "max_completion_tokens" in body:
-        body["max_completion_tokens"] = 1
     body["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -143,7 +145,7 @@ async def _release(prefill, dp_rank, decode, endpoint, request_id):
     await response.aclose()
 
 
-def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, request_id):
+def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, request_id, cleanup_tasks):
     async def cleanup():
         terminal = False
         try:
@@ -160,8 +162,8 @@ def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, reques
                 logger.exception("Cannot release Mooncake prefill %s", request_id)
 
     task = asyncio.create_task(cleanup())
-    _cleanup_tasks.add(task)
-    task.add_done_callback(_cleanup_tasks.discard)
+    cleanup_tasks.add(task)
+    task.add_done_callback(cleanup_tasks.discard)
 
 
 def _sse(payload):
@@ -174,18 +176,21 @@ def _end_completion(response_identity, usage):
     yield "data: [DONE]\n\n"
 
 
-async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
+async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id, *, cleanup_tasks=None):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
     decode = dict(decode, model=data.get("model"))
     prefill_task = asyncio.create_task(
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
     decoder_acknowledged = False
+    prefill_complete = False
+    prefill_rejected = False
     terminal = False
     try:
         # Keep the P POST alive on disconnect so cleanup can notify it as soon
         # as it finishes, instead of leaving its blocks pinned until timeout.
         result = await asyncio.shield(prefill_task)
+        prefill_complete = True
         choices = result.get("choices") or []
         if len(choices) != 1:
             raise ValueError("Expected one prefill completion")
@@ -297,7 +302,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                     chunk["usage"]["total_tokens"] += 1
                 yield _sse(chunk)
             raise RuntimeError("Decoder stream ended without [DONE]")
-    except Exception:
+    except Exception as exc:
+        if not prefill_complete:
+            prefill_rejected = isinstance(exc, httpx.HTTPStatusError)
+            raise
         logger.exception("Mooncake first-token request %s failed", request_id)
         yield _sse({"error": {"message": "Mooncake first-token request failed",
                               "type": "server_error", "code": 500, "request_id": request_id}})
@@ -305,7 +313,8 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
     finally:
         # HTTP headers can arrive before D admits the request. Keep cleanup
         # available until D acknowledges the seeded token in the stream.
-        if not decoder_acknowledged and not terminal:
+        if not decoder_acknowledged and not terminal and not prefill_rejected:
             _background_release(
-                prefill_task, prefill, dp_rank, decode, endpoint, request_id
+                prefill_task, prefill, dp_rank, decode, endpoint, request_id,
+                _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
             )

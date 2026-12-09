@@ -13,19 +13,20 @@ import os
 import time
 import urllib
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
 
 logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
+KV_RELEASE_SHUTDOWN_TIMEOUT = 10
 
 
 def trace_ttft(event, **values):
@@ -98,6 +99,7 @@ async def lifespan(app: FastAPI):
     app.state.decode_clients = []
     app.state.ready = asyncio.Event()
     app.state.prefill_tasks = set()
+    app.state.kv_release_tasks = set()
 
     # Create prefill clients
     for url, bootstrap_port in global_args.prefill:
@@ -157,6 +159,12 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+        if release_tasks := tuple(app.state.kv_release_tasks):
+            _, pending = await asyncio.wait(release_tasks, timeout=KV_RELEASE_SHUTDOWN_TIMEOUT)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
         for client_info in (*app.state.prefill_clients, *app.state.decode_clients):
             await client_info["client"].aclose()
@@ -332,6 +340,44 @@ async def send_request_to_service(
         raise
 
 
+def upstream_response_headers(response):
+    return {name: response.headers[name] for name in (
+        "content-type", "retry-after", "www-authenticate",
+    ) if name in response.headers}
+
+
+class FirstTokenStreamingResponse(StreamingResponse):
+    def __init__(self, stream, request_id):
+        super().__init__(stream, media_type="text/event-stream")
+        self.request_id = request_id
+
+    async def __call__(self, scope, receive, send):
+        async with aclosing(self.body_iterator) as stream:
+            try:
+                first = await anext(stream)
+            except httpx.HTTPStatusError as exc:
+                upstream = exc.response
+                response = Response(upstream.content, status_code=upstream.status_code,
+                                    headers=upstream_response_headers(upstream))
+                await response(scope, receive, send)
+                return
+            except Exception:
+                logger.exception("Mooncake prefill request %s failed", self.request_id)
+                response = JSONResponse({"error": {"message": "Mooncake prefill request failed",
+                                                   "type": "server_error", "code": 502,
+                                                   "request_id": self.request_id}}, status_code=502)
+                await response(scope, receive, send)
+                return
+
+            async def chunks():
+                yield first
+                async for chunk in stream:
+                    yield chunk
+
+            self.body_iterator = chunks()
+            await super().__call__(scope, receive, send)
+
+
 class DecodeStreamingResponse(StreamingResponse):
     def __init__(self, upstream, headers):
         self.upstream = upstream
@@ -369,9 +415,7 @@ async def get_decode_response(
     client = decode_client_info["client"]
     request = client.build_request("POST", endpoint, json=req_data, headers=headers)
     response = await client.send(request, stream=True)
-    response_headers = {name: response.headers[name] for name in (
-        "content-type", "retry-after", "www-authenticate",
-    ) if name in response.headers}
+    response_headers = upstream_response_headers(response)
     if req_data.get("stream") and response.is_success:
         return DecodeStreamingResponse(response, response_headers)
 
@@ -397,10 +441,11 @@ async def _handle_completions(api: str, request: Request):
         prefill, dp_rank = get_next_client(request.app, "prefill")
         decode = get_next_client(request.app, "decode")
         if eligible(api, req_data):
-            return StreamingResponse(
-                stream_first_token(prefill, dp_rank, decode, api, req_data, request_id),
-                media_type="text/event-stream",
+            stream = stream_first_token(
+                prefill, dp_rank, decode, api, req_data, request_id,
+                cleanup_tasks=request.app.state.kv_release_tasks,
             )
+            return FirstTokenStreamingResponse(stream, request_id)
 
         print(
             f"PD_ROUTER wall_ns={time.time_ns()} client={req_data.get('request_id')} "

@@ -41,8 +41,9 @@ def validate_request(request, config):
             or request.return_weight_versions):
         raise ValueError("Unsupported Mooncake first-token completion options")
     if is_producer:
-        if handoff.get("release_only") or request.max_tokens != 1:
-            raise ValueError("Mooncake first-token producer must generate exactly one token")
+        if (handoff.get("release_only") or request.stream or request.max_tokens is None
+                or request.max_tokens < 1 or not 0 <= request.min_tokens <= 1):
+            raise ValueError("Invalid Mooncake first-token producer request")
         return
     if not params.get("remote_bootstrap_addr") or not params.get("remote_engine_id"):
         raise ValueError("Mooncake first-token consumer is missing its remote producer")
@@ -61,10 +62,20 @@ def validate_request(request, config):
         raise ValueError("Mooncake first-token handoff ID exceeds the model vocabulary")
 
 
-def install(completion, output_processor, get_max_tokens):
+def install(completion, output_processor, get_max_tokens, completion_request):
     original_create = completion.create_completion
     original_stream = completion.completion_stream_generator
     original_add = output_processor.add_request
+    original_sampling = completion_request.to_sampling_params
+
+    @wraps(original_sampling)
+    def to_sampling_params(request, *args, **kwargs):
+        sampling = original_sampling(request, *args, **kwargs)
+        params = request.kv_transfer_params or {}
+        if params.get("do_remote_decode") and handoff_params(params) is not None:
+            # Core has already rendered and validated the original request.
+            sampling.max_tokens = 1
+        return sampling
 
     @wraps(original_create)
     async def create_completion(self, request, *args, **kwargs):
@@ -142,10 +153,12 @@ def install(completion, output_processor, get_max_tokens):
     completion.create_completion = create_completion
     completion.completion_stream_generator = completion_stream_generator
     output_processor.add_request = add_request
+    completion_request.to_sampling_params = to_sampling_params
     return (
         (completion, "create_completion", create_completion),
         (completion, "completion_stream_generator", completion_stream_generator),
         (output_processor, "add_request", add_request),
+        (completion_request, "to_sampling_params", to_sampling_params),
     )
 
 
@@ -158,6 +171,7 @@ def activate(context):
     output = import_module("vllm.v1.engine.output_processor")
     _installed = install(
         completion.OpenAIServingCompletion, output.OutputProcessor, completion.get_max_tokens,
+        completion.CompletionRequest,
     )
 
 
