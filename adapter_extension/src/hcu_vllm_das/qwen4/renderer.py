@@ -43,26 +43,40 @@ class Qwen4Renderer(BaseHfRenderer):
             raise VLLMValidationError(str(exc)) from exc
         return parse_dec_only_prompt(ids)
 
+    def _content_format(self):
+        mm_config = self.model_config.multimodal_config
+        # The native encoder recognizes media only in typed content parts.
+        # Encoding placeholder strings as user text escapes their special IDs.
+        if mm_config is not None and not mm_config.language_model_only:
+            return "openai"
+        return "string"
+
+    @staticmethod
+    def _attach_multimodal(prompt, mm_data, mm_uuids):
+        if mm_data is not None:
+            prompt["multi_modal_data"] = mm_data
+        if mm_uuids is not None:
+            prompt["multi_modal_uuids"] = mm_uuids
+        return prompt
+
     def render_messages(self, messages, params):
-        conversation, mm_data, _ = parse_chat_messages(
+        conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
-            content_format="string",
+            content_format=self._content_format(),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        if mm_data:
-            raise VLLMValidationError("Qwen4 native chat currently accepts text only.")
-        return conversation, self._render(conversation, params)
+        prompt = self._render(conversation, params)
+        return conversation, self._attach_multimodal(prompt, mm_data, mm_uuids)
 
     async def render_messages_async(self, messages, params):
-        conversation, mm_data, _ = await parse_chat_messages_async(
+        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
-            content_format="string",
+            content_format=self._content_format(),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        if mm_data:
-            raise VLLMValidationError("Qwen4 native chat currently accepts text only.")
-        return conversation, await self._render_async(conversation, params)
+        prompt = await self._render_async(conversation, params)
+        return conversation, self._attach_multimodal(prompt, mm_data, mm_uuids)
