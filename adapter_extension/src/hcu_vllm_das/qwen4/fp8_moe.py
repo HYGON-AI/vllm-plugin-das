@@ -50,7 +50,7 @@ def _offloads_expert_weights(offload):
         return False
     # Core make_layers offloads decoder modules using these relative names.
     return not selectors or any(
-        f".{selector}." in f".mlp.experts.{name}."
+        f".{selector}." in f".mlp.experts.routed_experts.{name}."
         for selector in selectors
         for name in _EXPERT_WEIGHT_NAMES
     )
