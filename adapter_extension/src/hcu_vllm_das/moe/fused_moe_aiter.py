@@ -391,7 +391,12 @@ def apply_aiter_int8_moe(
         expert_map is not None and solution == "moe_c"
         and not _moe_c_supports_expert_map(selected)
     )
-    unsupported_provider = asm_only and solution != "asm"
+    # Retain the merged Hy3 safety guard independently of MiMo MOE_C admission.
+    hy3_ep8 = (getattr(parallel, "use_ep", False)
+               and getattr(parallel, "ep_size", 1) == 8
+               and global_num_experts == 192
+               and problem[1:] == (24, 3072, 4096, 4096, 8))
+    unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
         reason = (
             "config-miss"

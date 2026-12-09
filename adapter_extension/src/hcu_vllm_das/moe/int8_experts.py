@@ -41,15 +41,20 @@ def config_rejection(config):
     if not _parallel_supported(p):
         return 'INT8 ASM topology is not validated (TP-only EP2/EP8 with allgather_reducescatter or ordinary TP)'
     if p.use_ep:
-        profile = (p.ep_size, m.num_local_experts, m.hidden_dim,
-                   m.intermediate_size_per_partition)
-        if (m.in_dtype != torch.bfloat16 or m.num_experts != 256
-                or m.num_logical_experts != 256 or m.experts_per_token != 8
-                or m.elastic_ep_max_dp_size not in (None, 1)
-                or profile not in ((2, 128, 2048, 512), (8, 32, 4096, 2048))):
-            return 'INT8 EP requires BF16 E256/top8 and qualified EP2 or MiMo EP8 geometry'
-    if p.use_ep and _device_architecture() not in ('gfx936', 'gfx938'):
-        return 'INT8 ASM EP2 requires a gfx936 or gfx938 worker device'
+        geometry = (p.ep_size, m.num_experts, m.num_logical_experts,
+                    m.num_local_experts, m.hidden_dim,
+                    m.intermediate_size_per_partition, m.experts_per_token)
+        profiles = {
+            (2, 256, 256, 128, 2048, 512, 8),
+            (8, 256, 256, 32, 4096, 2048, 8),
+            (8, 192, 192, 24, 4096, 1536, 8),
+        }
+        if (m.in_dtype != torch.bfloat16 or geometry not in profiles
+                or m.elastic_ep_max_dp_size not in (None, 1)):
+            return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
+        arches = ('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938')
+        if _device_architecture() not in arches:
+            return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:
         return 'INT8 ASM shared expert fusion is not validated'
     if (m.hidden_dim != m.hidden_dim_unpadded
