@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 )
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -179,6 +180,7 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         # Keep the shared config for post-load calls outside its context;
         # update_config replaces its load_config when switching loaders.
         self._vllm_config = get_current_vllm_config_or_none()
+        self._checkpoint_weights_loaded = False
 
     def create_weights(
         self,
@@ -214,11 +216,20 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(scales)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
+        info = get_layerwise_info(layer)
+        if info.kernel_tensors is not None or info.loaded_weights:
+            # Core clears this metadata after copy-back. Remember the checkpoint
+            # transition so subsequent post-load calls cannot reset its scales.
+            self._checkpoint_weights_loaded = True
         config = get_current_vllm_config_or_none()
         if config is None:
             config = self._vllm_config
-        if config is not None and config.load_config.load_format == "dummy":
-            # Dummy initialization does not provide serialized checkpoint scales.
+        if (
+            config is not None
+            and config.load_config.load_format == "dummy"
+            and not self._checkpoint_weights_loaded
+        ):
+            # An explicit checkpoint iterator can keep load_format="dummy".
             layer.weight_scale.fill_(1.0)
             return
         indices = layer.shard_indices
