@@ -122,6 +122,37 @@ def _prefill_batch_wait_ms(config):
     return wait_ms
 
 
+def _attach_prefill_continuations(scheduler, output):
+    """Attach full host page-table snapshots for chunked PCP prefill continuations.
+
+    SchedulerOutput is pickled to the local multiprocessing workers. Capture the
+    full allocation after scheduling and before advancing num_computed_tokens,
+    since Core's cached-request payload only carries deltas. Skip any request
+    with pending async decode output placeholders.
+    """
+    cached = output.scheduled_cached_reqs
+    if (cached.req_ids and scheduler.use_v2_model_runner
+            and scheduler.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and scheduler.vllm_config.kv_transfer_config is None
+            and not cached.resumed_req_ids and not any(cached.num_output_tokens)
+            and not output.scheduled_spec_decode_tokens
+            and not output.scheduled_encoder_inputs):
+        continuations = []
+        for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+            req = scheduler.requests[rid]
+            end = start + output.num_scheduled_tokens[rid]
+            if (not 0 < start < end <= req.num_prompt_tokens or req.replay_start
+                    or req.prompt_token_ids is None or req.mm_features
+                    or getattr(req, 'num_output_placeholders', 0)):
+                break
+            block_ids = scheduler.kv_cache_manager.get_block_ids(rid)
+            continuations.append(PrefillRequest(
+                rid, start, req.num_prompt_tokens, tuple(tuple(ids) for ids in block_ids),
+                keeps_prompt_rows(req.sampling_params)))
+        else:
+            output.hcu_prefill_continuations = tuple(continuations)
+
+
 class IndependentScheduler(Scheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -147,29 +178,7 @@ class IndependentScheduler(Scheduler):
         return super().schedule(throttle_prefills)
 
     def _update_after_schedule(self, output):
-        # SchedulerOutput is pickled to the local multiprocessing workers.
-        # Capture the full allocation after scheduling and before advancing
-        # num_computed_tokens. Core's cached-request payload only has deltas.
-        cached = output.scheduled_cached_reqs
-        if (cached.req_ids and self.use_v2_model_runner
-                and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-                and self.vllm_config.kv_transfer_config is None
-                and not cached.resumed_req_ids and not any(cached.num_output_tokens)
-                and not output.scheduled_spec_decode_tokens
-                and not output.scheduled_encoder_inputs):
-            continuations = []
-            for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
-                req = self.requests[rid]
-                end = start + output.num_scheduled_tokens[rid]
-                if (not 0 < start < end <= req.num_prompt_tokens or req.replay_start
-                        or req.prompt_token_ids is None or req.mm_features):
-                    break
-                block_ids = self.kv_cache_manager.get_block_ids(rid)
-                continuations.append(PrefillRequest(
-                    rid, start, req.num_prompt_tokens, tuple(tuple(ids) for ids in block_ids),
-                    keeps_prompt_rows(req.sampling_params)))
-            else:
-                output.hcu_prefill_continuations = tuple(continuations)
+        _attach_prefill_continuations(self, output)
         return super()._update_after_schedule(output)
 
     def _should_wait_for_prefill(self):
@@ -199,6 +208,10 @@ class IndependentAsyncScheduler(AsyncScheduler):
                 "Use --no-async-scheduling or set hcu_prefill_batch_wait_ms to 0."
             )
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
+
+    def _update_after_schedule(self, output):
+        _attach_prefill_continuations(self, output)
+        return super()._update_after_schedule(output)
 
     def update_from_output(self, scheduler_output, model_runner_output):
         step = getattr(scheduler_output.kv_connector_metadata, 'hcu_pd_step', 0)
