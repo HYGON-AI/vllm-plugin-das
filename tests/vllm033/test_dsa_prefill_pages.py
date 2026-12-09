@@ -32,6 +32,7 @@ def index(layer):
 def output(*requests):
     return NS(
         num_scheduled_tokens={req.req_id: req.scheduled for req in requests},
+        total_num_scheduled_tokens=sum(req.scheduled for req in requests),
         scheduled_cached_reqs=NS(req_ids=[]),
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
@@ -305,6 +306,26 @@ def test_continued_prefill_plans_main_and_swa_from_full_block_tables():
     }
     batch.num_scheduled_tokens['continuing'] = 48
     assert fresh_prefill_page_ids(batch, (main_group,)) is None
+
+
+@pytest.mark.parametrize('tokens, options, enabled', [
+    (16_383, {}, False),
+    (16_384, {}, True),
+    (16_384, {'hcu_dsv41_pcp_kv_allgather_overlap': False}, False),
+])
+def test_kv_allgather_overlap_requires_a_large_global_batch(
+    monkeypatch, tokens, options, enabled,
+):
+    import torch
+    from hcu_vllm_das.dsa_prefill_runner import LayerSplitPrefillRunnerMixin
+
+    stream = object()
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda *, device: stream)
+    runner = NS(vllm_config=NS(additional_config=options), device=torch.device('cuda'))
+    pages = PrefillPages({}, {})
+    LayerSplitPrefillRunnerMixin._configure_prefill_comm_overlap(runner, pages, tokens)
+
+    assert pages.kv_allgather_stream is (stream if enabled else None)
 
 
 def test_runner_scopes_plan_to_real_prefill_and_preserves_worker_arguments(monkeypatch):
