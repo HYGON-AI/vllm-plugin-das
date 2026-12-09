@@ -348,7 +348,7 @@ def test_index_map_solutions_preserve_canonical_ep_mapping(
         "_load_aiter_api",
         lambda: SimpleNamespace(
             quant_type_w8a8="int8_w8a8",
-            get_config=lambda *a, **k: (True, native_config(solution_type=solution)),
+            get_config=lambda *a, **k: (True, native_config(solution_type=solution, config={"SORTING_METHOD": "moe_align"})),
             aiter_moe=lambda **k: calls.append(k) or object(),
         ),
     )
