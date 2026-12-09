@@ -117,6 +117,21 @@ def _atomic_write(output: Path, raw: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def load_summary_path(cfg, output: Path) -> Path | None:
+    """The optional calibration artifact shared by path validation and publication."""
+    from .models.hy4_standard.pd_policy import is_standard_vl_target
+
+    model = getattr(cfg, 'model_config', None)
+    fp8_v41_mega = (
+        getattr(model, 'quantization', None) == 'hcu_dsv41_channel_fp8'
+        and getattr(getattr(cfg, 'kernel_config', None), 'moe_backend', None)
+        == 'deep_gemm_mega_moe'
+    )
+    if fp8_v41_mega or is_standard_vl_target(getattr(model, 'hf_config', None)):
+        return output.with_name(output.name + '.load.json')
+    return None
+
+
 def summarize_load(load, rows, *, num_ranks):
     """Observed identity counts and a uniform-replica estimate, never a replay."""
     if load.ndim != 2 or type(num_ranks) is not int or num_ranks < 1:
@@ -302,23 +317,17 @@ class RecordSession:
             num_logical=self.num_logical,
             num_redundant=self.options.num_redundant_experts,
         )
-        from .hy4_static_scope import is_standard
-
-        fp8_v41_mega = (
-            getattr(self.cfg.model_config, 'quantization', None) == 'hcu_dsv41_channel_fp8'
-            and getattr(getattr(self.cfg, 'kernel_config', None), 'moe_backend', None)
-            == 'deep_gemm_mega_moe'
-        )
-        if is_standard(self.cfg) or fp8_v41_mega:
+        summary_path = load_summary_path(self.cfg, output)
+        if summary_path is not None:
             summary = summarize_load(total, rows, num_ranks=device_group.size())
-            summary.update(map_sha256=self.last_sha256, steps=self.steps,
+            summary.update(map_sha256=self.last_sha256, ep_rank0_steps=self.steps,
                            model_name=self.cfg.model_config.model)
-            _atomic_write(output.with_name(output.name + '.load.json'),
+            _atomic_write(summary_path,
                           json.dumps(summary, sort_keys=True, allow_nan=False).encode())
         self.writes += 1
         if self._logger is not None:
             self._logger.info(
-                'Static EPLB calibration wrote %s after %d steps '
+                'Static EPLB calibration wrote %s after %d local steps on EP rank 0 '
                 '(write=%d sha256=%s layers=%d physical=%d redundant=%d)',
                 self.options.expert_map_record_path, self.steps, self.writes,
                 self.last_sha256, len(rows),
@@ -329,6 +338,7 @@ class RecordSession:
 
 __all__ = [
     'RecordSession',
+    'load_summary_path',
     'propose_rows',
     'write_offline_map',
 ]

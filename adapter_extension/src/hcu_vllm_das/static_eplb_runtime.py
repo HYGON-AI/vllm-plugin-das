@@ -73,7 +73,7 @@ def _optional_path(payload, name):
     return str(Path(value).expanduser().absolute())
 
 
-def _check_calibration_paths(*paths: str | None) -> None:
+def _check_calibration_paths(*paths: str | Path | None) -> None:
     # Resolve aliases for comparison only. Atomic map writes replace the
     # configured directory entry, including when that entry is a symlink.
     targets = [Path(path).resolve() for path in paths if path is not None]
@@ -120,8 +120,11 @@ def read_options(cfg):
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_flush_file requires distinct calibration paths '
             'and replaces record_step_interval')
-    if start_file is not None:
-        _check_calibration_paths(record_path, start_file, flush_file)
+    if record_path is not None:
+        from .static_eplb_record import load_summary_path
+
+        summary_path = load_summary_path(cfg, Path(record_path))
+        _check_calibration_paths(record_path, summary_path, start_file, flush_file)
     redundant = payload.get('num_redundant_experts', 0)
     if type(redundant) is not int or redundant < 0:
         raise StaticEplbError(

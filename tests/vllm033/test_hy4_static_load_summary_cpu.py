@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from hcu_vllm_das import static_eplb_record as record
+from hcu_vllm_das import static_eplb_runtime as runtime
 
 
 def test_load_summary_keeps_per_layer_skew_when_rank_totals_look_balanced():
@@ -58,6 +59,37 @@ def test_calibration_flush_writes_observed_load_beside_map(tmp_path, monkeypatch
     data = json.loads((output.parent / 'map.json.load.json').read_text())
     assert not (tmp_path / '~').exists()
     assert data['map_sha256'] == session.last_sha256 == sha256(output.read_bytes()).hexdigest()
-    assert data['steps'] == 1
+    assert data['ep_rank0_steps'] == 1
     assert data['logical_expert_load'] == [[10, 0, 0, 0]]
     assert data['proposed_load_is_measured'] is False
+
+    # A second run can reuse these artifacts, but neither artifact can be a marker.
+    paths = dict(expert_map_record_path='~/maps/map.json', record_start_file='start')
+    cfg.additional_config = {'hcu_static_eplb': paths}
+    assert runtime.read_options(cfg).recording
+    sidecar = output.parent / 'map.json.load.json'
+    marker = tmp_path / 'finish'
+    marker.hardlink_to(sidecar)
+    paths['record_flush_file'] = str(marker)
+    with pytest.raises(runtime.StaticEplbError, match='distinct calibration paths'):
+        runtime.read_options(cfg)
+    del paths['record_flush_file']
+    paths['record_start_file'] = '~/maps/./map.json.load.json'
+    with pytest.raises(runtime.StaticEplbError, match='distinct calibration paths'):
+        runtime.read_options(cfg)
+
+
+@pytest.mark.parametrize('backend,writes_summary', [
+    ('deep_gemm_mega_moe', True), ('deep_gemm', False),
+])
+def test_future_summary_as_flush_marker_is_backend_specific(tmp_path, backend, writes_summary):
+    paths = dict(expert_map_record_path=str(tmp_path / 'map.json'),
+                 record_start_file=str(tmp_path / 'start'),
+                 record_flush_file=str(tmp_path / 'map.json.load.json'))
+    cfg = NS(model_config=NS(quantization='hcu_dsv41_channel_fp8', hf_config=NS()),
+             kernel_config=NS(moe_backend=backend), additional_config={'hcu_static_eplb': paths})
+    if writes_summary:
+        with pytest.raises(runtime.StaticEplbError, match='distinct calibration paths'):
+            runtime.read_options(cfg)
+    else:
+        assert runtime.read_options(cfg).record_flush_file == paths['record_flush_file']

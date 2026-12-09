@@ -120,12 +120,13 @@ def _run_empty_terminal_flush(rank, directory):
         start, finish = directory / "start", directory / "finish"
         group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD,
                    device_group=dist.group.WORLD)
-        options = runtime.read_options(NS(additional_config={"hcu_static_eplb": {
-            "record_start_file": str(start), "record_flush_file": str(finish),
-            "expert_map_record_path": str(directory / "map.json"),
-        }}))
         cfg = NS(model_config=NS(model="test", hf_config=NS(), quantization="hcu_dsv41_channel_fp8"),
                  kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+        cfg.additional_config = {"hcu_static_eplb": {
+            "record_start_file": str(start), "record_flush_file": str(finish),
+            "expert_map_record_path": str(directory / "map.json"),
+        }}
+        options = runtime.read_options(cfg)
         session = RecordSession(model=None, cfg=cfg, options=options,
                                 load=torch.zeros((1, 2), dtype=torch.int32),
                                 unpadded=[torch.tensor(0)], num_logical=2, num_groups=1,
@@ -168,6 +169,7 @@ def test_stale_flush_marker_before_first_sample_reports_empty_on_every_rank(tmp_
     output.write_text("previous map")
     torch.multiprocessing.spawn(_run_empty_terminal_flush, args=(tmp_path,), nprocs=2)
     summary = json.loads((tmp_path / "map.json.load.json").read_text())
+    assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
     assert summary["logical_expert_load"] == [[0, 1]]
     assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
 
