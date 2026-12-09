@@ -399,3 +399,67 @@ def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
         is not None
     )
     assert mgr_spec7.block_pool.get_num_free_blocks() == 0
+
+
+def test_sync_external_prefix_reused_checkpoint_column_no_overcount():
+    # External hit 192 (block 1) continuing to 320 (block 2) with internal
+    # checkpoint at 256 (column 1): imported state and checkpoint share block 1,
+    # so actual allocation is 3 FA + 2 Mamba = 5 blocks (not 6).
+    for full_seq in (False, True):
+        mgr5 = _uniform_128_manager(num_blocks=6, speculative=0)
+        assert mgr5.block_pool.get_num_free_blocks() == 5
+        req = _request_64(f"ext-192-320-{full_seq}", list(range(320)))
+        assert (
+            mgr5.allocate_slots(
+                req,
+                num_new_tokens=128,
+                num_new_computed_tokens=0,
+                new_computed_blocks=None,
+                num_external_computed_tokens=192,
+                full_sequence_must_fit=full_seq,
+            )
+            is not None
+        )
+        assert mgr5.block_pool.get_num_free_blocks() == 0
+
+        mgr4 = _uniform_128_manager(num_blocks=5, speculative=0)
+        assert mgr4.block_pool.get_num_free_blocks() == 4
+        assert (
+            mgr4.allocate_slots(
+                _request_64(f"ext-192-320-tight-{full_seq}", list(range(320))),
+                num_new_tokens=128,
+                num_new_computed_tokens=0,
+                new_computed_blocks=None,
+                num_external_computed_tokens=192,
+                full_sequence_must_fit=full_seq,
+            )
+            is None
+        )
+
+    # Distinct columns: external hit 64 (block 0) -> 384 (block 2) with
+    # checkpoint at 320 (column 1) needs 3 FA + 3 Mamba = 6 blocks.
+    mgr_sep5 = _uniform_128_manager(num_blocks=6, speculative=0)
+    assert (
+        mgr_sep5.allocate_slots(
+            _request_64("ext-64-384-tight", list(range(384))),
+            num_new_tokens=320,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+            full_sequence_must_fit=True,
+        )
+        is None
+    )
+    mgr_sep6 = _uniform_128_manager(num_blocks=7, speculative=0)
+    assert (
+        mgr_sep6.allocate_slots(
+            _request_64("ext-64-384-ok", list(range(384))),
+            num_new_tokens=320,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+            full_sequence_must_fit=True,
+        )
+        is not None
+    )
+    assert mgr_sep6.block_pool.get_num_free_blocks() == 0

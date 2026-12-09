@@ -336,3 +336,43 @@ def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
         )
     )
     assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
+
+
+def test_buffer_capacity_auto_sizing_never_exceeds_int_max():
+    int_max = (1 << 31) - 1
+
+    class _Cfg:
+        def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
+            return 2_202_999_424
+
+        def get_rdma_buffer_size_hint(self, hidden_bytes, num_ranks):
+            return 2_300_000_000
+
+    class _Buf:
+        @staticmethod
+        def get_dispatch_config(num_ranks):
+            return _Cfg()
+
+        @staticmethod
+        def get_combine_config(num_ranks):
+            return _Cfg()
+
+    fake_deep_ep = SimpleNamespace(Buffer=_Buf)
+    manager = SimpleNamespace(world_size=16, hidden_bytes=8192 * 2)
+
+    # User-provided 2000 MiB buffer must not be pushed above INT_MAX.
+    kwargs_user = {
+        "num_nvl_bytes": 2000 * 1024 * 1024,
+        "num_rdma_bytes": 256 * 1024 * 1024,
+    }
+    deepep_ht_sm._ensure_buffer_capacity(manager, fake_deep_ep, kwargs_user, sms=90)
+    assert 2000 * 1024 * 1024 <= kwargs_user["num_nvl_bytes"] < int_max
+    assert kwargs_user["num_nvl_bytes"] % (2 * 1024 * 1024) == 0
+    assert 256 * 1024 * 1024 <= kwargs_user["num_rdma_bytes"] < int_max
+    assert kwargs_user["num_rdma_bytes"] % (2 * 1024 * 1024) == 0
+
+    # Default 1024 MiB buffer is raised safely below INT_MAX.
+    kwargs_default = {"num_nvl_bytes": 1024 * 1024 * 1024, "num_rdma_bytes": 0}
+    deepep_ht_sm._ensure_buffer_capacity(manager, fake_deep_ep, kwargs_default, sms=90)
+    assert kwargs_default["num_nvl_bytes"] == deepep_ht_sm._MAX_AUTO_BUFFER_BYTES
+    assert kwargs_default["num_nvl_bytes"] < int_max
