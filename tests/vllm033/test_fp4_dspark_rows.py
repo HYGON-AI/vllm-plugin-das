@@ -64,7 +64,8 @@ def test_real_indexer_constructor_freezes_the_same_workspace_and_staging_bound(
              parallel_config=NS(pcp_shard_decode_requests=sharded,
                                 prefill_context_parallel_size=8),
              speculative_config=NS(num_speculative_tokens=speculative) if speculative else None,
-             cache_config=NS(block_size=64), model_config=NS(hf_config=NS()),
+             cache_config=NS(block_size=64),
+             model_config=NS(hf_config=NS(), quantization=None),
              device_config=NS(device=torch.device('cpu')))
 
     def base_init(self):
