@@ -84,6 +84,13 @@ def _release(mapping, pointer, hip):
         logger.exception('HCU Engram host unregister failed')
 
 
+def _rollback_host_allocation(release, pointer, error):
+    try:
+        release(pointer)
+    except Exception as cleanup_error:
+        error.add_note(f'HCU Engram allocation cleanup failed: {cleanup_error}')
+
+
 def allocate_registered(nbytes):
     if not isinstance(nbytes, int) or nbytes <= 0:
         raise ValueError('HCU Engram storage requires a positive byte count')
@@ -100,8 +107,8 @@ def allocate_registered(nbytes):
             raise RuntimeError('HCU did not recognize registered Engram memory as pinned')
         if not hip.device_pointer(pointer):
             raise RuntimeError('HCU Engram host memory has no device pointer')
-    except BaseException:
-        hip.unregister(pointer)
+    except BaseException as error:
+        _rollback_host_allocation(hip.unregister, pointer, error)
         raise
     finalizer = weakref.finalize(owner, _release, mapping, pointer, hip)
     finalizer.atexit = False
@@ -122,8 +129,8 @@ def allocate_mapped(nbytes):
             raise RuntimeError('HCU Engram mapped allocation is not GPU-accessible')
         # Tensor views and Parameters retain the ndarray that owns this finalizer.
         finalizer = weakref.finalize(owner, hip.free, pointer)
-    except BaseException:
-        hip.free(pointer)
+    except BaseException as error:
+        _rollback_host_allocation(hip.free, pointer, error)
         raise
     finalizer.atexit = False
     return tensor
