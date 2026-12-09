@@ -8,8 +8,12 @@ import torch
 from hcu_vllm_das.models.hy_v4_flash.dfly_adaptive import requested
 from hcu_vllm_das.models.hy_v4_flash.dfly_speculator import HYV4DFlySpeculator
 from hcu_vllm_das.models.hy_v4_flash import swa
+from hcu_vllm_das.models.hy_v4_flash.indexpool_cache import (
+    IndexPoolBackend, IndexPoolTailBackend, IndexPoolMetadataBuilder)
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.worker.gpu.attn_utils import get_varlen_cudagraph_unsupported_backend
+from vllm.v1.worker.gpu.attn_utils import (
+    get_query_lens_mismatch_unsupported_backend,
+    get_varlen_cudagraph_unsupported_backend)
 
 
 def spec():
@@ -77,6 +81,34 @@ def test_native_varlen_admission_and_nonuniform_decode_split(monkeypatch, builde
             assert result[1] > 0
     # The opt-in must not mutate the inherited default for other builders.
     assert swa.CompactPrefillMetadataBuilder.require_uniform_decodes is True
+
+
+def test_all_target_cache_groups_admit_device_varlen_without_changing_core(monkeypatch):
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+
+    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
+    cfg = NS(speculative_config=spec(), use_v2_model_runner=True,
+             parallel_config=NS(prefill_context_parallel_size=1,
+                                decode_context_parallel_size=1),
+             model_config=NS(max_model_len=262144))
+    # Core remains unsupported on this fixture. Local cache backends must
+    # declare their own device-only row planning instead of inheriting it.
+    monkeypatch.setattr(DeepseekV32IndexerBackend,
+                        'supports_device_cpu_query_lens_mismatch', classmethod(lambda cls: False))
+    monkeypatch.setattr(swa.CompactPrefillMetadataBuilder, '__init__',
+                        lambda self, *args: setattr(self, 'use_hisparse', False))
+    monkeypatch.setattr(swa, 'is_hcu_platform', lambda: False)
+    groups = []
+    for index, backend in enumerate((swa.FlashSparseBackend, swa.FlashSWABackend,
+                                    IndexPoolBackend, IndexPoolTailBackend)):
+        builder = backend.get_builder_cls().__new__(backend.get_builder_cls())
+        groups.append(NS(layer_names=[f'layer{index}'], backend=backend,
+                         kv_cache_spec=None, get_metadata_builder=lambda i, b=builder: b))
+    assert get_query_lens_mismatch_unsupported_backend([groups]) is None
+    assert get_varlen_cudagraph_unsupported_backend([groups], cfg, 6) is None
+    assert not DeepseekV32IndexerBackend.supports_device_cpu_query_lens_mismatch()
+    assert IndexPoolBackend.get_builder_cls() is IndexPoolMetadataBuilder
+    assert IndexPoolTailBackend.get_builder_cls() is IndexPoolMetadataBuilder
 
 
 @pytest.mark.parametrize('step', [0, 2, 4])
