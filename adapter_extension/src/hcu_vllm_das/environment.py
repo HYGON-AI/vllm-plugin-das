@@ -124,8 +124,18 @@ def gdn_decode_compile_identity() -> str:
 
 
 def gdn_model_routing_compile_identity() -> str:
-    """Invalidate model graphs when routing or gated-norm metadata changes."""
-    return "qwen-gdn-model-v3"
+    """Version model graphs and distinguish effective Core fused-MTP policy.
+
+    HCU requests suppress Core fusion even if every decode leaf falls back to
+    Triton. Provider/source identities alone cannot distinguish those graphs
+    from an explicit Triton request, which retains Core's fusion eligibility.
+    """
+    return f"qwen-gdn-model-v3|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
+
+
+def gdn_core_fused_mtp_allowed() -> bool:
+    """Whether Plugin policy retains Core's own fused-MTP eligibility checks."""
+    return gdn_decode_backend() == "triton"
 
 
 def fp8_fusions_enabled() -> bool:

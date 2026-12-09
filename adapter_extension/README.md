@@ -916,3 +916,7 @@ HCU decode leaves. Explicit HCU Triton selection or master OFF retains Core's
 original fused-MTP eligibility; no process-wide Core environment is rewritten.
 `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile factor that
 separates these model routes from caches produced before this policy revision.
+It also includes the effective Core fused-MTP policy: HCU requests keep fusion
+disabled even when vendors are unavailable and both leaves fall back to Triton;
+explicit Triton or master OFF retains Core eligibility. Those policies therefore
+use separate cache identities despite identical resolved decode providers.

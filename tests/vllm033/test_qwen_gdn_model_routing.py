@@ -358,6 +358,42 @@ def test_core_mtp_forward_hits_selected_vendor_instead_of_independent_fused_kern
         assert not any(name in ("hcu-aiter", "hcu-boltops") for name, _ in r.calls)
 
 
+@pytest.mark.parametrize("backend", ["hcu-aiter", "hcu-boltops"])
+@pytest.mark.parametrize("rollback", ["triton", "master-off"])
+def test_missing_vendor_model_forward_and_cache_policy(model_runtime, monkeypatch, backend, rollback):
+    from hcu_vllm_das.environment import gdn_model_routing_compile_identity
+    r = model_runtime
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", backend)
+
+    def missing(name):
+        raise ModuleNotFoundError(name=name)
+
+    assert gdn_decode.install(importer=r.leaves.__getitem__,
+                              aiter_importer=missing, boltops_importer=missing)
+    r.decode_mode.append(True)
+    model = r.construct(speculative=True)
+    fallback_leaf = gdn_decode.compile_identity()
+    fallback_model = gdn_model_routing_compile_identity()
+    assert not model.enable_fused_gdn_spec_decode
+    with torch.no_grad():
+        model(CudaTensor(torch.randn(4, 32)))
+    assert any(name == "triton-leaf" for name, _ in r.calls)
+    assert not any(name == "core-fused-mtp" for name, _ in r.calls)
+
+    r.calls.clear()
+    if rollback == "triton":
+        monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "triton")
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert gdn_decode.compile_identity() == fallback_leaf
+    assert gdn_model_routing_compile_identity() != fallback_model
+    assert model.enable_fused_gdn_spec_decode
+    with torch.no_grad():
+        model(CudaTensor(torch.randn(4, 32)))
+    assert any(name == "core-fused-mtp" for name, _ in r.calls)
+    assert not any(name == "triton-leaf" for name, _ in r.calls)
+
+
 @pytest.mark.parametrize("counterexample", ["core-triton", "no-mtp", "fp16", "interleaved",
     "mixed-decode", "no-spec", "over-capacity"])
 def test_core_fused_mtp_counterexamples(model_runtime, counterexample):

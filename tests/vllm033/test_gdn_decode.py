@@ -404,6 +404,40 @@ def test_compile_factor_tracks_gdn_decode_backend(
     assert getter() == id_triton_fallback
 
 
+@pytest.mark.parametrize("requested", [None, "hcu-aiter", " HCU-AITER ", "hcu-boltops"])
+def test_missing_vendors_keep_model_cache_identity_distinct(monkeypatch, requested):
+    """Equal fallback leaves must not hide different model fusion policies."""
+    if requested is not None:
+        monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", requested)
+
+    def missing(name):
+        raise ModuleNotFoundError(name=name)
+
+    _, modules = _make_fake_core([])
+    assert gdn_decode.install(importer=modules.__getitem__,
+                              aiter_importer=missing, boltops_importer=missing)
+    registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
+    model = registry[gdn_decode._ATTENTION_CLASS](None, None)
+    envs = SimpleNamespace(environment_variables={}, compile_factors=dict)
+    environment.register_compile_factors(envs)
+    decode = envs.environment_variables["VLLM_HCU_DAS_GDN_DECODE_BACKEND"]
+    routing = envs.environment_variables["VLLM_HCU_DAS_GDN_MODEL_ROUTING"]
+    fallback_leaf, fallback_model = decode(), routing()
+    assert not model.enable_fused_gdn_spec_decode
+
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", " TRITON ")
+    assert model.enable_fused_gdn_spec_decode
+    assert decode() == fallback_leaf
+    assert routing() != fallback_model
+    core_model = routing()
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", " off ")
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "hcu-aiter")
+    assert model.enable_fused_gdn_spec_decode
+    assert decode() == fallback_leaf
+    assert routing() == core_model
+
+
 def test_recursive_install_fails_without_deadlock() -> None:
     def reentrant_importer(name: str):
         gdn_decode.install(importer=reentrant_importer)
