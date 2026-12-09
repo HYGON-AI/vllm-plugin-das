@@ -309,7 +309,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         )
         self.draft_parallel_config = self.create_draft_parallel_config(
             parallel, parallel.tensor_parallel_size, self.draft_model_config)
-        if ep_graph or (family == "hy_v4" and parallel.data_parallel_size > 1):
+        if ep_graph or tp_dp_graph or (family == "hy_v4" and parallel.data_parallel_size > 1):
             from .dfly_topology import make_rank_local_draft_parallel
             self.draft_parallel_config = make_rank_local_draft_parallel(parallel)
         elif family == "hy_v4" and parallel.prefill_context_parallel_size == 16:
