@@ -178,9 +178,14 @@ class VLConfigGateTests(unittest.TestCase):
             kv_connector="MooncakeStoreConnector", kv_role="kv_both",
             kv_connector_module_path=None,
         )
-        self.assertIs(self.validate(current), True)
+        for eplb in (False, True):
+            with self.subTest(eplb=eplb):
+                current.parallel_config.enable_eplb = eplb
+                current.additional_config = {"hcu": (
+                    {"expert_map_path": "/tmp/vl-static.json"} if eplb else {})}
+                self.assertIs(self.validate(current), True)
 
-    def test_vl_mooncake_p2p_pcp16_native_mtp_is_admitted(self):
+    def test_vl_mooncake_p2p_pcp16_native_mtp_is_rejected(self):
         current = config()
         current.model_config.model = "native-vl"
         current.model_config.hf_config.num_nextn_predict_layers = 1
@@ -190,11 +195,26 @@ class VLConfigGateTests(unittest.TestCase):
             draft_model_config=NS(
                 architectures=["HYV4MTPModel"], model="native-vl",
                 hf_config=NS(num_nextn_predict_layers=1, n_predict=1)))
-        current.kv_transfer_config = NS(
-            kv_connector="MooncakeConnector", kv_role="kv_producer",
-            kv_connector_module_path=None,
-        )
-        self.assertIs(self.validate(current), True)
+        mtp = current.speculative_config
+        for connector in ("MooncakeConnector", "MultiConnector"):
+            for eplb in (False, True):
+                with self.subTest(connector=connector, eplb=eplb):
+                    current.parallel_config.enable_eplb = eplb
+                    current.additional_config = {"hcu": (
+                        {"expert_map_path": "/tmp/vl-static.json"} if eplb else {})}
+                    current.kv_transfer_config = NS(
+                        kv_connector=connector, kv_role="kv_producer",
+                        kv_connector_module_path=None,
+                        kv_connector_extra_config={"connectors": [
+                            {"kv_connector": "MooncakeConnector", "kv_role": "kv_producer"},
+                            {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_producer"},
+                        ]},
+                    )
+                    current.speculative_config = None
+                    self.assertIs(self.validate(current), True)
+                    current.speculative_config = mtp
+                    with self.assertRaisesRegex(ValueError, "Mooncake P2P.*MTP"):
+                        self.validate(current)
 
     def test_standalone_vl_pcp16_native_mtp(self):
         current = config()

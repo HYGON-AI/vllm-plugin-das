@@ -14,8 +14,13 @@ PCP ranks can read the same key.
   custom connector module path.
 - KV cache: FP8 E4M3.
 - Native checkpoint MTP is admitted for the direct Mooncake Store path when
-  the HYV4 PCP MTP contract passes. Other PCP paths retain their existing
-  validation.
+  the HYV4 PCP MTP contract passes. PCP16 Mooncake P2P producers, including
+  P2P + Store via `MultiConnector`, require MTP to be disabled: the P2P
+  handshake cannot match draft KV layers on a decode consumer without MTP.
+- HYV4-VL PCP1/DP16/EP16 MTP remains unsupported. PR #489's earlier DP16 MTP
+  changes were reverted by its review-fix commit `05eb775`; DP16 MTP accuracy
+  screenshots do not validate this revision and need their tested commit
+  identified before being cited as support.
 
 ## Single PCP replica
 
@@ -25,8 +30,8 @@ rank 0 remains the writer; other PCP ranks use the canonical PCP key namespace
 to read the same stored keys. This option requires PCP size greater than 1.
 Without it, the connector preserves the normal per-rank Store behavior.
 
-The HCU adapter limits each native multi-buffer put/get call to 32 keys per
-batch to avoid oversized native transport submissions.
+The HCU adapter limits each native multi-buffer put call to 32 keys and each
+get call to 256 keys per batch to avoid oversized native transport submissions.
 
 ## Validation record
 

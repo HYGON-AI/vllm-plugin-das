@@ -218,6 +218,15 @@ def _require_hyv4_vl_pcp_contract(vllm_config: object) -> None:
     raw_quantization = getattr(
         getattr(model, "hf_config", None), "quantization_config", None
     )
+    if vllm_config.speculative_config is not None and (
+        _is_hyv4_vl_mooncake_p2p_producer(vllm_config)
+        or _is_hyv4_vl_mooncake_pd_store_producer(vllm_config)
+    ):
+        raise ValueError(
+            "HYV4-VL PCP Mooncake P2P producers do not support MTP: "
+            "draft KV layers have no matching decode consumer. "
+            "Use direct MooncakeStoreConnector for PCP Store + MTP."
+        )
     mooncake_store = (
         _is_hyv4_vl_mooncake_store(vllm_config)
         or _is_hyv4_vl_mooncake_pd_store_producer(vllm_config)
@@ -267,8 +276,6 @@ def _require_hyv4_vl_pcp_contract(vllm_config: object) -> None:
         and (
             vllm_config.speculative_config is None
             or _is_hyv4_vl_mooncake_store(vllm_config)
-            or _is_hyv4_vl_mooncake_pd_store_producer(vllm_config)
-            or _is_hyv4_vl_mooncake_p2p_producer(vllm_config)
         )
     )
     expected = {

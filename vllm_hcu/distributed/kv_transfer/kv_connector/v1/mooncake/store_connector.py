@@ -89,19 +89,13 @@ class _BoundedStore:
 class HcuMooncakeStoreConnector(MooncakeStoreConnector):
     """Use native Mooncake Store with bounded transfer batches."""
 
-    def __init__(self, *args, **kwargs):
-        config = args[0] if args else kwargs["vllm_config"]
-        role = args[1] if len(args) > 1 else kwargs["role"]
-        parallel_config = config.parallel_config
+    def __init__(self, vllm_config, role, kv_cache_config):
+        parallel_config = vllm_config.parallel_config
         self._singlecopy_send_count = parallel_config.world_size
         self._singlecopy_recv_count = parallel_config.world_size
         self._singlecopy_async_send_ids: set[str] = set()
-        config, single_pcp_replica = _configure_single_pcp_replica(config, role)
-        if args:
-            args = (config, *args[1:])
-        else:
-            kwargs["vllm_config"] = config
-        super().__init__(*args, **kwargs)
+        config, single_pcp_replica = _configure_single_pcp_replica(vllm_config, role)
+        super().__init__(config, role, kv_cache_config)
         self._single_pcp_replica = single_pcp_replica
         if self.connector_worker is not None:
             if single_pcp_replica:
