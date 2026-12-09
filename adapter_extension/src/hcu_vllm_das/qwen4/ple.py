@@ -40,6 +40,30 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
+def _validate_row_scale_coverage(layer, info):
+    """Reload allocations do not preserve the original missing-scale sentinel."""
+    indices = layer.shard_indices
+    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    intervals = []
+    for name, args in info.loaded_weights:
+        if name != "weight_scale":
+            continue
+        checkpoint_start = args.arguments.get("checkpoint_start")
+        if checkpoint_start is None:
+            # The native unsplit loader supplies all locally owned rows.
+            intervals.append((start, end))
+        else:
+            checkpoint_end = checkpoint_start + args.arguments["loaded_weight"].shape[0]
+            intervals.append((max(start, checkpoint_start), min(end, checkpoint_end)))
+    covered = start
+    for lo, hi in sorted(intervals):
+        if lo > covered:
+            break
+        covered = max(covered, hi)
+    if covered < end:
+        raise ValueError("Row-scaled PLE checkpoint is missing row scales during reload")
+
+
 def _compressed_tensors_embedding_method(quant_config, prefix, split_ngram_parts):
     if split_ngram_parts <= 0:
         raise ValueError("split_ngram_parts must be positive")
@@ -218,6 +242,7 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         info = get_layerwise_info(layer)
         if info.kernel_tensors is not None or info.loaded_weights:
+            _validate_row_scale_coverage(layer, info)
             # Core clears this metadata after copy-back. Remember the checkpoint
             # transition so subsequent post-load calls cannot reset its scales.
             self._checkpoint_weights_loaded = True
