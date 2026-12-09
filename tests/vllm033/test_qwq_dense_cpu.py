@@ -46,3 +46,31 @@ def test_nn_layout_bias_reload_and_scope():
     cfg.model_config.model="Other-Qwen2"
     assert not ns["is_target"](cfg)
     print("CPU layout/bias/reload checks passed:",count,"; target isolation passed")
+
+def test_lightop_silu_output_abi_and_input_preservation(monkeypatch):
+    import ast,sys
+    from pathlib import Path
+    from types import ModuleType
+    import torch
+    source=Path(__file__).resolve().parents[2]/"adapter_extension/src/hcu_vllm_das/qwq_dense.py"
+    nodes=[n for n in ast.parse(source.read_text()).body
+           if isinstance(n,ast.FunctionDef) and n.name in {"lightop_silu","fake_silu"}]
+    activation=ModuleType("lightop.activation")
+    calls=[]
+    def native(out,inp):
+        calls.append((out,inp))
+        out.fill_(7)
+    activation.silu_and_mul_opt=native
+    monkeypatch.setitem(sys.modules,"lightop",ModuleType("lightop"))
+    monkeypatch.setitem(sys.modules,"lightop.activation",activation)
+    ns={"torch":torch}
+    exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),"exec"),ns)
+    for shape in [(2,16),(2,3,16)]:
+        inp=torch.randn(shape,dtype=torch.bfloat16)
+        saved=inp.clone()
+        out=ns["lightop_silu"](inp)
+        assert calls[-1][0] is out and calls[-1][1] is inp
+        assert out.shape==(*shape[:-1],8) and out.dtype==inp.dtype
+        assert out.device==inp.device and out.data_ptr()!=inp.data_ptr()
+        torch.testing.assert_close(inp,saved,rtol=0,atol=0)
+        assert ns["fake_silu"](inp).shape==out.shape

@@ -17,7 +17,7 @@ def identity():
         vendor = version("lightop")
     except PackageNotFoundError:
         vendor = "unavailable"
-    return "qwq-nn-v1:" + vendor + ":" + str(_flag("VLLM_HCU_USE_CUSTOM_OPS", default=True)) + ":" + sha256(
+    return "qwq-nn-silu-v1:" + vendor + ":" + str(_flag("VLLM_HCU_USE_CUSTOM_OPS", default=True)) + ":" + sha256(
         Path(__file__).with_name("qwq_dense.py").read_bytes()).hexdigest()
 
 def check_health():
@@ -49,6 +49,6 @@ def install():
 
 def extension_spec():
     return ExtensionSpec(name="das-hcu-qwq-dense", api_version=1, priority=97,
-                         capabilities=frozenset({"qwq-dense-nn"}),
+                         capabilities=frozenset({"qwq-dense-nn-silu"}),
                          activate=lambda context: install(),
                          check_health=check_health)

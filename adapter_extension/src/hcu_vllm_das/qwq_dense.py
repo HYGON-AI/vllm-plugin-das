@@ -5,6 +5,8 @@ import torch
 from .environment import _flag
 from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.utils.torch_utils import direct_register_custom_op
 
 def nn_gemm(layer, x, weight, bias=None):
     # Logical [N,K] preserves every official loader and parameter axis.
@@ -22,6 +24,28 @@ class QwQNNMethod(UnquantizedLinearMethod):
         with torch.no_grad():
             layer.weight.data = layer.weight.data.t().contiguous().t()
         self._gemm_impl = nn_gemm
+
+def lightop_silu(x: torch.Tensor) -> torch.Tensor:
+    from lightop.activation import silu_and_mul_opt
+    out = torch.empty((*x.shape[:-1], x.shape[-1] // 2),
+                      dtype=x.dtype, device=x.device)
+    silu_and_mul_opt(out, x)
+    return out
+
+def fake_silu(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+
+direct_register_custom_op(op_name="hcu_qwq_silu_and_mul",
+                         op_func=lightop_silu, fake_impl=fake_silu, mutates_args=[])
+
+class QwQSiluAndMul(SiluAndMul):
+    @staticmethod
+    def forward_native(x):
+        return torch.ops.vllm.hcu_qwq_silu_and_mul(x)
+    def forward_cuda(self, x):
+        return self.forward_native(x)
+    def forward_hip(self, x):
+        return self.forward_native(x)
 
 def is_target(config):
     m = config.model_config
@@ -53,7 +77,12 @@ class HcuQwQForCausalLM(Qwen2ForCausalLM):
                 method = copy.copy(module.quant_method)
                 method.__class__ = QwQNNMethod
                 module.quant_method = method
+        for layer in self.model.layers:
+            if hasattr(layer, "mlp"):
+                if type(layer.mlp.act_fn) is not SiluAndMul:
+                    raise RuntimeError("QwQ found a foreign activation provider")
+                layer.mlp.act_fn = QwQSiluAndMul()
         from vllm.logger import init_logger
         init_logger(__name__).info_once(
-            "HCU QwQ: Core TP loaders + NN physical weights; "
+            "HCU QwQ: Core TP loaders + NN physical weights + LightOp SwiGLU; "
             "Core compiled RMSNorm retained")
