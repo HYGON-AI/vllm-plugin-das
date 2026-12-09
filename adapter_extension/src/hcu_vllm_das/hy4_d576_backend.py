@@ -22,6 +22,7 @@ def wrap_backend(base):
             forward = super()._forward_fp8_kv_separate_prefill_decode
             extra = metadata.fp8_extra_metadata
             if (not gather.enabled() or self.kv_cache_dtype != 'fp8_ds_mla'
+                    or q.shape[0] == extra.num_decode_tokens
                     or getattr(extra, 'hcu_workspace_dedup', False)):
                 return forward(q, cache, indices, metadata)
             return gather.bind_prefill(forward.__func__)(self, q, cache, indices, metadata)

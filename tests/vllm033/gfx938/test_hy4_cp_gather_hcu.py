@@ -183,3 +183,56 @@ def test_native_prefill_and_graph_with_opt_in(monkeypatch, arguments):
     # Reuse the native FP8 writer, builder, sink and Graph oracle: the original
     # plan uses Triton while coalesced plans retain the native gather.
     _native_workspace_case(*arguments)
+
+
+def test_non_deduplicated_prefill_graph_uses_triton_and_native_eager(monkeypatch):
+    from hcu_adapter.bridges.vllm import hcu_runtime_plugin
+    hcu_runtime_plugin()
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as adapter
+    from hcu_vllm_das import hy4_cp_gather as gather
+    from hcu_vllm_das.hy4_d576_backend import wrap_backend
+
+    if not torch.cuda.is_available() or not _supports_fp8_e4m3(torch.device('cuda:0')):
+        pytest.skip('the plugin kernel targets gfx938 FP8 E4M3')
+    monkeypatch.setenv('VLLM_HCU_ENABLE_TRITON_CP_GATHER', '1')
+    original_kernel = gather._cp_gather_fp8_flat
+    original_gather = gather.cp_gather_and_upconvert_fp8_kv_cache
+    native_gather = ops.cp_gather_and_upconvert_fp8_kv_cache
+    captures = []
+
+    class CheckedKernel:
+        def __getitem__(self, grid):
+            if torch.cuda.is_current_stream_capturing():
+                captures.append(grid)
+            return original_kernel[grid]
+
+    def native_eager(*args):
+        assert not torch.cuda.is_current_stream_capturing(), 'capture fell back to native gather'
+        return native_gather(*args)
+
+    def capture_gather(*args):
+        # Warm the same Triton specialization, but leave native eager values as
+        # the oracle. The captured graph contains only the Triton gather.
+        original_gather(*args)
+        if not torch.cuda.is_current_stream_capturing():
+            return native_eager(*args)
+
+    base = adapter.HcuSparseFlashMLABackend
+    owned = wrap_backend(base).get_impl_cls()
+    forward = owned._forward_fp8_kv_separate_prefill_decode
+    def non_deduplicated(self, q, cache, indices, metadata):
+        assert not getattr(metadata.fp8_extra_metadata, 'hcu_workspace_dedup', False)
+        return forward(self, q, cache, indices, metadata)
+
+    gather.bind_prefill.cache_clear()
+    try:
+        monkeypatch.setattr(gather, '_cp_gather_fp8_flat', CheckedKernel())
+        monkeypatch.setattr(gather, 'cp_gather_and_upconvert_fp8_kv_cache', capture_gather)
+        monkeypatch.setattr(ops, 'cp_gather_and_upconvert_fp8_kv_cache', native_eager)
+        monkeypatch.setattr(owned, '_forward_fp8_kv_separate_prefill_decode', non_deduplicated)
+        monkeypatch.setattr(base, 'get_impl_cls', staticmethod(lambda: owned))
+        # Distinct request IDs force an explicitly non-coalesced workspace.
+        _native_workspace_case([115, 257], [2, 3], [7, 9], 512, False, 0)
+        assert len(captures) == 1
+    finally:
+        gather.bind_prefill.cache_clear()

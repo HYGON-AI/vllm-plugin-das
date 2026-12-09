@@ -118,8 +118,9 @@ def enabled():
     return os.environ.get("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "0") == "1"
 
 
+@lru_cache(maxsize=None)
 def bind_prefill(forward):
-    """Rebind the five-argument 0.33 gather only in this HY4 method."""
+    """Cache the private five-argument gather binding per native function."""
     from types import ModuleType
     from hcu_adapter.infra.native_namespace import bind_native
 
