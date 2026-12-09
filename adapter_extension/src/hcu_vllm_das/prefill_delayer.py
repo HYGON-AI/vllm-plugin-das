@@ -62,6 +62,7 @@ def supported_config(config: object) -> bool:
         in ("allgather_reducescatter", "deepep_high_throughput")
         and not parallel.enable_dbo
         and not getattr(parallel, "enable_eplb", False)
+        and not getattr(parallel, "enable_elastic_ep", False)
         and all(
             getattr(parallel, field, 1) == 1
             for field in (
@@ -194,6 +195,12 @@ class PrefillDelayer:
     def end(self):
         self.active = False
 
+    def close(self):
+        trace = self.trace
+        self.trace = None
+        if trace is not None:
+            trace.close()
+
 
 def _allow_prefill(manager, request, num_new_tokens):
     controller = getattr(manager, _ATTR, None)
@@ -206,13 +213,21 @@ def _allow_prefill(manager, request, num_new_tokens):
             # vLLM can admit several tiny chunks in one token-budget-limited
             # schedule. Their remaining long prefills are RUNNING next time,
             # so blindly copying SGLang's chunk bypass still skews DP rounds.
-            if not allowed and request.request_id not in controller.unpaired_requests:
+            # Once a RUNNING chunk is released by timeout (e.g. an initially
+            # paired shorter peer finished first), exempt its remaining chunks
+            # until the request completes.
+            if allowed:
+                event = getattr(controller, "event", None)
+                if isinstance(event, dict) and event.get("reason") == "timeout":
+                    controller.unpaired_requests.add(request.request_id)
+            elif request.request_id not in controller.unpaired_requests:
                 raise _PrefillDeferred
         return True
     if status in ("WAITING", "PREEMPTED"):
         allowed = controller.negotiate(True)
         if allowed:
-            if controller.event["reason"] == "timeout":
+            event = getattr(controller, "event", None)
+            if isinstance(event, dict) and event.get("reason") == "timeout":
                 controller.unpaired_requests.add(request.request_id)
             else:
                 controller.unpaired_requests.discard(request.request_id)
@@ -428,6 +443,16 @@ def install(engine, max_wait_ms: float, trace_dir: str | None = None):
     engine.step_fn = step_with_delayer
     engine.execute_dummy_batch = dummy_if_peer_runs
     engine._has_global_unfinished_reqs = unfinished_with_pending_outputs
+    shutdown = getattr(engine, "shutdown", None)
+    if callable(shutdown):
+        @functools.wraps(shutdown)
+        def shutdown_with_delayer(*args, **kwargs):
+            try:
+                return shutdown(*args, **kwargs)
+            finally:
+                controller.close()
+
+        engine.shutdown = shutdown_with_delayer
     logger.info(
         "HCU prefill delayer enabled: DP rank %s/%s, max_wait_ms=%s",
         engine.dp_rank,
@@ -436,8 +461,36 @@ def install(engine, max_wait_ms: float, trace_dir: str | None = None):
     )
 
 
+def _validate_config(vllm_config: object) -> None:
+    role = getattr(
+        getattr(vllm_config, "kv_transfer_config", None), "kv_role", None
+    )
+    if role == "kv_producer" and not supported_config(vllm_config):
+        raise ValueError(
+            "HCU prefill delayer requires P-only TP/PP/PCP/DCP=1, DP>1, EP, "
+            "all2all backend allgather_reducescatter or deepep_high_throughput, "
+            "V2 runner, no DBO/EPLB, prefill interval=1"
+        )
+
+
+def _ensure_installed(engine: object, vllm_config: object) -> bool:
+    if hasattr(engine, _ATTR):
+        return False
+    if not prefill_delayer_enabled():
+        return False
+    _validate_config(vllm_config)
+    if supported_config(vllm_config):
+        install(
+            engine,
+            prefill_delayer_max_wait_ms(),
+            prefill_delayer_trace_dir(),
+        )
+        return True
+    return False
+
+
 def apply_to_module(module: ModuleType) -> bool:
-    """Attach the opt-in DP prefill delayer hook to DPEngineCoreProc.__init__."""
+    """Attach the opt-in DP prefill delayer hooks to DPEngineCoreProc."""
     if not isinstance(module, ModuleType) or module.__name__ != TARGET_MODULE:
         raise PrefillDelayerCompatibilityError(
             f"prefill delayer requires module {TARGET_MODULE}"
@@ -447,40 +500,53 @@ def apply_to_module(module: ModuleType) -> bool:
         raise PrefillDelayerCompatibilityError(
             f"{TARGET_MODULE}.DPEngineCoreProc is unavailable"
         )
-    original = getattr(proc, "__init__", None)
-    if not callable(original):
+    original_init = getattr(proc, "__init__", None)
+    if not callable(original_init):
         raise PrefillDelayerCompatibilityError(
             f"{TARGET_MODULE}.DPEngineCoreProc.__init__ is unavailable"
         )
-    if getattr(module, _MARKER, False) and getattr(original, _WRAPPER, False):
+    original_run = getattr(proc, "run_busy_loop", None)
+    if not callable(original_run):
+        raise PrefillDelayerCompatibilityError(
+            f"{TARGET_MODULE}.DPEngineCoreProc.run_busy_loop is unavailable"
+        )
+    if (
+        getattr(module, _MARKER, False)
+        and getattr(original_init, _WRAPPER, False)
+        and getattr(original_run, _WRAPPER, False)
+    ):
         return False
-    params = tuple(inspect.signature(original).parameters)
+    params = tuple(inspect.signature(original_init).parameters)
     if params[:2] != ("self", "vllm_config"):
         raise PrefillDelayerCompatibilityError(
             f"{TARGET_MODULE}.DPEngineCoreProc.__init__ signature changed: {params}"
         )
+    run_params = tuple(inspect.signature(original_run).parameters)
+    if not run_params or run_params[0] != "self":
+        raise PrefillDelayerCompatibilityError(
+            f"{TARGET_MODULE}.DPEngineCoreProc.run_busy_loop signature changed: {run_params}"
+        )
 
-    @functools.wraps(original)
+    @functools.wraps(original_init)
     def init(self, vllm_config, *args, **kwargs):
-        enabled = prefill_delayer_enabled()
-        role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
-        if enabled and role == "kv_producer" and not supported_config(vllm_config):
-            raise ValueError(
-                "HCU prefill delayer requires P-only TP/PP/PCP/DCP=1, DP>1, EP, "
-                "all2all backend allgather_reducescatter or deepep_high_throughput, "
-                "V2 runner, no DBO/EPLB, prefill interval=1"
-            )
-        result = original(self, vllm_config, *args, **kwargs)
-        if enabled and supported_config(vllm_config):
-            install(
-                self,
-                prefill_delayer_max_wait_ms(),
-                prefill_delayer_trace_dir(),
-            )
+        if prefill_delayer_enabled():
+            _validate_config(vllm_config)
+        result = original_init(self, vllm_config, *args, **kwargs)
+        _ensure_installed(self, vllm_config)
         return result
 
+    @functools.wraps(original_run)
+    def run_busy_loop(self, *args, **kwargs):
+        # Default vLLM spawn children activate plugins inside EngineCore.__init__,
+        # after DPEngineCoreProc.__init__ has already entered its original frame.
+        # Ensure validation and installation complete before the first loop step.
+        _ensure_installed(self, self.vllm_config)
+        return original_run(self, *args, **kwargs)
+
     setattr(init, _WRAPPER, True)
+    setattr(run_busy_loop, _WRAPPER, True)
     proc.__init__ = init
+    proc.run_busy_loop = run_busy_loop
     setattr(module, _MARKER, True)
     return True
 

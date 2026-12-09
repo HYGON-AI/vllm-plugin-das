@@ -286,7 +286,11 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(
 ):
     class Core:
         def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
             self.initialized = True
+
+        def run_busy_loop(self):
+            return "ran"
 
     module = ModuleType(pd.TARGET_MODULE)
     module.DPEngineCoreProc = Core
@@ -460,3 +464,308 @@ def test_extension_activation_gates_prefill_delayer(monkeypatch):
         )
     )
     assert applied == [True]
+
+
+def _supported_producer_config(backend="allgather_reducescatter"):
+    return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=2,
+            all2all_backend=backend,
+            enable_dbo=False,
+        ),
+        scheduler_config=SimpleNamespace(prefill_schedule_interval=1),
+        use_v2_model_runner=True,
+    )
+
+
+@pytest.mark.parametrize("backend", ["allgather_reducescatter", "deepep_high_throughput"])
+def test_fresh_spawn_child_installs_delayer_on_first_engine_core_before_scheduling(
+    monkeypatch, backend
+):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
+
+    def make_fresh_module():
+        module = ModuleType(pd.TARGET_MODULE)
+        events = []
+
+        class FreshDPEngineCoreProc:
+            def __init__(self, vllm_config):
+                events.append("enter_original_init")
+                assert pd.apply_to_module(module) is True
+                self.vllm_config = vllm_config
+                events.append("exit_original_init")
+
+            def run_busy_loop(self):
+                events.append(("run_busy_loop", hasattr(self, pd._ATTR)))
+                return "loop_done"
+
+        module.DPEngineCoreProc = FreshDPEngineCoreProc
+        return module, events
+
+    installed = Mock(side_effect=lambda engine, *_: setattr(engine, pd._ATTR, object()))
+    monkeypatch.setattr(pd, "install", installed)
+
+    module, events = make_fresh_module()
+    engine = module.DPEngineCoreProc(_supported_producer_config(backend))
+    assert not hasattr(engine, pd._ATTR)
+    assert engine.run_busy_loop() == "loop_done"
+    assert installed.call_count == 1
+    assert installed.call_args.args[0] is engine
+    assert events == [
+        "enter_original_init",
+        "exit_original_init",
+        ("run_busy_loop", True),
+    ]
+    assert engine.run_busy_loop() == "loop_done"
+    assert installed.call_count == 1
+
+    installed.reset_mock()
+    module, events = make_fresh_module()
+    bad_config = _supported_producer_config(backend)
+    bad_config.use_v2_model_runner = False
+    bad_engine = module.DPEngineCoreProc(bad_config)
+    with pytest.raises(ValueError, match="V2 runner"):
+        bad_engine.run_busy_loop()
+    assert events == ["enter_original_init", "exit_original_init"]
+    installed.assert_not_called()
+
+
+def test_apply_to_module_requires_run_busy_loop_contract():
+    class MissingLoop:
+        def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
+
+    module = ModuleType(pd.TARGET_MODULE)
+    module.DPEngineCoreProc = MissingLoop
+    with pytest.raises(pd.PrefillDelayerCompatibilityError, match="run_busy_loop"):
+        pd.apply_to_module(module)
+
+
+def _paired_running_chunk_worker(rank, init_path, output_dir):
+    from vllm.distributed.utils import init_gloo_process_group
+    from vllm.v1.request import RequestStatus
+
+    store = dist.FileStore(init_path, 2)
+    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
+    now = [0.0]
+    controller = pd.PrefillDelayer(group, rank, 2, 500, clock=lambda: now[0])
+    manager = SimpleNamespace(**{pd._ATTR: controller})
+
+    req_long = _request("WAITING", chunk=False)
+    req_long.request_id = "req_long"
+    req_long.num_prompt_tokens = 256
+    req_short = _request("WAITING", chunk=False)
+    req_short.request_id = "req_short"
+    req_short.num_prompt_tokens = 64
+
+    admitted_at = []
+    timestamps = [0.0, 0.001, 0.250, 0.501, 0.502, 0.503]
+    for step_idx, ts in enumerate(timestamps):
+        now[0] = ts
+        controller.begin()
+        scheduled_tokens = 0
+        if rank == 0:
+            if step_idx == 0:
+                assert pd._allow_prefill(manager, req_long, 64) is True
+                req_long.status = RequestStatus.RUNNING
+                req_long.is_prefill_chunk = True
+                scheduled_tokens = 64
+                admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
+            else:
+                try:
+                    assert pd._allow_prefill(manager, req_long, 64) is True
+                    scheduled_tokens = 64
+                    admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
+                except pd._PrefillDeferred:
+                    scheduled_tokens = 0
+        elif step_idx == 0:
+            assert pd._allow_prefill(manager, req_short, 64) is True
+            scheduled_tokens = 64
+        controller.finalize(scheduled_tokens)
+        controller.end()
+
+    controller.unpaired_requests.intersection_update({})
+    with open(f"{output_dir}/running-chunk-{rank}.json", "w") as stream:
+        json.dump(
+            {
+                "admitted_at": admitted_at,
+                "timeouts": controller.counts["timeouts"],
+                "unpaired_after_finish": list(controller.unpaired_requests),
+            },
+            stream,
+        )
+
+
+def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tmp_path):
+    mp.spawn(
+        _paired_running_chunk_worker,
+        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    rank0 = json.loads((tmp_path / "running-chunk-0.json").read_text())
+    assert [entry[0] for entry in rank0["admitted_at"]] == [0.0, 0.501, 0.502, 0.503]
+    assert rank0["admitted_at"][0] == [0.0, "all_ready", []]
+    assert rank0["admitted_at"][1] == [0.501, "timeout", ["req_long"]]
+    assert rank0["admitted_at"][2][2] == ["req_long"]
+    assert rank0["admitted_at"][3][2] == ["req_long"]
+    assert rank0["timeouts"] == 1
+    assert rank0["unpaired_after_finish"] == []
+
+
+def test_running_chunk_exemption_recorded_on_timeout_and_preserved_across_all_ready():
+    manager = _manager()
+    controller = SimpleNamespace(
+        active=True,
+        negotiate=Mock(return_value=True),
+        event={"reason": "timeout"},
+        unpaired_requests=set(),
+    )
+    setattr(manager, pd._ATTR, controller)
+    req = _request("RUNNING", True)
+    assert pd._allow_prefill(manager, req, 64) is True
+    assert "request" in controller.unpaired_requests
+    controller.event = {"reason": "all_ready"}
+    assert pd._allow_prefill(manager, req, 64) is True
+    assert "request" in controller.unpaired_requests
+    controller.negotiate.return_value = False
+    controller.event = {"reason": "wait"}
+    assert pd._allow_prefill(manager, req, 64) is True
+
+
+def _real_core_spawn_worker(mode, backend, out_path):
+    import os
+    from pathlib import Path
+    from vllm.v1.engine import core
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "1"
+    os.environ["VLLM_HCU_PREFILL_DELAYER"] = "1"
+
+    assert not getattr(core.DPEngineCoreProc.__init__, pd._WRAPPER, False)
+    assert not getattr(core.DPEngineCoreProc.run_busy_loop, pd._WRAPPER, False)
+
+    cfg = _supported_producer_config(backend)
+    cfg.parallel_config.data_parallel_rank = 0
+    cfg.parallel_config.dp_sync_interval = 1
+    cfg.parallel_config.enable_fault_tolerance = True
+    cfg.model_config = SimpleNamespace(is_moe=True)
+    if mode == "unsupported":
+        cfg.use_v2_model_runner = False
+    elif mode == "consumer":
+        cfg.kv_transfer_config.kv_role = "kv_consumer"
+
+    loop_saw_installed = []
+
+    def fake_engine_core_proc_init(self, vllm_config, *args, **kwargs):
+        self.dp_rank = 0
+        self.dp_size = 2
+        self.dp_group = None
+        assert pd.apply() is True
+        self.vllm_config = vllm_config
+        self.batch_queue = None
+        self.enable_fault_tolerance = True
+        self.ft_sentinel = Mock()
+        sched = object.__new__(Scheduler)
+        sched.kv_cache_manager = _manager()
+        sched.requests = {}
+        sched.has_requests = lambda: False
+        self.scheduler = sched
+        self.step_fn = MethodType(core.EngineCore.step, self)
+        self.execute_dummy_batch = Mock()
+        self._has_global_unfinished_reqs = lambda pending: pending
+        self.shutdown = Mock()
+
+    core.EngineCoreProc.__init__ = fake_engine_core_proc_init
+    core.DPEngineCoreProc._handle_shutdown = lambda self: (
+        loop_saw_installed.append(hasattr(self, pd._ATTR)) or False
+    )
+
+    engine = core.DPEngineCoreProc(cfg, True, "", None, False)
+    installed_after_init = hasattr(engine, pd._ATTR)
+
+    raised = None
+    try:
+        engine.run_busy_loop()
+    except SystemExit:
+        pass
+    except Exception as exc:
+        raised = f"{type(exc).__name__}: {exc}"
+
+    Path(out_path).write_text(
+        json.dumps(
+            {
+                "installed_after_init": installed_after_init,
+                "installed_at_loop": hasattr(engine, pd._ATTR),
+                "loop_saw_installed": loop_saw_installed,
+                "ft_on_fault_calls": engine.ft_sentinel.on_fault.call_count,
+                "raised": raised,
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "backend"),
+    [
+        ("supported", "allgather_reducescatter"),
+        ("supported", "deepep_high_throughput"),
+        ("unsupported", "deepep_high_throughput"),
+        ("consumer", "allgather_reducescatter"),
+    ],
+)
+def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode, backend):
+    ctx = mp.get_context("spawn")
+    out = tmp_path / f"real-core-{mode}-{backend}.json"
+    proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, backend, str(out)))
+    proc.start()
+    proc.join(timeout=120)
+    assert proc.exitcode == 0, f"spawn child failed for mode={mode}, backend={backend}"
+    res = json.loads(out.read_text())
+    assert res["installed_after_init"] is False
+    if mode == "supported":
+        assert res["installed_at_loop"] is True
+        assert res["loop_saw_installed"] == [True]
+        assert res["raised"] is None
+    elif mode == "unsupported":
+        assert res["installed_at_loop"] is False
+        assert res["loop_saw_installed"] == []
+        assert res["ft_on_fault_calls"] == 0
+        assert res["raised"] is not None and "ValueError:" in res["raised"]
+    else:
+        assert res["installed_at_loop"] is False
+        assert res["loop_saw_installed"] == [False]
+        assert res["raised"] is None
+
+
+def test_install_closes_trace_on_shutdown(tmp_path, monkeypatch):
+    from vllm.v1.engine.core import EngineCore
+
+    engine = SimpleNamespace(
+        dp_group=None,
+        dp_rank=0,
+        dp_size=2,
+        batch_queue=None,
+        execute_dummy_batch=Mock(),
+        _has_global_unfinished_reqs=lambda pending: pending,
+        shutdown=Mock(),
+    )
+    engine.scheduler = SimpleNamespace(
+        kv_cache_manager=_manager(),
+        has_requests=lambda: False,
+        schedule=Mock(),
+    )
+    engine.step_fn = MethodType(EngineCore.step, engine)
+    monkeypatch.setattr(pd, "_compile_schedule", lambda original: original)
+
+    pd.install(engine, 100, trace_dir=str(tmp_path))
+    controller = getattr(engine, pd._ATTR)
+    trace_handle = controller.trace
+    assert trace_handle is not None and not trace_handle.closed
+
+    engine.shutdown()
+    assert trace_handle.closed
+    assert controller.trace is None

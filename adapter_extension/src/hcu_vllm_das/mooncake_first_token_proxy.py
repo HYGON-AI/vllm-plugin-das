@@ -249,7 +249,6 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             "POST", endpoint, json=body, headers=_headers(request_id)
         ) as response:
             response.raise_for_status()
-            decode_owns_transfer = True
             decoder_acknowledged = False
             # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
             async for line in response.aiter_lines():
@@ -273,6 +272,9 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                                 "upgrade D before enabling the proxy"
                             )
                         decoder_acknowledged = True
+                        # Transfer P-side cleanup ownership only after D proves
+                        # it accepted the handoff with a valid first-token ack.
+                        decode_owns_transfer = True
                     chunk.update(identity)
                     for choice in chunk.get("choices", []):
                         # Prompt IDs were already sent with P's first chunk.
