@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 
 import httpx
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from hcu_vllm_das import mooncake_first_token as protocol
 from hcu_vllm_das import mooncake_first_token_frontend as frontend
@@ -321,20 +322,98 @@ def test_first_token_router_preserves_prefill_404_before_streaming():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("min_tokens, status", [("1", 200), ("invalid", 400)])
-def test_router_routes_nonnumeric_min_tokens_to_native_validation(min_tokens, status):
+def test_first_token_router_disconnects_while_waiting_for_prefill():
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+
+    async def run():
+        prefill_started = asyncio.Event()
+        finish_prefill = asyncio.Event()
+        decode_requests = []
+        receive_queue = asyncio.Queue()
+        receive_queue.put_nowait({"type": "http.request", "body": json.dumps(REQUEST).encode()})
+        sent = []
+
+        async def send_p(_):
+            prefill_started.set()
+            await finish_prefill.wait()
+            return prefill_reply()
+
+        def send_d(request):
+            decode_requests.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                 "method": "POST", "scheme": "http", "path": ENDPOINT, "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")]}
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+        ):
+            wire_router(app, p, d)
+            request = asyncio.create_task(app(scope, receive_queue.get, send))
+            await asyncio.wait_for(prefill_started.wait(), timeout=2)
+            receive_queue.put_nowait({"type": "http.disconnect"})
+            try:
+                await asyncio.wait_for(request, timeout=2)
+                assert not sent and not decode_requests
+                assert len(app.state.kv_release_tasks) == 1
+            finally:
+                finish_prefill.set()
+                await asyncio.wait_for(asyncio.gather(*app.state.kv_release_tasks), timeout=2)
+            assert len(decode_requests) == 1
+            assert decode_requests[0]["kv_transfer_params"][protocol.FIRST_TOKEN_KEY]["release_only"]
+
+    asyncio.run(run())
+
+
+def test_first_token_router_returns_502_and_releases_kv_for_missing_handoff():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    prefill_body = prefill_reply().json()
+    prefill_body.pop("kv_transfer_params")
+    decode_requests = []
+
+    def send_d(request):
+        decode_requests.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=prefill_body))) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json=REQUEST)
+            assert response.status_code == 502 and response.headers["content-type"] == "application/json"
+            assert response.json()["error"]["code"] == 502
+            await asyncio.gather(*app.state.kv_release_tasks)
+            assert len(decode_requests) == 1
+            assert decode_requests[0]["kv_transfer_params"][protocol.FIRST_TOKEN_KEY]["release_only"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("include_usage, status", [("false", 200), ("not-a-bool", 400)])
+def test_router_routes_stream_option_coercion_to_native_path(include_usage, status):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    options = {"include_usage": include_usage}
 
     def send_d(request):
         body = json.loads(request.content)
-        assert body["min_tokens"] == min_tokens
         assert protocol.FIRST_TOKEN_KEY not in body["kv_transfer_params"]
+        assert body["stream_options"] == options
         try:
-            minimum = int(body["min_tokens"])
-        except ValueError:
-            return httpx.Response(400, json={"error": {"message": "Invalid min_tokens"}})
-        assert minimum == 1
-        return httpx.Response(200, text="data: [DONE]\n\n", headers={"Content-Type": "text/event-stream"})
+            parsed = TypeAdapter(bool).validate_python(body["stream_options"]["include_usage"])
+        except ValidationError:
+            return httpx.Response(400, json={"error": {"message": "Invalid stream_options"}})
+        assert parsed is False
+        output = {"choices": [{"token_ids": [17], "finish_reason": "length"}]}
+        return httpx.Response(200, text=proxy._sse(output) + "data: [DONE]\n\n",
+                              headers={"Content-Type": "text/event-stream"})
 
     async def run():
         async with (
@@ -343,11 +422,54 @@ def test_router_routes_nonnumeric_min_tokens_to_native_validation(min_tokens, st
             httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
         ):
             wire_router(app, p, d)
-            response = await router.post(ENDPOINT, json={**REQUEST, "min_tokens": min_tokens})
+            response = await router.post(ENDPOINT, json={**REQUEST, "max_tokens": 1, "stream_options": options})
+            assert response.status_code == status
+            if status == 200:
+                event, end, _ = response.text.split("\n\n")
+                assert "usage" not in frame(event) and end == "data: [DONE]"
+            else:
+                assert response.json()["error"]["message"] == "Invalid stream_options"
+            await asyncio.gather(*app.state.prefill_tasks)
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("min_tokens, status", [("1", 200), ("2", 200), ("2.0", 200), ("invalid", 400)])
+def test_router_routes_nonnumeric_min_tokens_to_native_validation(min_tokens, status):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    prefill_minimums = []
+
+    def send_p(request):
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 1
+        prefill_minimums.append(body["min_tokens"])
+        return prefill_reply()
+
+    def send_d(request):
+        body = json.loads(request.content)
+        assert body["min_tokens"] == min_tokens
+        assert protocol.FIRST_TOKEN_KEY not in body["kv_transfer_params"]
+        try:
+            minimum = TypeAdapter(int).validate_python(body["min_tokens"])
+        except ValidationError:
+            return httpx.Response(400, json={"error": {"message": "Invalid min_tokens"}})
+        assert 1 <= minimum <= body["max_tokens"] == 4
+        return httpx.Response(200, text="data: [DONE]\n\n", headers={"Content-Type": "text/event-stream"})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={**REQUEST, "max_tokens": 4, "min_tokens": min_tokens})
             assert response.status_code == status
             if status == 400:
                 assert response.json()["error"]["message"] == "Invalid min_tokens"
             await asyncio.gather(*app.state.prefill_tasks)
+            assert prefill_minimums == [1 if min_tokens in ("2", "2.0") else min_tokens]
 
     asyncio.run(run())
 

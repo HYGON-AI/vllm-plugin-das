@@ -25,6 +25,7 @@ def eligible(endpoint, data):
         return False
     prompt = data.get("prompt")
     min_tokens = data.get("min_tokens", 0)
+    stream_options = data.get("stream_options")
     single_prompt = isinstance(prompt, str) or (
         isinstance(prompt, list)
         and bool(prompt)
@@ -33,6 +34,11 @@ def eligible(endpoint, data):
     return (
         endpoint == "/v1/completions"
         and data.get("stream") is True
+        and (stream_options is None or (
+            isinstance(stream_options, dict)
+            and all(key in ("include_usage", "continuous_usage_stats") and type(value) is bool
+                    for key, value in stream_options.items())
+        ))
         and single_prompt
         and type(data.get("max_tokens")) is int
         and data["max_tokens"] >= 1
@@ -150,9 +156,10 @@ def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, reques
         terminal = False
         try:
             result = await prefill_task
-            terminal = (result.get("kv_transfer_params") or {}).get(
-                FIRST_TOKEN_KEY, {}
-            ).get("terminal") is True
+            handoff = handoff_params(result.get("kv_transfer_params"))
+            choices = result.get("choices") or []
+            terminal = (handoff is not None and handoff.get("terminal") is True
+                        and len(choices) == 1 and choices[0].get("finish_reason") == "stop")
         except Exception:
             logger.debug("Prefill failed before cleanup for %s", request_id, exc_info=True)
         if not terminal:
@@ -183,14 +190,13 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
     decoder_acknowledged = False
-    prefill_complete = False
+    first_frame_ready = False
     prefill_rejected = False
     terminal = False
     try:
         # Keep the P POST alive on disconnect so cleanup can notify it as soon
         # as it finishes, instead of leaving its blocks pinned until timeout.
         result = await asyncio.shield(prefill_task)
-        prefill_complete = True
         choices = result.get("choices") or []
         if len(choices) != 1:
             raise ValueError("Expected one prefill completion")
@@ -205,9 +211,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                 "Prefiller lacks HCU first-token support; upgrade P, D and proxy together"
             )
         handoff = handoff_params(params)
-        terminal = handoff.get("terminal") is True
-        if terminal != (first.get("finish_reason") == "stop"):
+        stopped = first.get("finish_reason") == "stop"
+        if (handoff.get("terminal") is True) != stopped:
             raise ValueError("Inconsistent prefill finish reason")
+        terminal = stopped
         finished = terminal or data["max_tokens"] == 1
         response_identity = {key: result[key] for key in ("id", "created", "model")}
         first_choice = {
@@ -234,7 +241,9 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         chunk[FIRST_TOKEN_KEY] = identity(handoff)
         if continuous_usage is not None:
             chunk["usage"] = continuous_usage
-        yield _sse(chunk)
+        first_frame = _sse(chunk)
+        first_frame_ready = True
+        yield first_frame
         if finished:
             for frame in _end_completion(response_identity, usage):
                 yield frame
@@ -303,7 +312,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                 yield _sse(chunk)
             raise RuntimeError("Decoder stream ended without [DONE]")
     except Exception as exc:
-        if not prefill_complete:
+        if not first_frame_ready:
             prefill_rejected = isinstance(exc, httpx.HTTPStatusError)
             raise
         logger.exception("Mooncake first-token request %s failed", request_id)

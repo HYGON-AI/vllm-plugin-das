@@ -20,6 +20,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import TypeAdapter, ValidationError
 
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
@@ -27,6 +28,7 @@ from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
 KV_RELEASE_SHUTDOWN_TIMEOUT = 10
+MIN_TOKENS_ADAPTER = TypeAdapter(int)
 
 
 def trace_ttft(event, **values):
@@ -303,9 +305,14 @@ async def send_request_to_service(
     req_data["stream"] = False
     req_data["max_tokens"] = 1
     # The producer only generates one token. The original minimum stays on D.
-    min_tokens = req_data.get("min_tokens")
-    if isinstance(min_tokens, (int, float)) and min_tokens > req_data["max_tokens"]:
-        req_data["min_tokens"] = req_data["max_tokens"]
+    if "min_tokens" in req_data:
+        try:
+            min_tokens = MIN_TOKENS_ADAPTER.validate_python(req_data["min_tokens"])
+        except ValidationError:
+            pass
+        else:
+            if min_tokens > req_data["max_tokens"]:
+                req_data["min_tokens"] = req_data["max_tokens"]
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
@@ -351,10 +358,26 @@ class FirstTokenStreamingResponse(StreamingResponse):
         super().__init__(stream, media_type="text/event-stream")
         self.request_id = request_id
 
+    async def first_frame_or_disconnect(self, stream, receive):
+        first_frame = asyncio.create_task(anext(stream))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        tasks = (first_frame, disconnect)
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not disconnect.cancelled():
+            disconnect.result()
+            return None
+        return first_frame.result()
+
     async def __call__(self, scope, receive, send):
         async with aclosing(self.body_iterator) as stream:
             try:
-                first = await anext(stream)
+                first = await self.first_frame_or_disconnect(stream, receive)
             except httpx.HTTPStatusError as exc:
                 upstream = exc.response
                 response = Response(upstream.content, status_code=upstream.status_code,
@@ -367,6 +390,9 @@ class FirstTokenStreamingResponse(StreamingResponse):
                                                    "type": "server_error", "code": 502,
                                                    "request_id": self.request_id}}, status_code=502)
                 await response(scope, receive, send)
+                return
+
+            if first is None:
                 return
 
             async def chunks():
