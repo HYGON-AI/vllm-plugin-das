@@ -17,11 +17,13 @@ def activate(context):
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
+    from .qwen4_new_kernels import install_moe_shared_expert_gated
 
     install()
     install_bf16_reader()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
+    install_moe_shared_expert_gated()
 
 
 def extension_spec():
