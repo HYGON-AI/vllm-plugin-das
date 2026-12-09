@@ -95,6 +95,9 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
 
             native_ht = ht_requested(current.model_config)
+            from .pcp_runtime import enabled as pcp_enabled
+
+            pcp = pcp_enabled(current)
             if native_ht:
                 if enable_eplb:
                     raise ValueError("Flash HT does not support EPLB")
@@ -114,7 +117,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.enable_eplb
                 or enable_eplb
                 or parallel.eplb_config.num_redundant_experts != 0
-            ) and not (native_ll or native_ht):
+            ) and not (native_ll or native_ht or pcp):
                 raise NotImplementedError(
                     "Core033 Flash latent MoE currently requires ordinary TP "
                     "(no EP/DP/PCP/DCP/SP/EPLB)"

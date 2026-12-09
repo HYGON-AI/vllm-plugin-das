@@ -36,7 +36,7 @@ from .indexpool_ops import (
     unpruned_indices,
     write_pool,
 )
-from .indexpool_prepare import prepare_groups, write_tails
+from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
@@ -127,30 +127,35 @@ class FlashCompressedIndexer(nn.Module):
         ):
             raise TypeError("IndexPool cache metadata has an incompatible type")
         tokens = km.num_actual_tokens
-        if tokens == 0 or km.seq_lens.numel() == 0:
+        if km.write_metadata is None and (tokens == 0 or km.seq_lens.numel() == 0):
             return output
         keys = self.token_key_norm(
             self.token_key_projection(hidden_states)[0]
         ).bfloat16()
         cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
+        write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
+        cache_keys, cache_positions = keys, positions
+        if km.pcp is not None:
+            from vllm.v1.attention.ops.pcp import pcp_causal_gather
+
+            cache_keys = pcp_causal_gather(keys, km.pcp)
+            cache_positions = pcp_causal_gather(
+                positions.movedim(-1, 0), km.pcp
+            ).movedim(0, -1)
         (
             raw,
             group_positions,
             group_owner,
             groups,
             group_live,
-            owner,
-            logical,
-            upper,
-            live,
-        ) = prepare_groups(
-            keys,
-            positions,
+        ) = prepare_pool_groups(
+            cache_keys,
+            cache_positions,
             tail,
-            tm.block_table,
-            km.query_start_loc,
-            km.seq_lens,
-            tokens,
+            write_tm.block_table,
+            write_km.query_start_loc,
+            write_km.seq_lens,
+            write_km.num_actual_tokens,
             self.ratio,
         )
         if raw.shape[0]:
@@ -167,10 +172,16 @@ class FlashCompressedIndexer(nn.Module):
             if self.use_mx_scales:
                 scales = (scales.view(torch.int32) >> 23) * 0x01010101
             write_pool(
-                cache, km.block_table, group_owner, groups, group_live, quant, scales
+                cache, write_km.block_table, group_owner, groups, group_live, quant, scales
             )
         write_tails(
-            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+            cache_keys, cache_positions, tail, write_tm.block_table,
+            write_km.query_start_loc, write_km.seq_lens,
+        )
+        if tokens == 0:
+            return output
+        owner, logical, upper, live = prepare_query_metadata(
+            km.query_start_loc, km.seq_lens, tokens, self.ratio
         )
         # With no group pruning the sorted group expansion is exactly the
         # causal range [0, position]. Keep ALL cache writes above this branch:

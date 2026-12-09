@@ -121,9 +121,16 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
 class FlashSparseImpl(CoreSinkImpl):
     def __init__(self, *args, **kwargs):
-        parallel = get_current_vllm_config().parallel_config
+        config = get_current_vllm_config()
+        parallel = config.parallel_config
+        from .pcp_runtime import enabled, require_core_contract, require_worker
+
+        pcp = enabled(config)
+        if pcp:
+            require_core_contract()
+            require_worker(torch.cuda.current_device())
         if (
-            parallel.prefill_context_parallel_size != 1
+            (parallel.prefill_context_parallel_size != 1 and not pcp)
             or parallel.decode_context_parallel_size != 1
         ):
             raise NotImplementedError("HYV4 Flash sparse attention requires PCP=DCP=1")
@@ -659,7 +666,7 @@ class FlashSparseKernelBackend(CoreSinkBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):

@@ -223,13 +223,16 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         p = self.moe.moe_parallel_config
+        from .pcp_runtime import enabled as pcp_enabled
+
+        pcp = pcp_enabled(get_current_vllm_config())
         if (
             sys.byteorder != "little"
             or params_dtype != torch.bfloat16
             or self.moe.in_dtype != torch.bfloat16
             or self.moe.ep_size != 1
             or self.moe.dp_size != 1
-            or self.moe.pcp_size != 1
+            or (self.moe.pcp_size != 1 and not pcp)
             or p.use_ep
             or p.enable_eplb
             or self.moe.is_sequence_parallel

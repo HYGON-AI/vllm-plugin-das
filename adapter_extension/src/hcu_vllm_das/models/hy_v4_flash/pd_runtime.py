@@ -109,6 +109,10 @@ def experimental_pd_enabled(config):
     transfer = config.kv_transfer_config
     if transfer is None or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1":
         return False
+    from .pcp_runtime import enabled as pcp_enabled
+
+    if pcp_enabled(config):
+        return True
     if parallel_pd_enabled(config):
         return True
     if (

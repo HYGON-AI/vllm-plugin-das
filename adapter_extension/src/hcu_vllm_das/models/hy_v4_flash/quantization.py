@@ -187,6 +187,12 @@ def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
     """Admission only: ordinary TP; not an assertion of distributed acceptance."""
     from .deepep1536_runtime import requested, validate_config
     from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+    from .pcp_runtime import enabled as pcp_enabled
+
+    if pcp_enabled(vllm_config):
+        if enable_eplb:
+            raise ValueError("Flash PCP does not support EPLB")
+        return
 
     if ht_requested(vllm_config.model_config):
         if enable_eplb:
@@ -269,6 +275,10 @@ def validate_w4a8_execution(vllm_config):
     lane uses the native decoder Graph manager and the normal encoder path.
     """
     validate_flash_quant_parallelism(vllm_config)
+    from .pcp_runtime import enabled as pcp_enabled
+
+    if pcp_enabled(vllm_config):
+        return True
     if vllm_config.model_config.enforce_eager:
         return False
     from vllm.compilation.breakable_cudagraph import (

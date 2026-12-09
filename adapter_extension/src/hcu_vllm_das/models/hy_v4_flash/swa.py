@@ -76,7 +76,7 @@ class FlashSparseBackend(FlashSparseKernelBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):

@@ -199,6 +199,14 @@ def _write_tails(
 
 
 def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio):
+    return (
+        *prepare_pool_groups(keys, positions, tail, table, starts, lengths, tokens, ratio),
+        *prepare_query_metadata(starts, lengths, tokens, ratio),
+    )
+
+
+def prepare_pool_groups(keys, positions, tail, table, starts, lengths, tokens, ratio):
+    """Build complete cache groups using global causal rows and prior tails."""
     batch, device = lengths.numel(), keys.device
     slots = (tokens + batch * (ratio - 1)) // ratio
     prefix = torch.empty(batch, dtype=torch.int32, device=device)
@@ -207,10 +215,6 @@ def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio)
     requests = torch.empty(slots, dtype=torch.int32, device=device)
     groups = torch.empty(slots, dtype=torch.int64, device=device)
     group_live = torch.empty(slots, dtype=torch.bool, device=device)
-    owner = torch.empty(tokens, dtype=torch.int64, device=device)
-    logical = torch.empty(tokens, dtype=torch.int64, device=device)
-    upper = torch.empty(tokens, dtype=torch.int32, device=device)
-    token_live = torch.empty(tokens, dtype=torch.bool, device=device)
     if batch:
         _group_prefix[(1,)](
             starts, lengths, prefix, batch, ratio, triton.next_power_of_2(batch)
@@ -243,6 +247,17 @@ def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio)
             tail.stride(1),
             table.stride(0),
         )
+    group_positions = coordinates if positions.ndim == 2 else coordinates[0]
+    return raw, group_positions, requests, groups, group_live
+
+
+def prepare_query_metadata(starts, lengths, tokens, ratio):
+    """Build query metadata independently of global cache writes."""
+    batch, device = lengths.numel(), lengths.device
+    owner = torch.empty(tokens, dtype=torch.int64, device=device)
+    logical = torch.empty(tokens, dtype=torch.int64, device=device)
+    upper = torch.empty(tokens, dtype=torch.int32, device=device)
+    token_live = torch.empty(tokens, dtype=torch.bool, device=device)
     if tokens:
         _query_metadata[(triton.cdiv(tokens, 256),)](
             starts,
@@ -256,18 +271,7 @@ def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio)
             ratio,
             256,
         )
-    group_positions = coordinates if positions.ndim == 2 else coordinates[0]
-    return (
-        raw,
-        group_positions,
-        requests,
-        groups,
-        group_live,
-        owner,
-        logical,
-        upper,
-        token_live,
-    )
+    return owner, logical, upper, token_live
 
 
 def write_tails(keys, positions, tail, table, starts, lengths):
