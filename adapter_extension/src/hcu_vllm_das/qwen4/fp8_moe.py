@@ -29,6 +29,32 @@ from hcu_vllm_das.moe import aiter_fp8 as common
 
 logger = init_logger(__name__)
 
+_EXPERT_WEIGHT_NAMES = (
+    "w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"
+)
+
+
+def _offloads_expert_weights(offload):
+    backend = offload.offload_backend
+    if backend == "auto":
+        backend = "prefetch" if offload.prefetch.offload_group_size else "uva"
+    if backend == "prefetch":
+        if not offload.prefetch.offload_group_size:
+            return False
+        selectors = offload.prefetch.offload_params
+    elif backend == "uva":
+        if not offload.uva.cpu_offload_gb:
+            return False
+        selectors = offload.uva.cpu_offload_params
+    else:
+        return False
+    # Core make_layers offloads decoder modules using these relative names.
+    return not selectors or any(
+        f".{selector}." in f".mlp.experts.{name}."
+        for selector in selectors
+        for name in _EXPERT_WEIGHT_NAMES
+    )
+
 
 def _is_hcu_gfx938():
     from vllm.platforms import current_platform
@@ -110,10 +136,7 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe):
         _validate(moe)
         config = get_current_vllm_config_or_none()
-        if config is not None and (
-            config.offload_config.uva.cpu_offload_gb
-            or config.offload_config.prefetch.offload_group_size
-        ):
+        if config is not None and _offloads_expert_weights(config.offload_config):
             raise ValueError("Qwen4 HCU FP8 AITER requires resident expert weights")
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
@@ -133,7 +156,7 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             or getattr(layer, "swiglu_beta", None) not in (None, 0.0)
         ):
             raise ValueError("Qwen4 HCU FP8 AITER does not support custom SwiGLU or input routing weights")
-        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+        names = _EXPERT_WEIGHT_NAMES
         tensors = tuple(getattr(layer, name) for name in names)
         if self.prepared is not None and self.prepared.is_current(tensors):
             return
