@@ -17,6 +17,7 @@ from .dsa_prefill_pages import (
 )
 
 _UNKNOWN_REPLAY = object()
+_MIN_COMM_OVERLAP_TOKENS = 16_384
 
 
 def _matches(config):
@@ -149,6 +150,22 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
 
 
 class LayerSplitPrefillRunnerMixin:
+    def _configure_prefill_comm_overlap(self, pages, scheduled_tokens):
+        # All PCP ranks make the same decision from the global batch size.
+        if scheduled_tokens < _MIN_COMM_OVERLAP_TOKENS or self.device.type != 'cuda':
+            return
+        options = self.vllm_config.additional_config or {}
+        gather = options.get('hcu_dsv41_pcp_kv_allgather_overlap', True)
+        if type(gather) is not bool:
+            raise ValueError('hcu_dsv41_pcp_kv_allgather_overlap must be a boolean')
+        if not gather:
+            return
+        stream = getattr(self, '_hcu_prefill_comm_stream', None)
+        if stream is None:
+            stream = torch.cuda.Stream(device=self.device)
+            self._hcu_prefill_comm_stream = stream
+        pages.kv_allgather_stream = stream
+
     @property
     def pcp_manager_cls(self):
         from .dsv41.pcp_replay import WindowBalancedPCPManager, supports_balanced_replay
@@ -226,6 +243,9 @@ class LayerSplitPrefillRunnerMixin:
                     transport_only=not fresh)
                 _add_swa_pages(pages, swa_groups, scheduler_output,
                                getattr(self, 'model_state', None), self.device, requests=requests)
+                self._configure_prefill_comm_overlap(
+                    pages, scheduler_output.total_num_scheduled_tokens
+                )
         # The native replay view is rebuilt from the same physical block
         # tables and retains a subset of the original queries. Its global
         # main/index reads use the full plan; SWA uses its narrower read extent.
