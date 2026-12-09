@@ -9,6 +9,7 @@ from hcu_adapter.extensions import ExtensionSpec
 
 from .mooncake_first_token import (
     FIRST_TOKEN_KEY,
+    FORCE_USAGE_KEY,
     enabled,
     handoff_params,
     identity,
@@ -67,12 +68,18 @@ def install(completion, output_processor, get_max_tokens):
 
     @wraps(original_create)
     async def create_completion(self, request, *args, **kwargs):
-        if request.kv_transfer_params and FIRST_TOKEN_KEY in request.kv_transfer_params:
+        params = request.kv_transfer_params or {}
+        if FIRST_TOKEN_KEY in params:
             try:
                 validate_request(request, self.engine_client.vllm_config)
             except ValueError as exc:
                 return self.create_error_response(str(exc))
-        return await original_create(self, request, *args, **kwargs)
+        response = await original_create(self, request, *args, **kwargs)
+        if FIRST_TOKEN_KEY in params and params.get("do_remote_decode") and self.enable_force_include_usage:
+            handoff = handoff_params(getattr(response, "kv_transfer_params", None))
+            if handoff is not None:
+                handoff[FORCE_USAGE_KEY] = True
+        return response
 
     @wraps(original_stream)
     async def completion_stream_generator(self, request, engine_inputs, result_generator, *args, **kwargs):
@@ -93,6 +100,8 @@ def install(completion, output_processor, get_max_tokens):
                 # iterator submits work only once iterated, so close it here.
                 await result_generator.aclose()
                 marker = dict(identity(handoff), output_budget=max_tokens)
+                if self.enable_force_include_usage:
+                    marker[FORCE_USAGE_KEY] = True
                 yield "data: " + json.dumps({FIRST_TOKEN_KEY: marker}) + "\n\n"
                 yield "data: [DONE]\n\n"
                 return

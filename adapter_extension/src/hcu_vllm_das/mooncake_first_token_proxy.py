@@ -11,7 +11,7 @@ import logging
 import os
 
 from .mooncake_first_token import (
-    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, enabled, handoff_params, identity, seed_token,
+    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, enabled, handoff_params, identity, seed_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         if data.get("return_token_ids"):
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
+        force_usage = handoff.get(FORCE_USAGE_KEY) is True
+        if force_usage:
+            # Match vLLM's forced final and continuous usage policy.
+            options = dict(options, include_usage=True, continuous_usage_stats=True)
         usage = result["usage"] if options.get("include_usage") else None
         continuous_usage = usage if options.get("continuous_usage_stats") else None
         chunk = dict(response_identity, object="text_completion", choices=[first_choice])
@@ -237,6 +241,8 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         body.update(prompt=prompt, add_special_tokens=False)
         body.pop("truncate_prompt_tokens", None)
         body.pop("truncation_side", None)
+        if force_usage:
+            body["stream_options"] = options
         body["kv_transfer_params"] = _consumer_params(
             prefill, dp_rank, request_id, handoff
         )
@@ -261,8 +267,11 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                     return
                 if not decoder_acknowledged:
                     ack = chunk.pop(FIRST_TOKEN_KEY, None)
+                    decode_forces_usage = isinstance(ack, dict) and ack.pop(FORCE_USAGE_KEY, None) is True
                     if not chunk.get("choices"):
                         if ack == dict(identity(handoff), output_budget=1):
+                            if decode_forces_usage:
+                                usage = continuous_usage = result["usage"]
                             final_choice = {"index": 0, "text": "", "logprobs": None,
                                             "finish_reason": "length"}
                             final_chunk = dict(response_identity, object="text_completion",

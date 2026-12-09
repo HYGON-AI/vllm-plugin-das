@@ -5,6 +5,7 @@ import os
 
 FIRST_TOKEN_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
+FORCE_USAGE_KEY = "force_include_usage"
 FLAG = "VLLM_HCU_MOONCAKE_FIRST_TOKEN"
 
 

@@ -192,6 +192,34 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("endpoint, stream", [(ENDPOINT, False), ("/v1/chat/completions", True)])
+def test_legacy_router_preserves_decode_http_error(endpoint, stream):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    error = {"error": {"message": "Model not found", "code": 404}}
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(
+                lambda _: httpx.Response(404, json=error))) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            app.state.ready = asyncio.Event()
+            app.state.ready.set()
+            app.state.prefill_tasks = set()
+            app.state.prefill_iterator = cycle([(prefill, 0)])
+            app.state.decode_iterator = cycle([0])
+            app.state.decode_clients = [decode]
+            response = await router.post(endpoint, json={**REQUEST, "stream": stream})
+            assert response.status_code == 404
+            assert response.headers["content-type"] == "application/json"
+            assert response.json() == error
+            await asyncio.gather(*app.state.prefill_tasks)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("phase", ["discovery", "request"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, caplog, phase, fail):
@@ -328,8 +356,36 @@ def test_prefill_probe_records_forwarded_request_id(monkeypatch, capsys, status,
     assert trace["request_id"] == "router-id" and trace["transfer_id"] == "xfer-router-id"
 
 
-def test_single_token_releases_prefill_without_running_decode():
+@pytest.mark.parametrize("force_usage, include_usage", [(False, True), (True, True), (False, False)])
+def test_single_token_releases_prefill_without_running_decode(monkeypatch, force_usage, include_usage):
     releases = []
+    data = {**REQUEST, "max_tokens": 1}
+    if force_usage or not include_usage:
+        data.pop("stream_options")
+
+    class Completion:
+        engine_client = NS(vllm_config=None)
+        enable_force_include_usage = force_usage
+
+        async def create_completion(self, request):
+            return NS(**prefill_reply().json())
+
+        async def completion_stream_generator(self, *args):
+            pytest.fail("P must provide a nonstreaming response")
+            yield
+
+    class OutputProcessor:
+        def add_request(self, request):
+            pytest.fail("Unexpected output request")
+
+    monkeypatch.setattr(frontend, "validate_request", lambda *_: None)
+    frontend.install(Completion, OutputProcessor, lambda *args: 1)
+
+    async def send_p(request):
+        body = json.loads(request.content)
+        assert "stream_options" not in body
+        response = await Completion().create_completion(NS(**body))
+        return httpx.Response(200, json=vars(response))
 
     def send_d(request):
         body = json.loads(request.content)
@@ -341,15 +397,20 @@ def test_single_token_releases_prefill_without_running_decode():
 
     async def run():
         async with (
-            httpx.AsyncClient(base_url="http://p",
-                              transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
             httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
         ):
             prefill, decode = install_router_clients(p, d)
             result = [item async for item in proxy.stream_first_token(
-                prefill, 0, decode, ENDPOINT, {**REQUEST, "max_tokens": 1}, "req")]
-            assert frame(result[0])["choices"][0]["token_ids"] == [17]
-            assert frame(result[1])["usage"]["completion_tokens"] == 1
+                prefill, 0, decode, ENDPOINT, data, "req")]
+            first = frame(result[0])
+            assert first["choices"][0]["token_ids"] == [17]
+            assert first[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            assert ("usage" in first) == force_usage
+            if include_usage:
+                assert frame(result[1])["usage"]["completion_tokens"] == 1
+            else:
+                assert len(result) == 2
             assert result[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
             assert releases == ["xfer-req"]
@@ -357,15 +418,20 @@ def test_single_token_releases_prefill_without_running_decode():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("prompt_len", "override_max_tokens"), [(127, None), (2, 1)])
-def test_decoder_budget_of_one_finishes_on_prefill_token(prompt_len, override_max_tokens):
+@pytest.mark.parametrize(("prompt_len", "override_max_tokens", "force_usage"), [
+    (127, None, False), (2, 1, False), (2, 1, True),
+])
+def test_decoder_budget_of_one_finishes_on_prefill_token(prompt_len, override_max_tokens, force_usage):
     prompt = [13] * prompt_len
     requested = {**REQUEST, "prompt": prompt}
+    if force_usage:
+        requested.pop("stream_options")
     releases = []
 
     class Completion:
         model_config = NS(max_model_len=128)
         default_sampling_params = {}
+        enable_force_include_usage = force_usage
 
         def _extract_prompt_len(self, engine_input):
             return len(engine_input)
@@ -418,6 +484,7 @@ def test_decoder_budget_of_one_finishes_on_prefill_token(prompt_len, override_ma
             assert frame(chunks[0])["choices"][0]["token_ids"] == [17]
             assert frame(chunks[1])["choices"] == [{"index": 0, "text": "", "logprobs": None,
                                                     "finish_reason": "length"}]
+            assert ("usage" in frame(chunks[1])) == force_usage
             assert frame(chunks[2])["usage"] == {"prompt_tokens": prompt_len, "completion_tokens": 1,
                                                  "total_tokens": prompt_len + 1}
             assert chunks[3:] == ["data: [DONE]\n\n"]

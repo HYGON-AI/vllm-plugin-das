@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
@@ -332,7 +332,19 @@ async def send_request_to_service(
         raise
 
 
-async def stream_service_response(
+class DecodeStreamingResponse(StreamingResponse):
+    def __init__(self, upstream, headers):
+        self.upstream = upstream
+        super().__init__(upstream.aiter_bytes(), status_code=upstream.status_code, headers=headers)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.upstream.aclose()
+
+
+async def get_decode_response(
     prefill_client_info: dict,
     prefill_dp_rank: int,
     decode_client_info: dict,
@@ -340,7 +352,7 @@ async def stream_service_response(
     req_data: dict,
     request_id: str,
 ):
-    """Asynchronously stream response from a service using a client from the pool."""
+    """Read D's status before FastAPI sends the downstream response headers."""
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
         "X-Request-Id": request_id,
@@ -354,12 +366,19 @@ async def stream_service_response(
         "transfer_id": f"xfer-{request_id}",
     }
 
-    async with decode_client_info["client"].stream(
-        "POST", endpoint, json=req_data, headers=headers
-    ) as response:
-        response.raise_for_status()
-        async for chunk in response.aiter_bytes():
-            yield chunk
+    client = decode_client_info["client"]
+    request = client.build_request("POST", endpoint, json=req_data, headers=headers)
+    response = await client.send(request, stream=True)
+    response_headers = {name: response.headers[name] for name in (
+        "content-type", "retry-after", "www-authenticate",
+    ) if name in response.headers}
+    if req_data.get("stream") and response.is_success:
+        return DecodeStreamingResponse(response, response_headers)
+
+    try:
+        return Response(await response.aread(), status_code=response.status_code, headers=response_headers)
+    finally:
+        await response.aclose()
 
 
 async def _handle_completions(api: str, request: Request):
@@ -400,22 +419,9 @@ async def _handle_completions(api: str, request: Request):
             name=f"Mooncake prefill request {request_id}",
         )
 
-        # Stream response from decode service
-        async def generate_stream():
-            async for chunk in stream_service_response(
-                prefill,
-                dp_rank,
-                decode,
-                api,
-                req_data,
-                request_id=request_id,
-            ):
-                yield chunk
-
-        media_type = (
-            "text/event-stream" if req_data.get("stream") else "application/json"
+        return await get_decode_response(
+            prefill, dp_rank, decode, api, req_data, request_id,
         )
-        return StreamingResponse(generate_stream(), media_type=media_type)
 
     except Exception as e:
         import sys
