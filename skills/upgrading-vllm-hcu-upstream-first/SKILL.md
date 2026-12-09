@@ -771,3 +771,10 @@ raw canonical weights until post-load packing, include the provider policy in
 compile factors, and keep metadata/shuffle checks separate from GPU numerics,
 changing-input Graph and full GLM/MTP/HumanEval qualification. See
 ../../docs/validation/glm53-channel-fp8-candidate.md.
+
+For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](references/mimo-v2-flash-int8-v033.md). Preserve MOE_C mapping admission and native/fallback validation boundaries.
+
+## MiMo current FLASH_ATTN / E5M2 recipe
+
+Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
+The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.
