@@ -16,8 +16,14 @@ restore gathered key/position rows to causal order. PCP admission requires both
 `HCU_HY4_FLASH_EXPERIMENTAL_PCP=1` and `additional_config.hy4_flash_pcp=true`.
 It permits TP4*PCP2, TP2*PCP4 or TP1*PCP8 with DP/PP/DCP=1, text W4A8,
 APC, AITER and native norms. It rejects HiSparse, EP and P-side DFly.
-The native Mooncake producer is permitted with the separate experimental PD
-opt-in. The HCU platform selects PIECEWISE Graph for PCP; D-side Graph and
+The PCP-aware Mooncake producer is permitted with the separate experimental PD
+opt-in and explicit `kv_connector_module_path=hcu_vllm_das.hy4_pcp_mooncake`.
+Core033's unwrapped connector has no PCP coordinate and is rejected before
+weight loading. The wrapper reuses native transport: one PCP rank per TP
+coordinate registers a sender, only TP0/PCP0 starts the bootstrap, and Core's
+world-size completion aggregator retains KV until all real senders ACK.
+It relies on the backport's complete replicated KV, not sharded PCP caches.
+The HCU platform selects PIECEWISE Graph for PCP; D-side Graph and
 DFly are configured independently. Admission is not model qualification.
 
 Current validation:

@@ -96,10 +96,10 @@ class PCPPolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "separate D server"):
                 policy.enabled(config)
 
-    def test_pd_owns_only_the_native_producer(self):
+    def test_pd_requires_the_pcp_aware_producer(self):
         config = configuration()
         config.kv_transfer_config = NS(kv_connector="MooncakeConnector",
-                                       kv_connector_module_path=None, kv_role="kv_producer")
+            kv_connector_module_path="hcu_vllm_das.hy4_pcp_mooncake", kv_role="kv_producer")
         with patch.dict("os.environ", {"HCU_HY4_FLASH_EXPERIMENTAL_PCP": "1"}, clear=True):
             with self.assertRaises(ValueError):
                 policy.enabled(config)
@@ -108,6 +108,11 @@ class PCPPolicy(unittest.TestCase):
                 config.kv_transfer_config.kv_role = "kv_consumer"
                 with self.assertRaises(ValueError):
                     policy.enabled(config)
+                config.kv_transfer_config.kv_role = "kv_producer"
+                for module in (None, "foreign.MooncakeConnector"):
+                    config.kv_transfer_config.kv_connector_module_path = module
+                    with self.assertRaisesRegex(ValueError, "PCP-aware Mooncake"):
+                        policy.enabled(config)
 
     def test_rocm_piecewise_graph_is_retained_but_eager_is_rejected(self):
         config = configuration()

@@ -78,9 +78,9 @@ def enabled(config):
     if transfer is not None and not (
             os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") == "1"
             and transfer.kv_connector == "MooncakeConnector"
-            and transfer.kv_connector_module_path is None
+            and transfer.kv_connector_module_path == "hcu_vllm_das.hy4_pcp_mooncake"
             and transfer.kv_role == "kv_producer"):
-        raise ValueError("Flash PCP PD trial requires the native Mooncake producer opt-in")
+        raise ValueError("Flash PCP PD trial requires the PCP-aware Mooncake producer opt-in")
     return True
 
 
