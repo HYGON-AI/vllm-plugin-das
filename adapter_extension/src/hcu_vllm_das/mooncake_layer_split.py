@@ -41,6 +41,7 @@ from .layer_split_config import layer_split_enabled
 from .mooncake_first_token import (
     FIRST_TOKEN_KEY,
     FIRST_TOKEN_VERSION,
+    ROUTER_RELEASE_BEFORE_ALLOC,
     enabled as first_token_enabled,
     handoff_params,
     seed_token,
@@ -769,6 +770,14 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
+        handoff = self._first_token_handoff(request)
+        if (handoff and self.is_kv_consumer and params.get('do_remote_prefill')
+                and not handoff.get('release_only') and params.get('transfer_id')):
+            # Core clears do_remote_prefill on allocation. Until then the Router
+            # still owns cleanup for a seeded stream, even if its SSE error is lost.
+            extra = request.sampling_params.extra_args or {}
+            if extra.get(ROUTER_RELEASE_BEFORE_ALLOC) == params['transfer_id']:
+                params['do_remote_prefill'] = False
         if (self._has_compressor_state and params
                 and params.get('_p_side_truncated')
                 and params.get('do_remote_decode') and params.get('transfer_id')
@@ -785,7 +794,6 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             result = delay_free_blocks, None
         else:
             result = super().request_finished(request, block_ids)
-        handoff = self._first_token_handoff(request)
         if (params and params.get('do_remote_decode')
                 and (self._draft_context or handoff is not None) and self.is_kv_producer):
             if self._draft_context and (params.get('_p_side_truncated') or handoff is not None):

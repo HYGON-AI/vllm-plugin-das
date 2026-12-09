@@ -1040,7 +1040,18 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             NS(get_unhashed_block_ids_all_groups=lambda: ([4], [5], [6])), 7)
         senders = {'x': 'p-request'}
         if with_releases:
+            # A rejected, Router-owned seeded stream and its compensating
+            # notification refer to the same live producer blocks on all peers.
+            seeded = request('d-seeded', 'x-abort')
+            seeded.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, token_id=17, prompt_tokens=8)
+            seeded.sampling_params.extra_args = {m.ROUTER_RELEASE_BEFORE_ALLOC: 'x-abort'}
+            seeded.abort_immediately = True
+            seeded.status = RequestStatus.FINISHED_ABORTED
+            scheduler.on_new_request(seeded)
+            assert scheduler.request_finished(seeded, ()) == (False, None)
+            assert 'd-seeded' not in scheduler._reqs_need_recv
             abort = request('d-abort', 'x-abort')
+            abort.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, release_only=True)
             abort.status = RequestStatus.FINISHED_ABORTED
             assert scheduler.request_finished(abort, ()) == (False, None)
             scheduler.update_state_after_alloc(request('d-prefix', 'x-prefix'), None, 0)
@@ -1319,3 +1330,16 @@ def test_first_token_release_only_aborts_before_allocating(monkeypatch, first_to
     assert req.abort_immediately
     assert scheduler.request_finished(req, ()) == (False, None)
     assert scheduler._reqs_need_recv['r-release'] == (req, [])
+
+
+@pytest.mark.parametrize('owner', [None, 'another-transfer', 'r'])
+def test_preallocation_abort_only_defers_to_matching_router(owner):
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(request_id='r-abort', abort_immediately=True,
+             kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'token_id': 17, 'prompt_tokens': 2}},
+             sampling_params=NS(extra_args={m.ROUTER_RELEASE_BEFORE_ALLOC: owner} if owner else {}),
+             status=m.core.RequestStatus.FINISHED_ABORTED)
+    scheduler.on_new_request(req)
+    assert scheduler.request_finished(req, ()) == (False, None)
+    assert scheduler._reqs_need_recv == ({} if owner == 'r' else {'r-abort': (req, [])})

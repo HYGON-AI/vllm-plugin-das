@@ -7,6 +7,7 @@ FIRST_TOKEN_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
 FORCE_USAGE_KEY = "force_include_usage"
 KV_CLEANUP_HEADER = "x-hcu-kv-rejection-cleanup"
+ROUTER_RELEASE_BEFORE_ALLOC = "hcu_router_release_before_alloc"
 FLAG = "VLLM_HCU_MOONCAKE_FIRST_TOKEN"
 
 

@@ -13,7 +13,7 @@ import os
 import httpx
 
 from .mooncake_first_token import (
-    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER,
+    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER, ROUTER_RELEASE_BEFORE_ALLOC,
     enabled, handoff_params, identity, seed_token,
 )
 
@@ -146,19 +146,26 @@ async def _release(prefill, dp_rank, decode, request_id):
             },
         ),
     }
+    transfer_id = body["kv_transfer_params"]["transfer_id"]
+    headers = _headers(f"{request_id}-release")
+    headers[KV_CLEANUP_HEADER] = transfer_id
     for attempt in range(3):
         try:
             response = await decode["client"].post(
-                "/v1/completions", json=body, headers=_headers(f"{request_id}-release"), timeout=10
+                "/v1/completions", json=body, headers=headers, timeout=10
             )
             break
         except BEFORE_DELIVERY_ERRORS:
             if attempt == 2:
                 raise
             await asyncio.sleep(0.25 * (2 ** attempt))
-    # The intentionally aborted request can return an API error; its connector
-    # notification still runs. Consume/close the HTTP response in either case.
-    await response.aclose()
+    try:
+        # An error before submission is a failed release. A matching receipt
+        # means the native handler already submitted the abort to the connector.
+        if not (response.is_error and response.headers.get(KV_CLEANUP_HEADER) == transfer_id):
+            response.raise_for_status()
+    finally:
+        await response.aclose()
 
 
 def schedule_kv_release(
@@ -276,6 +283,9 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             prefill, dp_rank, request_id, handoff
         )
         transfer_id = body["kv_transfer_params"]["transfer_id"]
+        # Only the actual streaming decode gets this sampling argument. vLLM's
+        # separate native rejection notification copies just kv_transfer_params.
+        body["vllm_xargs"] = {ROUTER_RELEASE_BEFORE_ALLOC: transfer_id}
         headers = _headers(request_id)
         headers[KV_CLEANUP_HEADER] = transfer_id
         async with decode["client"].stream("POST", endpoint, json=body, headers=headers) as response:

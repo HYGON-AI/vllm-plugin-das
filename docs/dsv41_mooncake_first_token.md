@@ -44,6 +44,14 @@ or the Router could not open a connection to D, the legacy path waits for
 a successful P response and sends a release for the same transfer ID.
 This also applies with first-token streaming disabled.
 
+For a seeded decode stream, the Router takes responsibility for releasing P's
+blocks if D finishes the request before allocating its KV pages. This includes
+an EngineCore pause after HTTP 200 and a disconnect before the first decoder
+acknowledgement. The release uses a pre-aborted engine request, which a paused
+D can accept. A native HTTP rejection uses its own cleanup notification and
+the response header described above. If the Router process exits before it
+submits its release, the producer connector's normal block timeout applies.
+
 The first SSE event carries `hcu_first_token` with its version, token ID and
 prompt length. The load generator can record TTFT on that event even if the
 token's text is empty. Record the time between the first and second generated

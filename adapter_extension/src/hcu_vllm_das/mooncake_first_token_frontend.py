@@ -86,6 +86,22 @@ def install(completion, output_processor, get_max_tokens, completion_request):
                 validate_request(request, self.engine_client.vllm_config)
             except ValueError as exc:
                 return self.create_error_response(str(exc))
+            if params[FIRST_TOKEN_KEY].get("release_only") is True:
+                # Submit an already-aborted request. Sending an ordinary generation
+                # through a paused engine could itself trigger a second rejection.
+                from vllm.entrypoints.openai.completion.protocol import CompletionResponse
+
+                if error := await self._check_model(request):
+                    return error
+                raw_request = args[0] if args else kwargs.get("raw_request")
+                await self.engine_client.notify_kv_transfer_request_rejected(
+                    request.request_id, params,
+                    data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                )
+                return CompletionResponse(
+                    model=request.model or self.models.model_name(None), choices=[],
+                    usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                )
         response = await original_create(self, request, *args, **kwargs)
         if FIRST_TOKEN_KEY in params and params.get("do_remote_decode") and self.enable_force_include_usage:
             handoff = handoff_params(getattr(response, "kv_transfer_params", None))

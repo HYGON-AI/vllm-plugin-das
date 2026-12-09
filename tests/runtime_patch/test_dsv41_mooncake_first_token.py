@@ -91,6 +91,7 @@ def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
 
     def send_p(request):
         body = json.loads(request.content)
+        assert "vllm_xargs" not in body
         assert body["max_tokens"] == REQUEST["max_tokens"] and not body["stream"]
         assert body["return_token_ids"]
         assert body["kv_transfer_params"]["do_remote_decode"]
@@ -99,6 +100,7 @@ def test_router_yields_prefill_token_before_opening_decode_stream(monkeypatch):
 
     def send_d(request):
         body = json.loads(request.content)
+        assert body["vllm_xargs"] == {protocol.ROUTER_RELEASE_BEFORE_ALLOC: body["kv_transfer_params"]["transfer_id"]}
         assert body["prompt"] == [13, 14]
         assert body["max_tokens"] == 2 and not body["add_special_tokens"]
         assert protocol.identity(body["kv_transfer_params"][protocol.FIRST_TOKEN_KEY]) == HANDOFF
@@ -1130,6 +1132,142 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
             assert chunks[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
             assert releases == ([] if acknowledged or ending == "native_cleanup" else ["xfer-req"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["pause_error", "lost_frame", "cancelled"])
+def test_paused_decode_stream_releases_once_while_engine_stays_paused(ending):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.request import Request as EngineRequest, RequestStatus
+    from hcu_vllm_das.mooncake_layer_split import OwnerScheduler
+
+    connector = object.__new__(OwnerScheduler)
+    connector.is_kv_producer, connector.is_kv_consumer = False, True
+    connector._has_compressor_state = False
+    connector._reqs_need_recv = {}
+    notified, errors, release_posts = [], [], []
+    rejected = asyncio.Event()
+
+    def finish_aborted(request):
+        assert request.abort_immediately
+        connector.on_new_request(request)
+        request.status = RequestStatus.FINISHED_ABORTED
+        connector.request_finished(request, ())
+        if request.request_id in connector._reqs_need_recv:
+            finished, blocks = connector._reqs_need_recv.pop(request.request_id)
+            assert not blocks
+            notified.append(finished.kv_transfer_params["transfer_id"])
+
+    proc = NS(reject_new_requests=True, scheduler=NS(has_request=lambda _: False),
+              add_request=finish_aborted,
+              _send_finish_outputs_to_client=lambda ids, client, reason, error: errors.append(error))
+
+    async def submit_release(core_request):
+        request = EngineRequest.from_engine_core_request(core_request, block_hasher=None)
+        assert request.abort_immediately
+        assert not EngineCoreProc._reject_add_while_paused(proc, request)
+        finish_aborted(request)
+
+    class Client:
+        notify_kv_transfer_request_rejected = AsyncLLM.notify_kv_transfer_request_rejected
+        engine_core = NS(add_request_async=submit_release)
+        vllm_config = NS(use_v2_model_runner=True, kv_transfer_config=NS(
+            kv_connector="HcuLayerSplitMooncakeConnector", kv_role="kv_consumer",
+        ))
+
+    class Serving(OpenAIServingCompletion):
+        async def create_completion(self, *args):
+            pytest.fail("A release must not submit another generation")
+
+    class RequestModel(CompletionRequest):
+        pass
+
+    class OutputProcessor:
+        def add_request(self, *args):
+            pytest.fail("A release must bypass sampling")
+
+    frontend.install(Serving, OutputProcessor, None, RequestModel)
+    serving = object.__new__(Serving)
+    serving.engine_client = Client()
+    serving.request_logger = None
+    serving.models = NS(model_name=lambda _: "dsv41")
+
+    class PausedStream(httpx.AsyncByteStream):
+        def __init__(self, request):
+            self.request = request
+
+        async def __aiter__(self):
+            request = EngineRequest("seeded", self.request.prompt, self.request.to_sampling_params(2), None)
+            assert EngineCoreProc._reject_add_while_paused(proc, request)
+            assert len(errors) == 1 and errors[0].code == "engine_paused"
+            assert not notified
+            rejected.set()
+            if ending == "cancelled":
+                await asyncio.Event().wait()
+            if ending == "lost_frame":
+                raise httpx.ReadError("lost the pause frame")
+            error = serving._convert_generation_error_to_streaming_response(errors[0].to_exception())
+            yield f"data: {error}\n\ndata: [DONE]\n\n".encode()
+
+    async def send_d(request):
+        parsed = RequestModel.model_validate_json(request.content)
+        if parsed.stream:
+            return httpx.Response(200, stream=PausedStream(parsed))
+        release_posts.append(parsed.kv_transfer_params["transfer_id"])
+        assert parsed.vllm_xargs is None
+        response = await serving.create_completion(parsed)
+        assert response.usage.total_tokens == 0
+        return httpx.Response(200, json=response.model_dump())
+
+    async def run():
+        tasks = set()
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            stream = proxy.stream_first_token(prefill, 0, decode, ENDPOINT, REQUEST, "paused", cleanup_tasks=tasks)
+            assert frame(await anext(stream))[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            if ending == "cancelled":
+                pending = asyncio.create_task(anext(stream))
+                await rejected.wait()
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                await stream.aclose()
+            else:
+                frames = [chunk async for chunk in stream]
+                assert "error" in frame(frames[0]) and frames[1:] == ["data: [DONE]\n\n"]
+                if ending == "pause_error":
+                    assert frame(frames[0])["error"]["code"] == 503
+            await asyncio.gather(*tasks)
+            assert notified == release_posts == ["xfer-paused"]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("receipt, submitted", [("xfer-r", True), ("xfer-other", False), (None, False)])
+def test_release_http_error_requires_matching_submission_receipt(receipt, submitted):
+    calls = []
+
+    def send(request):
+        calls.append(request.headers[protocol.KV_CLEANUP_HEADER])
+        return httpx.Response(503, headers={protocol.KV_CLEANUP_HEADER: receipt} if receipt else {})
+
+    async def run():
+        async with httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send)) as client:
+            prefill, decode = install_router_clients(None, client)
+            if submitted:
+                await proxy._release(prefill, 0, decode, "r")
+            else:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await proxy._release(prefill, 0, decode, "r")
+            assert calls == ["xfer-r"]
 
     asyncio.run(run())
 
