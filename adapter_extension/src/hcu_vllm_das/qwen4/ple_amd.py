@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.models.qwen4_exp.amd.ple_layer import (
     Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding,
 )
@@ -234,6 +235,11 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                     )
                 embedding = self.ngram_embedding
                 parameter = embedding.get_parameter(parameter_name)
+                if isinstance(parameter, PerTensorScaleParameter):
+                    # Global FP8 scales use Core's replicated scalar loader.
+                    parameter.weight_loader(parameter, loaded_weight)
+                    loaded.add(f"ngram_embedding.{parameter_name}")
+                    continue
                 if getattr(parameter, "output_dim", None) != 0:
                     raise ValueError(
                         f"PLE shard parameter {parameter_name!r} must be row-sharded"
