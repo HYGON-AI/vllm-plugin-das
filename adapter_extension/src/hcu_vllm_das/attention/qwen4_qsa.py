@@ -2,6 +2,7 @@
 """HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
 
 import logging
+import os
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
@@ -215,8 +216,10 @@ def install():
             attention_query, attention_output = query[:n], output[:n]
             start = 0
             use_mmac = False
+            pad_g12 = os.getenv("VLLM_HCU_QSA_PAD_G12", "0") == "1"
             if (
-                self.kv_cache_dtype in _FP8_ARCHES
+                pad_g12
+                and self.kv_cache_dtype in _FP8_ARCHES
                 and n >= 512
                 and max_seq_len >= 2048
                 and attn_metadata.max_query_len >= 512
@@ -241,7 +244,8 @@ def install():
                         start = offset
                         use_mmac = True
             if (
-                qwen4_graph_dispatch.in_target_full_capture()
+                pad_g12
+                and qwen4_graph_dispatch.in_target_full_capture()
                 and self.kv_cache_dtype in _FP8_ARCHES
                 and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                 and query.shape[1:] == (8, 256)
