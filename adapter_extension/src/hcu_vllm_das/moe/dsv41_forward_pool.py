@@ -53,7 +53,7 @@ def _segment_allocator_library():
 
 def configure_forward_pool(context):
     cfg = context.vllm_config
-    if (cfg.model_config.quantization != "hcu_dsv41_ct_w4a8"
+    if (cfg.model_config.quantization not in ("hcu_dsv41_ct_w4a8", "hcu_dsv41_channel_fp8")
             or cfg.kernel_config.moe_backend != "deep_gemm_mega_moe"):
         return
     import torch
@@ -74,16 +74,25 @@ def configure_forward_pool(context):
     pool = new_pool()
     execute = runner.execute_model
     profile = runner.profile_run
+    workspace_reserved = False
+
+    def reserve_workspace():
+        nonlocal workspace_reserved
+        if not workspace_reserved:
+            _reserve_attention_workspace(runner)
+            workspace_reserved = True
 
     @wraps(execute)
     def execute_in_pool(*args, **kwargs):
+        # An explicit KV budget can skip profile_run.
+        reserve_workspace()
         with torch.cuda.use_mem_pool(pool):
             return execute(*args, **kwargs)
 
     @wraps(profile)
     def profile_and_release(*args, **kwargs):
         nonlocal pool
-        _reserve_attention_workspace(runner)
+        reserve_workspace()
         result = profile(*args, **kwargs)
         # Profile and inference have very different allocation sizes. Release
         # the dummy batch's segments before Core allocates the real KV cache.
