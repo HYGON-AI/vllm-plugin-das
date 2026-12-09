@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from hcu_vllm_das import hy4_pcp_mooncake as owned
+from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashVLConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import base
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as native
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -242,7 +243,10 @@ def test_real_native_constructor_starts_one_bootstrap_for_sixteen_pcp_ranks(monk
 def test_flash_eight_rank_ownership_and_ack_lease(monkeypatch, native_constructor, tp, pcp):
     cfg, cache, calls = native_constructor
     flash = flash_configuration(tp, pcp)
-    flash.model_config.hf_config = flash.model_config.hf_text_config
+    outer = HYV4FlashVLConfig(text_config=vars(flash.model_config.hf_text_config))
+    assert outer.model_type == 'hy_v4_flash_vl'
+    flash.model_config.hf_config = outer
+    flash.model_config.hf_text_config = outer.text_config
     flash.model_config.use_mla = cfg.model_config.use_mla
     flash.model_config.get_total_num_kv_heads = cfg.model_config.get_total_num_kv_heads
     flash.parallel_config.data_parallel_index = 0
@@ -310,7 +314,9 @@ def test_flash_eight_rank_ownership_and_ack_lease(monkeypatch, native_constructo
 
 def test_flash_connector_does_not_bypass_pcp_opt_in(monkeypatch):
     cfg = flash_configuration()
-    cfg.model_config.hf_config = cfg.model_config.hf_text_config
+    outer = HYV4FlashVLConfig(text_config=vars(cfg.model_config.hf_text_config))
+    cfg.model_config.hf_config = outer
+    cfg.model_config.hf_text_config = outer.text_config
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
         kv_connector_module_path='hcu_vllm_das.hy4_pcp_mooncake', kv_role='kv_producer')
     monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_PCP', raising=False)

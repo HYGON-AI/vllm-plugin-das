@@ -41,7 +41,8 @@ class _SenderListenerAsyncio:
 
 
 def _validate(config):
-    if getattr(config.model_config.hf_config, 'model_type', None) == 'hy_v4_flash':
+    if getattr(getattr(config.model_config, 'hf_text_config', None),
+               'model_type', None) == 'hy_v4_flash':
         from .models.hy_v4_flash.pcp_runtime import enabled
 
         if config.kv_transfer_config is None or not enabled(config):
