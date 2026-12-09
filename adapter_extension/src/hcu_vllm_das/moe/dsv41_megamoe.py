@@ -43,14 +43,16 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
     if (getattr(getattr(config, "cache_config", None), "swa_bounded_replay", False)
             and not supports_swa_bounded_replay):
         raise ValueError("V41 PCP MegaMoE token pool does not support SWA bounded replay")
+    from .. import static_eplb_runtime
+
     physical_experts = 384
-    if supports_static_eplb:
-        from .. import static_eplb_runtime
-        options = static_eplb_runtime.read_options(config)
-        if options is not None:
-            static_eplb_runtime.validate_config(config)
-            if not options.recording:
-                physical_experts += options.num_redundant_experts
+    options = static_eplb_runtime.read_options(config)
+    if options is not None:
+        if not supports_static_eplb:
+            raise ValueError("This V41 MegaMoE path does not support static EPLB")
+        static_eplb_runtime.validate_config(config)
+        if not options.recording:
+            physical_experts += options.num_redundant_experts
     if (p.enable_eplb or moe.num_logical_experts != 384
             or moe.num_experts != physical_experts):
         raise ValueError("V41 PCP expert counts require an admitted static EPLB layout, "
@@ -373,6 +375,7 @@ class DSV41MegaMoEMethodMixin:
 
 class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoEMethod):
     supports_swa_bounded_replay = True
+    supports_static_eplb = True
     supports_dspark = True
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
@@ -401,12 +404,15 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
         s1, s2 = layer.w13_weight_scale, layer.w2_weight_scale
         if w1.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
             raise ValueError("MegaMoE requires E4M3FN checkpoint weights")
+        ep = get_ep_group()
+        num_local = self.moe.num_local_experts
+        if (ep.world_size != self.moe.ep_size
+                or num_local * ep.world_size != self.moe.num_experts
+                or any(tensor.shape[0] != num_local for tensor in (w1, w2, s1, s2))):
+            raise ValueError("MegaMoE EP group or local FP8 weights/scales differ from expert placement")
         l1, l2 = mega.transform_weights_for_mega_moe(
             (w1, s1.reshape(w1.shape[:2]).float().contiguous()),
             (w2, s2.reshape(w2.shape[:2]).float().contiguous()))
-        ep = get_ep_group()
-        if ep.world_size != self.moe.ep_size:
-            raise ValueError("MegaMoE EP group differs from expert placement")
         # Keep exactly one copy of expert weights. The native loader's shapes
         # and Parameter objects remain visible for model memory accounting.
         pairs = ((w1, l1[0]), (w2, l2[0]), (s1, l1[1]), (s2, l2[1]))
@@ -434,3 +440,4 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
 
 class HcuDSV41PCP4MegaMoEMethod(HcuDSV41MegaMoEMethod):
     pcp_size = 4
+    supports_static_eplb = False

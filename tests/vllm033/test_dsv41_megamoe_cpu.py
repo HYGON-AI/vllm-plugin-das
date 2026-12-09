@@ -187,6 +187,8 @@ def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
     )
     method = module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
     assert method.experts_cls is module.PCPMegaExperts
+    assert method.supports_eplb
+    assert not module.HcuDSV41PCP4MegaMoEMethod.supports_static_eplb
     config.speculative_config.draft_model_config.enforce_eager = False
     with pytest.raises(ValueError, match="speculative decoding"):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")

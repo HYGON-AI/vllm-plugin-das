@@ -24,6 +24,35 @@ def test_existing_static_eplb_contracts(name, case):
     case()
 
 
+def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch, tmp_path):
+    import vllm.forward_context
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    monkeypatch.setattr(vllm.forward_context, 'get_forward_context',
+                        lambda: NS(attn_metadata=object()))
+    start, finish = tmp_path / 'start', tmp_path / 'flush'
+    start.touch()
+    counter = torch.zeros((), dtype=torch.int32)
+    session = RecordSession(
+        model=None, cfg=None, options=NS(record_start_file=str(start),
+                                        record_flush_file=str(finish)),
+        load=None, unpadded=[counter], num_logical=384, num_groups=1, model_key='model',
+    )
+    calls = []
+    monkeypatch.setattr(session, 'flush', lambda: calls.append(session.steps))
+    assert session.prepare(64) and int(counter) == 64
+    session.step()
+    assert session.steps == 1 and not calls
+
+    start.unlink()
+    finish.touch()
+    # Zero local rows must still participate in the final EP reduction.
+    assert session.prepare(0) and int(counter) == 0
+    session.step()
+    assert calls == [1]
+    assert not session.prepare(64) and int(counter) == 0
+
+
 def static_config(cfg, *, recording=False):
     cfg.additional_config = {'hcu_static_eplb': {
         'num_redundant_experts': 32,
@@ -215,20 +244,34 @@ def test_composed_scope_rejects_unported_features(chain, monkeypatch, field, val
 
 
 @pytest.mark.parametrize('recording,physical', [(False, 416), (True, 384)])
-def test_deepgemm_accepts_static_physical_capacity(chain, monkeypatch, recording, physical):
+@pytest.mark.parametrize('backend,method_cls', [
+    ('deep_gemm', HcuDSV41DeepGemmMethod),
+    ('deep_gemm_mega_moe', mega.HcuDSV41MegaMoEMethod),
+])
+def test_fp8_accepts_static_physical_capacity(chain, monkeypatch, recording, physical, backend, method_cls):
     cfg = static_config(chain.cfg, recording=recording)
+    cfg.kernel_config.moe_backend = backend
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
     _, moe = mega_config()
     moe.max_num_tokens = 32768
     moe.num_experts = physical
     moe.num_local_experts = physical // 8
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
     monkeypatch.setattr(mega, 'get_current_vllm_config', lambda: cfg)
-    method = HcuDSV41DeepGemmMethod(None, None, moe, 'model.layers.0.ffn.experts')
+    method = method_cls(None, None, moe, 'model.layers.0.ffn.experts')
     assert method.supports_eplb
     assert method.moe.num_experts == physical
-    # MegaMoE keeps its original narrow identity-layout domain.
-    with pytest.raises(ValueError):
-        mega.HcuDSV41MegaMoEMethod(None, None, moe, 'model.layers.0.ffn.experts')
+    assert method.moe.num_local_experts == physical // 8
+
+
+def test_fp8_mega_static_rejects_pcp4(chain, monkeypatch):
+    cfg = static_config(chain.cfg)
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.parallel_config.prefill_context_parallel_size = 4
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    with pytest.raises(runtime.StaticEplbError, match='owned DeepGEMM'):
+        runtime.validate_config(cfg)
 
 
 @pytest.mark.parametrize('physical,global_eplb', [(384, False), (408, False), (416, True)])

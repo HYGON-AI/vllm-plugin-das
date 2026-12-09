@@ -180,6 +180,10 @@ class RecordSession:
         self.model_key = model_key
         record_start_file = getattr(options, 'record_start_file', None)
         self.start_file = Path(record_start_file) if record_start_file is not None else None
+        record_flush_file = getattr(options, 'record_flush_file', None)
+        self.flush_file = Path(record_flush_file) if record_flush_file is not None else None
+        self._flush_requested = False
+        self._finalized = False
         self.steps = 0
         self.writes = 0
         self.last_sha256 = None
@@ -199,6 +203,10 @@ class RecordSession:
 
         context = get_forward_context()
         target = self.unpadded[0]
+        if self._finalized or (self.flush_file is not None and self.flush_file.is_file()):
+            target.zero_()
+            self._flush_requested = not self._finalized and context.attn_metadata is not None
+            return self._flush_requested
         # Core profiles MoE with non-padding dummy tokens before KV caches and
         # attention metadata exist. Those rows must never enter the counters.
         # Startup can also run dummy forwards with attention metadata. Offline
@@ -222,8 +230,13 @@ class RecordSession:
         return True
 
     def step(self) -> None:
+        if self._flush_requested:
+            self.flush()
+            self._finalized = True
+            self._flush_requested = False
+            return
         self.steps += 1
-        if self.steps % self.options.record_step_interval:
+        if self.flush_file is not None or self.steps % self.options.record_step_interval:
             return
         self.flush()
 
@@ -232,10 +245,17 @@ class RecordSession:
         from vllm.distributed import get_ep_group, get_node_count
 
         group = get_ep_group()
-        total = self.load.detach().clone()
+        if self.flush_file is not None:
+            # A terminal flush stays outside the device collective sequence
+            # used by the workload's persistent MegaMoE kernels.
+            total = self.load.detach().to(device='cpu', dtype=torch.int64, copy=True)
+            reduce_group = group.cpu_group
+        else:
+            total = self.load.detach().clone()
+            reduce_group = group.device_group
         if torch.distributed.is_initialized():
             torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM,
-                                         group=group.device_group)
+                                         group=reduce_group)
         if int(total.sum().item()) == 0:
             # No routed token has been observed yet; a proposal built from an
             # all-zero load would be an arbitrary permutation, not a placement.
@@ -259,7 +279,12 @@ class RecordSession:
         )
         from .hy4_static_scope import is_standard
 
-        if is_standard(self.cfg):
+        fp8_v41_mega = (
+            getattr(self.cfg.model_config, 'quantization', None) == 'hcu_dsv41_channel_fp8'
+            and getattr(getattr(self.cfg, 'kernel_config', None), 'moe_backend', None)
+            == 'deep_gemm_mega_moe'
+        )
+        if is_standard(self.cfg) or fp8_v41_mega:
             summary = summarize_load(total, rows, num_ranks=device_group.size())
             summary.update(map_sha256=self.last_sha256, steps=self.steps,
                            model_name=self.cfg.model_config.model)
