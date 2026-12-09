@@ -11,11 +11,14 @@ from types import SimpleNamespace as NS
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
 from hcu_vllm_das import mooncake_first_token as protocol
 from hcu_vllm_das import mooncake_first_token_frontend as frontend
 from hcu_vllm_das import mooncake_first_token_proxy as proxy
+from hcu_vllm_das import mooncake_rejection_receipt
 
 
 ENDPOINT = "/v1/completions"
@@ -272,6 +275,180 @@ def test_legacy_router_preserves_decode_error_and_releases_completed_prefill(
             await task
             assert releases == ([producer_params["transfer_id"]] if p_status == 200 else [])
             assert not app.state.prefill_tasks and not app.state.kv_release_tasks
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("failure, release_failure, expected_release_attempts", [
+    (httpx.ConnectError, httpx.ConnectError, 2),
+    (httpx.ConnectTimeout, None, 1),
+    (httpx.PoolTimeout, httpx.ReadTimeout, 1),
+    (httpx.ReadTimeout, None, 0),
+    (httpx.WriteError, None, 0),
+])
+def test_legacy_decode_transport_failure(failure, release_failure, expected_release_attempts):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    started, finish_p = asyncio.Event(), asyncio.Event()
+    producer_ids, decode_ids, release_ids = [], [], []
+
+    async def send_p(request):
+        producer_ids.append(json.loads(request.content)["kv_transfer_params"]["transfer_id"])
+        started.set()
+        await finish_p.wait()
+        return httpx.Response(200, json={})
+
+    async def send_d(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        if protocol.FIRST_TOKEN_KEY not in params:
+            await started.wait()
+            decode_ids.append(params["transfer_id"])
+            raise failure("decode transport failed", request=request)
+        assert params[protocol.FIRST_TOKEN_KEY]["release_only"] is True and finish_p.is_set()
+        release_ids.append(params["transfer_id"])
+        if release_failure and len(release_ids) == 1:
+            raise release_failure("release transport failed", request=request)
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(
+                app=app, raise_app_exceptions=False)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={**REQUEST, "min_tokens": "1"})
+            assert response.status_code == (502 if expected_release_attempts else 500)
+            assert not release_ids
+            assert len(app.state.kv_release_tasks) == int(bool(expected_release_attempts))
+            finish_p.set()
+            await asyncio.gather(*app.state.prefill_tasks, *app.state.kv_release_tasks)
+            assert decode_ids == producer_ids and len(producer_ids) == 1
+            assert release_ids == producer_ids * expected_release_attempts
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("endpoint, notify_fails, handler_raises", [
+    (ENDPOINT, False, False),
+    ("/v1/chat/completions", False, False),
+    (ENDPOINT, True, False),
+    (ENDPOINT, False, True),
+])
+def test_native_rejection_cleanup_has_one_owner(endpoint, notify_fails, handler_raises):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    backend = FastAPI()
+    native_ids, fallback_ids, producer_ids = [], [], []
+    finish_p = asyncio.Event()
+
+    async def submit(engine_request):
+        assert engine_request.abort_immediately
+        if notify_fails:
+            raise RuntimeError("engine rejected the cleanup notification")
+        params = engine_request.sampling_params.extra_args["kv_transfer_params"]
+        native_ids.append(params["transfer_id"])
+
+    class Engine:
+        notify_kv_transfer_request_rejected = AsyncLLM.notify_kv_transfer_request_rejected
+        engine_core = NS(add_request_async=submit)
+
+    launcher = NS(init_entrypoints_middleware=lambda *args: None)
+    mooncake_rejection_receipt.install(launcher, Engine)
+    launcher.init_entrypoints_middleware(None, backend, ("generate",))
+    serving = object.__new__(OpenAIServingCompletion)
+    serving.has_kv_connector = True
+    serving.engine_client = Engine()
+    serving.request_logger = None
+    serving.models = NS(is_base_model=lambda _: False, lora_requests={}, base_model_paths=[])
+
+    @backend.post("/v1/chat/completions")
+    @backend.post(ENDPOINT)
+    async def decode(raw_request: Request):
+        body = await raw_request.json()
+        params = body["kv_transfer_params"]
+        if params.get(protocol.FIRST_TOKEN_KEY, {}).get("release_only"):
+            fallback_ids.append(params["transfer_id"])
+            return {}
+        model = CompletionRequest if endpoint == ENDPOINT else ChatCompletionRequest
+        request = model.model_validate(body)
+
+        async def reject():
+            if handler_raises:
+                raise RuntimeError("test unhandled backend exception")
+            return await serving._check_model(request)
+
+        result = await serving._with_kv_transfer_rejection_cleanup(reject(), request, raw_request)
+        return JSONResponse(result.model_dump(), status_code=result.error.code)
+
+    async def send_p(request):
+        producer_ids.append(json.loads(request.content)["kv_transfer_params"]["transfer_id"])
+        await finish_p.wait()
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.ASGITransport(
+                app=backend, raise_app_exceptions=False)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            prompt = {"prompt": [13]} if endpoint == ENDPOINT else {"messages": [{"role": "user", "content": "hello"}]}
+            response = await router.post(endpoint, json={"model": "missing", **prompt})
+            assert response.status_code == (500 if handler_raises else 404)
+            if not handler_raises:
+                assert response.json()["error"]["param"] == "model"
+            assert protocol.KV_CLEANUP_HEADER not in response.headers
+            assert len(app.state.kv_release_tasks) == int(notify_fails)
+            finish_p.set()
+            await asyncio.gather(*app.state.prefill_tasks, *app.state.kv_release_tasks)
+            assert len(producer_ids) == 1
+            assert native_ids == ([] if notify_fails else producer_ids)
+            assert fallback_ids == (producer_ids if notify_fails else [])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_cleanup_receipt_is_scoped_to_one_request():
+    backend = FastAPI()
+    launcher = NS(init_entrypoints_middleware=lambda *args: None)
+    submitted, other_returned = asyncio.Event(), asyncio.Event()
+
+    class Engine:
+        async def notify_kv_transfer_request_rejected(self, request_id, kv_transfer_params):
+            pass
+
+    mooncake_rejection_receipt.install(launcher, Engine)
+    launcher.init_entrypoints_middleware(None, backend, ("generate",))
+
+    @backend.post(ENDPOINT)
+    async def reject(request: Request):
+        transfer_id = request.headers[protocol.KV_CLEANUP_HEADER]
+        if transfer_id == "xfer-a":
+            await asyncio.create_task(Engine().notify_kv_transfer_request_rejected(
+                "a", {"do_remote_prefill": True, "transfer_id": transfer_id},
+            ))
+            submitted.set()
+            await other_returned.wait()
+        else:
+            await submitted.wait()
+        return JSONResponse({}, status_code=404)
+
+    async def run():
+        async with httpx.AsyncClient(base_url="http://d", transport=httpx.ASGITransport(app=backend)) as d:
+            first = asyncio.create_task(d.post(ENDPOINT, headers={protocol.KV_CLEANUP_HEADER: "xfer-a"}))
+            try:
+                other = await d.post(ENDPOINT, headers={protocol.KV_CLEANUP_HEADER: "xfer-b"})
+                assert protocol.KV_CLEANUP_HEADER not in other.headers
+            finally:
+                other_returned.set()
+            assert (await first).headers[protocol.KV_CLEANUP_HEADER] == "xfer-a"
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
@@ -899,6 +1076,8 @@ def test_decoder_budget_of_one_finishes_on_prefill_token(
     ("error", False, "D rejected request"),
     ("disconnect", False, "D disconnected at http://d.internal:8080"),
     ("http_status", False, "http://d/v1/completions"),
+    ("native_cleanup", False, "http://d/v1/completions"),
+    ("other_receipt", False, "http://d/v1/completions"),
     ("error", True, "D rejected request"),
 ])
 def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged, message, caplog):
@@ -918,6 +1097,10 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
             return httpx.Response(200, stream=Disconnect())
         if ending == "http_status":
             return httpx.Response(503)
+        if ending in ("native_cleanup", "other_receipt"):
+            assert request.headers[protocol.KV_CLEANUP_HEADER] == params["transfer_id"]
+            receipt = params["transfer_id"] if ending == "native_cleanup" else "another-transfer"
+            return httpx.Response(404, headers={protocol.KV_CLEANUP_HEADER: receipt})
         chunks = []
         if acknowledged:
             chunks.append(proxy._sse({"choices": [{"text": "B", "token_ids": [18]}],
@@ -946,7 +1129,7 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
                 assert message in caplog.text
             assert chunks[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
-            assert releases == ([] if acknowledged else ["xfer-req"])
+            assert releases == ([] if acknowledged or ending == "native_cleanup" else ["xfer-req"])
 
     asyncio.run(run())
 

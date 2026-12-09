@@ -22,7 +22,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from hcu_vllm_das.mooncake_first_token import KV_CLEANUP_HEADER
 from hcu_vllm_das.mooncake_first_token_proxy import (
+    BEFORE_DELIVERY_ERRORS,
     eligible,
     schedule_kv_release,
     stream_first_token,
@@ -449,11 +451,15 @@ async def get_decode_response(
     endpoint: str,
     req_data: dict,
     request_id: str,
+    prefill_task: asyncio.Task,
+    cleanup_tasks: set,
 ):
     """Read D's status before FastAPI sends the downstream response headers."""
+    transfer_id = f"xfer-{request_id}"
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
         "X-Request-Id": request_id,
+        KV_CLEANUP_HEADER: transfer_id,
     }
 
     req_data["kv_transfer_params"] = {
@@ -461,12 +467,28 @@ async def get_decode_response(
         "do_remote_prefill": True,
         "remote_bootstrap_addr": prefill_client_info["bootstrap_addr"],
         "remote_engine_id": prefill_client_info["dp_engine_id"][prefill_dp_rank],
-        "transfer_id": f"xfer-{request_id}",
+        "transfer_id": transfer_id,
     }
 
     client = decode_client_info["client"]
     request = client.build_request("POST", endpoint, json=req_data, headers=headers)
-    response = await client.send(request, stream=True)
+
+    def release_after_prefill():
+        schedule_kv_release(
+            prefill_task, prefill_client_info, prefill_dp_rank, decode_client_info,
+            request_id, cleanup_tasks, require_prefill_success=True,
+        )
+
+    try:
+        response = await client.send(request, stream=True)
+    except BEFORE_DELIVERY_ERRORS:
+        # These failures precede delivery. A read/write failure may follow admission.
+        release_after_prefill()
+        return JSONResponse({"error": {"message": "Could not connect to the decode service",
+                                       "type": "server_error", "code": 502,
+                                       "request_id": request_id}}, status_code=502)
+    if response.is_error and response.headers.get(KV_CLEANUP_HEADER) != transfer_id:
+        release_after_prefill()
     response_headers = upstream_response_headers(response)
     if req_data.get("stream") and response.is_success:
         return DecodeStreamingResponse(response, response_headers)
@@ -520,15 +542,10 @@ async def _handle_completions(api: str, request: Request):
             name=f"Mooncake prefill request {request_id}",
         )
 
-        response = await get_decode_response(
+        return await get_decode_response(
             prefill, dp_rank, decode, api, req_data, request_id,
+            prefill_task, request.app.state.kv_release_tasks,
         )
-        if response.status_code >= 400:
-            schedule_kv_release(
-                prefill_task, prefill, dp_rank, decode, request_id,
-                request.app.state.kv_release_tasks, require_prefill_success=True,
-            )
-        return response
 
     except Exception as e:
         import sys

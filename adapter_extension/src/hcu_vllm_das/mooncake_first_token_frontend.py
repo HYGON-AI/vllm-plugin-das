@@ -18,6 +18,7 @@ from .mooncake_first_token import (
 )
 
 _installed = ()
+_cleanup_hooks = ()
 
 
 def validate_request(request, config):
@@ -164,7 +165,13 @@ def install(completion, output_processor, get_max_tokens, completion_request):
 
 def activate(context):
     del context
-    global _installed
+    global _installed, _cleanup_hooks
+    if not _cleanup_hooks:
+        from . import mooncake_rejection_receipt
+
+        launcher = import_module("vllm.entrypoints.launchers.app")
+        engine = import_module("vllm.v1.engine.async_llm")
+        _cleanup_hooks = mooncake_rejection_receipt.install(launcher, engine.AsyncLLM)
     if _installed or not enabled():
         return
     completion = import_module("vllm.entrypoints.openai.completion.serving")
@@ -176,6 +183,8 @@ def activate(context):
 
 
 def check_health():
+    if not _cleanup_hooks or any(getattr(owner, name) is not hook for owner, name, hook in _cleanup_hooks):
+        raise RuntimeError("Mooncake rejection cleanup receipt hooks are unavailable")
     if enabled() and (not _installed or any(
         getattr(owner, method) is not wrapper for owner, method, wrapper in _installed
     )):

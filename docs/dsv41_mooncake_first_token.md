@@ -36,6 +36,14 @@ context or server limit leaves room for one token, the response ends on the P
 token and uses the same release notification. The legacy path preserves its
 original N-1 context boundary.
 
+Deploy matching Router and D plugin versions for rejection cleanup. When
+vLLM submits a rejected transfer to the connector, D acknowledges that
+transfer ID in an internal HTTP response header. The Router forwards D's
+error to the client. If D rejected the request before submitting cleanup,
+or the Router could not open a connection to D, the legacy path waits for
+a successful P response and sends a release for the same transfer ID.
+This also applies with first-token streaming disabled.
+
 The first SSE event carries `hcu_first_token` with its version, token ID and
 prompt length. The load generator can record TTFT on that event even if the
 token's text is empty. Record the time between the first and second generated

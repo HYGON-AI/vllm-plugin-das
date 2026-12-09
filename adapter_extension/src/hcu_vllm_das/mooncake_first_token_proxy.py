@@ -13,11 +13,14 @@ import os
 import httpx
 
 from .mooncake_first_token import (
-    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, enabled, handoff_params, identity, seed_token,
+    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER,
+    enabled, handoff_params, identity, seed_token,
 )
 
 logger = logging.getLogger(__name__)
 _cleanup_tasks = set()
+# HTTPX has not sent the request body in any of these three cases.
+BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 def eligible(endpoint, data):
@@ -143,9 +146,16 @@ async def _release(prefill, dp_rank, decode, request_id):
             },
         ),
     }
-    response = await decode["client"].post(
-        "/v1/completions", json=body, headers=_headers(f"{request_id}-release"), timeout=10
-    )
+    for attempt in range(3):
+        try:
+            response = await decode["client"].post(
+                "/v1/completions", json=body, headers=_headers(f"{request_id}-release"), timeout=10
+            )
+            break
+        except BEFORE_DELIVERY_ERRORS:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0.25 * (2 ** attempt))
     # The intentionally aborted request can return an API error; its connector
     # notification still runs. Consume/close the HTTP response in either case.
     await response.aclose()
@@ -194,6 +204,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
     decoder_acknowledged = False
+    rejection_cleanup_submitted = False
     first_frame_ready = False
     prefill_rejected = False
     terminal = False
@@ -264,9 +275,13 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         body["kv_transfer_params"] = _consumer_params(
             prefill, dp_rank, request_id, handoff
         )
-        async with decode["client"].stream(
-            "POST", endpoint, json=body, headers=_headers(request_id)
-        ) as response:
+        transfer_id = body["kv_transfer_params"]["transfer_id"]
+        headers = _headers(request_id)
+        headers[KV_CLEANUP_HEADER] = transfer_id
+        async with decode["client"].stream("POST", endpoint, json=body, headers=headers) as response:
+            rejection_cleanup_submitted = (
+                response.is_error and response.headers.get(KV_CLEANUP_HEADER) == transfer_id
+            )
             response.raise_for_status()
             # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
             async for line in response.aiter_lines():
@@ -326,7 +341,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
     finally:
         # HTTP headers can arrive before D admits the request. Keep cleanup
         # available until D acknowledges the seeded token in the stream.
-        if not decoder_acknowledged and not terminal and not prefill_rejected:
+        if not (decoder_acknowledged or rejection_cleanup_submitted or terminal or prefill_rejected):
             schedule_kv_release(
                 prefill_task, prefill, dp_rank, decode, request_id,
                 _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
