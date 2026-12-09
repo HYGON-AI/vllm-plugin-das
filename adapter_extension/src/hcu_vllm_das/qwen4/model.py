@@ -18,10 +18,14 @@ if current_platform.is_rocm():
     ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
     install_ple_precision(ple_layer.Qwen4ExpPLELayer)
 
-from vllm.models.qwen4_exp import (  # noqa: F401
+from vllm.models.qwen4_exp import (
     Qwen4ExpForCausalLM as CoreQwen4ExpForCausalLM,
+)
+from vllm.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration as CoreQwen4ExpForConditionalGeneration,
-    Qwen4ExpMTP,
+)
+from vllm.models.qwen4_exp import (
+    Qwen4ExpMTP as CoreQwen4ExpMTP,
 )
 
 from .compat033_weights import install as install_expert_metadata
@@ -29,15 +33,30 @@ from .compat033_weights import install as install_expert_metadata
 install_expert_metadata()
 
 
-class Qwen4ExpForCausalLM(CoreQwen4ExpForCausalLM):
+class _PLECheckpointLoader:
+    def load_weights(self, weights):
+        from .ple_amd import ple_checkpoint_loading
+
+        with ple_checkpoint_loading():
+            return super().load_weights(weights)
+
+
+class Qwen4ExpForCausalLM(_PLECheckpointLoader, CoreQwen4ExpForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
         super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
 
 
-class Qwen4ExpForConditionalGeneration(CoreQwen4ExpForConditionalGeneration):
+class Qwen4ExpForConditionalGeneration(
+    _PLECheckpointLoader, CoreQwen4ExpForConditionalGeneration
+):
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
         super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
+
+
+class Qwen4ExpMTP(_PLECheckpointLoader, CoreQwen4ExpMTP):
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)

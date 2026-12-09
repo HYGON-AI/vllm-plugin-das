@@ -3,6 +3,9 @@
 """Qwen4 PLE loader overrides; execution kernels remain upstream."""
 
 from collections.abc import Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from math import isfinite
 
 import torch
 from torch import nn
@@ -30,6 +33,21 @@ from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
+
+_SCALAR_SCALE_LOAD = ContextVar("qwen4_ple_scalar_scale_load", default=None)
+
+
+@contextmanager
+def ple_checkpoint_loading():
+    """Keep shard agreement across Core's repeated child-loader calls."""
+    if _SCALAR_SCALE_LOAD.get() is not None:
+        yield
+        return
+    token = _SCALAR_SCALE_LOAD.set({})
+    try:
+        yield
+    finally:
+        _SCALAR_SCALE_LOAD.reset(token)
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
@@ -200,6 +218,8 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
         }
         loaded: set[str] = set()
         regular_weights: list[tuple[str, torch.Tensor]] = []
+        scale_load = _SCALAR_SCALE_LOAD.get()
+        scalar_scales = {} if scale_load is None else scale_load.setdefault(self, {})
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
@@ -237,6 +257,19 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                 parameter = embedding.get_parameter(parameter_name)
                 if isinstance(parameter, PerTensorScaleParameter):
                     # Global FP8 scales use Core's replicated scalar loader.
+                    if loaded_weight.numel() != 1:
+                        raise ValueError("PLE global scale must contain one value")
+                    scale = loaded_weight.to(dtype=parameter.dtype).item()
+                    if not isfinite(scale) or scale <= 0:
+                        raise ValueError("PLE global scale must be positive and finite")
+                    if (
+                        parameter_name in scalar_scales
+                        and scalar_scales[parameter_name] != scale
+                    ):
+                        raise ValueError(
+                            "PLE scalar FP8 scales must agree across checkpoint shards"
+                        )
+                    scalar_scales[parameter_name] = scale
                     parameter.weight_loader(parameter, loaded_weight)
                     loaded.add(f"ngram_embedding.{parameter_name}")
                     continue
