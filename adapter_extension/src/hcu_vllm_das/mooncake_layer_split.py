@@ -42,6 +42,7 @@ from .mooncake_first_token import (
     FIRST_TOKEN_KEY,
     FIRST_TOKEN_VERSION,
     ROUTER_RELEASE_BEFORE_ALLOC,
+    SEEDED_TRANSFER_PREFIX,
     enabled as first_token_enabled,
     handoff_params,
     seed_token,
@@ -292,6 +293,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._owner_peers = {}
         self._l3_store: WorkerStore | None = None
         self._prefill_handoff = None
+        self._seeded_registration = None
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -474,6 +476,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             written = torch.cuda.Event()
             written.record()
             written.synchronize()
+        if self.is_kv_producer and any(not blocks and tid.startswith(SEEDED_TRANSFER_PREFIX)
+                                       for tid, blocks in metadata.reqs_to_send.values()):
+            # Same FIFO submission as Core. Keep its future so a pull on a
+            # backlogged sender loop can distinguish queued from retired.
+            self._seeded_registration = asyncio.run_coroutine_threadsafe(
+                self.record_send_reqs(metadata), self.sender_loop)
+            return
         return super().start_load_kv(metadata)
 
     def bind_prefill_handoff(self, endpoints):
@@ -498,6 +507,82 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         await self.record_send_reqs(metadata)
         core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
                           handoff.step, self.pcp_rank, list(handoff.tables))
+
+    def _finish_requested_release(self, transfer_id):
+        # All three callers run on the sender loop. Both the local write fence
+        # and any outstanding native RDMA write must have completed.
+        send = self.reqs_need_send.get(transfer_id)
+        if (send is not None and getattr(send, 'hcu_release_requested', False)
+                and send.ready.is_set() and not send.sending):
+            del self.reqs_need_send[transfer_id]
+            self.finished_sending_reqs.add(send.p_req_id)
+
+    async def record_send_reqs(self, metadata):
+        await super().record_send_reqs(metadata)
+        for transfer_id, blocks in metadata.reqs_to_send.values():
+            if blocks and transfer_id.startswith(SEEDED_TRANSFER_PREFIX):
+                self._finish_requested_release(transfer_id)
+
+    async def send_kv_to_decode(self, identity, sock, meta):
+        # Seeded pulls arrive after P's forward registered the allocation.
+        # Only legacy pulls may precede P and need Core to create a waiter.
+        seeded = {req: tid for req, (tid, _) in meta.req_blocks.items()
+                  if tid.startswith(SEEDED_TRANSFER_PREFIX)}
+        if not seeded:
+            return await super().send_kv_to_decode(identity, sock, meta)
+        status = core.MooncakeXferResponseStatus
+        if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
+            response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
+
+        registration = self._seeded_registration
+        if (registration is not None and not registration.done()
+                and any(tid not in self.reqs_need_send for tid in seeded.values())):
+            await asyncio.shield(asyncio.wrap_future(registration))
+
+        # A full prefix hit and a release_only carry the same empty page list.
+        # Attach the intent to the live allocation. A late repeat needs only
+        # an ACK, including after normal completion, expiry or worker restart.
+        pending = dict(meta.req_blocks)
+        released = []
+        for req, tid in seeded.items():
+            if not pending[req][1]:
+                send = self.reqs_need_send.get(tid)
+                if send is not None:
+                    send.hcu_release_requested = True
+                    self._finish_requested_release(tid)
+                released.append(req)
+                del pending[req]
+
+        # A payload pull racing behind a release must fail, so D never treats
+        # stale pages as transferred. Recheck after each socket await, before
+        # handing the remaining batch to Core's create-if-missing path.
+        while True:
+            stale = [req for req in pending if req in seeded and seeded[req] not in self.reqs_need_send]
+            if not released and not stale:
+                break
+            for req in stale:
+                del pending[req]
+            response = core.MooncakeXferResponse(
+                status=status.CONTINUE if pending else status.FINISH,
+                ok_reqs=released or None, err_reqs=stale or None,
+                err_msg='Prefill transfer is no longer live' if stale else None)
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            if not pending:
+                return
+            released = []
+
+        meta = copy.copy(meta)
+        meta.req_blocks = pending
+        try:
+            await super().send_kv_to_decode(identity, sock, meta)
+        finally:
+            # A concurrent release may have arrived while Core was writing.
+            # In particular, a failed write leaves the allocation live.
+            for req in pending:
+                if req in seeded:
+                    self._finish_requested_release(seeded[req])
 
     def get_transfer_results(self):
         results = super().get_transfer_results()
@@ -890,7 +975,8 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
         endpoints = getattr(connector_metadata, 'hcu_pd_endpoints', None)
         if endpoints is not None:
             worker.bind_prefill_handoff(endpoints)
-        has_pd_send = any(blocks for _, blocks in connector_metadata.reqs_to_send.values())
+        has_pd_send = any(blocks or tid.startswith(SEEDED_TRANSFER_PREFIX)
+                          for tid, blocks in connector_metadata.reqs_to_send.values())
         if (has_pd_send or getattr(connector_metadata, 'hcu_l3_loads', None)
                 or getattr(connector_metadata, 'hcu_l3_saves', None)):
             # Start Store jobs and publish completed P/D tables before MRV2

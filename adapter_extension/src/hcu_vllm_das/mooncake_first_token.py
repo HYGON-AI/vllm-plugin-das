@@ -8,6 +8,8 @@ FIRST_TOKEN_VERSION = 1
 FORCE_USAGE_KEY = "force_include_usage"
 KV_CLEANUP_HEADER = "x-hcu-kv-rejection-cleanup"
 ROUTER_RELEASE_BEFORE_ALLOC = "hcu_router_release_before_alloc"
+# Only this Router path waits for P's sampled token before contacting D.
+SEEDED_TRANSFER_PREFIX = "xfer-seeded-"
 FLAG = "VLLM_HCU_MOONCAKE_FIRST_TOKEN"
 
 

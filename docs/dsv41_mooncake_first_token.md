@@ -52,6 +52,13 @@ D can accept. A native HTTP rejection uses its own cleanup notification and
 the response header described above. If the Router process exits before it
 submits its release, the producer connector's normal block timeout applies.
 
+Deploy the matching P plugin as well. For the seeded path each P owner
+registers the transfer before its forward. A full prefix hit on D and a
+Router retry can both send an empty notification. Each owner releases its
+live allocation once, after the local KV writes and any active transfer
+finish. It acknowledges later empty notifications immediately. A late
+request for data from that allocation returns a transfer error.
+
 The first SSE event carries `hcu_first_token` with its version, token ID and
 prompt length. The load generator can record TTFT on that event even if the
 token's text is empty. Record the time between the first and second generated

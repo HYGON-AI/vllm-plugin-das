@@ -14,7 +14,7 @@ import httpx
 
 from .mooncake_first_token import (
     FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER, ROUTER_RELEASE_BEFORE_ALLOC,
-    enabled, handoff_params, identity, seed_token,
+    SEEDED_TRANSFER_PREFIX, enabled, handoff_params, identity, seed_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,25 +97,25 @@ def _headers(request_id, dp_rank=None):
     return headers
 
 
-def _consumer_params(prefill, dp_rank, request_id, handoff):
+def _consumer_params(prefill, dp_rank, transfer_id, handoff):
     return {
         "do_remote_decode": False,
         "do_remote_prefill": True,
         "remote_bootstrap_addr": prefill["bootstrap_addr"],
         "remote_engine_id": prefill["dp_engine_id"][dp_rank],
-        "transfer_id": f"xfer-{request_id}",
+        "transfer_id": transfer_id,
         FIRST_TOKEN_KEY: handoff,
     }
 
 
-async def _prefill(prefill, dp_rank, endpoint, data, request_id):
+async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id):
     body = dict(data)
     body.update(stream=False, return_token_ids=True)
     body.pop("stream_options", None)
     body["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
-        "transfer_id": f"xfer-{request_id}",
+        "transfer_id": transfer_id,
         FIRST_TOKEN_KEY: {"version": FIRST_TOKEN_VERSION},
     }
     response = await prefill["client"].post(
@@ -128,7 +128,7 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id):
         await response.aclose()
 
 
-async def _release(prefill, dp_rank, decode, request_id):
+async def _release(prefill, dp_rank, decode, request_id, transfer_id):
     """Use the connector's abort-before-allocation notification to free P."""
     # Use the default model on D. The original model may have caused the rejection.
     body = {
@@ -139,14 +139,13 @@ async def _release(prefill, dp_rank, decode, request_id):
         "kv_transfer_params": _consumer_params(
             prefill,
             dp_rank,
-            request_id,
+            transfer_id,
             {
                 "version": FIRST_TOKEN_VERSION,
                 "release_only": True,
             },
         ),
     }
-    transfer_id = body["kv_transfer_params"]["transfer_id"]
     headers = _headers(f"{request_id}-release")
     headers[KV_CLEANUP_HEADER] = transfer_id
     for attempt in range(3):
@@ -170,8 +169,11 @@ async def _release(prefill, dp_rank, decode, request_id):
 
 def schedule_kv_release(
     prefill_task, prefill, dp_rank, decode, request_id, cleanup_tasks,
-    *, require_prefill_success=False,
+    *, transfer_id=None, require_prefill_success=False,
 ):
+    if transfer_id is None:
+        transfer_id = f"xfer-{request_id}"  # Legacy Router callers.
+
     async def cleanup():
         try:
             result = await prefill_task
@@ -186,7 +188,7 @@ def schedule_kv_release(
             if require_prefill_success:
                 return
         try:
-            await _release(prefill, dp_rank, decode, request_id)
+            await _release(prefill, dp_rank, decode, request_id, transfer_id)
         except Exception:
             logger.exception("Cannot release Mooncake prefill %s", request_id)
 
@@ -207,8 +209,9 @@ def _end_completion(response_identity, usage):
 
 async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id, *, cleanup_tasks=None):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
+    transfer_id = SEEDED_TRANSFER_PREFIX + request_id
     prefill_task = asyncio.create_task(
-        _prefill(prefill, dp_rank, endpoint, data, request_id)
+        _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id)
     )
     decoder_acknowledged = False
     rejection_cleanup_submitted = False
@@ -280,9 +283,8 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         if force_usage:
             body["stream_options"] = options
         body["kv_transfer_params"] = _consumer_params(
-            prefill, dp_rank, request_id, handoff
+            prefill, dp_rank, transfer_id, handoff
         )
-        transfer_id = body["kv_transfer_params"]["transfer_id"]
         # Only the actual streaming decode gets this sampling argument. vLLM's
         # separate native rejection notification copies just kv_transfer_params.
         body["vllm_xargs"] = {ROUTER_RELEASE_BEFORE_ALLOC: transfer_id}
@@ -355,4 +357,5 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             schedule_kv_release(
                 prefill_task, prefill, dp_rank, decode, request_id,
                 _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
+                transfer_id=transfer_id,
             )

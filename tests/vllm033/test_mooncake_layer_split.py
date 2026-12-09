@@ -4,6 +4,7 @@ import copy
 import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
 import queue
+import threading
 from collections import OrderedDict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -58,6 +59,7 @@ def bare_worker():
     worker._draft_context = False
     worker._draft_groups = {}
     worker._owner_bootstrap = None
+    worker._seeded_registration = None
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
     worker.finished_recving_reqs = set()
@@ -118,18 +120,19 @@ def test_pd_without_l3_runs_the_prefill_callback(role, width, split, monkeypatch
     assert connector.connector_worker._l3_store is None
 
 
-@pytest.mark.parametrize(('producer', 'blocks', 'early'), [
-    (True, [[1]], True),
-    (True, [], False),
-    (False, [], False),
+@pytest.mark.parametrize(('producer', 'transfer_id', 'blocks', 'early'), [
+    (True, 'transfer', [[1]], True),
+    (True, 'transfer', [], False),
+    (True, 'xfer-seeded-test', [], True),
+    (False, 'transfer', [], False),
 ])
-def test_only_finished_producer_tables_are_submitted_before_forward(producer, blocks, early):
+def test_producer_tables_submitted_before_forward(producer, transfer_id, blocks, early):
     connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
     submissions = []
     connector.connector_worker = NS(is_kv_producer=producer, start_load_kv=submissions.append)
     metadata = m.core.MooncakeConnectorMetadata()
     if producer:
-        metadata.reqs_to_send['p'] = ('transfer', blocks)
+        metadata.reqs_to_send['p'] = (transfer_id, blocks)
 
     connector.bind_connector_metadata(metadata)
     assert submissions == ([metadata] if early else [])
@@ -997,7 +1000,34 @@ def test_compressor_handoff_stops_before_decoder_recomputed_token(length):
         assert request.max_tokens == 1
 
 
-@pytest.mark.parametrize('fail_rank,with_releases', [(None, False), (2, False), (None, True)])
+def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
+    async def run():
+        worker = bare_worker()
+        worker.is_kv_producer = True
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.reqs_need_send = {}
+        worker._encoder = msgspec.msgpack.Encoder()
+        worker.finished_sending_reqs = set()
+        tid = 'xfer-seeded-queued'
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p'] = tid, []
+        worker.start_load_kv(allocation)
+        assert tid not in worker.reqs_need_send
+
+        async def ack(parts):
+            response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+            assert response.ok_reqs == ['release']
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'release': (tid, [])}, [], [], [])
+        await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+        assert not worker.finished_sending_reqs
+        publication = m.core.MooncakeConnectorMetadata()
+        publication.reqs_to_send['p'] = tid, [[7]]
+        await worker.record_send_reqs(publication)
+        assert worker.finished_sending_reqs == {'p'} and not worker.reqs_need_send
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize('fail_rank,with_releases', [(None, False), (2, False), (None, True), (0, True)])
 def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_releases):
     """Exercise Core's actual serialized pull/send/ACK path, no RDMA or GPU."""
     from vllm.sampling_params import SamplingParams
@@ -1036,26 +1066,27 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                 remote_engine_id='p', remote_bootstrap_addr='http://unused')
             return req
 
-        scheduler.update_state_after_alloc(request('d', 'x'),
+        data_id = 'xfer-seeded-data' if with_releases else 'x'
+        scheduler.update_state_after_alloc(request('d', data_id),
             NS(get_unhashed_block_ids_all_groups=lambda: ([4], [5], [6])), 7)
-        senders = {'x': 'p-request'}
+        senders = {data_id: 'p-request'}
         if with_releases:
             # A rejected, Router-owned seeded stream and its compensating
             # notification refer to the same live producer blocks on all peers.
-            seeded = request('d-seeded', 'x-abort')
+            seeded = request('d-seeded', 'xfer-seeded-abort')
             seeded.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, token_id=17, prompt_tokens=8)
-            seeded.sampling_params.extra_args = {m.ROUTER_RELEASE_BEFORE_ALLOC: 'x-abort'}
+            seeded.sampling_params.extra_args = {m.ROUTER_RELEASE_BEFORE_ALLOC: 'xfer-seeded-abort'}
             seeded.abort_immediately = True
             seeded.status = RequestStatus.FINISHED_ABORTED
             scheduler.on_new_request(seeded)
             assert scheduler.request_finished(seeded, ()) == (False, None)
             assert 'd-seeded' not in scheduler._reqs_need_recv
-            abort = request('d-abort', 'x-abort')
+            abort = request('d-abort', 'xfer-seeded-abort')
             abort.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, release_only=True)
             abort.status = RequestStatus.FINISHED_ABORTED
             assert scheduler.request_finished(abort, ()) == (False, None)
-            scheduler.update_state_after_alloc(request('d-prefix', 'x-prefix'), None, 0)
-            senders.update({'x-abort': 'p-abort', 'x-prefix': 'p-prefix'})
+            scheduler.update_state_after_alloc(request('d-prefix', 'xfer-seeded-prefix'), None, 0)
+            senders.update({'xfer-seeded-abort': 'p-abort', 'xfer-seeded-prefix': 'p-prefix'})
         metadata = scheduler.build_connector_meta(None)
         pulls = metadata.reqs_to_recv['p']
         assert pulls['d'].local_block_ids == [[4], [5], [6]]
@@ -1063,6 +1094,8 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
         counts = [0] * 8
         producers, sockets, tasks, addresses, keepalive = [], [], [], [], []
         last_release = asyncio.Event()
+        writing, resume_write = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
 
         async def serve(worker, sock, rank):
             identity, encoded = await sock.recv_multipart()
@@ -1094,6 +1127,9 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                     caches[region.layer_name][block].fill_(rank + 21)
                 def transfer(remote, srcs, dsts, sizes, rank=rank):
                     counts[rank] += len(sizes)
+                    if with_releases and rank == 0:
+                        loop.call_soon_threadsafe(writing.set)
+                        assert resume_write.wait(10)
                     if rank == fail_rank:
                         return 1
                     for src, dst, size in zip(srcs, dsts, sizes):
@@ -1119,6 +1155,21 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             await decoder._start_load_kv(metadata.reqs_to_recv)
             assert all(pull.pull_tasks_count == 8 for pull in pulls.values())
             await asyncio.sleep(0)  # Register the tasks created by OwnerWorker.receive_kv.
+            if with_releases:
+                await asyncio.wait_for(writing.wait(), timeout=5)
+                # The Router loses the stream while this owner's actual copy
+                # is blocked. The release must not let P recycle its source.
+                class Peer:
+                    async def send_multipart(self, parts):
+                        self.response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+                peer = Peer()
+                retry = m.core.MooncakeXferMetadata('localhost', 1, 1, 0,
+                    {'fallback': (data_id, [])}, [], [], [])
+                await producers[0].send_kv_to_decode(b'peer', peer, retry)
+                assert peer.response.ok_reqs == ['fallback']
+                assert producers[0].reqs_need_send[data_id].sending == 1
+                assert 'p-request' not in producers[0].finished_sending_reqs
+                resume_write.set()
             await asyncio.wait_for(asyncio.gather(*(receivers[addr] for addr in addresses[:-1])), timeout=15)
             assert all(pull.pull_tasks_count == 1 for pull in pulls.values())
             assert not decoder.finished_recving_reqs
@@ -1135,11 +1186,23 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                     assert not worker.reqs_need_send
                     for region in worker._regions:
                         assert torch.all(dest[region.layer_name][[4,5,6][region.group_index]] == rank+21)
+                elif with_releases:
+                    # Even when the copy failed, the pending release is now safe.
+                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert not worker.reqs_need_send
                 else:
                     assert not worker.finished_sending_reqs
                     assert worker.reqs_need_send['x'].sending == 0
+            if with_releases:
+                retry.req_blocks = {'stale-data': (data_id, [[4], [5], [6]]),
+                                    'late-release': (data_id, [])}
+                await producers[0].send_kv_to_decode(b'peer', peer, retry)
+                assert peer.response.err_reqs == ['stale-data']
+                assert peer.response.ok_reqs == ['late-release']
+                assert not producers[0].reqs_need_send
             assert not torch.cuda.is_initialized()
         finally:
+            resume_write.set()
             last_release.set()
             for task in tasks:
                 if not task.done(): task.cancel()

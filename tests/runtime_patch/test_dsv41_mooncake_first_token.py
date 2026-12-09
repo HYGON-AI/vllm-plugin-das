@@ -990,7 +990,7 @@ def test_single_token_releases_prefill_without_running_decode(
                 assert len(result) == 2
             assert result[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
-            assert releases == ["xfer-req"]
+            assert releases == ["xfer-seeded-req"]
 
     asyncio.run(run())
 
@@ -1068,7 +1068,7 @@ def test_decoder_budget_of_one_finishes_on_prefill_token(
                                                  "total_tokens": prompt_len + 1}
             assert chunks[3:] == ["data: [DONE]\n\n"]
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
-            assert releases == ["xfer-req"]
+            assert releases == ["xfer-seeded-req"]
 
     asyncio.run(run())
 
@@ -1131,7 +1131,7 @@ def test_decode_failure_releases_prefill_until_acknowledged(ending, acknowledged
                 assert message in caplog.text
             assert chunks[-1] == "data: [DONE]\n\n"
             await asyncio.gather(*tuple(proxy._cleanup_tasks))
-            assert releases == ([] if acknowledged or ending == "native_cleanup" else ["xfer-req"])
+            assert releases == ([] if acknowledged or ending == "native_cleanup" else ["xfer-seeded-req"])
 
     asyncio.run(run())
 
@@ -1246,7 +1246,97 @@ def test_paused_decode_stream_releases_once_while_engine_stays_paused(ending):
                 if ending == "pause_error":
                     assert frame(frames[0])["error"]["code"] == 503
             await asyncio.gather(*tasks)
-            assert notified == release_posts == ["xfer-paused"]
+            assert notified == release_posts == ["xfer-seeded-paused"]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("order", ["prefix_first", "fallback_first", "before_publication"])
+def test_full_decode_cache_hit_disconnect_before_ack_releases_once(order):
+    pytest.importorskip("vllm")
+    import msgspec
+    from hcu_vllm_das import mooncake_layer_split as m
+
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    scheduler = object.__new__(m.OwnerScheduler)
+    scheduler.is_kv_consumer, scheduler.is_kv_producer = True, False
+    scheduler._draft_context = scheduler._has_compressor_state = False
+    scheduler._reqs_need_recv = {}
+    owner = object.__new__(m.OwnerWorker)
+    owner._seeded_registration = None
+    owner.reqs_need_send = {}
+    owner.finished_sending_reqs = set()
+    owner._encoder = msgspec.msgpack.Encoder()
+    notices, freed = [], []
+    transfer_id = None
+
+    async def record(blocks):
+        metadata = m.core.MooncakeConnectorMetadata()
+        metadata.reqs_to_send["producer"] = transfer_id, blocks
+        await owner.record_send_reqs(metadata)
+
+    async def send_p(request):
+        nonlocal transfer_id
+        transfer_id = json.loads(request.content)["kv_transfer_params"]["transfer_id"]
+        assert transfer_id.startswith(protocol.SEEDED_TRANSFER_PREFIX)
+        await record([])
+        if order != "before_publication":
+            await record([[7]])
+        return prefill_reply()
+
+    async def notify(req_id):
+        request, blocks = scheduler._reqs_need_recv.pop(req_id)
+        assert blocks == [] and request.kv_transfer_params["transfer_id"] == transfer_id
+        notices.append(req_id)
+        meta = m.core.MooncakeXferMetadata("localhost", 1, 1, 0, {req_id: (transfer_id, blocks)}, [], [], [])
+        async def ack(parts):
+            response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+            assert response.status == m.core.MooncakeXferResponseStatus.FINISH
+            assert response.ok_reqs == [req_id] and not response.err_reqs
+        await owner.send_kv_to_decode(b"peer", NS(send_multipart=ack), meta)
+        freed.extend(owner.finished_sending_reqs)
+        owner.finished_sending_reqs.clear()
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if order != "fallback_first":
+                await notify("cached")
+            raise httpx.ReadError("decode disconnected before its first frame")
+            yield  # async byte stream
+
+    async def send_d(request):
+        body = json.loads(request.content)
+        params = body["kv_transfer_params"]
+        assert params["transfer_id"] == transfer_id
+        if body["stream"]:
+            scheduler.update_state_after_alloc(NS(request_id="cached", kv_transfer_params=params), None, 0)
+            return httpx.Response(200, stream=BrokenStream())
+        assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+        scheduler.request_finished(NS(request_id="fallback", kv_transfer_params=params,
+                                      status=m.core.RequestStatus.FINISHED_ABORTED), ())
+        await notify("fallback")
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json=REQUEST)
+            frames = response.text.strip().split("\n\n")
+            assert frame(frames[0])[protocol.FIRST_TOKEN_KEY] == HANDOFF
+            assert "error" in frame(frames[1]) and frames[2:] == ["data: [DONE]"]
+            await asyncio.gather(*app.state.kv_release_tasks)
+            if order == "fallback_first":
+                await notify("cached")
+            if order == "before_publication":
+                assert not freed
+                await record([[7]])
+                freed.extend(owner.finished_sending_reqs)
+            assert sorted(notices) == ["cached", "fallback"]
+            assert freed == ["producer"] and not owner.reqs_need_send
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
@@ -1263,10 +1353,10 @@ def test_release_http_error_requires_matching_submission_receipt(receipt, submit
         async with httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send)) as client:
             prefill, decode = install_router_clients(None, client)
             if submitted:
-                await proxy._release(prefill, 0, decode, "r")
+                await proxy._release(prefill, 0, decode, "r", "xfer-r")
             else:
                 with pytest.raises(httpx.HTTPStatusError):
-                    await proxy._release(prefill, 0, decode, "r")
+                    await proxy._release(prefill, 0, decode, "r", "xfer-r")
             assert calls == ["xfer-r"]
 
     asyncio.run(run())
