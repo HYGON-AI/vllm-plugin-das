@@ -33,7 +33,9 @@ def fixture(monkeypatch, *, layout='raw'):
     module = provider()
     calls = []
     method = module.HYV4FlashAiterW4A8Method.__new__(module.HYV4FlashAiterW4A8Method)
-    method.moe = SimpleNamespace(tp_size=4, moe_backend='aiter', max_num_tokens=64, experts_per_token=2)
+    method.moe = SimpleNamespace(
+        tp_size=4, moe_backend='aiter', max_num_tokens=64, experts_per_token=2,
+        pcp_size=1, moe_parallel_config=SimpleNamespace(use_all2all_kernels=False))
     method.hidden = method.intermediate = 8
     method._weights_processed = False
     method._graph_admitted = True
@@ -235,6 +237,40 @@ def test_native_runtime_selects_and_caches_actual_token_count(monkeypatch):
                      torch.tensor([[0, 1]] * 7, dtype=torch.int32), None, None)
     assert [c[1][0] for c in calls if c[0] == 'config'] == [1, 64, 7]
     assert calls[-1][2]['moe_config'] is method._configs[7]
+
+
+@pytest.mark.parametrize('pcp_size', [1, 2, 4, 8])
+def test_core_pcp_dispatch_capacity_is_bounded_after_gather(monkeypatch, pcp_size):
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    method.moe.pcp_size = pcp_size
+    method.process_weights_after_loading(layer)
+    # Run Core's dispatch/combine methods; only the collective transport and
+    # native arithmetic are CPU doubles. Each shard carries different values.
+    group = SimpleNamespace(
+        all_gather=lambda value, dim: torch.cat(
+            [value + rank for rank in range(pcp_size)], dim=dim),
+        reduce_scatter=lambda value, dim: value.chunk(pcp_size, dim=dim)[0])
+    monkeypatch.setattr(moe_runner, 'get_pcp_group', lambda: group)
+    runner = SimpleNamespace(
+        do_naive_dispatch_combine=False, shared_experts=None, moe_config=method.moe)
+    x = torch.zeros(64, 8, dtype=torch.bfloat16)
+    logits = torch.tensor([[1., 2.]] * 64)
+    gathered, scores = moe_runner.MoERunner._maybe_dispatch(runner, x, logits)
+    assert gathered.shape == (64 * pcp_size, 8)
+    ids = torch.tensor([[0, 1]] * gathered.shape[0], dtype=torch.int32)
+    weights = torch.softmax(scores, dim=-1)
+    method.apply(layer, gathered, weights, ids, None, None)
+    torch.testing.assert_close(calls[-1][1][0], gathered)
+    assert calls[-1][2]['moe_config'] is method._configs[gathered.shape[0]]
+    assert method.moe.max_num_tokens == 64
+    assert moe_runner.MoERunner._maybe_combine(runner, None, gathered).shape == x.shape
+    oversized = gathered.shape[0] + 1
+    with pytest.raises(ValueError, match=f'capacity={64 * pcp_size}'):
+        method.apply(layer, torch.zeros(oversized, 8, dtype=torch.bfloat16),
+                     torch.ones(oversized, 2),
+                     torch.tensor([[0, 1]] * oversized, dtype=torch.int32), None, None)
 
 
 def test_partial_padding_does_not_collide_with_valid_expert_zero(monkeypatch):
