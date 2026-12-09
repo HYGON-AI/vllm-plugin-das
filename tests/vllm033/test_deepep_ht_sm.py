@@ -219,3 +219,120 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
     assert orig_defer_flags == [True, False]
     assert len(quant_calls) == 1
 
+
+def test_deepep_ht_raises_nvl_and_rdma_buffer_capacity_for_high_sms(monkeypatch):
+    class FakeConfig:
+        def __init__(self, nvl_bytes: int, rdma_bytes: int):
+            self._nvl = nvl_bytes
+            self._rdma = rdma_bytes
+
+        def get_nvl_buffer_size_hint(self, hidden_bytes: int, num_ranks: int):
+            assert hidden_bytes == 8192 * 2 and num_ranks == 16
+            return self._nvl
+
+        def get_rdma_buffer_size_hint(self, hidden_bytes: int, num_ranks: int):
+            assert hidden_bytes == 8192 * 2 and num_ranks == 16
+            return self._rdma
+
+    class FakeBuffer:
+        num_sms = 24
+
+        @staticmethod
+        def set_num_sms(new_num_sms: int):
+            FakeBuffer.num_sms = new_num_sms
+
+        @staticmethod
+        def get_dispatch_config(num_ranks: int):
+            assert num_ranks == 16
+            # Mirrors EP16/SM48 BF16 hidden=8192 exceeding default 1 GiB.
+            return FakeConfig(1_174_932_992 if FakeBuffer.num_sms >= 48 else 587_466_496, 1_300_000_000)
+
+        @staticmethod
+        def get_combine_config(num_ranks: int):
+            assert num_ranks == 16
+            return FakeConfig(512_000_000, 147_002_368)
+
+    fake_deep_ep = ModuleType("deep_ep")
+    fake_deep_ep.Buffer = FakeBuffer
+    monkeypatch.setitem(sys.modules, "deep_ep", fake_deep_ep)
+
+    class FakeHTManager:
+        def __init__(self):
+            self.internode = True
+            self.num_sms = 20
+            self.world_size = 16
+            self.hidden_bytes = 8192 * 2
+
+        def _make_all2all_kwargs(self):
+            return {
+                "group": "g",
+                "num_nvl_bytes": 1024 * 1024 * 1024,
+                "num_rdma_bytes": 1024 * 1024 * 1024,
+                "low_latency_mode": False,
+                "num_qps_per_rank": 10,
+                "explicitly_destroy": True,
+            }
+
+        def set_num_sms(self, num_sms: int):
+            FakeBuffer.set_num_sms(num_sms)
+
+    mod = ModuleType(deepep_ht_sm.TARGET_MODULE)
+    mod.DeepEPHTAll2AllManager = FakeHTManager
+    assert deepep_ht_sm.apply_to_module(mod) is True
+
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", "48")
+    kwargs = FakeHTManager()._make_all2all_kwargs()
+    assert FakeBuffer.num_sms == 48
+    assert kwargs["num_qps_per_rank"] == 24
+    assert kwargs["num_nvl_bytes"] == 1_174_932_992
+    assert kwargs["num_rdma_bytes"] == 1_300_000_000
+
+
+def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
+    from hcu_adapter.bridges import vllm_model_load
+    from vllm.platforms import current_platform
+
+    class _BlockDeepEP:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "deep_ep" or fullname.startswith("deep_ep."):
+                raise ModuleNotFoundError("No module named 'deep_ep'", name="deep_ep")
+            return None
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_PREFILL_DELAYER", raising=False)
+    monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_PREFILL_EP_IDLE", "1")
+
+    # Remove cached modules so import_module(HT_PREPARE_MODULE) actually triggers import deep_ep.
+    for mod_name in list(sys.modules):
+        if (
+            mod_name == "deep_ep"
+            or mod_name.startswith("deep_ep.")
+            or mod_name == deepep_ht_sm.HT_PREPARE_MODULE
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    blocker = _BlockDeepEP()
+    monkeypatch.setattr(sys, "meta_path", [blocker, *sys.meta_path])
+
+    registered = []
+    monkeypatch.setattr(
+        vllm_model_load,
+        "register_post_model_load",
+        lambda owner, cb: registered.append((owner, cb)),
+    )
+
+    spec = activation.extension_spec()
+    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
+
+    registered.clear()
+    spec.activate(
+        SimpleNamespace(
+            vllm_version="0.33.0",
+            requested_capabilities=frozenset({"prefill-ep-idle"}),
+        )
+    )
+    assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"

@@ -274,15 +274,69 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             len(new_computed_blocks) > 0
             and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
         )
-        if (
-            self.mamba_cache_mode == "align"
-            and not apply_admission_cap
-            and not same_step_hit
-        ):
-            self._req_chunk_ranges[request_id] = (
-                total_computed_tokens,
-                num_tokens_main_model,
-            )
+        if self.mamba_cache_mode == "align" and not same_step_hit:
+            if not apply_admission_cap:
+                self._req_chunk_ranges[request_id] = (
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                )
+            # When synchronous external prefix import resumes mid-block and
+            # crosses into a newer physical block in the same allocate_slots()
+            # call, allocate_external_computed_blocks() reserves 1 initial-state
+            # block before allocate_new_blocks() reserves the new running-state
+            # block (plus any checkpoint / speculative blocks). Include that
+            # external initial-state block in the admission estimate so
+            # allocate_slots() never passes admission and then fails allocation.
+            if (
+                total_computed_tokens > num_local_computed_tokens
+                and request_id not in self.num_cached_block
+            ):
+                ext_blocks = (
+                    total_computed_tokens + self.block_size - 1
+                ) // self.block_size
+                end_blocks = (
+                    num_tokens_main_model + self.block_size - 1
+                ) // self.block_size
+                existing = len(new_computed_blocks) + len(self.req_to_blocks[request_id])
+                if existing < ext_blocks < end_blocks:
+                    num_required_blocks = end_blocks + self.num_speculative_blocks
+                    uncapped = num_required_blocks - existing
+                    has_partial_hit = (
+                        self._has_partial_local_hit(
+                            new_computed_blocks, num_local_computed_tokens
+                        )
+                        or request_id in self._partial_hit_reqs
+                    )
+                    if has_partial_hit:
+                        uncapped = max(uncapped, 0) + 1
+                    if apply_admission_cap:
+                        checkpoint_position = (
+                            managers.get_mamba_prefill_checkpoint_position(
+                                num_tokens_main_model,
+                                self.cache_hit_alignment_tokens,
+                                self.drop_eagle_checkpoint_block,
+                                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                            )
+                        )
+                        checkpoint_block = int(
+                            self._needs_internal_checkpoint(
+                                request_id,
+                                total_computed_tokens,
+                                num_tokens_main_model,
+                                checkpoint_position,
+                                prefill_end,
+                            )
+                        )
+                    else:
+                        checkpoint_block = int(request_id in self._checkpoints)
+                    blocks_allocated = request_id in self._allocated_block_reqs
+                    cap = 1 + int(has_partial_hit) + checkpoint_block + 1
+                    if not blocks_allocated:
+                        cap += self.num_speculative_blocks
+                    num_evictable = self._get_num_evictable_blocks(new_computed_blocks)
+                    adjusted = min(uncapped, cap) + num_evictable
+                    if adjusted > result:
+                        result = adjusted
         return result
 
     @functools.wraps(original["pop_blocks_for_free"])
