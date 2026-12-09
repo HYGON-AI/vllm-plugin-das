@@ -84,8 +84,15 @@ def test_native_varlen_admission_and_nonuniform_decode_split(monkeypatch, builde
 
 
 def test_all_target_cache_groups_admit_device_varlen_without_changing_core(monkeypatch):
+    import ast
+    import hashlib
+    import inspect
+    from hcu_vllm_das.models.hy_v4_flash import indexpool_cache, hisparse_planner_compat
     from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 
+    digest = hashlib.sha256(ast.dump(ast.parse(inspect.getsource(indexpool_cache)),
+                                    include_attributes=False).encode()).hexdigest()
+    assert hisparse_planner_compat._ABI[indexpool_cache.__name__] == digest
     monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     cfg = NS(speculative_config=spec(), use_v2_model_runner=True,
              parallel_config=NS(prefill_context_parallel_size=1,
