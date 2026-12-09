@@ -570,6 +570,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
 
     def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
+        if self.enable_adaptive_verification:
+            batch = hidden.shape[0]
+            # Core's sampler also updates the online acceptance estimator.
+            return self.sample_draft(
+                hidden,
+                self.anchors[:batch] + step,
+                self.idx_mapping[:batch],
+                self.temperature,
+                self.seeds,
+                self._step_cols[step],
+                self.draft_logits,
+            )
         if self.draft_logits is None:
             return self.model.greedy_draft_tokens(hidden)
         batch = hidden.shape[0]

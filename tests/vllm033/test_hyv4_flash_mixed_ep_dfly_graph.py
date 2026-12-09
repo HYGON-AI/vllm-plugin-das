@@ -86,3 +86,31 @@ def test_mixed_pd_remains_native_consumer_only(monkeypatch, tp, dp):
     cfg.kv_transfer_config.kv_role = 'kv_producer'
     with pytest.raises(ValueError, match='consumer'):
         runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('tp,dp', [(2, 4), (4, 2)])
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_adaptive_window_contract_preserves_mixed_target_and_draft(monkeypatch, tp, dp, adaptive):
+    from vllm.compilation import breakable_cudagraph
+    from hcu_vllm_das.models.hy_v4_flash.dfly_adaptive import requested
+    from hcu_vllm_das.models.hy_v4_flash.swa import FlashSparseMetadataBuilder
+
+    monkeypatch.setattr(breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
+    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_MIXED_EP_DFLY', '1')
+    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
+    cfg = mixed_configuration(monkeypatch, tp, dp)
+    cfg.speculative_config.enable_adaptive_verification = adaptive
+    cfg.speculative_config.parallel_drafting = False
+    before = deepcopy(cfg)
+    runtime.validate_config(cfg)
+    assert graph.enabled(cfg) and requested(cfg.speculative_config) is adaptive
+    assert FlashSparseMetadataBuilder.get_varlen_cudagraph_max_query_len(cfg, None) == (6 if adaptive else None)
+    assert cfg == before
+    draft = make_rank_local_draft_parallel(cfg.parallel_config)
+    graph.validate_runtime_parallel(draft, cfg.model_config, cfg.parallel_config)
+    assert (draft.tensor_parallel_size, draft.data_parallel_size) == (tp, dp)
+    assert draft.enable_expert_parallel is False
+    if adaptive:
+        monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV')
+        with pytest.raises(ValueError, match='explicit opt-in'):
+            FlashSparseMetadataBuilder.get_varlen_cudagraph_max_query_len(cfg, None)

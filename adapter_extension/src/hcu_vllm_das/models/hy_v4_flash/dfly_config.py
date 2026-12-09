@@ -217,8 +217,9 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                        else self.enforce_eager)
         if target.enforce_eager and not draft_eager:
             raise ValueError("DFly draft graphs require target graphs to be enabled")
+        from .dfly_adaptive import requested as adaptive_requested
+        adaptive_requested(self)
         if (self.parallel_drafting
-                or self.enable_adaptive_verification
                 or self.rejection_sample_method not in ("standard", "synthetic")
                 or self.use_local_argmax_reduction
                 or self.draft_lm_head_quantization is not None
