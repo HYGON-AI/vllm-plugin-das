@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """gfx938 small-row QSA score packing with the installed native top-k."""
 import os
+import weakref
 from functools import wraps
 import torch
 
@@ -47,7 +48,13 @@ def validate_live():
     from vllm.models.qwen4_exp.amd.ops import qsa
     from .low_latency_qsa_headpack_candidate import score
     rows=[]
-    for args in _live.values():
+    expired=0
+    for key, refs in list(_live.items()):
+        args=tuple(ref() if isinstance(ref,weakref.ReferenceType) else ref for ref in refs)
+        if any(isinstance(ref,weakref.ReferenceType) and arg is None for ref,arg in zip(refs,args)):
+            del _live[key]
+            expired+=1
+            continue
         q,k,table,req,pos,lens,token_topk,ratio,_,single,maxlen=args
         # Short and long graphs share their live GPU inputs. The last captured
         # Python bound can be shorter than the request most recently replayed.
@@ -66,7 +73,7 @@ def validate_live():
                          visible=vis.tolist(),visible_exact=bool(torch.equal(vis,vis2)),
                          scores_exact=bool(torch.equal(ref[mask],got[mask])),
                          expanded_multiset_exact=bool(torch.equal(old.sort(-1).values,new.sort(-1).values))))
-    return dict(profiles=rows,scope='Explicit diagnostic reads actual graph input buffers after completed requests; no cached outputs are reused')
+    return dict(profiles=rows,expired_profiles=expired,scope='Explicit diagnostic reads surviving graph input buffers after completed requests; no cached outputs are reused')
 
 def enable():
     global _original
@@ -90,7 +97,10 @@ def enable():
         _stats['profiles'].setdefault(key,dict(q_shape=list(q.shape),q_stride=list(q.stride()),q_dtype=str(q.dtype),cache_dtype=str(k_cache.dtype),table_width=page_table.shape[1],max_seq_len=max_seq_len))
         if os.getenv('HCU_QWEN4_QSA_LIVE_DIAGNOSTIC','1')=='1' and torch.cuda.is_current_stream_capturing():
             live_key=(q.shape[0],str(q.dtype),str(k_cache.dtype))
-            if live_key in _live or len(_live)<4:_live[live_key]=args
+            # Diagnostic inputs must not own graph-profiling KV views: one view
+            # can otherwise retain the entire temporary unified KV allocation.
+            if live_key in _live or len(_live)<4:
+                _live[live_key]=tuple(weakref.ref(arg) if isinstance(arg,torch.Tensor) else arg for arg in args)
         return _select(*args)
     selected._hcu_headpack_native=True
     qsa.qsa_select_paged_tokens=selected
