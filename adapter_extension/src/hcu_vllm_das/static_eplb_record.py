@@ -250,16 +250,16 @@ class RecordSession:
 
     def step(self) -> None:
         if self._flush_requested:
-            self.flush()
-            self._finalized = True
             self._flush_requested = False
+            self.flush(terminal=True)
+            self._finalized = True
             return
         self.steps += 1
         if self.flush_file is not None or self.steps % self.options.record_step_interval:
             return
         self.flush()
 
-    def flush(self) -> str | None:
+    def flush(self, *, terminal: bool = False) -> str | None:
         """Sum load across EP ranks and rewrite the proposal from rank 0."""
         from vllm.distributed import get_ep_group, get_node_count
 
@@ -278,6 +278,11 @@ class RecordSession:
         if int(total.sum().item()) == 0:
             # No routed token has been observed yet; a proposal built from an
             # all-zero load would be an arbitrary permutation, not a placement.
+            if terminal:
+                raise ValueError(
+                    'static EPLB calibration cannot finalize: no routed tokens '
+                    'across the EP group. Remove record_flush_file and collect '
+                    'calibration traffic before requesting a new map.')
             return None
         device_group = group.device_group
         if device_group.rank() != 0:
@@ -289,8 +294,9 @@ class RecordSession:
             num_nodes=get_node_count(),
             num_ranks=device_group.size(),
         )
+        output = Path(self.options.expert_map_record_path).expanduser()
         self.last_sha256 = write_offline_map(
-            self.options.expert_map_record_path, rows,
+            output, rows,
             model_key=self.model_key,
             model_name=self.cfg.model_config.model,
             num_logical=self.num_logical,
@@ -307,7 +313,7 @@ class RecordSession:
             summary = summarize_load(total, rows, num_ranks=device_group.size())
             summary.update(map_sha256=self.last_sha256, steps=self.steps,
                            model_name=self.cfg.model_config.model)
-            _atomic_write(Path(self.options.expert_map_record_path + '.load.json'),
+            _atomic_write(output.with_name(output.name + '.load.json'),
                           json.dumps(summary, sort_keys=True, allow_nan=False).encode())
         self.writes += 1
         if self._logger is not None:

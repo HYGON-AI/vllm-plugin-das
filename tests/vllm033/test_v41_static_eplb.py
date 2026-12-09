@@ -39,7 +39,7 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
         load=None, unpadded=[counter], num_logical=384, num_groups=1, model_key='model',
     )
     calls = []
-    monkeypatch.setattr(session, 'flush', lambda: calls.append(session.steps))
+    monkeypatch.setattr(session, 'flush', lambda *, terminal: calls.append((session.steps, terminal)))
     assert session.prepare(64) and int(counter) == 64
     session.step()
     assert session.steps == 1 and not calls
@@ -49,7 +49,7 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
     # Zero local rows must still participate in the final EP reduction.
     assert session.prepare(0) and int(counter) == 0
     session.step()
-    assert calls == [1]
+    assert calls == [(1, True)]
     assert not session.prepare(64) and int(counter) == 0
 
 
@@ -93,7 +93,7 @@ def _run_terminal_flush_race(rank, directory, marker_created):
             assert session.prepare(rows)
             assert int(session.unpadded[0]) == 0
             participants = torch.ones(1)
-            with patch.object(session, "flush", side_effect=lambda: dist.all_reduce(participants)):
+            with patch.object(session, "flush", side_effect=lambda **kw: dist.all_reduce(participants)):
                 session.step()
             assert participants.item() == 2
             assert not session.prepare(rows)
@@ -105,6 +105,104 @@ def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
     mp = torch.multiprocessing
     marker_created = mp.get_context("spawn").Event()
     mp.spawn(_run_terminal_flush_race, args=(tmp_path, marker_created), nprocs=2)
+
+
+def _run_empty_terminal_flush(rank, directory):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    dist.init_process_group("gloo", init_method=(directory / "store").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        start, finish = directory / "start", directory / "finish"
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD,
+                   device_group=dist.group.WORLD)
+        options = runtime.read_options(NS(additional_config={"hcu_static_eplb": {
+            "record_start_file": str(start), "record_flush_file": str(finish),
+            "expert_map_record_path": str(directory / "map.json"),
+        }}))
+        cfg = NS(model_config=NS(model="test", hf_config=NS(), quantization="hcu_dsv41_channel_fp8"),
+                 kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+        session = RecordSession(model=None, cfg=cfg, options=options,
+                                load=torch.zeros((1, 2), dtype=torch.int32),
+                                unpadded=[torch.tensor(0)], num_logical=2, num_groups=1,
+                                model_key="model")
+        with patch("vllm.distributed.get_ep_group", return_value=group), \
+                patch("vllm.distributed.get_node_count", return_value=1), \
+                patch("vllm.forward_context.get_forward_context", return_value=NS(attn_metadata={})):
+            assert session.prepare(1)
+            with pytest.raises(ValueError, match="no routed tokens across the EP group"):
+                session.step()
+            assert session.steps == session.writes == 0
+            if rank == 0:
+                assert (directory / "map.json").read_text() == "previous map"
+                assert not (directory / "map.json.load.json").exists()
+                finish.unlink()
+                start.touch()
+            dist.barrier()
+            # Only the non-writer rank receives a sample. Its load must be
+            # included before the writer decides whether this run is empty.
+            if session.prepare(rank):
+                session.load[0, 1] += session.unpadded[0]
+                session.step()
+            dist.barrier()
+            if rank == 0:
+                finish.touch()
+            assert session.prepare(0)
+            session.step()
+            assert not session.prepare(1)
+            assert session.writes == int(rank == 0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_stale_flush_marker_before_first_sample_reports_empty_on_every_rank(tmp_path):
+    import json
+    from hashlib import sha256
+
+    (tmp_path / "finish").touch()
+    output = tmp_path / "map.json"
+    output.write_text("previous map")
+    torch.multiprocessing.spawn(_run_empty_terminal_flush, args=(tmp_path,), nprocs=2)
+    summary = json.loads((tmp_path / "map.json.load.json").read_text())
+    assert summary["logical_expert_load"] == [[0, 1]]
+    assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("first,second", [
+    ("expert_map_record_path", "record_start_file"),
+    ("expert_map_record_path", "record_flush_file"),
+    ("record_start_file", "record_flush_file"),
+])
+@pytest.mark.parametrize("alias", ["dot", "parent", "relative", "home", "symlink", "hardlink"])
+def test_calibration_paths_reject_aliases(tmp_path, monkeypatch, first, second, alias):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "subdir").mkdir()
+    paths = dict(expert_map_record_path="map", record_start_file="start", record_flush_file="finish")
+    target = tmp_path / "marker"
+    paths[first] = str(target)
+    if alias == "symlink":
+        (tmp_path / "link").symlink_to(target)  # Also covers a not-yet-created marker.
+        paths[second] = "link"
+    elif alias == "hardlink":
+        target.touch()
+        (tmp_path / "link").hardlink_to(target)
+        paths[second] = "link"
+    else:
+        paths[second] = {"dot": f"{tmp_path}/./marker", "parent": "subdir/../marker", "relative": "marker",
+                         "home": "~/marker"}[alias]
+    with pytest.raises(runtime.StaticEplbError, match="distinct calibration paths"):
+        runtime.read_options(NS(additional_config={"hcu_static_eplb": paths}))
+
+
+def test_periodic_calibration_rejects_map_as_start_marker(tmp_path):
+    paths = dict(expert_map_record_path=str(tmp_path / "map"), record_start_file=f"{tmp_path}/./map")
+    with pytest.raises(runtime.StaticEplbError, match="distinct calibration paths"):
+        runtime.read_options(NS(additional_config={"hcu_static_eplb": paths}))
 
 
 def static_config(cfg, *, recording=False):

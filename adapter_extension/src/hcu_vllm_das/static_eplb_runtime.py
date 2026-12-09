@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
+from pathlib import Path
 from types import MethodType
 
 import torch
@@ -69,7 +70,25 @@ def _optional_path(payload, name):
         return None
     if not isinstance(value, str) or not value.strip():
         raise StaticEplbError(f'{_CONFIG_KEY}.{name} must be a nonempty string')
-    return value
+    return str(Path(value).expanduser().absolute())
+
+
+def _check_calibration_paths(*paths: str | None) -> None:
+    # Resolve aliases for comparison only. Atomic map writes replace the
+    # configured directory entry, including when that entry is a symlink.
+    targets = [Path(path).resolve() for path in paths if path is not None]
+    if len(set(targets)) != len(targets):
+        raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {targets}')
+    inodes = set()
+    for target in targets:
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            continue
+        inode = (stat.st_dev, stat.st_ino)
+        if inode in inodes:
+            raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {target}')
+        inodes.add(inode)
 
 
 def read_options(cfg):
@@ -97,11 +116,12 @@ def read_options(cfg):
         raise StaticEplbError(f'{_CONFIG_KEY}.record_start_file requires calibration mode')
     if flush_file is not None and (
             record_path is None or start_file is None
-            or len({record_path, start_file, flush_file}) != 3
             or 'record_step_interval' in payload):
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_flush_file requires distinct calibration paths '
             'and replaces record_step_interval')
+    if start_file is not None:
+        _check_calibration_paths(record_path, start_file, flush_file)
     redundant = payload.get('num_redundant_experts', 0)
     if type(redundant) is not int or redundant < 0:
         raise StaticEplbError(

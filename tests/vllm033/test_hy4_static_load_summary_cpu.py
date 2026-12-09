@@ -1,5 +1,6 @@
 """Calibration publishes measured logical counts separately from estimated balance."""
 import json
+from hashlib import sha256
 from types import SimpleNamespace as NS
 
 import pytest
@@ -28,26 +29,35 @@ def test_empty_layer_has_finite_balance_summary():
     json.dumps(summary, allow_nan=False)
 
 
-def test_standard_calibration_flush_writes_observed_load_sidecar(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fp8_mega', [False, True], ids=['hy4', 'v41-fp8-megamoe'])
+def test_calibration_flush_writes_observed_load_beside_map(tmp_path, monkeypatch, fp8_mega):
     from vllm import distributed
 
-    output = tmp_path/'map.json'
-    cfg = NS(model_config=NS(model='/models/current', hf_config=NS(
-        model_type='hy_v4', hy4_standard_vl=True)))
-    opts = NS(expert_map_record_path=str(output), num_redundant_experts=2,
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    output = tmp_path / 'home/maps/map.json'
+    if fp8_mega:
+        cfg = NS(model_config=NS(model='/models/current', hf_config=NS(),
+                                 quantization='hcu_dsv41_channel_fp8'),
+                 kernel_config=NS(moe_backend='deep_gemm_mega_moe'))
+    else:
+        cfg = NS(model_config=NS(model='/models/current', hf_config=NS(
+            model_type='hy_v4', hy4_standard_vl=True)))
+    opts = NS(expert_map_record_path='~/maps/map.json', num_redundant_experts=2,
               record_step_interval=1)
     session = record.RecordSession(model=object(), cfg=cfg, options=opts,
         load=torch.tensor([[10, 0, 0, 0]], dtype=torch.int32),
         unpadded=[torch.tensor(0)], num_logical=4, num_groups=1,
-        model_key='HYV4ForCausalLM')
+        model_key='DeepseekV41LLMForCausalLM' if fp8_mega else 'HYV4ForCausalLM')
     group = NS(device_group=NS(rank=lambda: 0, size=lambda: 2))
     monkeypatch.setattr(distributed, 'get_ep_group', lambda: group)
     monkeypatch.setattr(distributed, 'get_node_count', lambda: 1)
     monkeypatch.setattr(record, 'propose_rows', lambda *a, **kw: ((0, 1, 2, 0, 3, 1),))
     session.step()
     assert session.writes == 1
-    data = json.loads((tmp_path/'map.json.load.json').read_text())
-    assert data['map_sha256'] == session.last_sha256
+    data = json.loads((output.parent / 'map.json.load.json').read_text())
+    assert not (tmp_path / '~').exists()
+    assert data['map_sha256'] == session.last_sha256 == sha256(output.read_bytes()).hexdigest()
     assert data['steps'] == 1
     assert data['logical_expert_load'] == [[10, 0, 0, 0]]
     assert data['proposed_load_is_measured'] is False
