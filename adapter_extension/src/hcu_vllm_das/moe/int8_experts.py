@@ -25,7 +25,7 @@ def _parallel_supported(p):
     if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
-    return not p.use_ep or (p.ep_size == 2 and p.tp_size == 1)
+    return not p.use_ep or (p.ep_size in (2, 8) and p.tp_size == 1)
 
 
 def config_rejection(config):
@@ -39,15 +39,16 @@ def config_rejection(config):
     p = m.moe_parallel_config
     if not _parallel_supported(p):
         return 'INT8 ASM topology is not validated (static TP-only EP2 or ordinary TP)'
-    if p.use_ep and (
-        m.in_dtype != torch.bfloat16 or m.num_experts != 256
-        or m.num_logical_experts != 256 or m.num_local_experts != 128
-        or m.hidden_dim != 2048 or m.intermediate_size_per_partition != 512
-        or m.experts_per_token != 8 or m.elastic_ep_max_dp_size not in (None, 1)
-    ):
-        return 'INT8 ASM EP2 requires qualified BF16 E256/local128/H2048/N512/top8'
-    if p.use_ep and _device_architecture() not in ('gfx936', 'gfx938'):
-        return 'INT8 ASM EP2 requires a gfx936 or gfx938 worker device'
+    if p.use_ep:
+        geometry=(m.num_experts,m.num_logical_experts,m.num_local_experts,
+                  m.hidden_dim,m.intermediate_size_per_partition,m.experts_per_token)
+        expected={2:(256,256,128,2048,512,8),8:(192,192,24,4096,1536,8)}
+        if (m.in_dtype != torch.bfloat16 or geometry != expected.get(p.ep_size)
+                or m.elastic_ep_max_dp_size not in (None,1)):
+            return 'INT8 EP geometry unsupported; EP8 requires Hy3 BF16 E192/local24/H4096/I1536/top8'
+        arches=('gfx936',) if p.ep_size==8 else ('gfx936','gfx938')
+        if _device_architecture() not in arches:
+            return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:
         return 'INT8 ASM shared expert fusion is not validated'
     if (m.hidden_dim != m.hidden_dim_unpadded
@@ -158,9 +159,9 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                     or expert_map.numel() != global_num_experts
                     or expert_map.dtype != torch.int32 or not expert_map.is_contiguous()
                     or expert_map.device != hidden_states.device
-                    or tuple(w1.shape) != (128, 1024, 2048)
-                    or tuple(w2.shape) != (128, 2048, 512)
-                    or hidden_states.ndim != 2 or hidden_states.shape[1] != 2048
+                    or tuple(w1.shape) != (self.moe_config.num_local_experts, 2*self.moe_config.intermediate_size_per_partition, self.moe_config.hidden_dim)
+                    or tuple(w2.shape) != (self.moe_config.num_local_experts, self.moe_config.hidden_dim, self.moe_config.intermediate_size_per_partition)
+                    or hidden_states.ndim != 2 or hidden_states.shape[1] != self.moe_config.hidden_dim
                     or hidden_states.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
                     or tuple(topk_ids.shape) != (hidden_states.shape[0], 8)):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
@@ -171,7 +172,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
-            asm_only=True, allow_ep_global_profile=ep,
+            asm_only=not (ep and self.moe_config.moe_parallel_config.ep_size==8),
+            allow_ep_global_profile=ep and self.moe_config.moe_parallel_config.ep_size==2,
             output=output,
         )
         if result is not output:
