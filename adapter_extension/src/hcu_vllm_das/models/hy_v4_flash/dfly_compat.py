@@ -217,6 +217,15 @@ def validate_dfly_runtime(vllm_config) -> None:
             enforce_eager=target.enforce_eager, allow_pcp_producer=producer,
             allow_decode_graph=(requested(target, vllm_config.speculative_config.target_parallel_config)
                                 and vllm_config.speculative_config.enforce_eager is True))
+    elif target.hf_text_config.model_type == 'hy_v4_flash':
+        from .ep_dfly_graph import requested, validate_runtime_parallel
+        owner = vllm_config.speculative_config.target_parallel_config
+        if requested(target, owner):
+            validate_runtime_parallel(p, target, owner)
+        elif any(getattr(p, field, 1) != 1 for field in (
+                'data_parallel_size', 'pipeline_parallel_size',
+                'prefill_context_parallel_size', 'decode_context_parallel_size')):
+            raise ValueError('DFly requires DP/PP/PCP/DCP=1 outside the explicit EP Graph trial')
     elif any(getattr(p, field, 1) != 1 for field in (
         "data_parallel_size", "pipeline_parallel_size",
         "prefill_context_parallel_size", "decode_context_parallel_size")):

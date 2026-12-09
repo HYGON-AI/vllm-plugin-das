@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit eager, bounded DP/EP model admission for native1536 LL trials."""
+"""Explicit bounded DP/EP model admission for native1536 LL trials."""
 
 
 def requested(model):
@@ -23,6 +23,7 @@ def transport_capacity(config):
 
 def validate_config(config, *, enable_eplb=False):
     from .pd_runtime import parallel_pd_enabled
+    from .ep_dfly_graph import enabled as ep_dfly_graph
 
     model, parallel = config.model_config, config.parallel_config
     if not requested(model):
@@ -39,11 +40,12 @@ def validate_config(config, *, enable_eplb=False):
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance'))
             or enable_eplb or parallel.eplb_config.num_redundant_experts != 0):
         raise ValueError('Native1536 LL trial requires intranode TP1DP4/8, TP2DP2/4 or TP4DP2 with EP=TP*DP')
-    if (not model.enforce_eager or not config.use_v2_model_runner
+    graph = ep_dfly_graph(config)
+    if ((not model.enforce_eager and not graph) or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash'
             or model.quantization != 'compressed-tensors'
             or config.kernel_config.moe_backend != 'deep_gemm'
-            or config.speculative_config is not None
+            or (config.speculative_config is not None and not graph)
             or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
             or config.lora_config is not None or config.attention_config.hisparse_config is not None):
         raise ValueError('Native1536 LL model trial requires eager W4A8, native MRV2 and local KV')

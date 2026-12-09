@@ -277,6 +277,11 @@ def validate_w4a8_execution(vllm_config):
     from .fullgraph_runner import is_qualified_config
 
     breakable = is_breakable_cudagraph_enabled()
+    from .ep_dfly_graph import enabled as ep_dfly_graph
+    if ep_dfly_graph(vllm_config):
+        if breakable:
+            raise ValueError('Flash EP DFly trial uses the native non-breakable Graph manager')
+        return True
     if not (is_qualified_config(vllm_config, breakable=breakable)
             or _admits_image_prefix_graph(vllm_config, breakable=breakable)):
         raise NotImplementedError(

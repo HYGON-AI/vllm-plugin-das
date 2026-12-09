@@ -170,6 +170,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self._flash_pd = False
         from ..hy4_standard.decode_graph import enabled as standard_decode_graph
         self._allows_graph_target = standard_decode_graph(vllm_config)
+        from .ep_dfly_graph import enabled as ep_dfly_graph
+        self._flash_ep_graph = ep_dfly_graph(vllm_config)
         if not hisparse and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
@@ -736,10 +738,15 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 num_speculative_tokens = 0
         batch = self.max_num_reqs if dummy_run and is_profile else input_batch.num_reqs
         from .dfly_topology import validate_rank_local_dfly_step
-        validate_rank_local_dfly_step(
-            self.dp_size, self.dp_rank, dp_sync_state,
-            local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
-            allow_graph_target=getattr(self, "_allows_graph_target", False))
+        if getattr(self, '_flash_ep_graph', False):
+            from .ep_dfly_graph import validate_step
+            validate_step(self.dp_size, self.dp_rank, dp_sync_state,
+                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run)
+        else:
+            validate_rank_local_dfly_step(
+                self.dp_size, self.dp_rank, dp_sync_state,
+                local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+                allow_graph_target=getattr(self, "_allows_graph_target", False))
         query_width = self.num_query_per_req
         count = batch * query_width
         if batch > self.max_num_reqs or count > self.max_num_tokens:

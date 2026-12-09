@@ -6,6 +6,7 @@ installed dispatch, checkpoint loading or full-model inference.
 """
 import ast
 from copy import deepcopy
+from functools import partial
 import math
 import os
 from pathlib import Path
@@ -123,7 +124,8 @@ def test_video_extras_receive_rope_and_decode_delta(extra, frames, trailing):
 ])
 @pytest.mark.parametrize("field", ["revision", "code_revision"])
 def test_dfly_revision_tracks_target(field, target_revision, explicit, valid):
-    ns = {"torch": torch, "deepcopy": deepcopy,
+    ns = {"torch": torch, "deepcopy": deepcopy, "partial": partial,
+          "_copy_derived_dfly_config": lambda derived, _: deepcopy(derived),
           "derive_flash_dfly_config": lambda _: NS(num_attention_heads=32,
               dfly_intermediate_size=64, hidden_correction_intermediate_size=64),
           "ModelConfig": lambda **kw: NS(**kw), "validate_flash_quant_config": lambda _: None}
@@ -132,7 +134,8 @@ def test_dfly_revision_tracks_target(field, target_revision, explicit, valid):
                 supports_multimodal_inputs=False, enforce_eager=True, model="repo/model",
                 model_weights=None, quantization=None, hf_config=NS(), revision=None,
                 code_revision=None, tokenizer="repo/model", tokenizer_mode="auto",
-                trust_remote_code=False, allowed_local_media_path="", allowed_media_domains=None,
+                trust_remote_code=False, skip_tokenizer_init=False,
+                allowed_local_media_path="", allowed_media_domains=None,
                 seed=0, tokenizer_revision="tokenizer-sha", max_model_len=8192,
                 max_logprobs=20, config_format="auto")
     setattr(target, field, target_revision)

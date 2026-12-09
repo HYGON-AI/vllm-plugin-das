@@ -231,9 +231,12 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
         if shared_experts is not None or shared_experts_input is not None:
             raise ValueError('Flash shared experts execute outside the latent routed factory')
         if getattr(self, '_runner_owned', False):
-            from .deepep1536_phase import is_active
+            from .deepep1536_phase import is_active, mask_graph_inputs
 
-            if not is_active():
+            active = getattr(self, '_active_mask', None)
+            if active is not None:
+                x, topk_weights, topk_ids = mask_graph_inputs(active, x, topk_weights, topk_ids)
+            elif not is_active():
                 # An idle DP rank participates with Core's physical dummy row.
                 x = torch.zeros_like(x)
                 topk_weights = torch.zeros_like(topk_weights)

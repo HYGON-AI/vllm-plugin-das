@@ -36,12 +36,24 @@ def is_active():
     return state['active']
 
 
-def bind_runner(runner, native_class):
+def mask_graph_inputs(active, x, weights, ids):
+    """Replay reads one stable device scalar; no capture-time Python branch."""
+    import torch
+
+    if (active.shape != () or active.dtype != torch.bool
+            or active.device != x.device or weights.device != x.device or ids.device != x.device):
+        raise RuntimeError('Native1536 LL Graph mask must share its input device')
+    return (torch.where(active, x, 0), torch.where(active, weights, 0),
+            torch.where(active, ids, -1))
+
+
+def bind_runner(runner, native_class, *, graph=False):
     previous = getattr(runner, '_hy4_native1536_phase_binding', None)
     if previous is not None:
         pid, execute, prepare = previous
         if (pid != os.getpid() or getattr(runner.execute_model, '__func__', None) is not execute
-                or getattr(runner.prepare_inputs, '__func__', None) is not prepare):
+                or getattr(runner.prepare_inputs, '__func__', None) is not prepare
+                or graph != hasattr(runner, '_hy4_native1536_graph_mask')):
             raise RuntimeError('Native1536 LL runner ownership changed')
         return
     if (type(runner) is not native_class or 'execute_model' in runner.__dict__
@@ -54,11 +66,27 @@ def bind_runner(runner, native_class):
             or tuple(inspect.signature(native_prepare).parameters) != (
                 'scheduler_output', 'batch_req_state', 'batch_desc', 'num_active_loras')):
         raise RuntimeError('Native1536 LL runner phase anchors changed')
+    mask = None
+    if graph:
+        import torch
+        from .deepep1536_w4a8_moe import FlashDeepEP1536Method
+
+        methods = [module.quant_method for module in runner.model.modules()
+                   if isinstance(getattr(module, 'quant_method', None), FlashDeepEP1536Method)]
+        if not methods or any(hasattr(method, '_active_mask') for method in methods):
+            raise RuntimeError('Native1536 LL Graph requires previously unbound target experts')
+        mask = torch.ones((), dtype=torch.bool, device=runner.device)
+        for method in methods:
+            method._active_mask = mask
+        runner._hy4_native1536_graph_mask = mask
 
     @wraps(native_execute)
     def execute(this, *args, **kwargs):
         dummy = kwargs.get('dummy_run', args[2] if len(args) > 2 else False)
         profile = kwargs.get('is_profile', args[4] if len(args) > 4 else False)
+        if mask is not None:
+            # Core bypasses prepare_inputs for empty-DP dummy execution.
+            mask.fill_(not dummy or profile)
         with request_scope(dummy_run=dummy, is_profile=profile):
             return native_execute(*args, **kwargs)
 
@@ -66,6 +94,8 @@ def bind_runner(runner, native_class):
     def prepare(this, *args, **kwargs):
         batch = native_prepare(*args, **kwargs)
         set_active(batch.num_reqs)
+        if mask is not None:
+            mask.fill_(batch.num_reqs > 0)
         return batch
 
     runner.execute_model = MethodType(execute, runner)
@@ -80,8 +110,10 @@ def on_model_loaded(context):
         return
     validate_config(context.vllm_config)
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from .ep_dfly_graph import enabled as ep_dfly_graph
 
-    bind_runner(context.worker.model_runner, GPUModelRunner)
+    bind_runner(context.worker.model_runner, GPUModelRunner,
+                graph=ep_dfly_graph(context.vllm_config))
 
 
 def prepare_runner_binding(config):
