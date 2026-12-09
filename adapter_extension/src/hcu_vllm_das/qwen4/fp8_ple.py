@@ -8,7 +8,13 @@ from pathlib import Path
 
 
 @functools.lru_cache(maxsize=16)
-def _resolve_weight_directory(model_path, revision, download_dir, ignore_patterns):
+def _resolve_weight_directory(
+    model_path, revision, download_dir, ignore_patterns, load_format="auto"
+):
+    if load_format not in (
+        "auto", "hf", "safetensors", "fastsafetensors", "instanttensor", "mistral"
+    ):
+        return None
     if Path(model_path).is_dir():
         return model_path
 
@@ -17,19 +23,19 @@ def _resolve_weight_directory(model_path, revision, download_dir, ignore_pattern
 
     loader = DefaultModelLoader(
         LoadConfig(
-            load_format="safetensors",
+            load_format=load_format,
             download_dir=download_dir,
             ignore_patterns=list(ignore_patterns),
         )
     )
-    directory, _, _, _ = loader._prepare_weights(
+    directory, _, use_safetensors, _ = loader._prepare_weights(
         model_path,
         subfolder=None,
         revision=revision,
-        fall_back_to_pt=False,
+        fall_back_to_pt=True,
         allow_patterns_overrides=None,
     )
-    return directory
+    return directory if use_safetensors else None
 
 
 def _checkpoint_directory(vllm_config):
@@ -43,11 +49,12 @@ def _checkpoint_directory(vllm_config):
         model_config.revision,
         load_config.download_dir,
         tuple(ignore_patterns),
+        load_config.load_format,
     )
 
 
 @functools.lru_cache(maxsize=16)
-def checkpoint_has_bf16_ple_projection(model_path: str, layer_idx: int) -> bool:
+def checkpoint_has_bf16_ple_projection(model_path: str | None, layer_idx: int) -> bool:
     """Inspect safetensors metadata, without materializing model weights.
 
     Some compressed-tensors exports target every Linear but leave the two PLE
@@ -55,6 +62,9 @@ def checkpoint_has_bf16_ple_projection(model_path: str, layer_idx: int) -> bool:
     silently casts the weights and leaves the scale parameters uninitialized.
     Only override the scheme when both serialized projections prove BF16.
     """
+    if model_path is None:
+        return False
+
     from safetensors import safe_open
 
     directory = Path(model_path)
