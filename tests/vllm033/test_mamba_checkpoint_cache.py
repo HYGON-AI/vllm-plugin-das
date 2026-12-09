@@ -456,3 +456,135 @@ def test_checkpoint_builder_handles_mixed_decode_and_prefill_request_rows():
     assert meta is not None
     assert meta.checkpoint_offsets.tolist() == [64]
     assert meta.state_indices.tolist() == [99]
+
+
+def _uniform_128_manager(num_blocks: int, speculative: int = 0):
+    specs = [
+        FullAttentionSpec(
+            block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        MambaSpec(
+            block_size=128,
+            shapes=((1, 1),),
+            dtypes=(torch.float32,),
+            mamba_cache_mode="align",
+            num_speculative_blocks=speculative,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    ]
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+        ],
+    )
+    return KVCacheManager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        scheduler_block_size=128,
+        hash_block_size=64,
+    )
+
+
+def _request_64(name: str, tokens: list[int]) -> Request:
+    return Request(
+        request_id=name,
+        prompt_token_ids=tokens,
+        sampling_params=SamplingParams(max_tokens=17),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(64, sha256),
+    )
+
+
+def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
+    """Exact P1 regression: sync external partial-prefix crossing physical block.
+
+    FA/Mamba block_size=128, hash/alignment=64, retention_interval=0,
+    external_hit=64, prompt=1000, chunk_new=192 (end=256).
+    Needs 2 FA blocks + 2 Mamba blocks (external initial state + running state) = 4.
+    With 3 free blocks, allocate_slots must cleanly return None (not ValueError).
+    With 4 free blocks, allocate_slots must succeed with 0 free blocks remaining.
+    """
+    # Note: KVCacheConfig reserves 1 null block out of num_blocks, so
+    # num_blocks=4 gives 3 free blocks, and num_blocks=5 gives 4 free blocks.
+    mgr_3free = _uniform_128_manager(num_blocks=4, speculative=0)
+    mgr_3free.coordinator.retention_interval = 0
+    assert mgr_3free.block_pool.get_num_free_blocks() == 3
+    req = _request_64("ext-3free", list(range(1000)))
+    assert (
+        mgr_3free.allocate_slots(
+            req,
+            num_new_tokens=192,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+        )
+        is None
+    )
+    assert mgr_3free.block_pool.get_num_free_blocks() == 3
+
+    mgr_4free = _uniform_128_manager(num_blocks=5, speculative=0)
+    mgr_4free.coordinator.retention_interval = 0
+    assert mgr_4free.block_pool.get_num_free_blocks() == 4
+    req4 = _request_64("ext-4free", list(range(1000)))
+    assert (
+        mgr_4free.allocate_slots(
+            req4,
+            num_new_tokens=192,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+        )
+        is not None
+    )
+    assert mgr_4free.block_pool.get_num_free_blocks() == 0
+
+    # Async external load (num_new_tokens=0) stays in block 0: needs 1 FA + 1 Mamba = 2.
+    mgr_async = _uniform_128_manager(num_blocks=3, speculative=0)
+    mgr_async.coordinator.retention_interval = 0
+    assert mgr_async.block_pool.get_num_free_blocks() == 2
+    req_async = _request_64("ext-async", list(range(1000)))
+    assert (
+        mgr_async.allocate_slots(
+            req_async,
+            num_new_tokens=0,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+            delay_cache_blocks=True,
+        )
+        is not None
+    )
+    assert mgr_async.block_pool.get_num_free_blocks() == 0
+
+    # With speculative=3: needs 2 FA + (1 external + 1 running + 3 spec) Mamba = 7.
+    mgr_spec6 = _uniform_128_manager(num_blocks=7, speculative=3)
+    mgr_spec6.coordinator.retention_interval = 0
+    assert mgr_spec6.block_pool.get_num_free_blocks() == 6
+    assert (
+        mgr_spec6.allocate_slots(
+            _request_64("ext-spec6", list(range(1000))),
+            num_new_tokens=192,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+        )
+        is None
+    )
+    mgr_spec7 = _uniform_128_manager(num_blocks=8, speculative=3)
+    mgr_spec7.coordinator.retention_interval = 0
+    assert mgr_spec7.block_pool.get_num_free_blocks() == 7
+    assert (
+        mgr_spec7.allocate_slots(
+            _request_64("ext-spec7", list(range(1000))),
+            num_new_tokens=192,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+        )
+        is not None
+    )
+    assert mgr_spec7.block_pool.get_num_free_blocks() == 0

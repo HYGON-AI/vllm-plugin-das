@@ -727,3 +727,120 @@ def test_proxy_script_imports_first_token_bridge():
         assert mod.stream_first_token is proxy_ft.stream_first_token
     finally:
         sys.modules.pop(spec.name, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expect_release"),
+    [
+        ("http_200_sse_error", True),
+        ("http_200_empty_stream", True),
+        ("http_200_immediate_done", True),
+        ("http_200_missing_ack", True),
+        ("http_500", True),
+        ("http_200_valid_ack", False),
+    ],
+)
+def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
+    mode, expect_release
+):
+    prompt_ids = [10, 20, 30]
+    first_tid = 248046
+    release_calls = []
+
+    def p_post(endpoint, body, headers):
+        return _FakeResponse(
+            json_body={
+                "id": "cmpl-p-ack",
+                "created": 12345,
+                "model": "qwen38-next",
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": "Hi",
+                        "finish_reason": "length",
+                        "prompt_token_ids": prompt_ids,
+                        "token_ids": [first_tid],
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                "kv_transfer_params": {
+                    ft.FIRST_TOKEN_KEY: {
+                        "version": 1,
+                        "prompt_tokens": 3,
+                        "token_id": first_tid,
+                        "terminal": False,
+                    }
+                },
+            }
+        )
+
+    def d_post(endpoint, body, headers):
+        kvp = body["kv_transfer_params"]
+        assert kvp[ft.FIRST_TOKEN_KEY]["release_only"] is True
+        release_calls.append(headers["X-Request-Id"])
+        return _FakeResponse(json_body={})
+
+    def d_stream(endpoint, body, headers):
+        if mode == "http_500":
+            return _FakeResponse(status=500)
+        if mode == "http_200_sse_error":
+            return _FakeResponse(
+                status=200,
+                lines=[
+                    'data: {"error": {"message": "decode failed", "code": 500}}',
+                    "data: [DONE]",
+                ],
+            )
+        if mode == "http_200_empty_stream":
+            return _FakeResponse(status=200, lines=[])
+        if mode == "http_200_immediate_done":
+            return _FakeResponse(status=200, lines=["data: [DONE]"])
+        if mode == "http_200_missing_ack":
+            chunk = {
+                "id": "cmpl-d",
+                "created": 99,
+                "model": "qwen38-next",
+                "object": "text_completion",
+                "choices": [{"index": 0, "text": "x", "finish_reason": "stop"}],
+            }
+            return _FakeResponse(status=200, lines=[f"data: {json.dumps(chunk)}", "data: [DONE]"])
+        chunk = {
+            "id": "cmpl-d",
+            "created": 99,
+            "model": "qwen38-next",
+            "object": "text_completion",
+            "choices": [{"index": 0, "text": " ok", "finish_reason": "stop"}],
+            ft.FIRST_TOKEN_KEY: {
+                "version": 1,
+                "token_id": first_tid,
+                "prompt_tokens": 3,
+            },
+        }
+        return _FakeResponse(status=200, lines=[f"data: {json.dumps(chunk)}", "data: [DONE]"])
+
+    p_client = _FakeClient(post_handler=p_post)
+    d_client = _FakeClient(post_handler=d_post, stream_handler=d_stream)
+    prefill = {
+        "client": p_client,
+        "bootstrap_addr": "10.0.0.1:18998",
+        "dp_engine_id": {0: "eng-p0"},
+    }
+    decode = {"client": d_client}
+    req = {"model": "qwen38-next", "prompt": "hello", "stream": True, "max_tokens": 8}
+
+    async def run():
+        events = [
+            ev
+            async for ev in proxy_ft.stream_first_token(
+                prefill, 0, decode, "/v1/completions", req, "req-ack-test"
+            )
+        ]
+        if proxy_ft._cleanup_tasks:
+            await asyncio.gather(*list(proxy_ft._cleanup_tasks))
+        return events
+
+    asyncio.run(run())
+    if expect_release:
+        assert release_calls == ["req-ack-test-release"]
+    else:
+        assert release_calls == []

@@ -67,11 +67,15 @@ def apply_to_module(module: ModuleType) -> bool:
             # Bind class-wide SM budget before deep_ep.Buffer(**kwargs) is
             # constructed so plain non-DBO HT kernels launch with grid == sms.
             deep_ep.Buffer.set_num_sms(sms)
+            _ensure_buffer_capacity(self, deep_ep, kwargs, sms)
             logger.info(
-                "HCU DeepEP HT bound Buffer.num_sms=%d (internode=%s, qps=%s)",
+                "HCU DeepEP HT bound Buffer.num_sms=%d "
+                "(internode=%s, qps=%s, nvl_bytes=%s, rdma_bytes=%s)",
                 sms,
                 bool(kwargs.get("num_rdma_bytes", 0)),
                 kwargs.get("num_qps_per_rank"),
+                kwargs.get("num_nvl_bytes"),
+                kwargs.get("num_rdma_bytes"),
             )
         return kwargs
 
@@ -247,16 +251,138 @@ def apply_ht_empty_sender_fix_to_module(module: ModuleType) -> bool:
     return True
 
 
+def _resolve_num_ranks(manager: object, kwargs: dict) -> int | None:
+    world_size = getattr(manager, "world_size", None)
+    if isinstance(world_size, int) and world_size > 0:
+        return world_size
+    group = kwargs.get("group")
+    if group is not None:
+        try:
+            import torch.distributed as dist
+
+            size = dist.get_world_size(group)
+            if isinstance(size, int) and size > 0:
+                return size
+        except Exception:
+            return None
+    return None
+
+
+def _resolve_hidden_bytes(manager: object) -> int | None:
+    explicit = getattr(manager, "hidden_bytes", None)
+    if isinstance(explicit, int) and explicit > 0:
+        return explicit
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+        model_config = getattr(vllm_config, "model_config", None)
+        if model_config is None:
+            return None
+        hidden_size = model_config.get_hidden_size()
+        dtype = getattr(model_config, "dtype", None)
+        itemsize = getattr(dtype, "itemsize", 2)
+        if isinstance(hidden_size, int) and hidden_size > 0:
+            return hidden_size * int(itemsize)
+    except Exception:
+        return None
+    return None
+
+
+def _ensure_buffer_capacity(
+    manager: object, deep_ep: object, kwargs: dict, sms: int
+) -> None:
+    """Raise NVL/RDMA buffer bytes when higher SM count exceeds default 1 GiB."""
+    buffer_cls = getattr(deep_ep, "Buffer", None)
+    get_dispatch = getattr(buffer_cls, "get_dispatch_config", None)
+    get_combine = getattr(buffer_cls, "get_combine_config", None)
+    if not callable(get_dispatch) or not callable(get_combine):
+        return
+    num_ranks = _resolve_num_ranks(manager, kwargs)
+    hidden_bytes = _resolve_hidden_bytes(manager)
+    if num_ranks is None or hidden_bytes is None:
+        return
+    try:
+        dispatch_cfg = get_dispatch(num_ranks)
+        combine_cfg = get_combine(num_ranks)
+    except Exception as exc:
+        logger.debug(
+            "Skipping DeepEP buffer capacity hint check for ep=%s, sms=%s: %s",
+            num_ranks,
+            sms,
+            exc,
+        )
+        return
+    req_nvl = max(
+        int(dispatch_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
+        int(combine_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
+    )
+    cur_nvl = int(kwargs.get("num_nvl_bytes", 0))
+    if req_nvl > cur_nvl:
+        logger.info(
+            "HCU DeepEP HT raised num_nvl_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
+            cur_nvl,
+            req_nvl,
+            sms,
+            num_ranks,
+            hidden_bytes,
+        )
+        kwargs["num_nvl_bytes"] = req_nvl
+    cur_rdma = int(kwargs.get("num_rdma_bytes", 0))
+    if cur_rdma > 0:
+        req_rdma = max(
+            int(dispatch_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
+            int(combine_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
+        )
+        if req_rdma > cur_rdma:
+            logger.info(
+                "HCU DeepEP HT raised num_rdma_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
+                cur_rdma,
+                req_rdma,
+                sms,
+                num_ranks,
+                hidden_bytes,
+            )
+            kwargs["num_rdma_bytes"] = req_rdma
+
+
+def _is_missing_deep_ep(exc: ModuleNotFoundError) -> bool:
+    name = getattr(exc, "name", None)
+    return name == "deep_ep" or (isinstance(name, str) and name.startswith("deep_ep."))
+
+
 def apply(module: ModuleType | None = None) -> bool:
     target = import_module(TARGET_MODULE) if module is None else module
     return apply_to_module(target)
 
 
 def apply_ht_per_token_quant(module: ModuleType | None = None) -> bool:
-    target = import_module(HT_PREPARE_MODULE) if module is None else module
+    if module is None:
+        try:
+            target = import_module(HT_PREPARE_MODULE)
+        except ModuleNotFoundError as exc:
+            if _is_missing_deep_ep(exc):
+                logger.debug(
+                    "Optional deep_ep package is unavailable; skipping DeepEP HT per-token quant patch"
+                )
+                return False
+            raise
+    else:
+        target = module
     return apply_ht_per_token_quant_to_module(target)
 
 
 def apply_ht_empty_sender_fix(module: ModuleType | None = None) -> bool:
-    target = import_module(HT_PREPARE_MODULE) if module is None else module
+    if module is None:
+        try:
+            target = import_module(HT_PREPARE_MODULE)
+        except ModuleNotFoundError as exc:
+            if _is_missing_deep_ep(exc):
+                logger.debug(
+                    "Optional deep_ep package is unavailable; skipping DeepEP HT empty-sender fix"
+                )
+                return False
+            raise
+    else:
+        target = module
     return apply_ht_empty_sender_fix_to_module(target)
