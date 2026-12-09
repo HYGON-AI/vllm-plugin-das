@@ -685,3 +685,172 @@ def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(monkeypatch):
     worker.receive_kv("eng-p", {"req-1": pull_meta})
     assert pull_meta.pull_tasks_count == 2
     assert len(scheduled) == 2
+
+
+def test_mooncake_pcp_producer_need_send_counts_decoder_pcp_ranks():
+    """P PCP=2 -> D PCP=2 (TP=1, PP=1): producer need_send must be 2, not 1."""
+    import asyncio
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.tp_rank = 0
+    worker.tp_size = 1
+    worker.pp_size = 1
+    worker.use_mla = False
+    worker.kv_cache_config = SimpleNamespace(has_mamba_layers=True)
+    worker._producer_cache_is_replicated = lambda: False
+    worker.pp_rank = 0
+    worker.pcp_size = 2
+    worker.pcp_rank = 0
+    worker._qwen4_gdn_head_size = 2
+    worker.transfer_topo = SimpleNamespace(
+        handshake_target_ranks=lambda remote_tp: [0]
+    )
+    worker.opaque_packed_storages = set()
+    worker._encoder = MagicMock(encode=lambda r: b"ok")
+    worker.finished_sending_reqs = set()
+    worker.reqs_need_send = {}
+
+    send_meta = mooncake_connector.SendBlockMeta(
+        p_req_id="p-req-1",
+        transfer_id="xfer-1",
+        local_block_ids=[[1]],
+        ready=asyncio.Event(),
+    )
+    send_meta.ready.set()
+    worker.reqs_need_send["xfer-1"] = send_meta
+
+    async def fake_build_params(ready_reqs, meta, local_regions, remote_regions):
+        return ([], [], [], [], None)
+
+    worker._prepare_transfer_regions = lambda meta: ([], [], None)
+    worker._store_peer_layout = lambda meta, local, remote: None
+    worker._build_transfer_params = fake_build_params
+
+    class _FakeSock:
+        def __init__(self):
+            self.sent = []
+
+        async def send_multipart(self, parts):
+            self.sent.append(parts)
+
+    sock = _FakeSock()
+    meta_cls = mooncake_connector.MooncakeXferMetadata
+
+    def _make_meta(d_pcp_rank: int):
+        return meta_cls(
+            req_blocks={"d-req-1": ("xfer-1", [[1]])},
+            remote_hostname="127.0.0.1",
+            remote_port=5000 + d_pcp_rank,
+            remote_tp_rank=0,
+            remote_tp_size=1,
+            remote_pp_size=1,
+            kv_caches_base_addr=[0],
+            block_lens=[16],
+            kv_block_lens=[16],
+            qwen4_gdn_head_size=2,
+            qwen4_gdn_head_rank=d_pcp_rank,
+            remote_pcp_size=2,
+        )
+
+    async def run():
+        # Consumer D0 pulls: need_send resolves to 2, sent=1 -> record stays alive!
+        await worker.send_kv_to_decode(b"d0", sock, _make_meta(0))
+        assert send_meta.need_send == 2
+        assert send_meta.sent == 1
+        assert "xfer-1" in worker.reqs_need_send
+        assert "p-req-1" not in worker.finished_sending_reqs
+
+        # Consumer D1 pulls: sent=2 == need_send -> record popped and finished!
+        await worker.send_kv_to_decode(b"d1", sock, _make_meta(1))
+        assert send_meta.sent == 2
+        assert "xfer-1" not in worker.reqs_need_send
+        assert "p-req-1" in worker.finished_sending_reqs
+
+    asyncio.run(run())
+
+
+def test_qsa_pcp_octave_switches_to_local_positions_before_forward_qsa(monkeypatch):
+    """Octave KV write uses global positions [0..7]; local QSA on rank 1 uses [2,3,4,5]."""
+    import vllm.forward_context as fc
+
+    recorded = {}
+
+    class _FakeImpl:
+        octave_fmt = "fp8_octave"
+        _octave_positions = None
+
+        def do_kv_cache_update(self, layer, k, v, kv_cache, slot_mapping):
+            recorded["kv_update_pos"] = self._octave_positions.tolist()
+
+        def forward_qsa(self, layer, query, key, value, kv_cache, main, output, token_to_req):
+            recorded["forward_qsa_pos"] = self._octave_positions.tolist()
+
+    class _FakeIndexer:
+        raw_key_cache = SimpleNamespace(prefix="raw")
+        compressed_key_cache = SimpleNamespace(prefix="comp")
+
+        def project_qk(self, hidden_states, positions):
+            return hidden_states, hidden_states
+
+        def _update_and_compress(self, full_k, global_positions, raw, compressed):
+            pass
+
+        def _select(self, q, local_compressed, topk_buf):
+            pass
+
+    class _FakeBatch:
+        def __init__(self):
+            self.positions = torch.arange(8, dtype=torch.int64)
+            self.local_index = torch.tensor([2, 3, 4, 5], dtype=torch.int64)
+            self.num_tokens = 4
+            self.global_batch = SimpleNamespace(num_tokens=8, positions=self.positions)
+
+        def gather(self, x):
+            return torch.cat([x, x], dim=0)
+
+    layer = SimpleNamespace(
+        layer_name="qsa.0",
+        impl=_FakeImpl(),
+        indexer=_FakeIndexer(),
+        kv_cache=torch.zeros(1),
+        topk_indices_buffer=torch.zeros((8, 4), dtype=torch.int32),
+    )
+    comp_meta = SimpleNamespace(
+        token_to_req=torch.zeros(8, dtype=torch.int32),
+        num_actual_tokens=8,
+    )
+    main_meta = SimpleNamespace(
+        slot_mapping=torch.arange(8, dtype=torch.int64),
+        num_actual_tokens=8,
+    )
+    monkeypatch.setattr(
+        fc,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={"raw": SimpleNamespace(), "comp": comp_meta, "qsa.0": main_meta}
+        ),
+    )
+    monkeypatch.setattr(
+        qwen4_pcp,
+        "query_metadata",
+        lambda compressed, batch: SimpleNamespace(token_to_req=torch.zeros(4, dtype=torch.int32)),
+    )
+
+    hidden = torch.zeros(4, 8)
+    local_positions = torch.tensor([2, 3, 4, 5], dtype=torch.int64)
+    q = torch.zeros(4, 8)
+    k = torch.zeros(4, 8)
+    v = torch.zeros(4, 8)
+    out = torch.zeros(4, 8)
+
+    tok = qwen4_pcp._BATCH.set(_FakeBatch())
+    try:
+        qwen4_pcp._run_qsa(layer, hidden, local_positions, q, k, v, out)
+    finally:
+        qwen4_pcp._BATCH.reset(tok)
+    assert recorded["kv_update_pos"] == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert recorded["forward_qsa_pos"] == [2, 3, 4, 5]

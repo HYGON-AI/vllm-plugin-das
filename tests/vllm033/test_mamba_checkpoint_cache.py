@@ -588,3 +588,245 @@ def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
         is not None
     )
     assert mgr_spec7.block_pool.get_num_free_blocks() == 0
+
+
+def test_sync_external_prefix_reused_checkpoint_column_no_overcount():
+    # External hit 192 (block 1) continuing to 320 (block 2) with internal
+    # checkpoint at 256 (column 1): imported state and checkpoint share block 1,
+    # so actual allocation is 3 FA + 2 Mamba = 5 blocks (not 6).
+    for full_seq in (False, True):
+        mgr5 = _uniform_128_manager(num_blocks=6, speculative=0)
+        assert mgr5.block_pool.get_num_free_blocks() == 5
+        req = _request_64(f"ext-192-320-{full_seq}", list(range(320)))
+        assert (
+            mgr5.allocate_slots(
+                req,
+                num_new_tokens=128,
+                num_new_computed_tokens=0,
+                new_computed_blocks=None,
+                num_external_computed_tokens=192,
+                full_sequence_must_fit=full_seq,
+            )
+            is not None
+        )
+        assert mgr5.block_pool.get_num_free_blocks() == 0
+
+        mgr4 = _uniform_128_manager(num_blocks=5, speculative=0)
+        assert mgr4.block_pool.get_num_free_blocks() == 4
+        assert (
+            mgr4.allocate_slots(
+                _request_64(f"ext-192-320-tight-{full_seq}", list(range(320))),
+                num_new_tokens=128,
+                num_new_computed_tokens=0,
+                new_computed_blocks=None,
+                num_external_computed_tokens=192,
+                full_sequence_must_fit=full_seq,
+            )
+            is None
+        )
+
+    # Distinct columns: external hit 64 (block 0) -> 384 (block 2) with
+    # checkpoint at 320 (column 1) needs 3 FA + 3 Mamba = 6 blocks.
+    mgr_sep5 = _uniform_128_manager(num_blocks=6, speculative=0)
+    assert (
+        mgr_sep5.allocate_slots(
+            _request_64("ext-64-384-tight", list(range(384))),
+            num_new_tokens=320,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+            full_sequence_must_fit=True,
+        )
+        is None
+    )
+    mgr_sep6 = _uniform_128_manager(num_blocks=7, speculative=0)
+    assert (
+        mgr_sep6.allocate_slots(
+            _request_64("ext-64-384-ok", list(range(384))),
+            num_new_tokens=320,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_external_computed_tokens=64,
+            full_sequence_must_fit=True,
+        )
+        is not None
+    )
+    assert mgr_sep6.block_pool.get_num_free_blocks() == 0
+
+
+def test_mixed_decode_and_short_tail_prefill_checkpoint_builder(caplog):
+    import logging
+    from vllm.model_executor.layers.mamba import checkpoint as ckpt_mod
+    from hcu_vllm_das import mamba_checkpoint_step as step
+
+    step.apply_checkpoint_builder()
+
+    kv_spec = SimpleNamespace(
+        block_size=512,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=32,
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            hash_block_size=32,
+            cache_hit_alignment_tokens=32,
+        ),
+        num_hash_lookahead_tokens=0,
+        speculative_config=None,
+    )
+    builder = ckpt_mod.MambaPrefillCheckpointBuilder(vllm_cfg, kv_spec)
+    # Row 0 is MTP decode (query_len=4), row 1 is short-tail prefill [512, 602)
+    # (query_len=90). request_rows only includes prefill row [1].
+    m = SimpleNamespace(
+        seq_lens_cpu_upper_bound=torch.tensor([120, 602], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 94], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 94], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+    )
+    sched_out = SimpleNamespace()
+    setattr(
+        sched_out,
+        step.TARGETS_ATTRIBUTE,
+        {"gdn.0": {"req-prefill": (77, 512, 602, 576)}},
+    )
+    with (
+        caplog.at_level(logging.DEBUG, logger="vllm.hcu_vllm_das.mamba_checkpoint_step"),
+        step.checkpoint_step_scope(sched_out, ["req-decode", "req-prefill"]),
+        step.checkpoint_layers_scope(["gdn.0"]),
+    ):
+        meta = builder.build(m, request_rows=[1])
+
+    assert meta is not None
+    assert meta.offsets == [64]
+    assert meta.state_indices.tolist() == [77]
+
+
+def test_mrv1_worker_patches_bind_independent_checkpoint_target():
+    from vllm.model_executor.layers.mamba import checkpoint as ckpt_mod
+    from vllm.v1.worker import gpu_model_runner as mrv1_mod
+    from hcu_vllm_das import mamba_checkpoint_step as step
+
+    step.apply_worker_patches()
+    assert getattr(
+        mrv1_mod.GPUModelRunner, "_hcu_mamba_checkpoint_runner_v1_applied", False
+    )
+
+    kv_spec = SimpleNamespace(
+        block_size=512,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=32,
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            hash_block_size=32,
+            cache_hit_alignment_tokens=32,
+        ),
+        num_hash_lookahead_tokens=0,
+        speculative_config=None,
+    )
+    builder = ckpt_mod.MambaPrefillCheckpointBuilder(vllm_cfg, kv_spec)
+    m = SimpleNamespace(
+        seq_lens_cpu_upper_bound=torch.tensor([602], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 90], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 90], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[3, 4]], dtype=torch.int32),
+    )
+    captured = {}
+
+    class _FakeMRV1Runner:
+        def __init__(self):
+            self.input_batch = SimpleNamespace(req_ids=[])
+
+        def execute_model(self, scheduler_output, *args, **kwargs):
+            self.input_batch.req_ids = ["req-short-tail"]
+            with step.checkpoint_layers_scope(["gdn.0"]):
+                captured["meta"] = builder.build(m, request_rows=[0])
+            return "ok"
+
+    fake_mod = SimpleNamespace(GPUModelRunner=_FakeMRV1Runner)
+    assert step.apply_model_runner_v1(fake_mod) is True
+    assert step.apply_model_runner_v1(fake_mod) is False
+
+    sched_out = SimpleNamespace()
+    setattr(
+        sched_out,
+        step.TARGETS_ATTRIBUTE,
+        {"gdn.0": {"req-short-tail": (91, 512, 602, 576)}},
+    )
+    runner = _FakeMRV1Runner()
+    assert runner.execute_model(sched_out) == "ok"
+    assert captured["meta"] is not None
+    assert captured["meta"].offsets == [64]
+    assert captured["meta"].state_indices.tolist() == [91]
+
+
+def test_discarded_independent_checkpoint_blocks_freed_during_long_prefill():
+    # 4096-token prompt, chunk 256, retention 512, Mamba block_size=512.
+    # 15 of 16 independent checkpoint blocks are discarded (not retained); they
+    # must be released once their chunk finishes instead of pinned until request end.
+    mamba_spec = MambaSpec(
+        shapes=((2, 4), (2, 4)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=512,
+        mamba_cache_mode="align",
+        num_speculative_blocks=0,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    fa_spec = FullAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.float32,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=200,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attn.0"], fa_spec),
+            KVCacheGroupSpec(["mamba.0"], mamba_spec),
+        ],
+    )
+    mgr = KVCacheManager(
+        cfg,
+        max_model_len=8192,
+        enable_caching=True,
+        scheduler_block_size=512,
+        hash_block_size=64,
+    )
+    mgr.coordinator.retention_interval = 512
+    mamba_mgr = mgr.coordinator.single_type_managers[1]
+    req = _request_64("long-prefill-4096", list(range(4096)))
+
+    peak_held_discarded = 0
+    for chunk_idx in range(16):
+        # Async-safety check: while previous chunk is still in-flight, its
+        # discarded block must NOT be freed prematurely.
+        if chunk_idx > 0:
+            req.num_in_flight_tokens = 256
+            mgr.remove_skipped_blocks(
+                req.request_id,
+                processed_computed_tokens=req.num_computed_tokens - req.num_in_flight_tokens,
+                num_prompt_tokens=req.num_prompt_tokens,
+            )
+            assert len(mamba_mgr._hcu_discarded_checkpoint_blocks.get(req.request_id, ())) >= 1
+            req.num_in_flight_tokens = 0
+
+        blocks = mgr.allocate_slots(req, num_new_tokens=256)
+        assert blocks is not None
+        req.num_computed_tokens += 256
+        held_discarded = len(
+            mamba_mgr._hcu_discarded_checkpoint_blocks.get(req.request_id, ())
+        )
+        peak_held_discarded = max(peak_held_discarded, held_discarded)
+
+    # At most 1 in-flight discarded independent block is held at any time,
+    # never all 15 accumulated until request completion.
+    assert peak_held_discarded <= 1
+    assert len(mamba_mgr._hcu_checkpoint_blocks.get(req.request_id, ())) <= 2
+
+    mgr.free(req)
+    assert req.request_id not in mamba_mgr._hcu_checkpoint_blocks
+    assert req.request_id not in mamba_mgr._hcu_discarded_checkpoint_blocks

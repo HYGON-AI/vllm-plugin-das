@@ -148,6 +148,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         "_needs_internal_checkpoint",
         "get_num_blocks_to_allocate",
         "allocate_new_blocks",
+        "remove_skipped_blocks",
         "pop_blocks_for_free",
         "cache_blocks",
         "_cache_partial_tail_block",
@@ -195,6 +196,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             "num_tokens",
             "num_tokens_main_model",
         ),
+        "remove_skipped_blocks": ("self", "request_id", "processed_computed_tokens"),
         "pop_blocks_for_free": ("self", "request_id"),
         "cache_blocks": (
             "self",
@@ -229,6 +231,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             self._hcu_checkpoint_plans = {}
             self._hcu_checkpoint_targets = {}
             self._hcu_checkpoint_blocks = {}
+            self._hcu_discarded_checkpoint_blocks = {}
 
     @functools.wraps(original["_needs_internal_checkpoint"])
     def needs_checkpoint(
@@ -358,7 +361,15 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                     else:
                         checkpoint_block = int(request_id in self._checkpoints)
                     blocks_allocated = request_id in self._allocated_block_reqs
-                    cap = 1 + int(has_partial_hit) + checkpoint_block + 1
+                    # When the internal checkpoint column coincides with the
+                    # externally imported initial-state column (end_blocks - 2
+                    # == ext_blocks - 1), both share one physical block.
+                    extra_checkpoint = (
+                        0
+                        if checkpoint_block and (end_blocks - 2 == ext_blocks - 1)
+                        else checkpoint_block
+                    )
+                    cap = 1 + int(has_partial_hit) + extra_checkpoint + 1
                     if not blocks_allocated:
                         cap += self.num_speculative_blocks
                     num_evictable = self._get_num_evictable_blocks(new_computed_blocks)
@@ -408,7 +419,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         start, end, position = plan
         if position:
             block = self.block_pool.get_new_blocks(1)[0]
-            self._hcu_checkpoint_blocks.setdefault(request_id, []).append(block)
+            self._hcu_checkpoint_blocks.setdefault(request_id, []).append((block, end))
             self._hcu_checkpoint_targets[request_id] = (block, start, end, position)
             logger.debug(
                 "Independent Mamba checkpoint: req=%s group=%d query=[%d,%d) "
@@ -422,16 +433,48 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
             )
         return result
 
+    @functools.wraps(original["remove_skipped_blocks"])
+    def remove_skipped_blocks(
+        self, request_id, processed_computed_tokens, num_prompt_tokens=None
+    ):
+        result = original["remove_skipped_blocks"](
+            self, request_id, processed_computed_tokens, num_prompt_tokens
+        )
+        if self.mamba_cache_mode == "align":
+            discarded = self._hcu_discarded_checkpoint_blocks.get(request_id)
+            entries = self._hcu_checkpoint_blocks.get(request_id)
+            if discarded and entries:
+                freed = []
+                kept = []
+                for block, end in entries:
+                    if id(block) in discarded and end <= processed_computed_tokens:
+                        freed.append(block)
+                        discarded.discard(id(block))
+                    else:
+                        kept.append((block, end))
+                if freed:
+                    self.block_pool.free_blocks(freed)
+                    if kept:
+                        self._hcu_checkpoint_blocks[request_id] = kept
+                    else:
+                        self._hcu_checkpoint_blocks.pop(request_id, None)
+                    if not discarded:
+                        self._hcu_discarded_checkpoint_blocks.pop(request_id, None)
+        return result
+
     @functools.wraps(original["pop_blocks_for_free"])
     def pop_blocks(self, request_id):
         result = original["pop_blocks_for_free"](self, request_id)
         if self.mamba_cache_mode == "align":
-            result.extend(self._hcu_checkpoint_blocks.pop(request_id, ()))
+            result.extend(
+                block for block, _ in self._hcu_checkpoint_blocks.pop(request_id, ())
+            )
             for state in (
                 self._req_chunk_ranges,
                 self._mid_block_states,
                 self._hcu_checkpoint_plans,
                 self._hcu_checkpoint_targets,
+                self._hcu_discarded_checkpoint_blocks,
             ):
                 state.pop(request_id, None)
         return result
@@ -577,6 +620,9 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                 and position != getattr(request, "shared_prefix_boundary", 0)
             ):
                 self.block_pool._maybe_evict_cached_block(block)
+                self._hcu_discarded_checkpoint_blocks.setdefault(
+                    request.request_id, set()
+                ).add(id(block))
                 return None
             if block.block_hash_num_tokens == position:
                 return None
@@ -594,6 +640,10 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                 self._pending_boundary_state_offloads.append(
                     (request.request_id, self.kv_cache_group_id, block, position)
                 )
+            elif block.block_hash is None:
+                self._hcu_discarded_checkpoint_blocks.setdefault(
+                    request.request_id, set()
+                ).add(id(block))
             return block_hash
         return original["_cache_partial_tail_block"](
             self, request, num_tokens, retention_interval
@@ -604,6 +654,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
         "_needs_internal_checkpoint": needs_checkpoint,
         "get_num_blocks_to_allocate": get_num_blocks,
         "allocate_new_blocks": allocate_new_blocks,
+        "remove_skipped_blocks": remove_skipped_blocks,
         "pop_blocks_for_free": pop_blocks,
         "cache_blocks": cache_blocks,
         "_cache_partial_tail_block": cache_partial_tail,

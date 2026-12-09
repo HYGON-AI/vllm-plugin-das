@@ -26,6 +26,7 @@ TARGETS_ATTRIBUTE = "_hcu_mamba_checkpoint_targets"
 CheckpointTargets = dict[str, dict[str, tuple[int, int, int, int]]]
 
 CHECKPOINT_MODULE = "vllm.model_executor.layers.mamba.checkpoint"
+MODEL_RUNNER_V1_MODULE = "vllm.v1.worker.gpu_model_runner"
 MODEL_RUNNER_V2_MODULE = "vllm.v1.worker.gpu.model_runner"
 ATTN_BUILDER_TARGETS = (
     ("vllm.v1.attention.backends.gdn_attn", "GDNAttentionMetadataBuilder"),
@@ -35,6 +36,7 @@ ATTN_BUILDER_TARGETS = (
 
 _CHECKPOINT_MARKER = "_hcu_mamba_checkpoint_step_applied"
 _RUNNER_MARKER = "_hcu_mamba_checkpoint_runner_applied"
+_RUNNER_V1_MARKER = "_hcu_mamba_checkpoint_runner_v1_applied"
 _BUILDER_MARKER = "_hcu_mamba_checkpoint_layers_applied"
 _WRAPPER = "_hcu_mamba_checkpoint_step_wrapper"
 
@@ -389,10 +391,31 @@ def apply_model_runner_v2(module: ModuleType | None = None) -> bool:
     return True
 
 
-def apply_worker_patches() -> tuple[bool, int, bool]:
-    """Install builder, attention metadata, and MRV2 checkpoint step adapters."""
+def apply_model_runner_v1(module: ModuleType | None = None) -> bool:
+    """Wrap vLLM 0.33 MRV1 GPUModelRunner.execute_model for checkpoint scope."""
+    target = import_module(MODEL_RUNNER_V1_MODULE) if module is None else module
+    runner_cls = getattr(target, "GPUModelRunner", None)
+    if runner_cls is None:
+        return False
+    if getattr(runner_cls, _RUNNER_V1_MARKER, False):
+        return False
+    orig_execute = getattr(runner_cls, "execute_model", None)
+    if not callable(orig_execute):
+        return False
+
+    execute_model = checkpoint_runner_scope(orig_execute)
+    setattr(execute_model, _WRAPPER, True)
+    runner_cls._hcu_original_checkpoint_execute_model = orig_execute
+    runner_cls.execute_model = execute_model
+    setattr(runner_cls, _RUNNER_V1_MARKER, True)
+    return True
+
+
+def apply_worker_patches() -> tuple[bool, int, bool, bool]:
+    """Install builder, attention metadata, MRV2, and MRV1 checkpoint adapters."""
     return (
         apply_checkpoint_builder(),
         apply_attention_builders(),
         apply_model_runner_v2(),
+        apply_model_runner_v1(),
     )

@@ -352,7 +352,8 @@ def _run_qsa(
     # cache identical while queries remain token-sharded.
     full_kv = batch.gather(torch.cat((key, value), dim=-1))
     full_key, full_value = full_kv.chunk(2, dim=-1)
-    if getattr(self.impl, "octave_fmt", None) is not None:
+    octave_enabled = getattr(self.impl, "octave_fmt", None) is not None
+    if octave_enabled:
         flat = (
             global_positions[0]
             if global_positions.dim() == 2
@@ -367,6 +368,9 @@ def _run_qsa(
         self.kv_cache,
         slot_mapping,
     )
+    if octave_enabled:
+        local_flat = positions[0] if positions.dim() == 2 else positions
+        self.impl._octave_positions = local_flat[:width].to(torch.int32)
     local_main = copy.copy(main)
     local_main.num_actual_tokens = width
     self.impl.forward_qsa(

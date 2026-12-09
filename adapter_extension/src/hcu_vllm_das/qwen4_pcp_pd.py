@@ -18,6 +18,7 @@ This module provides:
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
 import logging
@@ -34,6 +35,9 @@ logger = logging.getLogger(f"vllm.{__name__}")
 GDNLayout = tuple[list[int], int, list[int], int]
 
 _PATCH_MARKER = "_hcu_qwen4_pcp_mooncake_patched"
+_REMOTE_PCP_SIZE: ContextVar[int] = ContextVar(
+    "hcu_mooncake_remote_pcp_size", default=1
+)
 
 
 def gdn_transfer_segments(
@@ -360,6 +364,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     ):
         qwen4_gdn_head_size: int = 1
         qwen4_gdn_head_rank: int = 0
+        remote_pcp_size: int = 1
         qwen4_gdn_layouts: dict[str, tuple[list[int], int, list[int], int]] = (
             msgspec.field(default_factory=dict)
         )
@@ -377,11 +382,15 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     orig_prepare_regions = worker_cls._prepare_transfer_regions
     orig_peer_layout_key = worker_cls._peer_layout_key
     orig_record_send_reqs = worker_cls.record_send_reqs
+    orig_send_kv_to_decode = worker_cls.send_kv_to_decode
+    orig_resolve_need_send = worker_cls.resolve_need_send
 
     @wraps(orig_init)
     def worker_init(self, vllm_config, *args, **kwargs):
         orig_init(self, vllm_config, *args, **kwargs)
-        self._decoder = msgspec.msgpack.Decoder(Qwen4PCPMooncakeXferMetadata)
+        decoder = msgspec.msgpack.Decoder(Qwen4PCPMooncakeXferMetadata)
+        self._decoder = decoder
+        self._xfer_meta_decoder = decoder
         self.pcp_size = int(
             getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         )
@@ -587,12 +596,14 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         base_meta = orig_build_pull(self, pull_metas, include_layout=include_layout)
         head_size = int(getattr(self, "_qwen4_gdn_head_size", 1))
         head_rank = int(getattr(self, "pcp_rank", 0)) if head_size > 1 else 0
+        remote_pcp_size = int(getattr(self, "pcp_size", 1))
         layouts = (
             getattr(self, "_qwen4_gdn_layouts", {}) if include_layout else {}
         )
         if isinstance(base_meta, Qwen4PCPMooncakeXferMetadata):
             base_meta.qwen4_gdn_head_size = head_size
             base_meta.qwen4_gdn_head_rank = head_rank
+            base_meta.remote_pcp_size = remote_pcp_size
             base_meta.qwen4_gdn_layouts = layouts
             return base_meta
         fields = {
@@ -603,8 +614,28 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             **fields,
             qwen4_gdn_head_size=head_size,
             qwen4_gdn_head_rank=head_rank,
+            remote_pcp_size=remote_pcp_size,
             qwen4_gdn_layouts=layouts,
         )
+
+    @wraps(orig_send_kv_to_decode)
+    async def send_kv_to_decode(self, identity, sock, meta):
+        remote_pcp_size = max(
+            int(getattr(meta, "remote_pcp_size", 1)),
+            int(getattr(meta, "qwen4_gdn_head_size", 1)),
+        )
+        token = _REMOTE_PCP_SIZE.set(remote_pcp_size)
+        try:
+            return await orig_send_kv_to_decode(self, identity, sock, meta)
+        finally:
+            _REMOTE_PCP_SIZE.reset(token)
+
+    @wraps(orig_resolve_need_send)
+    def resolve_need_send(self, send_meta, remote_tp_ranks, remote_pp_size=1):
+        orig_resolve_need_send(self, send_meta, remote_tp_ranks, remote_pp_size)
+        remote_pcp_size = _REMOTE_PCP_SIZE.get()
+        if remote_pcp_size > 1:
+            send_meta.need_send *= remote_pcp_size
 
     @wraps(orig_peer_layout_key)
     def peer_layout_key(self, meta):
@@ -716,6 +747,8 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     worker_cls._peer_layout_key = peer_layout_key
     worker_cls._prepare_transfer_regions = prepare_transfer_regions
     worker_cls._qwen4_head_transfer_regions = _build_qwen4_head_transfer_regions
+    worker_cls.send_kv_to_decode = send_kv_to_decode
+    worker_cls.resolve_need_send = resolve_need_send
 
     setattr(mc_mod, _PATCH_MARKER, True)
     return True

@@ -350,9 +350,10 @@ class _GraphManager:
 
 
 class _DistributedMoE(nn.Module):
-    def __init__(self, rank):
+    def __init__(self, rank, expert_scale=None):
         super().__init__()
         self.rank = rank
+        self.expert_scale = (rank + 2) if expert_scale is None else expert_scale
         self.counts = []
         self.routes = []
         self.events = []
@@ -373,21 +374,21 @@ class _DistributedMoE(nn.Module):
         dist.all_gather(gathered_x, padded_x)
         dist.all_gather(gathered_r, padded_r)
         self.events.append("all_gather")
-        partial = torch.zeros_like(padded_x)
+        partial = torch.zeros(2, max_tokens, x.shape[1], dtype=x.dtype)
         for src in range(2):
             n = self.counts[src]
             for idx in range(n):
                 if gathered_r[src][idx].item() == self.rank:
                     if src != self.rank:
                         self.peer_tokens_served += 1
-                    partial[idx] += gathered_x[src][idx] * (self.rank + 2)
+                    partial[src, idx] = gathered_x[src][idx] * self.expert_scale
         reduced = [torch.empty_like(partial) for _ in range(2)]
         dist.all_gather(reduced, partial)
         self.events.append("reduce_scatter")
         out = torch.zeros_like(x)
         for idx in range(x.shape[0]):
             owner = local_routes[idx].item()
-            out[idx] = gathered_x[self.rank][idx] * (owner + 2)
+            out[idx] = reduced[owner][self.rank, idx]
         return out
 
 
@@ -495,6 +496,40 @@ def _distributed_worker(rank, init_path, result_dir):
             assert baseline["attention_calls"] == 5
             assert optimized["attention_calls"] == 0
             assert optimized["peer_tokens"] > 0
+
+        # Verify requesting rank consumes actual remote expert outputs rather
+        # than recomputing locally: mutating rank 1's scale across (3, 0, 4500)
+        # must yield outputs (6.0, 0.0, 9000.0) on rank 0 for routed token 2.0.
+        for remote_scale, expected_val in ((3, 6.0), (0, 0.0), (4500, 9000.0)):
+            moe = _DistributedMoE(
+                rank, expert_scale=remote_scale if rank == 1 else 2
+            )
+            mut_runner = _runner()
+            mut_runner.model = _Model([Qwen4ExpDecoderLayer(moe=moe)])
+            mut_runner.cudagraph_manager = _GraphManager(eager=False)
+            idle.install(mut_runner)
+            with idle.online_idle_scope(mut_runner) if rank == 1 else nullcontext():
+                moe.counts = [1, 1]
+                # Token value 2.0 routes to rank 1 (since x[:, 0] >= 0).
+                mut_x = (
+                    torch.tensor([[2.0]], dtype=torch.float64)
+                    if rank == 0
+                    else torch.tensor([[-1.0]], dtype=torch.float64)
+                )
+                mut_out = mut_runner.model(mut_x)
+            if rank == 0:
+                assert mut_out.shape == (1, 1)
+                if remote_scale == 3:
+                    val_3 = mut_out.item()
+                elif remote_scale == 0:
+                    val_0 = mut_out.item()
+                elif remote_scale == 4500:
+                    val_4500 = mut_out.item()
+            else:
+                assert moe.peer_tokens_served == 1
+        if rank == 0:
+            assert val_0 < val_3 < val_4500
+            assert abs((val_3 - val_0) * 1500.0 - (val_4500 - val_0)) < 1e-6
         Path(result_dir, f"rank{rank}.json").write_text(json.dumps(results))
     finally:
         dist.destroy_process_group()
