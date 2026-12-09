@@ -2,6 +2,7 @@
 from types import SimpleNamespace as NS
 import pytest
 import torch
+from hcu_vllm_das.moe import dsv41_megamoe as common
 from hcu_vllm_das.moe import dsv41_w4a8_megamoe as w4
 
 def test_ct_nibbles_across_int32_sign_bit(monkeypatch):
@@ -155,10 +156,11 @@ def test_native_scales_support_vendor_versioned_cache():
     assert not down_for_launch.is_inference()
 
 @pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
-def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
+@pytest.mark.parametrize("experts_cls", [common.PCPMegaExperts, w4.W4A8MegaExperts])
+def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected, experts_cls):
     # Simulate different local lengths for the same scheduler step.
-    monkeypatch.setattr(w4, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    monkeypatch.setattr(common, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(common, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=10)))
     seen = []
     def launch(self, out, x, ids, weights):
         seen.append(x.shape[0])
@@ -166,7 +168,7 @@ def test_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
         assert ids[:, 0].tolist() == x[:, 0].tolist()
         assert weights[:, 0].tolist() == x[:, 0].tolist()
     monkeypatch.setattr(w4.MegaExperts, "run", launch)
-    ex = object.__new__(w4.W4A8MegaExperts)
+    ex = object.__new__(experts_cls)
     ex.buffer = NS(num_max_tokens_per_rank=4)
     x = torch.arange(rows).reshape(-1, 1)
     out = torch.empty_like(x)
@@ -281,8 +283,8 @@ def test_full_local_tensor_load_fills_all_expert_slots(monkeypatch):
 @pytest.mark.parametrize("extent,local,short", [(128, 128, True), (128, 0, True),
                                                 (257, 8, False), (None, 8, False)])
 def test_short_w4a8_tile_uses_common_extent(monkeypatch, extent, local, short):
-    monkeypatch.setattr(w4, "is_forward_context_available", lambda: extent is not None)
-    monkeypatch.setattr(w4, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=extent)))
+    monkeypatch.setattr(common, "is_forward_context_available", lambda: extent is not None)
+    monkeypatch.setattr(common, "get_forward_context", lambda: NS(batch_descriptor=NS(num_tokens=extent)))
     selected = []
     monkeypatch.setattr(w4.MegaExperts, "run", lambda self, *args: selected.append(self))
     ex = object.__new__(w4.W4A8MegaExperts)

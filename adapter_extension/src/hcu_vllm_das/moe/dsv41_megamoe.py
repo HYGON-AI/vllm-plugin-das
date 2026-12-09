@@ -11,6 +11,7 @@ import inspect
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import PassThroughPrepareAndFinalize
@@ -282,6 +283,30 @@ class MegaExperts(mk.FusedMoEExpertsModular):
         self.run(output, hidden_states, topk_ids, topk_weights)
 
 
+class PCPMegaExperts(MegaExperts):
+    short_tile = None
+
+    def run(self, output, x, ids, weights):
+        # Replay can pad to the global retained batch. All peers must choose
+        # the same buffer and launch count, even if a rank has no local rows.
+        desc = (get_forward_context().batch_descriptor
+                if is_forward_context_available() else None)
+        extent = desc.num_tokens if desc is not None else x.shape[0]
+        if extent < x.shape[0]:
+            raise ValueError("PCP batch descriptor is smaller than the MegaMoE input")
+        if (desc is not None and self.short_tile is not None
+                and extent <= self.short_tile.buffer.num_max_tokens_per_rank):
+            return self.short_tile.run(output, x, ids, weights)
+        cap = self.buffer.num_max_tokens_per_rank
+        if extent <= cap:
+            return super().run(output, x, ids, weights)
+        if desc is None:
+            raise ValueError("Oversize PCP batches require a common batch descriptor")
+        for start in range(0, extent, cap):
+            tile = slice(start, start + cap)
+            super().run(output[tile], x[tile], ids[tile], weights[tile])
+
+
 class MegaKernel(mk.FusedMoEKernel):
     def apply(self, hidden_states, w1, w2, topk_weights, topk_ids, activation,
               global_num_experts, expert_map, apply_router_weight_on_input,
@@ -347,11 +372,14 @@ class DSV41MegaMoEMethodMixin:
 
 
 class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoEMethod):
+    supports_swa_bounded_replay = True
+    supports_dspark = True
+
     def __init__(self, weight_quant, input_quant, moe, prefix):
         super().__init__(weight_quant, input_quant, moe, prefix)
         self.weight_block_size = None
         self.block_quant = self.static_input_scales = False
-        self.experts_cls = MegaExperts
+        self.experts_cls = PCPMegaExperts
 
     def get_fused_moe_quant_config(self, layer):
         from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -391,7 +419,7 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
         self.moe_quant_config = quant
         with _layer_buffer(ep, mega, w1.device, self.moe, self.buffer_capacity) as buffer:
             self.moe_kernel = MegaKernel(
-                MegaPrepare(), MegaExperts(self.moe, quant, buffer, l1, l2, mega))
+                MegaPrepare(), self.experts_cls(self.moe, quant, buffer, l1, l2, mega))
             self._processed = True
             # Once per process: every layer shares these packed shapes and buffer.
             if ep.rank_in_group == 0:

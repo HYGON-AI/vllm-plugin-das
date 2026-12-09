@@ -82,7 +82,7 @@ def test_real_megamoe_constructor_admits_416_physical_experts(chain, monkeypatch
         w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
 
 
-@pytest.mark.parametrize("quant", ["hcu_dsv41_channel_fp8", "fp8", None])
+@pytest.mark.parametrize("quant", ["fp8", None])
 def test_static_megamoe_does_not_expand_other_quantization(chain, monkeypatch, quant):
     monkeypatch.setenv("HCU_VLLM_PCP_IMPL", "native")
     cfg = static_config(chain.cfg)
@@ -169,7 +169,9 @@ def test_megamoe_static_dspark_replay_uses_existing_layer_split(monkeypatch):
     assert selected._indexer_cls(None, None) is v41_pcp_layer_split.HcuV41PcpIndexer
 
 
-def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch):
+@pytest.mark.parametrize("quantization", ["hcu_dsv41_ct_w4a8", "hcu_dsv41_channel_fp8"])
+@pytest.mark.parametrize("profile", [True, False])
+def test_forward_pool_reserves_workspace_and_releases_profile_segments(monkeypatch, quantization, profile):
     from contextlib import contextmanager
     import torch
     from hcu_vllm_das.moe import dsv41_forward_pool as fp
@@ -197,7 +199,7 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch):
     monkeypatch.setattr(fp, "_reserve_attention_workspace", lambda runner: events.append("reserve"))
     runner = NS(execute_model=lambda n: n)
     runner.profile_run = lambda: runner.execute_model(32768)
-    config = NS(model_config=NS(quantization="hcu_dsv41_ct_w4a8"),
+    config = NS(model_config=NS(quantization=quantization),
                 kernel_config=NS(moe_backend="deep_gemm"))
     ctx = NS(worker=NS(model_runner=runner), vllm_config=config)
     fp.configure_forward_pool(ctx)
@@ -205,7 +207,12 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch):
     config.kernel_config.moe_backend = "deep_gemm_mega_moe"
     fp.configure_forward_pool(ctx)
     fp.configure_forward_pool(ctx)
-    assert runner.profile_run() == 32768
+    if profile:
+        assert runner.profile_run() == 32768
     assert runner.execute_model(8) == 8
-    assert pools == [0, 1]
-    assert events == ["reserve", ("enter", 0), ("exit", 0), "sync", ("enter", 1), ("exit", 1)]
+    if profile:
+        assert pools == [0, 1]
+        assert events == ["reserve", ("enter", 0), ("exit", 0), "sync", ("enter", 1), ("exit", 1)]
+    else:
+        assert pools == [0]
+        assert events == ["reserve", ("enter", 0), ("exit", 0)]

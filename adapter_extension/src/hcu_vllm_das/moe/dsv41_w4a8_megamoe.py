@@ -6,7 +6,6 @@ from inspect import signature
 import torch
 
 from vllm.distributed import get_ep_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a8_int8 import (
@@ -20,7 +19,7 @@ from triton.language.extra import libdevice
 from ..dsv41.profile_worker import local_token_bound
 from ..quantization.ct_w4a8_weights import PackedCTParameters, convert_ct_int4_to_hipc_bytes_
 from .dsv41_megamoe import (
-    DSV41MegaMoEMethodMixin, MegaExperts, MegaKernel, MegaPrepare, _layer_buffer,
+    DSV41MegaMoEMethodMixin, MegaExperts, MegaKernel, MegaPrepare, PCPMegaExperts, _layer_buffer,
 )
 
 
@@ -130,32 +129,8 @@ class _W4A8MegaTile(MegaExperts):
         )
 
 
-class W4A8MegaExperts(_W4A8MegaTile):
-    short_tile = None
-
-    def run(self, output, x, ids, weights):
-        # Core pads PCP inputs to the largest rank. Profile/replay may carry a
-        # full scheduler batch, while ordinary prefills fit in one local tile.
-        # Use the common descriptor even on ranks with fewer (or zero) rows.
-        extent = x.shape[0]
-        desc = None
-        if is_forward_context_available():
-            desc = get_forward_context().batch_descriptor
-            if desc is not None:
-                extent = desc.num_tokens
-        if extent < x.shape[0]:
-            raise ValueError("PCP batch descriptor is smaller than the W4A8 input")
-        if (desc is not None and self.short_tile is not None
-                and extent <= self.short_tile.buffer.num_max_tokens_per_rank):
-            return self.short_tile.run(output, x, ids, weights)
-        cap = self.buffer.num_max_tokens_per_rank
-        if extent <= cap:
-            return super().run(output, x, ids, weights)
-        if desc is None:
-            raise ValueError("Oversize PCP batches require a common batch descriptor")
-        for start in range(0, max(1, extent), cap):
-            tile = slice(start, start + cap)
-            super().run(output[tile], x[tile], ids[tile], weights[tile])
+class W4A8MegaExperts(PCPMegaExperts, _W4A8MegaTile):
+    pass
 
 
 class _MegaMoEPackedParameters(PackedCTParameters):

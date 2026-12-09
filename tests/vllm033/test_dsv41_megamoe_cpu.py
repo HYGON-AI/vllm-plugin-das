@@ -166,7 +166,7 @@ def test_target_contract_and_excluded_features():
         setattr(owner, name, previous)
 
 
-def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
+def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
     from hcu_vllm_das.moe import dsv41_megamoe as module
     from hcu_vllm_das.moe.dsv41_deepgemm import (
         ChannelDeepGemmExperts, HcuDSV41DeepGemmMethod,
@@ -179,7 +179,16 @@ def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
     monkeypatch.setattr(module, "get_current_vllm_config", lambda: config)
     method = HcuDSV41DeepGemmMethod(None, None, moe, "experts")
     assert method.experts_cls is ChannelDeepGemmExperts
-    with pytest.raises(ValueError, match="SWA bounded replay"):
+
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    config.speculative_config = NS(
+        method="dspark", moe_backend="deep_gemm",
+        draft_model_config=NS(enforce_eager=True),
+    )
+    method = module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    assert method.experts_cls is module.PCPMegaExperts
+    config.speculative_config.draft_model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="speculative decoding"):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
 
 

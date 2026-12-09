@@ -5,7 +5,7 @@ The native loader and the compressed-tensors scale-alias load view belong to the
 adapter (`hcu_adapter.dsv41_draft_weight_alias`): they are the naming bridge the
 distinct channel-FP8 route creates, which is an adapter route this plugin does
 not own. This plugin owns the AG-RS construction config, the draft compute
-path, and admission to checkpoint shard filtering for PCP CT W4A8 drafts.
+path, and admission to checkpoint shard filtering for PCP drafts.
 """
 from __future__ import annotations
 
@@ -59,9 +59,9 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             constructor_config = local
             with set_current_vllm_config(local):
                 constructor(vllm_config=local, prefix=prefix)
-            if _owned_quant_kind(local) == "ct_w4a8":
-                # DefaultModelLoader uses this optional predicate before iterating tensors.
-                self.is_unused_checkpoint_weight = self._is_unused_draft_weight
+            # Core's remap drops all target-only weights for both draft schemas.
+            # Filter before iterating tensors to avoid reading those shards twice.
+            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
             init_logger('vllm.hcu_dspark_pcp').info(
                 'HCU PCP DSpark drafter ready: attention_PCP=%d expert_PCP=%d speculative_tokens=%d',
                 local.parallel_config.prefill_context_parallel_size, moe_pcp_size(local),
