@@ -176,11 +176,9 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if storage_dtype not in (torch.int8, torch.float8_e4m3fn):
             raise ValueError("Row-scaled PLE storage must be INT8 or E4M3")
         self.storage_dtype = storage_dtype
-        # Post-load processing may run outside the model construction context.
-        config = get_current_vllm_config_or_none()
-        self._dummy_weights = (
-            config is not None and config.load_config.load_format == "dummy"
-        )
+        # Keep the shared config for post-load calls outside its context;
+        # update_config replaces its load_config when switching loaders.
+        self._vllm_config = get_current_vllm_config_or_none()
 
     def create_weights(
         self,
@@ -216,7 +214,10 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(scales)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        if self._dummy_weights:
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            config = self._vllm_config
+        if config is not None and config.load_config.load_format == "dummy":
             # Dummy initialization does not provide serialized checkpoint scales.
             layer.weight_scale.fill_(1.0)
             return
