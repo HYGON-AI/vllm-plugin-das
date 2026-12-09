@@ -12,6 +12,7 @@ def requested(config):
 def validate_config(config, *, enable_eplb=False):
     from .pd_runtime import parallel_pd_enabled
     from .tp_dp_graph import requested as graph_requested, validate_config as validate_graph
+    from .tp_dp_dfly_graph import enabled as dfly_enabled
 
     model, parallel = config.model_config, config.parallel_config
     if not requested(config):
@@ -37,12 +38,12 @@ def validate_config(config, *, enable_eplb=False):
         or getattr(model.hf_text_config, "flash_deepep_native1536", False)
         or model.quantization != "compressed-tensors"
         or config.kernel_config.moe_backend != "aiter"
-        or config.speculative_config is not None
+        or (config.speculative_config is not None and not dfly_enabled(config))
         or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
         or config.attention_config.hisparse_config is not None
         or config.lora_config is not None
     ):
-        raise ValueError("Mixed TP/DP trial requires eager AITER W4A8 and local KV")
+        raise ValueError("Mixed TP/DP requires bounded AITER W4A8 and admitted KV/DFly execution")
     mm = model.multimodal_config
     if mm is not None and not mm.language_model_only:
         raise ValueError("Mixed TP/DP initial trial requires language-model-only")

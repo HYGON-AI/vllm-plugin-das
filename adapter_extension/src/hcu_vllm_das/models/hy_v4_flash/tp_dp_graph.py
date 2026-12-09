@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit local TP4/DP2 target-only trial using Core's Graph manager."""
+"""Explicit TP/DP trials using Core's target and dense-draft Graph managers."""
 
 import os
 
@@ -29,10 +29,12 @@ def validate_config(config, *, breakable=False):
     compilation = config.compilation_config
     priority = config.kernel_config.ir_op_priority
     mm = model.multimodal_config
+    from .tp_dp_dfly_graph import enabled as dfly_enabled
+    dfly = dfly_enabled(config)
     if (not requested(config) or breakable
             or (getattr(config, "additional_config", None) or {}).get("hy4_flash_tp_dp") is not True
-            or (parallel.tensor_parallel_size, parallel.data_parallel_size) != (4, 2)
-            or parallel.data_parallel_size_local != 2
+            or (not dfly and (parallel.tensor_parallel_size, parallel.data_parallel_size) != (4, 2))
+            or parallel.data_parallel_size_local != parallel.data_parallel_size
             or model.enforce_eager is not False or not config.use_v2_model_runner
             or model.hf_text_config.model_type != "hy_v4_flash"
             or model.quantization != "compressed-tensors"
@@ -40,7 +42,7 @@ def validate_config(config, *, breakable=False):
             or config.kernel_config.moe_backend != "aiter"
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or config.cache_config.enable_prefix_caching is not True
-            or config.speculative_config is not None
+            or (config.speculative_config is not None and not dfly)
             or (config.kv_transfer_config is not None and not native_pd_consumer_requested(config))
             or config.attention_config.hisparse_config is not None or config.lora_config is not None
             or compilation.mode.name != "VLLM_COMPILE"
@@ -49,7 +51,7 @@ def validate_config(config, *, breakable=False):
             or not priority.rms_norm or priority.rms_norm[0] != "native"
             or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
         raise ValueError(
-            "TP/DP Graph trial requires explicit TP4/DP2, APC, native norms "
-            "and target-only FULL_AND_PIECEWISE AITER W4A8; native PD consumers "
-            "require a separate opt-in, and DFly/HiSparse remain unsupported")
+            "TP/DP Graph trial requires explicit topology, APC, native norms "
+            "and FULL_AND_PIECEWISE AITER W4A8; native PD and DFly require "
+            "separate opt-ins, and HiSparse remains unsupported")
 
