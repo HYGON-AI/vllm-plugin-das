@@ -166,6 +166,41 @@ def _prepare_identity(native, moe, architecture):
     return identity, bindings, chip_info, asm_dir
 
 
+def _patch_column_parallel_linear_3d():
+    """Backport upstream apply_flattened for 3D activations (e.g. Qwen4Exp MTP fc_hidden).
+
+    In vLLM 0.33.0, ColumnParallelLinear.forward passes 3D activations directly to
+    quant_method.apply; TritonInt8ScaledMMLinearKernel / _int8_scaled_mm_fake assume
+    2D inputs and return a 2D tensor, breaking both eager and torch.compile (mode 3).
+    """
+    import torch
+    linear_mod = import_module('vllm.model_executor.layers.linear')
+    cls = getattr(linear_mod, 'ColumnParallelLinear', None)
+    if cls is None or getattr(cls.forward, '_hcu_3d_flattened', False):
+        return
+    orig_forward = cls.forward
+
+    def _forward_with_3d_flatten(self, input_):
+        if isinstance(input_, torch.Tensor) and input_.ndim > 2:
+            orig_shape = input_.shape
+            bias = self.bias if not self.skip_bias_add else None
+            output_parallel = self.quant_method.apply(
+                self, input_.reshape(-1, orig_shape[-1]), bias
+            ).reshape(*orig_shape[:-1], -1)
+            if self.gather_output and self.tp_size > 1:
+                output = linear_mod.tensor_model_parallel_all_gather(output_parallel)
+            else:
+                output = output_parallel
+            if not self.return_bias:
+                return output
+            output_bias = self.bias if self.skip_bias_add else None
+            return output, output_bias
+        return orig_forward(self, input_)
+
+    _forward_with_3d_flatten._hcu_3d_flattened = True
+    cls.forward = _forward_with_3d_flatten
+
+
 def activate(context):
     global _published, _publishing, _unavailable
     _require_vllm_033_release_line(context.vllm_version)
@@ -217,6 +252,7 @@ def activate(context):
             envs.environment_variables[FACTOR] = compile_factor
             _published = _Publication(os.getpid(), backend, identity, bindings, detection.architecture, chip_info, asm_dir)
             check_health()
+            _patch_column_parallel_linear_3d()
         except BaseException as error:
             if (committing or required or not isinstance(error, Exception)
                     or is_fatal_extension_error(error)):

@@ -265,6 +265,12 @@ def apply_aiter_int8_moe(
         raise ValueError("AITER INT8 MoE received inconsistent tensor shapes")
     if _shape(topk_weights, 2, "topk_weights") != (m, top_k):
         raise ValueError("AITER INT8 MoE top-k weights and IDs must match")
+    if m == 0:
+        if output is not None:
+            return output
+        return torch.empty(
+            (0, n2), dtype=output_dtype, device=getattr(hidden_states, "device", None)
+        )
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
     problem = (m, e, n1, n2, k, top_k)
@@ -307,22 +313,32 @@ def apply_aiter_int8_moe(
             and expert_map is not None and global_num_experts == 256
             and problem[1:] == (128, 1024, 2048, 2048, 8)
             and getattr(hidden_states, "dtype", None) == torch.bfloat16
-            and output_dtype == torch.bfloat16 and activation_name == "silu"
-            and m in qualified_profiles):
+            and output_dtype == torch.bfloat16 and activation_name == "silu"):
         profile_found, profile = api.get_config(
             m, global_num_experts, n1, n2, k, top_k, 0,
             getattr(hidden_states, "dtype", None), api.quant_type_w8a8,
             activation=activation_name, use_shuffle=0, spec_sol_type="asm",
         )
         values = getattr(profile, "config", None)
+        plan = (
+            tuple(values.get(name) for name in ("SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M"))
+            if isinstance(values, dict)
+            else None
+        )
+        plan_valid = (
+            plan == qualified_profiles[m]
+            if m in qualified_profiles
+            else (
+                plan is not None
+                and all(isinstance(v, int) and v > 0 for v in plan)
+            )
+        )
         if (profile_found and getattr(profile, "solution_type", None) == "asm"
                 and not getattr(profile, "need_shuffle", False)
                 and not getattr(profile, "need_shuffle_scale", False)
                 and isinstance(values, dict) and values.get("PADDED_K") is None
                 and not values.get("USE_SHUFFLE", 0)
-                and tuple(values.get(name) for name in (
-                    "SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M",
-                )) == qualified_profiles[m]):
+                and plan_valid):
             found, selected = True, profile
             _record_once(logging.INFO, "selected-ep-global-profile:E256-after-local-miss",
                          problem, "asm", selected)

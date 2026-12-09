@@ -22,10 +22,12 @@ def _device_architecture(device=None):
 
 def _parallel_supported(p):
     # PassThrough declares output reduced; this expert delegates AR to Core.
-    if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
+    if (p.use_passthrough_all2all or p.enable_eplb
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
-    return not p.use_ep or (p.ep_size == 2 and p.tp_size == 1)
+    if p.use_ep:
+        return p.ep_size == 2 and p.tp_size == 1 and p.dp_size in (1, 2)
+    return p.dp_size == 1
 
 
 def config_rejection(config):
@@ -43,7 +45,8 @@ def config_rejection(config):
         m.in_dtype != torch.bfloat16 or m.num_experts != 256
         or m.num_logical_experts != 256 or m.num_local_experts != 128
         or m.hidden_dim != 2048 or m.intermediate_size_per_partition != 512
-        or m.experts_per_token != 8 or m.elastic_ep_max_dp_size not in (None, 1)
+        or m.experts_per_token != 8
+        or m.elastic_ep_max_dp_size not in (None, 1, p.dp_size)
     ):
         return 'INT8 ASM EP2 requires qualified BF16 E256/local128/H2048/N512/top8'
     if p.use_ep and _device_architecture() not in ('gfx936', 'gfx938'):
@@ -166,6 +169,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
         elif expert_map is not None:
             raise ValueError('INT8 ASM received an unexpected non-EP routing map')
+        if hidden_states.shape[0] == 0:
+            return
         from .fused_moe_aiter import apply_aiter_int8_moe
         result = apply_aiter_int8_moe(
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,

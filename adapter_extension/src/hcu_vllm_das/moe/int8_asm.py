@@ -135,6 +135,10 @@ def execute(
         and output.is_contiguous()
         and output.data_ptr() % 16 == 0
     )
+    if m == 0:
+        return output if reuse_output else torch.empty(
+            (0, w2.shape[1]), dtype=output_dtype, device=hidden_states.device
+        )
     top_k = topk_ids.shape[1]
     routes = m * top_k
     block = config["BLOCK_SIZE_M"]
