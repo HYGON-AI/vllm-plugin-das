@@ -53,6 +53,60 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
     assert not session.prepare(64) and int(counter) == 0
 
 
+def _run_terminal_flush_race(rank, directory, marker_created):
+    from datetime import timedelta
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    dist.init_process_group("gloo", init_method=(directory / "store").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        finish = directory / "finish"
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD)
+        session = RecordSession(
+            model=None, cfg=None, options=NS(record_flush_file=str(finish)),
+            load=None, unpadded=[torch.zeros((), dtype=torch.int32)],
+            num_logical=384, num_groups=1, model_key="model",
+        )
+        original_is_file = Path.is_file
+
+        def observe_marker(path):
+            exists = original_is_file(path)
+            if rank == 0 and path == finish and not exists:
+                finish.touch()
+                marker_created.set()
+            return exists
+
+        with patch("vllm.distributed.get_ep_group", return_value=group), \
+                patch("vllm.forward_context.get_forward_context",
+                      return_value=NS(attn_metadata=object())), \
+                patch.object(Path, "is_file", observe_marker):
+            if rank == 1:
+                assert marker_created.wait(30)
+            rows = 64 if rank == 0 else 0
+            if session.prepare(rows):
+                session.step()
+            assert not session._finalized
+            assert session.prepare(rows)
+            assert int(session.unpadded[0]) == 0
+            participants = torch.ones(1)
+            with patch.object(session, "flush", side_effect=lambda: dist.all_reduce(participants)):
+                session.step()
+            assert participants.item() == 2
+            assert not session.prepare(rows)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
+    mp = torch.multiprocessing
+    marker_created = mp.get_context("spawn").Event()
+    mp.spawn(_run_terminal_flush_race, args=(tmp_path, marker_created), nprocs=2)
+
+
 def static_config(cfg, *, recording=False):
     cfg.additional_config = {'hcu_static_eplb': {
         'num_redundant_experts': 32,

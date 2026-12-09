@@ -189,6 +189,22 @@ class RecordSession:
         self.last_sha256 = None
         self._logger = logger
 
+    def _terminal_flush_due(self, has_attention: bool) -> bool:
+        """Choose one forward for the whole EP group, including empty ranks."""
+        if not torch.distributed.is_initialized():
+            return has_attention and self.flush_file.is_file()
+
+        from vllm.distributed import get_ep_group
+
+        group = get_ep_group()
+        # Only the leader samples the marker. It can appear while peers are
+        # entering prepare(), so local filesystem decisions cannot be combined
+        # with a conditional collective in step().
+        requested = group.rank_in_group == 0 and has_attention and self.flush_file.is_file()
+        flag = torch.tensor([int(requested)], dtype=torch.int32, device='cpu')
+        torch.distributed.broadcast(flag, src=group.ranks[0], group=group.cpu_group)
+        return bool(flag.item())
+
     def prepare(self, num_rows: int) -> bool:
         """Publish this forward's real token count before the routers run.
 
@@ -203,10 +219,13 @@ class RecordSession:
 
         context = get_forward_context()
         target = self.unpadded[0]
-        if self._finalized or (self.flush_file is not None and self.flush_file.is_file()):
+        if self._finalized:
             target.zero_()
-            self._flush_requested = not self._finalized and context.attn_metadata is not None
-            return self._flush_requested
+            return False
+        if self.flush_file is not None and self._terminal_flush_due(context.attn_metadata is not None):
+            target.zero_()
+            self._flush_requested = True
+            return True
         # Core profiles MoE with non-padding dummy tokens before KV caches and
         # attention metadata exist. Those rows must never enter the counters.
         # Startup can also run dummy forwards with attention metadata. Offline
