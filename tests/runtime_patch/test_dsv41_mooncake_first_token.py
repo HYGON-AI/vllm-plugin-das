@@ -159,6 +159,7 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
             prefill, decode = install_router_clients(p, d)
             app.state.ready = asyncio.Event()
             app.state.ready.set()
+            app.state.prefill_tasks = set()
             app.state.prefill_iterator = cycle([(prefill, 0)])
             app.state.decode_iterator = cycle([0])
             app.state.decode_clients = [decode]
@@ -187,6 +188,71 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
             assert decode_requests[-1]["min_tokens"] == decode_requests[-1]["max_tokens"] == 8
             assert [protocol.FIRST_TOKEN_KEY in body["kv_transfer_params"]
                     for body in prefill_requests] == [True, False, False]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["discovery", "request"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, caplog, phase, fail):
+    script = Path(__file__).resolve().parents[2] / "tools/mooncake_first_token_proxy.py"
+    router = runpy.run_path(str(script), init_globals={
+        "global_args": NS(prefill=[("http://p:8080", 8998)], decode=["http://d:8081"]),
+    })
+    app = router["app"]
+    async_client = httpx.AsyncClient
+
+    async def run():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        cancelled = asyncio.Event()
+        clients = []
+
+        async def upstream(request):
+            if request.url.host == "d" or request.url.path == "/health":
+                return httpx.Response(200, json={})
+            if phase == "request" and request.url.path == "/query":
+                return httpx.Response(200, json={"0": {"engine_id": "p-engine"}})
+            assert request.url.path == ("/query" if phase == "discovery" else ENDPOINT)
+            started.set()
+            try:
+                await finish.wait()
+            except asyncio.CancelledError:
+                assert all(not client.is_closed for client in clients)
+                cancelled.set()
+                raise
+            raise httpx.ConnectError("prefill test failure")
+
+        def backend_client(**kwargs):
+            client = async_client(transport=httpx.MockTransport(upstream), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(httpx, "AsyncClient", backend_client)
+        async with app.router.lifespan_context(app):
+            if phase == "request":
+                await asyncio.wait_for(app.state.ready.wait(), timeout=2)
+                async with async_client(base_url="http://router", transport=httpx.ASGITransport(app=app)) as client:
+                    response = await client.post(ENDPOINT, json={**REQUEST, "stream": False})
+                    assert response.status_code == 200
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task, = app.state.prefill_tasks
+            assert not task.done()
+            if fail:
+                finish.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+                assert not app.state.prefill_tasks
+
+        assert cancelled.is_set() == (not fail)
+        assert task.done() and not app.state.prefill_tasks
+        assert all(client.is_closed for client in clients)
+        errors = [record for record in caplog.records if record.exc_info]
+        if fail:
+            record, = errors
+            assert record.getMessage() == f"{task.get_name()} failed"
+            assert str(record.exc_info[1]) == "prefill test failure"
+        else:
+            assert not errors
 
     asyncio.run(run())
 

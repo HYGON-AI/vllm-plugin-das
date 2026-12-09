@@ -8,6 +8,7 @@ import asyncio
 import ipaddress
 import itertools
 import json
+import logging
 import os
 import time
 import urllib
@@ -23,6 +24,7 @@ from fastapi.responses import StreamingResponse
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
 
+logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
 
 
@@ -77,6 +79,18 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
     print("All prefiller instances are ready.")
 
 
+def start_prefill_task(tasks, coroutine, *, name):
+    task = asyncio.create_task(coroutine, name=name)
+    tasks.add(task)
+
+    def finished(task):
+        tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("%s failed", task.get_name(), exc_info=error)
+
+    task.add_done_callback(finished)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager to handle startup and shutdown events."""
@@ -84,6 +98,7 @@ async def lifespan(app: FastAPI):
     app.state.prefill_clients = []
     app.state.decode_clients = []
     app.state.ready = asyncio.Event()
+    app.state.prefill_tasks = set()
 
     # Create prefill clients
     for url, bootstrap_port in global_args.prefill:
@@ -122,8 +137,6 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    asyncio.create_task(get_prefiller_info(app.state.prefill_clients, app.state.ready))
-
     # Initialize round-robin iterators
     app.state.prefill_iterator = prefiller_cycle(app.state.prefill_clients)
     app.state.decode_iterator = itertools.cycle(range(len(app.state.decode_clients)))
@@ -133,14 +146,21 @@ async def lifespan(app: FastAPI):
         f"and {len(app.state.decode_clients)} decode clients."
     )
 
-    yield
+    start_prefill_task(
+        app.state.prefill_tasks,
+        get_prefiller_info(app.state.prefill_clients, app.state.ready),
+        name="Mooncake prefill discovery",
+    )
+    try:
+        yield
+    finally:
+        tasks = tuple(app.state.prefill_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Shutdown: Close all clients
-    for client_info in app.state.prefill_clients:
-        await client_info["client"].aclose()
-
-    for client_info in app.state.decode_clients:
-        await client_info["client"].aclose()
+        for client_info in (*app.state.prefill_clients, *app.state.decode_clients):
+            await client_info["client"].aclose()
 
 
 # Update FastAPI app initialization to use lifespan
@@ -369,10 +389,10 @@ async def _handle_completions(api: str, request: Request):
                        transfer_id=f"xfer-{request_id}", mono_ns=time.monotonic_ns())
 
         # Send request to prefill service
-        asyncio.create_task(
-            send_request_to_service(
-                prefill, dp_rank, api, req_data, request_id
-            )
+        start_prefill_task(
+            request.app.state.prefill_tasks,
+            send_request_to_service(prefill, dp_rank, api, req_data, request_id),
+            name=f"Mooncake prefill request {request_id}",
         )
 
         # Stream response from decode service
