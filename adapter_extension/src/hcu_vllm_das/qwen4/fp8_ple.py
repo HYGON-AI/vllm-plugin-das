@@ -85,7 +85,7 @@ def _projection_metadata(weight_files):
     def record(key, dtype):
         if not any(
             key.endswith(f".ple.{projection}.{parameter}")
-            for projection in ("key_proj", "value_proj")
+            for projection in ("key_proj", "value_proj", "kv_proj")
             for parameter in ("weight", "weight_scale")
         ):
             return
@@ -126,25 +126,31 @@ def checkpoint_has_bf16_ple_projection(weight_files, layer_idx: int) -> bool:
     Some compressed-tensors exports target every Linear but leave the two PLE
     projections in BF16. Creating an FP8 runtime projection for those tensors
     silently casts the weights and leaves the scale parameters uninitialized.
-    Only override the scheme when both serialized projections prove BF16.
+    Only override the scheme when the fused projection or both split projections
+    prove BF16. Every representation present must agree on that layout.
     """
     if weight_files is None:
         return False
 
     metadata = _projection_metadata(weight_files)
-    keys = []
-    for projection in ("key_proj", "value_proj"):
+    keys = {}
+    for projection in ("key_proj", "value_proj", "kv_proj"):
         suffix = f"layers.{layer_idx}.ple.{projection}.weight"
         matches = [
             name for name in metadata if name == suffix or name.endswith("." + suffix)
         ]
-        if len(matches) != 1:
+        if len(matches) > 1:
             return False
-        keys.append(matches[0])
-    dtypes = [metadata[key] for key in keys]
-    if dtypes != ["BF16", "BF16"]:
+        if matches:
+            keys[projection] = matches[0]
+    if "kv_proj" not in keys and not {"key_proj", "value_proj"}.issubset(keys):
         return False
-    if any(key.removesuffix(".weight") + ".weight_scale" in metadata for key in keys):
+    if any(metadata[key] != "BF16" for key in keys.values()):
+        return False
+    if any(
+        key.removesuffix(".weight") + ".weight_scale" in metadata
+        for key in keys.values()
+    ):
         raise ValueError("BF16 PLE projections unexpectedly contain FP8 weight scales")
     return True
 
