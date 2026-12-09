@@ -46,6 +46,7 @@ minimax31_decode = "hcu_vllm_das.parallel.minimax31_decode_activation:extension_
 das_hcu_qwen4_qsa = "hcu_vllm_das.qwen4_qsa_activation:extension_spec"
 das_hcu_qwen4_moe = "hcu_vllm_das.qwen4_moe_activation:extension_spec"
 das_hcu_prefill_dp = "hcu_vllm_das.prefill_dp_activation:extension_spec"
+das_hcu_gdn_aiter = "hcu_vllm_das.gdn_aiter_activation:extension_spec"
 das_hcu_mamba_checkpoint = "hcu_vllm_das.mamba_checkpoint_activation:extension_spec"
 das_hcu_mooncake_pd = "hcu_vllm_das.mooncake_pd_activation:extension_spec"
 das_hcu_qwen4_pcp = "hcu_vllm_das.qwen4_pcp_activation:extension_spec"
