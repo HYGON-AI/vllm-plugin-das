@@ -34,6 +34,12 @@ install_expert_metadata()
 
 
 class _PLECheckpointLoader:
+    def __init__(self, *args, **kwargs):
+        from .fp8_ple import reset_checkpoint_metadata
+
+        reset_checkpoint_metadata()
+        super().__init__(*args, **kwargs)
+
     def load_weights(self, weights):
         from .ple_amd import ple_checkpoint_loading
 
