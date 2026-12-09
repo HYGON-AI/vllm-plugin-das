@@ -35,6 +35,9 @@ _EXPERT_WEIGHT_NAMES = (
 
 
 def _offloads_expert_weights(offload):
+    # This is a conservative configuration guard: construction precedes Core's
+    # offload traversal, so a mixed selector is rejected even if another tensor
+    # might exhaust the byte budget before Core reaches the experts.
     backend = offload.offload_backend
     if backend == "auto":
         backend = "prefetch" if offload.prefetch.offload_group_size else "uva"
@@ -137,7 +140,11 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         _validate(moe)
         config = get_current_vllm_config_or_none()
         if config is not None and _offloads_expert_weights(config.offload_config):
-            raise ValueError("Qwen4 HCU FP8 AITER requires resident expert weights")
+            raise ValueError(
+                "Qwen4 HCU FP8 AITER requires resident expert weights; mixed CPU "
+                "offload selectors that include experts are conservatively rejected "
+                "even if non-expert parameters may exhaust the budget first"
+            )
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self.weight_block_size = None
