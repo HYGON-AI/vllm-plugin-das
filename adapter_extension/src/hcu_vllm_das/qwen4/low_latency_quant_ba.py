@@ -70,7 +70,13 @@ def enable_qwen4_quant_ba(module):
                 and ba.weight.shape==(64,2048) and qkv.weight.shape==(12288,2048)
                 and getattr(layer, '_ba_stream', None) is None and not layer.gqa_interleaved_layout
                 and layer.tp_size==1 and layer.num_v_heads==32 and layer.head_v_dim==128):continue
-        key=f'{layer.prefix}:{id(layer)}';_layers[key]=layer;_stats[key]={'name':name,'selected_eager_or_capture_calls':0,'fallback_eager_or_capture_calls':0,'selected_m':Counter()}
+        # Custom-op string arguments are persisted by vLLM's AOT cache.
+        # A process-local object id would point at a missing registry entry
+        # after the next cold start using the same cache directory.
+        key=layer.prefix
+        if key in _layers and _layers[key] is not layer:
+            raise RuntimeError(f'Duplicate Qwen4 GDN layer prefix: {key}')
+        _layers[key]=layer;_stats[key]={'name':name,'selected_eager_or_capture_calls':0,'fallback_eager_or_capture_calls':0,'selected_m':Counter()}
         layer._hcu_quant_ba_key=key;layer._hcu_original_quant_ba_forward_cuda=layer.forward_cuda
         def fused_forward(self,hidden_states,qkvz_input=None):
             # Keep the existing core-attention/out-projection contract verbatim.
@@ -80,7 +86,7 @@ def enable_qwen4_quant_ba(module):
                     return self._hcu_original_quant_ba_forward_cuda(hidden_states)
                 return self._hcu_original_quant_ba_forward_cuda(hidden_states,qkvz_input)
             mixed_qkvz,ba=torch.ops.vllm.hcu_qwen4_quant_ba_projection(hidden_states,self._hcu_quant_ba_key)
-            core=torch.empty((hidden_states.size(0),self.num_v_heads//self.tp_size,self.head_v_dim),dtype=hidden_states.dtype,device=hidden_states.device)
+            core=torch.zeros((hidden_states.size(0),self.num_v_heads//self.tp_size,self.head_v_dim),dtype=hidden_states.dtype,device=hidden_states.device)
             torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(mixed_qkvz,ba,core,layer_name=_encode_layer_name(self.prefix))
             return self.out_proj(core.flatten(-2))[0]
         layer.forward_cuda=MethodType(fused_forward,layer);count+=1

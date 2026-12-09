@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from threading import RLock
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
@@ -38,6 +39,21 @@ def activate(context):
     global _active, _compose
     if Version(context.vllm_version).release[:2] not in ((0, 33), (0, 35)):
         raise RuntimeError("Qwen4 plugin requires the vLLM 0.33 or 0.35 release line")
+    # Qwen4 runtime defaults live with the plugin, with explicit user overrides
+    # retaining precedence. These process defaults apply when it is activated.
+    for name, value in {
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        "VLLM_ROCM_MOE_PADDING": "0",
+        "VLLM_DISABLE_SHARED_EXPERTS_STREAM": "1",
+        "HIP_GRAPH_ACCUMULATE_DISPATCH": "0",
+    }.items():
+        os.environ.setdefault(name, value)
+    if Version(context.vllm_version).release[:2] == (0, 33):
+        # Keep the established single-request fused decode path. The plugin
+        # attention wrapper owns its graph boundary and output-buffer ABI.
+        os.environ.setdefault("VLLM_GDN_DECODE_KERNEL", "cuda")
+    from .compile_policy import register_compile_policy
+    register_compile_policy()
     with _lock:
         if _active:
             check_health()

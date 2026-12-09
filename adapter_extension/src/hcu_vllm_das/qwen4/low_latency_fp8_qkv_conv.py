@@ -5,9 +5,11 @@ from types import MethodType
 
 import torch
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
 _layers = {}
 _stats = {}
+_compile_boundaries = []
 
 
 def eligible(x, layer, metadata):
@@ -44,7 +46,8 @@ def eligible(x, layer, metadata):
     )
 
 
-def projection_core(x: torch.Tensor, key: str) -> torch.Tensor:
+@eager_break_during_capture
+def projection_core(x: torch.Tensor, core_out: torch.Tensor, key: str) -> None:
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
     from vllm.utils.torch_utils import _encode_layer_name
@@ -78,7 +81,6 @@ def projection_core(x: torch.Tensor, key: str) -> torch.Tensor:
                     from .low_latency_fp8_gdn_nozero import supported, decode
                     nozero = supported(layer, mixed, a, b, metadata)
                 if nozero:
-                    core = x.new_empty((x.shape[0], 32, 128))
                     decode(
                         mixed_qkv=mixed[:, :8192], a=a, b=b,
                         A_log=layer.A_log, dt_bias=layer.dt_bias,
@@ -87,47 +89,66 @@ def projection_core(x: torch.Tensor, key: str) -> torch.Tensor:
                         num_accepted_tokens=metadata.num_accepted_tokens,
                         state=layer.kv_cache[1],
                         output_gate=mixed[:, 8192:].view(x.shape[0], 32, 128),
-                        norm_weight=layer.norm.weight, out=core,
+                        norm_weight=layer.norm.weight, out=core_out,
                         scale=layer.head_k_dim**-0.5,
                         norm_eps=layer.layer_norm_epsilon,
                         output_gate_activation=layer.norm.activation)
                     stats['gdn_nozero_selected_m'][str(x.shape[0])] += 1
                 else:
-                    core = x.new_zeros((x.shape[0], 32, 128))
                     layer._forward_core_decode_spec_post_conv_fused_norm(
                         mixed_qkv=mixed[:, :8192], b=b, a=a,
                         output_gate=mixed[:, 8192:].view(x.shape[0], 32, 128),
-                        core_attn_out=core, attn_metadata=metadata)
+                        core_attn_out=core_out, attn_metadata=metadata)
                 stats['selected_eager_or_capture_calls'] += 1
                 stats['selected_m'][str(x.shape[0])] += 1
-                return core
+                return
     stats['fallback_eager_or_capture_calls'] += 1
-    core = x.new_zeros((x.shape[0], 32, 128))
     mixed = layer.in_proj_qkvz(x)[0]
     torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
-        mixed, ba, core, layer_name=_encode_layer_name(layer.prefix))
-    return core
+        mixed, ba, core_out, layer_name=_encode_layer_name(layer.prefix))
+    return
 
 
-def _fake(x, key):
-    return x.new_empty((x.shape[0], 32, 128))
+def _fake(x, core_out, key):
+    return None
 
 
-direct_register_custom_op('hcu_qwen4_fp8_qkv_conv_core', projection_core,
-                          fake_impl=_fake)
+direct_register_custom_op('hcu_qwen4_fp8_qkv_conv_core_out', projection_core,
+                          mutates_args=['core_out'], fake_impl=_fake)
 
 
 def audit():
-    return dict(enabled=os.getenv('HCU_QWEN4_FP8_QKV_CONV', '0') == '1',
+    return dict(compile_boundaries=list(_compile_boundaries),
+                multi_request_fused_enabled=os.getenv('HCU_QWEN4_GDN_FUSED_MULTI_REQUEST', '0') == '1',
+                output_ownership='Caller-owned zeroed output, in-place attention boundary',
+                enabled=os.getenv('HCU_QWEN4_FP8_QKV_CONV', '0') == '1',
                 gdn_nozero_enabled=os.getenv('HCU_QWEN4_FP8_GDN_NOZERO', '0') == '1',
                 gdn_nozero_scope='M3/M4 single sequence, FP32 state, sigmoid gate; padded tail cleared in norm',
                 scope='Eager and capture calls; graph replay does not execute Python',
                 layers=[dict(key=k, **v) for k, v in _stats.items()])
 
 
+def _register_compile_boundary():
+    from vllm.config import get_current_vllm_config_or_none
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return
+    compilation = config.compilation_config
+    if compilation.splitting_ops is None:
+        if not config.model_config.enforce_eager:
+            raise RuntimeError("FP8 QKV convolution requires initialized attention splitting ops")
+        return
+    name = "vllm::hcu_qwen4_fp8_qkv_conv_core_out"
+    if name not in compilation.splitting_ops:
+        compilation.splitting_ops = [*compilation.splitting_ops, name]
+    _compile_boundaries.append({"splitting_ops": list(compilation.splitting_ops),
+                                "cudagraph_mode": str(compilation.cudagraph_mode)})
+
+
 def enable(module):
     if os.getenv('HCU_QWEN4_FP8_QKV_CONV', '0') != '1':
         return
+    _register_compile_boundary()
     from .low_latency_fp8 import Qwen4DecodeFp8Kernel
     count = 0
     for layer in module.modules():
@@ -146,22 +167,34 @@ def enable(module):
                 # The runtime guard still requires the qualified K,N layout.
                 and tuple(qkv.weight.shape) in ((12288, 2048), (2048, 12288))):
             continue
-        key = str(id(layer))
+        key = layer.prefix
+        if key in _layers and _layers[key] is not layer:
+            raise RuntimeError(f'Duplicate Qwen4 FP8 GDN layer prefix: {key}')
         _layers[key] = layer
         _stats[key] = dict(name=layer.prefix, selected_eager_or_capture_calls=0,
                            fallback_eager_or_capture_calls=0,
                            selected_m={'3': 0, '4': 0},
                            gdn_nozero_selected_m={'3': 0, '4': 0})
+        if os.getenv('HCU_QWEN4_GDN_FUSED_MULTI_REQUEST', '0') != '1':
+            layer._hcu_original_can_use_fused_gdn_mtp_decode = layer._can_use_fused_gdn_mtp_decode
+            def single_request_fused_decode(self, metadata):
+                return (metadata.num_spec_decodes == 1
+                        and self._hcu_original_can_use_fused_gdn_mtp_decode(metadata))
+            layer._can_use_fused_gdn_mtp_decode = MethodType(single_request_fused_decode, layer)
         layer._hcu_original_fp8_qkv_conv_forward_cuda = layer.forward_cuda
         layer._hcu_fp8_qkv_conv_key = key
 
-        def forward(self, hidden_states):
-            if not (self.enable_fused_gdn_spec_decode
+        def forward(self, hidden_states, qkvz_input=None):
+            if not (qkvz_input is None and self.enable_fused_gdn_spec_decode
                     and hidden_states.dtype == torch.bfloat16
                     and self.norm.weight.dtype in (torch.bfloat16, torch.float32)):
-                return self._hcu_original_fp8_qkv_conv_forward_cuda(hidden_states)
-            core = torch.ops.vllm.hcu_qwen4_fp8_qkv_conv_core(
-                hidden_states, self._hcu_fp8_qkv_conv_key)
+                if qkvz_input is None:
+                    return self._hcu_original_fp8_qkv_conv_forward_cuda(hidden_states)
+                return self._hcu_original_fp8_qkv_conv_forward_cuda(hidden_states, qkvz_input)
+            # Native attention and following graph segments share this address.
+            core = hidden_states.new_zeros((hidden_states.shape[0], 32, 128))
+            torch.ops.vllm.hcu_qwen4_fp8_qkv_conv_core_out(
+                hidden_states, core, self._hcu_fp8_qkv_conv_key)
             return self.out_proj(core.flatten(-2))[0]
 
         layer.forward_cuda = MethodType(forward, layer)

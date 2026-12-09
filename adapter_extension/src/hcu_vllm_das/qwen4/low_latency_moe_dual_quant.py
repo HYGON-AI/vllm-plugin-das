@@ -124,7 +124,10 @@ def enable_qwen4_moe_dual_quant(module):
                 and router.scoring_func=='softmax' and router.eplb_state is None
                 and runner.routed_input_transform is None and runner.routed_output_transform is None
                 and runner.routed_scaling_factor==1.0 and not runner.enable_dbo and not runner._fse_fuse_gate):continue
-        key=f'{runner.layer_name}:{id(block)}';_layers[key]=block
+        key=runner.layer_name
+        if key in _layers and _layers[key] is not block:
+            raise RuntimeError(f'Duplicate Qwen4 MoE layer name: {key}')
+        _layers[key]=block
         _stats[key]={'name':name,'selected_eager_or_capture_calls':0,'fallback_eager_or_capture_calls':0,'unsupported_tensor_eager_or_capture_calls':0,'selected_m':Counter()}
         block._hcu_original_dual_quant_forward=block.forward
         block._hcu_dual_quant_key=key

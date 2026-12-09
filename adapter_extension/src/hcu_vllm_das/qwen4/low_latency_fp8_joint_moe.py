@@ -270,7 +270,9 @@ def enable_qwen4_fp8_joint_moe(module):
             continue
         if re.quant_method.static_input_scales or re.quant_method.weight_block_size is not None:
             continue
-        key = f'{runner.layer_name}:{id(block)}'
+        key = runner.layer_name
+        if key in _layers and _layers[key] is not block:
+            raise RuntimeError(f'Duplicate Qwen4 FP8 MoE layer name: {key}')
         _layers[key] = block
         _stats[key] = {'name': name, 'selected_eager_or_capture_calls': 0,
                        'fallback_eager_or_capture_calls': 0, 'selected_m': Counter()}

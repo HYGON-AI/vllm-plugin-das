@@ -145,10 +145,18 @@ class QSAIndexer(nn.Module):
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
         self.indexer_dtype = indexer_dtype
+        # MTP inherits a multimodal config flag even for a language-only
+        # service. In that mode all RoPE axes equal the logical token position;
+        # derive group positions instead of reading a redundant history tail.
+        spec = vllm_config.speculative_config
+        target_config = getattr(spec, "target_model_config", None)
+        position_config = target_config or vllm_config.model_config
+        mm_config = position_config.multimodal_config
+        text_only = mm_config is None or mm_config.language_model_only
         self.raw_key_cache = QSAKeyStateCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
-            cache_rope_positions=vllm_config.model_config.uses_mrope,
+            cache_rope_positions=(vllm_config.model_config.uses_mrope and not text_only),
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
             compress_ratio=self.compress_ratio,
@@ -237,7 +245,10 @@ class QSAIndexer(nn.Module):
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+        from vllm.models.qwen4_exp.amd.ops.qsa import (
+            qsa_compress_groups_with_ratio,
+            qsa_store_cache_rows,
+        )
 
         if rope_position_cache is None:
             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(
