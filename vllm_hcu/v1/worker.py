@@ -153,8 +153,56 @@ class HcuGPUWorker(Worker):
         refresh_glm53_router_gates(self.model_runner.model)
         refresh_compressor_nt_weights(self.model_runner.model)
 
+    def _ple_weight_update_callback(self):
+        engine = getattr(self, "weight_transfer_engine", None)
+        return getattr(getattr(engine, "model", None), "_hcu_ple_weight_update", None)
+
+    def _abort_ple_weight_update(self, callback) -> None:
+        try:
+            callback("abort")
+        finally:
+            self._weight_update_active = False
+            self.weight_transfer_engine.reset_weight_update_target()
+            if self._weight_update_is_draft:
+                from vllm.model_executor.layers.quantization.online.lm_head import (
+                    restore_quantized_lm_heads,
+                )
+
+                if (draft_model := self.get_draft_model()) is not None:
+                    restore_quantized_lm_heads(draft_model, refresh=False)
+
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        super()._start_weight_update(is_draft=is_draft)
+        callback = self._ple_weight_update_callback()
+        if callback is not None:
+            try:
+                callback("start")
+            except BaseException:
+                self._abort_ple_weight_update(callback)
+                raise
+
+    def update_weights(self, update_info) -> None:
+        callback = self._ple_weight_update_callback()
+        try:
+            super().update_weights(update_info)
+        except BaseException:
+            if callback is not None:
+                callback("abort")
+            raise
+
     def finish_weight_update(self) -> None:
-        super().finish_weight_update()
+        callback = self._ple_weight_update_callback()
+        try:
+            if callback is not None:
+                self.weight_transfer_engine.drain_pending()
+                callback("validate")
+            super().finish_weight_update()
+        except BaseException:
+            if callback is not None:
+                self._abort_ple_weight_update(callback)
+            raise
+        if callback is not None:
+            callback("end")
         if self._weight_update_is_draft:
             get_draft_model = getattr(self.model_runner, "get_draft_model", None)
             model = get_draft_model() if callable(get_draft_model) else None

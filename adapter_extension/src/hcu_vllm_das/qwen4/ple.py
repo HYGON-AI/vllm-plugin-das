@@ -101,6 +101,7 @@ def begin_ple_checkpoint(model):
         method = getattr(layer, "quant_method", None)
         if isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
             method._checkpoint_rows = {"weight": [], "weight_scale": []}
+            method._checkpoint_touched = False
             staging = get_layerwise_info(layer).kernel_tensors is not None
             method._initial_checkpoint = (
                 not staging and not method._checkpoint_weights_loaded
@@ -115,7 +116,7 @@ def validate_ple_checkpoint(model):
         if not isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
             continue
         intervals = method._checkpoint_rows
-        if method._initial_checkpoint or any(intervals.values()):
+        if method._initial_checkpoint or method._checkpoint_touched:
             _validate_row_intervals(layer, intervals)
             if get_layerwise_info(layer).kernel_tensors is None:
                 # Direct loads and completed reloads expose the live tensors.
@@ -128,6 +129,7 @@ def end_ple_checkpoint(model):
         method = getattr(layer, "quant_method", None)
         if isinstance(method, Qwen4ExpPLEPerRowEmbeddingMethod):
             method._checkpoint_rows = None
+            method._checkpoint_touched = False
             method._initial_checkpoint = False
             if get_layerwise_info(layer).kernel_tensors is None:
                 method._reload_owner = None
@@ -276,11 +278,15 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         self._checkpoint_weights_loaded = False
         self._reload_owner = None
         self._checkpoint_rows = None
+        self._checkpoint_touched = False
         self._initial_checkpoint = False
 
     def record_checkpoint_rows(self, layer, name, checkpoint_start=None, rows=None):
         if self._checkpoint_rows is None or name not in self._checkpoint_rows:
             return
+        # A table update is visible on every rank, including ranks that own
+        # none of the supplied rows. Those ranks must reject missing shards.
+        self._checkpoint_touched = True
         indices = layer.shard_indices
         start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
         if checkpoint_start is not None:

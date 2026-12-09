@@ -37,34 +37,60 @@ logger = init_logger(__name__)
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
+def _validate_checkpoint(model):
+    from .ple import validate_ple_checkpoint
+
+    validate_ple_checkpoint(model)
+    for layer in model.modules():
+        if isinstance(layer, HcuQwen4NGramEmbedding):
+            layer._complete_hash_buffer_reload()
+
+
+def ple_weight_update(model, action):
+    """Keep one checkpoint ledger across a trainer's start/update/finish RPCs."""
+    from .ple import begin_ple_checkpoint, end_ple_checkpoint, restore_pending_reload
+
+    if action == "start":
+        if getattr(model, "_hcu_ple_update_state", None) is not None:
+            raise RuntimeError("PLE weight update is already active")
+        begin_ple_checkpoint(model)
+        model._hcu_ple_update_state = {}
+    elif getattr(model, "_hcu_ple_update_state", None) is not None:
+        if action == "validate":
+            _validate_checkpoint(model)
+        else:
+            try:
+                if action == "abort":
+                    restore_pending_reload(model)
+            finally:
+                end_ple_checkpoint(model)
+                del model._hcu_ple_update_state
+
+
 @contextmanager
 def ple_checkpoint_loading(model=None):
     """Keep checkpoint coverage and scale agreement across child-loader reentry."""
     if _PLE_CHECKPOINT_LOAD.get() is not None:
         yield
         return
-    token = _PLE_CHECKPOINT_LOAD.set({})
+    session = getattr(model, "_hcu_ple_update_state", None)
+    token = _PLE_CHECKPOINT_LOAD.set({} if session is None else session)
     try:
-        if model is not None:
+        if model is not None and session is None:
             from .ple import begin_ple_checkpoint
 
             begin_ple_checkpoint(model)
         yield
-        if model is not None:
-            from .ple import validate_ple_checkpoint
-
-            validate_ple_checkpoint(model)
-            for layer in model.modules():
-                if isinstance(layer, HcuQwen4NGramEmbedding):
-                    layer._complete_hash_buffer_reload()
+        if model is not None and session is None:
+            _validate_checkpoint(model)
     except Exception:
-        if model is not None:
+        if model is not None and session is None:
             from .ple import restore_pending_reload
 
             restore_pending_reload(model)
         raise
     finally:
-        if model is not None:
+        if model is not None and session is None:
             from .ple import end_ple_checkpoint
 
             end_ple_checkpoint(model)
@@ -341,6 +367,10 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                         f"{tuple(loaded_weight.shape)}"
                     )
                 loaded.add(f"ngram_embedding.{parameter_name}")
+                if record_rows is not None:
+                    record_rows(
+                        embedding, parameter_name, checkpoint_start, expected_rows
+                    )
                 if (
                     PLEVocabParallelEmbedding._compute_shard_overlap(
                         embedding,
@@ -350,10 +380,6 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                     is None
                 ):
                     continue
-                if record_rows is not None:
-                    record_rows(
-                        embedding, parameter_name, checkpoint_start, expected_rows
-                    )
                 parameter.weight_loader(
                     parameter,
                     loaded_weight,

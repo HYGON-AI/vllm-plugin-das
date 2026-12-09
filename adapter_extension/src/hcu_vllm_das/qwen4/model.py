@@ -46,6 +46,11 @@ class _PLECheckpointLoader:
         with ple_checkpoint_loading(self):
             return super().load_weights(weights)
 
+    def _hcu_ple_weight_update(self, action):
+        from .ple_amd import ple_weight_update
+
+        ple_weight_update(self, action)
+
 
 class Qwen4ExpForCausalLM(_PLECheckpointLoader, CoreQwen4ExpForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):

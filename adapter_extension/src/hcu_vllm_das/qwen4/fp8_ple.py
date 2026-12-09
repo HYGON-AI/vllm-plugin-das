@@ -3,6 +3,7 @@
 
 import copy
 import functools
+from types import MethodType
 
 
 @functools.lru_cache(maxsize=16)
@@ -59,8 +60,13 @@ def _checkpoint_files(vllm_config):
     ignore_patterns = load_config.ignore_patterns or ()
     if isinstance(ignore_patterns, str):
         ignore_patterns = (ignore_patterns,)
+    # DefaultModelLoader constructs its primary Source from model. RunAI
+    # explicitly supports a separate model_weights override.
+    model_path = model_config.model
+    if load_config.load_format == "runai_streamer" and model_config.model_weights:
+        model_path = model_config.model_weights
     return _resolve_weight_files(
-        str(model_config.model_weights or model_config.model),
+        str(model_path),
         model_config.revision,
         load_config.download_dir,
         tuple(ignore_patterns),
@@ -160,17 +166,33 @@ def _guard_projection_layout(projection):
         return
     original = weight.weight_loader
 
-    @functools.wraps(original)
-    def load_weight(param, loaded_weight, *args, **kwargs):
+    def validate(loaded_weight):
         if loaded_weight.dtype in float_dtypes:
             raise ValueError(
                 "Qwen4 PLE checkpoint projection has an incompatible quantized "
                 "layout; restart with the real checkpoint load format so BF16 "
                 "projections can be identified before model construction"
             )
-        return original(param, loaded_weight, *args, **kwargs)
 
-    weight.weight_loader = load_weight
+    if isinstance(original, MethodType) and original.__self__ is projection:
+        # Core strips/rebinds MethodType owners when retaining reload metadata.
+        # Keep only the unbound function in both the closure and __wrapped__.
+        unbound = original.__func__
+
+        @functools.wraps(unbound)
+        def load_weight(self, param, loaded_weight, *args, **kwargs):
+            validate(loaded_weight)
+            return unbound(self, param, loaded_weight, *args, **kwargs)
+
+        weight.weight_loader = MethodType(load_weight, projection)
+    else:
+
+        @functools.wraps(original)
+        def load_weight(param, loaded_weight, *args, **kwargs):
+            validate(loaded_weight)
+            return original(param, loaded_weight, *args, **kwargs)
+
+        weight.weight_loader = load_weight
 
 
 def install(ple_layer_cls):
