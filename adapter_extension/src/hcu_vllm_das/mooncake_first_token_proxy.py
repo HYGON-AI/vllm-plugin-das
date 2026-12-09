@@ -125,10 +125,10 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id):
         await response.aclose()
 
 
-async def _release(prefill, dp_rank, decode, endpoint, request_id):
+async def _release(prefill, dp_rank, decode, request_id):
     """Use the connector's abort-before-allocation notification to free P."""
+    # Use the default model on D. The original model may have caused the rejection.
     body = {
-        "model": decode["model"],
         "prompt": [0],
         "max_tokens": 1,
         "stream": False,
@@ -144,29 +144,34 @@ async def _release(prefill, dp_rank, decode, endpoint, request_id):
         ),
     }
     response = await decode["client"].post(
-        endpoint, json=body, headers=_headers(f"{request_id}-release"), timeout=10
+        "/v1/completions", json=body, headers=_headers(f"{request_id}-release"), timeout=10
     )
     # The intentionally aborted request can return an API error; its connector
     # notification still runs. Consume/close the HTTP response in either case.
     await response.aclose()
 
 
-def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, request_id, cleanup_tasks):
+def schedule_kv_release(
+    prefill_task, prefill, dp_rank, decode, request_id, cleanup_tasks,
+    *, require_prefill_success=False,
+):
     async def cleanup():
-        terminal = False
         try:
             result = await prefill_task
-            handoff = handoff_params(result.get("kv_transfer_params"))
-            choices = result.get("choices") or []
-            terminal = (handoff is not None and handoff.get("terminal") is True
-                        and len(choices) == 1 and choices[0].get("finish_reason") == "stop")
+            if result is not None:
+                handoff = handoff_params(result.get("kv_transfer_params"))
+                choices = result.get("choices") or []
+                if (handoff is not None and handoff.get("terminal") is True
+                        and len(choices) == 1 and choices[0].get("finish_reason") == "stop"):
+                    return
         except Exception:
             logger.debug("Prefill failed before cleanup for %s", request_id, exc_info=True)
-        if not terminal:
-            try:
-                await _release(prefill, dp_rank, decode, endpoint, request_id)
-            except Exception:
-                logger.exception("Cannot release Mooncake prefill %s", request_id)
+            if require_prefill_success:
+                return
+        try:
+            await _release(prefill, dp_rank, decode, request_id)
+        except Exception:
+            logger.exception("Cannot release Mooncake prefill %s", request_id)
 
     task = asyncio.create_task(cleanup())
     cleanup_tasks.add(task)
@@ -185,7 +190,6 @@ def _end_completion(response_identity, usage):
 
 async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id, *, cleanup_tasks=None):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
-    decode = dict(decode, model=data.get("model"))
     prefill_task = asyncio.create_task(
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
@@ -323,7 +327,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         # HTTP headers can arrive before D admits the request. Keep cleanup
         # available until D acknowledges the seeded token in the stream.
         if not decoder_acknowledged and not terminal and not prefill_rejected:
-            _background_release(
-                prefill_task, prefill, dp_rank, decode, endpoint, request_id,
+            schedule_kv_release(
+                prefill_task, prefill, dp_rank, decode, request_id,
                 _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
             )

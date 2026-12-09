@@ -20,15 +20,39 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
+from hcu_vllm_das.mooncake_first_token_proxy import (
+    eligible,
+    schedule_kv_release,
+    stream_first_token,
+)
 
 
 logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
 KV_RELEASE_SHUTDOWN_TIMEOUT = 10
 MIN_TOKENS_ADAPTER = TypeAdapter(int)
+
+
+class StreamOptions(BaseModel):
+    # Match the vLLM API's optional, coercible booleans without importing its engine.
+    include_usage: bool | None = False
+    continuous_usage_stats: bool | None = False
+
+
+def stream_options_error(data):
+    options = data.get("stream_options")
+    if options and not data.get("stream"):
+        return "Stream options can only be defined when `stream=True`."
+    if options is not None:
+        try:
+            StreamOptions.model_validate(options)
+        except ValidationError as exc:
+            error = exc.errors(include_url=False, include_input=False)[0]
+            field = ".".join(("stream_options", *map(str, error["loc"])))
+            return f"{field}: {error['msg']}"
+    return None
 
 
 def trace_ttft(event, **values):
@@ -91,6 +115,7 @@ def start_prefill_task(tasks, coroutine, *, name):
             logger.error("%s failed", task.get_name(), exc_info=error)
 
     task.add_done_callback(finished)
+    return task
 
 
 @asynccontextmanager
@@ -157,16 +182,17 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        tasks = tuple(app.state.prefill_tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
+        # Release tasks may still be waiting for their producer to finish.
         if release_tasks := tuple(app.state.kv_release_tasks):
             _, pending = await asyncio.wait(release_tasks, timeout=KV_RELEASE_SHUTDOWN_TIMEOUT)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+
+        tasks = tuple(app.state.prefill_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
         for client_info in (*app.state.prefill_clients, *app.state.decode_clients):
             await client_info["client"].aclose()
@@ -461,12 +487,16 @@ async def _handle_completions(api: str, request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
     if not isinstance(req_data, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    first_token = eligible(api, req_data)
+    if not first_token and (error := stream_options_error(req_data)):
+        return JSONResponse({"error": {"message": error, "type": "BadRequestError",
+                                       "param": "stream_options", "code": 400}}, status_code=400)
 
     try:
         request_id = str(uuid.uuid4())
         prefill, dp_rank = get_next_client(request.app, "prefill")
         decode = get_next_client(request.app, "decode")
-        if eligible(api, req_data):
+        if first_token:
             stream = stream_first_token(
                 prefill, dp_rank, decode, api, req_data, request_id,
                 cleanup_tasks=request.app.state.kv_release_tasks,
@@ -484,15 +514,21 @@ async def _handle_completions(api: str, request: Request):
                        transfer_id=f"xfer-{request_id}", mono_ns=time.monotonic_ns())
 
         # Send request to prefill service
-        start_prefill_task(
+        prefill_task = start_prefill_task(
             request.app.state.prefill_tasks,
             send_request_to_service(prefill, dp_rank, api, req_data, request_id),
             name=f"Mooncake prefill request {request_id}",
         )
 
-        return await get_decode_response(
+        response = await get_decode_response(
             prefill, dp_rank, decode, api, req_data, request_id,
         )
+        if response.status_code >= 400:
+            schedule_kv_release(
+                prefill_task, prefill, dp_rank, decode, request_id,
+                request.app.state.kv_release_tasks, require_prefill_success=True,
+            )
+        return response
 
     except Exception as e:
         import sys

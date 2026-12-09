@@ -717,8 +717,16 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
     @staticmethod
     def _first_token_handoff(request):
         params = request.kv_transfer_params
-        if params and FIRST_TOKEN_KEY in params and first_token_enabled():
+        if not params or FIRST_TOKEN_KEY not in params:
+            return None
+        if first_token_enabled():
             return handoff_params(params)
+        # Legacy dispatch still needs to release producer blocks on D rejection.
+        marker = params[FIRST_TOKEN_KEY]
+        if (params.get('do_remote_prefill') is True and isinstance(marker, dict)
+                and marker.get('version') == FIRST_TOKEN_VERSION
+                and marker.get('release_only') is True):
+            return marker
         return None
 
     def uses_prefill_handoff(self, request):

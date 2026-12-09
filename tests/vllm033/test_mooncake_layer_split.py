@@ -1307,8 +1307,9 @@ def test_first_token_consumer_uses_full_prompt_as_remote_context(monkeypatch):
     assert scheduler.get_num_new_matched_tokens(req, 65) == (0, False)
 
 
-def test_first_token_release_only_aborts_before_allocating(monkeypatch):
-    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+@pytest.mark.parametrize('first_token', ['0', '1'])
+def test_first_token_release_only_aborts_before_allocating(monkeypatch, first_token):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', first_token)
     scheduler = first_token_scheduler(producer=False)
     req = NS(kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
                                  'hcu_first_token': {'version': 1, 'release_only': True}},
