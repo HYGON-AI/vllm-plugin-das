@@ -371,14 +371,17 @@ def apply_to_module(module: ModuleType) -> bool:
                 reason,
             )
             for req_id in stale_err_reqs:
-                pull_meta = pull_metas.pop(req_id, None)
-                if pull_meta is None or pull_meta.pull_tasks_count <= 0:
+                pull_meta = pull_metas.get(req_id)
+                if pull_meta is None:
                     continue
-                if not any(group for group in pull_meta.local_block_ids):
-                    pull_meta.pull_tasks_count = 0
+                has_blocks = any(group for group in pull_meta.local_block_ids)
+                if pull_meta.pull_tasks_count > 1:
+                    pull_meta.pull_tasks_count -= 1
                     continue
+                pull_metas.pop(req_id, None)
                 pull_meta.pull_tasks_count = 0
-                self.finished_recving_reqs.add(pull_meta.d_req_id)
+                if has_blocks:
+                    self.finished_recving_reqs.add(pull_meta.d_req_id)
         if live_err_reqs:
             return orig_worker_handle_failed(self, pull_metas, live_err_reqs, reason)
 

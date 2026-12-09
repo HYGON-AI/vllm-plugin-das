@@ -362,3 +362,56 @@ def test_extension_activation_respects_master_kill_switch(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
     assert applied == [True]
+
+
+def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    mod = _make_fake_mooncake_module()
+    assert mooncake_pd.apply_to_module(mod) is True
+    worker = mod.MooncakeConnectorWorker(is_kv_consumer=True)
+
+    # 1. Dual-peer pull: first peer failure must decrement 2 -> 1 without
+    # marking finished (so scheduler cannot recycle KV blocks while peer 2 writes).
+    worker.note_finished_requests(["req-2peer"])
+    meta_2peer = SimpleNamespace(
+        d_req_id="req-2peer",
+        local_block_ids=[[10, 11]],
+        pull_tasks_count=2,
+    )
+    pull_metas = {"req-2peer": meta_2peer}
+    worker._handle_failed_recv(pull_metas, ["req-2peer"], "peer-0 failed")
+    assert meta_2peer.pull_tasks_count == 1
+    assert "req-2peer" in pull_metas
+    assert "req-2peer" not in worker.finished_recving_reqs
+
+    # Second peer failure transitions 1 -> 0, pops metadata, and notifies finish.
+    worker._handle_failed_recv(pull_metas, ["req-2peer"], "peer-1 failed")
+    assert meta_2peer.pull_tasks_count == 0
+    assert "req-2peer" not in pull_metas
+    assert "req-2peer" in worker.finished_recving_reqs
+
+    # 2. Cancelled request whose bootstrap peer lookup failed before receive_kv
+    # (pull_tasks_count == 0) with allocated KV blocks must still notify finish
+    # so the scheduler releases those blocks.
+    worker.note_finished_requests(["req-boot-fail"])
+    meta_boot = SimpleNamespace(
+        d_req_id="req-boot-fail",
+        local_block_ids=[[20, 21]],
+        pull_tasks_count=0,
+    )
+    pull_metas_boot = {"req-boot-fail": meta_boot}
+    worker._handle_failed_recv(pull_metas_boot, ["req-boot-fail"], "bootstrap failed")
+    assert "req-boot-fail" not in pull_metas_boot
+    assert "req-boot-fail" in worker.finished_recving_reqs
+
+    # 3. Notification-only request (no local blocks, count == 0) must NOT notify.
+    worker.note_finished_requests(["req-notify-only"])
+    meta_empty = SimpleNamespace(
+        d_req_id="req-notify-only",
+        local_block_ids=[[]],
+        pull_tasks_count=0,
+    )
+    pull_metas_empty = {"req-notify-only": meta_empty}
+    worker._handle_failed_recv(pull_metas_empty, ["req-notify-only"], "bootstrap failed")
+    assert "req-notify-only" not in pull_metas_empty
+    assert "req-notify-only" not in worker.finished_recving_reqs

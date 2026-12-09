@@ -330,7 +330,15 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                     else:
                         checkpoint_block = int(request_id in self._checkpoints)
                     blocks_allocated = request_id in self._allocated_block_reqs
-                    cap = 1 + int(has_partial_hit) + checkpoint_block + 1
+                    # When the internal checkpoint column coincides with the
+                    # externally imported initial-state column (end_blocks - 2
+                    # == ext_blocks - 1), both share one physical block.
+                    extra_checkpoint = (
+                        0
+                        if checkpoint_block and (end_blocks - 2 == ext_blocks - 1)
+                        else checkpoint_block
+                    )
+                    cap = 1 + int(has_partial_hit) + extra_checkpoint + 1
                     if not blocks_allocated:
                         cap += self.num_speculative_blocks
                     num_evictable = self._get_num_evictable_blocks(new_computed_blocks)
