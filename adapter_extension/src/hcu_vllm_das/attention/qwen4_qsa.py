@@ -3,6 +3,7 @@
 
 import logging
 import os
+import sys
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
@@ -27,7 +28,24 @@ _E4M3 = "fp8_e4m3"
 _FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 # Small decode batches are faster with the Core selector on gfx938.
 _BF16_FUSED_MIN_ROWS = 512
+_DEFAULT_E5M2_PREPARE_DIR = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/qsa_prepare_fp8_e5m2"
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _load_e5m2_fused_prepare():
+    if os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "1") == "0":
+        return None
+    kernel_dir = os.getenv("VLLM_HCU_QSA_PREPARE_DIR", _DEFAULT_E5M2_PREPARE_DIR)
+    if kernel_dir and os.path.isdir(kernel_dir) and kernel_dir not in sys.path:
+        sys.path.insert(0, kernel_dir)
+    try:
+        from qsa_prepare_fp8_e5m2 import qsa_prepare_fp8_e5m2
+    except Exception as exc:
+        logger.warning("Qwen4Exp QSA failed to load qsa_prepare_fp8_e5m2: %s", exc)
+        return None
+    logger.info("Qwen4Exp QSA enabled single-launch qsa_prepare_fp8_e5m2")
+    return qsa_prepare_fp8_e5m2
 
 
 @lru_cache(maxsize=1)
@@ -105,6 +123,7 @@ def install():
 
     init_attention = attention.__init__
     select_tokens = QSAIndexer._select
+    fused_prepare_core = QSAIndexer._fused_prepare
     update_cache = impl.do_kv_cache_update
     run_attention = impl.forward_qsa
 
@@ -142,8 +161,17 @@ def install():
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
-            # The fused Core preparation stores BF16 rows directly.
-            self.use_fused_qsa_prepare = False
+            e5m2_fused_prepare = (
+                _load_e5m2_fused_prepare()
+                if kv_cache_dtype == _E5M2 and getattr(self, "use_fused_qsa_prepare", False)
+                else None
+            )
+            if e5m2_fused_prepare is not None:
+                self.indexer._hcu_e5m2_fused_prepare = e5m2_fused_prepare
+                self.use_fused_qsa_prepare = True
+            else:
+                # The fused Core preparation stores BF16 rows directly.
+                self.use_fused_qsa_prepare = False
         elif (
             cache is not None
             and cache.cache_dtype in ("auto", "bfloat16")
@@ -152,6 +180,54 @@ def install():
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
+
+    @wraps(fused_prepare_core)
+    def fused_prepare(
+        self, projected_q, raw_keys, positions, raw_metadata, compressed_metadata,
+        attn, qkv, slot_mapping, gate_out,
+    ):
+        e5m2_prepare = getattr(self, "_hcu_e5m2_fused_prepare", None)
+        if e5m2_prepare is None or getattr(attn, "kv_cache_dtype", None) != _E5M2:
+            return fused_prepare_core(
+                self, projected_q, raw_keys, positions, raw_metadata,
+                compressed_metadata, attn, qkv, slot_mapping, gate_out,
+            )
+        num_tokens = raw_metadata.num_actual_tokens
+        raw_key_cache = self.raw_key_cache
+        q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
+        key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        main_outputs = e5m2_prepare(
+            projected_q,
+            raw_keys,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            self.q_layernorm.variance_epsilon,
+            q,
+            raw_key_cache.kv_cache,
+            raw_metadata.slot_mapping,
+            raw_metadata.block_table,
+            raw_metadata.query_start_loc,
+            raw_metadata.logical_positions,
+            self.compressed_key_cache.kv_cache,
+            compressed_metadata.slot_mapping,
+            compressed_metadata.k_work_metadata,
+            compress_ratio=self.compress_ratio,
+            mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+            cache_has_rope_pos=bool(raw_key_cache.cache_rope_positions),
+            main_qkv=qkv[:num_tokens],
+            main_q_norm_weight=attn.q_norm.weight,
+            main_k_norm_weight=attn.k_norm.weight,
+            main_eps=attn.q_norm.variance_epsilon,
+            main_k_cache=key_cache,
+            main_v_cache=value_cache,
+            main_slot_mapping=slot_mapping[:num_tokens],
+            main_k_scale=attn._k_scale,
+            main_v_scale=attn._v_scale,
+            main_gate_out=None if gate_out is None else gate_out[:num_tokens],
+        )
+        return q, main_outputs
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
@@ -170,10 +246,22 @@ def install():
             ):
                 return select_tokens(self, query, metadata, out)
             vendor = large_batch_selector
+        capturing = (
+            qwen4_graph_dispatch.in_target_full_capture()
+            or (query.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+        max_seq_len = None
+        if not capturing:
+            raw_max = getattr(metadata, "max_seq_len", None)
+            if type(raw_max) is int and raw_max > 0:
+                max_seq_len = raw_max
+        kwargs = {"out": out}
+        if max_seq_len is not None:
+            kwargs["max_seq_len"] = max_seq_len
         return vendor(
             query, self.compressed_key_cache.kv_cache, metadata.block_table,
             metadata.token_to_req, metadata.logical_positions, metadata.seq_lens,
-            self.token_topk, self.compress_ratio, out=out,
+            self.token_topk, self.compress_ratio, **kwargs,
         )
 
     @wraps(update_cache)
@@ -304,6 +392,7 @@ def install():
     )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
+    QSAIndexer._fused_prepare = fused_prepare
     QSAIndexer._select = select
     impl.do_kv_cache_update = update
     impl.forward_qsa = attend
