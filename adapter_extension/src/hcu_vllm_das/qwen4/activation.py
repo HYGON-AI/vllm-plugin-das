@@ -23,8 +23,12 @@ def check_health():
     from vllm.tokenizers.registry import TokenizerRegistry
 
     from .config import Qwen4MoeConfig
+    from .ct_w4a8 import NAME, Qwen4CTW4A8Config
+    from vllm.model_executor.layers.quantization import get_quantization_config
 
     if (
+        get_quantization_config(NAME) is not Qwen4CTW4A8Config
+        or
         CONFIG_MAPPING["qwen4_moe"] is not Qwen4MoeConfig
         or RENDERER_REGISTRY.renderers["qwen4"]
         != ("hcu_vllm_das.qwen4.renderer", "Qwen4Renderer")
@@ -115,6 +119,10 @@ def activate(context):
                 ModelRegistry.register_model(
                     architecture, f"hcu_vllm_das.qwen4.model:{architecture}",
                 )
+            from vllm.model_executor.layers.quantization import register_quantization_config
+            from .ct_w4a8 import NAME, Qwen4CTW4A8Config
+
+            register_quantization_config(NAME)(Qwen4CTW4A8Config)
             _active = True
             check_health()
         except Exception as error:
