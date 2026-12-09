@@ -778,3 +778,6 @@ For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](referen
 
 Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
 The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.
+
+
+For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.

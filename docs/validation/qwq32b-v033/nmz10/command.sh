@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+/usr/local/bin/python -m vllm.entrypoints.cli.main serve /llm-models/QwQ-32B --tensor-parallel-size 2 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --distributed-executor-backend mp --attention-backend FLASH_ATTN --kv-cache-dtype fp8_e4m3 --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser deepseek_r1 --disable-cascade-attn --max-num-batched-tokens 16384 --max-num-seqs 64

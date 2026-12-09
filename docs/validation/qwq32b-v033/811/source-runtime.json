@@ -1,0 +1,48 @@
+{
+  "mode": "source Python with explicit candidate Core native binaries; development only",
+  "packages": {
+    "vllm": {
+      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033/vllm",
+      "native_binaries": [
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/_C.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/_C_stable_libtorch.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/_moe_C_stable_libtorch.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/_rocm_C.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/cumem_allocator.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/fs_io_C.abi3.so",
+        "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936/spinloop.abi3.so"
+      ]
+    },
+    "hcu_adapter": {
+      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/hcu_adapter",
+      "native_binaries": []
+    },
+    "sgl_kernel": {
+      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/sgl_kernel",
+      "native_binaries": [
+        "/usr/local/lib/python3.12/site-packages/sgl_kernel/cpu_metadata.cpython-312-x86_64-linux-gnu.so",
+        "/usr/local/lib/python3.12/site-packages/sgl_kernel/hisparse_ops.cpython-312-x86_64-linux-gnu.so",
+        "/usr/local/lib/python3.12/site-packages/sgl_kernel/native_ops.cpython-312-x86_64-linux-gnu.so"
+      ]
+    },
+    "hcu_vllm_das": {
+      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das/adapter_extension/src/hcu_vllm_das",
+      "native_binaries": []
+    }
+  },
+  "distributions": {
+    "vllm": "0.33.0+dtk2610.torch2130.2611101131.g7364da",
+    "hcu-adapter": "0.5.22+dtk2610.torch2130.2611291110.gd2eaeb",
+    "sgl-kernel": "0.0.0+dtk2610.torch2130.2611291110.gd2eaeb",
+    "hcu-vllm-das-plugin": "0.33.0+hcu.2611301816.gaeafc6",
+    "torch": "2.13.0+dtk2610.2611271203.ga917fe",
+    "triton": "3.7.0+dtk2610.torch2130.2611251948.g0d7c9c"
+  },
+  "candidate_native_root": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-Hy3-Channel-INT8-w8a8/artifacts/core-native-gfx936",
+  "source_commits": {
+    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033": "3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d",
+    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das": "8b6ee254b0fd23c7e9db06f34e370769198a9397",
+    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das": "3be495445675bd018ebf75fdec6ecdeb71016d8d"
+  },
+  "plugin_metadata": "/tmp/gaofang-vllm-runtime.6pwBvvug/python/hcu_vllm_das_plugin-0.33.0.dist-info"
+}

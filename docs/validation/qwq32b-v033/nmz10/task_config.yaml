@@ -1,0 +1,109 @@
+agent_config: null
+analysis_report: false
+api_key: '**********'
+api_url: http://127.0.0.1:8202/v1
+chat_template: null
+collect_perf: true
+dataset_args: {}
+dataset_dir: /root/.cache/modelscope/hub/datasets
+dataset_hub: modelscope
+datasets:
+- humaneval
+debug: false
+dry_run: false
+enable_progress_tracker: false
+eval_backend: Native
+eval_batch_size: 8
+eval_config: null
+eval_type: openai_api
+evalscope_version: 1.15.1
+evaluation_identity:
+  benchmarks:
+    humaneval:
+      cache_source: null
+      evaluation_version: v1.0
+      fingerprint: sha256:41678f6f85839edb1224e47641bf6826c628b675837dd1b9aad316bc6b247550
+      review_pending: false
+  schema_version: 1
+generation_config:
+  batch_size: 8
+  max_tokens: 30000
+  temperature: 0.0
+  timeout: 6000.0
+  top_p: 1.0
+ignore_errors: false
+judge:
+  aggregation: mean
+  contract:
+    prompt_template: null
+    score_mapping: null
+    score_type: pattern
+    system_prompt: null
+  min_valid_judges: 1
+  models: []
+  position_swap: auto
+  repeats: 1
+  strategy: auto
+limit: 164
+model: default_model
+model_args: {}
+model_id: default_model
+model_task: text_generation
+no_timestamp: false
+repeats: 1
+rerun_review: false
+resolved_benchmarks:
+  humaneval:
+    aggregation: mean_and_pass_at_k
+    answer_parser_version: null
+    dataset_hub: modelscope
+    dataset_id: opencompass/humaneval
+    dataset_revision: null
+    default_subset: default
+    dependencies: {}
+    eval_split: test
+    extra_params: {}
+    few_shot_num: 0
+    few_shot_prompt_template: null
+    few_shot_random: false
+    filters: null
+    max_image_bytes: null
+    metric_list:
+    - accuracy
+    name: humaneval
+    primary_metric:
+      aggregation: pass_at_k
+      dimensions:
+        k: 1
+      name: accuracy
+    prompt_template: 'Read the following function signature and docstring, and fully
+      implement the function described. Your response should only contain the code
+      for this function.
+
+      {question}'
+    query_template: null
+    sandbox_config:
+      image: python:3.11-slim
+      tools_config:
+        python_executor: {}
+        shell_executor: {}
+    shuffle: false
+    shuffle_choices: false
+    subset_list:
+    - openai_humaneval
+    system_prompt: null
+    train_split: null
+sandbox:
+  default_config: {}
+  enabled: false
+  engine: docker
+  manager_config: {}
+  pool_size: null
+sandbox_manager_config: {}
+sandbox_type: docker
+seed: 42
+stream: null
+timeout: 6000.0
+use_cache: null
+use_sandbox: false
+work_dir: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/20261209_153720/20261209_154035
