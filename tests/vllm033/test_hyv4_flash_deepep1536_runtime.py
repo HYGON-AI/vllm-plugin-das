@@ -38,11 +38,17 @@ def test_eager_admission_preserves_owners(tp, dp):
 
 
 @pytest.mark.parametrize('tp,dp', [(1, 4), (1, 8), (2, 2), (2, 4), (4, 2)])
-def test_transport_uses_ep_world_and_keeps_dp_ownership(monkeypatch, tp, dp):
+@pytest.mark.parametrize('capacity', [None, 64, 384])
+def test_transport_uses_ep_world_and_keeps_dp_ownership(monkeypatch, tp, dp, capacity):
     from vllm.model_executor.layers.fused_moe import all2all_utils
 
     cfg = configuration(dp)
     cfg.parallel_config.tensor_parallel_size = tp
+    expected_capacity = 384 if capacity is None else capacity
+    if capacity is not None:
+        cfg.additional_config = {'hy4_flash_ll_capacity': capacity}
+        cfg.scheduler_config.max_num_batched_tokens = capacity
+        cfg.scheduler_config.max_num_scheduled_tokens = capacity
     calls = []
     buffer = object()
 
@@ -66,18 +72,38 @@ def test_transport_uses_ep_world_and_keeps_dp_ownership(monkeypatch, tp, dp):
     monkeypatch.setitem(sys.modules, 'deep_ep', NS(Buffer=Buffer))
 
     def with_transport(source, actual_buffer, *, capacity):
-        assert source == 'source' and actual_buffer is buffer and capacity == 384
+        assert source == 'source' and actual_buffer is buffer and capacity == expected_capacity
         return NS()
 
     name = 'hcu_vllm_das.models.hy_v4_flash.deepep1536_w4a8_moe'
     monkeypatch.setitem(sys.modules, name, NS(FlashDeepEP1536Config=NS(with_transport=with_transport)))
     result = runtime.make_quant_config('source', cfg)
     assert result._runner_owned
-    assert calls[0] == ('kwargs', (384, 1536, tp * dp, 512, 512 // (tp * dp)))
-    assert calls[1][1] == (384, 1536, tp * dp, 512)
+    assert calls[0] == ('kwargs', (expected_capacity, 1536, tp * dp, 512, 512 // (tp * dp)))
+    assert calls[1][1] == (expected_capacity, 1536, tp * dp, 512)
     manager.dp_world_size = tp * dp + 1
     with pytest.raises(ValueError, match='manager'):
         runtime.make_quant_config('source', cfg)
+
+
+@pytest.mark.parametrize('value', [True, False, '64', None, 0, 8, 128, 512])
+def test_invalid_transport_capacity_rejected(value):
+    cfg = configuration()
+    cfg.additional_config = {'hy4_flash_ll_capacity': value}
+    with pytest.raises(ValueError, match='transport capacity'):
+        runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('field', ['max_num_batched_tokens', 'max_num_scheduled_tokens'])
+@pytest.mark.parametrize('value', [0, 65, 384, True, None])
+def test_small_transport_cannot_admit_larger_or_invalid_budget(field, value):
+    cfg = configuration()
+    cfg.additional_config = {'hy4_flash_ll_capacity': 64}
+    cfg.scheduler_config.max_num_batched_tokens = 64
+    cfg.scheduler_config.max_num_scheduled_tokens = 64
+    setattr(cfg.scheduler_config, field, value)
+    with pytest.raises(ValueError, match='transport capacity 64'):
+        runtime.validate_config(cfg)
 
 
 @pytest.mark.parametrize('tp,dp', [(1, 4), (1, 8), (2, 2), (2, 4), (4, 2)])

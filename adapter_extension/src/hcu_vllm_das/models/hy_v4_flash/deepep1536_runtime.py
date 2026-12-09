@@ -9,6 +9,18 @@ def requested(model):
     return value
 
 
+def transport_capacity(config):
+    additional = getattr(config, 'additional_config', None) or {}
+    capacity = additional.get('hy4_flash_ll_capacity', 384)
+    if type(capacity) is not int or capacity not in (64, 384):
+        raise ValueError('Flash LL transport capacity must be the integer 64 or 384')
+    for field in ('max_num_batched_tokens', 'max_num_scheduled_tokens'):
+        value = getattr(config.scheduler_config, field)
+        if type(value) is not int or not 1 <= value <= capacity:
+            raise ValueError(f'Flash LL {field} must not exceed transport capacity {capacity}')
+    return capacity
+
+
 def validate_config(config, *, enable_eplb=False):
     from .pd_runtime import parallel_pd_enabled
 
@@ -38,10 +50,7 @@ def validate_config(config, *, enable_eplb=False):
     mm = model.multimodal_config
     if mm is not None and not mm.language_model_only:
         raise ValueError('Native1536 LL initial model trial requires language-model-only')
-    for field in ('max_num_batched_tokens', 'max_num_scheduled_tokens'):
-        value = getattr(config.scheduler_config, field)
-        if type(value) is not int or not 1 <= value <= 384:
-            raise ValueError('Native1536 LL initial model trial requires token budgets <=384')
+    transport_capacity(config)
     from .quantization import _validate_aiter_w4a8_weight_residency
 
     if _validate_aiter_w4a8_weight_residency(config):
@@ -54,16 +63,17 @@ def make_quant_config(source, config):
     from .deepep1536_w4a8_moe import FlashDeepEP1536Config
 
     validate_config(config)
+    capacity = transport_capacity(config)
     dp = config.parallel_config.data_parallel_size
     ranks = config.parallel_config.tensor_parallel_size * dp
     manager = get_ep_all2all_manager()
     if manager.world_size != ranks or manager.dp_world_size != dp or manager.internode:
         raise ValueError('Native1536 LL transport requires one intranode Core EP manager')
-    kwargs = manager._make_all2all_kwargs(384, 1536, ranks, 512, 512 // ranks)
+    kwargs = manager._make_all2all_kwargs(capacity, 1536, ranks, 512, 512 // ranks)
     kwargs['num_rdma_bytes'] = max(kwargs['num_rdma_bytes'],
-        deep_ep.Buffer.get_low_latency_rdma_size_hint(384, 1536, ranks, 512,
+        deep_ep.Buffer.get_low_latency_rdma_size_hint(capacity, 1536, ranks, 512,
                                                      quant_group_size=0, num_topk=16))
     buffer = manager.handle_cache.get_or_create(kwargs, deep_ep.Buffer)
-    result = FlashDeepEP1536Config.with_transport(source, buffer, capacity=384)
+    result = FlashDeepEP1536Config.with_transport(source, buffer, capacity=capacity)
     result._runner_owned = True
     return result
