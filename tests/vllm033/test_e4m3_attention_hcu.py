@@ -15,6 +15,14 @@ pytestmark = [pytest.mark.hcu, pytest.mark.skipif(
 )]
 
 
+def _scale_values(kv_heads):
+    keys = ((.5, .75, 1.25, 1.75), (1.25, .625, .875, 1.5))
+    values = ((1.25, .5, .625, 1.75), (.75, 1.5, .875, 1.25))
+    if kv_heads not in (2, 4):
+        raise ValueError("scale fixture supports two or four KV heads")
+    return tuple(row[:kv_heads] for row in keys), tuple(row[:kv_heads] for row in values)
+
+
 @pytest.fixture
 def poison_allocations():
     # Masked V lanes must have initialized backing storage. Otherwise Graph
@@ -67,8 +75,9 @@ def test_native_e4m3_writer_reader_graph(
     lengths = torch.tensor(nk, device="cuda", dtype=torch.int32)
     cu = torch.tensor([0, nq[0], sum(nq)], device="cuda", dtype=torch.int32)
     # Contiguous per-head scales exercise the native writer's scale stride.
-    ks = torch.tensor([[.5, .75], [1.25, .625]], device="cuda").repeat(1, kv_heads // 2)
-    vs = torch.tensor([[1.25, .5], [.75, 1.5]], device="cuda").repeat(1, kv_heads // 2)
+    key_scales, value_scales = _scale_values(kv_heads)
+    ks = torch.tensor(key_scales, device="cuda")
+    vs = torch.tensor(value_scales, device="cuda")
     slots = [torch.empty(n, device="cuda", dtype=torch.int64) for n in nk]
     output = torch.empty_like(q)
     lse = []

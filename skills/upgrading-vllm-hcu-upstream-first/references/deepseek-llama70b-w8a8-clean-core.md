@@ -18,6 +18,22 @@ independent attention/LSE checks, poisoned allocations, changed page tables
 and query/KV boundaries during Graph replay. Keep the original tolerances.
 CI selection is not evidence that the remote device job has run.
 
+### Review follow-up: distinguish all four KV heads
+
+The four-KV-head fixture must use four different, positive, non-unit K scales
+and V scales in each batch row. Repeating two scales as `[a,b,a,b]` cannot
+detect a head-index modulo-two bug. `_scale_values` retains the old two-head
+values and adds distinct third/fourth values. The provider-free
+`test_e4m3_scale_fixture.py` checks both scale kinds and batch rows against an
+explicit modulo-two negative control; source CI includes that test.
+Keep the native writer-byte, independent attention/LSE and changing-input
+Graph assertions and tolerances unchanged. CPU fixture coverage is not a fresh
+native run or full-model qualification of these new values.
+
+This PR is the Llama-70B W8A8 TP2 E4M3 qualification companion to Adapter #319,
+not the Qwen-32B BF16 NN implementation in Plugin #641. Keep its PR title,
+launch recipe and historical 151/164 clean-Core accuracy scoped to Llama.
+
 ## Reproduce without changing the contract
 
 Use a matched DTK Core/native/Adapter/Plugin environment on gfx938 BW1100.
