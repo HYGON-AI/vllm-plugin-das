@@ -14,6 +14,14 @@ def activation(monkeypatch):
     from hcu_adapter.extensions import (
         ExtensionCommitError, ExtensionContext, ExtensionStatus, activate_extensions,
     )
+    from hcu_vllm_das import qwen2_registry
+    from hcu_vllm_das.adapter_api import adapter_module
+
+    monkeypatch.setattr(qwen2_registry, "_publication", None)
+    monkeypatch.setattr(qwen2_registry, "_routes", {})
+    monkeypatch.setattr(qwen2_registry, "_lifecycle", adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
+        runtime_action="qwen2-model-registry", error_type=ExtensionCommitError,
+    ))
 
     registrations = []
     registry = SimpleNamespace(models={

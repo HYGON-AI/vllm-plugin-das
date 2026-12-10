@@ -5,3 +5,14 @@ Scope LightOp SiLU to admitted QwQ MLPs. Check output-first ABI, fake metadata, 
 Core already documents deepseek_r1 for QwQ: split reasoning from final code before HumanEval. A parser-only offline rescore is not a fresh evaluation.
 Preserve each host's backend/KV/prefix recipe and native architecture. Keep startup, scoring, dispatch evidence and clean shutdown separate; do not invent missing historical fingerprints.
 See [commands, results and limits](../../../docs/validation/qwq32b-v033/README.md).
+
+## Review follow-up: shared Qwen2 registry
+
+Use the shared qwen2_registry / lazy qwen2_dispatch owner with Distill-Qwen,
+not two competing replacements for Core's Qwen2 registration. Each entry point
+owns its exact model route and compile factor; retain foreign-owner, policy
+and real OS-fork checks. Unrelated models and disabled custom ops instantiate
+the actual Core class. Keep the shared source files identical across model PRs.
+
+Run tests/vllm033/test_qwen2_composition.py on each branch and the combined tree
+with both publication orders. CPU contracts do not repeat model qualification.
