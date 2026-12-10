@@ -114,6 +114,33 @@ def test_pack_long_prompt_for_rpc_packs_and_roundtrips_distinct_lists():
     assert packed.scheduled_new_reqs[5] is req_overflow
 
 
+def test_rpc_packing_preserves_scheduler_shared_prefix():
+    from hcu_vllm_das.dsv41.prefill_tokens import compact_prefill_tokens
+    from vllm.v1.core.sched.output import NewRequestData
+
+    prefix = list(range(8192))
+    originals = [
+        NewRequestData(str(i), prefix + [i], [], None, None, ([0],), len(prefix),
+                       None, prefill_token_ids=prefix + [i])
+        for i in range(2)
+    ]
+    scheduled = originals.copy()
+    compact_prefill_tokens(scheduled)
+    assert all(wire is not original for wire, original in zip(scheduled, originals))
+    assert scheduled[0]._wire_prefix is scheduled[1]._wire_prefix
+    assert scheduled[0]._wire_prefix is not None
+
+    out = NS(scheduled_new_reqs=scheduled)
+    packed = prefill_sample_rpc._pack_long_prompt_for_rpc(_make_rpc_cfg(), out)
+
+    assert packed is out
+    restored = pickle.loads(pickle.dumps(packed, protocol=pickle.HIGHEST_PROTOCOL))
+    for actual, expected in zip(restored.scheduled_new_reqs, originals):
+        assert type(actual) is NewRequestData
+        assert vars(actual) == vars(expected)
+        assert actual.prompt_token_ids is not actual.prefill_token_ids
+
+
 @pytest.mark.parametrize(
     "cfg_kwargs",
     [

@@ -272,6 +272,10 @@ def _pack_long_prompt_for_rpc(config, output):
 
     rows = None
     for index, request in enumerate(output.scheduled_new_reqs):
+        # The scheduler may already have packed this request and linked its
+        # prefix to other rows. Preserve its custom reducer for the real RPC.
+        if type(request).__reduce_ex__ is not object.__reduce_ex__:
+            continue
         prompt, prefill = request.prompt_token_ids, request.prefill_token_ids
         if (
             type(prompt) is not list
