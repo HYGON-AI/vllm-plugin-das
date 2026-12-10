@@ -468,6 +468,10 @@ class HcuV41Fp4EplbDecoderLayer(native.DeepseekV4DecoderLayer):
             from ..shared_expert_int8 import bind_shared_expert
 
             bind_shared_expert(cfg, self.ffn)
+        if not validate_config(cfg):
+            from ..moe.router_stagger import bind_router
+
+            bind_router(cfg, self.ffn)
 
 
 _FP4_EPLB_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
