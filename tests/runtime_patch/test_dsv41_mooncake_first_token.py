@@ -356,17 +356,30 @@ def test_legacy_router_preserves_decode_error_and_releases_completed_prefill(
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
-@pytest.mark.parametrize("failure, release_failure, expected_release_attempts", [
-    (httpx.ConnectError, httpx.ConnectError, 2),
-    (httpx.ConnectTimeout, None, 1),
-    (httpx.PoolTimeout, httpx.ReadTimeout, 1),
-    (httpx.ReadTimeout, None, 0),
-    (httpx.WriteError, None, 0),
+@pytest.mark.parametrize("failure, release_failure, expected_release_attempts, status, after_headers", [
+    (httpx.ConnectError, httpx.ConnectError, 2, 502, False),
+    (httpx.ConnectTimeout, None, 1, 502, False),
+    (httpx.PoolTimeout, httpx.ReadTimeout, 1, 502, False),
+    (httpx.ProxyError, httpx.ProxyError, 2, 502, False),
+    (httpx.ReadTimeout, None, 0, 504, False),
+    (httpx.WriteError, None, 0, 502, False),
+    (httpx.RemoteProtocolError, None, 0, 502, False),
+    (httpx.ReadTimeout, None, 0, 504, True),
+    (httpx.RemoteProtocolError, None, 0, 502, True),
 ])
-def test_legacy_decode_transport_failure(failure, release_failure, expected_release_attempts):
+def test_legacy_decode_transport_failure(failure, release_failure, expected_release_attempts, status, after_headers):
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     started, finish_p = asyncio.Event(), asyncio.Event()
     producer_ids, decode_ids, release_ids = [], [], []
+    body_closed = asyncio.Event()
+
+    class BrokenBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raise failure("decode body transport failed")
+            yield
+
+        async def aclose(self):
+            body_closed.set()
 
     async def send_p(request):
         producer_ids.append(json.loads(request.content)["kv_transfer_params"]["transfer_id"])
@@ -379,6 +392,8 @@ def test_legacy_decode_transport_failure(failure, release_failure, expected_rele
         if protocol.FIRST_TOKEN_KEY not in params:
             await started.wait()
             decode_ids.append(params["transfer_id"])
+            if after_headers:
+                return httpx.Response(200, stream=BrokenBody())
             raise failure("decode transport failed", request=request)
         assert params[protocol.FIRST_TOKEN_KEY]["release_only"] is True and finish_p.is_set()
         release_ids.append(params["transfer_id"])
@@ -395,7 +410,8 @@ def test_legacy_decode_transport_failure(failure, release_failure, expected_rele
         ):
             wire_router(app, p, d)
             response = await router.post(ENDPOINT, json={**REQUEST, "min_tokens": "1"})
-            assert response.status_code == (502 if expected_release_attempts else 500)
+            assert response.status_code == response.json()["error"]["code"] == status
+            assert body_closed.is_set() is after_headers
             assert not release_ids
             assert len(app.state.kv_release_tasks) == int(bool(expected_release_attempts))
             finish_p.set()
@@ -650,6 +666,69 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
             finally:
                 request.cancel()
                 finish_prefill.set()
+                await asyncio.gather(request, *app.state.prefill_tasks, *app.state.kv_release_tasks,
+                                     return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_router_disconnect_closes_decode_after_first_chunk(seeded, spec_version):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    decode_waiting, decode_closed = asyncio.Event(), asyncio.Event()
+    received = asyncio.Queue()
+    received.put_nowait({"type": "http.request", "body": json.dumps(REQUEST).encode()})
+    producer_ids, releases, sent = [], [], []
+
+    def send_p(request):
+        producer_ids.append(json.loads(request.content)["kv_transfer_params"]["transfer_id"])
+        return prefill_reply()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if not seeded:
+                yield b'data: {"choices":[{"text":"A"}]}\n\n'
+            decode_waiting.set()
+            await asyncio.Event().wait()
+            yield b"unreachable"
+
+        async def aclose(self):
+            decode_closed.set()
+
+    def send_d(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        if params.get(protocol.FIRST_TOKEN_KEY, {}).get("release_only"):
+            releases.append(params["transfer_id"])
+            return httpx.Response(200, json={})
+        return httpx.Response(200, stream=Body())
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        endpoint = ENDPOINT if seeded else "/v1/chat/completions"
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version},
+                 "method": "POST", "scheme": "http", "path": endpoint, "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")]}
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", timeout=None, transport=httpx.MockTransport(send_d)) as d,
+        ):
+            wire_router(app, p, d)
+            request = asyncio.create_task(app(scope, received.get, send))
+            try:
+                await asyncio.wait_for(decode_waiting.wait(), timeout=2)
+                assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
+                assert sent[1]["body"].startswith(b"data: ")
+                received.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(asyncio.shield(request), timeout=2)
+                assert decode_closed.is_set()
+                await asyncio.wait_for(asyncio.gather(*app.state.kv_release_tasks), timeout=2)
+                assert len(producer_ids) == 1
+                assert releases == (producer_ids if seeded else [])
+            finally:
+                request.cancel()
                 await asyncio.gather(request, *app.state.prefill_tasks, *app.state.kv_release_tasks,
                                      return_exceptions=True)
 
@@ -1227,7 +1306,7 @@ def test_router_owns_prefill_tasks_until_completion_or_shutdown(monkeypatch, cap
 def test_prefiller_discovery_retries_bootstrap_after_health_succeeds():
     discover = runpy.run_path(str(ROUTER_SCRIPT))["get_prefiller_info"]
     calls = []
-    outcomes = iter((503, "connection error", "empty", "ready"))
+    outcomes = iter((503, "connection error", "invalid json", "missing engine", "rank gap", "empty", "ready"))
 
     def send(request):
         calls.append(request.url.path)
@@ -1237,6 +1316,12 @@ def test_prefiller_discovery_retries_bootstrap_after_health_succeeds():
         outcome = next(outcomes)
         if outcome == "connection error":
             raise httpx.ConnectError("bootstrap connection failed", request=request)
+        if outcome == "invalid json":
+            return httpx.Response(200, text="temporary bootstrap response")
+        if outcome == "missing engine":
+            return httpx.Response(200, json={"0": {"engine_id": "partial"}, "1": {}})
+        if outcome == "rank gap":
+            return httpx.Response(200, json={"1": {"engine_id": "partial"}})
         if outcome == "empty":
             return httpx.Response(200, json={})
         if outcome == "ready":
@@ -1248,11 +1333,11 @@ def test_prefiller_discovery_retries_bootstrap_after_health_succeeds():
             prefill, _ = install_router_clients(client, None)
             prefill.update(url="http://p:8080", dp_engine_id={})
             ready = asyncio.Event()
-            await asyncio.wait_for(discover([prefill], ready), timeout=6)
+            await asyncio.wait_for(discover([prefill], ready), timeout=9)
             assert ready.is_set()
             assert prefill["dp_engine_id"] == {0: "p-engine"}
             assert prefill["dp_size"] == 1
-            assert calls == ["/health", "/query"] * 4
+            assert calls == ["/health", "/query"] * 7
 
     asyncio.run(run())
 

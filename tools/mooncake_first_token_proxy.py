@@ -20,7 +20,8 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from starlette.requests import ClientDisconnect
 
 from hcu_vllm_das.mooncake_first_token import KV_CLEANUP_HEADER
 from hcu_vllm_das.mooncake_first_token_proxy import (
@@ -35,6 +36,7 @@ from hcu_vllm_das.mooncake_first_token_proxy import (
 logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
 KV_RELEASE_SHUTDOWN_TIMEOUT = 10
+BOOTSTRAP_REQUEST_TIMEOUT = 10
 MIN_TOKENS_ADAPTER = TypeAdapter(int)
 
 
@@ -42,6 +44,13 @@ class StreamOptions(BaseModel):
     # Match the vLLM API's optional, coercible booleans without importing its engine.
     include_usage: bool | None = False
     continuous_usage_stats: bool | None = False
+
+
+class PrefillEngineEntry(BaseModel):
+    engine_id: str = Field(min_length=1)
+
+
+PREFILL_ENGINE_ENTRIES = TypeAdapter(dict[int, PrefillEngineEntry])
 
 
 def stream_options_error(data):
@@ -86,20 +95,20 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
         while True:
             try:
                 # Wait for prefill service to be ready
-                response = await prefill_client["client"].get("/health")
+                response = await prefill_client["client"].get("/health", timeout=BOOTSTRAP_REQUEST_TIMEOUT)
                 response.raise_for_status()
                 response = await prefill_client["client"].get(
-                    prefill_client["bootstrap_addr"] + "/query"
+                    prefill_client["bootstrap_addr"] + "/query", timeout=BOOTSTRAP_REQUEST_TIMEOUT
                 )
                 response.raise_for_status()
-                if data := response.json():
+                data = PREFILL_ENGINE_ENTRIES.validate_python(response.json())
+                if data and data.keys() == set(range(len(data))):
                     break
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError):
                 pass
             await asyncio.sleep(1)
 
-        for dp_rank, dp_entry in data.items():
-            prefill_client["dp_engine_id"][int(dp_rank)] = dp_entry["engine_id"]
+        prefill_client["dp_engine_id"] = {rank: entry.engine_id for rank, entry in data.items()}
         dp_size = len(data)
         prefill_client["dp_size"] = dp_size
         print(f"Inited prefiller {prefill_client['url']} with dp_size={dp_size}")
@@ -383,7 +392,37 @@ async def wait_for_disconnect(receive):
         pass
 
 
-class FirstTokenStreamingResponse(StreamingResponse):
+class DisconnectAwareStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        async def send_to_client(message):
+            try:
+                await send(message)
+            except OSError as exc:
+                raise ClientDisconnect() from exc
+
+        # ASGI 2.4's send-side error arrives only on the next write. A D
+        # stream stuck in a read also needs an active disconnect listener.
+        streaming = asyncio.create_task(self.stream_response(send_to_client))
+        disconnect = asyncio.create_task(wait_for_disconnect(receive))
+        tasks = (streaming, disconnect)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect in done:
+                disconnect.result()
+            else:
+                streaming.result()
+        except ClientDisconnect:
+            pass
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.background is not None:
+            await self.background()
+
+
+class FirstTokenStreamingResponse(DisconnectAwareStreamingResponse):
     def __init__(self, stream, request_id):
         super().__init__(stream, media_type="text/event-stream")
         self.request_id = request_id
@@ -434,7 +473,7 @@ class FirstTokenStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
 
 
-class DecodeStreamingResponse(StreamingResponse):
+class DecodeStreamingResponse(DisconnectAwareStreamingResponse):
     def __init__(self, upstream, headers, first, remaining):
         self.upstream = upstream
 
@@ -451,6 +490,11 @@ class DecodeStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.upstream.aclose()
+
+
+def upstream_transport_error(message, request_id, status=502):
+    return JSONResponse({"error": {"message": message, "type": "server_error",
+                                   "code": status, "request_id": request_id}}, status_code=status)
 
 
 async def get_decode_response(
@@ -519,9 +563,7 @@ async def get_decode_response(
     except BEFORE_DELIVERY_ERRORS:
         # These failures precede delivery. A read/write failure may follow admission.
         release_after_prefill()
-        return JSONResponse({"error": {"message": "Could not connect to the decode service",
-                                       "type": "server_error", "code": 502,
-                                       "request_id": request_id}}, status_code=502)
+        return upstream_transport_error("Could not connect to the decode service", request_id)
     streaming_response = None
     try:
         if response.is_error and response.headers.get(KV_CLEANUP_HEADER) != transfer_id:
@@ -557,12 +599,16 @@ async def wait_for_legacy_response(prefill_task, decode_request, request_id, rec
                     return Response(upstream.content, status_code=upstream.status_code,
                                     headers=upstream_response_headers(upstream))
                 if isinstance(error, BEFORE_DELIVERY_ERRORS):
-                    return JSONResponse({"error": {"message": "Could not connect to the prefill service",
-                                                   "type": "server_error", "code": 502,
-                                                   "request_id": request_id}}, status_code=502)
+                    return upstream_transport_error("Could not connect to the prefill service", request_id)
                 # A transport error after delivery can still leave KV for D.
             if decode_task in done:
-                response = decode_task.result()
+                try:
+                    response = decode_task.result()
+                except httpx.TimeoutException:
+                    return upstream_transport_error("Timed out waiting for the decode service", request_id, 504)
+                except httpx.RequestError:
+                    logger.warning("Decode transport failed for %s", request_id, exc_info=True)
+                    return upstream_transport_error("Decode service transport failed", request_id)
                 forwarded = True
                 return response
     finally:

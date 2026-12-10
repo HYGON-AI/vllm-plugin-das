@@ -1027,12 +1027,12 @@ def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
-@pytest.mark.parametrize('fail_rank,with_releases,release_before_publication', [
-    (None, False, False), (2, False, False), (None, True, False),
-    (0, True, False), (None, True, True),
+@pytest.mark.parametrize('fail_rank,with_releases,release_before_publication,raise_on_transfer', [
+    (None, False, False, False), (2, False, False, False), (None, True, False, False),
+    (0, True, False, False), (None, True, True, False), (0, True, False, True),
 ])
 def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
-        fail_rank, with_releases, release_before_publication):
+        fail_rank, with_releases, release_before_publication, raise_on_transfer):
     """Exercise Core's actual serialized pull/send/ACK path, no RDMA or GPU."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request, RequestStatus
@@ -1147,6 +1147,8 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
                         loop.call_soon_threadsafe(writing.set)
                         assert resume_write.wait(10)
                     if rank == fail_rank:
+                        if raise_on_transfer:
+                            raise RuntimeError('injected transfer engine exception')
                         return 1
                     for src, dst, size in zip(srcs, dsts, sizes):
                         ctypes.memmove(dst, src, size)

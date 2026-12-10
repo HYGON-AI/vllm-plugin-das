@@ -20,9 +20,9 @@ from .mooncake_first_token import (
 
 logger = logging.getLogger(__name__)
 _cleanup_tasks = set()
-# HTTPX has not sent the request body in any of these three cases.
-BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-RETRYABLE_RELEASE_ERRORS = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+# HTTPX has not sent the request to the origin in these cases.
+BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+RETRYABLE_RELEASE_ERRORS = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError)
 RETRYABLE_RELEASE_STATUS = {408, 429, 500, 502, 503, 504}
 RELEASE_ATTEMPTS = 3
 SSE_LINE_BREAK = re.compile(br"[\r\n]")

@@ -598,6 +598,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         l3 = getattr(self, '_l3_store', None)
         return l3.collect(results) if l3 is not None else results
 
+    def _send_blocks(self, remote_session, src_ptrs, dst_ptrs, lengths):
+        try:
+            return super()._send_blocks(remote_session, src_ptrs, dst_ptrs, lengths)
+        except Exception:
+            # Let Core settle its in-flight counters and reply to D when
+            # the synchronous transfer raises instead of returning a status.
+            core.logger.exception('PCP Mooncake transfer to %s failed', remote_session)
+            self.xfer_stats.record_failed_transfer()
+            return -1
+
     def _validate_destination_ids(self, block_ids):
         # Core uses [] for a release notification with no destination pages.
         if len(block_ids) == 0:
