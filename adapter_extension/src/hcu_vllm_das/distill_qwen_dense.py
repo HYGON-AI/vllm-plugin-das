@@ -26,6 +26,7 @@ class DistillNNLinearMethod(UnquantizedLinearMethod):
             raise RuntimeError("Distill-Qwen NN requires a BF16 weight matrix")
         with torch.no_grad():
             weight.data = weight.data.t().contiguous().t()
+        weight._hcu_qwen2_nn_layout = True
         self._gemm_impl = nn_gemm
 
 
@@ -62,6 +63,8 @@ class HcuDistillQwenForCausalLM(Qwen2ForCausalLM):
                     "Distill-Qwen dense providers require unquantized BF16, "
                     "no LoRA and no batch-invariant mode"
                 )
+            from .nn_export import install
+            install()
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if not target:
             return

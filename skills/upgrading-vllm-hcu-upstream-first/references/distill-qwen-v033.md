@@ -27,7 +27,7 @@ Foreign registry owners are refused. Publication uses the Adapter's process-loca
 lifecycle, checks its registry owner and binds policy/source identity to
 the compile cache. Change provider policy only in a fresh process.
 
-### Review follow-up: shared registry
+### Review follow-up: shared registry and sharded export
 
 Distill-Qwen and QwQ share `qwen2_registry` and one lazy
 `qwen2_dispatch:HcuQwen2ForCausalLM` registration. Each entry point adds only its
@@ -37,9 +37,29 @@ geometry-mismatched checkpoints instantiate the official Core model directly.
 Do not accept another extension merely because its class name resembles ours.
 Keep the two shared source files identical when carrying either model PR.
 
-CPU composition regressions cover discovered entry points, both activation orders,
-exact targets, unrelated models and disabled policy. Rerun on the combined tree.
-This is not a new full-model qualification.
+The target constructor installs `nn_export` before packing. Only Parameters
+marked by the NN post-load hook receive contiguous logical-order CPU copies at
+the official `ShardedStateLoader.save_model` boundary. The original saver still
+owns filtering, shard naming, size splitting and safetensors serialization;
+identical NN aliases reuse one copy.
+Partial/differently typed storage aliases are rejected before serialization;
+they are not silently converted into incompatible duplicate shard keys.
+Live Parameters, strides, ordinary
+`state_dict` views and the original sharded load/copy path remain unchanged.
+Do not implement this by globally making `model.state_dict()` return copies:
+Core uses those views as load destinations. Do not temporarily repack live
+weights or allocate a second packed model on the GPU. Reject foreign saver
+owners or signature drift; retain process-local/fork ownership checks.
+
+`test_qwen2_composition.py` discovers the model entry points declared by the
+checkout and exercises both publication orders, target/fallback dispatch and
+disabled policy through the real Adapter lifecycle. Run it again on the combined
+Distill-Qwen/QwQ tree. `test_nn_sharded_export.py` reproduces the original Core
+stride failure, then covers real sharded save/load, aliases, logical values,
+live storage/stride preservation, ordinary-model passthrough and owner refusal.
+These CPU tests do not repeat service, Graph, HumanEval or performance
+qualification; the original full-model cohort below remains bound to its
+original source head.
 
 The legacy switch `VLLM_USE_NN` defaults on for this admitted model. Explicit
 `VLLM_USE_NN=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` disables this provider.

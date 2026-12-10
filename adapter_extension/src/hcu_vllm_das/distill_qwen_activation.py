@@ -20,13 +20,15 @@ _FACTOR = "VLLM_HCU_DISTILL_QWEN_POLICY"
 
 def identity():
     source = b"".join(Path(__file__).with_name(name).read_bytes() for name in (
-        "distill_qwen_dense.py", "qwen2_registry.py", "qwen2_dispatch.py",
+        "distill_qwen_dense.py", "qwen2_registry.py", "qwen2_dispatch.py", "nn_export.py",
     ))
     return f"distill-qwen-nn-v2:{distill_qwen_nn_enabled()}:{sha256(source).hexdigest()}"
 
 
 def check_health():
     _lifecycle.require_runtime_healthy()
+    from .nn_export import check_health as check_export_health
+    check_export_health()
     if _publication is None:
         return
     qwen2_registry.check_route(
