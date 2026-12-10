@@ -123,7 +123,8 @@ def test_gpt_oss_adapter_transposes_only_for_nn_layout(
         patch_gpt_oss_mlp_block.TARGET_MODULE,
         rocm_unquantized_gemm=rocm_unquantized_gemm,
         torch=SimpleNamespace(
-            nn=SimpleNamespace(functional=SimpleNamespace(linear=linear))
+            nn=SimpleNamespace(functional=SimpleNamespace(linear=linear)),
+            compiler=torch.compiler,
         ),
     )
     monkeypatch.setattr(
@@ -194,7 +195,8 @@ def test_gpt_oss_adapter_fails_clearly_for_bad_contract(
         patch_gpt_oss_mlp_block.TARGET_MODULE,
         rocm_unquantized_gemm=rocm_unquantized_gemm,
         torch=SimpleNamespace(
-            nn=SimpleNamespace(functional=SimpleNamespace(linear=linear))
+            nn=SimpleNamespace(functional=SimpleNamespace(linear=linear)),
+            compiler=torch.compiler,
         ),
     )
     monkeypatch.setattr(patch_gpt_oss_mlp_block, "_use_nn_layout", lambda: True)

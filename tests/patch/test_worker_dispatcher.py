@@ -121,6 +121,14 @@ def test_worker_inventory_is_complete_explicit_and_dependency_ordered():
     )
     assert callbacks
     assert (
+        "worker.core_fix.gpt_oss.channel_scales",
+        "vllm.model_executor.models.gpt_oss",
+    ) in callbacks
+    assert (
+        "worker.core_fix.compressed_tensors.moe_target_alias",
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
+    ) in callbacks
+    assert (
         "worker.core_fix.kimi_k25.vision_conv",
         "vllm.model_executor.models.kimi_k25_vit",
     ) in callbacks
