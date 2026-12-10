@@ -575,6 +575,86 @@ def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
     assert seen["block_table"] is kwargs["block_table"]
 
 
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("qualified", [False, True])
+def test_qualified_legacy_e5m2_pa_preserves_real_pages(monkeypatch, layout, qualified):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    shape = (2, 64, 256) if layout == "bhsd" else (64, 2, 256)
+    key, value = torch.empty(44055, 2, *shape, device="meta", dtype=torch.float8_e5m2).unbind(1)
+    query = torch.empty(2, 16, 256, device="meta", dtype=torch.bfloat16)
+    table = torch.tensor([[40007], [40001]], dtype=torch.int32)
+    arguments = dict(q=query, k=key, v=value, layout=layout, block_table=table,
+                     cu_seqlens_q=torch.arange(3, dtype=torch.int32),
+                     seqused_k=torch.empty(2, device="meta", dtype=torch.int32),
+                     max_seqlen_q=1, max_seqlen_k=64, causal=True)
+    calls = []
+
+    def native(**kwargs):
+        assert kwargs["k"] is key and kwargs["v"] is value
+        assert kwargs["block_table"] is table
+        calls.append("native")
+        return query
+
+    monkeypatch.setattr(fa_utils, "_flash_attn_varlen_func", native)
+    monkeypatch.setattr(fa_utils, "supports_legacy_strided_e5m2_pa", lambda device: qualified)
+    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", lambda kwargs: "fallback")
+    result = fa_utils.run_paged_attention(native, arguments)
+    if qualified:
+        assert result is query
+        assert calls == ["native"]
+    else:
+        assert result == "fallback"
+        assert calls == []
+
+    # An LSE consumer must still use the bounded gather composition.
+    monkeypatch.setattr(fa_utils, "_run_gathered_paged_attention_with_lse",
+                        lambda vendor, kwargs: "gathered-lse")
+    assert fa_utils.run_paged_attention(native, dict(arguments, return_softmax_lse=True)) == "gathered-lse"
+
+
+@pytest.mark.parametrize("version,arch,expected", [
+    ("2.8.4+dtk2610.torch2110.2611140208.g38948d", "gfx936:sramecc+:xnack-", True),
+    ("2.8.4+dtk2610.torch2110.2611140208.g38948d", "gfx938", False),
+    ("2.8.4+dtk2610.torch2110.2611272153.gece162", "gfx936", False),
+    ("2.8.4", "gfx936", False),
+    (None, "gfx936", False),
+])
+def test_legacy_pa_capability_is_build_and_arch_specific(monkeypatch, version, arch, expected):
+    from vllm_hcu.v1.attention import _flash_attn_compat as compat
+
+    real_version = compat.importlib_metadata.version
+
+    def installed(name):
+        if name != "flash_attn":
+            return real_version(name)
+        if version is None:
+            raise compat.importlib_metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(compat.importlib_metadata, "version", installed)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(gcnArchName=arch))
+    compat.supports_legacy_strided_e5m2_pa.cache_clear()
+    try:
+        assert compat.supports_legacy_strided_e5m2_pa(torch.device("cuda:0")) is expected
+        assert not compat.supports_legacy_strided_e5m2_pa(torch.device("cpu"))
+    finally:
+        compat.supports_legacy_strided_e5m2_pa.cache_clear()
+
+
+@pytest.mark.parametrize("blocks,expected", [(65535, True), (65536, False)])
+def test_legacy_pa_keeps_larger_unqualified_spans_guarded(monkeypatch, blocks, expected):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    key, value = torch.empty(blocks, 2, 2, 64, 256, device="meta",
+                             dtype=torch.float8_e5m2).unbind(1)
+    arguments = dict(q=torch.empty(2, 16, 256, device="meta", dtype=torch.bfloat16),
+                     k=key, v=value, layout="bhsd", max_seqlen_q=1, causal=True,
+                     seqused_k=torch.empty(2, device="meta", dtype=torch.int32))
+    monkeypatch.setattr(fa_utils, "supports_legacy_strided_e5m2_pa", lambda device: True)
+    assert fa_utils._can_use_legacy_strided_e5m2_pa(
+        fa_utils._flash_attn_varlen_func, arguments,
+    ) is expected
+
+
 def test_hcu_fa_boundary_uses_bshd_compat_view_for_hnd_128_pages(monkeypatch):
     fa_utils, _ = _load_hcu_fa_utils_module(
         monkeypatch, kv_cache_layout="HND",
