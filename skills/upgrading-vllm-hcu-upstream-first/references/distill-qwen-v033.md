@@ -55,9 +55,16 @@ Keep the two shared source files identical when carrying either model PR.
 
 The target constructor installs `nn_export` before packing. Only Parameters
 marked by the NN post-load hook receive contiguous logical-order CPU copies at
-the official `ShardedStateLoader.save_model` boundary. The original saver still
-owns filtering, shard naming, size splitting and safetensors serialization;
-identical NN aliases reuse one copy.
+the official `ShardedStateLoader.save_model` boundary. For marked models only,
+the Adapter-extension wrapper follows Core's byte-based split policy and calls
+Core's filename renderer plus the official safetensors serializer. Core filters
+ordinary storage groups; identical NN aliases retain its lexicographically
+smallest key, with one copy made only when that tensor enters the current shard.
+Release that shard before converting the next. With explicit `max_size`, added
+NN CPU copies are bounded by one shard or one oversized tensor, not the model;
+`max_size=None` still means one unbounded shard, matching Core's API. Regress
+copy lifetimes with weak references and compare real filenames/keys/values to
+Core for default/custom patterns, small/oversized shards and tied parameters.
 Partial/differently typed storage aliases are rejected before serialization;
 they are not silently converted into incompatible duplicate shard keys.
 Live Parameters, strides, ordinary
