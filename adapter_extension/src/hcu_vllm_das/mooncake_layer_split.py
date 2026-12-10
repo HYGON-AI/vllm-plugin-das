@@ -64,6 +64,7 @@ MODULE = 'hcu_vllm_das.mooncake_layer_split'
 OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
 MAX_EARLY_RELEASES = 8192
+MAX_DEFERRED_PULLS = 8192
 
 
 class _PullReadiness:
@@ -321,6 +322,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._seeded_registration = None
         # Shared by seeded and legacy transfers until P registers the allocation.
         self._early_seeded_releases = {}
+        self._deferred_pull_count = 0
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -595,7 +597,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             send.ready.reject()
         self._finish_requested_release(send.transfer_id)
 
-    async def _send_payloads(self, identity, sock, meta):
+    def _reserve_payloads(self, meta):
         outstanding = {}
         for req, (tid, _) in meta.req_blocks.items():
             send = self.reqs_need_send.get(tid)
@@ -603,29 +605,33 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 # A legacy pull can precede P's allocation.
                 send = core.SendBlockMeta('', tid, [], asyncio.Event())
                 self.reqs_need_send[tid] = send
-            if not send.ready.is_set() and not isinstance(send.ready, _PullReadiness):
-                send.ready = _PullReadiness(send.ready)
+            if not send.ready.is_set():
+                # A previous pull may have been interrupted before publication.
+                event = asyncio.Event() if isinstance(send.ready, _PullReadiness) else send.ready
+                send.ready = _PullReadiness(event)
             send.hcu_pull_pending = True
             outstanding[req] = send
 
-        def settle(req):
-            send = outstanding.pop(req)
-            send.hcu_pull_pending = False
-            tid = send.transfer_id
-            if self.reqs_need_send.get(tid) is send:
-                if not send.p_req_id:
-                    del self.reqs_need_send[tid]
-                else:
-                    self._finish_requested_release(tid)
+        return outstanding
 
+    def _settle_payload(self, send):
+        send.hcu_pull_pending = False
+        tid = send.transfer_id
+        if self.reqs_need_send.get(tid) is send:
+            if not send.p_req_id:
+                del self.reqs_need_send[tid]
+            else:
+                self._finish_requested_release(tid)
+
+    async def _send_payloads(self, identity, sock, meta, outstanding):
         async def forward(parts):
             # Core decrements sending before reporting each result. A CONTINUE
             # already settles the listed requests even if a sibling is unready.
             response = msgspec.msgpack.decode(parts[1], type=core.MooncakeXferResponse)
             for req in response.ok_reqs or ():
-                settle(req)
+                self._settle_payload(outstanding.pop(req))
             for req in response.err_reqs or ():
-                settle(req)
+                self._settle_payload(outstanding.pop(req))
             await sock.send_multipart(parts)
 
         peer = SimpleNamespace(send_multipart=forward) if len(outstanding) > 1 else sock
@@ -633,9 +639,47 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             await super().send_kv_to_decode(identity, peer, meta)
         finally:
             for req in tuple(outstanding):
-                settle(req)
+                self._settle_payload(outstanding.pop(req))
+
+    async def _send_error(self, identity, sock, exc):
+        core.logger.exception('Error processing Mooncake pull')
+        response = core.MooncakeXferResponse(status=core.MooncakeXferResponseStatus.ERROR, err_msg=str(exc))
+        try:
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+        except Exception:
+            core.logger.exception('Could not send Mooncake pull error response')
+
+    async def _sender_worker(self, sock):
+        # Core's listener feeds this FIFO with both data and release messages.
+        # Keep consuming it while admitted pulls are waiting for P publication.
+        deferred = {}
+        queue = self.sender_worker_queue
+        try:
+            while True:
+                identity, encoded = await queue.get()
+                parked = False
+                try:
+                    meta = self._xfer_meta_decoder.decode(encoded)
+                    parked = await self._dispatch_pull(identity, sock, meta, deferred)
+                except Exception as exc:
+                    await self._send_error(identity, sock, exc)
+                finally:
+                    if not parked:
+                        queue.task_done()
+        finally:
+            for task, outstanding in deferred.items():
+                task.cancel()
+                # Core creates child tasks for ready.wait(). Wake these too;
+                # the cancelled transfer cannot send or claim publication.
+                for send in outstanding.values():
+                    if isinstance(send.ready, _PullReadiness):
+                        send.ready.reject()
+            await asyncio.gather(*deferred, return_exceptions=True)
 
     async def send_kv_to_decode(self, identity, sock, meta):
+        await self._dispatch_pull(identity, sock, meta, None)
+
+    async def _dispatch_pull(self, identity, sock, meta, deferred):
         status = core.MooncakeXferResponseStatus
         if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
             response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
@@ -677,7 +721,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 else:
                     pulls.add(tid)
             if not released and not rejected:
-                break
+                # Core owns partial responses for a mixed batch. If parking
+                # that batch would exceed the bound, keep serving ready pulls.
+                if deferred is not None and self._deferred_pull_count + len(pending) > MAX_DEFERRED_PULLS:
+                    rejected = [req for req, (tid, _) in pending.items()
+                                if (send := self.reqs_need_send.get(tid)) is None or not send.ready.is_set()]
+                if not rejected:
+                    break
             for req in released + rejected:
                 del pending[req]
             response = core.MooncakeXferResponse(
@@ -691,7 +741,34 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
         meta = copy.copy(meta)
         meta.req_blocks = pending
-        await self._send_payloads(identity, sock, meta)
+        outstanding = self._reserve_payloads(meta)
+        if deferred is None or all(send.ready.is_set() for send in outstanding.values()):
+            await self._send_payloads(identity, sock, meta, outstanding)
+            return False
+
+        count = len(outstanding)
+        self._deferred_pull_count += count
+
+        async def transfer():
+            try:
+                await self._send_payloads(identity, sock, meta, outstanding)
+            except Exception as exc:
+                await self._send_error(identity, sock, exc)
+
+        def finished(task):
+            del deferred[task]
+            self._deferred_pull_count -= count
+            # A worker can shut down before the coroutine first executes.
+            for send in outstanding.values():
+                self._settle_payload(send)
+            self.sender_worker_queue.task_done()
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                core.logger.error('Could not send Mooncake pull response: %s', exc)
+
+        task = asyncio.create_task(transfer())
+        deferred[task] = outstanding
+        task.add_done_callback(finished)
+        return True
 
     def get_transfer_results(self):
         results = super().get_transfer_results()

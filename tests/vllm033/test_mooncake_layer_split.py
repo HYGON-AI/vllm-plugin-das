@@ -61,6 +61,7 @@ def bare_worker():
     worker._owner_bootstrap = None
     worker._seeded_registration = None
     worker._early_seeded_releases = {}
+    worker._deferred_pull_count = 0
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
     worker.finished_recving_reqs = set()
@@ -1052,6 +1053,135 @@ def cpu_sender():
     worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
     worker.kv_cache_config = NS(transfer_groups=[None])
     return worker
+
+
+@pytest.mark.parametrize('waiting,mixed', [(19, False), (20, False), (20, True)])
+def test_saturated_sender_queue_processes_releases(cpu_sender, monkeypatch, waiting, mixed):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = queue_in = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        replies = []
+
+        async def reply(parts):
+            replies.append((parts[0], msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)))
+
+        def enqueue(identity, requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            queue_in.put_nowait((identity, worker._encoder.encode(meta)))
+
+        async def scenario():
+            allocation = m.core.MooncakeConnectorMetadata()
+            allocation.reqs_to_send['p-ready'] = 'ready', []
+            await worker.record_send_reqs(allocation)
+            allocation.reqs_to_send['p-ready'] = 'ready', [[1]]
+            await worker.record_send_reqs(allocation)
+            tids = [f'legacy-{i}' for i in range(waiting)]
+            for tid in tids:
+                enqueue(b'pull', {tid: (tid, [[2]])})
+            while not all(getattr(worker.reqs_need_send.get(tid), 'hcu_pull_pending', False) for tid in tids):
+                await asyncio.sleep(0)
+            assert not replies
+            for tid in tids:
+                batch = {tid: (tid, [])}
+                if mixed and tid == tids[-1]:
+                    batch['ready'] = ('ready', [[2]])
+                enqueue(b'release', batch)
+            if not mixed:
+                enqueue(b'normal', {'ready': ('ready', [[2]])})
+            await queue_in.join()
+            assert sorted(req for peer, resp in replies if peer == b'pull'
+                          for req in resp.err_reqs or []) == sorted(tids)
+            assert sorted(req for _, resp in replies for req in resp.ok_reqs or []) == sorted([*tids, 'ready'])
+            if mixed:
+                assert any(resp.status == m.core.MooncakeXferResponseStatus.CONTINUE for _, resp in replies)
+            assert not worker.reqs_need_send and worker._deferred_pull_count == 0
+            assert await worker.fetch_finished_sending_reqs() == {'p-ready'}
+
+        workers = [asyncio.create_task(worker._sender_worker(NS(send_multipart=reply))) for _ in range(20)]
+        try:
+            await asyncio.wait_for(scenario(), timeout=3)
+        finally:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(run())
+
+
+def test_sender_queue_bound_preserves_ready_sibling_and_recovers(cpu_sender, monkeypatch):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = messages = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        responses = asyncio.Queue()
+
+        async def reply(parts):
+            responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+        def enqueue(requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+
+        sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
+        try:
+            pub = m.core.MooncakeConnectorMetadata()
+            pub.reqs_to_send['published'] = 'ready', []
+            await worker.record_send_reqs(pub)
+            pub.reqs_to_send['published'] = 'ready', [[1]]
+            await worker.record_send_reqs(pub)
+            enqueue({'waiting': ('first', [[2]])})
+            enqueue({'excess': ('second', [[2]]), 'ready': ('ready', [[2]])})
+            assert (await responses.get()).err_reqs == ['excess']
+            assert (await responses.get()).ok_reqs == ['ready']
+            assert 'second' not in worker.reqs_need_send and worker._deferred_pull_count == 1
+            pub.reqs_to_send = {'p-first': ('first', [[1]])}
+            await worker.record_send_reqs(pub)
+            await messages.join()
+            assert (await responses.get()).ok_reqs == ['waiting']
+            assert worker._deferred_pull_count == 0
+            enqueue({'retry': ('second', [[2]])})
+            while 'second' not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+            pub.reqs_to_send = {'p-second': ('second', [[1]])}
+            await worker.record_send_reqs(pub)
+            await messages.join()
+            assert (await responses.get()).ok_reqs == ['retry']
+            assert await worker.fetch_finished_sending_reqs() == {'published', 'p-first', 'p-second'}
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    monkeypatch.setattr(m, 'MAX_DEFERRED_PULLS', 1)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_stopping_sender_reaps_deferred_waiters_and_preserves_allocation(cpu_sender):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = messages = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['producer'] = 'registered', []
+        await worker.record_send_reqs(allocation)
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {
+            'a': ('registered', [[2]]), 'b': ('anonymous', [[2]])}, [], [], [])
+        messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+        initial = asyncio.all_tasks()
+        sender = asyncio.create_task(worker._sender_worker(NS()))
+        while not worker._deferred_pull_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)  # Let Core install its publication waiters.
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+        await messages.join()
+        assert worker._deferred_pull_count == 0 and not asyncio.all_tasks() - initial
+        assert set(worker.reqs_need_send) == {'registered'}
+        assert not worker.reqs_need_send['registered'].ready.is_set()
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
 @pytest.mark.parametrize('cancel_after_release', [False, True])
