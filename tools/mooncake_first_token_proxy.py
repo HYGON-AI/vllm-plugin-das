@@ -378,6 +378,11 @@ def upstream_response_headers(response):
     ) if name in response.headers}
 
 
+async def wait_for_disconnect(receive):
+    while (await receive())["type"] != "http.disconnect":
+        pass
+
+
 class FirstTokenStreamingResponse(StreamingResponse):
     def __init__(self, stream, request_id):
         super().__init__(stream, media_type="text/event-stream")
@@ -385,7 +390,7 @@ class FirstTokenStreamingResponse(StreamingResponse):
 
     async def first_frame_or_disconnect(self, stream, receive):
         first_frame = asyncio.create_task(anext(stream))
-        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        disconnect = asyncio.create_task(wait_for_disconnect(receive))
         tasks = (first_frame, disconnect)
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -505,32 +510,54 @@ async def get_decode_response(
             await response.aclose()
 
 
-async def wait_for_legacy_response(prefill_task, decode_request, request_id):
+async def wait_for_legacy_response(prefill_task, decode_request, request_id, receive):
     decode_task = asyncio.create_task(decode_request)
+    disconnect = asyncio.create_task(wait_for_disconnect(receive))
+    pending = {prefill_task, decode_task, disconnect}
     forwarded = False
     try:
-        await asyncio.wait((prefill_task, decode_task), return_when=asyncio.FIRST_COMPLETED)
-        if prefill_task.done() and not prefill_task.cancelled():
-            error = prefill_task.exception()
-            if isinstance(error, httpx.HTTPStatusError):
-                upstream = error.response
-                return Response(upstream.content, status_code=upstream.status_code,
-                                headers=upstream_response_headers(upstream))
-            if isinstance(error, BEFORE_DELIVERY_ERRORS):
-                return JSONResponse({"error": {"message": "Could not connect to the prefill service",
-                                               "type": "server_error", "code": 502,
-                                               "request_id": request_id}}, status_code=502)
-            # Read/write failures may happen after P admitted the request.
-            # D can still complete if the producer already supplied its KV.
-        response = await decode_task
-        forwarded = True
-        return response
+        while True:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect in done:
+                disconnect.result()
+                return None
+            if prefill_task in done and not prefill_task.cancelled():
+                error = prefill_task.exception()
+                if isinstance(error, httpx.HTTPStatusError):
+                    upstream = error.response
+                    return Response(upstream.content, status_code=upstream.status_code,
+                                    headers=upstream_response_headers(upstream))
+                if isinstance(error, BEFORE_DELIVERY_ERRORS):
+                    return JSONResponse({"error": {"message": "Could not connect to the prefill service",
+                                                   "type": "server_error", "code": 502,
+                                                   "request_id": request_id}}, status_code=502)
+                # A transport error after delivery can still leave KV for D.
+            if decode_task in done:
+                response = decode_task.result()
+                forwarded = True
+                return response
     finally:
+        disconnect.cancel()
         if not forwarded:
             decode_task.cancel()
-            result, = await asyncio.gather(decode_task, return_exceptions=True)
-            if isinstance(result, DecodeStreamingResponse):
-                await result.upstream.aclose()
+        result, _ = await asyncio.gather(decode_task, disconnect, return_exceptions=True)
+        if not forwarded and isinstance(result, DecodeStreamingResponse):
+            await result.upstream.aclose()
+
+
+class LegacyProxyResponse(Response):
+    def __init__(self, prefill_task, decode_request, request_id):
+        super().__init__()
+        self.prefill_task = prefill_task
+        self.decode_request = decode_request
+        self.request_id = request_id
+
+    async def __call__(self, scope, receive, send):
+        response = await wait_for_legacy_response(
+            self.prefill_task, self.decode_request, self.request_id, receive
+        )
+        if response is not None:
+            await response(scope, receive, send)
 
 
 async def _handle_completions(api: str, request: Request):
@@ -580,7 +607,7 @@ async def _handle_completions(api: str, request: Request):
             prefill, dp_rank, decode, api, req_data, request_id,
             prefill_task, request.app.state.kv_release_tasks,
         )
-        return await wait_for_legacy_response(prefill_task, decode_request, request_id)
+        return LegacyProxyResponse(prefill_task, decode_request, request_id)
 
     except Exception as e:
         import sys

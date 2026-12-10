@@ -460,6 +460,67 @@ def test_legacy_router_returns_prefill_rejection_without_waiting_for_decode(deco
     asyncio.run(asyncio.wait_for(run(), timeout=2))
 
 
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize("prefill_completed", [False, True])
+def test_legacy_router_disconnect_closes_decode_before_first_chunk(spec_version, prefill_completed):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    decode_reading = asyncio.Event()
+    decode_cancelled = asyncio.Event()
+    decode_closed = asyncio.Event()
+    finish_prefill = asyncio.Event()
+    received = asyncio.Queue()
+    sent = []
+    received.put_nowait({"type": "http.request", "body": json.dumps(REQUEST).encode()})
+
+    async def send_p(_):
+        await finish_prefill.wait()
+        return httpx.Response(200, json={})
+
+    class WaitingBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            decode_reading.set()
+            try:
+                await asyncio.Event().wait()
+                yield b"unreachable"
+            finally:
+                decode_cancelled.set()
+
+        async def aclose(self):
+            decode_closed.set()
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version},
+                 "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+                 "query_string": b"", "headers": [(b"content-type", b"application/json")]}
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", timeout=None, transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, stream=WaitingBody()))) as d,
+        ):
+            wire_router(app, p, d)
+            request = asyncio.create_task(app(scope, received.get, send))
+            try:
+                await asyncio.wait_for(decode_reading.wait(), timeout=2)
+                prefill_task, = app.state.prefill_tasks
+                if prefill_completed:
+                    finish_prefill.set()
+                    await prefill_task
+                received.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(asyncio.shield(request), timeout=2)
+                assert decode_cancelled.is_set() and decode_closed.is_set()
+                assert not sent
+                assert prefill_task.done() is prefill_completed
+            finally:
+                request.cancel()
+                finish_prefill.set()
+                await asyncio.gather(request, *app.state.prefill_tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_legacy_stream_can_finish_before_prefill_http_response():
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     finish_prefill = asyncio.Event()
