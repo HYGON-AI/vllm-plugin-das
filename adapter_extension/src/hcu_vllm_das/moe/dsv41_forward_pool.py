@@ -105,7 +105,6 @@ def configure_forward_pool(context):
         return
     if torch.cuda.get_allocator_backend() != "native":
         raise RuntimeError("DSV4.1 cached HIP segments require the native PyTorch allocator")
-    library = _segment_allocator_library()
     from ..fp4_workspace import uses_bounded_workspace
 
     if getattr(getattr(cfg, "parallel_config", None), "prefill_context_parallel_size", 1) > 1:

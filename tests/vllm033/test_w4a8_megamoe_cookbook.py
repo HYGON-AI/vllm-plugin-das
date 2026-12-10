@@ -203,7 +203,15 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         yield
         events.append(("exit", pool))
 
-    monkeypatch.setattr(fp, "_segment_allocator_library", lambda: "allocator.so")
+    compile_calls = []
+
+    def compile_allocator():
+        if bounded_profile:
+            raise RuntimeError("HIP compiler unavailable")
+        compile_calls.append("allocator.so")
+        return compile_calls[-1]
+
+    monkeypatch.setattr(fp, "_segment_allocator_library", compile_allocator)
     monkeypatch.setattr(torch.cuda.memory, "CUDAPluggableAllocator",
                         lambda *a: NS(allocator=lambda: "segments"))
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
@@ -268,6 +276,7 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
     config.kernel_config.moe_backend = "deep_gemm_mega_moe"
     fp.configure_forward_pool(ctx)
     fp.configure_forward_pool(ctx)
+    assert compile_calls == ([] if bounded_profile else ["allocator.so"])
     assert runner.profile_run() == 32768
     assert speculator._hcu_context_tile_rows == 8192
     assert runner.execute_model(batch(8)) == 8
@@ -315,5 +324,6 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         assert runner.execute_model(batch(8, prompt_len=51200)) == 8
         assert events == ["sync", "trim"]
     else:
+        assert compile_calls == ["allocator.so"]
         assert pools == [0, 1]
         assert events == ["reserve", ("enter", 0), ("exit", 0), "sync", ("enter", 1), ("exit", 1)]
