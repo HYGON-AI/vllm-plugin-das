@@ -373,6 +373,8 @@ Keep TP8, FLASHMLA, AITER, E4M3 KV, prefix caching, Graph and MTP3 unchanged.
 Check both target and draft quantization. On nmz10/gfx938 the frozen source
 combination passed124 CPU contracts (10 existing hardware skips),12 native
 numerical/Graph cases, the original service and full HumanEval154/164 (93.90%).
+The post-feature-commit integration rerun completed153/164 (93.29%); retain both
+complete runs rather than choosing the higher score as the final result.
 The installed0.28 baseline was152/164 (92.68%) with identical input messages and
 token counts; this is one pass@1 run per runtime, not statistical equivalence.
 Two64-client prefix waves passed128/128 checks. Qualification uses source

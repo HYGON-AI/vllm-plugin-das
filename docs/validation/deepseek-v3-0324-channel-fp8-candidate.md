@@ -89,6 +89,14 @@ The baseline is the installed old0.28 runtime, not the static old-source refs.
 These single runs do not establish statistical equivalence or zero per-task
 regressions; the final task comparison is recorded beside the audit.
 
+After feature commit `bf4902a`, the unchanged live source completed another full
+164-task integration run:153/164,pass@1=0.9329268292682927 (93.29%),164 stop
+finishes and no request errors or truncation. This final rerun is+0.609756
+percentage points above the installed baseline. All8020 recorded Python files
+remained unchanged through the commit; input messages/token counts still match.
+Do not discard the lower rerun, claim greedy bitwise determinism or replace it
+with the earlier154/164. No statistical-equivalence claim is established.
+
 The final original command retains FLASHMLA, E4M3 KV, FULL_AND_PIECEWISE Graph,
 prefix caching and MTP3. Two64-client shared-prefix waves completed128/128 strict
 changed-suffix checks with prefix-hit deltas, actual speculative draft/accepted
