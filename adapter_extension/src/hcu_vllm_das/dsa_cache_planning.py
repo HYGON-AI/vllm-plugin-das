@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plan independent PCP pools before Core converts byte budgets to blocks."""
 import sys
+from dataclasses import replace
 from functools import wraps
 
 from vllm.logger import init_logger
 from vllm.v1.core import kv_cache_planning as planning
 
-from .dsa_cache_pools import IndependentDSACacheBuilder, _sizing
+from .dsa_cache_pools import IndependentDSACacheBuilder, _pool_demands, _sizing
 
 logger = init_logger(__name__)
 _native_plan = planning.get_kv_cache_configs
@@ -18,7 +19,7 @@ def _fits_one(sizing, budget, override):
     return sizing.layout(1).total_bytes <= budget
 
 
-def _max_context(config, groups, budget, override):
+def _max_context(config, groups, sizing, budget, override):
     model = config.model_config
     original = model.max_model_len
     low, high = 0, original
@@ -26,7 +27,8 @@ def _max_context(config, groups, budget, override):
         while low < high:
             mid = (low + high + 1) // 2
             model.max_model_len = mid
-            if _fits_one(_sizing(config, groups), budget, override):
+            candidate = replace(sizing, demands=_pool_demands(config, groups))
+            if _fits_one(candidate, budget, override):
                 low = mid
             else:
                 high = mid - 1
@@ -40,7 +42,7 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
     builder = get_kv_cache_config_builder(vllm_config)
-    if not isinstance(builder, IndependentDSACacheBuilder):
+    if not global_kv_cache_groups or not isinstance(builder, IndependentDSACacheBuilder):
         return _native_plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
 
     # Layer Split requires PP=1. Every PCP rank has all groups, including
@@ -55,19 +57,19 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
     sizing = _sizing(vllm_config, groups)
     if not _fits_one(sizing, budget, override):
         if model.original_max_model_len == -1:
-            length = _max_context(vllm_config, groups, budget, override)
+            length = _max_context(vllm_config, groups, sizing, budget, override)
             if not length:
                 raise ValueError('Cannot auto-fit max_model_len: independent KV pools cannot hold one token')
             logger.info('Auto-fit independent KV pools: reducing max_model_len from %d to %d',
                         model.max_model_len, length)
             model.max_model_len = length
-            sizing = _sizing(vllm_config, groups)
+            sizing = replace(sizing, demands=_pool_demands(vllm_config, groups))
         elif override is not None:
             raise ValueError(f'Independent KV pools need at least {sizing.units} logical blocks, got {override}')
         else:
             planning._check_enough_kv_cache_memory(
                 budget, lambda: sizing.layout(1).total_bytes, model.max_model_len,
-                lambda available: _max_context(vllm_config, groups, available, None),
+                lambda available: _max_context(vllm_config, groups, sizing, available, None),
             )
 
     blocks = sizing.blocks_for_budget(budget) if override is None else override

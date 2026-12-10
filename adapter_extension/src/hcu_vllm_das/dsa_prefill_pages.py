@@ -225,6 +225,7 @@ class PrefillPages:
     transport_only: bool = False
     first_swa_replay: FirstSwaReplay | None = None
     prepared_kv_source: object | None = None
+    kv_allgather_stream: object | None = None
 
     def mirrored_first_replay(self, prefix, metadata):
         if self.mirrored_cut is None:

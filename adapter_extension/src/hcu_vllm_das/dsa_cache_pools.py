@@ -3,9 +3,9 @@
 
 ``num_blocks`` is an admission accounting unit, not a tensor's page count.
 Each pool has its own native block IDs and an explicitly sized byte interval.
-One reservation bundle holds one maximum-length request in every pool. This
-keeps Core's group-aware capacity formula exact without changing cache specs,
-window lifetimes, or its cross-worker minimum-capacity convergence.
+One reservation bundle holds one maximum-length request in every pool. The
+compressor state pool can hold more requests because its per-request demand
+does not grow with the context length.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from .dsa_cache_layer_split import split_config, transport_payload_offset
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
+MIN_COMPRESSOR_SLOTS = 32
 
 
 @dataclass
@@ -104,7 +105,7 @@ def pool_geometry(config, groups):
                     *(s.get_block_stride_alignment() for _, s in all_specs))
     pitches = {n: _get_layer_block_stride(s) for n, s in all_specs}
     offsets = [{} for _ in range(width)]
-    costs, demands = [], []
+    costs = []
     for group in groups:
         if len({s.dtype for _, s in _specs(group)}) != 1:
             raise ValueError('Independent KV pool contains mixed precisions')
@@ -125,30 +126,36 @@ def pool_geometry(config, groups):
                 cursor += max((pitches[name] for name in receive_slot), default=0)
             cost = max(cost, cursor)
         costs.append((cost + alignment - 1) // alignment * alignment)
-        spec = group.kv_cache_spec
-        demand_bytes = spec.max_memory_usage_bytes(config)
-        demands.append((demand_bytes + spec.page_size_bytes - 1) // spec.page_size_bytes)
+    return offsets, pitches, tuple(costs), _pool_demands(config, groups)
+
+
+def _pool_demands(config, groups):
+    demands = tuple(
+        (spec.max_memory_usage_bytes(config) + spec.page_size_bytes - 1) // spec.page_size_bytes
+        for spec in (group.kv_cache_spec for group in groups)
+    )
     if min(demands) <= 0:
         raise ValueError('Invalid cache admission demand')
-    return offsets, pitches, tuple(costs), tuple(demands)
+    return demands
 
 
 def _pool_minimums(config, groups):
     scheduler = config.scheduler_config
     peers = config.parallel_config.prefill_context_parallel_size
+    w4a8_pcp8 = (peers == 8
+                 and getattr(config.model_config, 'quantization', None) == 'hcu_dsv41_ct_w4a8')
     speculation = getattr(config, 'speculative_config', None)
-    lookahead = (
-        config.num_lookahead_tokens
-        if (peers == 8 and getattr(config.model_config, 'quantization', None) == 'hcu_dsv41_ct_w4a8'
-            and getattr(speculation, 'method', None) == 'dspark')
-        else 0
-    )
+    lookahead = (config.num_lookahead_tokens
+                 if w4a8_pcp8 and getattr(speculation, 'method', None) == 'dspark' else 0)
+    active_limit = getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+    compressor_slots = active_limit if w4a8_pcp8 else min(MIN_COMPRESSOR_SLOTS, active_limit)
     minimums = []
     for group in groups:
         spec = next(iter(_specs(group)))[1]
-        if isinstance(spec, CircularBufferSpec):
-            # The compressor ring holds one page per live request.
-            minimum = scheduler.max_num_seqs
+        if all(isinstance(layer_spec, CircularBufferSpec) for _, layer_spec in _specs(group)):
+            # W4A8 PCP8 can fill the scheduler with short requests even when
+            # the byte budget fits only a few maximum-context bundles.
+            minimum = compressor_slots
         elif lookahead and isinstance(spec, SlidingWindowMLASpec):
             # The native SWA demand covers a single full-budget query. A batch
             # of complete PCP prefills reserves lookahead and rounds each

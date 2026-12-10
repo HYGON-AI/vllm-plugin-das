@@ -86,9 +86,12 @@ def validate_scope(cfg, options, *, routing_simulation=''):
         if mm is None or any(mm.get_limit_per_prompt(kind) != 0
                              for kind in ('image', 'video')):
             errors.append('standard static producer currently requires text-only input')
+        standalone_fp8 = (cfg.kv_transfer_config is None
+                          and cfg.cache_config.cache_dtype == 'fp8_ds_mla')
         if (str(cfg.model_config.dtype) != 'torch.bfloat16'
-                or cfg.cache_config.cache_dtype not in ('auto', 'bfloat16')):
-            errors.append('standard static producer requires BF16 compute and MLA cache')
+                or (cfg.cache_config.cache_dtype not in ('auto', 'bfloat16')
+                    and not standalone_fp8)):
+            errors.append('standard static producer requires BF16 compute and BF16 MLA cache or standalone FP8 DS-MLA cache')
     if options.recording and not standard:
         errors.append('HY4 calibration is not implemented in this deployment scope')
     if type(options.num_redundant_experts) is not int or options.num_redundant_experts < 0:

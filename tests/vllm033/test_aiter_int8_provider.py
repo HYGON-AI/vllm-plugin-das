@@ -348,7 +348,7 @@ def test_index_map_solutions_preserve_canonical_ep_mapping(
         "_load_aiter_api",
         lambda: SimpleNamespace(
             quant_type_w8a8="int8_w8a8",
-            get_config=lambda *a, **k: (True, native_config(solution_type=solution)),
+            get_config=lambda *a, **k: (True, native_config(solution_type=solution, config={"SORTING_METHOD": "moe_align"})),
             aiter_moe=lambda **k: calls.append(k) or object(),
         ),
     )
@@ -523,3 +523,25 @@ def test_untested_token_counts_do_not_borrow_a_global_profile(monkeypatch, token
     assert fallbacks[0]['hidden_states'] is args['hidden_states']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['use_int8_w8a8'] and fallbacks[0]['per_channel_quant']
+
+@pytest.mark.parametrize("solution", ["asm", "ck", "moe_c", "triton"])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_hy3_ep8_never_launches_unqualified_plan(monkeypatch, solution, shuffle):
+    args = ep_inputs(16)
+    args.update(hidden_states=FakeTensor((16,4096), dtype=torch.bfloat16),
+        w1=FakeTensor((24,3072,4096), dtype=torch.int8),
+        w2=FakeTensor((24,4096,1536), dtype=torch.int8),
+        moe_config=SimpleNamespace(num_experts=192,
+            moe_parallel_config=SimpleNamespace(use_ep=True, ep_size=8)),
+        expert_map=torch.arange(192, dtype=torch.int32), asm_only=False)
+    profile=SimpleNamespace(solution_type=solution, config={"MODE":10202101},
+        need_shuffle=shuffle, need_shuffle_scale=shuffle)
+    monkeypatch.setattr(provider, "_load_aiter_api", lambda: SimpleNamespace(
+        quant_type_w8a8="int8_w8a8", get_config=lambda *a,**k:(True,profile),
+        aiter_moe=lambda **k: pytest.fail("unqualified Hy3 plan launched")))
+    calls=[]
+    monkeypatch.setattr(provider, "_load_triton_fallback",
+        lambda: lambda **k: calls.append(k) or "fallback")
+    assert provider.apply_aiter_int8_moe(**args) == "fallback"
+    assert calls[0]["w1"] is args["w1"]
+    assert calls[0]["expert_map"] is args["expert_map"]

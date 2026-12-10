@@ -124,6 +124,20 @@ def _activation_name(activation: object) -> str:
     return value.lower()
 
 
+def _moe_c_supports_expert_map(selected):
+    """Preserve 028 canonical-map admission for MOE_C sorting modes."""
+    values = getattr(selected, "config", None)
+    if not isinstance(values, dict):
+        return False
+    try:
+        mode = int(values.get("MODE"))
+    except (TypeError, ValueError):
+        mode = None
+    if mode is not None and 10_000_000 <= mode < 30_000_000:
+        return (mode // 1_000_000) % 10 == 1
+    return str(values.get("SORTING_METHOD", "")).lower() == "moe_align"
+
+
 def _aiter_expert_mask(expert_map: object) -> object:
     if expert_map is None:
         return None
@@ -373,7 +387,16 @@ def apply_aiter_int8_moe(
         "triton",
         "moe_c",
     )
-    unsupported_provider = asm_only and solution != "asm"
+    unsupported_expert_map = unsupported_expert_map or (
+        expert_map is not None and solution == "moe_c"
+        and not _moe_c_supports_expert_map(selected)
+    )
+    # Retain the merged Hy3 safety guard independently of MiMo MOE_C admission.
+    hy3_ep8 = (getattr(parallel, "use_ep", False)
+               and getattr(parallel, "ep_size", 1) == 8
+               and global_num_experts == 192
+               and problem[1:] == (24, 3072, 4096, 4096, 8))
+    unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
         reason = (
             "config-miss"
