@@ -14,6 +14,7 @@ import copy
 import secrets
 import threading
 import time
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -61,6 +62,7 @@ CONNECTOR = 'HcuLayerSplitMooncakeConnector'
 MODULE = 'hcu_vllm_das.mooncake_layer_split'
 OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
+MAX_EARLY_SEEDED_RELEASES = 8192
 
 
 def draft_context_enabled(config):
@@ -295,6 +297,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._l3_store: WorkerStore | None = None
         self._prefill_handoff = None
         self._seeded_registration = None
+        self._legacy_waiters = Counter()
+        self._early_seeded_releases = {}
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -519,21 +523,61 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             del self.reqs_need_send[transfer_id]
             self.finished_sending_reqs.add(send.p_req_id)
 
+    def _remember_early_release(self, tid):
+        # Sender-loop only. A gateway may have lost P's response before the
+        # scheduler even allocated the request. No KV or Core waiter is needed.
+        intents = self._early_seeded_releases
+        if tid in intents:
+            return True
+        if len(intents) >= MAX_EARLY_SEEDED_RELEASES:
+            return False
+        intents[tid] = asyncio.get_running_loop().call_later(
+            envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, intents.pop, tid, None)
+        return True
+
     async def record_send_reqs(self, metadata):
         cancelled = metadata.reqs_not_processed
         if cancelled:
             metadata = copy.copy(metadata)
             metadata.reqs_not_processed = set()
+        # Core leaves an early D placeholder anonymous until publication.
+        # Claim it on allocation so a D waiter timing out cannot remove it.
+        for req_id, (tid, blocks) in metadata.reqs_to_send.items():
+            if not blocks and (send := self.reqs_need_send.get(tid)) is not None and not send.p_req_id:
+                send.p_req_id = req_id
         await super().record_send_reqs(metadata)
         # A request can be aborted before its first allocation reaches this
         # worker. Settle the rest of the batch even if that ID never existed.
         for transfer_id in cancelled:
+            if timer := self._early_seeded_releases.pop(transfer_id, None):
+                timer.cancel()
             send = self.reqs_need_send.pop(transfer_id, None)
             if send is not None:
                 assert not send.ready.is_set()
         for transfer_id, blocks in metadata.reqs_to_send.values():
+            if timer := self._early_seeded_releases.pop(transfer_id, None):
+                timer.cancel()
+                self.reqs_need_send[transfer_id].hcu_release_requested = True
             if blocks and transfer_id.startswith(SEEDED_TRANSFER_PREFIX):
                 self._finish_requested_release(transfer_id)
+
+    async def _send_with_legacy_waiters(self, identity, sock, meta):
+        # Core can create anonymous entries while waiting for P to allocate.
+        # More than one D notification can be waiting on the same event.
+        waiting = {tid for tid, _ in meta.req_blocks.values()
+                   if not tid.startswith(SEEDED_TRANSFER_PREFIX)
+                   and ((send := self.reqs_need_send.get(tid)) is None or not send.p_req_id)}
+        self._legacy_waiters.update(waiting)
+        try:
+            return await super().send_kv_to_decode(identity, sock, meta)
+        finally:
+            for tid in waiting:
+                self._legacy_waiters[tid] -= 1
+                if not self._legacy_waiters[tid]:
+                    del self._legacy_waiters[tid]
+                    send = self.reqs_need_send.get(tid)
+                    if send is not None and not send.p_req_id:
+                        del self.reqs_need_send[tid]
 
     async def send_kv_to_decode(self, identity, sock, meta):
         # Seeded pulls arrive after P's forward registered the allocation.
@@ -541,7 +585,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         seeded = {req: tid for req, (tid, _) in meta.req_blocks.items()
                   if tid.startswith(SEEDED_TRANSFER_PREFIX)}
         if not seeded:
-            return await super().send_kv_to_decode(identity, sock, meta)
+            return await self._send_with_legacy_waiters(identity, sock, meta)
         status = core.MooncakeXferResponseStatus
         if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
             response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
@@ -554,8 +598,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             await asyncio.shield(asyncio.wrap_future(registration))
 
         # A full prefix hit and a release_only carry the same empty page list.
-        # Attach the intent to the live allocation. A late repeat needs only
-        # an ACK, including after normal completion, expiry or worker restart.
+        # Attach to a live allocation or remember the intent until registration.
+        # Late repeats hold only bounded metadata and never recreate Core waiters.
         pending = dict(meta.req_blocks)
         released = []
         for req, tid in seeded.items():
@@ -564,6 +608,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 if send is not None:
                     send.hcu_release_requested = True
                     self._finish_requested_release(tid)
+                elif not self._remember_early_release(tid):
+                    # Leave it in pending: the missing allocation below is an
+                    # explicit rejection. Never evict an acknowledged intent.
+                    continue
                 released.append(req)
                 del pending[req]
 
@@ -587,7 +635,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             response = core.MooncakeXferResponse(
                 status=status.CONTINUE if pending else status.FINISH,
                 ok_reqs=released or None, err_reqs=rejected or None,
-                err_msg='Prefill transfer is unavailable for a data pull' if rejected else None)
+                err_msg='Prefill transfer is unavailable' if rejected else None)
             await sock.send_multipart((identity, self._encoder.encode(response)))
             if not pending:
                 return
@@ -598,7 +646,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         for send in pulls.values():
             send.hcu_pull_pending = True
         try:
-            await super().send_kv_to_decode(identity, sock, meta)
+            await self._send_with_legacy_waiters(identity, sock, meta)
         finally:
             for tid, send in pulls.items():
                 send.hcu_pull_pending = False

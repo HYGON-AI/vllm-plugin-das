@@ -52,6 +52,16 @@ context or server limit leaves room for one token, the response ends on the P
 token and uses the same release notification. The legacy path preserves its
 original N-1 context boundary.
 
+For a legacy request with explicit prompt truncation, the Router asks the
+selected D frontend to render the request before reserving KV. P receives the
+resulting token IDs. D checks its rendered prompt against the same IDs before
+scheduling and retains the original request for echo and chat formatting.
+This path supports a single text or token-ID engine input. It returns a
+parameter error for truncated inputs requiring embeddings or multimodal data.
+Legacy P requests also carry the selected engine ID. If P restarted since
+discovery, it returns HTTP 409 before allocation. The next bootstrap refresh
+makes the replacement instance available.
+
 Deploy matching Router and D plugin versions for rejection cleanup. When
 vLLM submits a rejected transfer to the connector, D acknowledges that
 transfer ID in an internal HTTP response header. The Router forwards D's
@@ -75,8 +85,12 @@ Deploy the matching P plugin as well. For the seeded path each P owner
 registers the transfer before its forward. A full prefix hit on D and a
 Router retry can both send an empty notification. Each owner releases its
 live allocation once, after the local KV writes and any active transfer
-finish. It acknowledges later empty notifications immediately. A late
-request for data from that allocation returns a transfer error.
+finish. An empty notification that arrives before local registration records
+a release intent for the connector abort timeout. Registration consumes the
+intent and releases the pages when publication is complete. Each owner holds
+up to 8192 such intents. At capacity it rejects new unknown IDs and preserves
+previously acknowledged intents. A late request for data from a retired
+allocation returns a transfer error.
 
 The first SSE event carries `hcu_first_token` with its version, token ID and
 prompt length. The load generator can record TTFT on that event even if the

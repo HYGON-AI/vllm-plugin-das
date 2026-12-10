@@ -1277,7 +1277,7 @@ def test_first_token_uses_decode_truncation_before_prefill(truncate, count, stat
 
 @pytest.mark.parametrize("model,budget,status", [
     ("missing", 1, 404), ("missing", 2, 404), ("adapter", 1, 200),
-    ("runtime-adapter", 2, 200), (None, 1, 200),
+    ("runtime-adapter", 2, 200), (None, 1, 200), ("", 1, 200),
 ])
 def test_first_token_checks_decode_model_or_adapter_before_prefill(model, budget, status):
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
@@ -1295,7 +1295,7 @@ def test_first_token_checks_decode_model_or_adapter_before_prefill(model, budget
         body = json.loads(request.content)
         if request.url.path == "/tokenize":
             calls.append(("validate", body["model"]))
-            if model == "runtime-adapter":
+            if model in ("runtime-adapter", "adapter"):
                 return httpx.Response(200, json={"max_model_len": 256, "tokens": [5], "count": 1})
             return httpx.Response(404, json={"error": {"param": "model", "message": "Model missing on D"}})
         if body["kv_transfer_params"][protocol.FIRST_TOKEN_KEY].get("release_only"):
@@ -1317,12 +1317,283 @@ def test_first_token_checks_decode_model_or_adapter_before_prefill(model, budget
             if status == 404:
                 assert response.json()["error"]["param"] == "model"
                 assert calls == [("validate", model)]
+            elif model == "adapter":
+                assert calls == [("validate", model), ("prefill", model)]
             elif model == "runtime-adapter":
                 assert calls == [("validate", model), ("prefill", model), ("decode", model)]
             else:
                 assert calls == [("prefill", model)]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream,flag,side", [(False, "1", "left"), (True, "0", "right")])
+@pytest.mark.parametrize("truncate,status", [(-1, 200), (100, 400)])
+def test_legacy_truncation_uses_native_decode_tokens(monkeypatch, stream, flag, side, truncate, status):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+    from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+    from vllm.renderers.online_renderer import OnlineRenderer
+    from hcu_vllm_das import mooncake_legacy_prompt
+
+    monkeypatch.setenv(protocol.FLAG, flag)
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    backend = FastAPI()
+    backend.state.args = NS(log_error_stack=False)
+    init_exception_handler(backend)
+    mooncake_legacy_prompt.attach_routes(backend)
+    seen = {}
+    data = {**REQUEST, "prompt": list(range(80)), "stream": stream, "stream_options": None,
+            "truncate_prompt_tokens": truncate, "truncation_side": side}
+
+    def render(request, limit):
+        tok = request.build_tok_params(NS(max_model_len=limit))
+        return tok.apply_post_tokenization(None, {"type": "token", "prompt_token_ids": request.prompt})
+
+    class Renderer:
+        create_error_response = OnlineRenderer.create_error_response
+
+        async def render_completion(self, request):
+            return [render(request, 64)]
+
+        async def render_chat(self, request):
+            raise AssertionError("Unexpected chat request")
+
+        async def render_completion_request(self, request):
+            return await self.render_completion(request)
+
+    mooncake_legacy_prompt.install_render_checks(Renderer)
+    renderer = backend.state.openai_serving_completion = Renderer()
+
+    @backend.post(ENDPOINT)
+    async def decode(raw: Request):
+        request = CompletionRequest.model_validate(await raw.json())
+        result = await renderer.render_completion_request(request)
+        if isinstance(result, ErrorResponse):
+            return JSONResponse(result.model_dump(), status_code=result.error.code)
+        seen["d"] = result[0]["prompt_token_ids"]
+        return {"ok": True}
+
+    def prefill(raw):
+        request = CompletionRequest.model_validate_json(raw.content)
+        assert request.max_tokens == 1 and request.truncate_prompt_tokens is None
+        assert not request.add_special_tokens
+        seen["p"] = render(request, 128)["prompt_token_ids"]
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(prefill)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.ASGITransport(app=backend)) as d,
+            httpx.AsyncClient(base_url="http://r", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json=data)
+            await asyncio.gather(*app.state.prefill_tasks)
+            assert response.status_code == status
+            if status == 400:
+                assert not seen and response.json()["error"]["param"] == "truncate_prompt_tokens"
+                return
+            native_ids = render(CompletionRequest.model_validate(data), 64)["prompt_token_ids"]
+            assert native_ids == (list(range(17, 80)) if side == "left" else list(range(63)))
+            assert seen == {"p": native_ids, "d": native_ids}
+            different = await d.post(ENDPOINT, json={**data, "prompt": [99], "kv_transfer_params": {
+                "do_remote_prefill": True, protocol.PROMPT_DIGEST_KEY: protocol.prompt_digest(native_ids),
+            }})
+            assert different.status_code == 400
+
+    asyncio.run(run())
+
+
+def test_truncated_legacy_chat_uses_rendered_ids_and_rejects_multimodal_before_dispatch():
+    pytest.importorskip("vllm")
+    from vllm.renderers.online_renderer import OnlineRenderer
+    from hcu_vllm_das import mooncake_legacy_prompt
+
+    router_app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    backend = FastAPI()
+    mooncake_legacy_prompt.attach_routes(backend)
+    reserved = []
+
+    class Chat:
+        create_error_response = OnlineRenderer.create_error_response
+
+        async def render_chat_request(self, request):
+            return [], [{"type": self.kind, "prompt_token_ids": [1, 2, 3]}]
+
+    chat = backend.state.openai_serving_chat = Chat()
+
+    @backend.post("/v1/chat/completions")
+    async def decode(raw: Request):
+        data = await raw.json()
+        assert data["messages"] and data["kv_transfer_params"][protocol.PROMPT_DIGEST_KEY] == protocol.prompt_digest([1, 2, 3])
+        return {"choices": []}
+
+    def prefill(raw):
+        assert raw.url.path == ENDPOINT
+        reserved.append(json.loads(raw.content)["prompt"])
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(prefill)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.ASGITransport(app=backend)) as d,
+            httpx.AsyncClient(base_url="http://r", transport=httpx.ASGITransport(app=router_app)) as router,
+        ):
+            wire_router(router_app, p, d)
+            for chat.kind, status in (("token", 200), ("multimodal", 400)):
+                response = await router.post("/v1/chat/completions", json={
+                    "messages": [{"role": "user", "content": "hello"}], "truncate_prompt_tokens": -1,
+                })
+                assert response.status_code == status
+                await asyncio.gather(*router_app.state.prefill_tasks)
+            assert reserved == [[1, 2, 3]]
+
+    asyncio.run(run())
+
+
+def test_disconnect_during_legacy_prompt_render_cancels_before_kv_allocation():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+
+    async def run():
+        entered, closed = asyncio.Event(), asyncio.Event()
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "http.request", "body": json.dumps({
+            "prompt": [1, 2], "truncate_prompt_tokens": -1,
+        }).encode()})
+
+        async def render(raw):
+            assert raw.url.path == ENDPOINT + "/mooncake-prompt"
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        def unexpected(_):
+            pytest.fail("Dispatch or client response after disconnect")
+
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(unexpected)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(render)) as d,
+        ):
+            wire_router(app, p, d)
+            scope = {"type": "http", "method": "POST", "path": ENDPOINT, "query_string": b"",
+                     "headers": [(b"content-type", b"application/json")]}
+            request = asyncio.create_task(app(scope, incoming.get, unexpected))
+            await entered.wait()
+            incoming.put_nowait({"type": "http.disconnect"})
+            await request
+            assert closed.is_set() and not app.state.prefill_tasks and not app.state.kv_release_tasks
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize("rank,width", [(0, 1), (1, 2)])
+def test_legacy_restart_rejects_stale_producer_before_allocation(rank, width):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    p_app = FastAPI()
+    transfer = NS(engine_id="old", is_kv_producer=True)
+    p_app.state.vllm_config = NS(kv_transfer_config=transfer, parallel_config=NS(data_parallel_size=width))
+    p_app.add_middleware(mooncake_rejection_receipt.ProducerIdentityMiddleware)
+    allocated, pulls, releases = [], [], []
+
+    @p_app.post(ENDPOINT)
+    async def reserve(raw: Request):
+        body = await raw.json()
+        allocated.append(body["kv_transfer_params"]["transfer_id"])
+        return {}
+
+    class RestartOnPost(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            transfer.engine_id = "new"
+            return await super().handle_async_request(request)
+
+    async def run():
+        first = True
+
+        async def decode(raw):
+            params = json.loads(raw.content)["kv_transfer_params"]
+            if protocol.FIRST_TOKEN_KEY in params:
+                releases.append(params["transfer_id"])
+            else:
+                pulls.append(params["remote_engine_id"])
+                if first:
+                    await asyncio.Event().wait()
+            return httpx.Response(200, json={})
+
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=RestartOnPost(app=p_app)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(decode)) as d,
+            httpx.AsyncClient(base_url="http://r", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            prefill = next(app.state.prefill_iterator)[0]
+            app.state.prefill_iterator = cycle([(prefill, rank)])
+            suffix = f"_dp{rank}" if width > 1 else ""
+            data = {**REQUEST, "stream": False, "stream_options": None}
+            prefill["dp_engine_id"] = {rank: "old" + suffix}
+            response = await router.post(ENDPOINT, json=data)
+            assert response.status_code == 409 and not allocated
+            await asyncio.gather(*app.state.kv_release_tasks)
+            assert not releases
+            first = False
+            prefill["dp_engine_id"] = {rank: "new" + suffix}
+            assert (await router.post(ENDPOINT, json=data)).status_code == 200
+            await asyncio.gather(*app.state.prefill_tasks)
+            assert len(allocated) == 1 and pulls[-1] == "new" + suffix
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_decode_adapter_unload_and_reload_with_cached_catalog():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    probes, samples, catalogs = [], [], []
+
+    async def run():
+        loaded = True
+
+        def prefill(request):
+            samples.append(json.loads(request.content)["model"])
+            return prefill_reply()
+
+        def decode(request):
+            if request.url.path == "/v1/models":
+                catalogs.append(1)
+                return httpx.Response(200, json={"data": [
+                    {"id": "base", "max_model_len": 64},
+                    {"id": "adapter", "max_model_len": 64, "parent": "base"},
+                ]})
+            if request.url.path == "/tokenize":
+                probes.append(loaded)
+                return httpx.Response(200, json={"max_model_len": 64}) if loaded else httpx.Response(
+                    404, json={"error": {"param": "model"}})
+            return httpx.Response(200, json={})
+
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(prefill)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(decode)) as d,
+            httpx.AsyncClient(base_url="http://r", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d, decode_limit=None)
+            for loaded in (True, False, True):
+                response = await router.post(ENDPOINT, json={**REQUEST, "model": "adapter", "max_tokens": 1})
+                assert response.status_code == (200 if loaded else 404)
+                await asyncio.gather(*app.state.kv_release_tasks)
+            assert catalogs == [1] and probes == [True, False, True] and samples == ["adapter", "adapter"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("prompt", [[13.0, 14.0], ["13", "14"], [[13], [14]]])
+def test_prompt_count_matches_native_integer_union(prompt):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+
+    normalized = CompletionRequest(prompt=prompt).prompt
+    fanout = runpy.run_path(str(ROUTER_SCRIPT))["pd_fanout_field"](ENDPOINT, {"prompt": prompt})
+    assert fanout == (None if isinstance(normalized[0], int) else "prompt")
 
 
 def test_first_token_router_preserves_prefill_404_before_streaming():
@@ -1975,7 +2246,7 @@ def test_prefill_probe_records_forwarded_request_id(monkeypatch, capsys, status,
 
     async def run():
         async with httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send)) as client:
-            await send_prefill({"client": client}, 0, ENDPOINT, REQUEST, "router-id")
+            await send_prefill({"client": client, "dp_engine_id": {0: "p-engine"}}, 0, ENDPOINT, REQUEST, "router-id")
 
     if status == 200:
         asyncio.run(run())
@@ -2376,6 +2647,8 @@ def test_full_decode_cache_hit_disconnect_before_ack_releases_once(order):
     scheduler._reqs_need_recv = {}
     owner = object.__new__(m.OwnerWorker)
     owner._seeded_registration = None
+    owner._early_seeded_releases = {}
+    owner._legacy_waiters = m.Counter()
     owner.reqs_need_send = {}
     owner.finished_sending_reqs = set()
     owner._encoder = msgspec.msgpack.Encoder()

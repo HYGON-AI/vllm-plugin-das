@@ -14,7 +14,8 @@ import re
 import httpx
 
 from .mooncake_first_token import (
-    DECODE_CONTEXT_LIMIT, FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER, PRODUCER_ENGINE_ID,
+    DECODE_CONTEXT_LIMIT, FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER,
+    PRODUCER_ENGINE_HEADER, PRODUCER_ENGINE_ID,
     ROUTER_RELEASE_BEFORE_ALLOC,
     SEEDED_TRANSFER_PREFIX, enabled, handoff_params, identity, seed_token,
 )
@@ -37,7 +38,9 @@ class PrefillRequestNotDelivered(Exception):
 def prefill_rejected(error):
     return isinstance(error, PrefillRequestNotDelivered) or (
         isinstance(error, httpx.HTTPStatusError)
-        and error.response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
+        and (error.response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
+             or (error.response.status_code == 409
+                 and error.response.headers.get(PRODUCER_ENGINE_HEADER) == "mismatch"))
     )
 
 

@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Versioned first-token handoff for the DSV4.1 Layer Split connector."""
 
+import hashlib
+import json
 import os
 
+PRODUCER_ENGINE_HEADER = "x-mooncake-expected-producer"
+PROMPT_DIGEST_KEY = "hcu_mooncake_prompt_digest"
 FIRST_TOKEN_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
 PRODUCER_ENGINE_ID = "producer_engine_id"
@@ -13,6 +17,10 @@ ROUTER_RELEASE_BEFORE_ALLOC = "hcu_router_release_before_alloc"
 # Only this Router path waits for P's sampled token before contacting D.
 SEEDED_TRANSFER_PREFIX = "xfer-seeded-"
 FLAG = "VLLM_HCU_MOONCAKE_FIRST_TOKEN"
+
+
+def prompt_digest(ids):
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def enabled():

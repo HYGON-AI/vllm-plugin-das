@@ -15,7 +15,7 @@ import time
 import urllib
 import uuid
 from contextlib import aclosing, asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 import uvicorn
@@ -24,7 +24,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from starlette.requests import ClientDisconnect
 
-from hcu_vllm_das.mooncake_first_token import KV_CLEANUP_HEADER
+from hcu_vllm_das.mooncake_first_token import (
+    KV_CLEANUP_HEADER, PRODUCER_ENGINE_HEADER, PROMPT_DIGEST_KEY, prompt_digest,
+)
 from hcu_vllm_das.mooncake_first_token_proxy import (
     DEFAULT_KV_CLEANUP_TIMEOUT,
     DecodeContextUnavailable,
@@ -46,6 +48,8 @@ PREFILL_REFRESH_INTERVAL = 2
 DECODE_METADATA_TTL = 30
 MIN_TOKENS_ADAPTER = TypeAdapter(int)
 BOOL_ADAPTER = TypeAdapter(bool)
+TokenID = Annotated[int, Field(ge=0)]
+COMPLETION_PROMPT = TypeAdapter(list[TokenID] | list[list[TokenID]] | str | list[str] | None)
 
 
 class StreamOptions(BaseModel):
@@ -92,7 +96,12 @@ def pd_fanout_field(endpoint, data):
     if endpoint == "/v1/completions":
         prompt = data.get("prompt")
         if isinstance(prompt, list):
-            prompt_count = 1 if prompt and all(type(token) is int for token in prompt) else len(prompt)
+            # Match CompletionRequest's union order and Pydantic coercion.
+            try:
+                prompt = COMPLETION_PROMPT.validate_python(prompt)
+            except ValidationError:
+                return "prompt"
+            prompt_count = 1 if prompt and isinstance(prompt[0], int) else len(prompt)
         else:
             prompt_count = int(prompt is not None)
         if prompt_count > 1:
@@ -186,15 +195,12 @@ async def read_decode_contexts(decode):
         if not isinstance(rows, list):
             raise ValueError("Invalid Decode model discovery response")
         cached = {row["id"]: length for row in rows if isinstance(row, dict)
-                  and isinstance(row.get("id"), str) and type(length := row.get("max_model_len")) is int
+                  and not row.get("parent") and isinstance(row.get("id"), str)
+                  and type(length := row.get("max_model_len")) is int
                   and length > 0}
         if not cached:
             raise ValueError("Decode model context length is unavailable")
-        for row in rows:
-            if isinstance(row, dict) and isinstance(row.get("id"), str):
-                parent = row.get("parent")
-                if isinstance(parent, str) and parent in cached:
-                    cached.setdefault(row["id"], cached[parent])
+        # Only base model names are stable. D validates dynamic adapters per request.
         return cached
     except (httpx.HTTPError, ValueError) as exc:
         raise DecodeContextUnavailable("Could not discover the decode context length") from exc
@@ -226,10 +232,10 @@ async def decode_context_limit(decode, model):
                     await asyncio.gather(query, return_exceptions=True)
                 elif not query.cancelled():
                     query.exception()
-    if model is None:
+    if model is None or model == "":
         return next(iter(cached.values()))
-    if not isinstance(model, str) or not model:
-        raise InvalidDecodeContext("model must be a non-empty string", "model")
+    if not isinstance(model, str):
+        raise InvalidDecodeContext("model must be a string or null", "model")
     if model in cached:
         return cached[model]
     # D can resolve and load a runtime adapter even when it is not listed yet.
@@ -496,6 +502,7 @@ async def send_request_to_service(
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = upstream_headers(request_id, dp_rank)
+    headers[PRODUCER_ENGINE_HEADER] = client_info["dp_engine_id"][dp_rank]
 
     started = time.monotonic_ns() if TTFT_PROBE else None
     delivery = RequestDelivery()
@@ -535,6 +542,22 @@ async def wait_for_disconnect(receive):
         pass
 
 
+async def await_or_disconnect(awaitable, receive):
+    work = asyncio.create_task(awaitable)
+    disconnect = asyncio.create_task(wait_for_disconnect(receive))
+    try:
+        done, _ = await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if disconnect in done:
+            disconnect.result()
+            raise ClientDisconnect()
+        return work.result()
+    finally:
+        for task in (work, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, disconnect, return_exceptions=True)
+
+
 class DisconnectAwareStreamingResponse(StreamingResponse):
     async def __call__(self, scope, receive, send):
         async def send_to_client(message):
@@ -570,26 +593,12 @@ class FirstTokenStreamingResponse(DisconnectAwareStreamingResponse):
         super().__init__(stream, media_type="text/event-stream")
         self.request_id = request_id
 
-    async def first_frame_or_disconnect(self, stream, receive):
-        first_frame = asyncio.create_task(anext(stream))
-        disconnect = asyncio.create_task(wait_for_disconnect(receive))
-        tasks = (first_frame, disconnect)
-        try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if not disconnect.cancelled():
-            disconnect.result()
-            return None
-        return first_frame.result()
-
     async def __call__(self, scope, receive, send):
         async with aclosing(self.body_iterator) as stream:
             try:
-                first = await self.first_frame_or_disconnect(stream, receive)
+                first = await await_or_disconnect(anext(stream), receive)
+            except ClientDisconnect:
+                return
             except httpx.HTTPStatusError as exc:
                 response = forward_upstream_error(exc.response, self.request_id)
                 await response(scope, receive, send)
@@ -606,9 +615,6 @@ class FirstTokenStreamingResponse(DisconnectAwareStreamingResponse):
                                                    "type": "server_error", "code": 502,
                                                    "request_id": self.request_id}}, status_code=502)
                 await response(scope, receive, send)
-                return
-
-            if first is None:
                 return
 
             async def chunks():
@@ -661,6 +667,7 @@ async def get_decode_response(
     prefill_task: asyncio.Task,
     cleanup_tasks: set,
     cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT,
+    expected_prompt=None,
 ):
     """Read D's status before FastAPI sends the downstream response headers."""
     transfer_id = f"xfer-{request_id}"
@@ -674,6 +681,9 @@ async def get_decode_response(
         "remote_engine_id": prefill_client_info["dp_engine_id"][prefill_dp_rank],
         "transfer_id": transfer_id,
     }
+
+    if expected_prompt is not None:
+        req_data["kv_transfer_params"][PROMPT_DIGEST_KEY] = expected_prompt
 
     def release_after_prefill():
         schedule_kv_release(
@@ -752,27 +762,70 @@ async def wait_for_legacy_response(prefill_task, decode_request, request_id, rec
             await result.upstream.aclose()
 
 
+async def render_legacy_prompt(decode, endpoint, data, request_id):
+    # Use D's native template, context limit and truncation side. The client
+    # cannot supply handoff metadata to either the preflight or generation.
+    render_data = data.copy()
+    render_data.pop("kv_transfer_params", None)
+    response = await decode["client"].post(
+        endpoint + "/mooncake-prompt", json=render_data, headers=upstream_headers(request_id),
+        timeout=BOOTSTRAP_REQUEST_TIMEOUT, follow_redirects=False,
+    )
+    response.raise_for_status()
+    ids = response.json()["prompt_token_ids"]
+    if not isinstance(ids, list) or not ids or not all(type(i) is int and i >= 0 for i in ids):
+        raise ValueError("Invalid Decode prompt token IDs")
+    return ids
+
+
 class LegacyProxyResponse(Response):
-    def __init__(self, prefill_task, decode_request, request_id, cleanup_timeout):
+    def __init__(self, state, prefill, dp_rank, decode, api, data, request_id):
         super().__init__()
-        self.prefill_task = prefill_task
-        self.decode_request = decode_request
-        self.request_id = request_id
-        self.cleanup_timeout = cleanup_timeout
+        self.state = state
+        self.prefill, self.dp_rank, self.decode = prefill, dp_rank, decode
+        self.api, self.data, self.request_id = api, data, request_id
 
     async def __call__(self, scope, receive, send):
+        prefill_api, prefill_data = self.api, self.data
+        expected_prompt = None
+        if self.data.get("truncate_prompt_tokens") is not None:
+            try:
+                ids = await await_or_disconnect(
+                    render_legacy_prompt(self.decode, self.api, self.data, self.request_id), receive,
+                )
+            except ClientDisconnect:
+                return
+            except httpx.HTTPStatusError as error:
+                await forward_upstream_error(error.response, self.request_id)(scope, receive, send)
+                return
+            except (httpx.RequestError, ValueError, KeyError, TypeError):
+                await upstream_transport_error("Could not render the Decode prompt", self.request_id)(scope, receive, send)
+                return
+            expected_prompt = prompt_digest(ids)
+            prefill_api = "/v1/completions"
+            prefill_data = {key: self.data[key] for key in ("model", "cache_salt", "priority")
+                            if key in self.data}
+            prefill_data.update(prompt=ids, add_special_tokens=False)
+        cleanup_timeout = getattr(self.state, "kv_cleanup_timeout", DEFAULT_KV_CLEANUP_TIMEOUT)
+        prefill_task = start_prefill_task(
+            self.state.prefill_tasks,
+            send_request_to_service(self.prefill, self.dp_rank, prefill_api, prefill_data, self.request_id),
+            name=f"Mooncake prefill request {self.request_id}",
+        )
+        decode_request = get_decode_response(
+            self.prefill, self.dp_rank, self.decode, self.api, self.data, self.request_id,
+            prefill_task, self.state.kv_release_tasks, cleanup_timeout, expected_prompt,
+        )
         try:
-            response = await wait_for_legacy_response(
-                self.prefill_task, self.decode_request, self.request_id, receive
-            )
+            response = await wait_for_legacy_response(prefill_task, decode_request, self.request_id, receive)
             if response is not None:
                 await response(scope, receive, send)
         finally:
-            if not self.prefill_task.done():
+            if not prefill_task.done():
                 # D may already own cleanup. Bound the abandoned P HTTP
                 # request even in branches that do not schedule release_only.
-                timer = asyncio.get_running_loop().call_later(self.cleanup_timeout, self.prefill_task.cancel)
-                self.prefill_task.add_done_callback(lambda _: timer.cancel())
+                timer = asyncio.get_running_loop().call_later(cleanup_timeout, prefill_task.cancel)
+                prefill_task.add_done_callback(lambda _: timer.cancel())
 
 
 async def _handle_completions(api: str, request: Request):
@@ -813,7 +866,7 @@ async def _handle_completions(api: str, request: Request):
             return FirstTokenStreamingResponse(stream, request_id)
 
         print(
-            f"PD_ROUTER wall_ns={time.time_ns()} client={req_data.get('request_id')} "
+            f"PD_ROUTER wall_ns={time.time_ns()} client={req_data.get('request_id')!a} "
             f"transfer=xfer-{request_id}",
             flush=True,
         )
@@ -822,18 +875,7 @@ async def _handle_completions(api: str, request: Request):
             trace_ttft("router_dispatch", request_id=request_id,
                        transfer_id=f"xfer-{request_id}", mono_ns=time.monotonic_ns())
 
-        # Send request to prefill service
-        prefill_task = start_prefill_task(
-            request.app.state.prefill_tasks,
-            send_request_to_service(prefill, dp_rank, api, req_data, request_id),
-            name=f"Mooncake prefill request {request_id}",
-        )
-
-        decode_request = get_decode_response(
-            prefill, dp_rank, decode, api, req_data, request_id,
-            prefill_task, request.app.state.kv_release_tasks, cleanup_timeout,
-        )
-        return LegacyProxyResponse(prefill_task, decode_request, request_id, cleanup_timeout)
+        return LegacyProxyResponse(request.app.state, prefill, dp_rank, decode, api, req_data, request_id)
 
     except Exception as e:
         import sys

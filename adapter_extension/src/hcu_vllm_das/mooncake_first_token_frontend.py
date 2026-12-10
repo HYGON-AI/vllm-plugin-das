@@ -221,11 +221,13 @@ def activate(context):
     del context
     global _installed, _cleanup_hooks
     if not _cleanup_hooks:
-        from . import mooncake_rejection_receipt
+        from . import mooncake_legacy_prompt, mooncake_rejection_receipt
 
         launcher = import_module("vllm.entrypoints.launchers.app")
         engine = import_module("vllm.v1.engine.async_llm")
-        _cleanup_hooks = mooncake_rejection_receipt.install(launcher, engine.AsyncLLM)
+        _cleanup_hooks = mooncake_rejection_receipt.install(
+            launcher, engine.AsyncLLM, attach_routes=mooncake_legacy_prompt.attach_routes,
+        ) + mooncake_legacy_prompt.install_render_checks()
     if _installed or not enabled():
         return
     completion = import_module("vllm.entrypoints.openai.completion.serving")
