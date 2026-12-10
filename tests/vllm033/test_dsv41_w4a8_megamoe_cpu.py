@@ -301,7 +301,15 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     import deepgemm
     monkeypatch.setattr(deepgemm, "pack_w4a8_moe_hipc_weight", lambda data: data)
     method.mega = deepgemm.mega
-    monkeypatch.setattr(w4, "get_ep_group", lambda: NS(world_size=2, rank_in_group=1))
+    cpu_group = object()
+
+    def gather_workspace(policies, policy, *, group):
+        assert group is cpu_group
+        policies[:] = [policy] * len(policies)
+
+    monkeypatch.setattr(w4, "get_ep_group",
+                        lambda: NS(world_size=2, rank_in_group=1, cpu_group=cpu_group))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_workspace)
     monkeypatch.setattr(w4, "_layer_buffer", lambda *args: nullcontext(None))
     def make_megamoe_experts(moe, quant, buf, l1, l2, mega, *, hang_fix):
         assert hang_fix is False
@@ -310,6 +318,47 @@ def _load_checkpoint(monkeypatch, *, omit=None, static=False):
     method.experts_cls = make_megamoe_experts
     monkeypatch.setattr(w4, "MegaKernel", lambda prepare, experts: experts)
     return layer, method
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_mixed_ep_workspace_policy_fails_before_collectives(monkeypatch, rank):
+    from hcu_adapter.kernels import fp4_staging_triton
+
+    layer, method = _load_checkpoint(monkeypatch)
+    ep = w4.get_ep_group()
+    ep.rank_in_group = rank
+    monkeypatch.setattr(w4, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(fp4_staging_triton, "supports_staging_device", lambda device: True)
+    memory = {"cuda:0": 96, "cuda:1": 144}
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: NS(total_memory=memory[device] * 1024**3))
+    config = NS(scheduler_config=NS(max_num_batched_tokens=32768, max_num_seqs=256),
+                model_config=NS(enforce_eager=True))
+    moe = NS(pcp_size=8, max_num_tokens=32768)
+    policies = []
+    for device in memory:
+        config.device_config = NS(device=device)
+        local = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
+        local.hang_fix = True
+        capacity = local._buffer_capacity(config, moe)
+        policies.append((capacity, local.short_capacity, local.descriptorless_extent, local.hang_fix))
+    assert policies == [(2048, 0, 4096, True), (4608, 256, 0, True)]
+    (method.buffer_capacity, method.short_capacity,
+     method.descriptorless_extent, method.hang_fix) = policies[rank]
+    calls = []
+
+    def gather(received, policy, *, group):
+        assert group is ep.cpu_group and policy == policies[rank]
+        received[:] = policies
+        calls.append(policy)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(w4, "_layer_buffer",
+                        lambda *args: pytest.fail("symmetric buffer allocation must not start"))
+    with pytest.raises(RuntimeError, match="workspace policy differs across EP ranks"):
+        method.process_weights_after_loading(layer)
+    assert calls == [policies[rank]]
+    assert method._packed.state == "loaded"
 
 
 def test_static_fanout_requires_every_replica(monkeypatch):

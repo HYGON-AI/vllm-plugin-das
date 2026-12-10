@@ -292,6 +292,21 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             gemm1_clamp_limit=layer.swiglu_limit)
 
 
+    def _validate_ep_workspace_policy(self, ep):
+        # Capacity and the short tile determine both buffer allocation order
+        # and forward collective counts. Check on the CPU group before packing
+        # this layer, even when it will reuse buffers from an earlier layer.
+        policy = (self.buffer_capacity, self.short_capacity,
+                  self.descriptorless_extent, self.hang_fix)
+        policies = [None] * ep.world_size
+        with torch.inference_mode(False):
+            torch.distributed.all_gather_object(policies, policy, group=ep.cpu_group)
+        if any(peer != policy for peer in policies):
+            raise RuntimeError(
+                "DSV4.1 W4A8 MegaMoE workspace policy differs across EP ranks "
+                f"(main capacity, short capacity, descriptorless extent, hang fix): {policies}"
+            )
+
     @torch.inference_mode()
     def _process_weights(self, layer):
         if self._processed:
@@ -307,6 +322,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         ep = get_ep_group()
         if ep.world_size != self.moe.ep_size:
             raise ValueError("MegaMoE EP group differs from expert placement")
+        self._validate_ep_workspace_policy(ep)
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
         for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
             if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
