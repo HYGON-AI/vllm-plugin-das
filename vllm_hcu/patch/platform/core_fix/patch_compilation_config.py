@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 import threading
 import weakref
 from collections.abc import Mapping
@@ -83,6 +84,10 @@ def bind_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     """
 
     feature_config = get_hcu_config(vllm_config)
+    if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH') == '1':
+        from hcu_vllm_das.models.hy_v4_flash.ht_prefill_graph import bind_config
+
+        bind_config(vllm_config, deepep_auto=feature_config.deepep_auto)
     if isinstance(vllm_config, Mapping):
         compilation_config = vllm_config.get("compilation_config")
     else:
@@ -300,11 +305,21 @@ def apply_to_module(module: ModuleType) -> bool:
         )
         _log_deepep_auto_graph_policy(reason)
 
+        ht_piecewise = False
+        if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH') == '1':
+            from hcu_vllm_das.models.hy_v4_flash.ht_prefill_graph import prepare_splitting
+
+            ht_piecewise = prepare_splitting(self, all2all_backend,
+                data_parallel_size, original_set_splitting_ops)
         result = original_set_splitting_ops(
             self,
             all2all_backend,
             data_parallel_size,
         )
+        if ht_piecewise:
+            from hcu_vllm_das.models.hy_v4_flash.ht_prefill_graph import finish_splitting
+
+            finish_splitting(self, cudagraph_modes[2])
 
         # With Inductor graph partitioning enabled, the operator's
         # ``cudagraph_unsafe`` tag is authoritative. HCU currently uses the

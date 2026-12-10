@@ -287,6 +287,15 @@ def validate_w4a8_execution(vllm_config):
     from .fullgraph_runner import is_qualified_config
 
     breakable = is_breakable_cudagraph_enabled()
+    from .ht_prefill_graph import requested as ht_graph_requested, validate_config as validate_ht_graph
+
+    if ht_graph_requested(vllm_config):
+        validate_ht_graph(vllm_config, require_splitting=True, breakable=breakable)
+        from .ht_graph_cache import install_compat, check_health
+
+        install_compat()
+        check_health()
+        return True
     from .ep_dfly_graph import enabled as ep_dfly_graph
     if ep_dfly_graph(vllm_config):
         if breakable:

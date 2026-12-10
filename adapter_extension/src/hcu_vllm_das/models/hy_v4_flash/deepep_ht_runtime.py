@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit bounded eager HT trials with unchanged dense TP ownership."""
+"""Explicit bounded HT trials with unchanged dense TP ownership."""
 
 
 def requested(model):
@@ -13,6 +13,7 @@ def validate_config(config):
     from .pd_runtime import parallel_pd_enabled
     from .deepep1536_runtime import requested as ll_requested
     from .quantization import _validate_aiter_w4a8_weight_residency
+    from .ht_prefill_graph import requested as graph_requested, validate_config as validate_graph
 
     model, p = config.model_config, config.parallel_config
     if not requested(model) or ll_requested(model):
@@ -27,7 +28,10 @@ def validate_config(config):
                 'enable_fault_tolerance', 'use_ubatching'))
             or p.eplb_config.num_redundant_experts != 0):
         raise ValueError('Flash HT requires TP2DP2EP4 or TP2DP4EP8 without PP/CP/SP/EPLB/DBO')
-    if (not model.enforce_eager or not config.use_v2_model_runner
+    graph = graph_requested(config)
+    if graph:
+        validate_graph(config, require_splitting=True)
+    if ((not model.enforce_eager and not graph) or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash'
             or model.quantization != 'compressed-tensors' or config.kernel_config.moe_backend != 'deep_gemm'
             or config.speculative_config is not None
@@ -35,7 +39,7 @@ def validate_config(config):
             or config.lora_config is not None or config.attention_config.hisparse_config is not None
             or (model.multimodal_config is not None and not model.multimodal_config.language_model_only)
             or _validate_aiter_w4a8_weight_residency(config)):
-        raise ValueError('Flash HT initial trial requires eager W4A8, native MRV2 and local KV')
+        raise ValueError('Flash HT requires eager or explicitly admitted producer Graph W4A8 and native MRV2')
     for field in ('max_num_batched_tokens', 'max_num_scheduled_tokens'):
         value = getattr(config.scheduler_config, field)
         if type(value) is not int or not 1 <= value <= 8192:
