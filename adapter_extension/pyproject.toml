@@ -45,6 +45,9 @@ minimax31_pcp_ep = "hcu_vllm_das.parallel.minimax31_pcp_activation:extension_spe
 minimax31_decode = "hcu_vllm_das.parallel.minimax31_decode_activation:extension_spec"
 das_hcu_qwen4_qsa = "hcu_vllm_das.qwen4_qsa_activation:extension_spec"
 das_hcu_qwen4_moe = "hcu_vllm_das.qwen4_moe_activation:extension_spec"
+das_hcu_prefill_dp = "hcu_vllm_das.prefill_dp_activation:extension_spec"
+das_hcu_mamba_checkpoint = "hcu_vllm_das.mamba_checkpoint_activation:extension_spec"
+das_hcu_mooncake_pd = "hcu_vllm_das.mooncake_pd_activation:extension_spec"
 das_hcu_wo_a_token_major = "hcu_vllm_das.wo_a_token_major:extension_spec"
 
 das_hcu_glm53_fp8 = "hcu_vllm_das.glm53_fp8_activation:extension_spec"
