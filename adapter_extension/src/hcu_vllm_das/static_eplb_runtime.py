@@ -23,9 +23,11 @@ routing to the initial placement.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 import inspect
 from pathlib import Path
+import re
 from types import MethodType
 
 import torch
@@ -146,7 +148,26 @@ def enabled(cfg) -> bool:
     return read_options(cfg) is not None
 
 
-def validate_config(cfg) -> bool:
+def _validate_tensorizer_checkpoint(cfg):
+    from vllm.model_executor.model_loader.tensorizer_loader import (
+        TensorizerLoader, is_vllm_tensorized)
+
+    # Use Core's config parser (including URI, credentials and encryption) and
+    # its checkpoint marker, which also recognizes explicitly flagged legacy files.
+    config = TensorizerLoader(cfg.load_config).tensorizer_config
+    if cfg.parallel_config.tensor_parallel_size > 1 and re.search(r'%0\dd', config.tensorizer_uri):
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        # Core may already have resolved the URI on a shared TensorizerConfig.
+        config = copy(config)
+        config.tensorizer_uri %= get_tensor_model_parallel_rank()
+    if config.vllm_tensorized or is_vllm_tensorized(config):
+        raise StaticEplbError(
+            'static EPLB deployment cannot restore a vLLM-tensorized snapshot: '
+            'physical expert tensors bypass logical-to-physical expert placement')
+
+
+def validate_config(cfg, *, inspect_checkpoint=True) -> bool:
     """Validate the static EPLB scope before allocating expert parameters."""
     options = read_options(cfg)
     if options is None:
@@ -213,6 +234,10 @@ def validate_config(cfg) -> bool:
             'divide evenly')
     if errors:
         raise StaticEplbError('HCU static EPLB: ' + '; '.join(errors))
+    # Only model admission opens checkpoint metadata; each MoE layer reuses
+    # that admission and still validates its static placement configuration.
+    if inspect_checkpoint and not options.recording and load_format == 'tensorizer':
+        _validate_tensorizer_checkpoint(cfg)
     if is_hy4_static(cfg):
         from .hy4_static_scope import validate_scope
         from hcu_adapter.bridges.vllm import require_extension_healthy
@@ -257,7 +282,7 @@ def moe_eplb_kwargs(cfg, prefix: str) -> dict:
         return {}
     if not _backbone_layer(cfg, prefix):
         return {}
-    validate_config(cfg)
+    validate_config(cfg, inspect_checkpoint=False)
     return {
         'enable_eplb': True,
         'num_redundant_experts': _deployed_redundancy(options),
@@ -390,7 +415,7 @@ def bind_placement(model, cfg, *, bind_weight_loaders=True):
         # Calibration keeps the identity placement, which the native loaders
         # already produce; nothing may be rebound.
         return None
-    validate_config(cfg)
+    validate_config(cfg, inspect_checkpoint=False)
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 

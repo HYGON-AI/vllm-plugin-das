@@ -270,6 +270,77 @@ def test_static_eplb_pre_sharded_loader_admission(chain, monkeypatch, load_forma
         assert runtime.validate_config(cfg)
 
 
+@pytest.mark.parametrize('snapshot', ['marked', 'legacy', 'logical'])
+def test_tensorizer_deploy_with_zero_redundancy_permutation(chain, monkeypatch, tmp_path, snapshot):
+    from contextlib import closing
+    from replay_v41_static_eplb import LoaderDouble, load, write_map
+    from vllm.model_executor.model_loader.tensorizer_loader import TensorizerLoader
+
+    serializer = pytest.importorskip('tensorizer').TensorSerializer
+    row = list(range(384))
+    row[0], row[48] = row[48], row[0]
+    path = write_map(tmp_path, num_moe_layers=1, num_logical_experts=384,
+                     num_physical_experts=384, num_redundant_experts=0,
+                     physical_to_logical_map=[row])
+    plan = load(path, expected_shape=(1, 384), num_logical_experts=384, num_redundant_experts=0)
+    weights = tmp_path / 'model.tensors'
+    with closing(serializer(str(weights))) as writer:
+        if snapshot == 'marked':
+            module = torch.nn.Linear(1, 1)
+            module.register_buffer('vllm_tensorized_marker', torch.tensor([1]))
+            writer.write_module(module)
+        else:
+            writer.write_state_dict({'0': torch.tensor(7.), '48': torch.tensor(11.)})
+
+    cfg = static_config(chain.cfg)
+    cfg.additional_config['hcu_static_eplb'].update(expert_map_path=path, num_redundant_experts=0)
+    cfg.load_config = NS(load_format='tensorizer', model_loader_extra_config={
+        'tensorizer_config': {'tensorizer_uri': str(weights), 'vllm_tensorized': snapshot == 'legacy'}})
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    if snapshot != 'logical':
+        with pytest.raises(runtime.StaticEplbError, match='vLLM-tensorized snapshot'):
+            runtime.validate_config(cfg)
+        return
+
+    assert runtime.validate_config(cfg)
+    experts = LoaderDouble(plan.layer_map(0))
+    experts.moe_config.num_logical_experts = 384
+    experts.moe_config.num_experts = 384
+    slots = torch.zeros(384)
+
+    def store_weight(owner, param, weight, name, shard_id, expert_id, return_success=False):
+        param[expert_id] = weight
+        return True
+
+    def load_weights(iterator):
+        place = runtime._static_loader(store_weight)
+        for name, weight in iterator:
+            place(experts, slots, weight, name, 'w1', int(name))
+
+    TensorizerLoader(cfg.load_config).load_weights(NS(load_weights=load_weights), cfg.model_config)
+    assert (slots[0].item(), slots[48].item()) == (11., 7.)
+
+
+@pytest.mark.parametrize('uri', ['rank-%04d.tensors', 'rank-0001.tensors'])
+def test_tensorizer_checks_the_local_shard_without_mutating_config(monkeypatch, uri):
+    from vllm.model_executor.model_loader import tensorizer_loader
+
+    config = tensorizer_loader.TensorizerConfig(tensorizer_uri=uri)
+    cfg = NS(parallel_config=NS(tensor_parallel_size=2),
+             load_config=NS(model_loader_extra_config=config))
+    monkeypatch.setattr('vllm.distributed.get_tensor_model_parallel_rank', lambda: 1)
+    examined = []
+
+    def inspect_shard(candidate):
+        examined.append(candidate.tensorizer_uri)
+        return False
+
+    monkeypatch.setattr(tensorizer_loader, 'is_vllm_tensorized', inspect_shard)
+    runtime._validate_tensorizer_checkpoint(cfg)
+    assert examined == ['rank-0001.tensors']
+    assert config.tensorizer_uri == uri
+
+
 @pytest.mark.parametrize('recording,replay,skip_padding,allowed', [
     (True, True, None, True),
     (True, True, '1', True),

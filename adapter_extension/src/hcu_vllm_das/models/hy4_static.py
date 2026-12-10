@@ -39,7 +39,7 @@ _MOE_INIT = bind_constructor(moe.HYV4MoEFused.__init__,
 class HcuHY4StaticMoE(moe.HYV4MoEFused):
     def __init__(self, config, quant_config=None, prefix='', enable_eplb=False):
         cfg = get_current_vllm_config()
-        runtime.validate_config(cfg)
+        runtime.validate_config(cfg, inspect_checkpoint=False)
         _MOE_INIT(self, config, quant_config=quant_config, prefix=prefix,
                   enable_eplb=True)
         runtime.publish_physical_metadata(self, cfg, prefix)

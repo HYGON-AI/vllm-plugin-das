@@ -66,6 +66,9 @@ Deploy the map from a checkpoint that loads logical expert weights, such as
 `safetensors`. The `sharded_state` and `runai_streamer_sharded` loaders copy
 pre-sharded tensors directly into physical slots. Deployment rejects these
 formats even with zero redundant experts because the map can still permute slots.
+With `--load-format tensorizer`, use logical weights loaded through the weight
+iterator. Model admission rejects native vLLM Tensorizer snapshots, including
+legacy snapshots configured with `vllm_tensorized=true`, for the same reason.
 
 Calibration uses identity placement with zero deployed redundancy. The
 configured redundant count determines the proposed map. Replace
