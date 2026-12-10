@@ -1,4 +1,16 @@
 # QwQ dense port
+
+## Preserve Core conversion subclasses
+
+Allocate derived dispatcher classes normally rather than returning a separate
+causal-LM instance. Core's `as_embedding_model` must retain its converted class,
+initializer and real pooler, including unrelated checkpoints and disabled NN.
+Converted subclasses keep the official Core construction path; NN dispatch is
+limited to direct construction of the registered generation class.
+Run the real Core conversion regression in `test_qwen2_composition.py` on both
+standalone branches and their combination. Only base-model weight allocation
+is isolated; CPU conversion checks are not a new model accuracy result.
+
 Fix028 baseline and separate QwQ shared operators from Kimi/MoE/GDN/MTP-only changes.
 Keep official033 Qwen2 model, TP loading axes and Parameters. NN packing after loading must preserve logical shape, QKV/gate-up/row shards, bias, Parameter identity and reload storage; GEMM alone does not validate loading.
 Scope LightOp SiLU to admitted QwQ MLPs. Check output-first ABI, fake metadata, compiler/Graph and model gates separately. Keep current official compiled RMSNorm ownership.

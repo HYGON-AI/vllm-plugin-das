@@ -9,6 +9,51 @@ import tomllib
 import pytest
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("model_name", [
+    "Qwen2-unrelated", "DeepSeek-R1-Distill-Qwen-32B", "QwQ-32B",
+])
+def test_real_core_embedding_conversion_preserves_subclass_and_pooler(
+    monkeypatch, tmp_path, model_name, disabled,
+):
+    import torch
+    from hcu_vllm_das import qwen2_dispatch, qwen2_registry
+    from vllm.config import PoolerConfig
+    from vllm.config import vllm as config_module
+    from vllm.model_executor.models.adapters import as_embedding_model
+    from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+
+    initialized = []
+
+    def allocate(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        self.config = vllm_config.model_config
+        initialized.append((type(self), prefix))
+
+    monkeypatch.setattr(Qwen2ForCausalLM, "__init__", allocate)
+    monkeypatch.setattr(qwen2_registry, "_routes", {})
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if disabled else "1")
+    model_path = tmp_path / model_name
+    model_path.mkdir()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model=str(model_path), revision=None, head_dtype=torch.float32,
+            pooler_config=PoolerConfig(seq_pooling_type="LAST", tok_pooling_type="ALL"),
+        ),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=False, async_scheduling=False),
+    )
+    monkeypatch.setattr(config_module, "_current_vllm_config", config)
+    reference_type = as_embedding_model(Qwen2ForCausalLM)
+    reference = reference_type(vllm_config=config, prefix="reference")
+    converted_type = as_embedding_model(qwen2_dispatch.HcuQwen2ForCausalLM)
+    converted = converted_type(vllm_config=config, prefix="converted")
+    assert type(converted) is converted_type
+    assert type(converted.pooler) is type(reference.pooler)
+    assert converted.pooler.get_supported_tasks() == reference.pooler.get_supported_tasks()
+    assert converted.vllm_config is config
+    assert initialized == [(reference_type, "reference"), (converted_type, "converted")]
+
+
 @pytest.fixture
 def composition(monkeypatch):
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext, activate_extensions
