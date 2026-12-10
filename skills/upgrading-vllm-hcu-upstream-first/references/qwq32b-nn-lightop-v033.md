@@ -2,6 +2,11 @@
 
 ## Preserve Core conversion subclasses
 
+The NN saver must retain Core's state-dict-only checkpoint contract: if a
+checkpoint has no callable `named_parameters`, delegate it untouched to the
+official saver. This includes GLM's logical-checkpoint export facade. Compare
+real safetensors filenames, keys and values against the original saver.
+
 Allocate derived dispatcher classes normally rather than returning a separate
 causal-LM instance. Core's `as_embedding_model` must retain its converted class,
 initializer and real pooler, including unrelated checkpoints and disabled NN.
