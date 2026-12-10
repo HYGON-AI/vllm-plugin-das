@@ -474,3 +474,44 @@ def test_enabled_sqrtsoftplus_missing_operator_uses_official_fallback(
         gating_output=_CudaTensorMetadata((2, 256), torch.float32),
         correction_bias=_CudaTensorMetadata((256,), torch.float32),
     ) is official_result
+
+
+@pytest.mark.parametrize('fallback', [None, 'hash', 'unsupported', 'disabled', 'master_off', 'missing'])
+def test_384_top6_dispatch_keeps_native_fallback_and_padding(monkeypatch, fallback):
+    from unittest.mock import Mock
+
+    native_result, fused_result = object(), object()
+    module = _target_module(object())
+    original = Mock(return_value=native_result)
+    def native(**kwargs):
+        return original(**kwargs)
+    module.fused_topk_bias = native
+    padding = torch.tensor([False, True, True])
+    module._get_padding_mask = lambda count: padding
+    provider = SimpleNamespace(
+        supported_topk_384_k6=Mock(return_value=fallback != 'unsupported'),
+        fused_topk_bias_384_k6=Mock(return_value=fused_result),
+    )
+    monkeypatch.setattr(patch_fused_topk_bias_router, '_load_adapter_topk_384_k6',
+                        lambda: None if fallback == 'missing' else provider)
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0' if fallback == 'disabled' else '1')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0' if fallback == 'master_off' else '1')
+    assert patch_fused_topk_bias_router.apply_to_module(module)
+    assert not patch_fused_topk_bias_router.apply_to_module(module)
+    inputs = dict(hidden_states=torch.empty((2, 5120)), gating_output=torch.empty((2, 384)),
+                  scoring_func='sqrtsoftplus', e_score_correction_bias=torch.empty(384),
+                  topk=6, renormalize=True, indices_type=torch.int64,
+                  input_tokens=None, hash_indices_table=object() if fallback == 'hash' else None,
+                  routed_scaling_factor=1.5, bias_vl=None, image_sentinel_lo=0)
+    actual = module.fused_topk_bias(**inputs)
+    if fallback:
+        assert actual is native_result
+        original.assert_called_once_with(**inputs)
+        provider.fused_topk_bias_384_k6.assert_not_called()
+    else:
+        assert actual is fused_result
+        original.assert_not_called()
+        kwargs = provider.fused_topk_bias_384_k6.call_args.kwargs
+        assert torch.equal(kwargs['is_padding'], padding[:2])
+        assert kwargs['indices_dtype'] is torch.int64
+        assert kwargs['routed_scaling_factor'] == 1.5
