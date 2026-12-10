@@ -280,9 +280,15 @@ def _try_split_n(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     if caching_allocator_headroom_bytes(x.device) < needed_bytes:
         return None
     half = n // 2
-    y0 = torch.mm(x, weight[:half].T, out_dtype=torch.float32)
-    y1 = torch.mm(x, weight[half:].T, out_dtype=torch.float32)
-    return torch.cat((y0, y1), dim=1)
+    y0 = y1 = None
+    try:
+        y0 = torch.mm(x, weight[:half].T, out_dtype=torch.float32)
+        y1 = torch.mm(x, weight[half:].T, out_dtype=torch.float32)
+        return torch.cat((y0, y1), dim=1)
+    except torch.OutOfMemoryError:
+        # Release the partial outputs before the caller retries one full GEMM.
+        del y0, y1
+        return None
 
 
 def compressor_kv_score_mm(

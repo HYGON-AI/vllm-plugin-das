@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import linecache
 import textwrap
+import weakref
 from types import SimpleNamespace as NS
 
 import pytest
@@ -96,6 +97,43 @@ def test_split_n_parity_against_fp32_reference(monkeypatch):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
     assert entered == [x.device]
     assert checks == [x.device]
+
+
+@pytest.mark.parametrize("failure", ["second_mm", "cat"])
+def test_split_n_releases_partial_outputs_on_oom(monkeypatch, failure):
+    orig_mm = torch.mm
+    _patch_cpu_cuda_tensor(monkeypatch, orig_mm)
+    _stub_cuda_device_and_capture(monkeypatch)
+    monkeypatch.setattr(
+        compressor_gemm, "caching_allocator_headroom_bytes", lambda _dev: 256 * 1024 * 1024
+    )
+    cpu_mm = torch.mm
+    partials = []
+
+    def failing_split_mm(a, b, *, out_dtype=None):
+        if b.shape[1] == 1024:
+            assert len(partials) == (1 if failure == "second_mm" else 2)
+            assert all(ref() is None for ref in partials)
+        elif failure == "second_mm" and partials:
+            raise torch.OutOfMemoryError("injected second GEMM OOM")
+        out = cpu_mm(a, b, out_dtype=out_dtype)
+        if b.shape[1] == 512:
+            partials.append(weakref.ref(out))
+        return out
+
+    def failing_cat(tensors, *, dim):
+        assert len(tensors) == 2 and dim == 1
+        raise torch.OutOfMemoryError("injected concatenation OOM")
+
+    monkeypatch.setattr(torch, "mm", failing_split_mm)
+    monkeypatch.setattr(torch, "cat", failing_cat)
+    x = torch.randn((832, 16), dtype=torch.bfloat16)
+    weight = torch.randn((1024, 16), dtype=torch.bfloat16)
+
+    actual = compressor_gemm.compressor_kv_score_mm(x, weight)
+
+    assert compressor_gemm.get_last_backend() == "torch"
+    assert torch.equal(actual, orig_mm(x.float(), weight.T.float()))
 
 
 @pytest.mark.parametrize(
