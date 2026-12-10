@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+"""Discover Mooncake PD stability & QSA layout provider without framework imports."""
+
+from __future__ import annotations
+
+from hcu_adapter.extensions import ExtensionSpec
+
+
+def activate(context) -> None:
+    from packaging.version import Version
+    from vllm.platforms import current_platform
+
+    from .environment import _MASTER_SWITCH, _flag
+
+    if Version(context.vllm_version).release[:2] != (0, 33):
+        raise RuntimeError("HCU Mooncake PD extension requires vLLM 0.33")
+    if not current_platform.is_rocm() or current_platform.device_name != "hcu":
+        raise RuntimeError("HCU Mooncake PD extension requires the HCU platform")
+
+    if not _flag(_MASTER_SWITCH, default=True):
+        return
+
+    from . import mooncake_first_token, mooncake_pd
+
+    mooncake_pd.apply()
+    mooncake_first_token.apply()
+
+
+def extension_spec() -> ExtensionSpec:
+    return ExtensionSpec(
+        name="das-hcu-mooncake-pd",
+        api_version=1,
+        priority=58,
+        capabilities=frozenset(
+            {"mooncake-pd-stability", "mooncake-qsa-layout", "mooncake-first-token"}
+        ),
+        activate=activate,
+    )
