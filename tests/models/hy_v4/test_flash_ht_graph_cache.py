@@ -135,5 +135,24 @@ class HTGraphCache(unittest.TestCase):
         self.assertIsNone(instance.load('graph-a', [], 0, KEY[0]))
 
 
+@unittest.skipUnless(importlib.util.find_spec('torch'), 'Torch CPU environment required')
+class RealFingerprint(unittest.TestCase):
+    def test_real_fx_graph_constants_shapes_strides_and_outputs(self):
+        import torch
+
+        self.assertFalse(torch.cuda.is_initialized())
+        tensor = torch.zeros(4, 8)
+        graphs = [torch.fx.symbolic_trace(function) for function in (
+            lambda x: x + 1, lambda x: x + 2, lambda x: x * 1,
+            lambda x: (x + 1, x))]
+        fingerprints = [CACHE._fingerprint(graph, [tensor]) for graph in graphs]
+        self.assertTrue(all(isinstance(value, str) and value for value in fingerprints))
+        self.assertEqual(len(set(fingerprints)), len(graphs))
+        self.assertEqual(fingerprints[0], CACHE._fingerprint(graphs[0], [tensor.clone()]))
+        self.assertNotEqual(fingerprints[0], CACHE._fingerprint(graphs[0], [torch.zeros(8, 8)]))
+        self.assertNotEqual(fingerprints[0], CACHE._fingerprint(graphs[0], [torch.zeros(8, 4).t()]))
+        self.assertFalse(torch.cuda.is_initialized())
+
+
 if __name__ == '__main__':
     unittest.main()
