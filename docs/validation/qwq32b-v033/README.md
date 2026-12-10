@@ -22,3 +22,24 @@ nmz10 logs contain post-evaluation AsyncLLM output-handler errors and nanobind l
 Use nmz10/command.sh or811/command.sh. Official Core docs/features/reasoning_outputs.md lists --reasoning-parser deepseek_r1 for QwQ. Without it thinking may be scored as Python. Earlier37.20% and offline96.34% parser rescore are not these fresh results.
 Evaluation: evalscope eval --model default_model --api-url http://127.0.0.1:8202/v1 --api-key EMPTY --eval-type openai_api --datasets humaneval --generation-config '{"temperature":0,"top_p":1,"max_tokens":30000,"timeout":6000}' --eval-batch-size 8 --timeout 6000 --limit 164 --seed 42 --work-dir ./qwq-accuracy
 CPU layout/bias/reload and ABI tests4 passed. Provider-free QwQ tests are wired into source CI; native leaves are doubled in CPU ABI tests and do not qualify device math.
+
+## Fork activation regression
+
+PR #644's follow-up fixes child-process activation after the parent has already
+published the QwQ registry entry and compile-factor getter. The child reuses the
+inherited publication only when the registry object, entry object, and getter
+still match their recorded owners. Foreign replacements or removals remain
+fatal; activation failures remain latched rather than triggering repair.
+
+`tests/vllm033/test_qwq_activation_cpu.py` exercises the production activation
+module with the real Adapter lifecycle, OS fork, and doubled Core registry/env
+objects. It covers repeated activation, master-switch on/off, first publication
+in a child, inherited failures, and foreign ownership before or after publication.
+Run it in a Python environment with the Plugin and Adapter importable:
+
+```bash
+python -m pytest -q tests/vllm033/test_qwq_activation_cpu.py
+```
+
+These are CPU lifecycle checks, not a new model/device accuracy run. The prepared
+source hashes above remain a historical snapshot from before this follow-up.

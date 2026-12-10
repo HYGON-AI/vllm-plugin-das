@@ -24,8 +24,10 @@ def check_health():
     _lifecycle.require_runtime_healthy()
     if _publication is not None:
         from vllm import envs
+        from vllm.model_executor.models.registry import ModelRegistry
         registry, entry = _publication
-        if (registry.models.get("Qwen2ForCausalLM") is not entry
+        if (registry is not ModelRegistry
+                or registry.models.get("Qwen2ForCausalLM") is not entry
                 or envs.environment_variables.get(FACTOR) is not identity):
             raise ExtensionCommitError("QwQ dense publication changed owner")
 
@@ -34,6 +36,9 @@ def install():
         global _publication
         from vllm.model_executor.models.registry import ModelRegistry
         from vllm import envs
+        if _publication is not None:
+            check_health()
+            return
         entry = ModelRegistry.models["Qwen2ForCausalLM"]
         if (entry.module_name, entry.class_name) != (
                 "vllm.model_executor.models.qwen2", "Qwen2ForCausalLM"):
