@@ -254,6 +254,22 @@ def test_static_eplb_ep_weight_filter(chain, monkeypatch, recording, filter_weig
         }
 
 
+@pytest.mark.parametrize('load_format', ['sharded_state', 'runai_streamer_sharded', 'safetensors'])
+@pytest.mark.parametrize('recording', [True, False], ids=['calibrate', 'deploy'])
+def test_static_eplb_pre_sharded_loader_admission(chain, monkeypatch, load_format, recording):
+    cfg = static_config(chain.cfg, recording=recording)
+    cfg.load_config = NS(load_format=load_format)
+    cfg.additional_config['hcu_static_eplb']['num_redundant_experts'] = 0
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    if not recording and load_format != 'safetensors':
+        with pytest.raises(runtime.StaticEplbError, match=f'--load-format {load_format}'):
+            runtime.moe_eplb_kwargs(cfg, 'model.layers.0.ffn.experts')
+    else:
+        assert runtime.validate_config(cfg)
+
+
 @pytest.mark.parametrize('recording,replay,skip_padding,allowed', [
     (True, True, None, True),
     (True, True, '1', True),

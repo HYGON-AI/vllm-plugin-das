@@ -62,6 +62,11 @@ can distribute the weights, so the filter can discard weights needed by the
 new layout, including W4A8 packed weights. Deployment rejects this combination
 at startup.
 
+Deploy the map from a checkpoint that loads logical expert weights, such as
+`safetensors`. The `sharded_state` and `runai_streamer_sharded` loaders copy
+pre-sharded tensors directly into physical slots. Deployment rejects these
+formats even with zero redundant experts because the map can still permute slots.
+
 Calibration uses identity placement with zero deployed redundancy. The
 configured redundant count determines the proposed map. Replace
 `expert_map_path` with `expert_map_record_path` and configure a start marker,

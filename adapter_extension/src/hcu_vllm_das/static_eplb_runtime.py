@@ -168,6 +168,10 @@ def validate_config(cfg) -> bool:
     # can distribute checkpoint weights to the mapped physical slots.
     if not options.recording and getattr(p, 'enable_ep_weight_filter', False):
         errors.append('static EPLB deployment cannot use --enable-ep-weight-filter')
+    load_format = getattr(getattr(cfg, 'load_config', None), 'load_format', None)
+    if not options.recording and load_format in ('sharded_state', 'runai_streamer_sharded'):
+        errors.append(f'static EPLB deployment cannot use --load-format {load_format}: '
+                      'pre-sharded weights bypass logical-to-physical expert placement')
     if p.all2all_backend != 'deepep_high_throughput':
         errors.append('static EPLB is validated only with deepep_high_throughput')
     # MegaMoE consumes Core's physical expert IDs. Keep each enabled model
