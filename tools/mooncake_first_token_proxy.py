@@ -430,9 +430,16 @@ class FirstTokenStreamingResponse(StreamingResponse):
 
 
 class DecodeStreamingResponse(StreamingResponse):
-    def __init__(self, upstream, headers):
+    def __init__(self, upstream, headers, first, remaining):
         self.upstream = upstream
-        super().__init__(upstream.aiter_bytes(), status_code=upstream.status_code, headers=headers)
+
+        async def chunks():
+            if first is not None:
+                yield first
+                async for chunk in remaining:
+                    yield chunk
+
+        super().__init__(chunks(), status_code=upstream.status_code, headers=headers)
 
     async def __call__(self, scope, receive, send):
         try:
@@ -481,16 +488,49 @@ async def get_decode_response(
         return JSONResponse({"error": {"message": "Could not connect to the decode service",
                                        "type": "server_error", "code": 502,
                                        "request_id": request_id}}, status_code=502)
-    if response.is_error and response.headers.get(KV_CLEANUP_HEADER) != transfer_id:
-        release_after_prefill()
-    response_headers = upstream_response_headers(response)
-    if req_data.get("stream") and response.is_success:
-        return DecodeStreamingResponse(response, response_headers)
-
+    streaming_response = None
     try:
+        if response.is_error and response.headers.get(KV_CLEANUP_HEADER) != transfer_id:
+            release_after_prefill()
+        response_headers = upstream_response_headers(response)
+        if req_data.get("stream") and response.is_success:
+            # D can send HTTP 200 while it is still waiting for P's KV.
+            chunks = response.aiter_bytes()
+            first = await anext(chunks, None)
+            streaming_response = DecodeStreamingResponse(response, response_headers, first, chunks)
+            return streaming_response
         return Response(await response.aread(), status_code=response.status_code, headers=response_headers)
     finally:
-        await response.aclose()
+        if streaming_response is None:
+            await response.aclose()
+
+
+async def wait_for_legacy_response(prefill_task, decode_request, request_id):
+    decode_task = asyncio.create_task(decode_request)
+    forwarded = False
+    try:
+        await asyncio.wait((prefill_task, decode_task), return_when=asyncio.FIRST_COMPLETED)
+        if prefill_task.done() and not prefill_task.cancelled():
+            error = prefill_task.exception()
+            if isinstance(error, httpx.HTTPStatusError):
+                upstream = error.response
+                return Response(upstream.content, status_code=upstream.status_code,
+                                headers=upstream_response_headers(upstream))
+            if isinstance(error, BEFORE_DELIVERY_ERRORS):
+                return JSONResponse({"error": {"message": "Could not connect to the prefill service",
+                                               "type": "server_error", "code": 502,
+                                               "request_id": request_id}}, status_code=502)
+            # Read/write failures may happen after P admitted the request.
+            # D can still complete if the producer already supplied its KV.
+        response = await decode_task
+        forwarded = True
+        return response
+    finally:
+        if not forwarded:
+            decode_task.cancel()
+            result, = await asyncio.gather(decode_task, return_exceptions=True)
+            if isinstance(result, DecodeStreamingResponse):
+                await result.upstream.aclose()
 
 
 async def _handle_completions(api: str, request: Request):
@@ -536,10 +576,11 @@ async def _handle_completions(api: str, request: Request):
             name=f"Mooncake prefill request {request_id}",
         )
 
-        return await get_decode_response(
+        decode_request = get_decode_response(
             prefill, dp_rank, decode, api, req_data, request_id,
             prefill_task, request.app.state.kv_release_tasks,
         )
+        return await wait_for_legacy_response(prefill_task, decode_request, request_id)
 
     except Exception as e:
         import sys

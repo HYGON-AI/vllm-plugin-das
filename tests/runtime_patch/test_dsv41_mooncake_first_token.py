@@ -406,6 +406,100 @@ def test_legacy_decode_transport_failure(failure, release_failure, expected_rele
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
+@pytest.mark.parametrize("decode_wait", ["headers", "nonstream_body", "stream_body"])
+def test_legacy_router_returns_prefill_rejection_without_waiting_for_decode(decode_wait):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    error = {"error": {"message": "Prefill is paused", "code": 503}}
+    decode_waiting = asyncio.Event()
+    decode_cancelled = asyncio.Event()
+    decode_closed = asyncio.Event()
+
+    async def wait_for_kv():
+        decode_waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            decode_cancelled.set()
+
+    class WaitingBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await wait_for_kv()
+            yield b"unreachable"
+
+        async def aclose(self):
+            decode_closed.set()
+
+    async def send_p(_):
+        await decode_waiting.wait()
+        return httpx.Response(503, json=error, headers={"Retry-After": "2"})
+
+    async def send_d(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        assert protocol.FIRST_TOKEN_KEY not in params
+        if decode_wait == "headers":
+            await wait_for_kv()
+        return httpx.Response(200, stream=WaitingBody())
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            request = {**REQUEST, "stream": decode_wait == "stream_body", "stream_options": None}
+            endpoint = "/v1/chat/completions" if request["stream"] else ENDPOINT
+            response = await router.post(endpoint, json=request)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "2"
+            assert response.json() == error
+            assert decode_cancelled.is_set()
+            assert decode_closed.is_set() == (decode_wait != "headers")
+            assert not app.state.prefill_tasks and not app.state.kv_release_tasks
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
+def test_legacy_stream_can_finish_before_prefill_http_response():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    finish_prefill = asyncio.Event()
+    decode_closed = asyncio.Event()
+
+    async def send_p(_):
+        await finish_prefill.wait()
+        return httpx.Response(200, json={})
+
+    class DecodeBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"text":"A"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            decode_closed.set()
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, stream=DecodeBody()))) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            try:
+                response = await router.post("/v1/chat/completions", json=REQUEST)
+                assert response.status_code == 200
+                first, done = response.text.strip().split("\n\n")
+                assert frame(first)["choices"][0]["text"] == "A"
+                assert done == "data: [DONE]" and decode_closed.is_set()
+                task, = app.state.prefill_tasks
+                assert not task.done()
+            finally:
+                finish_prefill.set()
+                await asyncio.gather(*app.state.prefill_tasks)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
+
+
 @pytest.mark.parametrize("endpoint, notify_fails, handler_raises", [
     (ENDPOINT, False, False),
     ("/v1/chat/completions", False, False),
@@ -1475,6 +1569,43 @@ def test_seeded_release_retries_transient_failures_until_matching_receipt(steps,
                 with pytest.raises(httpx.HTTPStatusError):
                     await proxy._release(prefill, 0, decode, "retry", transfer_id)
             assert calls == steps
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("fragmented", [False, True])
+@pytest.mark.parametrize("multiline", [False, True])
+def test_first_token_router_preserves_unicode_inside_decode_sse(newline, fragmented, multiline):
+    text = "甲\u0085乙\u2028丙\u2029丁"
+    first_line = json.dumps({"choices": [{"text": text}], protocol.FIRST_TOKEN_KEY: HANDOFF},
+                            ensure_ascii=False)
+    # Comments, an optional space after the data field, and consecutive data
+    # lines are valid SSE. Join JSON at a location where whitespace is legal.
+    lines = ("\ufeff: keepalive", "data:{", "data: " + first_line[1:]) if multiline else ("data: " + first_line,)
+    payload = newline.join((*lines, "", "data: [DONE]", "", "")).encode("utf-8")
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if fragmented:
+                for byte in payload:
+                    yield bytes((byte,))
+            else:
+                yield payload
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(lambda _: prefill_reply())) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, stream=Body()))) as d,
+        ):
+            prefill, decode = install_router_clients(p, d)
+            tasks = set()
+            chunks = [chunk async for chunk in proxy.stream_first_token(
+                prefill, 0, decode, ENDPOINT, REQUEST, "unicode", cleanup_tasks=tasks)]
+            assert frame(chunks[1])["choices"][0]["text"] == text
+            assert chunks[2:] == ["data: [DONE]\n\n"]
+            assert not tasks
 
     asyncio.run(run())
 

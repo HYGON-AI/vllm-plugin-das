@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 
 import httpx
 
@@ -24,6 +25,7 @@ BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTi
 RETRYABLE_RELEASE_ERRORS = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
 RETRYABLE_RELEASE_STATUS = {408, 429, 500, 502, 503, 504}
 RELEASE_ATTEMPTS = 3
+SSE_LINE_BREAK = re.compile(br"[\r\n]")
 
 
 def eligible(endpoint, data):
@@ -212,6 +214,35 @@ def _sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
+async def _sse_payloads(response):
+    """Decode SSE data fields using only CR, LF and CRLF as line endings."""
+    line = bytearray()
+    data = []
+    previous_cr = False
+    first_line = True
+    async for chunk in response.aiter_bytes():
+        start = 0
+        for match in SSE_LINE_BREAK.finditer(chunk):
+            line.extend(chunk[start:match.start()])
+            start = match.end()
+            if match[0] == b"\n" and previous_cr and not line:
+                previous_cr = False
+                continue
+            previous_cr = match[0] == b"\r"
+            text = line.decode("utf-8-sig" if first_line else "utf-8", errors="replace")
+            first_line = False
+            line.clear()
+            if not text:
+                if data:
+                    yield "\n".join(data)
+                    data.clear()
+                continue
+            field, _, value = text.partition(":")
+            if field == "data":
+                data.append(value.removeprefix(" "))
+        line.extend(chunk[start:])
+
+
 def _end_completion(response_identity, usage):
     if usage is not None:
         yield _sse(dict(response_identity, object="text_completion", choices=[], usage=usage))
@@ -306,11 +337,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                 response.is_error and response.headers.get(KV_CLEANUP_HEADER) == transfer_id
             )
             response.raise_for_status()
-            # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
-            async for line in response.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                payload = line[6:]
+            async for payload in _sse_payloads(response):
                 if payload == "[DONE]":
                     if not decoder_acknowledged:
                         raise ValueError("Decoder ended without acknowledging first-token handoff")
