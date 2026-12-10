@@ -481,6 +481,37 @@ def apply_to_module(module: ModuleType) -> bool:
 
     setattr(init, _WRAPPER, True)
     proc.__init__ = init
+
+    orig_busy_loop = getattr(proc, "run_busy_loop", None)
+    if callable(orig_busy_loop) and not getattr(orig_busy_loop, _WRAPPER, False):
+
+        @functools.wraps(orig_busy_loop)
+        def run_busy_loop_with_delayer(self, *args, **kwargs):
+            # In spawn EngineCore_DP* children, hcu_adapter can activate inside
+            # DPEngineCoreProc.__init__ after __init__ has already begun; ensure
+            # install() runs once before entering the busy loop.
+            if not hasattr(self, _ATTR) and prefill_delayer_enabled():
+                vllm_config = getattr(self, "vllm_config", None)
+                role = getattr(
+                    getattr(vllm_config, "kv_transfer_config", None), "kv_role", None
+                )
+                if role == "kv_producer" and not supported_config(vllm_config):
+                    raise ValueError(
+                        "HCU prefill delayer requires P-only TP/PP/PCP/DCP=1, DP>1, EP, "
+                        "all2all backend allgather_reducescatter or deepep_high_throughput, "
+                        "V2 runner, no DBO/EPLB, prefill interval=1"
+                    )
+                if vllm_config is not None and supported_config(vllm_config):
+                    install(
+                        self,
+                        prefill_delayer_max_wait_ms(),
+                        prefill_delayer_trace_dir(),
+                    )
+            return orig_busy_loop(self, *args, **kwargs)
+
+        setattr(run_busy_loop_with_delayer, _WRAPPER, True)
+        proc.run_busy_loop = run_busy_loop_with_delayer
+
     setattr(module, _MARKER, True)
     return True
 

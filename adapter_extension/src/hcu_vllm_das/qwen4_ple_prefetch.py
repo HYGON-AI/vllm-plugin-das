@@ -125,7 +125,17 @@ def _start_prefetch_impl(
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
 ) -> None:
+    from vllm.forward_context import get_forward_context, is_forward_context_available
     from vllm.models.qwen4_exp.amd.ple_layer import ple_ngram_ids
+
+    # When a rank runs with skip_compiled=True (e.g. prefill_ep_idle's _EagerModel)
+    # while peer DP ranks run compiled graphs where the void prefetch op is absent,
+    # launching the cross-layer DP all_gather ahead of Layer 0 reverses collective
+    # order across communicators and deadlocks. Fall back to sync_lookup at finalize.
+    if is_forward_context_available() and getattr(
+        get_forward_context(), "skip_compiled", False
+    ):
+        return
 
     embedding = ngram.ngram_embedding
     if not getattr(embedding, "supports_prefetch", False):
