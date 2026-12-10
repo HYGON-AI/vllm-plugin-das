@@ -126,6 +126,7 @@ def test_composition_changes_only_target_linear_method(monkeypatch, model_name, 
 def publication_context(monkeypatch):
     from hcu_adapter.extensions import ExtensionCommitError
     from hcu_vllm_das import distill_qwen_activation as activation
+    from hcu_vllm_das import qwen2_registry
     from hcu_vllm_das.adapter_api import adapter_module
     from vllm import envs
     from vllm.model_executor.models.registry import ModelRegistry
@@ -134,6 +135,11 @@ def publication_context(monkeypatch):
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     envs.environment_variables.pop(activation._FACTOR, None)
     monkeypatch.setattr(activation, "_publication", None)
+    monkeypatch.setattr(qwen2_registry, "_publication", None)
+    monkeypatch.setattr(qwen2_registry, "_routes", {})
+    monkeypatch.setattr(qwen2_registry, "_lifecycle", adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
+        runtime_action="qwen2-model-registry", error_type=ExtensionCommitError,
+    ))
     monkeypatch.setattr(activation, "_lifecycle", adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
         runtime_action="distill-qwen-dense", error_type=ExtensionCommitError,
     ))
@@ -147,8 +153,8 @@ def test_lazy_publication_is_idempotent_and_policy_is_cache_bound(publication_co
     context = SimpleNamespace(vllm_version="0.33.0")
     activation.activate(context)
     entry = registry.models["Qwen2ForCausalLM"]
-    assert entry.module_name == "hcu_vllm_das.distill_qwen_dense"
-    assert entry.class_name == "HcuDistillQwenForCausalLM"
+    assert entry.module_name == "hcu_vllm_das.qwen2_dispatch"
+    assert entry.class_name == "HcuQwen2ForCausalLM"
     assert envs.environment_variables[activation._FACTOR]() == activation.identity()
     activation.activate(context)
     assert registry.models["Qwen2ForCausalLM"] is entry

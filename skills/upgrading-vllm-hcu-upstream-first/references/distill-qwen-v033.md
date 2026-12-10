@@ -27,6 +27,20 @@ Foreign registry owners are refused. Publication uses the Adapter's process-loca
 lifecycle, checks its registry owner and binds policy/source identity to
 the compile cache. Change provider policy only in a fresh process.
 
+### Review follow-up: shared registry
+
+Distill-Qwen and QwQ share `qwen2_registry` and one lazy
+`qwen2_dispatch:HcuQwen2ForCausalLM` registration. Each entry point adds only its
+own exact-basename route, enabled getter and compile factor. Both discovery
+orders use that same owned registry object; unrelated, disabled or
+geometry-mismatched checkpoints instantiate the official Core model directly.
+Do not accept another extension merely because its class name resembles ours.
+Keep the two shared source files identical when carrying either model PR.
+
+CPU composition regressions cover discovered entry points, both activation orders,
+exact targets, unrelated models and disabled policy. Rerun on the combined tree.
+This is not a new full-model qualification.
+
 The legacy switch `VLLM_USE_NN` defaults on for this admitted model. Explicit
 `VLLM_USE_NN=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` disables this provider.
 These switches do not change KV dtype,
