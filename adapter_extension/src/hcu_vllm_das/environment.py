@@ -37,6 +37,13 @@ def custom_ops_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=False)
 
 
+def distill_qwen_nn_enabled() -> bool:
+    """Retain the v0.28 NN switch for the admitted Distill profile."""
+    master = _flag(_MASTER_SWITCH, default=True)
+    nn_enabled = _flag("VLLM_USE_NN", default=True)
+    return master and nn_enabled
+
+
 def rms_norm_enabled() -> bool:
     """Return whether the migrated LightOp RMSNorm paths are enabled."""
 

@@ -24,6 +24,11 @@ of native execution. Retain failed component evidence alongside model results.
 
 ## Choose an owner before carrying a patch
 
+For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
+Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
+port NN physical layout only, retaining official compiled SwiGLU. The old
+HIP SwiGLU override was inactive under the original command's custom-op policy.
+
 - Core owns models, algorithms, scheduling, cache allocation and official
   execution interfaces. Reuse its supported implementation and registries.
 - Adapter owns genuine HCU identity, platform admission and common process

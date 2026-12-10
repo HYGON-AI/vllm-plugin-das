@@ -130,6 +130,17 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertNotIn(suite, test_files(tier))
 
+    def test_distill_qwen_numerics_and_replay_run_on_both_devices(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        suite = 'tests/vllm033/test_distill_qwen_dense_hcu.py'
+        for tier in ('device', 'device-gfx938'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        self.assertIn('tests/vllm033/test_distill_qwen_dense.py', test_files('portable'))
+        self.assertNotIn(suite, test_files('portable'))
+        self.assertNotIn(suite, test_files('source'))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import validate_result, test_files

@@ -1,0 +1,124 @@
+# DeepSeek-R1-Distill-Qwen-32B dense optimization port
+
+For the unquantized BF16 Qwen2 checkpoint (5120 hidden, 27648 intermediate,
+64 layers, 40 query heads / 8 KV heads), retain official model, checkpoint,
+TP loader, scheduler, cache and RMSNorm ownership. This is not DeepSeek-R1
+MoE/MLA and does not qualify quantized checkpoints, LoRA or batch-invariant mode.
+
+Legacy NN layout originated in Plugin commit `3e119f0`. Instead of copying
+legacy `linear.py` / `parameter.py`, the model-scoped provider preserves each
+official logical `[N,K]` Parameter and its loader/dimension metadata, then
+packs a contiguous `[K,N]` physical backing after loading. The private method
+uses `matmul` / `addmm` against that backing. Re-loading copies into the same
+logical Parameter. No checkpoint axis, global Linear class or Core file changes.
+
+Legacy LightOp SwiGLU (`cf25784`, `09d56cd`, `d30e90c`, `de83182`) only overrides
+HIP dispatch. Both actual reference and target commands disable this custom op
+and use official compiled native SwiGLU. Do not force-enable a vendor activation
+through `forward_native`: that changes the reference execution policy. An initial
+forced-SwiGLU diagnostic was stopped and its partial evidence retained separately;
+it does not qualify the final NN-only provider. Keep official compiled RMSNorm:
+`e2ca308` / `93df347` retain official IR and residual rounding ownership.
+
+`distill_qwen_activation` publishes a lazy Qwen2 model composition. The exact
+Distill-Qwen-32B model basename and geometry must match; other Qwen2 models
+delegate to the official constructor without installing dense providers.
+Foreign registry owners are refused. Publication uses the Adapter's process-local
+lifecycle, checks its registry owner and binds policy/source identity to
+the compile cache. Change provider policy only in a fresh process.
+
+The legacy switch `VLLM_USE_NN` defaults on for this admitted model. Explicit
+`VLLM_USE_NN=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` disables this provider.
+These switches do not change KV dtype,
+attention backend or RMSNorm policy. Record opt-outs as separate control arms,
+not acceptance for the enabled port.
+
+Keep the original serving recipe: HND, TP1, FLASH_ATTN, fp8_e4m3 KV, bfloat16,
+prefix caching, context 131072, batched tokens 16384 and max sequences 64,
+with the default FULL_AND_PIECEWISE Graph. `deepseek_r1` reasoning parsing is
+used by the accuracy entry point; never score hidden thought as final code.
+
+Regression entry points:
+
+- `tests/vllm033/test_distill_qwen_dense.py`: real Core parameter/load/reload
+  axes, bias and batch shapes, official activation/norm object ownership, switches, lazy
+  publication, cache identity, late/foreign-owner refusal and failure latching.
+- `tests/vllm033/test_package_boundary.py`: declared and built-wheel entry point.
+- `tests/vllm033/test_distill_qwen_dense_hcu.py`: ten matrix/bias cases against
+  independent FP32 references with changed-input Graph. Includes the LM-head
+  matrix size as an extra numerical shape; the model does not repack its LM head.
+  Actual QKV, attention-output, gate/up and down projections are all covered.
+  Device-tier selection includes gfx938; portable excludes this suite.
+- Model-project `tool/probe_distill_dense.py`: real projection/LM-head shapes,
+  native numerical comparison, changed-input capture/replay, warmed timings.
+- Original `test.sh` / `acc.sh`: target-hardware serving and complete 164-task
+  HumanEval with fixed dataset, sampling, parser and isolated scorer.
+
+## Qualified cohort: 2026-12-09, nmz30 / BW1100 / gfx938
+
+The model project is `vllm033-DeepSeek-R1-Distill-Qwen-32B`; paths below are
+relative to that project, not this Plugin checkout. Reference 28 and final 33
+ran serially on physical GPU 4, using the existing `test.sh` command unchanged.
+The final service used port 8203 and `deepseek_r1` reasoning parsing:
+
+```bash
+export HIP_VISIBLE_DEVICES=4 CUDA_VISIBLE_DEVICES=4 VLLM_KV_CACHE_LAYOUT=HND
+vllm serve /llm-models/deepseek-r1/DeepSeek-R1-Distill-Qwen-32B \
+  --trust-remote-code --tensor-parallel-size 1 \
+  --attention-backend FLASH_ATTN --kv-cache-dtype fp8_e4m3 --dtype bfloat16 \
+  --enable-prefix-caching --max-model-len 131072 \
+  --max-num-batched-tokens 16384 --max-num-seqs 64 \
+  --host 127.0.0.1 --port 8203 --served-model-name default_model \
+  --reasoning-parser deepseek_r1
+```
+
+Use the project `test.sh` inside its matching runtime to construct the three-repo
+source overlay; the equivalent CLI alone does not select these source checkouts.
+This cohort used Core `3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d`, Adapter
+`b9c0a9f863df6cced8cc2977f198b61b7d90f087`, Plugin base
+`0223ab6f62b0d1a02edc6d71d42201713677bd10` plus the archived NN-only patch.
+Actual reference Plugin was `f789800ede5cd7ae095295423f199704dc922a11`, not
+the newest 28 maintenance head. Python overlays used the target container's
+existing native libraries (Torch 2.13 / DTK 2610); this is not qualification of
+a newly rebuilt complete wheel installation.
+
+Final gates:
+
+- CPU/package/loader/RMS/cache/CI/tool checks: 107 passed, 350 subtests passed.
+- Real HCU numerical and changed-input Graph checks: 10 passed; warmed probe:
+  15 cases passed. The earlier 16-case log included rejected SwiGLU diagnostics
+  and must not be counted as final evidence.
+- Original service: ready, with FULL_AND_PIECEWISE Graph. Archived actual graph
+  confirms NN matmul/addmm, official native SwiGLU and official RMS IR.
+- Complete HumanEval: reference **143/164**, final **143/164**,
+  single-sample pass@1 **87.1951219512%**, aggregate delta **0**.
+  Both contain 164 unique tasks and zero request errors, with identical problem,
+  test, input-message and per-task input-token fingerprints. EvalScope 1.15.1;
+  batch8, seed42, temperature0, top_p1, max_tokens30000, timeout6000. The project
+  `tool/evaluate_isolated.py` preserves original generation/extraction/scoring
+  while running official scorer bytes in restricted, credential-free Docker
+  sandboxes. Do not replace this with host execution of generated code.
+- Per-task equality is not claimed: nine regressions and nine improvements.
+  All nine regressions reached the unchanged 30000-token limit. Final 33 has
+  20 truncated failures and one non-truncated failure (HumanEval/163, Test 3);
+  all count in the score. Reference has 19 truncated and two other failures.
+- Repeated 1024-token prefix: identical output, cache-hit delta 960. All 64
+  concurrent short requests succeeded. One request used 131071 input tokens
+  plus one output token, total 131072. This is not 64 full-length requests or
+  a long-context quality/performance benchmark; actual KV capacity is 546240.
+- Coordinator exited 0 after owned-process TERM cleanup; launcher/API/engine,
+  evaluator and scorer exited, no scoring workers remained, GPU 4 returned to
+  3 MiB. After deliberate TERM, Core logs an output-handler EngineDeadError and
+  Triton nanobind reports shutdown reference leaks; preserve these warnings
+  rather than claiming a warning-free exit or patching unrelated Core logging.
+
+Full comparisons, task-level reasons, component logs, contract responses and
+lifecycle evidence are in `run/single-gpu-20261209_182455/`. Raw generations and
+reviews are in `run/reference028-humaneval/20261209_175750/` and
+`run/candidate33-nn-only-humaneval/20261209_205345/`. Service log:
+`run/20261209_204839-100726/vllm_server.log`. Source/native provenance, frozen
+provider hashes, actual compile graph and final patch are in
+`run/migration-audit/`. Failed and partial experiments remain separate.
+The project `tool/MIGRATION_STATUS.md` records reproduction and publication
+status. These results bind this source/runtime cohort; they are not universal
+support for other model families, hardware, provider policies or native builds.
