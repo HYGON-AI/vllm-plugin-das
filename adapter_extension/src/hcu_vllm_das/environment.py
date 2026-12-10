@@ -39,6 +39,7 @@ _GDN_CHECKPOINT_BACKEND_ENVS = (
     "VLLM_HCU_GDN_PREFILL_BACKEND",
     "VLLM_HCU_GDN_BACKEND",
 )
+_MOONCAKE_PCP_REQUEST_SENDER_SWITCH = "VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER"
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -290,7 +291,13 @@ def register_compile_factors(vllm_envs: object) -> None:
     registry.update(factors)
 
 
+def mooncake_pcp_request_sender_enabled() -> bool:
+    """Route each Mooncake transfer ID to one PCP replica when opted in."""
+    return _flag(_MOONCAKE_PCP_REQUEST_SENDER_SWITCH, default=False)
+
+
 __all__ = ["custom_ops_enabled", "optional_custom_ops_allowed", "dsv41_profile_worker_enabled",
+           "mooncake_pcp_request_sender_enabled",
            "rms_norm_enabled", "gemma_rms_norm_enabled", "rms_norm_gated_enabled",
            "causal_conv1d_enabled", "gdn_master_enabled",
            "gdn_prefill_backend", "gdn_prefill_compile_identity",
