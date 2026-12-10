@@ -908,3 +908,34 @@ takeover decision, and base final-wheel gates were recorded in the
 The explicit AITER W8A8 route, public vendor-kernel evidence, Graph replay,
 model smoke, and isolated HumanEval64 result are recorded in the
 [`vLLM 0.32 AITER INT8 MoE validation`](../docs/validation/vllm032-aiter-int8-moe.md).
+
+## Qwen3.5 GDN & RMSNormGated switches
+
+- `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
+- `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
+- `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5 BF16 gated RMSNorm shapes through LightOp. LightOp is loaded and ABI-checked on first eligible use; this switch alone does not require LightOp during extension activation.
+
+Plain and gated RMSNorm ABIs are admitted independently: enabling ordinary
+RMSNorm does not require an unused gated export, and a previously cached plain
+provider cannot bypass the gated ABI check on first use.
+
+Gated RMSNorm normalizes the last dimension of Core's
+`[tokens, local_value_heads, head_dim]` inputs. Leading dimensions are flattened
+for the audited two-dimensional native ABI, strided inputs/gates are made
+contiguous, and the original output shape is restored. The verified row limit
+applies to the product of leading dimensions. Explicit Core
+`custom_ops=[..., "-rms_norm_gated"]` takes precedence over the Plugin default.
+The custom op returns contiguous output in both vendor and fallback paths;
+its fake implementation advertises the same strides for compiled consumers.
+The model compile factor also invalidates graphs using the old fake layout.
+
+HCU decode also registers Core's Qwen attention OOT implementation. Its model
+frontend prevents the independent fused MTP kernel from bypassing the selected
+HCU decode leaves. Explicit HCU Triton selection or master OFF retains Core's
+original fused-MTP eligibility; no process-wide Core environment is rewritten.
+`VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile factor that
+separates these model routes from caches produced before this policy revision.
+It also includes the effective Core fused-MTP policy: HCU requests keep fusion
+disabled even when vendors are unavailable and both leaves fall back to Triton;
+explicit Triton or master OFF retains Core eligibility. Those policies therefore
+use separate cache identities despite identical resolved decode providers.

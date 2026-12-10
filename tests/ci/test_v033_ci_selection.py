@@ -119,6 +119,29 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_gdn_and_gated_rmsnorm_cpu_and_device_suites_are_selected(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        for name in ('gdn_prefill', 'gdn_decode', 'rms_norm_gated'):
+            cpu = f'tests/vllm033/test_{name}.py'
+            device = f'tests/vllm033/test_{name}_hcu.py'
+            with self.subTest(operator=name):
+                self.assertIn(cpu, test_files('portable'))
+                self.assertNotIn(device, test_files('portable'))
+                for tier in ('device', 'device-gfx938'):
+                    self.assertEqual(test_files(tier).count(device), 1)
+                    self.assertNotIn(cpu, test_files(tier))
+        contracts = 'tests/vllm033/test_gdn_device_contracts.py'
+        lifecycle = 'tests/vllm033/test_gdn_lifecycle_hcu.py'
+        self.assertIn(contracts, test_files('portable'))
+        model = 'tests/vllm033/test_qwen_gdn_model_routing.py'
+        self.assertIn(model, test_files('portable'))
+        self.assertNotIn(lifecycle, test_files('portable'))
+        for tier in ('device', 'device-gfx938'):
+            self.assertEqual(test_files(tier).count(lifecycle), 1)
+            self.assertNotIn(contracts, test_files(tier))
+            self.assertNotIn(model, test_files(tier))
+
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import test_files

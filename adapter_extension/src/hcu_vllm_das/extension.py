@@ -14,7 +14,10 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    register_compile_factors,
+    rms_norm_enabled,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -23,6 +26,8 @@ _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
 _provider_health = None
+_gdn_prefill_module = None
+_gdn_decode_module = None
 
 
 class DasExtensionError(RuntimeError):
@@ -88,10 +93,24 @@ def _require_rms_call_arity(function, name, arguments):
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    _validate_lightop_functions(lightop_norm, (
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ))
+
+
+def _validate_lightop_gated_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, ((
+        "layer_norm_fwd_1pass_opt",
+        (
+            object(), object(), object(), None, object(), None, object(),
+            128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+        ),
+    ),))
+
+
+def _validate_lightop_functions(lightop_norm, signatures):
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -102,8 +121,9 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
         try:
             _require_rms_call_arity(function, name, arguments)
         except (TypeError, ValueError) as error:
+            arity = "four" if len(arguments) == 4 else str(len(arguments))
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {arity}-positional-argument RMS ABI unavailable: lightop.norm.{name}"
             ) from error
 
 
@@ -116,18 +136,31 @@ def get_lightop_norm():
     return get_provider(_import_module, _validate_lightop_norm)
 
 
+def get_lightop_gated_norm():
+    """Admit the gated ABI independently, even after plain RMS was cached."""
+    from .rms_provider import get_gated_provider, check_provider_health
+
+    global _provider_health
+    _provider_health = check_provider_health
+    return get_gated_provider(_import_module, _validate_lightop_gated_norm)
+
+
 def check_health() -> None:
     if not _activated:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    for mod in (_gdn_prefill_module, _gdn_decode_module):
+        mod_health = getattr(mod, "check_health", None)
+        if mod_health is not None:
+            mod_health()
     _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
-    global _activated
+    global _activated, _gdn_prefill_module, _gdn_decode_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
@@ -135,6 +168,8 @@ def activate_extension(context: ExtensionContext) -> None:
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
+        # Gated RMSNorm is enabled by default for eligible Qwen calls. Its
+        # runtime path loads and validates LightOp only when it is actually used.
         if provider_required:
             get_lightop_norm()
         if _activated:
@@ -165,7 +200,12 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.rms_norm_gated")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
+            _gdn_prefill_module = _import_module("hcu_vllm_das.gdn_prefill")
+            _gdn_prefill_module.install()
+            _gdn_decode_module = _import_module("hcu_vllm_das.gdn_decode")
+            _gdn_decode_module.install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
                 raise

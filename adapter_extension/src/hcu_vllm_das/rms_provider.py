@@ -11,7 +11,12 @@ from .extension import DasExtensionError
 
 _ACTION = "das-lightop-rms-provider"
 _lifecycle = ProcessLocalLifecycle(runtime_action=_ACTION, error_type=DasExtensionError)
+_GATED_ACTION = "das-lightop-gated-rms-provider"
+_gated_lifecycle = ProcessLocalLifecycle(
+    runtime_action=_GATED_ACTION, error_type=DasExtensionError,
+)
 _provider = None
+_gated_provider = None
 
 
 def get_provider(importer, validate):
@@ -30,6 +35,23 @@ def get_provider(importer, validate):
     return _provider
 
 
+def get_gated_provider(importer, validate):
+    def resolve():
+        global _gated_provider
+        try:
+            candidate = importer("lightop.norm")
+        except Exception as error:
+            raise DasExtensionError(
+                f"cannot import required LightOp gated norm module: {error}"
+            ) from error
+        validate(candidate)
+        _gated_provider = candidate
+
+    _gated_lifecycle.run_once(_GATED_ACTION, resolve)
+    return _gated_provider
+
+
 def check_provider_health() -> None:
     """Report prior resolution failures without loading or repairing a provider."""
     _lifecycle.require_runtime_healthy()
+    _gated_lifecycle.require_runtime_healthy()

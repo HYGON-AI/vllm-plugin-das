@@ -30,14 +30,20 @@ def context(version: str | None = "0.33.0") -> ExtensionContext:
 def reset_activation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(extension, "_activated", False)
     monkeypatch.setattr(extension, "_provider_health", None)
+    monkeypatch.setattr(extension, "_gdn_prefill_module", None)
+    monkeypatch.setattr(extension, "_gdn_decode_module", None)
     # Existing ABI tests exercise explicit opt-in; OFF is covered separately.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
     from hcu_vllm_das import rms_provider
     ProcessLocalLifecycle = _adapter_module('runtime_lifecycle').ProcessLocalLifecycle
     monkeypatch.setattr(rms_provider, "_lifecycle", ProcessLocalLifecycle(
         runtime_action=rms_provider._ACTION, error_type=extension.DasExtensionError))
     monkeypatch.setattr(rms_provider, "_provider", None)
+    monkeypatch.setattr(rms_provider, "_gated_provider", None)
+    monkeypatch.setattr(rms_provider, "_gated_lifecycle", ProcessLocalLifecycle(
+        runtime_action=rms_provider._GATED_ACTION, error_type=extension.DasExtensionError))
 
 
 def successful_importer(calls: list[str]):
@@ -116,7 +122,14 @@ def successful_importer(calls: list[str]):
             aiter_moe=aiter_moe,
         ),
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
+        "hcu_vllm_das.rms_norm_gated": SimpleNamespace(),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
+            install=lambda: True, check_health=lambda: None,
+        ),
+        "hcu_vllm_das.gdn_prefill": SimpleNamespace(
+            install=lambda: True, check_health=lambda: None,
+        ),
+        "hcu_vllm_das.gdn_decode": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.moe.int8_oracle": Int8Oracle,
@@ -248,7 +261,10 @@ def test_activation_accepts_the_vllm_033_release_line(
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
     ]
 
 
@@ -464,15 +480,18 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:6] == [
+    assert calls[:9] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
+        "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
     ]
-    assert set(calls[6:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[9:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -706,9 +725,103 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
                      "vllm.envs", "hcu_vllm_das.rms_norm",
+                     "hcu_vllm_das.rms_norm_gated",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
+                     "hcu_vllm_das.gdn_prefill",
+                     "hcu_vllm_das.gdn_decode",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
+
+
+def test_default_gated_policy_does_not_require_lightop_at_activation(monkeypatch):
+    from hcu_vllm_das import environment
+
+    for key in (
+        "VLLM_HCU_USE_CUSTOM_OPS",
+        "VLLM_HCU_USE_CUSTOM_RMS_NORM",
+        "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert not environment.rms_norm_enabled()
+    assert environment.rms_norm_gated_enabled()
+    calls = []
+    base = successful_importer(calls)
+
+    def importer(name):
+        if name == "lightop.norm":
+            calls.append(name)
+            raise ModuleNotFoundError("No module named 'lightop'", name="lightop")
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+    extension.check_health()
+    extension.activate_extension(context())
+    assert extension._activated
+    assert "lightop.norm" not in calls
+
+    # A real request for the provider still performs the strict ABI admission.
+    with pytest.raises(extension.DasExtensionError, match="No module named 'lightop'"):
+        extension.get_lightop_norm()
+    assert calls.count("lightop.norm") == 1
+
+
+def test_plain_rms_activation_does_not_require_an_unused_gated_symbol(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", raising=False)
+    calls = []
+    monkeypatch.setattr(extension, "_import_module", successful_importer(calls))
+    extension.activate_extension(context())
+    extension.check_health()
+    assert extension._activated
+    assert calls.count("lightop.norm") == 1
+
+
+def test_cached_plain_provider_cannot_bypass_gated_abi_admission(monkeypatch):
+    calls = []
+    base = successful_importer(calls)
+    provider = base("lightop.norm")
+    provider.layer_norm_fwd_1pass_opt = lambda wrong: None
+    monkeypatch.setattr(extension, "_import_module",
+                        lambda name: provider if name == "lightop.norm" else base(name))
+    assert extension.get_lightop_norm() is provider
+    extension.activate_extension(context())
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "1")
+    for _ in range(2):
+        with pytest.raises(extension.DasExtensionError, match="layer_norm_fwd_1pass_opt"):
+            extension.get_lightop_gated_norm()
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "0")
+    with pytest.raises(extension.DasExtensionError, match="layer_norm_fwd_1pass_opt"):
+        extension.check_health()
+
+
+@pytest.mark.parametrize("include_plain_exports", [True, False])
+def test_concurrent_gated_first_use_validates_its_abi_once(monkeypatch, include_plain_exports):
+    calls = []
+    base = successful_importer(calls)
+    provider = base("lightop.norm")
+
+    def gated(x, out, weight, bias, z, mean, rstd, stride_x, stride_out,
+              stride_z, rows, width, eps, group_size, rows_per_block,
+              elementwise_bias, norm_before_gate, is_rms_norm, has_z, activation):
+        raise AssertionError("ABI admission must not execute a kernel")
+
+    provider.layer_norm_fwd_1pass_opt = gated
+    if not include_plain_exports:
+        del provider.rms_norm
+        del provider.fused_add_rms_norm
+    monkeypatch.setattr(extension, "_import_module", lambda _: provider)
+    validated = []
+    validate = extension._validate_lightop_gated_norm
+
+    def validate_once(candidate):
+        validated.append(candidate)
+        validate(candidate)
+
+    monkeypatch.setattr(extension, "_validate_lightop_gated_norm", validate_once)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        providers = tuple(pool.map(lambda _: extension.get_lightop_gated_norm(), range(32)))
+    assert all(value is provider for value in providers)
+    assert validated == [provider]
 
 
 @pytest.mark.parametrize("requirement", ("extension", "capability"))
@@ -927,4 +1040,44 @@ def test_extension_health_checks_tie_guard_after_activation(monkeypatch):
 
     guard.check_health = fail
     with pytest.raises(RuntimeError, match="constructor replaced"):
+        extension.check_health()
+
+
+def test_gdn_prefill_health_failure_propagates_through_check_health(monkeypatch):
+    base = successful_importer([])
+    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.gdn_prefill":
+            return gdn_mod
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    def fail():
+        raise RuntimeError("GDN prefill kernel replaced")
+
+    gdn_mod.check_health = fail
+    with pytest.raises(RuntimeError, match="GDN prefill kernel replaced"):
+        extension.check_health()
+
+
+def test_gdn_decode_health_failure_propagates_through_check_health(monkeypatch):
+    base = successful_importer([])
+    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+
+    def importer(name):
+        if name == "hcu_vllm_das.gdn_decode":
+            return gdn_mod
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", importer)
+    extension.activate_extension(context())
+
+    def fail():
+        raise RuntimeError("GDN decode kernel replaced")
+
+    gdn_mod.check_health = fail
+    with pytest.raises(RuntimeError, match="GDN decode kernel replaced"):
         extension.check_health()
