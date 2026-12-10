@@ -67,8 +67,49 @@ def validate_request(request, config):
         raise ValueError("Mooncake first-token handoff ID exceeds the model vocabulary")
 
 
-def install(completion, output_processor, get_max_tokens, completion_request):
+def install_completion(completion, *, first_token):
     original_create = completion.create_completion
+
+    @wraps(original_create)
+    async def create_completion(self, request, *args, **kwargs):
+        params = request.kv_transfer_params or {}
+        marker = params.get(FIRST_TOKEN_KEY)
+        release_only = isinstance(marker, dict) and marker.get("release_only") is True
+        if not first_token and not release_only:
+            return await original_create(self, request, *args, **kwargs)
+        if FIRST_TOKEN_KEY in params:
+            try:
+                validate_request(request, self.engine_client.vllm_config)
+            except ValueError as exc:
+                return self.create_error_response(str(exc))
+            if release_only:
+                # Submit an already-aborted request. Sending an ordinary generation
+                # through a paused engine could itself trigger a second rejection.
+                from vllm.entrypoints.openai.completion.protocol import CompletionResponse
+
+                if error := await self._check_model(request):
+                    return error
+                raw_request = args[0] if args else kwargs.get("raw_request")
+                await self.engine_client.notify_kv_transfer_request_rejected(
+                    request.request_id, params,
+                    data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                )
+                return CompletionResponse(
+                    model=request.model or self.models.model_name(None), choices=[],
+                    usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                )
+        response = await original_create(self, request, *args, **kwargs)
+        if FIRST_TOKEN_KEY in params and params.get("do_remote_decode") and self.enable_force_include_usage:
+            handoff = handoff_params(getattr(response, "kv_transfer_params", None))
+            if handoff is not None:
+                handoff[FORCE_USAGE_KEY] = True
+        return response
+
+    completion.create_completion = create_completion
+    return (completion, "create_completion", create_completion)
+
+
+def install(completion, output_processor, get_max_tokens, completion_request):
     original_stream = completion.completion_stream_generator
     original_add = output_processor.add_request
     original_sampling = completion_request.to_sampling_params
@@ -111,37 +152,6 @@ def install(completion, output_processor, get_max_tokens, completion_request):
             # Core has already rendered and validated the original request.
             sampling.max_tokens = 1
         return sampling
-
-    @wraps(original_create)
-    async def create_completion(self, request, *args, **kwargs):
-        params = request.kv_transfer_params or {}
-        if FIRST_TOKEN_KEY in params:
-            try:
-                validate_request(request, self.engine_client.vllm_config)
-            except ValueError as exc:
-                return self.create_error_response(str(exc))
-            if params[FIRST_TOKEN_KEY].get("release_only") is True:
-                # Submit an already-aborted request. Sending an ordinary generation
-                # through a paused engine could itself trigger a second rejection.
-                from vllm.entrypoints.openai.completion.protocol import CompletionResponse
-
-                if error := await self._check_model(request):
-                    return error
-                raw_request = args[0] if args else kwargs.get("raw_request")
-                await self.engine_client.notify_kv_transfer_request_rejected(
-                    request.request_id, params,
-                    data_parallel_rank=self._get_data_parallel_rank(raw_request),
-                )
-                return CompletionResponse(
-                    model=request.model or self.models.model_name(None), choices=[],
-                    usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                )
-        response = await original_create(self, request, *args, **kwargs)
-        if FIRST_TOKEN_KEY in params and params.get("do_remote_decode") and self.enable_force_include_usage:
-            handoff = handoff_params(getattr(response, "kv_transfer_params", None))
-            if handoff is not None:
-                handoff[FORCE_USAGE_KEY] = True
-        return response
 
     @wraps(original_stream)
     async def completion_stream_generator(self, request, engine_inputs, result_generator, *args, **kwargs):
@@ -201,12 +211,11 @@ def install(completion, output_processor, get_max_tokens, completion_request):
             seed_output_state(self.request_states[request.request_id], token_id)
         return result
 
-    completion.create_completion = create_completion
     completion.completion_stream_generator = completion_stream_generator
     output_processor.add_request = add_request
     completion_request.to_sampling_params = to_sampling_params
     hooks = (
-        (completion, "create_completion", create_completion),
+        install_completion(completion, first_token=True),
         (completion, "completion_stream_generator", completion_stream_generator),
         (output_processor, "add_request", add_request),
         (completion_request, "to_sampling_params", to_sampling_params),
@@ -228,9 +237,12 @@ def activate(context):
         _cleanup_hooks = mooncake_rejection_receipt.install(
             launcher, engine.AsyncLLM, attach_routes=mooncake_legacy_prompt.attach_routes,
         ) + mooncake_legacy_prompt.install_render_checks()
-    if _installed or not enabled():
+    if _installed:
         return
     completion = import_module("vllm.entrypoints.openai.completion.serving")
+    if not enabled():
+        _installed = (install_completion(completion.OpenAIServingCompletion, first_token=False),)
+        return
     output = import_module("vllm.v1.engine.output_processor")
     _installed = install(
         completion.OpenAIServingCompletion, output.OutputProcessor, completion.get_max_tokens,
@@ -241,9 +253,9 @@ def activate(context):
 def check_health():
     if not _cleanup_hooks or any(getattr(owner, name) is not hook for owner, name, hook in _cleanup_hooks):
         raise RuntimeError("Mooncake rejection cleanup receipt hooks are unavailable")
-    if enabled() and (not _installed or any(
+    if not _installed or any(
         getattr(owner, method) is not wrapper for owner, method, wrapper in _installed
-    )):
+    ):
         raise RuntimeError("Mooncake first-token frontend hooks are unavailable")
 
 

@@ -484,6 +484,7 @@ def test_native_transfer_descriptors_copy_only_owned_live_pages(split):
             assert error is None
             assert worker._lookup_peer_layout(meta) == (local, remote)
             send = m.core.SendBlockMeta('p', 'x', src_blocks, asyncio.Event())
+            worker.reqs_need_send = {'x': send}
             srcs, dsts, sizes, errors, error = await worker._build_transfer_params([('d', send)], meta, local, remote)
             assert not errors and error is None
             base = dst[next(iter(dst))].untyped_storage().data_ptr()
@@ -1049,6 +1050,45 @@ def test_legacy_empty_pull_only_retires_anonymous_waiters(monkeypatch, register)
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
+def test_legacy_release_before_payload_reserves_transfer_until_publication():
+    async def run():
+        worker = bare_worker()
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
+        worker.opaque_packed_storages = set()
+        worker._encoder = msgspec.msgpack.Encoder()
+        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 0), None)
+        worker.kv_cache_config = NS(transfer_groups=[])
+        responses = {}
+
+        async def reply(parts):
+            responses[parts[0]] = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+
+        tid = 'xfer-legacy'
+        async def pull(peer, blocks):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {peer: (tid, blocks)}, [], [], [])
+            await worker.send_kv_to_decode(peer.encode(), NS(send_multipart=reply), meta)
+
+        release = asyncio.create_task(pull('release', []))
+        while tid not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p'] = tid, []
+        await worker.record_send_reqs(allocation)
+        await pull('data', [[2]])
+        assert responses[b'data'].err_reqs == ['data']
+        assert not await worker.fetch_finished_sending_reqs()
+        allocation.reqs_to_send['p'] = tid, [[1]]
+        await worker.record_send_reqs(allocation)
+        await release
+        assert responses[b'release'].ok_reqs == ['release']
+        assert await worker.fetch_finished_sending_reqs() == {'p'}
+        assert not await worker.fetch_finished_sending_reqs() and not worker.reqs_need_send
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
 def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
     async def run():
         worker = bare_worker()
@@ -1142,15 +1182,18 @@ def test_mixed_prefill_cancellation_batch_publishes_and_cleans_every_registered_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('fail_rank,with_releases,release_before_publication,raise_on_transfer', [
-    (None, False, False, False), (2, False, False, False), (None, True, False, False),
-    (0, True, False, False), (None, True, True, False), (0, True, False, True),
+@pytest.mark.parametrize('fail_rank,release_protocol,release_before_publication,raise_on_transfer', [
+    (None, None, False, False), (2, None, False, False), (None, "seeded", False, False),
+    (0, "seeded", False, False), (None, "seeded", True, False), (0, "seeded", False, True),
+    (None, "legacy", False, False), (0, "legacy", False, True), (None, "legacy", True, False),
 ])
 def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
-        fail_rank, with_releases, release_before_publication, raise_on_transfer):
+        fail_rank, release_protocol, release_before_publication, raise_on_transfer):
     """Exercise Core's actual serialized pull/send/ACK path, no RDMA or GPU."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request, RequestStatus
+
+    with_releases = release_protocol is not None
 
     async def run():
         ctx = zmq.asyncio.Context()
@@ -1185,7 +1228,7 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
                 remote_engine_id='p', remote_bootstrap_addr='http://unused')
             return req
 
-        data_id = 'xfer-seeded-data' if with_releases else 'x'
+        data_id = 'xfer-seeded-data' if release_protocol == 'seeded' else 'x'
         scheduler.update_state_after_alloc(request('d', data_id),
             NS(get_unhashed_block_ids_all_groups=lambda: ([4], [5], [6])), 7)
         senders = {data_id: 'p-request'}
@@ -1216,6 +1259,7 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
         writing, resume_write = asyncio.Event(), threading.Event()
         waiting_for_publication = asyncio.Event()
         owner_zero_replies = []
+        owner_metadata = {}
         loop = asyncio.get_running_loop()
 
         class PublicationEvent(asyncio.Event):
@@ -1228,6 +1272,7 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
             if rank == 7:
                 await last_release.wait()
             meta = msgspec.msgpack.decode(encoded, type=m.core.MooncakeXferMetadata)
+            owner_metadata[rank] = meta
             assert meta.req_blocks == {req_id: (pull.transfer_id, pull.local_block_ids)
                                        for req_id, pull in pulls.items()}
             async def send(parts):
@@ -1297,11 +1342,13 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
                     async def send_multipart(self, parts):
                         self.response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
                 peer = Peer()
-                retry = m.core.MooncakeXferMetadata('localhost', 1, 1, 0,
-                    {'fallback': (data_id, [])}, [], [], [])
+                retry = copy.copy(owner_metadata[0])
+                retry.req_blocks = {'fallback': (data_id, [])}
                 await producers[0].send_kv_to_decode(b'peer', peer, retry)
                 assert peer.response.ok_reqs == ['fallback']
-                assert 'p-request' not in producers[0].finished_sending_reqs
+                frees = await producers[0].fetch_finished_sending_reqs()
+                assert 'p-request' not in frees
+                senders_at_barrier = frees
                 if release_before_publication:
                     publication = m.core.MooncakeConnectorMetadata()
                     publication.reqs_to_send['p-request'] = data_id, [[1], [2], [3]]
@@ -1322,25 +1369,32 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
             if release_before_publication:
                 assert owner_zero_replies[-1].err_reqs == ['d']
             for rank, worker in enumerate(producers):
+                expected_frees = set(senders.values())
+                if rank == 0 and with_releases:
+                    expected_frees -= senders_at_barrier
+                    assert 'p-request' in expected_frees
                 if rank == 0 and release_before_publication:
                     assert counts[rank] == 0
-                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert worker.finished_sending_reqs == expected_frees
                     assert not worker.reqs_need_send
                     continue
                 assert counts[rank] == len(worker._regions)
                 if rank != fail_rank:
-                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert worker.finished_sending_reqs == expected_frees
                     assert not worker.reqs_need_send
                     for region in worker._regions:
                         assert torch.all(dest[region.layer_name][[4,5,6][region.group_index]] == rank+21)
                 elif with_releases:
                     # Even when the copy failed, the pending release is now safe.
-                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert worker.finished_sending_reqs == expected_frees
                     assert not worker.reqs_need_send
                 else:
                     assert not worker.finished_sending_reqs
                     assert worker.reqs_need_send['x'].sending == 0
             if with_releases:
+                assert await producers[0].fetch_finished_sending_reqs() == set(senders.values()) - senders_at_barrier
+                assert not await producers[0].fetch_finished_sending_reqs()
+            if release_protocol == 'seeded':
                 retry.req_blocks = {'stale-data': (data_id, [[4], [5], [6]]),
                                     'late-release': (data_id, [])}
                 await producers[0].send_kv_to_decode(b'peer', peer, retry)

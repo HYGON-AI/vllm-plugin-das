@@ -73,6 +73,78 @@ def test_cleanup_receipt_is_scoped_to_one_request():
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
+def test_disabled_first_token_releases_rejected_legacy_request_without_generation(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    monkeypatch.setenv(protocol.FLAG, "0")
+    submitted = []
+    generated = []
+
+    async def submit(request):
+        assert request.abort_immediately
+        submitted.append(request.sampling_params.extra_args["kv_transfer_params"]["transfer_id"])
+
+    class Engine:
+        vllm_config = NS(use_v2_model_runner=True, kv_transfer_config=NS(
+            kv_connector="HcuLayerSplitMooncakeConnector", kv_role="kv_consumer"))
+        notify_kv_transfer_request_rejected = AsyncLLM.notify_kv_transfer_request_rejected
+        engine_core = NS(add_request_async=submit)
+
+    class Serving:
+        engine_client = Engine()
+        models = NS(model_name=lambda _: "model")
+
+        async def _check_model(self, request):
+            return None
+
+        def _get_data_parallel_rank(self, raw):
+            return 0
+
+        async def create_completion(self, request, raw_request):
+            generated.append(request.request_id)
+            if protocol.FIRST_TOKEN_KEY in request.kv_transfer_params:
+                await asyncio.Event().wait()  # An immediately aborted request yields no RequestOutput.
+            return JSONResponse({"error": "Decode unavailable"}, status_code=503)
+
+    # Start with the independently installed HTTP cleanup middleware. Activate
+    # the real flag-dependent frontend against an isolated serving class.
+    app = FastAPI()
+    launcher = NS(init_entrypoints_middleware=lambda *args: None)
+    hooks = mooncake_rejection_receipt.install(launcher, Engine)
+    launcher.init_entrypoints_middleware(None, app, ("generate",))
+    monkeypatch.setattr(frontend, "_installed", ())
+    monkeypatch.setattr(frontend, "_cleanup_hooks", hooks)
+    native_import = frontend.import_module
+    monkeypatch.setattr(frontend, "import_module", lambda name: NS(OpenAIServingCompletion=Serving)
+                        if name == "vllm.entrypoints.openai.completion.serving" else native_import(name))
+    frontend.activate(None)
+    frontend.check_health()
+    serving = Serving()
+
+    @app.post(ENDPOINT)
+    async def complete(raw: Request):
+        return await serving.create_completion(CompletionRequest.model_validate(await raw.json()), raw)
+
+    async def run():
+        tid = "xfer-legacy-rejected"
+        params = {"do_remote_prefill": True, "remote_engine_id": "p",
+                  "remote_bootstrap_addr": "http://p:8998", "transfer_id": tid}
+        body = {"prompt": [1], "max_tokens": 1, "kv_transfer_params": params, "request_id": "generation"}
+        async with httpx.AsyncClient(base_url="http://d", transport=httpx.ASGITransport(app=app)) as client:
+            rejected = await client.post(ENDPOINT, json=body)
+            assert rejected.status_code == 503 and not submitted
+            params[protocol.FIRST_TOKEN_KEY] = {"version": 1, "release_only": True}
+            body["request_id"] = "cleanup"
+            response = await asyncio.wait_for(client.post(ENDPOINT, json=body), timeout=1)
+            assert response.status_code == 200 and response.json()["choices"] == []
+            assert response.json()["usage"]["total_tokens"] == 0
+            assert generated == ["generation"] and submitted == [tid]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("key, authorized", [("valid", True), ("wrong", False)])
 def test_smoke_readiness_uses_configured_model_api_key(monkeypatch, key, authorized):
     from urllib.error import HTTPError

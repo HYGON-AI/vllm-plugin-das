@@ -518,7 +518,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # awaiting publication has reported its result to D.
         send = self.reqs_need_send.get(transfer_id)
         if (send is not None and getattr(send, 'hcu_release_requested', False)
-                and send.ready.is_set() and not send.sending
+                and send.ready.is_set() and not send.sending and not self._legacy_waiters[transfer_id]
                 and not getattr(send, 'hcu_pull_pending', False)):
             del self.reqs_need_send[transfer_id]
             self.finished_sending_reqs.add(send.p_req_id)
@@ -558,7 +558,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if timer := self._early_seeded_releases.pop(transfer_id, None):
                 timer.cancel()
                 self.reqs_need_send[transfer_id].hcu_release_requested = True
-            if blocks and transfer_id.startswith(SEEDED_TRANSFER_PREFIX):
+            if blocks:
                 self._finish_requested_release(transfer_id)
 
     async def _send_with_legacy_waiters(self, identity, sock, meta):
@@ -578,79 +578,74 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     send = self.reqs_need_send.get(tid)
                     if send is not None and not send.p_req_id:
                         del self.reqs_need_send[tid]
+                    else:
+                        self._finish_requested_release(tid)
 
     async def send_kv_to_decode(self, identity, sock, meta):
-        # Seeded pulls arrive after P's forward registered the allocation.
-        # Only legacy pulls may precede P and need Core to create a waiter.
-        seeded = {req: tid for req, (tid, _) in meta.req_blocks.items()
-                  if tid.startswith(SEEDED_TRANSFER_PREFIX)}
-        if not seeded:
-            return await self._send_with_legacy_waiters(identity, sock, meta)
         status = core.MooncakeXferResponseStatus
         if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
             response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
 
+        pending = dict(meta.req_blocks)
         registration = self._seeded_registration
         if (registration is not None and not registration.done()
-                and any(tid not in self.reqs_need_send for tid in seeded.values())):
+                and any(tid.startswith(SEEDED_TRANSFER_PREFIX) and tid not in self.reqs_need_send
+                        for tid, _ in pending.values())):
             await asyncio.shield(asyncio.wrap_future(registration))
 
-        # A full prefix hit and a release_only carry the same empty page list.
-        # Attach to a live allocation or remember the intent until registration.
-        # Late repeats hold only bounded metadata and never recreate Core waiters.
-        pending = dict(meta.req_blocks)
-        released = []
-        for req, tid in seeded.items():
-            if not pending[req][1]:
+        # Empty notifications and payloads share ownership of the same pages.
+        # Never submit a second Core send for that transfer: even an empty
+        # page list counts as a successful send in Core and can retire it.
+        release_ids = {tid for tid, blocks in pending.values() if not blocks}
+        while pending:
+            released, rejected = [], []
+            pulls = {}
+            for req, (tid, blocks) in pending.items():
                 send = self.reqs_need_send.get(tid)
-                if send is not None:
+                if not blocks and send is not None:
                     send.hcu_release_requested = True
                     self._finish_requested_release(tid)
-                elif not self._remember_early_release(tid):
-                    # Leave it in pending: the missing allocation below is an
-                    # explicit rejection. Never evict an acknowledged intent.
-                    continue
-                released.append(req)
-                del pending[req]
-
-        # Recheck after each socket await. Core must see the same live entry
-        # for every delegated pull, with at most one payload pull per transfer.
-        while True:
-            rejected = []
-            pulls = {}
-            for req in pending.keys() & seeded.keys():
-                tid = seeded[req]
-                send = self.reqs_need_send.get(tid)
-                if (send is None or tid in pulls or getattr(send, 'hcu_release_requested', False)
-                        or getattr(send, 'hcu_pull_pending', False)):
+                    released.append(req)
+                elif not blocks and tid.startswith(SEEDED_TRANSFER_PREFIX):
+                    if self._remember_early_release(tid):
+                        released.append(req)
+                    else:
+                        rejected.append(req)
+                elif (tid in pulls or (blocks and tid in release_ids) or self._legacy_waiters[tid]
+                      or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
+                      or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
                     rejected.append(req)
                 else:
+                    # An unregistered legacy request may precede P. Core
+                    # creates its placeholder under the legacy waiter guard.
                     pulls[tid] = send
             if not released and not rejected:
                 break
-            for req in rejected:
+            for req in released + rejected:
                 del pending[req]
             response = core.MooncakeXferResponse(
                 status=status.CONTINUE if pending else status.FINISH,
                 ok_reqs=released or None, err_reqs=rejected or None,
                 err_msg='Prefill transfer is unavailable' if rejected else None)
             await sock.send_multipart((identity, self._encoder.encode(response)))
-            if not pending:
-                return
-            released = []
+            # The allocation may have changed while sending the response.
+        else:
+            return
 
         meta = copy.copy(meta)
         meta.req_blocks = pending
         for send in pulls.values():
-            send.hcu_pull_pending = True
+            if send is not None:
+                send.hcu_pull_pending = True
         try:
             await self._send_with_legacy_waiters(identity, sock, meta)
         finally:
             for tid, send in pulls.items():
-                send.hcu_pull_pending = False
-                self._finish_requested_release(tid)
+                if send is not None:
+                    send.hcu_pull_pending = False
+                    self._finish_requested_release(tid)
 
     def get_transfer_results(self):
         results = super().get_transfer_results()
@@ -731,7 +726,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         remote_group_count = remote_regions.group_count
         for req_id, send in ready_reqs:
             transfer_id, remote_ids = agent_meta.req_blocks[req_id]
-            if getattr(send, 'hcu_release_requested', False):
+            if (self.reqs_need_send.get(transfer_id) is not send
+                    or (remote_ids and getattr(send, 'hcu_release_requested', False))):
                 # Core will report this request as failed and settle D's pull.
                 rejected.append(req_id)
                 continue
