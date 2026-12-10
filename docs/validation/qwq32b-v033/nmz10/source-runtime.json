@@ -2,7 +2,7 @@
   "mode": "source Python with installed native binaries; development only",
   "packages": {
     "vllm": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033/vllm",
+      "source": "[PRIVATE_PATH_021]",
       "native_binaries": [
         "/usr/local/lib/python3.12/site-packages/vllm/_C.abi3.so",
         "/usr/local/lib/python3.12/site-packages/vllm/_C_stable_libtorch.abi3.so",
@@ -14,11 +14,11 @@
       ]
     },
     "hcu_adapter": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/hcu_adapter",
+      "source": "[PRIVATE_PATH_010]",
       "native_binaries": []
     },
     "sgl_kernel": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/sgl_kernel",
+      "source": "[PRIVATE_PATH_012]",
       "native_binaries": [
         "/usr/local/lib/python3.12/site-packages/sgl_kernel/cpu_metadata.cpython-312-x86_64-linux-gnu.so",
         "/usr/local/lib/python3.12/site-packages/sgl_kernel/hisparse_ops.cpython-312-x86_64-linux-gnu.so",
@@ -26,7 +26,7 @@
       ]
     },
     "hcu_vllm_das": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das/adapter_extension/src/hcu_vllm_das",
+      "source": "[PRIVATE_PATH_024]",
       "native_binaries": []
     }
   },
@@ -39,9 +39,9 @@
     "triton": "3.7.0+dtk2610.torch2130.2611251948.g0d7c9c"
   },
   "source_commits": {
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033": "3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das": "2a6f61963edd08ea9a3ec8b80c218a830db7dce4",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das": "3be495445675bd018ebf75fdec6ecdeb71016d8d"
+    "[PRIVATE_PATH_020]": "3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d",
+    "[PRIVATE_PATH_009]": "2a6f61963edd08ea9a3ec8b80c218a830db7dce4",
+    "[PRIVATE_PATH_023]": "3be495445675bd018ebf75fdec6ecdeb71016d8d"
   },
-  "plugin_metadata": "/tmp/gaofang-vllm-runtime.LliL8HPy/python/hcu_vllm_das_plugin-0.33.0.dist-info"
+  "plugin_metadata": "[PRIVATE_PATH_034]"
 }

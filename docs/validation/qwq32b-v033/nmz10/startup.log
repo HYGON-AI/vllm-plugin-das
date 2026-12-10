@@ -1,9 +1,9 @@
-Run directory: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/20261209_153720
+Run directory: [PRIVATE_PATH_014]
 {
   "mode": "source Python with installed native binaries; development only",
   "packages": {
     "vllm": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033/vllm",
+      "source": "[PRIVATE_PATH_021]",
       "native_binaries": [
         "/usr/local/lib/python3.12/site-packages/vllm/_C.abi3.so",
         "/usr/local/lib/python3.12/site-packages/vllm/_C_stable_libtorch.abi3.so",
@@ -15,11 +15,11 @@ Run directory: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/2
       ]
     },
     "hcu_adapter": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/hcu_adapter",
+      "source": "[PRIVATE_PATH_010]",
       "native_binaries": []
     },
     "sgl_kernel": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/sgl_kernel",
+      "source": "[PRIVATE_PATH_012]",
       "native_binaries": [
         "/usr/local/lib/python3.12/site-packages/sgl_kernel/cpu_metadata.cpython-312-x86_64-linux-gnu.so",
         "/usr/local/lib/python3.12/site-packages/sgl_kernel/hisparse_ops.cpython-312-x86_64-linux-gnu.so",
@@ -27,7 +27,7 @@ Run directory: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/2
       ]
     },
     "hcu_vllm_das": {
-      "source": "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das/adapter_extension/src/hcu_vllm_das",
+      "source": "[PRIVATE_PATH_024]",
       "native_binaries": []
     }
   },
@@ -40,16 +40,16 @@ Run directory: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/2
     "triton": "3.7.0+dtk2610.torch2130.2611251948.g0d7c9c"
   },
   "source_commits": {
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033": "3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das": "2a6f61963edd08ea9a3ec8b80c218a830db7dce4",
-    "/public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das": "3be495445675bd018ebf75fdec6ecdeb71016d8d"
+    "[PRIVATE_PATH_020]": "3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d",
+    "[PRIVATE_PATH_009]": "2a6f61963edd08ea9a3ec8b80c218a830db7dce4",
+    "[PRIVATE_PATH_023]": "3be495445675bd018ebf75fdec6ecdeb71016d8d"
   },
-  "plugin_metadata": "/tmp/gaofang-vllm-runtime.LliL8HPy/python/hcu_vllm_das_plugin-0.33.0.dist-info"
+  "plugin_metadata": "[PRIVATE_PATH_034]"
 }
-SOURCE_OK vllm /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-core-033/vllm/__init__.py
-SOURCE_OK hcu_adapter /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/hcu_adapter/__init__.py
-SOURCE_OK sgl_kernel /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/adapter-das/sgl_kernel/__init__.py
-SOURCE_OK hcu_vllm_das /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/vllm-plugin-das/adapter_extension/src/hcu_vllm_das/__init__.py
+SOURCE_OK vllm [PRIVATE_PATH_022]
+SOURCE_OK hcu_adapter [PRIVATE_PATH_011]
+SOURCE_OK sgl_kernel [PRIVATE_PATH_013]
+SOURCE_OK hcu_vllm_das [PRIVATE_PATH_025]
 NATIVE_LOADED vllm._C /usr/local/lib/python3.12/site-packages/vllm/_C.abi3.so
 NATIVE_LOADED vllm._C_stable_libtorch /usr/local/lib/python3.12/site-packages/vllm/_C_stable_libtorch.abi3.so
 NATIVE_LOADED vllm._moe_C_stable_libtorch /usr/local/lib/python3.12/site-packages/vllm/_moe_C_stable_libtorch.abi3.so
@@ -58,7 +58,7 @@ Import preflight passed; native ABI and model execution still need validation.
 EvalScope installed: 1.15.1
 Command: /usr/local/bin/python -m vllm.entrypoints.cli.main serve /llm-models/QwQ-32B --tensor-parallel-size 2 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --distributed-executor-backend mp --attention-backend FLASH_ATTN --kv-cache-dtype fp8_e4m3 --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser deepseek_r1 --disable-cascade-attn --max-num-batched-tokens 16384 --max-num-seqs 64
 Waiting for server: http://127.0.0.1:8202
-Server log: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/20261209_153720/vllm_server.log
+Server log: [PRIVATE_PATH_016]
 [2026-12-09 15:37:29] HCU adapter active
 Could not locate PyTorch's HIP runtime; AITER JIT extensions may fail to resolve HIP symbols.
 Current platform cuda does not have 'fn' attribute.
@@ -75,7 +75,7 @@ Load asm moe tuned csv: /usr/local/lib/python3.12/site-packages/aiter/configs/tu
 (APIServer pid=190) WARNING 12-09 15:38:02 [interface.py:1484] Unknown vLLM environment variable detected: VLLM_PLUGIN_DIR
 (APIServer pid=190) WARNING 12-09 15:38:02 [interface.py:1484] Unknown vLLM environment variable detected: VLLM_ADAPTER_DIR
 (APIServer pid=190) WARNING 12-09 15:38:02 [interface.py:1484] Unknown vLLM environment variable detected: VLLM_CORE_DIR
-/tmp/gaofang-vllm-runtime.LliL8HPy/python/vllm/engine/arg_utils.py:1992: UserWarning: --disable-cascade-attn is deprecated and has no effect since cascade attention has been removed. It will be removed in v0.33.0.
+[PRIVATE_PATH_035] UserWarning: --disable-cascade-attn is deprecated and has no effect since cascade attention has been removed. It will be removed in v0.33.0.
   warnings.warn(_DISABLE_CASCADE_ATTN_DEPRECATION_MESSAGE, stacklevel=1)
 (APIServer pid=190) INFO 12-09 15:38:02 [model.py:744] Resolved architecture: Qwen2ForCausalLM
 (APIServer pid=190) INFO 12-09 15:38:02 [model.py:2170] Using max model len 40960
@@ -92,7 +92,7 @@ HCU DSV41: DSpark FULL-graph bridge installed
 (EngineCore pid=904) INFO 12-09 15:38:36 [operator_contracts.py:16] HCU operator contract unavailable: provider=vllm._C_stable_libtorch operator=dsv41_q_rope_and_padded_kv_insert expected_version=1 declared_version=None
 Load asm moe tuned csv: /usr/local/lib/python3.12/site-packages/aiter/configs/tuned_fmoe_asm_w8a8_channel.csv
 (EngineCore pid=904) INFO 12-09 15:38:38 [core.py:139] Initializing a V1 LLM engine (v0.33.0) with config: model='/llm-models/QwQ-32B', speculative_config=None, tokenizer='/llm-models/QwQ-32B', skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, trust_remote_code=True, dtype=torch.bfloat16, max_seq_len=40960, download_dir=None, load_format=auto, tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=True, quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=fp8_e4m3, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='deepseek_r1', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=default_model, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['+sparse_attn_indexer', '+rms_norm_gated', 'none'], 'ir_enable_torch_wrap': True, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::mamba_mixer', 'vllm::short_conv', 'vllm::qwen4_exp_ple_short_conv', 'vllm::qwen4_exp_qsa_with_output', 'vllm::qwen4_exp_qsa_prepare_with_output', 'vllm::linear_attention', 'vllm::qwen_gdn_attention_core', 'vllm::qwen_gdn_attention_core_fused_norm_packed', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::sparse_attn_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::hpc_rope_norm_forward', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [16384], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': False, 'fuse_act_quant': False, 'fuse_attn_quant': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 128, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
-(EngineCore pid=904) INFO 12-09 15:38:38 [multiproc_executor.py:167] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=127.0.0.1, mq_connect_ip=10.16.1.30 (local), world_size=2, local_world_size=2
+(EngineCore pid=904) INFO 12-09 15:38:38 [multiproc_executor.py:167] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=127.0.0.1, mq_connect_ip=[PRIVATE_IP] (local), world_size=2, local_world_size=2
 (VllmWorker-1 pid=1424) WARNING 12-09 15:39:06 [_aiter_ops.py:176] Could not locate PyTorch's HIP runtime; AITER JIT extensions may fail to resolve HIP symbols.
 (VllmWorker-1 pid=1424) INFO 12-09 15:39:07 [import_utils.py:508] deepep_v2 backend will not be available: The installed DeepEP predates v2 (no ElasticBuffer). See tools/ep_kernels/README.md.
 (VllmWorker-0 pid=1423) WARNING 12-09 15:39:07 [_aiter_ops.py:176] Could not locate PyTorch's HIP runtime; AITER JIT extensions may fail to resolve HIP symbols.
@@ -110,9 +110,9 @@ HCU DSV41: DSpark FULL-graph bridge installed
 (VllmWorker-0 pid=1423) INFO 12-09 15:39:11 [operator_contracts.py:16] HCU operator contract unavailable: provider=vllm.v1.attention.ops.rocm_aiter_mla_sparse operator=dsv41_wo_a_bf16_consumer_layout expected_version=1 declared_version=None
 (VllmWorker-0 pid=1423) INFO 12-09 15:39:11 [operator_contracts.py:16] HCU operator contract unavailable: provider=vllm._C_stable_libtorch operator=dsv41_q_rope_and_padded_kv_insert expected_version=1 declared_version=None
 Load asm moe tuned csv: /usr/local/lib/python3.12/site-packages/aiter/configs/tuned_fmoe_asm_w8a8_channel.csv
-(Worker pid=1424) INFO 12-09 15:39:13 [parallel_state.py:1929] world_size=2 rank=1 local_rank=1 distributed_init_method=file:///tmp/vllm_dist_45cd43cffcbc4836aa8442ff85e4edbd backend=nccl
+(Worker pid=1424) INFO 12-09 15:39:13 [parallel_state.py:1929] world_size=2 rank=1 local_rank=1 distributed_init_method=file://[PRIVATE_PATH_038] backend=nccl
 Load asm moe tuned csv: /usr/local/lib/python3.12/site-packages/aiter/configs/tuned_fmoe_asm_w8a8_channel.csv
-(Worker pid=1423) INFO 12-09 15:39:13 [parallel_state.py:1929] world_size=2 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_45cd43cffcbc4836aa8442ff85e4edbd backend=nccl
+(Worker pid=1423) INFO 12-09 15:39:13 [parallel_state.py:1929] world_size=2 rank=0 local_rank=0 distributed_init_method=file://[PRIVATE_PATH_038] backend=nccl
 (Worker pid=1423) INFO 12-09 15:39:13 [pynccl.py:148] vLLM is using nccl==2.27.7
 (Worker pid=1424) INFO 12-09 15:39:16 [flashinfer_all_reduce.py:402] FlashInfer All Reduce is disabled because flashinfer is not available
 (Worker pid=1423) INFO 12-09 15:39:16 [flashinfer_all_reduce.py:402] FlashInfer All Reduce is disabled because flashinfer is not available
@@ -186,9 +186,9 @@ Loading safetensors checkpoint shards: 100% Completed | 14/14 [00:14<00:00,  1.0
 (EngineCore pid=904) INFO 12-09 15:39:52 [utils.py:381] Using LBHNC KV cache layout.
 (Worker_TP0 pid=1423) INFO 12-09 15:39:55 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=3 num_submods=65
 (Worker_TP1 pid=1424) INFO 12-09 15:39:55 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=3 num_submods=65
-(Worker_TP1 pid=1424) INFO 12-09 15:39:55 [decorators.py:326] [backbone] Directly load AOT compilation from path /root/.cache/vllm/torch_compile_cache/torch_aot_compile/adf64b9ca134e9b5cc9f4798b8ff4aa23768eac142649d223b2d1822e2782e6c/rank_1_0/model
+(Worker_TP1 pid=1424) INFO 12-09 15:39:55 [decorators.py:326] [backbone] Directly load AOT compilation from path [PRIVATE_PATH_029]
 (Worker_TP1 pid=1424) INFO 12-09 15:39:55 [monitor.py:62] [backbone] torch.compile took 0.25 s in total
-(Worker_TP0 pid=1423) INFO 12-09 15:39:55 [decorators.py:326] [backbone] Directly load AOT compilation from path /root/.cache/vllm/torch_compile_cache/torch_aot_compile/adf64b9ca134e9b5cc9f4798b8ff4aa23768eac142649d223b2d1822e2782e6c/rank_0_0/model
+(Worker_TP0 pid=1423) INFO 12-09 15:39:55 [decorators.py:326] [backbone] Directly load AOT compilation from path [PRIVATE_PATH_028]
 (Worker_TP0 pid=1423) INFO 12-09 15:39:55 [monitor.py:62] [backbone] torch.compile took 0.25 s in total
 (Worker_TP0 pid=1423) INFO 12-09 15:39:57 [monitor.py:91] [backbone] Initial profiling/warmup run took 2.25 s
 (Worker_TP1 pid=1424) INFO 12-09 15:39:57 [monitor.py:91] [backbone] Initial profiling/warmup run took 2.25 s

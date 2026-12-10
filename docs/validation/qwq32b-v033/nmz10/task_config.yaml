@@ -5,7 +5,7 @@ api_url: http://127.0.0.1:8202/v1
 chat_template: null
 collect_perf: true
 dataset_args: {}
-dataset_dir: /root/.cache/modelscope/hub/datasets
+dataset_dir: [PRIVATE_PATH_027]
 dataset_hub: modelscope
 datasets:
 - humaneval
@@ -106,4 +106,4 @@ stream: null
 timeout: 6000.0
 use_cache: null
 use_sandbox: false
-work_dir: /public/home/gaofang/gf_proj/vllm033-update/vllm033-QwQ-32B/run/20261209_153720/20261209_154035
+work_dir: [PRIVATE_PATH_015]

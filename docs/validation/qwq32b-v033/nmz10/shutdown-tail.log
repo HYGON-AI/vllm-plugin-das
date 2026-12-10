@@ -40,10 +40,10 @@ See https://nanobind.readthedocs.io/en/latest/refleaks.html(APIServer pid=190) I
 (APIServer pid=190) INFO 12-09 16:18:30 [core_client.py:799] [shutdown] MPClient: complete
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943] AsyncLLM output_handler failed.
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943] Traceback (most recent call last):
-(APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]   File "/tmp/gaofang-vllm-runtime.LliL8HPy/python/vllm/v1/engine/async_llm.py", line 880, in output_handler
+(APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]   File "[PRIVATE_PATH_036]", line 880, in output_handler
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]     outputs = await engine_core.get_output_async()
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-(APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]   File "/tmp/gaofang-vllm-runtime.LliL8HPy/python/vllm/v1/engine/core_client.py", line 1278, in get_output_async
+(APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]   File "[PRIVATE_PATH_037]", line 1278, in get_output_async
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943]     raise self._format_exception(outputs) from None
 (APIServer pid=190) ERROR 12-09 16:18:30 [async_llm.py:943] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
 (APIServer pid=190) INFO 12-09 16:18:30 [launcher.py:281] [shutdown] API server: engine client stopped

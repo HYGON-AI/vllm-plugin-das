@@ -38,3 +38,30 @@ def test_qwq_extension_declares_health_and_versioned_api():
     assert spec.api_version==1 and spec.name=="das-hcu-qwq-dense"
     assert spec.check_health is health and callable(spec.activate)
     spec.activate(S())
+def test_published_validation_evidence_excludes_private_paths_and_addresses():
+    import json
+    from pathlib import Path
+    import re
+
+    folder = Path(__file__).resolve().parents[2] / "docs/validation/qwq32b-v033"
+    paths = list(folder.rglob("*"))
+    assert any(path.name == "startup.log" for path in paths)
+    private_path = re.compile(r"/(?:public\d*|home|root|tmp)/")
+    private_address = re.compile(
+        r"(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}|"
+        r"192\.168\.\d{1,3}\.\d{1,3}|"
+        r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])"
+    )
+
+    def unique_object(pairs):
+        names = [name for name, value in pairs]
+        assert len(names) == len(set(names))
+        return dict(pairs)
+
+    for path in paths:
+        if path.is_file():
+            text = path.read_text()
+            assert private_path.search(text) is None, str(path.relative_to(folder))
+            assert private_address.search(text) is None, str(path.relative_to(folder))
+            if path.suffix == ".json":
+                json.loads(text, object_pairs_hook=unique_object)

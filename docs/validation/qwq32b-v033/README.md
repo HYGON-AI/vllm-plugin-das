@@ -12,7 +12,13 @@ Keep existing official compiled RMSNorm policy; no028 opaque compiled RMS overri
 |811,20261209_153953|TP2,FLASH_ATTN,auto KV,prefix disabled|passed|159/164,96.95%|
 
 Both: EvalScope1.15.1,164 tasks,batch8,seed42,temperature0,top_p1,max_tokens30000,deepseek_r1.
-Exact commands, raw reports/configs, runtime receipts and startup/exit tails are retained in each host directory.
+Commands, reports/configs, runtime receipts and startup/exit tails are retained in each host directory as redacted copies.
+`[PRIVATE_PATH_NNN]` and `[PRIVATE_IP]` replace environment-specific paths and
+private addresses; configure the local model path before using a command.
+Model parameters, source revisions, historical scores and failure diagnostics
+are retained. Unredacted evidence remains outside this repository. Redaction
+does not rebind historical runs to later source or remove earlier Git objects;
+history rewriting requires a separate coordinated maintenance action.
 Core3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d; Adapter nmz10=2a6f61963edd08ea9a3ec8b80c218a830db7dce4,811=8b6ee254b0fd23c7e9db06f34e370769198a9397; Plugin3be4954 plus local candidate changes. Submission base0223ab6.
 Historical runs lack dirty-source/model byte fingerprints and per-call dispatch traces. Prepared-source hashes collected now do not retrospectively bind those runs. A separate real host bootstrap check confirms extension ACTIVE and ModelConfig resolves HcuQwQForCausalLM; it is not a GPU execution test.
 The two host recipes are not a numerical/performance A/B. No performance benefit or standalone vendor/changed-input GPU Graph qualification is claimed.

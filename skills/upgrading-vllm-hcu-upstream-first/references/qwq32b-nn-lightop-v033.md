@@ -1,5 +1,16 @@
 # QwQ dense port
 
+## Publish redacted evidence only
+
+Archive raw logs outside Git before preparing public validation evidence.
+Replace personal/environment paths and RFC1918 addresses consistently across
+logs, receipts, commands and task configs, without changing source hashes,
+model parameters, numerical results or failure messages. Keep JSON keys unique.
+The source-tier privacy regression scans the complete QwQ evidence directory,
+including ignored-but-tracked `.log` files. A follow-up commit cleans the
+current tree only; do not claim it erases prior Git history, and do not force
+push or rewrite shared history without separate authorization.
+
 ## Preserve Core conversion subclasses
 
 The NN saver must retain Core's state-dict-only checkpoint contract: if a
