@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 from types import SimpleNamespace
+import weakref
 
 import pytest
 import torch
@@ -138,6 +139,83 @@ def test_state_dict_only_checkpoint_keeps_official_saver_contract(exporter, tmp_
             torch.testing.assert_close(exported[name], expected[name], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("weights_per_shard", [1, 2])
+def test_nn_cpu_copies_are_released_between_shards(exporter, tmp_path, monkeypatch, weights_per_shard):
+    import safetensors.torch
+
+    owner, core, original = exporter
+    model = torch.nn.Module()
+    for index in range(8):
+        weight = torch.arange(1024, dtype=torch.bfloat16).reshape(32, 32) + index
+        parameter = torch.nn.Parameter(weight.t().contiguous().t())
+        parameter._hcu_qwen2_nn_layout = True
+        model.register_parameter("weight_" + str(index), parameter)
+    tracked = {}
+    original_to = torch.Tensor.to
+    original_contiguous = torch.Tensor.contiguous
+
+    def track(source, result):
+        if result.data_ptr() != source.data_ptr() and result.is_contiguous():
+            tracked[id(result)] = weakref.ref(result)
+        return result
+
+    def convert(source, *args, **kwargs):
+        return track(source, original_to(source, *args, **kwargs))
+
+    def contiguous(source, *args, **kwargs):
+        return track(source, original_contiguous(source, *args, **kwargs))
+
+    monkeypatch.setattr(torch.Tensor, "to", convert)
+    monkeypatch.setattr(torch.Tensor, "contiguous", contiguous)
+    saved_counts = []
+    original_save = safetensors.torch.save_file
+
+    def save_shard(state, path):
+        live = sum(reference() is not None for reference in tracked.values())
+        assert live <= weights_per_shard
+        assert live == len(state)
+        saved_counts.append(live)
+        original_save(state, path)
+
+    monkeypatch.setattr(safetensors.torch, "save_file", save_shard)
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(tmp_path), max_size=2048 * weights_per_shard)
+    assert saved_counts == [weights_per_shard] * (8 // weights_per_shard)
+    assert all(reference() is None for reference in tracked.values())
+    exported = {}
+    for path in tmp_path.glob("*.safetensors"):
+        exported.update(safetensors.torch.load_file(str(path)))
+    assert exported.keys() == model.state_dict().keys()
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(exported[name], tensor, rtol=0, atol=0)
+        assert tensor.stride() == (1, 32)
+
+
+@pytest.mark.parametrize("max_size", [None, 16, 32, 96, 1000])
+@pytest.mark.parametrize("pattern", [None, "tp-{rank}-chunk-{part}.safetensors"])
+def test_streaming_export_matches_core_shard_boundaries(exporter, tmp_path, max_size, pattern):
+    from safetensors.torch import load_file
+
+    owner, core, original = exporter
+    model = make_model(True)
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    original(model, str(reference), pattern=pattern, max_size=max_size)
+    model.projection.weight.data = model.projection.weight.data.t().contiguous().t()
+    model.projection.weight._hcu_qwen2_nn_layout = True
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(actual), pattern=pattern, max_size=max_size)
+    assert sorted(path.name for path in actual.iterdir()) == sorted(path.name for path in reference.iterdir())
+    for path in actual.iterdir():
+        expected = load_file(str(reference / path.name))
+        exported = load_file(str(path))
+        assert exported.keys() == expected.keys()
+        for name in expected:
+            torch.testing.assert_close(exported[name], expected[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_buffer_alias_is_preserved_or_rejected_before_serialization(exporter, tmp_path, partial):
     owner, core, original = exporter
@@ -152,9 +230,11 @@ def test_buffer_alias_is_preserved_or_rejected_before_serialization(exporter, tm
             core.ShardedStateLoader.save_model(model, str(tmp_path))
         assert not list(tmp_path.glob("*.safetensors"))
     else:
+        from safetensors.torch import load_file
+
         core.ShardedStateLoader.save_model(model, str(tmp_path))
-        state = owner._ExportState(model, ["projection.weight"]).state_dict()
-        assert state["alias_buffer"].data_ptr() == state["projection.weight"].data_ptr()
+        state = load_file(str(next(tmp_path.glob("*.safetensors"))))
+        assert "projection.weight" not in state
         torch.testing.assert_close(state["alias_buffer"], weight, rtol=0, atol=0)
     assert model.projection.weight is weight and weight.stride() == (1, 3)
 

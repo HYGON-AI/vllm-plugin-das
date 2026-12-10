@@ -14,38 +14,58 @@ _lifecycle = adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
 _publication = None
 
 
-class _ExportState:
-    def __init__(self, model, names):
-        self.model = model
-        self.names = names
-
-    def state_dict(self):
-        state = self.model.state_dict()
-        storages = {}
-        for name, tensor in state.items():
-            if tensor.numel():
-                key = tensor.device, tensor.untyped_storage().data_ptr()
-                storages.setdefault(key, []).append(name)
-        names = set(self.names)
-        for name in self.names:
-            tensor = state[name]
+def _logical_state(model, names, loader):
+    storages = {}
+    for name, tensor in model.state_dict().items():
+        if tensor.numel():
             key = tensor.device, tensor.untyped_storage().data_ptr()
-            for alias in storages.get(key, ()):
-                other = state[alias]
-                if (other.dtype, other.storage_offset(), other.shape, other.stride()) != (
-                    tensor.dtype, tensor.storage_offset(), tensor.shape, tensor.stride(),
-                ):
-                    raise RuntimeError("NN export requires identical aliases or disjoint storages")
-                names.add(alias)
-        copies = {}
-        for name in names:
-            tensor = state[name]
-            key = (tensor.device, tensor.dtype, tensor.untyped_storage().data_ptr(),
-                   tensor.storage_offset(), tuple(tensor.shape), tuple(tensor.stride()))
-            if key not in copies:
-                copies[key] = tensor.to(device="cpu").contiguous()
-            state[name] = copies[key]
-        return state
+            storages.setdefault(key, {})[name] = tensor
+    marked = set(names)
+    normalized = set()
+    state = {}
+    for group in storages.values():
+        selected = marked.intersection(group)
+        if not selected:
+            state.update(loader._filter_subtensors(group))
+            continue
+        tensor = group[min(selected)]
+        for other in group.values():
+            if (other.dtype, other.storage_offset(), other.shape, other.stride()) != (
+                tensor.dtype, tensor.storage_offset(), tensor.shape, tensor.stride(),
+            ):
+                raise RuntimeError("NN export requires identical aliases or disjoint storages")
+        name = min(group)
+        state[name] = tensor
+        normalized.add(name)
+    return state, normalized
+
+
+def _save_nn_model(model, names, loader, path, pattern, max_size):
+    import os
+
+    import torch
+    from safetensors.torch import save_file
+
+    state, normalized = _logical_state(model, names, loader)
+    part = {}
+    part_index = 0
+    total_size = 0
+    for name, tensor in state.items():
+        size = tensor.nelement() * tensor.element_size()
+        if max_size is not None and total_size + size > max_size:
+            filename = loader._render_default_pattern(pattern, part=part_index)
+            save_file(part, os.path.join(path, filename))
+            part = {}
+            part_index += 1
+            total_size = 0
+        part[name] = (
+            tensor.to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+            if name in normalized else tensor
+        )
+        total_size += size
+    if part:
+        filename = loader._render_default_pattern(pattern, part=part_index)
+        save_file(part, os.path.join(path, filename))
 
 
 def check_health():
@@ -85,8 +105,9 @@ def install():
                 return original(model, path, pattern, max_size)
             names = [name for name, parameter in model.named_parameters(remove_duplicate=False)
                      if getattr(parameter, "_hcu_qwen2_nn_layout", False)]
-            exported = _ExportState(model, names) if names else model
-            return original(exported, path, pattern, max_size)
+            if names:
+                return _save_nn_model(model, names, ShardedStateLoader, path, pattern, max_size)
+            return original(model, path, pattern, max_size)
 
         ShardedStateLoader.save_model = staticmethod(save_model)
         _publication = ShardedStateLoader, save_model

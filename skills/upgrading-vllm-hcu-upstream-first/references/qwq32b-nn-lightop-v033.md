@@ -50,7 +50,14 @@ The target constructor installs a guarded official sharded-save wrapper.
 NN-marked Parameters are copied to contiguous logical-order CPU tensors only
 for export; identical aliases share that copy. Partial or differently typed
 storage aliases are rejected before writing incompatible duplicate shard keys.
-Core retains serialization, shard naming/splitting and the load path. Never replace ordinary state_dict
+For marked models, stream one shard's CPU copies at a time using Core's byte
+split policy and filename renderer with the official safetensors serializer.
+Keep Core filtering for ordinary storage groups and its smallest-key rule for
+identical NN aliases. Release copies before converting the next shard; explicit
+`max_size` bounds extra NN copies by a shard or one oversized tensor, whereas
+`None` retains Core's single unbounded shard. Test weak-reference lifetimes,
+default/custom patterns and oversized shards against the real Core saver.
+Core retains the load path. Never replace ordinary state_dict
 views with copies, mutate live packed Parameters during export, or duplicate
 the packed model on the GPU. Keep non-NN models on the original saver.
 
