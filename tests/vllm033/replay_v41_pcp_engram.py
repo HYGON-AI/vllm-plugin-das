@@ -2,6 +2,8 @@
 """Pre-implementation CPU source replay; HIP/lookup/transport are doubles."""
 from __future__ import annotations
 from contextlib import ExitStack
+import ctypes
+import mmap
 import gc
 import hashlib
 import importlib
@@ -46,7 +48,19 @@ def config(width=8):
     c.scheduler_config=NS(max_num_batched_tokens=8)
     return c
 class Hip:
-    def __init__(self):self.registered=[];self.released=[];self.bad_pointer=False;self.fail=False
+    def __init__(self):self.mapped={};self.registered=[];self.released=[];self.bad_pointer=False;self.fail=False
+    def allocate_mapped(self, nbytes):
+        if self.fail:
+            raise RuntimeError('injected HIP allocation failure')
+        storage = mmap.mmap(-1, nbytes)
+        ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(storage))
+        self.mapped[ptr] = storage
+        return ptr
+
+    def free(self, ptr):
+        self.mapped.pop(ptr).close()
+        self.released.append(ptr)
+
     def register(self,ptr,nbytes):
         if self.fail:raise RuntimeError('injected registration failure')
         self.registered.append((ptr,nbytes))
@@ -108,7 +122,7 @@ def admission_and_constructor():
         assert obj.embed_tokens.part_n_hash_cols==3
         assert obj.embed_tokens.weight.shape==(6,32)
         assert obj.embed_tokens.weight_scale_inv.shape==(6,1)
-        assert len(hip.registered)==1
+        assert len(hip.mapped)==1 and not hip.registered
         assert model_bridge._DECODER_INIT.__globals__['Engram'] is prod.HcuV41PcpEngram
         assert model.DeepseekV4DecoderLayer.__init__.__globals__['Engram'] is native.Engram
         clone=prod.HcuV41PcpEngram._create_embedding
@@ -214,17 +228,29 @@ def seeded_gather_200():
             reject(lambda:layer(layout_for([2]*24)))
 
 def host_lifetime():
-    require();hip=Hip()
-    with patch.object(host,'runtime',return_value=hip),patch.object(torch.Tensor,'is_pinned',return_value=True):
-        storage=host.allocate_registered(4096);ptr=storage.data_ptr();assert ptr%4096==0
-        parameter=torch.nn.Parameter(storage[:32],requires_grad=False);del storage;gc.collect()
-        assert not hip.released
-        del parameter;gc.collect();assert hip.released==[ptr]
-        hip.bad_pointer=True;reject(lambda:host.allocate_registered(4096));assert len(hip.released)==2
-        hip.bad_pointer=False
-        with patch.object(torch.Tensor,'is_pinned',return_value=False):reject(lambda:host.allocate_registered(4096))
-        assert len(hip.released)==3
-        hip.fail=True;reject(lambda:host.allocate_registered(4096));assert len(hip.released)==3
+    require()
+    for allocate in (host.allocate_registered, host.allocate_mapped):
+        hip = Hip()
+        with patch.object(host, 'runtime', return_value=hip), patch.object(torch.Tensor, 'is_pinned', return_value=True):
+            storage = allocate(4096)
+            pointer = storage.data_ptr()
+            assert pointer % 4096 == 0
+            parameter = torch.nn.Parameter(storage[:32], requires_grad=False)
+            del storage
+            gc.collect()
+            assert not hip.released
+            del parameter
+            gc.collect()
+            assert hip.released == [pointer]
+            hip.bad_pointer = True
+            reject(lambda: allocate(4096))
+            hip.bad_pointer = False
+            with patch.object(torch.Tensor, 'is_pinned', return_value=False):
+                reject(lambda: allocate(4096))
+            assert len(hip.released) == 3
+            hip.fail = True
+            reject(lambda: allocate(4096))
+            assert len(hip.released) == 3
     with ExitStack() as stack:
         c=config();configure(stack,c)
         table=prod.HcuV41PcpEmbedding(48,32,(2,)*24,cpu_offload=True)
@@ -232,7 +258,46 @@ def host_lifetime():
         table.weight=torch.nn.Parameter(torch.zeros_like(table.weight),requires_grad=False)
         reject(table._storage)
 
-for name,fn in [('real_Engram_constructor_forward_and_admission',admission_and_constructor),('seeded_rank_gather_loader_200x8',seeded_gather_200),('host_lifetime_and_rollback',host_lifetime)]:case(name,fn)
+def cleanup_preserves_validation_error():
+    cases = (
+        (host.allocate_mapped, 'free', 'hipHostFree',
+         'HCU Engram mapped allocation is not GPU-accessible'),
+        (host.allocate_registered, 'unregister', 'hipHostUnregister',
+         'HCU did not recognize registered Engram memory as pinned'),
+    )
+    for allocate, release_name, hip_call, validation_message in cases:
+        hip = Hip()
+        runtime = host._HipRuntime.__new__(host._HipRuntime)
+        release_backing = getattr(hip, release_name)
+
+        def fail_release(pointer):
+            release_backing(pointer)
+            return 17
+
+        setattr(runtime, '_' + release_name, fail_release)
+        with (
+            patch.object(host, 'runtime', return_value=hip),
+            patch.object(torch.Tensor, 'is_pinned', return_value=False),
+            patch.object(hip, release_name, wraps=getattr(runtime, release_name)) as cleanup,
+        ):
+            try:
+                allocate(4096)
+            except RuntimeError as error:
+                assert str(error) == validation_message
+                assert any(f'{hip_call} failed: code=17' in note
+                           for note in error.__notes__)
+            else:
+                raise AssertionError('inaccessible Engram allocation was accepted')
+            cleanup.assert_called_once()
+
+
+for name, fn in (
+    ('real_Engram_constructor_forward_and_admission', admission_and_constructor),
+    ('seeded_rank_gather_loader_200x8', seeded_gather_200),
+    ('host_lifetime_and_rollback', host_lifetime),
+    ('cleanup_preserves_validation_error', cleanup_preserves_validation_error),
+):
+    case(name, fn)
 root=Path(__file__).resolve().parents[2]
 report=dict(cases=RESULTS,passed=sum(x['status']=='passed' for x in RESULTS),total=len(RESULTS),cuda_initialized=torch.cuda.is_initialized(),native_source=native.__file__,source_hashes={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (root/'adapter_extension/src/hcu_vllm_das').glob('*engram*.py')},boundary='CPU source replay; HIP APIs, GPU lookup/gate kernels, projection and rank transport doubled. Native Engram constructor/forward, loader, owned storage/staging code execute; no full model or native GPU hash verification.')
 Path(sys.argv[1]).write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2));sys.exit(0 if report['passed']==report['total'] and not report['cuda_initialized'] else 1)
