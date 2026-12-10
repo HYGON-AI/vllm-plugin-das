@@ -39,7 +39,8 @@ def admission(monkeypatch):
     monkeypatch.setattr(policy, "_install_sharded_state_export", exporter)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm4"),
-                                     quantization=None, dtype=modules["torch"].bfloat16),
+                                     quantization=None, dtype=modules["torch"].bfloat16,
+                                     runner_type="generate"),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
     return SimpleNamespace(policy=policy, detector=detector, pack=pack, exporter=exporter, linear=linear,
@@ -114,6 +115,47 @@ def test_other_model_contracts_return_before_hardware_admission(admission, exclu
     else:
         model.dtype = object()
 
+    admission.policy.after_load(admission.context)
+
+    admission.detector.assert_not_called()
+    admission.pack.assert_not_called()
+    admission.exporter.assert_not_called()
+
+
+@pytest.mark.parametrize("cpu_offload_gb,offload_group_size", [(1, 0), (0, 1), (1, 1)])
+def test_weight_offload_preserves_core_before_hardware_or_model_access(
+    admission, cpu_offload_gb, offload_group_size,
+):
+    admission.config.offload_config = SimpleNamespace(
+        uva=SimpleNamespace(cpu_offload_gb=cpu_offload_gb),
+        prefetch=SimpleNamespace(offload_group_size=offload_group_size),
+    )
+
+    admission.policy.after_load(admission.context)
+
+    admission.detector.assert_not_called()
+    admission.pack.assert_not_called()
+    admission.exporter.assert_not_called()
+
+
+def test_disabled_weight_offload_still_admits_nn(admission):
+    admission.config.offload_config = SimpleNamespace(
+        uva=SimpleNamespace(cpu_offload_gb=0),
+        prefetch=SimpleNamespace(offload_group_size=0),
+    )
+
+    assert admission.policy.applies_to(admission.context)
+
+    admission.detector.assert_called_once_with()
+
+
+@pytest.mark.parametrize("runner_type", ["pooling", "draft", None])
+def test_non_generation_runner_preserves_core_before_hardware_or_model_access(
+    admission, runner_type,
+):
+    admission.config.model_config.runner_type = runner_type
+
+    assert not admission.policy.applies_to(admission.context)
     admission.policy.after_load(admission.context)
 
     admission.detector.assert_not_called()

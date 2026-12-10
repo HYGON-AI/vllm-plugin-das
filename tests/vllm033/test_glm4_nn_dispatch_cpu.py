@@ -18,6 +18,7 @@ def worker(monkeypatch):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="qwen3_moe"),
             quantization=None, dtype=object(), enable_sleep_mode=False,
+            runner_type="generate",
         ),
         parallel_config=SimpleNamespace(
             worker_cls=vllm_model_load.POST_MODEL_LOAD_WORKER,
@@ -66,3 +67,66 @@ def test_sleep_mode_skips_the_callback_before_host_or_model_access(worker, monke
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",
                         lambda config: pytest.fail("sleep mode reached NN admission"))
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
+
+
+@pytest.mark.parametrize("cpu_offload_gb,offload_group_size", [(1, 0), (0, 1)])
+def test_offload_skips_the_callback_before_host_or_model_access(
+    worker, monkeypatch, cpu_offload_gb, offload_group_size,
+):
+    import torch
+
+    worker.vllm_config.model_config.hf_config.model_type = "glm4"
+    worker.vllm_config.model_config.dtype = torch.bfloat16
+    worker.vllm_config.offload_config = SimpleNamespace(
+        uva=SimpleNamespace(cpu_offload_gb=cpu_offload_gb),
+        prefetch=SimpleNamespace(offload_group_size=offload_group_size),
+    )
+    monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
+                        lambda: pytest.fail("offload reached hardware detection"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    monkeypatch.setattr(vllm_model_load, "require_post_model_load",
+                        lambda config: pytest.fail("offload reached NN admission"))
+    vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
+
+
+@pytest.mark.parametrize("head_dtype", [None, "model"])
+def test_pooling_with_core_score_head_skips_nn_before_host_admission(
+    worker, monkeypatch, head_dtype,
+):
+    import torch
+    from vllm.config.model import _get_head_dtype
+    from vllm.model_executor import parameter as parameter_module
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    config = worker.vllm_config.model_config
+    config.hf_config.model_type = "glm4"
+    config.hf_config.head_dtype = head_dtype
+    config.dtype = torch.bfloat16
+    config.runner_type = "pooling"
+    config.head_dtype = _get_head_dtype(config.hf_config, config.dtype, config.runner_type)
+    assert config.head_dtype == (torch.float32 if head_dtype is None else torch.bfloat16)
+    score = ReplicatedLinear(4, 1, bias=False, params_dtype=config.head_dtype,
+                             prefix="score", disable_tp=True)
+    model = torch.nn.Module()
+    model.score = score
+    worker.model_runner = SimpleNamespace(model=model)
+    score.weight.data.fill_(1)
+    inputs = torch.ones(1, 4, dtype=config.head_dtype)
+    expected = torch.nn.functional.linear(inputs, score.weight)
+    weight = score.weight
+    strides = weight.stride()
+    method = score.quant_method
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
+                        lambda: pytest.fail("pooling reached hardware detection"))
+    monkeypatch.setattr(vllm_model_load, "require_post_model_load",
+                        lambda config: pytest.fail("pooling reached NN host admission"))
+
+    vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
+
+    assert score.weight is weight
+    assert score.weight.stride() == strides
+    assert score.quant_method is method
+    torch.testing.assert_close(score(inputs)[0], expected, rtol=0, atol=0)

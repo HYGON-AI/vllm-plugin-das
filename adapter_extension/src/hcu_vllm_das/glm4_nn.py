@@ -34,7 +34,11 @@ def pack_linear(layer):
             raise RuntimeError("GLM4 NN weight was replaced")
         return False
     with torch.no_grad():
-        weight.data = weight.detach().t().contiguous().t()
+        packed = torch.empty_strided(
+            weight.shape, (1, weight.shape[0]), dtype=weight.dtype, device=weight.device,
+        )
+        packed.copy_(weight)
+        weight.data = packed
     # Instance-owned dispatch: do not replace Core classes or global GEMM.
     method._gemm_impl = nn_gemm
     return True
@@ -50,11 +54,27 @@ class _LogicalCheckpoint:
     def state_dict(self):
         import torch
         state = self.model.state_dict()
+        views = {}
+        copies = {}
         for name, tensor in state.items():
+            if not tensor.numel():
+                continue
+            storage = (tensor.device, tensor.untyped_storage().data_ptr())
+            previous = views.setdefault(storage, tensor)
+            if not tensor.is_contiguous() or not previous.is_contiguous():
+                if (tensor.dtype != previous.dtype
+                        or tensor.storage_offset() != previous.storage_offset()
+                        or tensor.shape != previous.shape
+                        or tensor.stride() != previous.stride()):
+                    raise RuntimeError(
+                        "GLM4 NN cannot export distinct views of shared storage: " + name
+                    )
             if not tensor.is_contiguous():
-                state[name] = tensor.to(
-                    device="cpu", copy=True, memory_format=torch.contiguous_format,
-                )
+                if storage not in copies:
+                    copies[storage] = tensor.to(
+                        device="cpu", copy=True, memory_format=torch.contiguous_format,
+                    )
+                state[name] = copies[storage]
         return state
 
 
@@ -81,7 +101,12 @@ def applies_to(context):
     cfg = context.vllm_config
     mc = cfg.model_config
     if (getattr(mc.hf_config, "model_type", None) != "glm4"
+            or getattr(mc, "runner_type", None) != "generate"
             or mc.quantization is not None or getattr(mc, "enable_sleep_mode", False)):
+        return False
+    offload = getattr(cfg, "offload_config", None)
+    if (getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
+            or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)):
         return False
     import torch
     if mc.dtype != torch.bfloat16:

@@ -4,20 +4,37 @@ Rollback in a fresh process: HCU_DISABLE_OPS=glm4_linear_nn bash test.sh. Changi
 The paired Adapter must support `register_post_model_load(..., applies_to=...)`.
 GLM4 scope is evaluated before the public Worker/executor admission; unrelated
 models, quantized/non-BF16 models and non-gfx936 devices do not opt into this seam.
+Only the resolved `runner_type="generate"` opts into NN. Pooling/classification,
+draft and unresolved runners retain Core dispatch before hardware or host
+admission. In particular, Core's default FP32 pooling score head is not rejected
+or repacked, even when its GLM4 backbone is BF16. Explicit BF16 pooling heads
+also stay on Core; pooling execution is outside this NN qualification.
 With `enable_sleep_mode=True`, retain Core weights and dispatch unchanged: the
 post-load repack would allocate outside Core's weights pool, so NN is not applied.
+Likewise, any nonzero `offload_config.uva.cpu_offload_gb` or
+`offload_config.prefetch.offload_group_size` skips NN before host admission,
+leaving CPU/UVA and prefetch weight ownership to Core. This includes UVA-backed
+weights that still report an accelerator device. Zero-valued offload settings
+retain NN admission. Packing allocates explicit `(1, N)` strides, including
+single-output and single-input BF16 Linear layers.
 
 Optimized Worker instances adapt `save_sharded_state` only at the export boundary.
 The official ShardedStateLoader receives a contiguous logical CPU snapshot of
 noncontiguous weights; live parameters, pointers, loaders and `state_dict()` stay
 unchanged. Export requires host memory for that snapshot, not another full GPU
 weight copy. Reload into a fresh Core-layout model before applying NN packing.
+Exact aliases of a packed weight reuse one contiguous snapshot, allowing Core's
+sharded saver and loader to retain their shared-weight deduplication contract.
+Distinct views of shared storage involving a noncontiguous tensor are refused
+explicitly rather than independently copied into a checkpoint that may not reload.
 The export view forwards `named_parameters()` options and parameter identities,
 so a Qwen NN saver installed earlier in the process can inspect GLM parameters
 before forwarding to the official saver. CPU regressions cover this composition
 without changing live weights or the normal `state_dict()` alias semantics.
 CPU tests cover real Core save/load and inference after repacking; this follow-up
 does not claim a new full-model GPU export or sleep/wake qualification.
+Boundary regressions also cover singleton Linear dimensions, tied-weight
+export/reload, unsupported shared-storage views, and offload callback exclusion.
 Check hardware admission before NN-only execution restrictions. Non-gfx936 or
 undetected hardware must return without rejecting Core PP or batch-invariant
 execution and without accessing the worker model. Admitted BF16 gfx936 still

@@ -15,6 +15,31 @@ def layer(p):
     m=torch.nn.Module();m.weight=p;m.quant_method=UnquantizedLinearMethod()
     return m
 
+
+@pytest.mark.parametrize("output_size,input_size", [(1, 4), (6, 1), (1, 1), (6, 4)])
+@pytest.mark.parametrize("batch_shape", [(), (3,), (2, 3)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_nn_packing_handles_singleton_dimensions(output_size, input_size, batch_shape, with_bias):
+    torch.manual_seed(17)
+    expected = torch.randn(output_size, input_size, dtype=torch.bfloat16)
+    projection = layer(param(expected.clone(), 0, 1))
+    weight = projection.weight
+    inputs = torch.randn(*batch_shape, input_size, dtype=torch.bfloat16)
+    bias = torch.randn(output_size, dtype=torch.bfloat16) if with_bias else None
+
+    assert pack_linear(projection)
+    assert projection.weight is weight
+    assert weight.stride() == (1, output_size)
+    torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        projection.quant_method.apply(projection, inputs, bias),
+        torch.nn.functional.linear(inputs, expected, bias), rtol=0.02, atol=0.02,
+    )
+    pointer = weight.data_ptr()
+    assert not pack_linear(projection)
+    assert weight.data_ptr() == pointer
+
+
 def test_core_qkv_loader_before_and_after_nn():
     torch.manual_seed(7)
     q=torch.randn(192,24,dtype=torch.bfloat16);k=torch.randn(8,24,dtype=torch.bfloat16);v=k*0.5
@@ -53,9 +78,10 @@ def test_core_merged_and_row_loaders_after_nn():
         torch.testing.assert_close(m.quant_method.apply(m,x),torch.nn.functional.linear(x,row[:,rank*n:(rank+1)*n]),rtol=0.02,atol=0.02)
 
 
+@pytest.mark.parametrize("tied", [False, True])
 @pytest.mark.parametrize("introspecting_saver", [False, True])
 def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
-    tmp_path, monkeypatch, introspecting_saver,
+    tmp_path, monkeypatch, introspecting_saver, tied,
 ):
     from hcu_vllm_das.glm4_nn import _install_sharded_state_export
     from vllm.config import LoadConfig
@@ -68,6 +94,8 @@ def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
     model = torch.nn.Module()
     model.projection = layer(param(expected.clone(), 0, 1))
     model.projection.bias = torch.nn.Parameter(bias.clone())
+    if tied:
+        model.alias = model.projection
     if introspecting_saver:
         original_save = ShardedStateLoader.save_model
 
@@ -102,10 +130,14 @@ def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
     restored = torch.nn.Module()
     restored.projection = layer(param(torch.empty_like(expected), 0, 1))
     restored.projection.bias = torch.nn.Parameter(torch.empty_like(bias))
+    if tied:
+        restored.alias = restored.projection
     checkpoint_loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
     checkpoint_loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None))
     torch.testing.assert_close(restored.projection.weight, expected, rtol=0, atol=0)
     torch.testing.assert_close(restored.projection.bias, bias, rtol=0, atol=0)
+    if tied:
+        assert restored.alias.weight is restored.projection.weight
     pack_linear(restored.projection)
     inputs = torch.randn(3, 4, dtype=torch.bfloat16)
     torch.testing.assert_close(
@@ -147,6 +179,63 @@ def test_checkpoint_view_preserves_named_parameter_options_and_aliases():
             actual = dict(checkpoint.named_parameters(**options))
             assert actual.keys() == expected.keys()
             assert all(actual[name] is parameter for name, parameter in expected.items())
+
+
+def test_checkpoint_snapshot_preserves_exact_weight_aliases():
+    from hcu_vllm_das.glm4_nn import _LogicalCheckpoint
+
+    model = torch.nn.Module()
+    model.projection = layer(param(torch.randn(6, 4, dtype=torch.bfloat16), 0, 1))
+    model.alias = model.projection
+    pack_linear(model.projection)
+    pointer = model.projection.weight.data_ptr()
+
+    snapshot = _LogicalCheckpoint(model).state_dict()
+
+    assert snapshot["projection.weight"] is snapshot["alias.weight"]
+    assert snapshot["projection.weight"].is_contiguous()
+    assert snapshot["projection.weight"].data_ptr() != pointer
+    assert model.projection.weight.data_ptr() == pointer
+    torch.testing.assert_close(snapshot["projection.weight"], model.projection.weight, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("view_kind", ["slice", "offset_slice", "transpose"])
+@pytest.mark.parametrize("view_first", [False, True])
+def test_checkpoint_snapshot_refuses_distinct_shared_storage_views(view_first, view_kind):
+    from hcu_vllm_das.glm4_nn import _LogicalCheckpoint
+
+    projection = layer(param(torch.randn(6, 4, dtype=torch.bfloat16), 0, 1))
+    pack_linear(projection)
+    model = torch.nn.Module()
+    weight = projection.weight.detach()
+    shared_views = {"slice": weight[:3], "offset_slice": weight[1:4], "transpose": weight.t()}
+    buffers = [("weight", projection.weight.detach()),
+               ("view", shared_views[view_kind])]
+    for name, tensor in reversed(buffers) if view_first else buffers:
+        model.register_buffer(name, tensor)
+    pointer = projection.weight.data_ptr()
+
+    with pytest.raises(RuntimeError, match="distinct views of shared storage"):
+        _LogicalCheckpoint(model).state_dict()
+
+    assert projection.weight.data_ptr() == pointer
+    assert projection.weight.stride() == (1, 6)
+
+
+def test_checkpoint_snapshot_retains_core_contiguous_view_filtering():
+    from hcu_vllm_das.glm4_nn import _LogicalCheckpoint
+    from vllm.model_executor.model_loader import ShardedStateLoader
+
+    model = torch.nn.Module()
+    weight = torch.randn(6, 4, dtype=torch.bfloat16)
+    model.register_buffer("weight", weight)
+    model.register_buffer("view", weight[1:4])
+
+    snapshot = _LogicalCheckpoint(model).state_dict()
+
+    assert snapshot["weight"].data_ptr() == weight.data_ptr()
+    assert snapshot["view"].data_ptr() == model.view.data_ptr()
+    assert ShardedStateLoader._filter_subtensors(snapshot).keys() == {"weight"}
 
 
 def test_sharded_export_refuses_foreign_instance_override():
