@@ -33,10 +33,13 @@ uses the same configured key for upstream API calls, including Decode's
 `/v1/models` and the smoke model readiness probe.
 
 The Router checks the requested output budget against Decode's advertised
-context length and sends a one-token request to Prefill. Prefill validates
-its own prompt capacity and Decode receives the original output budget.
-Prefill bootstrap polling updates routing after a restart. Each in-flight
-exchange keeps the producer identity selected when it started.
+context length and sends a one-token request to Prefill. It checks explicit
+model names using Decode's model list and its native adapter resolver.
+Prefill applies Decode's prompt truncation and checks its own prompt capacity
+before sampling. Decode receives the same prompt tokens and the original
+output budget. Prefill bootstrap polling updates routing after a restart.
+Seeded pulls and release notifications use the producing engine ID returned
+by Prefill, including when the server restarts between routing and delivery.
 
 P computes the original N prompt tokens and samples one output token. The
 Router sends that token immediately as SSE. D pulls the N-token context and

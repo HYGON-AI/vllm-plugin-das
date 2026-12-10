@@ -5,6 +5,8 @@ import os
 
 FIRST_TOKEN_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
+PRODUCER_ENGINE_ID = "producer_engine_id"
+DECODE_CONTEXT_LIMIT = "decode_max_model_len"
 FORCE_USAGE_KEY = "force_include_usage"
 KV_CLEANUP_HEADER = "x-hcu-kv-rejection-cleanup"
 ROUTER_RELEASE_BEFORE_ALLOC = "hcu_router_release_before_alloc"

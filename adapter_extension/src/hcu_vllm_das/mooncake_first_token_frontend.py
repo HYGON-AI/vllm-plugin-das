@@ -8,6 +8,7 @@ import json
 from hcu_adapter.extensions import ExtensionSpec
 
 from .mooncake_first_token import (
+    DECODE_CONTEXT_LIMIT,
     FIRST_TOKEN_KEY,
     FORCE_USAGE_KEY,
     enabled,
@@ -45,6 +46,9 @@ def validate_request(request, config):
         if (handoff.get("release_only") or request.stream or request.max_tokens is None
                 or request.max_tokens < 1 or not 0 <= request.min_tokens <= 1):
             raise ValueError("Invalid Mooncake first-token producer request")
+        limit = handoff.get(DECODE_CONTEXT_LIMIT)
+        if DECODE_CONTEXT_LIMIT in handoff and (type(limit) is not int or limit <= 0):
+            raise ValueError("Invalid Decode context limit in Mooncake handoff")
         return
     if not params.get("remote_bootstrap_addr") or not params.get("remote_engine_id"):
         raise ValueError("Mooncake first-token consumer is missing its remote producer")
@@ -68,6 +72,36 @@ def install(completion, output_processor, get_max_tokens, completion_request):
     original_stream = completion.completion_stream_generator
     original_add = output_processor.add_request
     original_sampling = completion_request.to_sampling_params
+    original_render = getattr(completion, "render_completion_request", None)
+
+    async def render_completion_request(self, request, *args, **kwargs):
+        params = request.kv_transfer_params or {}
+        handoff = handoff_params(params) if params.get("do_remote_decode") else None
+        decode_limit = handoff.get(DECODE_CONTEXT_LIMIT) if handoff else None
+        if decode_limit is None:
+            return await original_render(self, request, *args, **kwargs)
+
+        prefill_limit = self.model_config.max_model_len
+        truncate = request.truncate_prompt_tokens
+        if truncate is not None:
+            if truncate > decode_limit:
+                return self.create_error_response(
+                    f"truncate_prompt_tokens={truncate} cannot exceed Decode max_model_len={decode_limit}.",
+                    param="truncate_prompt_tokens",
+                )
+            # -1 leaves one output slot in D. Cap at the full P context
+            # so a prompt that cannot fit on P is rejected, not cut shorter.
+            limit = decode_limit - 1 if truncate == -1 else truncate
+            request = request.model_copy(update={"truncate_prompt_tokens": min(limit, prefill_limit)})
+        inputs = await original_render(self, request, *args, **kwargs)
+        if isinstance(inputs, list) and inputs:
+            length = self._extract_prompt_len(inputs[0])
+            if length >= min(prefill_limit, decode_limit):
+                return self.create_error_response(
+                    f"Prompt has {length} tokens and leaves no room for a first token on Prefill or Decode.",
+                    param="prompt",
+                )
+        return inputs
 
     @wraps(original_sampling)
     def to_sampling_params(request, *args, **kwargs):
@@ -171,12 +205,16 @@ def install(completion, output_processor, get_max_tokens, completion_request):
     completion.completion_stream_generator = completion_stream_generator
     output_processor.add_request = add_request
     completion_request.to_sampling_params = to_sampling_params
-    return (
+    hooks = (
         (completion, "create_completion", create_completion),
         (completion, "completion_stream_generator", completion_stream_generator),
         (output_processor, "add_request", add_request),
         (completion_request, "to_sampling_params", to_sampling_params),
     )
+    if original_render is not None:
+        completion.render_completion_request = wraps(original_render)(render_completion_request)
+        hooks += ((completion, "render_completion_request", completion.render_completion_request),)
+    return hooks
 
 
 def activate(context):

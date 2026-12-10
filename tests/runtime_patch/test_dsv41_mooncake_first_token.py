@@ -29,11 +29,13 @@ REQUEST = {"prompt": [13, 14], "model": "dsv41", "stream": True,
            "stream_options": {"include_usage": True}}
 
 
-def prefill_reply(prompt=None):
+def prefill_reply(prompt=None, *, engine_id="p-engine"):
     prompt = [13, 14] if prompt is None else prompt
     return httpx.Response(200, json={
         "id": "cmpl-p", "created": 100, "model": "dsv41",
-        "kv_transfer_params": {protocol.FIRST_TOKEN_KEY: dict(HANDOFF, prompt_tokens=len(prompt), terminal=False)},
+        "kv_transfer_params": {protocol.FIRST_TOKEN_KEY: dict(
+            HANDOFF, prompt_tokens=len(prompt), terminal=False, producer_engine_id=engine_id,
+        )},
         "choices": [{"text": "", "prompt_token_ids": prompt, "token_ids": [17],
                      "finish_reason": "length"}],
         "usage": {"prompt_tokens": len(prompt), "completion_tokens": 1, "total_tokens": len(prompt) + 1},
@@ -178,6 +180,7 @@ def test_router_requires_configured_key_before_forwarding(monkeypatch, key, seed
     (ENDPOINT, {"n": 2}, "n"),
     ("/v1/chat/completions", {"n": "2"}, "n"),
     (ENDPOINT, {"prompt_embeds": ["one", "two"]}, "prompt_embeds"),
+    (ENDPOINT, {"prompt": "", "prompt_embeds": "ZW1iZWRkaW5n"}, "prompt_embeds"),
     (ENDPOINT, {"use_beam_search": True}, "use_beam_search"),
 ])
 def test_router_rejects_multiple_kv_lifetimes_before_dispatch(endpoint, overrides, field):
@@ -196,6 +199,30 @@ def test_router_rejects_multiple_kv_lifetimes_before_dispatch(endpoint, override
             response = await router.post(endpoint, json={**REQUEST, **overrides})
             assert response.status_code == 400 and response.json()["error"]["param"] == field
             assert not app.state.prefill_tasks and not app.state.kv_release_tasks
+
+    asyncio.run(run())
+
+
+def test_router_accepts_one_embedding_without_text():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    seen = []
+
+    def send(request):
+        body = json.loads(request.content)
+        assert body["prompt_embeds"] == "ZW1iZWRkaW5n" and body.get("prompt") is None
+        seen.append(body["kv_transfer_params"]["transfer_id"])
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={"prompt_embeds": "ZW1iZWRkaW5n", "max_tokens": 1})
+            await asyncio.gather(*app.state.prefill_tasks)
+            assert response.status_code == 200 and len(seen) == 2 and seen[0] == seen[1]
 
     asyncio.run(run())
 
@@ -345,6 +372,7 @@ def test_standalone_router_cli_serves_first_token_and_legacy_requests(monkeypatc
     (ENDPOINT, {"min_tokens": "invalid"}, 400, 400),
     (ENDPOINT, {"stream": False, "stream_options": None}, 200, 307),
     (ENDPOINT, {"stream": True, "min_tokens": "1"}, 200, 308),
+    (ENDPOINT, {"stream": False, "stream_options": None}, "body_lost", 503),
 ])
 def test_legacy_router_preserves_decode_error_and_releases_completed_prefill(
     endpoint, request_overrides, p_status, d_status,
@@ -357,10 +385,22 @@ def test_legacy_router_preserves_decode_error_and_releases_completed_prefill(
         finish_prefill = asyncio.Event()
         producer_params = {}
         releases = []
+        closed = asyncio.Event()
+
+        class DroppedPrefillBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                await finish_prefill.wait()
+                raise httpx.ReadError("lost body after Prefill HTTP 200")
+                yield
+
+            async def aclose(self):
+                closed.set()
 
         async def send_p(request):
             producer_params.update(json.loads(request.content)["kv_transfer_params"])
             prefill_started.set()
+            if p_status == "body_lost":
+                return httpx.Response(200, stream=DroppedPrefillBody())
             await finish_prefill.wait()
             return httpx.Response(p_status, json={})
 
@@ -404,7 +444,8 @@ def test_legacy_router_preserves_decode_error_and_releases_completed_prefill(
             assert not task.done() and not releases
             finish_prefill.set()
             await task
-            assert releases == ([producer_params["transfer_id"]] if p_status == 200 else [])
+            assert releases == ([producer_params["transfer_id"]] if p_status in (200, "body_lost") else [])
+            assert closed.is_set() == (p_status == "body_lost")
             assert not app.state.prefill_tasks and not app.state.kv_release_tasks
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
@@ -1151,6 +1192,139 @@ def test_prefill_and_decode_context_are_validated_separately(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("truncate,count,status", [(-1, 80, 200), (100, 2, 400)])
+def test_first_token_uses_decode_truncation_before_prefill(truncate, count, status):
+    pytest.importorskip("vllm")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    prompt = list(range(count))
+    sampled, releases = [], []
+
+    class RequestModel(CompletionRequest):
+        pass
+
+    class Completion:
+        model_config = NS(max_model_len=128)
+        enable_force_include_usage = False
+        engine_client = NS(vllm_config=NS(use_v2_model_runner=True, kv_transfer_config=NS(
+            kv_connector="HcuLayerSplitMooncakeConnector", kv_role="kv_producer",
+        )))
+
+        def create_error_response(self, message, param=None):
+            return httpx.Response(400, json={"error": {"param": param, "message": str(message)}})
+
+        def _extract_prompt_len(self, inputs):
+            return len(inputs["prompt_token_ids"])
+
+        async def render_completion_request(self, request):
+            params = request.build_tok_params(self.model_config)
+            return [params.apply_post_tokenization(None, {"prompt_token_ids": request.prompt})]
+
+        async def create_completion(self, request):
+            rendered = await self.render_completion_request(request)
+            if isinstance(rendered, httpx.Response):
+                return rendered
+            assert request.max_tokens == 1
+            sampled.append(rendered[0]["prompt_token_ids"])
+            return prefill_reply(sampled[-1])
+
+        async def completion_stream_generator(self, *args):
+            pytest.fail("P must respond with a single completion")
+            yield
+
+    class OutputProcessor:
+        def add_request(self, request):
+            pytest.fail("Unexpected real generation")
+
+    frontend.install(Completion, OutputProcessor, lambda *args: 1, RequestModel)
+
+    async def send_p(request):
+        body = json.loads(request.content)
+        assert body["prompt"] == prompt and body["truncate_prompt_tokens"] == truncate
+        return await Completion().create_completion(RequestModel.model_validate(body))
+
+    def send_d(request):
+        body = json.loads(request.content)
+        params = body["kv_transfer_params"]
+        assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+        releases.append(params["transfer_id"])
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d, decode_limit=64)
+            response = await router.post(ENDPOINT, json={
+                **REQUEST, "max_tokens": 1, "prompt": prompt, "truncate_prompt_tokens": truncate,
+                "truncation_side": "left",
+            })
+            await asyncio.gather(*app.state.kv_release_tasks)
+            assert response.status_code == status
+            if status == 400:
+                assert response.json()["error"]["param"] == "truncate_prompt_tokens"
+                assert not sampled and not releases
+            else:
+                assert sampled == [prompt[-63:]] and len(releases) == 1
+                first = frame(response.text.split("\n\n")[0])
+                assert first["choices"][0]["prompt_token_ids"] == prompt[-63:]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("model,budget,status", [
+    ("missing", 1, 404), ("missing", 2, 404), ("adapter", 1, 200),
+    ("runtime-adapter", 2, 200), (None, 1, 200),
+])
+def test_first_token_checks_decode_model_or_adapter_before_prefill(model, budget, status):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    calls = []
+
+    def send_p(request):
+        calls.append(("prefill", json.loads(request.content).get("model")))
+        return prefill_reply()
+
+    def send_d(request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [
+                {"id": "dsv41", "max_model_len": 256}, {"id": "adapter", "parent": "dsv41"},
+            ]})
+        body = json.loads(request.content)
+        if request.url.path == "/tokenize":
+            calls.append(("validate", body["model"]))
+            if model == "runtime-adapter":
+                return httpx.Response(200, json={"max_model_len": 256, "tokens": [5], "count": 1})
+            return httpx.Response(404, json={"error": {"param": "model", "message": "Model missing on D"}})
+        if body["kv_transfer_params"][protocol.FIRST_TOKEN_KEY].get("release_only"):
+            return httpx.Response(200, json={})
+        calls.append(("decode", body["model"]))
+        chunk = {"choices": [{"text": "B"}], protocol.FIRST_TOKEN_KEY: HANDOFF}
+        return httpx.Response(200, text=proxy._sse(chunk) + "data: [DONE]\n\n")
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d, decode_limit=None)
+            response = await router.post(ENDPOINT, json={**REQUEST, "model": model, "max_tokens": budget})
+            await asyncio.gather(*app.state.kv_release_tasks)
+            assert response.status_code == status
+            if status == 404:
+                assert response.json()["error"]["param"] == "model"
+                assert calls == [("validate", model)]
+            elif model == "runtime-adapter":
+                assert calls == [("validate", model), ("prefill", model), ("decode", model)]
+            else:
+                assert calls == [("prefill", model)]
+
+    asyncio.run(run())
+
+
 def test_first_token_router_preserves_prefill_404_before_streaming():
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     error = {"error": {"message": "Model missing-model does not exist", "code": 404}}
@@ -1169,6 +1343,7 @@ def test_first_token_router_preserves_prefill_404_before_streaming():
             httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
         ):
             wire_router(app, p, d)
+            app.state.decode_clients[0]["model_contexts"] = ({"missing-model": 262144}, float("inf"))
             response = await router.post(ENDPOINT, json={**REQUEST, "model": "missing-model"})
             assert response.status_code == 404
             assert response.headers["content-type"] == "application/json"
@@ -1176,6 +1351,90 @@ def test_first_token_router_preserves_prefill_404_before_streaming():
             assert not app.state.kv_release_tasks
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("seeded", [False, True])
+def test_router_rejects_prefill_redirects_in_both_paths(status, seeded):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    calls = []
+
+    def send_p(request):
+        calls.append(request.url.path)
+        return httpx.Response(status, headers={"Location": "/unexpected-generation-target"})
+
+    async def send_d(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        if params.get(protocol.FIRST_TOKEN_KEY, {}).get("release_only"):
+            return httpx.Response(200, json={})
+        assert not seeded
+        await asyncio.Event().wait()
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p), follow_redirects=True) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={**REQUEST, "stream": seeded, "stream_options": None})
+            assert response.status_code == 502 and "redirect" in response.json()["error"]["message"]
+            await asyncio.gather(*app.state.kv_release_tasks)
+            assert calls == [ENDPOINT]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_decode_discovery_shares_one_failure_and_retries_after_recovery():
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    fetch_started, finish_fetch = asyncio.Event(), asyncio.Event()
+    fetches, prefill_requests = [], []
+
+    def send_p(request):
+        prefill_requests.append(request)
+        return prefill_reply()
+
+    async def send_d(request):
+        if request.url.path == "/v1/models":
+            fetches.append(request)
+            if len(fetches) == 1:
+                fetch_started.set()
+                await finish_fetch.wait()
+                return httpx.Response(503)
+            return httpx.Response(200, json={"data": [{"id": "dsv41", "max_model_len": 128}]})
+        params = json.loads(request.content)["kv_transfer_params"]
+        assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", transport=httpx.MockTransport(send_d)) as d,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            wire_router(app, p, d, decode_limit=None)
+            data = {**REQUEST, "max_tokens": 1}
+            requests = [asyncio.create_task(router.post(ENDPOINT, json=data)) for _ in range(6)]
+            try:
+                await fetch_started.wait()
+                while app.state.decode_clients[0].get("model_context_waiters") != 6:
+                    await asyncio.sleep(0.01)
+                assert len(fetches) == 1
+                finish_fetch.set()
+                assert all(response.status_code == 502 for response in await asyncio.gather(*requests))
+                assert len(fetches) == 1 and not prefill_requests
+                assert "model_context_query" not in app.state.decode_clients[0]
+                assert (await router.post(ENDPOINT, json=data)).status_code == 200
+                assert len(fetches) == 2 and len(prefill_requests) == 1
+                await asyncio.gather(*app.state.kv_release_tasks)
+            finally:
+                finish_fetch.set()
+                for task in requests:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*requests, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
 @pytest.mark.parametrize("stage,finish_after_disconnect", [
@@ -1248,13 +1507,18 @@ def test_first_token_router_disconnects_before_first_token(stage, finish_after_d
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("scenario, status", [("connect", 502), ("reject", 404), ("gateway", 504)])
-def test_seeded_cleanup_distinguishes_prefill_delivery_and_rejection(scenario, status):
+@pytest.mark.parametrize("scenario,status", [("connect", 502), ("reject", 401), ("gateway", 504)])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_seeded_cleanup_distinguishes_prefill_delivery_and_rejection(scenario, status, disconnect):
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     reserved, releases = set(), []
+    prefill_started, finish_prefill = asyncio.Event(), asyncio.Event()
 
-    def send_p(request):
+    async def send_p(request):
         params = json.loads(request.content)["kv_transfer_params"]
+        if disconnect:
+            prefill_started.set()
+            await finish_prefill.wait()
         if scenario == "connect":
             raise httpx.ConnectError("connection refused", request=request)
         if scenario == "gateway":
@@ -1275,12 +1539,32 @@ def test_seeded_cleanup_distinguishes_prefill_delivery_and_rejection(scenario, s
             httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
         ):
             wire_router(app, p, d)
-            response = await router.post(ENDPOINT, json=REQUEST)
-            assert response.status_code == status
+            if disconnect:
+                received = asyncio.Queue()
+                received.put_nowait({"type": "http.request", "body": json.dumps(REQUEST).encode()})
+                sent = []
+
+                async def send(message):
+                    sent.append(message)
+
+                scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                         "method": "POST", "scheme": "http", "path": ENDPOINT, "query_string": b"",
+                         "headers": [(b"content-type", b"application/json")]}
+                task = asyncio.create_task(app(scope, received.get, send))
+                await prefill_started.wait()
+                received.put_nowait({"type": "http.disconnect"})
+                try:
+                    await task
+                    assert not sent
+                finally:
+                    finish_prefill.set()
+            else:
+                response = await router.post(ENDPOINT, json=REQUEST)
+                assert response.status_code == status
             await asyncio.gather(*app.state.kv_release_tasks)
             assert len(releases) == int(scenario == "gateway") and not reserved
 
-    asyncio.run(run())
+    asyncio.run(asyncio.wait_for(run(), timeout=4))
 
 
 def test_first_token_router_returns_502_and_releases_kv_for_missing_handoff():
@@ -1591,7 +1875,8 @@ def test_prefiller_discovery_retries_bootstrap_after_health_succeeds():
     asyncio.run(run())
 
 
-def test_prefill_restart_refreshes_new_requests_and_pins_in_flight_release(monkeypatch):
+@pytest.mark.parametrize("restart_before_post", [False, True])
+def test_prefill_restart_refreshes_new_requests_and_pins_in_flight_release(monkeypatch, restart_before_post):
     router = runpy.run_path(str(ROUTER_SCRIPT), init_globals={
         "global_args": NS(prefill=[("http://p:8080", 8998)], decode=["http://d:8081"]),
     })
@@ -1608,15 +1893,19 @@ def test_prefill_restart_refreshes_new_requests_and_pins_in_flight_release(monke
         if request.url.path == "/query":
             return httpx.Response(200, json={"0": {"engine_id": engine_id}})
         if request.url.path == "/v1/models":
+            if restart_before_post and engine_id == "old":
+                old_started.set()
+                await finish_old.wait()
             return httpx.Response(200, json={"data": [{"id": "dsv41", "max_model_len": 262144}]})
         params = json.loads(request.content)["kv_transfer_params"]
         transfer_id = params["transfer_id"]
         if request.url.host == "p":
             ids.append(transfer_id)
-            if len(ids) == 1:
+            request_engine_id = engine_id
+            if len(ids) == 1 and not restart_before_post:
                 old_started.set()
                 await finish_old.wait()
-            return prefill_reply()
+            return prefill_reply(engine_id=request_engine_id)
         remote_engine = params["remote_engine_id"]
         if params[protocol.FIRST_TOKEN_KEY].get("release_only"):
             releases.append((transfer_id, remote_engine))
@@ -1644,13 +1933,18 @@ def test_prefill_restart_refreshes_new_requests_and_pins_in_flight_release(monke
                 engine_id = "new"
                 while app.state.prefill_clients[0]["dp_engine_id"] != {0: "new"}:
                     await asyncio.sleep(0.01)
+                if restart_before_post:
+                    assert not ids
+                    finish_old.set()
+                    await old
                 assert (await client.post(ENDPOINT, json=REQUEST)).status_code == 200
             finally:
                 finish_old.set()
                 await old
             await asyncio.gather(*app.state.kv_release_tasks)
-            assert forwarded == {ids[0]: "old", ids[1]: "new"}
-            assert releases == [(ids[0], "old")]
+            first_engine = "new" if restart_before_post else "old"
+            assert forwarded == {ids[0]: first_engine, ids[1]: "new"}
+            assert releases == [(ids[0], first_engine)]
 
     asyncio.run(asyncio.wait_for(run(), timeout=4))
 

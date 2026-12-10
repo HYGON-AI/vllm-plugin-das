@@ -41,6 +41,7 @@ from .layer_split_config import layer_split_enabled
 from .mooncake_first_token import (
     FIRST_TOKEN_KEY,
     FIRST_TOKEN_VERSION,
+    PRODUCER_ENGINE_ID,
     ROUTER_RELEASE_BEFORE_ALLOC,
     SEEDED_TRANSFER_PREFIX,
     enabled as first_token_enabled,
@@ -759,6 +760,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
     """
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self.engine_id = engine_id
         self._l3_store = None
         self._has_compressor_state = any(isinstance(spec, CircularBufferSpec)
             for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
@@ -929,6 +931,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
                     'token_id': request.output_token_ids[0],
                     'prompt_tokens': request.num_prompt_tokens,
                     'terminal': stopped,
+                    PRODUCER_ENGINE_ID: self.engine_id,
                 }}
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:

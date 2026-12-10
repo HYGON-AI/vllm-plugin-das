@@ -1384,6 +1384,7 @@ def test_non_handoff_stops_and_aborts_keep_native_cleanup(status_name, truncated
 
 def first_token_scheduler(producer):
     scheduler = bare_scheduler()
+    scheduler.engine_id = 'p-engine'
     scheduler.is_kv_producer = producer
     scheduler.is_kv_consumer = not producer
     scheduler._has_mamba = False
@@ -1414,7 +1415,8 @@ def test_first_token_producer_uses_complete_prompt(monkeypatch, finished_by_stop
     delayed, result = scheduler.request_finished(req, ([8, 9],))
     assert delayed is not finished_by_stop
     assert result['hcu_first_token'] == {'version': 1, 'token_id': 19,
-                                         'prompt_tokens': 65, 'terminal': finished_by_stop}
+                                         'prompt_tokens': 65, 'terminal': finished_by_stop,
+                                         'producer_engine_id': 'p-engine'}
     assert windows == ([] if finished_by_stop else [65])
 
 

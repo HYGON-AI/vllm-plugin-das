@@ -91,10 +91,15 @@ def pd_fanout_field(endpoint, data):
             pass
     if endpoint == "/v1/completions":
         prompt = data.get("prompt")
-        if isinstance(prompt, list) and len(prompt) > 1 and not all(type(token) is int for token in prompt):
+        if isinstance(prompt, list):
+            prompt_count = 1 if prompt and all(type(token) is int for token in prompt) else len(prompt)
+        else:
+            prompt_count = int(prompt is not None)
+        if prompt_count > 1:
             return "prompt"
         embeds = data.get("prompt_embeds")
-        if (isinstance(embeds, list) and len(embeds) > 1) or (embeds and prompt):
+        embed_count = len(embeds) if isinstance(embeds, list) else int(embeds is not None)
+        if prompt_count + embed_count > 1:
             return "prompt_embeds"
     return None
 
@@ -174,7 +179,7 @@ async def read_decode_contexts(decode):
     try:
         client = decode["client"]
         response = await client.get("/v1/models", headers=upstream_headers("model-discovery"),
-                                    timeout=BOOTSTRAP_REQUEST_TIMEOUT)
+                                    timeout=BOOTSTRAP_REQUEST_TIMEOUT, follow_redirects=False)
         response.raise_for_status()
         payload = response.json()
         rows = payload.get("data") if isinstance(payload, dict) else None
@@ -185,20 +190,61 @@ async def read_decode_contexts(decode):
                   and length > 0}
         if not cached:
             raise ValueError("Decode model context length is unavailable")
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                parent = row.get("parent")
+                if isinstance(parent, str) and parent in cached:
+                    cached.setdefault(row["id"], cached[parent])
         return cached
     except (httpx.HTTPError, ValueError) as exc:
         raise DecodeContextUnavailable("Could not discover the decode context length") from exc
 
 
+async def refresh_decode_contexts(decode):
+    cached = await read_decode_contexts(decode)
+    decode["model_contexts"] = (cached, time.monotonic() + DECODE_METADATA_TTL)
+    return cached
+
+
 async def decode_context_limit(decode, model):
     cached, expires_at = decode.get("model_contexts", ({}, 0))
     if time.monotonic() >= expires_at:
-        async with decode.setdefault("model_context_lock", asyncio.Lock()):
-            cached, expires_at = decode.get("model_contexts", ({}, 0))
-            if time.monotonic() >= expires_at:
-                cached = await read_decode_contexts(decode)
-                decode["model_contexts"] = (cached, time.monotonic() + DECODE_METADATA_TTL)
-    return cached[model] if isinstance(model, str) and model in cached else next(iter(cached.values()))
+        query = decode.get("model_context_query")
+        if query is None:
+            query = asyncio.create_task(refresh_decode_contexts(decode))
+            decode["model_context_query"] = query
+            decode["model_context_waiters"] = 0
+        decode["model_context_waiters"] += 1
+        try:
+            cached = await asyncio.shield(query)
+        finally:
+            decode["model_context_waiters"] -= 1
+            if not decode["model_context_waiters"]:
+                del decode["model_context_query"], decode["model_context_waiters"]
+                if not query.done():
+                    query.cancel()
+                    await asyncio.gather(query, return_exceptions=True)
+                elif not query.cancelled():
+                    query.exception()
+    if model is None:
+        return next(iter(cached.values()))
+    if not isinstance(model, str) or not model:
+        raise InvalidDecodeContext("model must be a non-empty string", "model")
+    if model in cached:
+        return cached[model]
+    # D can resolve and load a runtime adapter even when it is not listed yet.
+    response = await decode["client"].post(
+        "/tokenize", json={"model": model, "prompt": "."},
+        headers=upstream_headers("model-validation"), timeout=BOOTSTRAP_REQUEST_TIMEOUT, follow_redirects=False,
+    )
+    response.raise_for_status()
+    try:
+        limit = response.json()["max_model_len"]
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("Invalid Decode context length")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise DecodeContextUnavailable("Could not discover the decode context length") from exc
+    return limit
 
 
 def start_prefill_task(tasks, coroutine, *, name):
@@ -455,7 +501,7 @@ async def send_request_to_service(
     delivery = RequestDelivery()
     try:
         response = await client_info["client"].post(
-            endpoint, json=req_data, headers=headers, extensions={"trace": delivery.trace}
+            endpoint, json=req_data, headers=headers, extensions={"trace": delivery.trace}, follow_redirects=False,
         )
         try:
             completed = time.monotonic_ns() if TTFT_PROBE else None
@@ -545,9 +591,7 @@ class FirstTokenStreamingResponse(DisconnectAwareStreamingResponse):
             try:
                 first = await self.first_frame_or_disconnect(stream, receive)
             except httpx.HTTPStatusError as exc:
-                upstream = exc.response
-                response = Response(upstream.content, status_code=upstream.status_code,
-                                    headers=upstream_response_headers(upstream))
+                response = forward_upstream_error(exc.response, self.request_id)
                 await response(scope, receive, send)
                 return
             except InvalidDecodeContext as exc:
@@ -600,6 +644,13 @@ def upstream_transport_error(message, request_id, status=502):
                                    "code": status, "request_id": request_id}}, status_code=status)
 
 
+def forward_upstream_error(upstream, request_id):
+    if upstream.is_redirect:
+        return upstream_transport_error("Upstream service returned an unsupported redirect", request_id)
+    return Response(upstream.content, status_code=upstream.status_code,
+                    headers=upstream_response_headers(upstream))
+
+
 async def get_decode_response(
     prefill_client_info: dict,
     prefill_dp_rank: int,
@@ -627,7 +678,7 @@ async def get_decode_response(
     def release_after_prefill():
         schedule_kv_release(
             prefill_task, prefill_client_info, prefill_dp_rank, decode_client_info,
-            request_id, cleanup_tasks, require_prefill_success=True, cleanup_timeout=cleanup_timeout,
+            request_id, cleanup_tasks, cleanup_timeout=cleanup_timeout,
         )
 
     delivery = RequestDelivery()
@@ -678,9 +729,7 @@ async def wait_for_legacy_response(prefill_task, decode_request, request_id, rec
             if prefill_task in done and not prefill_task.cancelled():
                 error = prefill_task.exception()
                 if isinstance(error, httpx.HTTPStatusError):
-                    upstream = error.response
-                    return Response(upstream.content, status_code=upstream.status_code,
-                                    headers=upstream_response_headers(upstream))
+                    return forward_upstream_error(error.response, request_id)
                 if isinstance(error, PrefillRequestNotDelivered):
                     return upstream_transport_error("Could not connect to the prefill service", request_id)
                 # A transport error after delivery can still leave KV for D.

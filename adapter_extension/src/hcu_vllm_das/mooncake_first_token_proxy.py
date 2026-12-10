@@ -14,7 +14,8 @@ import re
 import httpx
 
 from .mooncake_first_token import (
-    FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER, ROUTER_RELEASE_BEFORE_ALLOC,
+    DECODE_CONTEXT_LIMIT, FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, FORCE_USAGE_KEY, KV_CLEANUP_HEADER, PRODUCER_ENGINE_ID,
+    ROUTER_RELEASE_BEFORE_ALLOC,
     SEEDED_TRANSFER_PREFIX, enabled, handoff_params, identity, seed_token,
 )
 
@@ -31,6 +32,13 @@ SSE_LINE_BREAK = re.compile(br"[\r\n]")
 
 class PrefillRequestNotDelivered(Exception):
     pass
+
+
+def prefill_rejected(error):
+    return isinstance(error, PrefillRequestNotDelivered) or (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
+    )
 
 
 class InvalidDecodeContext(ValueError):
@@ -178,11 +186,13 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id, de
         "transfer_id": transfer_id,
         FIRST_TOKEN_KEY: {"version": FIRST_TOKEN_VERSION},
     }
+    if decode_max_model_len is not None:
+        body["kv_transfer_params"][FIRST_TOKEN_KEY][DECODE_CONTEXT_LIMIT] = decode_max_model_len
     delivery = RequestDelivery()
     try:
         response = await prefill["client"].post(
             endpoint, json=body, headers=upstream_headers(request_id, dp_rank),
-            extensions={"trace": delivery.trace},
+            extensions={"trace": delivery.trace}, follow_redirects=False,
         )
     except httpx.TransportError as error:
         if delivery.failed_before_delivery(error):
@@ -195,7 +205,7 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id, de
         await response.aclose()
 
 
-async def _release(prefill, dp_rank, decode, request_id, transfer_id):
+async def _release(prefill, dp_rank, decode, request_id, transfer_id, producer_engine_id=None):
     """Use the connector's abort-before-allocation notification to free P."""
     # Use the default model on D. The original model may have caused the rejection.
     body = {
@@ -213,6 +223,8 @@ async def _release(prefill, dp_rank, decode, request_id, transfer_id):
             },
         ),
     }
+    if producer_engine_id:
+        body["kv_transfer_params"]["remote_engine_id"] = producer_engine_id
     headers = upstream_headers(f"{request_id}-release")
     headers[KV_CLEANUP_HEADER] = transfer_id
     # Only seeded releases are idempotent at P. For legacy transfers retry
@@ -245,12 +257,13 @@ async def _release(prefill, dp_rank, decode, request_id, transfer_id):
 
 def schedule_kv_release(
     prefill_task, prefill, dp_rank, decode, request_id, cleanup_tasks,
-    *, transfer_id=None, require_prefill_success=False, cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT,
+    *, transfer_id=None, cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT,
 ):
     if transfer_id is None:
         transfer_id = f"xfer-{request_id}"  # Legacy Router callers.
 
     async def wait_and_release():
+        producer_engine_id = None
         try:
             result = await prefill_task
             if result is not None:
@@ -259,12 +272,14 @@ def schedule_kv_release(
                 if (handoff is not None and handoff.get("terminal") is True
                         and len(choices) == 1 and choices[0].get("finish_reason") == "stop"):
                     return
-        except Exception:
-            logger.debug("Prefill failed before cleanup for %s", request_id, exc_info=True)
-            if require_prefill_success:
+                if handoff and isinstance(engine_id := handoff.get(PRODUCER_ENGINE_ID), str):
+                    producer_engine_id = engine_id
+        except Exception as error:
+            if prefill_rejected(error):
                 return
+            logger.debug("Prefill result unavailable during cleanup for %s", request_id, exc_info=True)
         try:
-            await _release(prefill, dp_rank, decode, request_id, transfer_id)
+            await _release(prefill, dp_rank, decode, request_id, transfer_id, producer_engine_id)
         except Exception:
             logger.exception("Cannot release Mooncake prefill %s", request_id)
 
@@ -343,7 +358,7 @@ async def stream_first_token(
     decoder_acknowledged = False
     rejection_cleanup_submitted = False
     first_frame_ready = False
-    prefill_rejected = False
+    prefill_confirmed_rejected = False
     terminal = False
     try:
         # Keep the P POST alive on disconnect so cleanup can notify it as soon
@@ -367,6 +382,9 @@ async def stream_first_token(
                 "Prefiller lacks HCU first-token support; upgrade P, D and proxy together"
             )
         handoff = handoff_params(params)
+        producer_engine_id = handoff.get(PRODUCER_ENGINE_ID)
+        if not isinstance(producer_engine_id, str) or not producer_engine_id:
+            raise ValueError("Prefiller did not identify the producer of this KV transfer")
         stopped = first.get("finish_reason") == "stop"
         if (handoff.get("terminal") is True) != stopped:
             raise ValueError("Inconsistent prefill finish reason")
@@ -418,6 +436,7 @@ async def stream_first_token(
         body["kv_transfer_params"] = _consumer_params(
             prefill, dp_rank, transfer_id, handoff
         )
+        body["kv_transfer_params"]["remote_engine_id"] = producer_engine_id
         prompt_details = (result.get("usage") or {}).get("prompt_tokens_details") or {}
         cached_tokens = prompt_details.get("cached_tokens")
         if type(cached_tokens) is int and 0 <= cached_tokens <= len(prompt):
@@ -479,10 +498,7 @@ async def stream_first_token(
             raise RuntimeError("Decoder stream ended without [DONE]")
     except Exception as exc:
         if not first_frame_ready:
-            prefill_rejected = isinstance(exc, PrefillRequestNotDelivered) or (
-                isinstance(exc, httpx.HTTPStatusError)
-                and exc.response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
-            )
+            prefill_confirmed_rejected = prefill_rejected(exc)
             raise
         logger.exception("Mooncake first-token request %s failed", request_id)
         yield _sse({"error": {"message": "Mooncake first-token request failed",
@@ -491,7 +507,7 @@ async def stream_first_token(
     finally:
         # HTTP headers can arrive before D admits the request. Keep cleanup
         # available until D acknowledges the seeded token in the stream.
-        if not (decoder_acknowledged or rejection_cleanup_submitted or terminal or prefill_rejected):
+        if not (decoder_acknowledged or rejection_cleanup_submitted or terminal or prefill_confirmed_rejected):
             schedule_kv_release(
                 prefill_task, prefill, dp_rank, decode, request_id,
                 _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
