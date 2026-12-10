@@ -59,6 +59,9 @@ def apply_to_module(module: ModuleType) -> bool:
                     continue
                 if gpt_oss.is_pp_missing_parameter(name, self):
                     continue
+                if name not in params:
+                    yield name, weight
+                    continue
                 if weight.ndim != 3 or weight.shape[1] != 1:
                     raise ValueError(
                         "Expected GPT-OSS channel scales [experts, 1, channels] "

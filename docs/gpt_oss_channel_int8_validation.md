@@ -25,6 +25,10 @@ are covered by focused loading contracts, not full-model runs.
   experts for EP; replicate down-projection output scales across TP. Validate
   exact destination shapes to prevent silent broadcasting. Other weights stay
   on the original streaming loader, with pipeline-layer filtering retained.
+  Only stacked scale names that resolve directly to runtime parameters are
+  intercepted. Individual expert keys such as `experts.7.w13_weight_scale`
+  retain their original two-dimensional tensors and are delegated to Core's
+  streamed-expert loader, including its TP/EP handling.
 - Preserve eager NN-layout router validation while skipping the Python
   `callable()` check during TorchDynamo tracing. Tensor transpose and linear
   execution are unchanged.
@@ -49,9 +53,13 @@ python -m pytest -q tests/patch/test_worker_dispatcher.py \
 python tools/check_patch_test_coverage.py --json
 ```
 
-The three CPU/runtime-contract files pass 464 tests. They include all eight TP
+The three CPU/runtime-contract files pass 484 tests. They include all eight TP
 rank slices, EP slices, target precedence, idempotence, pipeline skipping,
 invalid layouts, destination-shape validation, and fullgraph router compilation.
+Sixteen forwarding contracts cover individual-expert gate/up and down scales
+with both TP ranks, EP on/off, and raw/remapped keys; the original loader keeps
+the same tensor objects and load result. This follow-up is CPU validation, not
+a new full-model accuracy or throughput measurement.
 The dispatcher inventory and static adapter-coverage checks also pass.
 
 On an HCU/ROCm device:

@@ -139,6 +139,37 @@ def test_channel_scales_reject_invalid_export_layout(shape):
         ], [])
 
 
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("use_ep", [False, True])
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+@pytest.mark.parametrize("routed", [False, True])
+def test_single_expert_scales_remain_owned_by_the_original_loader(
+    tp_rank, use_ep, projection, routed,
+):
+    module, model, captured = _loader_module(tp_size=2, tp_rank=tp_rank, use_ep=use_ep)
+    routed_prefix = "routed_experts." if routed else ""
+    name = f"layers.0.mlp.experts.{routed_prefix}7.{projection}_weight_scale"
+    weight = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+
+    def load_streamed(
+        self, ep_rank_end, ep_rank_start, heads_per_rank, head_start,
+        weights, stacked_params_mapping,
+    ):
+        assert (ep_rank_end, ep_rank_start, heads_per_rank, head_start) == (8, 4, 8, 0)
+        for streamed_name, streamed_weight in weights:
+            captured.append((streamed_name, streamed_weight))
+        return {"original-loader-result"}
+
+    module.GptOssModel._load_weights_other = load_streamed
+    patch_gpt_oss_channel_scales.apply_to_module(module)
+    loaded = model._load_weights_other(8, 4, 8, 0, iter([(name, weight)]), [])
+    expected_name = f"layers.0.mlp.experts.routed_experts.7.{projection}_weight_scale"
+    assert loaded == {"original-loader-result"}
+    assert len(captured) == 1
+    assert captured[0][0] == expected_name
+    assert captured[0][1] is weight
+
+
 def test_channel_scales_reject_shape_broadcasting():
     module, model, _ = _loader_module()
     patch_gpt_oss_channel_scales.apply_to_module(module)
