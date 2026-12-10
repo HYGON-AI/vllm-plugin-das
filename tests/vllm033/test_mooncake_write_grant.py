@@ -532,6 +532,7 @@ def test_cleanup_offer_cannot_submit_payload(cpu_sender):
 @pytest.mark.parametrize('scenario', [
     'intent_capacity', 'mixed_intent_capacity', 'unregister_before_offer',
     'unregister_before_commit', 'payload_unregister_before_offer',
+    'retry_open_deadline', 'retry_commit_deadline',
 ])
 def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, monkeypatch, scenario):
     async def run():
@@ -556,8 +557,13 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
 
         consumer.engine = SimpleNamespace(batch_unregister_memory=unregister)
         mixed = scenario == 'mixed_intent_capacity'
-        full = scenario.endswith('intent_capacity')
+        retry_deadline = scenario.startswith('retry_')
+        full = scenario.endswith('intent_capacity') or retry_deadline
         payload_only = scenario == 'payload_unregister_before_offer'
+        if payload_only:
+            monkeypatch.setattr(m.fence, 'MAX_GRANTS', 1)
+        if retry_deadline:
+            monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.25)
         if full:
             monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
             assert producer._remember_early_release('busy')
@@ -576,8 +582,11 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                 commands.append(command)
                 should_pause = (
                     (command.operation == 'open' and
-                     ((full and len(commands) == 3) or scenario.endswith('unregister_before_offer')))
-                    or (scenario == 'unregister_before_commit' and command.operation == 'commit')
+                     ((full and len(commands) == 3 and scenario != 'retry_commit_deadline')
+                      or (len(commands) == 1 and scenario.endswith('unregister_before_offer'))))
+                    or (command.operation == 'commit' and
+                        (scenario == 'unregister_before_commit'
+                         or (scenario == 'retry_commit_deadline' and len(commands) == 4)))
                 )
                 if should_pause:
                     blocked.set()
@@ -594,6 +603,14 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             pulls['data'] = m.core.PullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
         receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls))
         try:
+            if retry_deadline:
+                await blocked.wait()
+                done, _ = await asyncio.wait({receive}, timeout=0.4)
+                assert receive in done, 'cleanup retry exceeded its deadline during socket I/O'
+                await receive
+                assert pull.failed and pull.pull_tasks_count == 0
+                assert not consumer._registration.active and not consumer._grant_recoveries
+                return
             if full:
                 # Once the retry OPEN arrives, D has processed the COMMIT reply.
                 while len(commands) < 3:
@@ -613,7 +630,14 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             if payload_only:
                 await receive
                 assert consumer._failed_recv_reqs.get_nowait() == 'data'
-                assert [cmd.operation for cmd in commands] == ['open']
+                with m.fence.dealer(consumer, endpoint) as peer:
+                    digest = hashlib.sha256(b'next pull').digest()
+                    await m.fence.send(peer, 'open', 'p', data=digest)
+                    offer = await m.fence.reply(peer)
+                    assert offer.state == 'issued', 'the abandoned OPEN still occupies a grant slot'
+                    await m.fence.send(peer, 'cancel', 'p', offer.ticket)
+                    assert (await m.fence.reply(peer, offer.ticket)).state == 'closed'
+                assert [cmd.operation for cmd in commands] == ['open', 'cancel', 'open', 'cancel']
                 return
             if mixed:
                 while pull.pull_tasks_count:

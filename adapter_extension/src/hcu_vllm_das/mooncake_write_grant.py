@@ -196,7 +196,14 @@ async def receive(worker, addr, pull_metas):
                     except asyncio.CancelledError:
                         worker._handle_failed_recv(pulls, list(pulls), 'Mooncake cleanup cancelled')
                         raise
-                pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup)
+                try:
+                    # Retry batches contain only release notifications. Their
+                    # socket I/O shares the backoff budget, independent of KV writes.
+                    async with asyncio.timeout_at(deadline if delay else None):
+                        pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup)
+                except TimeoutError:
+                    # _receive_once already settled the notifications on cancellation.
+                    return
                 delay = min(5, 2 * delay) if delay else 0.05
 
         await attempts(pull_metas)
@@ -253,6 +260,14 @@ async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cl
                     for req, pull in pull_metas.items():
                         if pull.local_block_ids:
                             settle(req, 'Mooncake destination registration closed')
+                    # No COMMIT was sent. Confirm cancellation when reachable;
+                    # the owner still expires unused offers if the link is down.
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await send(sock, 'cancel', engine, ticket)
+                            await reply(sock, ticket)
+                    except (TimeoutError, zmq.ZMQError, ValueError):
+                        pass
                     return remaining
                 held = True
                 exposed = True  # An interrupted send has an ambiguous delivery result.
