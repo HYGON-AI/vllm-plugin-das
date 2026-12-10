@@ -50,7 +50,7 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
     if options is not None:
         if not supports_static_eplb:
             raise ValueError("This V41 MegaMoE path does not support static EPLB")
-        static_eplb_runtime.validate_config(config, inspect_checkpoint=False)
+        static_eplb_runtime.validate_config(config)
         if not options.recording:
             physical_experts += options.num_redundant_experts
     if (p.enable_eplb or moe.num_logical_experts != 384
