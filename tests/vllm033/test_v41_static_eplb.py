@@ -107,7 +107,7 @@ def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
     mp.spawn(_run_terminal_flush_race, args=(tmp_path, marker_created), nprocs=2)
 
 
-def _run_empty_terminal_flush(rank, directory):
+def _run_terminal_flush_retry(rank, directory, failure):
     from datetime import timedelta
     from unittest.mock import patch
 
@@ -134,16 +134,17 @@ def _run_empty_terminal_flush(rank, directory):
         with patch("vllm.distributed.get_ep_group", return_value=group), \
                 patch("vllm.distributed.get_node_count", return_value=1), \
                 patch("vllm.forward_context.get_forward_context", return_value=NS(attn_metadata={})):
-            assert session.prepare(1)
-            with pytest.raises(ValueError, match="no routed tokens across the EP group"):
-                session.step()
-            assert session.steps == session.writes == 0
-            if rank == 0:
-                assert (directory / "map.json").read_text() == "previous map"
-                assert not (directory / "map.json.load.json").exists()
-                finish.unlink()
-                start.touch()
-            dist.barrier()
+            if failure == "empty":
+                assert session.prepare(1)
+                with pytest.raises(ValueError, match="no routed tokens across the EP group"):
+                    session.step()
+                assert session.steps == session.writes == 0
+                if rank == 0:
+                    assert (directory / "map.json").read_text() == "previous map"
+                    assert not (directory / "map.json.load.json").exists()
+                    finish.unlink()
+                    start.touch()
+                dist.barrier()
             # Only the non-writer rank receives a sample. Its load must be
             # included before the writer decides whether this run is empty.
             if session.prepare(rank):
@@ -152,6 +153,21 @@ def _run_empty_terminal_flush(rank, directory):
             dist.barrier()
             if rank == 0:
                 finish.touch()
+            if failure == "summary":
+                assert session.prepare(0)
+                if rank == 0:
+                    with pytest.raises(IsADirectoryError):
+                        session.step()
+                    assert (directory / "map.json").read_text() == "previous map"
+                    (directory / "map.json.load.json").rmdir()
+                else:
+                    with pytest.raises(RuntimeError, match="publication failed on EP rank 0"):
+                        session.step()
+                assert not session._finalized
+                assert session.writes == 0 and session.last_sha256 is None
+                # The marker stays in place. Both ranks must re-enter the
+                # broadcast and publish the same counters on the next forward.
+                dist.barrier()
             assert session.prepare(0)
             session.step()
             assert not session.prepare(1)
@@ -160,14 +176,19 @@ def _run_empty_terminal_flush(rank, directory):
         dist.destroy_process_group()
 
 
-def test_stale_flush_marker_before_first_sample_reports_empty_on_every_rank(tmp_path):
+@pytest.mark.parametrize("failure", ["empty", "summary"])
+def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure):
     import json
     from hashlib import sha256
 
-    (tmp_path / "finish").touch()
+    if failure == "empty":
+        (tmp_path / "finish").touch()
+    else:
+        (tmp_path / "start").touch()
+        (tmp_path / "map.json.load.json").mkdir()
     output = tmp_path / "map.json"
     output.write_text("previous map")
-    torch.multiprocessing.spawn(_run_empty_terminal_flush, args=(tmp_path,), nprocs=2)
+    torch.multiprocessing.spawn(_run_terminal_flush_retry, args=(tmp_path, failure), nprocs=2)
     summary = json.loads((tmp_path / "map.json.load.json").read_text())
     assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
     assert summary["logical_expert_load"] == [[0, 1]]

@@ -100,6 +100,9 @@ For marker-triggered finalization, configure `record_flush_file` in place of
 `record_step_interval`. When reusing a run directory, clear both markers
 before startup. Create the finish marker after the calibration traffic has
 completed so the next forward with attention metadata can publish the map.
+All EP ranks finalize after the writer confirms publication. If publishing
+fails and the executor remains active, correct the output path and trigger
+another forward to retry with the accumulated load.
 
 V41 FP8 MegaMoE and standard HY4 also write `<expert_map_record_path>.load.json`.
 Give each marker its own path, distinct from both outputs. In the summary,
@@ -107,6 +110,8 @@ Give each marker its own path, distinct from both outputs. In the summary,
 `ep_rank0_steps` (previously `steps`) counts calibration forwards that
 advanced the writer's local step counter. It can be zero when only other
 ranks contributed tokens. The finalizing forward is excluded.
+The summary is written before replacing the deployable map. Its `map_sha256`
+identifies the map it describes.
 
 Calibration with SWA bounded replay requires `VLLM_MOE_SKIP_PADDING=1`
 (the vLLM default). The router marks replay padding with invalid expert IDs

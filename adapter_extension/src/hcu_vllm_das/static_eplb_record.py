@@ -13,6 +13,7 @@ disk is complete and loadable.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -72,29 +73,33 @@ def _document(rows, *, model_key: str, model_name: str, num_logical: int,
 def write_offline_map(path, rows, *, model_key: str, model_name: str,
                       num_logical: int, num_redundant: int) -> str:
     """Validate a proposal and atomically replace the map file. Returns its sha256."""
-    import hashlib
-
     output = Path(path).expanduser()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    raw, digest = _prepare_offline_map(output, rows, model_key=model_key, model_name=model_name,
+                                       num_logical=num_logical, num_redundant=num_redundant)
+    _atomic_write(output, raw)
+    return digest
+
+
+def _prepare_offline_map(output, rows, *, model_key, model_name, num_logical, num_redundant):
     payload = json.dumps(_document(rows, model_key=model_key, model_name=model_name,
                                    num_logical=num_logical,
                                    num_redundant=num_redundant), sort_keys=True)
     raw = payload.encode()
+    digest = hashlib.sha256(raw).hexdigest()
     # Build the plan the loader would build, so an unusable proposal is rejected
     # here instead of at the next deployment.
     StaticEplbPlan(
         model_key=model_key,
         model_name=model_name,
         source_path=str(output.resolve().parent / output.name),
-        source_sha256=hashlib.sha256(raw).hexdigest(),
+        source_sha256=digest,
         record_kind='proposal',
         _map_values=tuple(rows),
         num_logical_experts=num_logical,
         num_physical_experts=num_logical + num_redundant,
         num_redundant_experts=num_redundant,
     )
-    _atomic_write(output, raw)
-    return hashlib.sha256(raw).hexdigest()
+    return raw, digest
 
 
 def _atomic_write(output: Path, raw: bytes) -> None:
@@ -276,7 +281,7 @@ class RecordSession:
 
     def flush(self, *, terminal: bool = False) -> str | None:
         """Sum load across EP ranks and rewrite the proposal from rank 0."""
-        from vllm.distributed import get_ep_group, get_node_count
+        from vllm.distributed import get_ep_group
 
         group = get_ep_group()
         if self.flush_file is not None:
@@ -287,7 +292,8 @@ class RecordSession:
         else:
             total = self.load.detach().clone()
             reduce_group = group.device_group
-        if torch.distributed.is_initialized():
+        distributed = torch.distributed.is_initialized()
+        if distributed:
             torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM,
                                          group=reduce_group)
         if int(total.sum().item()) == 0:
@@ -300,17 +306,36 @@ class RecordSession:
                     'calibration traffic before requesting a new map.')
             return None
         device_group = group.device_group
-        if device_group.rank() != 0:
-            return None
+        digest = None
+        error = None
+        if device_group.rank() == 0:
+            try:
+                digest = self._publish(total, num_ranks=device_group.size())
+            except Exception as exc:
+                error = exc
+        if terminal and distributed:
+            # Every rank must learn the result of publication before step()
+            # can stop participating in the marker broadcast.
+            published = torch.tensor([int(digest is not None)], dtype=torch.int32, device='cpu')
+            torch.distributed.broadcast(published, src=group.ranks[0], group=group.cpu_group)
+            if not published.item() and error is None:
+                raise RuntimeError('Static EPLB calibration publication failed on EP rank 0')
+        if error is not None:
+            raise error
+        return digest
+
+    def _publish(self, total, *, num_ranks):
+        from vllm.distributed import get_node_count
+
         rows = propose_rows(
             total,
             num_physical=self.num_logical + self.options.num_redundant_experts,
             num_groups=self.num_groups,
             num_nodes=get_node_count(),
-            num_ranks=device_group.size(),
+            num_ranks=num_ranks,
         )
         output = Path(self.options.expert_map_record_path).expanduser()
-        self.last_sha256 = write_offline_map(
+        raw, digest = _prepare_offline_map(
             output, rows,
             model_key=self.model_key,
             model_name=self.cfg.model_config.model,
@@ -319,11 +344,15 @@ class RecordSession:
         )
         summary_path = load_summary_path(self.cfg, output)
         if summary_path is not None:
-            summary = summarize_load(total, rows, num_ranks=device_group.size())
-            summary.update(map_sha256=self.last_sha256, ep_rank0_steps=self.steps,
+            summary = summarize_load(total, rows, num_ranks=num_ranks)
+            summary.update(map_sha256=digest, ep_rank0_steps=self.steps,
                            model_name=self.cfg.model_config.model)
             _atomic_write(summary_path,
                           json.dumps(summary, sort_keys=True, allow_nan=False).encode())
+        # Publish the deployable map last. If publishing it fails after the
+        # summary was written, the summary digest identifies the mismatch.
+        _atomic_write(output, raw)
+        self.last_sha256 = digest
         self.writes += 1
         if self._logger is not None:
             self._logger.info(
@@ -333,7 +362,7 @@ class RecordSession:
                 self.last_sha256, len(rows),
                 self.num_logical + self.options.num_redundant_experts,
                 self.options.num_redundant_experts)
-        return self.last_sha256
+        return digest
 
 
 __all__ = [
