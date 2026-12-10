@@ -25,7 +25,7 @@ from starlette.requests import ClientDisconnect
 
 from hcu_vllm_das.mooncake_first_token import KV_CLEANUP_HEADER
 from hcu_vllm_das.mooncake_first_token_proxy import (
-    BEFORE_DELIVERY_ERRORS,
+    RequestDelivery,
     eligible,
     schedule_kv_release,
     stream_first_token,
@@ -330,6 +330,10 @@ def get_next_client(app, service_type: str):
         raise ValueError(f"Unknown service type: {service_type}")
 
 
+class PrefillRequestNotDelivered(Exception):
+    pass
+
+
 async def send_request_to_service(
     client_info: dict, dp_rank: int, endpoint: str, req_data: dict, request_id: str
 ):
@@ -358,9 +362,10 @@ async def send_request_to_service(
     headers = upstream_headers(request_id, dp_rank)
 
     started = time.monotonic_ns() if TTFT_PROBE else None
+    delivery = RequestDelivery()
     try:
         response = await client_info["client"].post(
-            endpoint, json=req_data, headers=headers
+            endpoint, json=req_data, headers=headers, extensions={"trace": delivery.trace}
         )
         try:
             completed = time.monotonic_ns() if TTFT_PROBE else None
@@ -378,6 +383,8 @@ async def send_request_to_service(
         if TTFT_PROBE:
             trace_ttft("p_http_error", request_id=request_id,
                        transfer_id=f"xfer-{request_id}", error=type(error).__name__)
+        if delivery.failed_before_delivery(error):
+            raise PrefillRequestNotDelivered(str(error)) from error
         raise
 
 
@@ -526,43 +533,19 @@ async def get_decode_response(
             request_id, cleanup_tasks, require_prefill_success=True,
         )
 
-    decode_headers_started = False
-    proxy_tunnel_started = False
-    connection_setup_cancelled = False
-
-    async def trace_delivery(event, info):
-        nonlocal decode_headers_started, proxy_tunnel_started, connection_setup_cancelled
-        if event in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
-            # httpcore shares the trace callback with the proxy's CONNECT.
-            # CONNECT establishes the tunnel before the Decode POST is sent.
-            if getattr(info.get("request"), "method", None) == b"CONNECT":
-                proxy_tunnel_started = True
-            else:
-                decode_headers_started = True
-        elif event in (
-            "connection.connect_tcp.failed",
-            "connection.start_tls.failed",
-            "proxy.start_tls.failed",
-            "http_proxy.start_tls.failed",
-        ):
-            connection_setup_cancelled = isinstance(info.get("exception"), asyncio.CancelledError)
-
+    delivery = RequestDelivery()
     client = decode_client_info["client"]
     request = client.build_request(
-        "POST", endpoint, json=req_data, headers=headers, extensions={"trace": trace_delivery}
+        "POST", endpoint, json=req_data, headers=headers, extensions={"trace": delivery.trace}
     )
     try:
         response = await client.send(request, stream=True)
-    except asyncio.CancelledError:
-        # Cancellation alone cannot tell us whether D got the request.
-        # The connection or proxy tunnel was still being set up if it was
-        # cancelled before the Decode headers began.
-        if not decode_headers_started and (connection_setup_cancelled or proxy_tunnel_started):
-            release_after_prefill()
-        raise
-    except BEFORE_DELIVERY_ERRORS:
-        # These failures precede delivery. A read/write failure may follow admission.
+    except (asyncio.CancelledError, httpx.TransportError) as error:
+        if not delivery.failed_before_delivery(error):
+            raise
         release_after_prefill()
+        if isinstance(error, asyncio.CancelledError):
+            raise
         return upstream_transport_error("Could not connect to the decode service", request_id)
     streaming_response = None
     try:
@@ -598,7 +581,7 @@ async def wait_for_legacy_response(prefill_task, decode_request, request_id, rec
                     upstream = error.response
                     return Response(upstream.content, status_code=upstream.status_code,
                                     headers=upstream_response_headers(upstream))
-                if isinstance(error, BEFORE_DELIVERY_ERRORS):
+                if isinstance(error, PrefillRequestNotDelivered):
                     return upstream_transport_error("Could not connect to the prefill service", request_id)
                 # A transport error after delivery can still leave KV for D.
             if decode_task in done:

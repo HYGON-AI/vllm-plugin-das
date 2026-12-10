@@ -672,6 +672,119 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("proxy_side,closed_at,failed_tunnels", [
+    ("decode", "connect", 1), ("decode", "connect", 2),
+    ("prefill", "connect", 1), ("decode", "post", 0), ("prefill", "post", 0),
+])
+def test_legacy_router_handles_proxy_eof_before_and_after_post(
+    monkeypatch, proxy_side, closed_at, failed_tunnels,
+):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    decode_started, decode_cancelled, prefill_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    origin = "d" if proxy_side == "decode" else "p"
+    wires, producer_ids, consumer_ids = [], [], []
+
+    class Wire:
+        def __init__(self, tunnel_fails):
+            self.tunnel_fails = tunnel_fails
+            self.tunnel_open = False
+            self.connect_writes = []
+            self.post_writes = []
+
+        async def write(self, buffer, timeout=None):
+            (self.post_writes if self.tunnel_open else self.connect_writes).append(buffer)
+
+        async def read(self, max_bytes, timeout=None):
+            if not self.tunnel_open:
+                if self.tunnel_fails:
+                    if proxy_side == "prefill":
+                        await decode_started.wait()
+                    else:
+                        await prefill_finished.wait()
+                    return b""
+                self.tunnel_open = True
+                return b"HTTP/1.1 200 Connection Established\r\n\r\n"
+            if closed_at == "post":
+                return b""
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            assert server_hostname == origin
+            return self
+
+        async def aclose(self):
+            pass
+
+        def get_extra_info(self, name):
+            return None
+
+    async def connect_tcp(**kwargs):
+        assert kwargs["host"] == "proxy.test"
+        wire = Wire(len(wires) < failed_tunnels)
+        wires.append(wire)
+        return wire
+
+    async def other_backend(request):
+        params = json.loads(request.content)["kv_transfer_params"]
+        if proxy_side == "decode":
+            producer_ids.append(params["transfer_id"])
+            prefill_finished.set()
+            return httpx.Response(200, json={})
+        assert protocol.FIRST_TOKEN_KEY not in params
+        consumer_ids.append(params["transfer_id"])
+        decode_started.set()
+        if closed_at == "post":
+            await asyncio.gather(*app.state.prefill_tasks, return_exceptions=True)
+            return httpx.Response(200, json={"choices": []})
+        try:
+            await asyncio.Event().wait()
+        finally:
+            decode_cancelled.set()
+
+    async def run():
+        monkeypatch.delenv("https_proxy", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
+        monkeypatch.setenv("NO_PROXY", "")
+        url = f"https://{origin}"
+        async with (
+            httpx.AsyncClient(base_url=url, timeout=None) as proxied,
+            httpx.AsyncClient(base_url="http://other", transport=httpx.MockTransport(other_backend)) as other,
+            httpx.AsyncClient(base_url="http://router", transport=httpx.ASGITransport(app=app)) as router,
+        ):
+            backend = proxied._transport_for_url(httpx.URL(url))._pool._network_backend
+            monkeypatch.setattr(backend, "connect_tcp", connect_tcp)
+            p, d = (other, proxied) if proxy_side == "decode" else (proxied, other)
+            wire_router(app, p, d)
+            response = await router.post(ENDPOINT, json={**REQUEST, "stream": False, "stream_options": None})
+            await asyncio.gather(*app.state.kv_release_tasks)
+            posts = []
+            for wire in wires:
+                assert b"".join(wire.connect_writes).startswith(f"CONNECT {origin}:443 HTTP/1.1\r\n".encode())
+                if wire.post_writes:
+                    headers, _, body = b"".join(wire.post_writes).partition(b"\r\n\r\n")
+                    assert headers.startswith(b"POST /v1/completions HTTP/1.1\r\n")
+                    posts.append(json.loads(body)["kv_transfer_params"])
+            if proxy_side == "decode":
+                assert response.status_code == response.json()["error"]["code"] == 502
+                assert len(posts) == 1 and producer_ids == [posts[0]["transfer_id"]]
+                assert len(wires) == failed_tunnels + 1
+                if closed_at == "connect":
+                    assert posts[0][protocol.FIRST_TOKEN_KEY]["release_only"] is True
+                else:
+                    assert protocol.FIRST_TOKEN_KEY not in posts[0]
+            else:
+                assert len(wires) == 1 and len(consumer_ids) == 1
+                if closed_at == "connect":
+                    assert response.status_code == response.json()["error"]["code"] == 502
+                    assert decode_cancelled.is_set() and not posts
+                else:
+                    assert response.status_code == 200 and response.json() == {"choices": []}
+                    assert len(posts) == 1 and consumer_ids == [posts[0]["transfer_id"]]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 @pytest.mark.parametrize("seeded", [False, True])
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
 def test_router_disconnect_closes_decode_after_first_chunk(seeded, spec_version):

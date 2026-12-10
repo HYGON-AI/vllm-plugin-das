@@ -28,6 +28,41 @@ RELEASE_ATTEMPTS = 3
 SSE_LINE_BREAK = re.compile(br"[\r\n]")
 
 
+class RequestDelivery:
+    """Track positive evidence that an HTTPX request failed before delivery."""
+
+    def __init__(self):
+        self.origin_headers_started = False
+        self.proxy_tunnel_started = False
+        self.connection_setup_failed = False
+
+    async def trace(self, event, info):
+        if event in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
+            # Proxied HTTPS uses the same trace callback for CONNECT and POST.
+            if getattr(info.get("request"), "method", None) == b"CONNECT":
+                self.proxy_tunnel_started = True
+            else:
+                self.origin_headers_started = True
+        elif event in (
+            "connection.connect_tcp.failed",
+            "connection.start_tls.failed",
+            "proxy.start_tls.failed",
+            "http_proxy.start_tls.failed",
+        ):
+            self.connection_setup_failed = True
+
+    def failed_before_delivery(self, error):
+        if self.origin_headers_started:
+            return False
+        if isinstance(error, BEFORE_DELIVERY_ERRORS):
+            return True
+        # A proxy can drop the tunnel during CONNECT, which HTTPX reports
+        # as a RemoteProtocolError even though no origin request was sent.
+        return isinstance(error, (httpx.TransportError, asyncio.CancelledError)) and (
+            self.connection_setup_failed or self.proxy_tunnel_started
+        )
+
+
 def eligible(endpoint, data):
     if not enabled():
         return False
@@ -157,15 +192,17 @@ async def _release(prefill, dp_rank, decode, request_id, transfer_id):
     # Only seeded releases are idempotent at P. For legacy transfers retry
     # transport failures only when the request could not have reached D.
     seeded = transfer_id.startswith(SEEDED_TRANSFER_PREFIX)
-    transport_errors = RETRYABLE_RELEASE_ERRORS if seeded else BEFORE_DELIVERY_ERRORS
     for attempt in range(RELEASE_ATTEMPTS):
         last_attempt = attempt == RELEASE_ATTEMPTS - 1
+        delivery = RequestDelivery()
         try:
             response = await decode["client"].post(
-                "/v1/completions", json=body, headers=headers, timeout=10
+                "/v1/completions", json=body, headers=headers, timeout=10,
+                extensions={"trace": delivery.trace},
             )
-        except transport_errors:
-            if last_attempt:
+        except httpx.TransportError as error:
+            if last_attempt or not (delivery.failed_before_delivery(error)
+                                    or (seeded and isinstance(error, RETRYABLE_RELEASE_ERRORS))):
                 raise
         else:
             try:
