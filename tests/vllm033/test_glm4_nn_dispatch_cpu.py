@@ -109,6 +109,8 @@ def test_pooling_with_core_score_head_skips_nn_before_host_admission(
     assert config.head_dtype == (torch.float32 if head_dtype is None else torch.bfloat16)
     score = ReplicatedLinear(4, 1, bias=False, params_dtype=config.head_dtype,
                              prefix="score", disable_tp=True)
+    score._cpu_skip_gemm_dispatch = True
+    score.quant_method.process_weights_after_loading(score)
     model = torch.nn.Module()
     model.score = score
     worker.model_runner = SimpleNamespace(model=model)

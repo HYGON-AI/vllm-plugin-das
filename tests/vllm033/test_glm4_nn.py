@@ -16,6 +16,125 @@ def layer(p):
     return m
 
 
+def test_uva_offloaded_weight_retains_core_storage_and_dispatch():
+    projection = layer(param(torch.randn(6, 4, dtype=torch.bfloat16), 0, 1))
+    weight = projection.weight
+    weight._vllm_is_uva_offloaded = True
+    pointer, strides = weight.data_ptr(), weight.stride()
+    dispatch = projection.quant_method._gemm_impl
+    expected = weight.detach().clone()
+
+    assert not pack_linear(projection)
+
+    assert projection.weight is weight
+    assert weight.data_ptr() == pointer and weight.stride() == strides
+    assert weight._vllm_is_uva_offloaded
+    assert projection.quant_method._gemm_impl is dispatch
+    torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("max_tensors_per_shard", [1, 2, 3])
+def test_sharded_export_bounds_live_cpu_copies_to_current_shard(
+    tmp_path, monkeypatch, max_tensors_per_shard,
+):
+    import weakref
+    from safetensors import torch as safetensors_torch
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader import ShardedStateLoader
+    from hcu_vllm_das.glm4_nn import _save_sharded_state
+
+    model = torch.nn.Module()
+    restored = torch.nn.Module()
+    expected = {}
+    pointers = {}
+    for index in range(8):
+        name = f"projection_{index}"
+        projection = layer(param(torch.randn(32, 32, dtype=torch.bfloat16), 0, 1))
+        model.add_module(name, projection)
+        restored.add_module(name, layer(param(torch.empty_like(projection.weight), 0, 1)))
+        expected[name + ".weight"] = projection.weight.detach().clone()
+        pack_linear(projection)
+        pointers[name] = projection.weight.data_ptr()
+    model.alias = model.projection_0
+    restored.alias = restored.projection_0
+    original_to = torch.Tensor.to
+    original_save = safetensors_torch.save_file
+    copies, live_counts = [], []
+
+    def track_copy(tensor, *args, **kwargs):
+        result = original_to(tensor, *args, **kwargs)
+        if not tensor.is_contiguous() and kwargs.get("copy"):
+            copies.append(weakref.ref(result))
+        return result
+
+    def track_save(tensors, filename, **kwargs):
+        live_counts.append(sum(reference() is not None for reference in copies))
+        assert live_counts[-1] <= max_tensors_per_shard
+        original_save(tensors, filename, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", track_copy)
+    monkeypatch.setattr(safetensors_torch, "save_file", track_save)
+    monkeypatch.setattr(ShardedStateLoader, "_render_default_pattern", staticmethod(
+        lambda pattern=None, *, part: f"model-rank-0-part-{part}.safetensors",
+    ))
+
+    _save_sharded_state(NS(model_runner=NS(model=model)), str(tmp_path),
+                        max_size=2048 * max_tensors_per_shard)
+
+    assert len(copies) == 8
+    assert len(live_counts) == (8 + max_tensors_per_shard - 1) // max_tensors_per_shard
+    assert all(reference() is None for reference in copies)
+    loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None))
+    for name, projection in model.named_children():
+        assert projection.weight.data_ptr() == pointers[name]
+        torch.testing.assert_close(restored.get_submodule(name).weight,
+                                   expected[name + ".weight"], rtol=0, atol=0)
+    assert restored.alias.weight is restored.projection_0.weight
+
+
+@pytest.mark.parametrize("max_size", [None, 2048, 3072, 4096])
+@pytest.mark.parametrize("pattern", [None, "weights-{rank}-{part}.safetensors"])
+def test_streaming_export_preserves_core_filenames_keys_and_values(
+    tmp_path, monkeypatch, max_size, pattern,
+):
+    from safetensors.torch import load_file
+    import vllm.distributed as distributed
+    from vllm.model_executor.model_loader import ShardedStateLoader
+    from hcu_vllm_das.glm4_nn import _LogicalCheckpoint, _save_sharded_state
+
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(distributed, "get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: NS(world_size=1))
+    monkeypatch.setattr(distributed, "get_pp_group", lambda: NS(world_size=1))
+    model = torch.nn.Module()
+    for index in range(3):
+        projection = layer(param(torch.randn(32, 32, dtype=torch.bfloat16), 0, 1))
+        model.add_module(f"projection_{index}", projection)
+        pack_linear(projection)
+    model.alias = model.projection_0
+    model.register_buffer("buffer", torch.arange(8))
+    model.register_buffer("slice", model.buffer[2:4])
+    model.register_buffer("empty", torch.empty(0))
+    reference, actual = tmp_path / "reference", tmp_path / "actual"
+    reference.mkdir()
+    actual.mkdir()
+
+    ShardedStateLoader.save_model(_LogicalCheckpoint(model), str(reference),
+                                 pattern=pattern, max_size=max_size)
+    _save_sharded_state(NS(model_runner=NS(model=model)), str(actual),
+                        pattern=pattern, max_size=max_size)
+
+    assert sorted(path.name for path in reference.iterdir()) == sorted(
+        path.name for path in actual.iterdir())
+    for path in reference.iterdir():
+        expected = load_file(path)
+        tensors = load_file(actual / path.name)
+        assert tensors.keys() == expected.keys()
+        for name, tensor in tensors.items():
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("output_size,input_size", [(1, 4), (6, 1), (1, 1), (6, 4)])
 @pytest.mark.parametrize("batch_shape", [(), (3,), (2, 3)])
 @pytest.mark.parametrize("with_bias", [False, True])

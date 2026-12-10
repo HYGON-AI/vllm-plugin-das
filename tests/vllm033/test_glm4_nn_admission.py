@@ -103,6 +103,42 @@ def test_admitted_gfx936_pp1_still_packs_core_linear(admission):
     admission.exporter.assert_called_once_with(admission.context.worker)
 
 
+@pytest.mark.parametrize("include_resident", [False, True])
+def test_uva_marked_layers_keep_core_dispatch_with_or_without_resident_weights(
+    admission, include_resident,
+):
+    class OffloadedWeight:
+        _vllm_is_uva_offloaded = True
+
+        @property
+        def is_cuda(self):
+            pytest.fail("offloaded weight reached NN device validation")
+
+    offloaded = admission.linear.LinearBase()
+    offloaded.weight = OffloadedWeight()
+    layers = [("offloaded", offloaded)]
+    if include_resident:
+        resident = admission.linear.LinearBase()
+        resident.quant_method = admission.linear.UnquantizedLinearMethod()
+        official_gemm = Mock()
+        official_gemm.__module__ = "vllm.model_executor.layers.utils"
+        resident.quant_method._gemm_impl = official_gemm
+        resident.weight = SimpleNamespace(is_cuda=True,
+                                         dtype=admission.config.model_config.dtype)
+        layers.append(("resident", resident))
+    model = SimpleNamespace(named_modules=lambda: layers)
+    admission.context.worker = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+
+    admission.policy.after_load(admission.context)
+
+    if include_resident:
+        admission.pack.assert_called_once_with(resident)
+        admission.exporter.assert_called_once_with(admission.context.worker)
+    else:
+        admission.pack.assert_not_called()
+        admission.exporter.assert_not_called()
+
+
 @pytest.mark.parametrize("excluded", ["model", "quantization", "dtype", "sleep"])
 def test_other_model_contracts_return_before_hardware_admission(admission, excluded):
     model = admission.config.model_config

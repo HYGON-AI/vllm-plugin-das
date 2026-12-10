@@ -26,6 +26,8 @@ def pack_linear(layer):
     """Keep parameter identity, logical shape and loader metadata unchanged."""
     import torch
     weight = layer.weight
+    if getattr(weight, "_vllm_is_uva_offloaded", False):
+        return False
     if weight.ndim != 2 or weight.dtype != torch.bfloat16:
         raise RuntimeError("GLM4 NN requires a BF16 matrix")
     method = layer.quant_method
@@ -51,16 +53,15 @@ class _LogicalCheckpoint:
     def named_parameters(self, *args, **kwargs):
         return self.model.named_parameters(*args, **kwargs)
 
-    def state_dict(self):
-        import torch
+    def source_groups(self):
         state = self.model.state_dict()
-        views = {}
-        copies = {}
+        groups = {}
         for name, tensor in state.items():
             if not tensor.numel():
                 continue
             storage = (tensor.device, tensor.untyped_storage().data_ptr())
-            previous = views.setdefault(storage, tensor)
+            group = groups.setdefault(storage, {})
+            previous = next(iter(group.values()), tensor)
             if not tensor.is_contiguous() or not previous.is_contiguous():
                 if (tensor.dtype != previous.dtype
                         or tensor.storage_offset() != previous.storage_offset()
@@ -69,21 +70,52 @@ class _LogicalCheckpoint:
                     raise RuntimeError(
                         "GLM4 NN cannot export distinct views of shared storage: " + name
                     )
+            group[name] = tensor
+        return state, groups
+
+    def state_dict(self):
+        import torch
+        state, groups = self.source_groups()
+        for group in groups.values():
+            tensor = next(iter(group.values()))
             if not tensor.is_contiguous():
-                if storage not in copies:
-                    copies[storage] = tensor.to(
-                        device="cpu", copy=True, memory_format=torch.contiguous_format,
-                    )
-                state[name] = copies[storage]
+                copy = tensor.to(
+                    device="cpu", copy=True, memory_format=torch.contiguous_format,
+                )
+                for name in group:
+                    state[name] = copy
         return state
 
 
 def _save_sharded_state(worker, path, pattern=None, max_size=None):
+    import os
+    import torch
+    from safetensors.torch import save_file
     from vllm.model_executor.model_loader import ShardedStateLoader
-    ShardedStateLoader.save_model(
-        _LogicalCheckpoint(worker.model_runner.model), path,
-        pattern=pattern, max_size=max_size,
-    )
+
+    _, groups = _LogicalCheckpoint(worker.model_runner.model).source_groups()
+    state = {}
+    for group in groups.values():
+        if all(tensor.is_contiguous() for tensor in group.values()):
+            state.update(ShardedStateLoader._filter_subtensors(group))
+        else:
+            name = min(group)
+            state[name] = group[name]
+    part, part_index, total_size = {}, 0, 0
+    for name, tensor in state.items():
+        size = tensor.nelement() * tensor.element_size()
+        if part and max_size is not None and total_size + size > max_size:
+            filename = ShardedStateLoader._render_default_pattern(pattern, part=part_index)
+            save_file(part, os.path.join(path, filename))
+            part, total_size = {}, 0
+            part_index += 1
+        part[name] = tensor if tensor.is_contiguous() else tensor.to(
+            device="cpu", copy=True, memory_format=torch.contiguous_format,
+        )
+        total_size += size
+    if part:
+        filename = ShardedStateLoader._render_default_pattern(pattern, part=part_index)
+        save_file(part, os.path.join(path, filename))
 
 
 def _install_sharded_state_export(worker):
@@ -130,8 +162,12 @@ def after_load(context):
     runner = context.worker.model_runner
     model = runner.model
     candidates = []
+    offloaded = False
     for name, layer in model.named_modules():
         if not isinstance(layer, LinearBase):
+            continue
+        if getattr(layer.weight, "_vllm_is_uva_offloaded", False):
+            offloaded = True
             continue
         if type(layer.quant_method) is not UnquantizedLinearMethod:
             raise RuntimeError("GLM4 NN encountered a foreign Linear method: " + name)
@@ -142,6 +178,8 @@ def after_load(context):
             raise RuntimeError("GLM4 NN refuses foreign GEMM dispatch: " + name)
         candidates.append((name, layer))
     if not candidates:
+        if offloaded:
+            return
         raise RuntimeError("GLM4 NN found no Core Linear modules")
     _install_sharded_state_export(context.worker)
     count = sum(pack_linear(layer) for _, layer in candidates)

@@ -15,22 +15,32 @@ Likewise, any nonzero `offload_config.uva.cpu_offload_gb` or
 `offload_config.prefetch.offload_group_size` skips NN before host admission,
 leaving CPU/UVA and prefetch weight ownership to Core. This includes UVA-backed
 weights that still report an accelerator device. Zero-valued offload settings
-retain NN admission. Packing allocates explicit `(1, N)` strides, including
+retain NN admission only for resident weights. Independently check each
+Parameter's `_vllm_is_uva_offloaded` marker both in post-load selection and in
+`pack_linear`: marked weights keep their storage, stride and original GEMM,
+even when the configuration does not report offloading. An all-offloaded model
+does not install the NN exporter. Packing allocates explicit `(1, N)` strides, including
 single-output and single-input BF16 Linear layers.
 
 Optimized Worker instances adapt `save_sharded_state` only at the export boundary.
-The official ShardedStateLoader receives a contiguous logical CPU snapshot of
-noncontiguous weights; live parameters, pointers, loaders and `state_dict()` stay
-unchanged. Export requires host memory for that snapshot, not another full GPU
-weight copy. Reload into a fresh Core-layout model before applying NN packing.
-Exact aliases of a packed weight reuse one contiguous snapshot, allowing Core's
-sharded saver and loader to retain their shared-weight deduplication contract.
+Preflight storage groups without copying weights, deduplicate exact NN aliases
+using Core's smallest-name rule, and retain Core's filtering for contiguous
+storage groups. Serialize with the official filename renderer and safetensors
+format, creating contiguous logical CPU copies only for the current shard.
+Release those copies before converting the next shard. With an explicit
+`max_size`, additional NN CPU copies are bounded by one shard or one oversized
+tensor, not all NN projections; `max_size=None` still means one unlimited shard.
+Live parameters, pointers, loaders and normal `state_dict()` stay unchanged.
+Reload into a fresh Core-layout model before applying NN packing. Exact aliases
+of a packed weight are written once so the Core loader can deduplicate them.
 Distinct views of shared storage involving a noncontiguous tensor are refused
 explicitly rather than independently copied into a checkpoint that may not reload.
-The export view forwards `named_parameters()` options and parameter identities,
-so a Qwen NN saver installed earlier in the process can inspect GLM parameters
-before forwarding to the official saver. CPU regressions cover this composition
-without changing live weights or the normal `state_dict()` alias semantics.
+The instance-local exporter does not replace or invoke a global Qwen NN saver;
+installing that saver earlier in the process leaves GLM export unchanged. The
+logical checkpoint snapshot helper still forwards `named_parameters()` options
+and identities. CPU regressions cover composition, tied-weight disk reload,
+one/two/three-tensor shard copy lifetimes, and filename/key/value parity with
+the Core saver for eight size/pattern combinations, without changing live weights.
 CPU tests cover real Core save/load and inference after repacking; this follow-up
 does not claim a new full-model GPU export or sleep/wake qualification.
 Boundary regressions also cover singleton Linear dimensions, tied-weight
