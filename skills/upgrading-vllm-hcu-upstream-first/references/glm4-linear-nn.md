@@ -7,6 +7,10 @@ execution and without accessing the worker model. Admitted BF16 gfx936 still
 rejects PP>1 and batch-invariant execution. The source CI tier runs
 `tests/vllm033/test_glm4_nn_admission.py` without Torch/Core/device dependencies;
 these control-flow contracts do not replace the historical model accuracy gate.
+When registering `das_hcu_glm4_nn`, keep the exact `EXPECTED_ENTRY_POINTS`
+table in `tests/vllm033/test_package_boundary.py` synchronized. Both source
+metadata and a freshly built wheel must expose this extension without adding
+Core platform/general plugin entry points; do not weaken the exact assertions.
 028 source: Plugin52c7bf4 linear.py, feature introduction3e119f0. Reuse official033 loaders and only transform after loading rather than copying the old Linear hierarchy.
 Validation2026-12-09: TP2 FLASH_ATTN service and HumanEval145/164=88.41%, versus prior143/164=87.20%; same max_tokens30000, temperature0, top_p1, batch8, seed42. Full Graph/compile model execution succeeded. Real rank0/rank1 computation graphs reference glm4_nn.nn_gemm for QKV/o_proj/gate_up/down_proj. Component BF16 CPU/GPU, changed-input Graph, parameter identity/reload and actual Core QKV/merged/row parameter loaders at TP2/TP8 passed. Source evidence in model workspace tool/glm4-nn-validation; report run/20261209_151400/20261209_152837/reports/default_model/humaneval.json.
 This qualifies this model/configuration and NN migration, not all028 shared optimizations, other checkpoints/topologies or a performance speedup. No controlled throughput/latency A/B was run. Retain the user's test.sh command array unchanged; test used physical2,3 and port8203 to preserve original service.
