@@ -19,6 +19,7 @@ _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
 _PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
+_MOONCAKE_PCP_REQUEST_SENDER_SWITCH = "VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER"
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -72,6 +73,11 @@ def prefill_gather_enabled() -> bool:
     return _flag(_PREFILL_GATHER_SWITCH, default=False)
 
 
+def mooncake_pcp_request_sender_enabled() -> bool:
+    """Route each Mooncake transfer ID to one PCP replica when opted in."""
+    return _flag(_MOONCAKE_PCP_REQUEST_SENDER_SWITCH, default=False)
+
+
 def validate_prefill_compile_factor(vllm_envs: object) -> None:
     registry = getattr(vllm_envs, "environment_variables", None)
     if not isinstance(registry, dict) or not callable(
@@ -121,8 +127,14 @@ def register_compile_factors(vllm_envs: object) -> None:
     registry.update(factors)
 
 
-__all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "fp8_fusions_enabled", "register_compile_factors"]
+__all__ = [
+    "custom_ops_enabled",
+    "dsv41_profile_worker_enabled",
+    "mooncake_pcp_request_sender_enabled",
+    "rms_norm_enabled",
+    "fp8_fusions_enabled",
+    "register_compile_factors",
+]
 
 
 def prefill_ep_idle_enabled() -> bool:

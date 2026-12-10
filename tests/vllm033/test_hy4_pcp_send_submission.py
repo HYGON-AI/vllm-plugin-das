@@ -48,6 +48,7 @@ def lifecycle(monkeypatch):
         worker.finished_recving_reqs = set()
         worker._failed_recv_reqs = queue.Queue()
         worker._invalid_block_ids = queue.Queue()
+        worker._is_hma_required = True
         worker.xfer_stats = MooncakeKVConnectorStats()
         connector = object.__new__(owned.MooncakeConnector)
         connector.connector_worker = worker
@@ -162,6 +163,26 @@ def test_consumer_and_both_roles_retain_native_post_forward_submission(lifecycle
         assert not state.calls
         state.runner.post_forward(set())
         assert state.calls == [data]
+
+
+def test_hma_receive_failure_reaches_native_runner_output(lifecycle):
+    with lifecycle(producer=False, consumer=True) as state:
+        data = native.MooncakeConnectorMetadata()
+        state.runner.pre_forward(schedule(data))
+        pull = native.PullReqMeta('d', 'transfer', [[3], [5]], 'p', 'bootstrap')
+
+        async def fail():
+            state.worker._fail_pull_metas({'d': pull}, 'bootstrap failed')
+
+        asyncio.run_coroutine_threadsafe(
+            fail(), state.worker.receiver_loop,
+        ).result(timeout=5)
+        result = state.runner.post_forward(set())
+        assert pull.failed and pull.pull_tasks_count == 0
+        assert result.finished_recving == {'d'}
+        assert result.failed_recving == {'d'}
+        assert state.worker._invalid_block_ids.empty()
+        assert state.worker._failed_recv_reqs.empty()
 
 
 def test_disabled_lifecycle_does_not_publish(lifecycle):
