@@ -62,6 +62,20 @@ class PCPHTComposition(unittest.TestCase):
             with self.subTest(key=name), self.assertRaises(ValueError):
                 COMBINED.validate_config(cfg, require_splitting=True)
 
+    def test_dp1_keeps_core_piecewise_and_still_splits_dynamic_moe(self):
+        cfg = configuration()
+        comp = cfg.compilation_config
+        comp.splitting_ops = ['vllm::unified_attention']
+        with self.assertRaises(RuntimeError):
+            GRAPH.finish_splitting(comp, NS(name='PIECEWISE'))
+        GRAPH.bind_config(cfg)
+        GRAPH.finish_splitting(comp, NS(name='PIECEWISE'))
+        self.assertEqual(comp.splitting_ops, ['vllm::unified_attention', *GRAPH._MOE_OPS])
+        GRAPH.validate_config(cfg, require_splitting=True)
+        comp.cudagraph_mode = NS(name='NONE')
+        with self.assertRaises(RuntimeError):
+            GRAPH.finish_splitting(comp, NS(name='PIECEWISE'))
+
     def test_token_topology_backend_and_kv_layout_cannot_be_substituted(self):
         mutations = (
             ('parallel_config', 'tensor_parallel_size', 2),

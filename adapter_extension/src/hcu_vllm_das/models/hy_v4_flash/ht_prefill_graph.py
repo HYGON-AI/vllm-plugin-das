@@ -126,9 +126,16 @@ def prepare_splitting(compilation, backend, dp_size, original):
 
 
 def finish_splitting(compilation, piecewise):
-    if (compilation.cudagraph_mode.name != 'NONE'
+    with _lock:
+        entry = _bindings.get(id(compilation))
+        if entry is None or entry[0]() is not compilation or entry[1] != os.getpid():
+            raise RuntimeError('Flash HT Graph splitting requires its admitted config binding')
+        # Core disables HT capture only for DP > 1; PCP8/EP8 has DP = 1.
+        expected_mode = 'PIECEWISE' if entry[2] == 1 else 'NONE'
+    if (compilation.cudagraph_mode.name != expected_mode
             or not isinstance(compilation.splitting_ops, list) or not compilation.splitting_ops):
-        raise RuntimeError('Flash HT Graph expected Core to retain native attention splits and disable HT capture')
+        raise RuntimeError('Flash HT Graph expected native attention splits and Core graph mode '
+                           + expected_mode)
     for name in _MOE_OPS:
         if name not in compilation.splitting_ops:
             compilation.splitting_ops.append(name)

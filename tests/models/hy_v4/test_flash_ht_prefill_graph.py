@@ -151,6 +151,7 @@ class HTPrefillGraph(unittest.TestCase):
     def test_core_disable_is_restored_only_with_preserved_attention_splits(self):
         cfg = configuration()
         comp = cfg.compilation_config
+        GRAPH.bind_config(cfg)
         with self.assertRaises(RuntimeError):
             GRAPH.finish_splitting(comp, NS(name='PIECEWISE'))
         comp.cudagraph_mode = NS(name='NONE')
