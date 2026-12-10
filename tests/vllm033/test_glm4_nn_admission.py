@@ -35,12 +35,14 @@ def admission(monkeypatch):
     spec.loader.exec_module(policy)
     pack = Mock(return_value=True)
     monkeypatch.setattr(policy, "pack_linear", pack)
+    exporter = Mock()
+    monkeypatch.setattr(policy, "_install_sharded_state_export", exporter)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm4"),
                                      quantization=None, dtype=modules["torch"].bfloat16),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-    return SimpleNamespace(policy=policy, detector=detector, pack=pack, linear=linear,
+    return SimpleNamespace(policy=policy, detector=detector, pack=pack, exporter=exporter, linear=linear,
                            envs=modules["vllm.envs"], config=config,
                            context=SimpleNamespace(vllm_config=config))
 
@@ -97,15 +99,18 @@ def test_admitted_gfx936_pp1_still_packs_core_linear(admission):
     admission.policy.after_load(admission.context)
 
     admission.pack.assert_called_once_with(layer)
+    admission.exporter.assert_called_once_with(admission.context.worker)
 
 
-@pytest.mark.parametrize("excluded", ["model", "quantization", "dtype"])
+@pytest.mark.parametrize("excluded", ["model", "quantization", "dtype", "sleep"])
 def test_other_model_contracts_return_before_hardware_admission(admission, excluded):
     model = admission.config.model_config
     if excluded == "model":
         model.hf_config.model_type = "other"
     elif excluded == "quantization":
         model.quantization = "compressed-tensors"
+    elif excluded == "sleep":
+        model.enable_sleep_mode = True
     else:
         model.dtype = object()
 
@@ -113,3 +118,19 @@ def test_other_model_contracts_return_before_hardware_admission(admission, exclu
 
     admission.detector.assert_not_called()
     admission.pack.assert_not_called()
+    admission.exporter.assert_not_called()
+
+
+def test_reproduction_recipe_shares_one_serving_and_evaluation_port():
+    import shlex
+
+    source = (Path(__file__).resolve().parents[2] / "skills"
+              / "upgrading-vllm-hcu-upstream-first/references/glm4-linear-nn.md")
+    text = source.read_text()
+    serve = shlex.split(next(line.strip() for line in text.splitlines()
+                             if line.strip().startswith("vllm serve ")))
+    evaluate = shlex.split(next(line.strip() for line in text.splitlines()
+                                if line.strip().startswith("evalscope eval ")))
+    assert serve[serve.index("--port") + 1] == "${GLM4_PORT}"
+    assert evaluate[evaluate.index("--api-url") + 1] == "http://127.0.0.1:${GLM4_PORT}/v1"
+    assert text.count('export GLM4_PORT="${GLM4_PORT:-8202}"') == 2

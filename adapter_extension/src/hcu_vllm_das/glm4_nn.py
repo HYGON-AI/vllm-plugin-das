@@ -40,18 +40,59 @@ def pack_linear(layer):
     return True
 
 
-def after_load(context):
+class _LogicalCheckpoint:
+    def __init__(self, model):
+        self.model = model
+
+    def state_dict(self):
+        import torch
+        state = self.model.state_dict()
+        for name, tensor in state.items():
+            if not tensor.is_contiguous():
+                state[name] = tensor.to(
+                    device="cpu", copy=True, memory_format=torch.contiguous_format,
+                )
+        return state
+
+
+def _save_sharded_state(worker, path, pattern=None, max_size=None):
+    from vllm.model_executor.model_loader import ShardedStateLoader
+    ShardedStateLoader.save_model(
+        _LogicalCheckpoint(worker.model_runner.model), path,
+        pattern=pattern, max_size=max_size,
+    )
+
+
+def _install_sharded_state_export(worker):
+    from types import MethodType
+    from vllm.v1.worker.gpu_worker import Worker
+    current = getattr(worker.save_sharded_state, "__func__", None)
+    if current is _save_sharded_state:
+        return
+    if current is not Worker.save_sharded_state:
+        raise RuntimeError("GLM4 NN refuses a foreign sharded-state exporter")
+    worker.save_sharded_state = MethodType(_save_sharded_state, worker)
+
+
+def applies_to(context):
     cfg = context.vllm_config
     mc = cfg.model_config
-    if getattr(mc.hf_config, "model_type", None) != "glm4":
-        return
+    if (getattr(mc.hf_config, "model_type", None) != "glm4"
+            or mc.quantization is not None or getattr(mc, "enable_sleep_mode", False)):
+        return False
     import torch
-    if mc.quantization is not None or mc.dtype != torch.bfloat16:
-        return
+    if mc.dtype != torch.bfloat16:
+        return False
     from hcu_adapter.bridges.vllm import detect_hcu
     detected = detect_hcu()
-    if not detected.detected or detected.architecture != "gfx936":
+    return bool(detected.detected and detected.architecture == "gfx936")
+
+
+def after_load(context):
+    if not applies_to(context):
         return
+    cfg = context.vllm_config
+    import torch
     from vllm import envs
     if envs.VLLM_BATCH_INVARIANT:
         raise RuntimeError("GLM4 NN is not qualified for batch-invariant execution")
@@ -74,6 +115,7 @@ def after_load(context):
         candidates.append((name, layer))
     if not candidates:
         raise RuntimeError("GLM4 NN found no Core Linear modules")
+    _install_sharded_state_export(context.worker)
     count = sum(pack_linear(layer) for _, layer in candidates)
     _log.info("GLM4_NN_ACTIVE converted=%d total=%d; Core logical [N,K], physical [K,N], unchanged loaders", count, len(candidates))
 
@@ -87,7 +129,7 @@ def activate(context):
     if not str(context.vllm_version).startswith("0.33."):
         raise RuntimeError("GLM4 NN requires Core0.33")
     from hcu_adapter.bridges.vllm_model_load import register_post_model_load
-    register_post_model_load(OWNER, after_load)
+    register_post_model_load(OWNER, after_load, applies_to=applies_to)
     _active = True
 
 

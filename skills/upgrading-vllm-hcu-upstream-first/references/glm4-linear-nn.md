@@ -1,6 +1,19 @@
 # GLM4 BF16 Linear NN layout
 Default enabled for this model-local Plugin on gfx936, BF16 glm4, PP1. Core logical weight shape, parameter identity and loader metadata remain [N,K]; post-load storage is contiguous [K,N] viewed as [N,K]. Only selected UnquantizedLinearMethod instances use NN matmul/addmm; no global Core GEMM or loader replacement. Model lifecycle uses the paired Adapter synchronous uni/mp post-load seam. Batch invariant execution and PP>1 are refused; quantized GLM4 and other model types are not converted. This model-local extension needs the paired Adapter lifecycle API and installed Plugin entry-point metadata; do not infer arbitrary worker/executor compatibility.
 Rollback in a fresh process: HCU_DISABLE_OPS=glm4_linear_nn bash test.sh. Changing the flag in a running process does not undo packed weights.
+The paired Adapter must support `register_post_model_load(..., applies_to=...)`.
+GLM4 scope is evaluated before the public Worker/executor admission; unrelated
+models, quantized/non-BF16 models and non-gfx936 devices do not opt into this seam.
+With `enable_sleep_mode=True`, retain Core weights and dispatch unchanged: the
+post-load repack would allocate outside Core's weights pool, so NN is not applied.
+
+Optimized Worker instances adapt `save_sharded_state` only at the export boundary.
+The official ShardedStateLoader receives a contiguous logical CPU snapshot of
+noncontiguous weights; live parameters, pointers, loaders and `state_dict()` stay
+unchanged. Export requires host memory for that snapshot, not another full GPU
+weight copy. Reload into a fresh Core-layout model before applying NN packing.
+CPU tests cover real Core save/load and inference after repacking; this follow-up
+does not claim a new full-model GPU export or sleep/wake qualification.
 Check hardware admission before NN-only execution restrictions. Non-gfx936 or
 undetected hardware must return without rejecting Core PP or batch-invariant
 execution and without accessing the worker model. Admitted BF16 gfx936 still
@@ -17,12 +30,17 @@ This qualifies this model/configuration and NN migration, not all028 shared opti
 
 
 ## Reproduce the validated serving configuration
-Prepare the three-repo source environment and matched gfx936 native extensions first (the model workspace test.sh does this). Command parameters are unchanged by the NN migration:
+Prepare the three-repo source environment and matched gfx936 native extensions first (the model workspace test.sh does this). Use the same `GLM4_PORT` in the serving and evaluation terminals; both examples default to 8202:
 
-    vllm serve /public/opendas/DL_DATA/llm-models/GLM-4-32B-0414 --tensor-parallel-size 2 --host 127.0.0.1 --port 8202 --served-model-name default_model --trust-remote-code --attention-backend FLASH_ATTN --enable-prefix-caching --max-model-len 32768 --max-num-batched-tokens 16384 --max-num-seqs 64
+    export GLM4_PORT="${GLM4_PORT:-8202}"
+    vllm serve /public/opendas/DL_DATA/llm-models/GLM-4-32B-0414 --tensor-parallel-size 2 --host 127.0.0.1 --port "${GLM4_PORT}" --served-model-name default_model --trust-remote-code --attention-backend FLASH_ATTN --enable-prefix-caching --max-model-len 32768 --max-num-batched-tokens 16384 --max-num-seqs 64
 
 Model dtype resolves to BF16 and KV cache dtype to auto, exactly as the user's script. The NN validation used physical GPUs2,3 and port8203 to leave the baseline service alone. Core3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d; Adapter base2a6f61963edd08ea9a3ec8b80c218a830db7dce4; Plugin base3be495445675bd018ebf75fdec6ecdeb71016d8d. Installed/native/source combinations remain separate qualification boundaries.
 
-    evalscope eval --model default_model --api-url http://127.0.0.1:8203/v1 --api-key EMPTY --eval-type openai_api --generation-config '{"timeout":6000,"max_tokens":30000,"temperature":0,"top_p":1}' --eval-batch-size 8 --timeout 6000 --limit 164 --work-dir /path/to/results --datasets humaneval --seed 42
+In the evaluation terminal, set `GLM4_PORT` to the same value before connecting.
+The historical run's port 8203 is evidence only, not a second endpoint for this recipe.
+
+    export GLM4_PORT="${GLM4_PORT:-8202}"
+    evalscope eval --model default_model --api-url "http://127.0.0.1:${GLM4_PORT}/v1" --api-key EMPTY --eval-type openai_api --generation-config '{"timeout":6000,"max_tokens":30000,"temperature":0,"top_p":1}' --eval-batch-size 8 --timeout 6000 --limit 164 --work-dir /path/to/results --datasets humaneval --seed 42
 
 AI assistance was used; human review is required before submission.
