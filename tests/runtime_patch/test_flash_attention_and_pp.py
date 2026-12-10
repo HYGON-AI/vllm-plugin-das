@@ -3058,3 +3058,75 @@ def test_hcu_gathered_lse_scales_padding_and_aliases(
         torch.testing.assert_close(output[begin:end].float(), expected, atol=0.002, rtol=0.04)
         torch.testing.assert_close(result[1][:, begin:end], logits.logsumexp(-1), atol=0.003, rtol=0.003)
     assert torch.all(output[6:] == 9)  # caller-owned padded tail is untouched
+
+
+@pytest.mark.parametrize(
+    ("flag", "is_gfx936", "oversized", "expect_triton"),
+    [
+        (False, True, False, True),   # flag off -> Triton fallback
+        (True, True, False, False),   # flag on + gfx936 + in-bounds -> native PA
+        (True, False, False, True),   # gfx938 -> Triton fallback
+        (True, True, True, True),     # span > qualified bound -> Triton + warning
+    ],
+)
+def test_fa_utils_d256_native_pa_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: bool,
+    is_gfx936: bool,
+    oversized: bool,
+    expect_triton: bool,
+) -> None:
+    import vllm_hcu.v1.attention.backends.fa_utils as fa_utils
+
+    monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", flag)
+    monkeypatch.setattr(fa_utils, "_is_gfx936_device", lambda _idx: is_gfx936)
+    monkeypatch.setattr(fa_utils, "_flash_attn_layout", lambda: "bshd")
+
+    called: list[str] = []
+    warnings_logged: list[str] = []
+
+    def fake_triton(params):
+        called.append("triton")
+        return params["out"]
+
+    def fake_native(
+        q, k, v, cu_seqlens_q=None, max_seqlen_q=0, seqused_k=None,
+        max_seqlen_k=0, block_table=None, out=None, layout="bshd",
+        softcap=0.0, q_v=None, cp_world_size=1, return_attn_probs=False,
+    ):
+        called.append("native")
+        return out
+
+    monkeypatch.setattr(fa_utils, "_softcap_b16_paged_fwd", fake_triton)
+    monkeypatch.setattr(
+        fa_utils.logger, "warning_once",
+        lambda msg, *args, **kwargs: warnings_logged.append(msg % args if args else msg),
+    )
+
+    wrapped = fa_utils._with_kv_cache_layout(fake_native, "flash_attn_varlen_func")
+    kv_shape = (40000, 2, 64, 2, 256) if oversized else (4, 2, 64, 2, 256)
+    kv_dev = "meta" if oversized else "cpu"
+    kv_cache = torch.empty(kv_shape, dtype=torch.bfloat16, device=kv_dev)
+    k_cache, v_cache = kv_cache.unbind(1)
+
+    # Fake q.is_cuda=True on CPU tensor via subclass / property mock
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    q = torch.empty((2, 16, 256), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    out = torch.empty((2, 16, 256), dtype=torch.bfloat16)
+    cu_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    seqused_k = torch.tensor([16, 16], dtype=torch.int32)
+    bt = torch.zeros((2, 1), dtype=torch.int32)
+
+    wrapped(
+        q=q, k=k_cache, v=v_cache, out=out,
+        cu_seqlens_q=cu_q, max_seqlen_q=1,
+        seqused_k=seqused_k, max_seqlen_k=16,
+        block_table=bt,
+    )
+    assert called == (["triton"] if expect_triton else ["native"])
+    if oversized and flag and is_gfx936:
+        assert any("qualified bound" in w for w in warnings_logged)
