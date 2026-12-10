@@ -17,7 +17,7 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from .adapter_api import optional_adapter_module
 from .dsa_prefill_pages import active_prefill_pages
-from .fp4_workspace import prefill_chunk_rows, workspace_bytes
+from .fp4_workspace import prefill_chunk_rows, query_chunk_rows, workspace_bytes
 
 
 class Fp4Query(tuple):
@@ -147,10 +147,8 @@ _reserved_pools: dict[int, object] = {}
 _reserved_fused: set[tuple[object, int]] = set()
 
 
-def decode_rows(cfg):
-    """Decode rows one step can carry, including speculative tokens."""
+def _decode_requests(cfg):
     spec = cfg.speculative_config
-    extra = spec.num_speculative_tokens if spec else 0
     requests = cfg.scheduler_config.max_num_seqs
     parallel = getattr(cfg, 'parallel_config', None)
     if spec is not None and getattr(parallel, 'pcp_shard_decode_requests', False):
@@ -158,7 +156,15 @@ def decode_rows(cfg):
         # PCP width. Each owner keeps all verification tokens of its requests.
         width = parallel.prefill_context_parallel_size
         requests = (requests + width - 1) // width
-    return min(cfg.scheduler_config.max_num_batched_tokens, requests * (1 + extra))
+    return requests
+
+
+def decode_rows(cfg):
+    """Decode rows one step can carry, including speculative tokens."""
+    spec = cfg.speculative_config
+    extra = spec.num_speculative_tokens if spec else 0
+    return min(cfg.scheduler_config.max_num_batched_tokens,
+               _decode_requests(cfg) * (1 + extra))
 
 
 def staging_plan(cfg, max_model_len, compress_ratio, *, fused=False):
@@ -176,6 +182,10 @@ def staging_plan(cfg, max_model_len, compress_ratio, *, fused=False):
     if page_records == 64:
         return None
     requests = decode_rows(cfg)
+    if fused:
+        # Uniform dSpark rows share one staged request. Other layouts
+        # use this same pool in several scorer calls.
+        requests = min(requests, _decode_requests(cfg))
     pages_per_row = (max_model_len + 63) // 64
     width = pages_per_row * 64
     slots = requests * width
@@ -432,15 +442,19 @@ def execute(layer, hidden, query, weights):
         # Match the explicit temporaries of the chunked real reader. Do not
         # reserve a full prefill_rows x max_model_len dense matrix, or size
         # decode staging from the prefill token count.
+        plan = layer.fp4_staging_plan
         size = workspace_bytes(
             query_rows=hidden.shape[0], decode_rows=layer.fp4_decode_rows,
             max_model_len=layer.max_model_len, total_seq_lens=layer.max_total_seq_len,
             topk_tokens=layer.topk_tokens, num_query_heads=32,
             max_logits_bytes=layer.fp4_max_logits_bytes,
-            physical_page_size=layer.fp4_page_records, persistent_staging=True)
+            physical_page_size=layer.fp4_page_records, persistent_staging=True,
+            fused_staging=plan is not None and plan['fused'],
+            decode_group_rows=layer.fp4_decode_group_rows,
+            widen_short_prefill=layer.fp4_widen_short_prefill)
         # The real decode reuses the teacher's ratio-specific reserved pool.
         # Profile only the scratch that coexists with that pool.
-        reserve_staging_plan(layer.fp4_staging_plan, hidden.device)
+        reserve_staging_plan(plan, hidden.device)
         # These allocations are transient in execute(), not consumers of the
         # persistent WorkspaceManager. Keep the estimate transient too: Core
         # memory_profiling records allocated_bytes.all.peak after it is freed.
@@ -487,7 +501,8 @@ def execute(layer, hidden, query, weights):
                 if prefill_width == live < old_width:
                     prefill_width = min(old_width, prefill_width + 4)
             rows = prefill_chunk_rows(
-                layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes)
+                layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes,
+                widen_short_prefill=layer.fp4_widen_short_prefill)
             if gathered is None:
                 gathered = _gather_prefill_chunk(flat, chunk, page_records, p.gather)
             for row_start in range(start, end, rows):
@@ -539,29 +554,50 @@ def execute(layer, hidden, query, weights):
 
             if supports_staging_device(cache.device):
                 rows_per_request = uniform_decode_rows(meta, topk_tokens=layer.topk_tokens)
-            decode_cache, decode_table = stage_request_rows(
-                cache, d.block_table, lengths, layer.max_model_len, p.gather,
-                rows_per_request=rows_per_request, page_records=page_records,
-                stage=stage_decode_pages)
-        else:
-            decode_cache, decode_table = stage_decode_pages(
-                cache, d.block_table.contiguous(), lengths, layer.max_model_len, p.gather,
-                live_only=False)
-        schedule = None
-        if live_schedule:
             sms = torch.cuda.get_device_properties(cache.device).multi_processor_count
-            schedule = p.plan(lengths, 64, sms, rows_per_request)
-        logits = p.decode(query[0][:n].unsqueeze(1).contiguous(),
-                          query[1][:n].unsqueeze(1).contiguous(),
-                          decode_cache.unsqueeze(2), weights[:n].contiguous(),
-                          lengths, decode_table.contiguous(),
-                          schedule, width, 64, None, rows_per_request)
-        # Unsupported planners keep the fully staged and masked reader path.
-        # The bounded selector masks unwritten tails when native TopK declines.
-        if not live_schedule:
-            columns = torch.arange(logits.shape[1], dtype=lengths.dtype, device=logits.device)
-            logits.masked_fill_(columns[None, :] >= lengths[:, None], -float('inf'))
-        _select(logits, torch.zeros_like(lengths), lengths, out[:n],
-                None if layer.candidate_blocks is None else layer.candidate_blocks[:n],
-                layer.candidate_block_size, layer.candidate_write, bounded=live_schedule)
+
+        plan = layer.fp4_staging_plan
+        chunk_rows = n
+        if plan is not None and plan['fused']:
+            chunk_rows = plan['requests'] * rows_per_request
+        decode_width = width
+        if layer.fp4_decode_group_rows is not None:
+            # Core's CPU-side max length bounds the compressed decode lengths.
+            # Keep the full staging geometry to reuse its contiguous pool.
+            if meta.max_seq_len > 0:
+                decode_width = min(width, (meta.max_seq_len + 3) // 4 * 4)
+            score_stride = (decode_width + 255) // 256 * 256
+            budget_rows = query_chunk_rows(score_stride, layer.fp4_max_logits_bytes)
+            grouped_rows = max(1, budget_rows // rows_per_request) * rows_per_request
+            chunk_rows = min(chunk_rows, grouped_rows)
+        for start in range(0, n, chunk_rows):
+            # Packed queries and output buffers may include prefill or padding rows.
+            rows = slice(start, min(start + chunk_rows, n))
+            chunk_lengths = lengths[rows]
+            block_table = d.block_table[rows]
+            schedule = None
+            if live_schedule:
+                decode_cache, decode_table = stage_request_rows(
+                    cache, block_table, chunk_lengths, layer.max_model_len, p.gather,
+                    rows_per_request=rows_per_request, page_records=page_records,
+                    stage=stage_decode_pages)
+                schedule = p.plan(chunk_lengths, 64, sms, rows_per_request)
+            else:
+                decode_cache, decode_table = stage_decode_pages(
+                    cache, block_table.contiguous(), chunk_lengths,
+                    layer.max_model_len, p.gather, live_only=False)
+            logits = p.decode(query[0][rows].unsqueeze(1).contiguous(),
+                              query[1][rows].unsqueeze(1).contiguous(),
+                              decode_cache.unsqueeze(2), weights[rows].contiguous(),
+                              chunk_lengths, decode_table.contiguous(),
+                              schedule, decode_width, 64, None, rows_per_request)
+            # Unsupported planners keep the fully staged and masked reader path.
+            # The bounded selector masks unwritten tails when native TopK declines.
+            if not live_schedule:
+                columns = torch.arange(logits.shape[1], dtype=lengths.dtype, device=logits.device)
+                logits.masked_fill_(columns[None, :] >= chunk_lengths[:, None], -float('inf'))
+            _select(logits, torch.zeros_like(chunk_lengths), chunk_lengths, out[rows],
+                    None if layer.candidate_blocks is None else layer.candidate_blocks[rows],
+                    layer.candidate_block_size, layer.candidate_write, bounded=live_schedule)
+            del logits, decode_cache, decode_table, schedule
     return layer.topk_indices_buffer

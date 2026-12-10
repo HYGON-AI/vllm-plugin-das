@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_TESTS = ['tests/vllm033/test_vllm_033_contract.py',
+                'tests/vllm033/test_e4m3_scale_fixture.py',
                 'tests/vllm033/test_package_boundary.py',
                 'tests/vllm033/test_qwq_source_contract.py']
 PUBLIC_SELECTOR_TEST = 'tests/vllm033/test_flash_public_selector.py'
@@ -29,6 +30,7 @@ DEVICE_TIERS = ('device', 'device-gfx938')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
+                          'tests/vllm033/test_e4m3_attention_hcu.py',
                           'tests/vllm033/test_qwen4_qsa_hcu.py')
 
 

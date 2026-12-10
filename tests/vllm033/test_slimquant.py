@@ -596,8 +596,12 @@ def test_per_row_ple_api_only_required_by_selected_quantized_table(monkeypatch, 
     monkeypatch.setattr(slimquant, "get_current_vllm_config_or_none", lambda: context)
     prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
     if quantized:
-        with pytest.raises(RuntimeError, match="public per-row PLE Core API"):
-            config.get_embedding_method(prefix, object)
+        import torch
+        from hcu_vllm_das.qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod
+
+        method = config.get_embedding_method(prefix, object)
+        assert type(method) is Qwen4ExpPLEPerRowEmbeddingMethod
+        assert method.storage_dtype == torch.int8
     else:
         assert isinstance(
             config.get_embedding_method(prefix, object),
