@@ -112,6 +112,32 @@ def test_unmarked_model_passes_through_without_state_copies(exporter, tmp_path, 
     assert observed == [model.projection.weight.data_ptr()]
 
 
+def test_state_dict_only_checkpoint_keeps_official_saver_contract(exporter, tmp_path):
+    from safetensors.torch import load_file
+
+    owner, core, original = exporter
+    state = {"projection.weight": torch.arange(12).reshape(3, 4), "buffer": torch.arange(2)}
+
+    class LogicalCheckpoint:
+        def state_dict(self):
+            return state
+
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    original(LogicalCheckpoint(), str(reference), max_size=96)
+    owner.install()
+    core.ShardedStateLoader.save_model(LogicalCheckpoint(), str(actual), max_size=96)
+    assert sorted(path.name for path in actual.iterdir()) == sorted(path.name for path in reference.iterdir())
+    for path in actual.iterdir():
+        expected = load_file(str(reference / path.name))
+        exported = load_file(str(path))
+        assert exported.keys() == expected.keys()
+        for name in expected:
+            torch.testing.assert_close(exported[name], expected[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_buffer_alias_is_preserved_or_rejected_before_serialization(exporter, tmp_path, partial):
     owner, core, original = exporter

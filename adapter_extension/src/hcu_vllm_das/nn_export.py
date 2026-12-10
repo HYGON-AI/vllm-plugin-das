@@ -81,6 +81,8 @@ def install():
         @wraps(original)
         def save_model(model, path, pattern=None, max_size=None):
             check_health()
+            if not callable(getattr(model, "named_parameters", None)):
+                return original(model, path, pattern, max_size)
             names = [name for name, parameter in model.named_parameters(remove_duplicate=False)
                      if getattr(parameter, "_hcu_qwen2_nn_layout", False)]
             exported = _ExportState(model, names) if names else model
