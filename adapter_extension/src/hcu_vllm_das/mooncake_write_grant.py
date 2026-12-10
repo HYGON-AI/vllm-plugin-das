@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import secrets
 import threading
@@ -15,6 +15,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_conne
 
 
 MAX_GRANTS = 8192
+MAX_CLEANUP_GRANTS = 64
+CLEANUP_OFFER = 'release_only'
 
 
 class Command(msgspec.Struct, array_like=True):
@@ -34,11 +36,12 @@ class Reply(msgspec.Struct, array_like=True):
 class Grant:
     digest: bytes
     registration: Registration
+    cleanup_only: bool = False
     timer: asyncio.TimerHandle | None = None
     committed: bool = False
     cancelled: bool = False
     task: asyncio.Task | None = None
-    uncertain: bool = False
+    writers: set[str] = field(default_factory=set)
 
 
 class Grants:
@@ -49,12 +52,13 @@ class Grants:
         self.issued = 0
         self.live: dict[str, Grant] = {}
 
-    def issue(self, digest, registration):
-        if len(digest) != 32 or len(self.live) >= MAX_GRANTS:
+    def issue(self, digest, registration, *, cleanup_only=False):
+        capacity = MAX_GRANTS + (MAX_CLEANUP_GRANTS if cleanup_only else 0)
+        if len(digest) != 32 or len(self.live) >= capacity:
             return Reply('refused', '')
         self.issued += 1
         ticket = f'{self.epoch}:{self.issued}'
-        grant = self.live[ticket] = Grant(digest, registration)
+        grant = self.live[ticket] = Grant(digest, registration, cleanup_only=cleanup_only)
         # Expire only unused offers. A late COMMIT cannot recreate this ID.
         grant.timer = asyncio.get_running_loop().call_later(
             envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, self.live.pop, ticket, None)
@@ -90,13 +94,18 @@ class Grants:
         grant.cancelled = True
         if grant.task is not None and not grant.task.done() and not grant.task.cancelling():
             grant.task.cancel()
-        return Reply('unknown' if grant.uncertain else 'pending', ticket)
+        if grant.writers:
+            # Once the transfer task has retired, these are the only requests
+            # that can still be touched. An in-flight task cannot certify this.
+            ids = msgspec.msgpack.encode(sorted(grant.writers)) if grant.task is None else b''
+            return Reply('unknown', ticket, ids)
+        return Reply('pending', ticket)
 
     def finish(self, ticket, grant):
         grant.task = None
-        if not grant.uncertain:
+        if not grant.writers:
             self.live.pop(ticket, None)
-        return Reply('unknown' if grant.uncertain else 'closed', ticket)
+        return Reply('unknown' if grant.writers else 'closed', ticket)
 
 
 class Registration:
@@ -146,14 +155,19 @@ async def reply(sock, ticket=None):
     return result
 
 
-async def wait_closed(worker, addr, engine, ticket):
+async def wait_closed(worker, addr, engine, ticket, settle_unsubmitted):
     delay = 0.05
     while True:
         try:
             with dealer(worker, addr) as sock:
                 await send(sock, 'cancel', engine, ticket)
-                if (await reply(sock, ticket)).state == 'closed':
+                frame = await reply(sock, ticket)
+                if frame.state == 'closed':
                     return
+                if frame.state == 'unknown' and frame.result:
+                    writers = msgspec.msgpack.decode(frame.result, type=set[str])
+                    if writers and settle_unsubmitted(writers):
+                        return
         except (zmq.ZMQError, ValueError, msgspec.DecodeError):
             pass
         await asyncio.sleep(delay)
@@ -161,10 +175,26 @@ async def wait_closed(worker, addr, engine, ticket):
 
 
 async def receive(worker, addr, pull_metas):
-    remaining = dict(pull_metas)
-    first = next(iter(remaining.values()))
+    first = next(iter(pull_metas.values()))
     engine = first.remote_engine_id
     registration = getattr(first, 'hcu_registration', worker._registration)
+    delay = 0.05
+    while pull_metas:
+        pull_metas = await _receive_once(worker, addr, engine, registration, pull_metas)
+        if pull_metas:
+            # Only an explicitly refused OPEN reaches this point: no COMMIT
+            # or release side effect was possible. Do not pin a registration
+            # or keep a socket open while waiting for cleanup capacity.
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                worker._handle_failed_recv(pull_metas, list(pull_metas), 'Mooncake cleanup cancelled')
+                raise
+            delay = min(5, 2 * delay)
+
+
+async def _receive_once(worker, addr, engine, registration, pull_metas):
+    remaining = dict(pull_metas)
 
     def settle(req, reason=None):
         pull = remaining.pop(req)
@@ -177,6 +207,13 @@ async def receive(worker, addr, pull_metas):
             worker._handle_failed_recv({req: pull}, [req], failure)
         else:
             worker._complete_pull_task(pull)
+
+    def settle_unsubmitted(writers):
+        if not writers.issubset(pull_metas):
+            raise ValueError('Invalid writer IDs in Mooncake cancellation reply')
+        for req in remaining.keys() - writers:
+            settle(req, 'Mooncake transfer ended without a confirmed result')
+        return not remaining
 
     if not registration.acquire():
         for req in tuple(remaining):
@@ -191,8 +228,14 @@ async def receive(worker, addr, pull_metas):
         has_pages = any(pull.local_block_ids for pull in remaining.values())
         raw = worker._encoder.encode(worker._build_pull_metadata(remaining, include_layout=has_pages))
         with dealer(worker, addr) as sock:
-            await send(sock, 'open', engine, data=hashlib.sha256(raw).digest())
+            await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
+                       data=hashlib.sha256(raw).digest())
             offer = await reply(sock)
+            if offer.state == 'refused':
+                for req, pull in pull_metas.items():
+                    if pull.local_block_ids:
+                        settle(req, 'Owner refused Mooncake destination grant')
+                return remaining
             if offer.state != 'issued' or not offer.ticket:
                 raise ValueError('Owner refused Mooncake destination grant')
             ticket = offer.ticket
@@ -231,7 +274,7 @@ async def receive(worker, addr, pull_metas):
         exposed = exposed and any(pull.local_block_ids for pull in remaining.values())
         if exposed:
             core.logger.warning('Holding destination pages while closing Mooncake grant %s: %s', ticket, exc)
-            await wait_closed(worker, addr, engine, ticket)
+            await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
             exposed = False
         for req in tuple(remaining):
             settle(req, str(exc))
@@ -242,7 +285,7 @@ async def receive(worker, addr, pull_metas):
             # Cancellation during COMMIT/receive/recovery must not free pages.
             # The worker keeps recovery alive independently of the request.
             async def recover():
-                await wait_closed(worker, addr, engine, ticket)
+                await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
                 for req in tuple(remaining):
                     settle(req, 'Mooncake receive cancelled')
                 registration.release()

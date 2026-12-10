@@ -64,7 +64,7 @@ def bare_worker():
     worker._owner_bootstrap = None
     worker._seeded_registration = None
     worker._early_seeded_releases = {}
-    worker._deferred_pull_count = 0
+    worker._waiting_for_publication = set()
     worker._reserved_pull_count = 0
     worker._write_slots = asyncio.Semaphore(10)
     worker._grants = m.fence.Grants()
@@ -1118,8 +1118,8 @@ def test_partial_results_return_deferred_slots(cpu_sender, monkeypatch, batches,
 
         build = worker._build_transfer_params
 
-        async def track(ready, *args):
-            src, dst, sizes, errors, reason = await build(ready, *args)
+        async def track(ready, *args, **kwargs):
+            src, dst, sizes, errors, reason = await build(ready, *args, **kwargs)
             arrays = [TrackedList(values) for values in (src, dst, sizes)]
             descriptors.extend(weakref.ref(array) for array in arrays)
             return *arrays, errors, reason
@@ -1139,20 +1139,20 @@ def test_partial_results_return_deferred_slots(cpu_sender, monkeypatch, batches,
             del ready
             gc.collect()
             assert all(ref() is None for ref in completed + descriptors)
-            assert worker._deferred_pull_count == batches
+            assert len(worker._waiting_for_publication) == batches
             assert set(worker.reqs_need_send) == set(waiting)
             io.enqueue({'C': ('c', [[2]])})
             while 'c' not in worker.reqs_need_send:
                 await asyncio.sleep(0)
-            assert worker._deferred_pull_count == batches + 1
+            assert len(worker._waiting_for_publication) == batches + 1
             await record_sender_pages(worker, c=[[1]])
             assert (await io.next()).ok_reqs == ['C']
-            assert worker._deferred_pull_count == batches
+            assert len(worker._waiting_for_publication) == batches
             await record_sender_pages(worker, **waiting)
             await io.join()
             done = [(await io.next()).ok_reqs for _ in waiting]
             assert sorted(req for group in done for req in group) == sorted(waiting)
-            assert not worker._deferred_pull_count and not worker.reqs_need_send
+            assert not worker._waiting_for_publication and not worker.reqs_need_send
             assert len(await worker.fetch_finished_sending_reqs()) == batches * (ready_per_batch + 1) + 1
 
     if batches == 1:
@@ -1218,12 +1218,12 @@ def test_expiry_in_core_wait_reports_failure_while_sibling_is_pending(cpu_sender
             assert await worker.fetch_finished_sending_reqs() == {'p-a'}
             failure = await io.next()
             assert failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
-            assert failure.err_reqs == ['A'] and worker._deferred_pull_count == 1
+            assert failure.err_reqs == ['A'] and len(worker._waiting_for_publication) == 1
             await record_sender_pages(worker, b=[[1]])
             await io.join()
             success = await io.next()
             assert success.ok_reqs == ['B'] and not success.err_reqs
-            assert not worker.reqs_need_send and not worker._deferred_pull_count
+            assert not worker.reqs_need_send and not worker._waiting_for_publication
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
@@ -1243,7 +1243,8 @@ def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
             assert resume.wait(5)
             return copy_status
 
-        async def descriptors(ready, *_):
+        async def descriptors(ready, *_, descriptor_owners):
+            descriptor_owners.add('A')
             assert [req for req, _ in ready] == ['A']
             return [1], [2], [1], [], None
 
@@ -1288,7 +1289,7 @@ def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
                 return
             assert send.sending == 0 and not worker.reqs_need_send
             assert await worker.fetch_finished_sending_reqs() == {'p-a'}
-            assert not await worker.fetch_finished_sending_reqs() and not worker._deferred_pull_count
+            assert not await worker.fetch_finished_sending_reqs() and not worker._waiting_for_publication
 
     asyncio.run(asyncio.wait_for(run(), timeout=4))
 
@@ -1333,7 +1334,7 @@ def test_saturated_sender_queue_processes_releases(cpu_sender, monkeypatch, wait
             assert sorted(req for _, resp in replies for req in resp.ok_reqs or []) == sorted([*tids, 'ready'])
             if mixed:
                 assert any(resp.status == m.core.MooncakeXferResponseStatus.CONTINUE for _, resp in replies)
-            assert not worker.reqs_need_send and worker._deferred_pull_count == 0
+            assert not worker.reqs_need_send and not worker._waiting_for_publication
             assert await worker.fetch_finished_sending_reqs() == {'p-ready'}
 
         workers = [asyncio.create_task(worker._sender_worker(NS(send_multipart=reply))) for _ in range(20)]
@@ -1373,12 +1374,12 @@ def test_sender_queue_bound_preserves_ready_sibling_and_recovers(cpu_sender, mon
             enqueue({'excess': ('second', [[2]]), 'ready': ('ready', [[2]])})
             assert (await responses.get()).err_reqs == ['excess']
             assert (await responses.get()).ok_reqs == ['ready']
-            assert 'second' not in worker.reqs_need_send and worker._deferred_pull_count == 1
+            assert 'second' not in worker.reqs_need_send and len(worker._waiting_for_publication) == 1
             pub.reqs_to_send = {'p-first': ('first', [[1]])}
             await worker.record_send_reqs(pub)
             await messages.join()
             assert (await responses.get()).ok_reqs == ['waiting']
-            assert worker._deferred_pull_count == 0
+            assert not worker._waiting_for_publication
             enqueue({'retry': ('second', [[2]])})
             while 'second' not in worker.reqs_need_send:
                 await asyncio.sleep(0)
@@ -1408,13 +1409,13 @@ def test_stopping_sender_reaps_deferred_waiters_and_preserves_allocation(cpu_sen
         messages.put_nowait((b'peer', wire_commit(worker, meta)))
         initial = asyncio.all_tasks()
         sender = asyncio.create_task(worker._sender_worker(NS()))
-        while not worker._deferred_pull_count:
+        while not worker._waiting_for_publication:
             await asyncio.sleep(0)
         await asyncio.sleep(0)  # Let Core install its publication waiters.
         sender.cancel()
         await asyncio.gather(sender, return_exceptions=True)
         await messages.join()
-        assert worker._deferred_pull_count == 0 and not asyncio.all_tasks() - initial
+        assert not worker._waiting_for_publication and not asyncio.all_tasks() - initial
         assert set(worker.reqs_need_send) == {'registered'}
         assert not worker.reqs_need_send['registered'].ready.is_set()
         assert not await worker.fetch_finished_sending_reqs()
@@ -1476,10 +1477,11 @@ def test_failed_pull_retires_while_batch_sibling_waits(cpu_sender, monkeypatch, 
         worker._send_blocks = lambda *args: 1
         native_build = worker._build_transfer_params
 
-        async def build(ready, *args):
+        async def build(ready, *args, descriptor_owners):
             if [req for req, _ in ready] == ['a']:
+                descriptor_owners.add('a')
                 return [1], [2], [1], [], None  # Drive Core's transfer-engine error branch.
-            return await native_build(ready, *args)
+            return await native_build(ready, *args, descriptor_owners=descriptor_owners)
         worker._build_transfer_params = build
 
         allocation = m.core.MooncakeConnectorMetadata()

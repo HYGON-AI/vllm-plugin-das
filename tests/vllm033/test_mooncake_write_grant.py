@@ -35,7 +35,7 @@ def test_ticket_is_single_use_even_after_retirement(monkeypatch):
         assert second != ticket
         grant, _ = grants.commit(second, raw)
         assert grants.commit(second, raw)[1].state == 'pending'
-        grant.uncertain = True
+        grant.writers.add('d')
         assert grants.finish(second, grant).state == 'unknown'
         assert grants.cancel(second).state == 'unknown'
         assert grants.issue(digest, registration).state == 'refused'
@@ -76,7 +76,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         resume = threading.Event()
         copies = []
 
-        async def descriptors(ready, metadata, *_):
+        async def descriptors(ready, metadata, *_, descriptor_owners):
+            descriptor_owners.add('old')
             dst = metadata.req_blocks['old'][1][0][0]
             return [1], [dst], [1], [], None
 
@@ -302,5 +303,230 @@ def test_release_only_lost_reply_never_pins_destination_memory(monkeypatch):
         assert not worker.finished_recving_reqs and worker._failed_recv_reqs.empty()
         assert not worker._grant_recoveries
         worker._registration.close()
+
+    asyncio.run(run())
+
+
+def test_mixed_batch_admits_last_waiter_and_returns_its_slot_on_publication(cpu_sender, monkeypatch):
+    from test_mooncake_layer_split import sender_queue
+
+    async def run():
+        w = cpu_sender
+        monkeypatch.setattr(m, 'MAX_DEFERRED_PULLS', 2)
+        monkeypatch.setattr(m, 'MAX_RESERVED_PULLS', 4)
+        await record_sender_pages(w, ready=[])
+        await record_sender_pages(w, ready=[[1]])
+        async with sender_queue(w) as io:
+            io.enqueue({'first': ('first', [[2]])})
+            while 'first' not in w.reqs_need_send:
+                await asyncio.sleep(0)
+            io.enqueue({'ready': ('ready', [[2]]), 'second': ('second', [[2]])})
+            assert (await io.next()).ok_reqs == ['ready']
+            assert w._reserved_pull_count == 2
+            # Hold all mover slots. Publication alone must return the wait slot.
+            w._write_slots = asyncio.Semaphore(0)
+            await record_sender_pages(w, second=[[1]])
+            io.enqueue({'third': ('third', [[2]])})
+            while 'third' not in w.reqs_need_send:
+                await asyncio.sleep(0)
+            io.enqueue({'overflow': ('overflow', [[2]])})
+            assert (await io.next()).err_reqs == ['overflow']
+            assert w._reserved_pull_count == 3
+            await record_sender_pages(w, extra=[], excess=[])
+            await record_sender_pages(w, extra=[[1]], excess=[[1]])
+            io.enqueue({'extra': ('extra', [[2]]), 'excess': ('excess', [[2]])})
+            assert (await io.next()).err_reqs == ['excess']
+            while w._reserved_pull_count != 4:
+                await asyncio.sleep(0)
+            await record_sender_pages(w, first=[[1]], third=[[1]])
+            w._write_slots.release()
+            await io.join()
+            results = [(await io.next()).ok_reqs for _ in range(4)]
+            assert sorted(r for group in results for r in group) == ['extra', 'first', 'second', 'third']
+            assert w._reserved_pull_count == 0
+
+    asyncio.run(asyncio.wait_for(run(), 4))
+
+
+@pytest.mark.parametrize('drop_results', [False, True])
+def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, monkeypatch, drop_results):
+    from types import SimpleNamespace
+    from test_mooncake_layer_split import wire_commit
+
+    async def run():
+        w = cpu_sender
+        w.sender_loop = asyncio.get_running_loop()
+        w._sender_executor = None
+        w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        await record_sender_pages(w, bad=[], writer=[], noop=[])
+        # The real plugin rejects bad at projection. The backend emits no
+        # descriptors for noop and exactly one for writer.
+        await record_sender_pages(w, bad=[[1], [3]], writer=[[1]], noop=[[1]])
+        async def native_plan(_, ready, *_args):
+            if any(req == 'writer' for req, _ in ready):
+                return [123], [456], [8], [], None
+            return [], [], [], [], None
+
+        def fail_write(remote, src, dst, sizes):
+            assert (src, dst, sizes) == ([123], [456], [8])
+            return -1
+
+        monkeypatch.setattr(m.core.MooncakeConnectorWorker, '_build_transfer_params', native_plan)
+        w._send_blocks = fail_write
+        reqs = {r: (r, [[2]]) for r in ('bad', 'writer', 'noop', 'waiting')}
+        meta = m.core.MooncakeXferMetadata('host', 1, 1, 0, reqs, [], [], [])
+        encoded = wire_commit(w, meta)
+        ticket = msgspec.msgpack.decode(encoded, type=m.fence.Command).ticket
+        frames = []
+        async def receive_reply(parts):
+            frames.append(msgspec.msgpack.decode(parts[1], type=m.fence.Reply))
+
+        try:
+            job = await w._grant_message(b'peer', SimpleNamespace(send_multipart=receive_reply), encoded)
+            await job
+            assert w.reqs_need_send['bad'].sending == 0
+            w._request_release(w.reqs_need_send['bad'])
+            w._request_release(w.reqs_need_send['writer'])
+            w.reqs_need_send['writer'].expire_time = 0
+            assert await w.fetch_finished_sending_reqs() == {'p-bad', 'p-noop'}
+            assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
+            assert not w._waiting_for_publication
+            results = [msgspec.msgpack.decode(f.result, type=m.core.MooncakeXferResponse)
+                       for f in frames if f.state == 'result']
+            assert {r for response in results for r in response.err_reqs or []} >= {'bad'}
+            assert {r for response in results for r in response.ok_reqs or []} == {'noop'}
+
+            d = bare_worker()
+            d._encoder = w._encoder
+            d._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+            d._build_pull_metadata = lambda *_a, **_kw: meta
+            pulls = {r: m.core.PullReqMeta(r, r, [[2]], 'p', '', pull_tasks_count=1) for r in reqs}
+            initial = [m.fence.Reply('issued', ticket)]
+            if not drop_results:
+                initial.extend(frames)
+            checked = asyncio.Event()
+            async def read_frame(_sock, _ticket=None):
+                if initial:
+                    return initial.pop(0)
+                if drop_results and not asked:
+                    raise zmq.Again()
+                checked.set()
+                return w._grants.cancel(ticket)
+            asked = []
+            async def send(_sock, op, *args, **kwargs):
+                if op == 'cancel':
+                    asked.append(op)
+            monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
+            monkeypatch.setattr(m.fence, 'send', send)
+            monkeypatch.setattr(m.fence, 'reply', read_frame)
+            task = asyncio.create_task(m.fence.receive(d, 'owner', pulls))
+            try:
+                await asyncio.wait_for(checked.wait(), 2)
+                assert d.finished_recving_reqs == {'bad', 'noop', 'waiting'}
+                assert pulls['bad'].failed and pulls['waiting'].failed
+                assert pulls['noop'].failed == drop_results
+                assert pulls['writer'].pull_tasks_count == 1
+                assert not task.done()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                for recovery in list(d._grant_recoveries):
+                    recovery.cancel()
+                await asyncio.gather(*d._grant_recoveries, return_exceptions=True)
+                del d._registration
+        finally:
+            del w._registration
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('cleanup_slots', [0, 1])
+def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkeypatch, mixed, cleanup_slots):
+    from types import SimpleNamespace
+
+    async def run():
+        p, d = cpu_sender, bare_worker()
+        monkeypatch.setattr(m.fence, 'MAX_GRANTS', 1)
+        monkeypatch.setattr(m.fence, 'MAX_CLEANUP_GRANTS', cleanup_slots)
+        full = p._grants.issue(hashlib.sha256(b'busy').digest(), p._registration).ticket
+        p._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        await record_sender_pages(p, cleanup=[])
+        await record_sender_pages(p, cleanup=[[1]])
+        d._encoder = p._encoder
+        d._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+        def metadata(pulls, *, include_layout):
+            return m.core.MooncakeXferMetadata('host', 1, 1, 0,
+                {r: (v.transfer_id, v.local_block_ids) for r, v in pulls.items()}, [], [], [])
+        d._build_pull_metadata = metadata
+        attempts, commits, jobs = [], [], []
+        replies = asyncio.Queue()
+        refused_twice = asyncio.Event()
+        async def deliver(parts):
+            frame = msgspec.msgpack.decode(parts[1], type=m.fence.Reply)
+            if frame.state == 'refused' and len(attempts) == 2:
+                refused_twice.set()
+            await replies.put(frame)
+        async def send(_sock, op, engine, ticket='', data=b''):
+            if op == 'open':
+                attempts.append(data)
+            elif op == 'commit':
+                commits.append(p._xfer_meta_decoder.decode(data).req_blocks)
+            raw = p._encoder.encode(m.fence.Command(op, engine, ticket, data))
+            job = await p._grant_message(b'peer', SimpleNamespace(send_multipart=deliver), raw)
+            if job:
+                jobs.append(job)
+        async def reply(_sock, ticket=None):
+            return await replies.get()
+        monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
+        monkeypatch.setattr(m.fence, 'send', send)
+        monkeypatch.setattr(m.fence, 'reply', reply)
+        pulls = {'release': m.core.PullReqMeta('release', 'cleanup', [], 'p', '', pull_tasks_count=1)}
+        if mixed:
+            pulls['data'] = m.core.PullReqMeta('data', 'other', [[2]], 'p', '', pull_tasks_count=1)
+        job = asyncio.create_task(m.fence.receive(d, 'owner', pulls))
+        try:
+            if not cleanup_slots:
+                await asyncio.wait_for(refused_twice.wait(), 1)
+                assert not d._registration.active
+                assert pulls['release'].pull_tasks_count == 1
+                assert 'cleanup' in p.reqs_need_send and not commits
+                p._grants.cancel(full)
+            await job
+            await asyncio.gather(*jobs)
+            assert d.finished_recving_reqs == ({'data'} if mixed else set())
+            if cleanup_slots:
+                assert len(attempts) == (2 if mixed else 1)
+                assert full in p._grants.live
+                p._grants.cancel(full)
+            assert commits == [{'release': ('cleanup', [])}]
+            assert await p.fetch_finished_sending_reqs() == {'p-cleanup'}
+            assert not pulls['release'].failed and pulls['release'].pull_tasks_count == 0
+            assert not p._grants.live and not d._registration.active
+        finally:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+    asyncio.run(asyncio.wait_for(run(), 4))
+
+
+def test_cleanup_offer_cannot_submit_payload(cpu_sender):
+    from types import SimpleNamespace
+
+    async def run():
+        w = cpu_sender
+        w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        meta = m.core.MooncakeXferMetadata('host', 1, 1, 0, {'d': ('t', [[2]])}, [], [], [])
+        raw = w._encoder.encode(meta)
+        frames = []
+        async def reply(parts):
+            frames.append(msgspec.msgpack.decode(parts[1], type=m.fence.Reply))
+        async def message(op, ticket, data):
+            command = m.fence.Command(op, w.engine_id, ticket, data)
+            return await w._grant_message(b'peer', SimpleNamespace(send_multipart=reply), w._encoder.encode(command))
+        await message('open', m.fence.CLEANUP_OFFER, hashlib.sha256(raw).digest())
+        ticket = frames.pop().ticket
+        assert await message('commit', ticket, raw) is None
+        assert frames.pop().state == 'closed'
+        assert not w.reqs_need_send and not w._grants.live and not w._registration.active
 
     asyncio.run(run())
