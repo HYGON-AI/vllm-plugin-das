@@ -6,7 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import queue
 import threading
 from collections import OrderedDict, deque
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -1053,6 +1053,196 @@ def cpu_sender():
     worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
     worker.kv_cache_config = NS(transfer_groups=[None])
     return worker
+
+
+@asynccontextmanager
+async def sender_queue(worker):
+    worker.sender_worker_queue = messages = asyncio.Queue()
+    worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+    responses = asyncio.Queue()
+
+    async def reply(parts):
+        responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+    def enqueue(requests):
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+        messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+
+    sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
+    try:
+        yield NS(enqueue=enqueue, next=responses.get, join=messages.join, sender=sender)
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+async def record_sender_pages(worker, **requests):
+    metadata = m.core.MooncakeConnectorMetadata()
+    for tid, blocks in requests.items():
+        metadata.reqs_to_send['p-' + tid] = tid, blocks
+    await worker.record_send_reqs(metadata)
+
+
+@pytest.mark.parametrize('batches,ready_per_batch', [(1, 1), (128, 63)])
+def test_partial_results_return_deferred_slots(cpu_sender, monkeypatch, batches, ready_per_batch):
+    async def run():
+        worker = cpu_sender
+        waiting = {}
+        async with sender_queue(worker) as io:
+            for i in range(batches):
+                ready = {f'a-{i}-{j}': [[1]] for j in range(ready_per_batch)}
+                tid = f'b-{i}'
+                await record_sender_pages(worker, **dict.fromkeys([*ready, tid], []))
+                await record_sender_pages(worker, **ready)
+                io.enqueue({req: (req, [[2]]) for req in [*ready, tid]})
+                assert set((await io.next()).ok_reqs) == set(ready)
+                waiting[tid] = [[1]]
+            assert worker._deferred_pull_count == batches
+            assert set(worker.reqs_need_send) == set(waiting)
+            io.enqueue({'C': ('c', [[2]])})
+            while 'c' not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+            assert worker._deferred_pull_count == batches + 1
+            await record_sender_pages(worker, c=[[1]])
+            assert (await io.next()).ok_reqs == ['C']
+            assert worker._deferred_pull_count == batches
+            await record_sender_pages(worker, **waiting)
+            await io.join()
+            done = [(await io.next()).ok_reqs for _ in waiting]
+            assert sorted(req for group in done for req in group) == sorted(waiting)
+            assert not worker._deferred_pull_count and not worker.reqs_need_send
+            assert len(await worker.fetch_finished_sending_reqs()) == batches * (ready_per_batch + 1) + 1
+
+    if batches == 1:
+        monkeypatch.setattr(m, 'MAX_DEFERRED_PULLS', 2)
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+@pytest.mark.parametrize('replace_allocation', [False, True])
+def test_expiry_between_reservation_and_core_dispatch(cpu_sender, monkeypatch, replace_allocation):
+    async def run():
+        worker = cpu_sender
+        await record_sender_pages(worker, a=[], b=[])
+        await record_sender_pages(worker, a=[[1]])
+        worker.reqs_need_send['a'].expire_time = 0
+
+        async def expire():
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            if replace_allocation:
+                await record_sender_pages(worker, a=[])
+                await record_sender_pages(worker, a=[[7]])
+
+        reserve = worker._reserve_payloads
+        scanned = []
+        def reserve_before_scan(meta):
+            outstanding = reserve(meta)
+            scanned.append(asyncio.create_task(expire()))
+            return outstanding
+        monkeypatch.setattr(worker, '_reserve_payloads', reserve_before_scan)
+
+        async with sender_queue(worker) as io:
+            io.enqueue({'A': ('a', [[2]]), 'B': ('b', [[2]])})
+            failure = await io.next()
+            await scanned[0]
+            assert failure.err_reqs == ['A'] and failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+            await record_sender_pages(worker, b=[[1]])
+            await io.join()
+            assert (await io.next()).ok_reqs == ['B']
+            assert await worker.fetch_finished_sending_reqs() == {'p-b'}
+            assert set(worker.reqs_need_send) == ({'a'} if replace_allocation else set())
+            if replace_allocation:
+                assert worker.reqs_need_send['a'].local_block_ids == [[7]]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_expiry_in_core_wait_reports_failure_while_sibling_is_pending(cpu_sender):
+    async def run():
+        worker = cpu_sender
+        entered = asyncio.Event()
+
+        class Publication(asyncio.Event):
+            async def wait(self):
+                entered.set()
+                return await super().wait()
+
+        await record_sender_pages(worker, a=[], b=[])
+        worker.reqs_need_send['a'].ready = Publication()
+        async with sender_queue(worker) as io:
+            io.enqueue({'A': ('a', [[2]]), 'B': ('b', [[2]])})
+            await entered.wait()
+            await record_sender_pages(worker, a=[[1]])
+            worker.reqs_need_send['a'].expire_time = 0
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            failure = await io.next()
+            assert failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+            assert failure.err_reqs == ['A'] and worker._deferred_pull_count == 1
+            await record_sender_pages(worker, b=[[1]])
+            await io.join()
+            success = await io.next()
+            assert success.ok_reqs == ['B'] and not success.err_reqs
+            assert not worker.reqs_need_send and not worker._deferred_pull_count
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('path', ['queued', 'mixed', 'direct'])
+@pytest.mark.parametrize('copy_status', [0, 1])
+def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
+    async def run():
+        worker = cpu_sender
+        worker.sender_loop = loop = asyncio.get_running_loop()
+        worker._sender_executor = None
+        started = asyncio.Event()
+        resume = threading.Event()
+
+        def copy_pages(*_):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(5)
+            return copy_status
+
+        async def descriptors(ready, *_):
+            assert [req for req, _ in ready] == ['A']
+            return [1], [2], [1], [], None
+
+        worker._send_blocks = copy_pages
+        worker._build_transfer_params = descriptors
+        await record_sender_pages(worker, a=[])
+        await record_sender_pages(worker, a=[[1]])
+        send = worker.reqs_need_send['a']
+        requests = {'A': ('a', [[2]])}
+        if path == 'mixed':
+            requests['B'] = ('b', [[2]])
+        async with sender_queue(worker) as io:
+            if path == 'direct':
+                meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+                target = asyncio.create_task(worker.send_kv_to_decode(b'peer', NS(), meta))
+            else:
+                target = io.sender
+                io.enqueue(requests)
+            try:
+                await started.wait()
+                assert send.sending == 1
+                target.cancel()
+                await asyncio.sleep(0)
+                target.cancel()  # Repeated shutdown while the executor is copying.
+                joined = asyncio.create_task(io.join())
+                await asyncio.sleep(0)
+                assert not target.done()
+                if path != 'direct':
+                    assert not joined.done()
+                worker._request_release(send)
+                send.expire_time = 0
+                assert not await worker.fetch_finished_sending_reqs()
+            finally:
+                resume.set()
+            await asyncio.gather(target, return_exceptions=True)
+            await joined
+            assert send.sending == 0 and not worker.reqs_need_send
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            assert not await worker.fetch_finished_sending_reqs() and not worker._deferred_pull_count
+
+    asyncio.run(asyncio.wait_for(run(), timeout=4))
 
 
 @pytest.mark.parametrize('waiting,mixed', [(19, False), (20, False), (20, True)])

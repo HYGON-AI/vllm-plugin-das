@@ -15,7 +15,7 @@ import secrets
 import threading
 import time
 from collections import Counter as Counter  # Re-exported for standalone Mooncake tooling.
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import httpx
@@ -65,6 +65,14 @@ OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
 MAX_EARLY_RELEASES = 8192
 MAX_DEFERRED_PULLS = 8192
+
+
+@dataclass
+class _PullBatch:
+    meta: core.MooncakeXferMetadata
+    outstanding: dict[str, core.SendBlockMeta]
+    deferred: bool
+    stopping: bool = False
 
 
 class _PullReadiness:
@@ -308,6 +316,8 @@ def validate_peers(data, manifest):
 
 
 class OwnerWorker(core.MooncakeConnectorWorker):
+    _expiry_generation = 0
+
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self.source_ids = validate_config(vllm_config)
         self._draft_context = draft_context_enabled(vllm_config)
@@ -537,6 +547,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
                           handoff.step, self.pcp_rank, list(handoff.tables))
 
+    async def fetch_finished_sending_reqs(self):
+        # Core's sender-loop scan removes expired entries without notifying
+        # active batches. Only rescan their outstanding IDs after such a scan.
+        before = len(self.reqs_need_send)
+        finished = await super().fetch_finished_sending_reqs()
+        if len(self.reqs_need_send) < before:
+            self._expiry_generation += 1
+        return finished
+
     def _finish_requested_release(self, transfer_id):
         # All callers run on the sender loop. Keep the entry until any pull
         # awaiting publication has reported its result to D.
@@ -614,7 +633,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
         return outstanding
 
-    def _settle_payload(self, send):
+    def _settle_payload(self, batch, req):
+        send = batch.outstanding.pop(req)
+        del batch.meta.req_blocks[req]
+        if batch.deferred:
+            self._deferred_pull_count -= 1
         send.hcu_pull_pending = False
         tid = send.transfer_id
         if self.reqs_need_send.get(tid) is send:
@@ -623,23 +646,59 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             else:
                 self._finish_requested_release(tid)
 
-    async def _send_payloads(self, identity, sock, meta, outstanding):
+    async def _send_payloads(self, identity, sock, batch):
+        outstanding = batch.outstanding
+        status = core.MooncakeXferResponseStatus
+
+        expiry_generation = self._expiry_generation
+
         async def forward(parts):
-            # Core decrements sending before reporting each result. A CONTINUE
-            # already settles the listed requests even if a sibling is unready.
+            nonlocal expiry_generation
+            # Core has balanced its sending counters before each reply.
+            if batch.stopping:
+                raise asyncio.CancelledError
             response = msgspec.msgpack.decode(parts[1], type=core.MooncakeXferResponse)
-            for req in response.ok_reqs or ():
-                self._settle_payload(outstanding.pop(req))
-            for req in response.err_reqs or ():
-                self._settle_payload(outstanding.pop(req))
+            ok = [req for req in response.ok_reqs or () if req in outstanding]
+            errors = [req for req in response.err_reqs or () if req in outstanding]
+            for req in ok + errors:
+                self._settle_payload(batch, req)
+            # Core can omit expired entries, even in a partial response. It
+            # may mention one later if its ID is reused. Settle each ID once.
+            if response.status == status.FINISH:
+                missing = list(outstanding)
+            elif response.status == status.CONTINUE and expiry_generation != self._expiry_generation:
+                missing = [req for req, send in outstanding.items()
+                           if self.reqs_need_send.get(send.transfer_id) is not send]
+            else:
+                missing = []
+            expiry_generation = self._expiry_generation
+            for req in missing:
+                self._settle_payload(batch, req)
+            if missing:
+                errors.extend(missing)
+                response.err_msg = response.err_msg or 'Prefill transfer expired'
+            if ok != (response.ok_reqs or []) or errors != (response.err_reqs or []):
+                response.ok_reqs, response.err_reqs = ok or None, errors or None
+                parts = (identity, self._encoder.encode(response))
             await sock.send_multipart(parts)
 
-        peer = SimpleNamespace(send_multipart=forward) if len(outstanding) > 1 else sock
         try:
-            await super().send_kv_to_decode(identity, peer, meta)
+            # The deferred task starts on a later loop turn. Core would create
+            # a new anonymous waiter for a missing ID, or use its replacement.
+            while outstanding:
+                stale = [req for req, send in outstanding.items()
+                         if self.reqs_need_send.get(send.transfer_id) is not send]
+                if not stale:
+                    await super().send_kv_to_decode(identity, SimpleNamespace(send_multipart=forward), batch.meta)
+                    break
+                response = core.MooncakeXferResponse(
+                    status=status.FINISH if len(stale) == len(outstanding) else status.CONTINUE,
+                    err_reqs=stale, err_msg='Prefill transfer expired')
+                await forward((identity, self._encoder.encode(response)))
+                # Revalidate the survivors after yielding to the socket.
         finally:
             for req in tuple(outstanding):
-                self._settle_payload(outstanding.pop(req))
+                self._settle_payload(batch, req)
 
     async def _send_error(self, identity, sock, exc):
         core.logger.exception('Error processing Mooncake pull')
@@ -657,24 +716,37 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         try:
             while True:
                 identity, encoded = await queue.get()
-                parked = False
+                task = None
                 try:
                     meta = self._xfer_meta_decoder.decode(encoded)
-                    parked = await self._dispatch_pull(identity, sock, meta, deferred)
+                    task = await self._dispatch_pull(identity, sock, meta, deferred)
+                    if task is not None and not deferred[task].deferred:
+                        # Keep the normal sender limit for all-ready batches.
+                        await asyncio.shield(task)
                 except Exception as exc:
                     await self._send_error(identity, sock, exc)
                 finally:
-                    if not parked:
+                    if task is None:
                         queue.task_done()
         finally:
-            for task, outstanding in deferred.items():
+            await self._stop_batches(deferred)
+
+    async def _stop_batches(self, batches):
+        for task, batch in batches.items():
+            batch.stopping = True
+            if not any(send.sending for send in batch.outstanding.values()):
                 task.cancel()
-                # Core creates child tasks for ready.wait(). Wake these too;
-                # the cancelled transfer cannot send or claim publication.
-                for send in outstanding.values():
-                    if isinstance(send.ready, _PullReadiness):
-                        send.ready.reject()
-            await asyncio.gather(*deferred, return_exceptions=True)
+            for send in batch.outstanding.values():
+                if isinstance(send.ready, _PullReadiness):
+                    send.ready.reject()
+        # A second cancellation must not propagate through gather into a
+        # still-running synchronous copy. Core owns its sending counter.
+        drained = asyncio.gather(*batches, return_exceptions=True)
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                continue
 
     async def send_kv_to_decode(self, identity, sock, meta):
         await self._dispatch_pull(identity, sock, meta, None)
@@ -724,8 +796,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 # Core owns partial responses for a mixed batch. If parking
                 # that batch would exceed the bound, keep serving ready pulls.
                 if deferred is not None and self._deferred_pull_count + len(pending) > MAX_DEFERRED_PULLS:
-                    rejected = [req for req, (tid, _) in pending.items()
-                                if (send := self.reqs_need_send.get(tid)) is None or not send.ready.is_set()]
+                    waiting = [req for req, (tid, _) in pending.items()
+                               if (send := self.reqs_need_send.get(tid)) is None or not send.ready.is_set()]
+                    excess = self._deferred_pull_count + len(pending) - MAX_DEFERRED_PULLS
+                    rejected = waiting[-excess:]
                 if not rejected:
                     break
             for req in released + rejected:
@@ -742,33 +816,40 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         meta = copy.copy(meta)
         meta.req_blocks = pending
         outstanding = self._reserve_payloads(meta)
-        if deferred is None or all(send.ready.is_set() for send in outstanding.values()):
-            await self._send_payloads(identity, sock, meta, outstanding)
-            return False
-
-        count = len(outstanding)
-        self._deferred_pull_count += count
+        park = deferred is not None and any(not send.ready.is_set() for send in outstanding.values())
+        batch = _PullBatch(meta, outstanding, park)
+        if deferred is None:
+            task = asyncio.create_task(self._send_payloads(identity, sock, batch))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await self._stop_batches({task: batch})
+                for req in tuple(outstanding):
+                    self._settle_payload(batch, req)
+                raise
+            return
+        if park:
+            self._deferred_pull_count += len(outstanding)
 
         async def transfer():
             try:
-                await self._send_payloads(identity, sock, meta, outstanding)
+                await self._send_payloads(identity, sock, batch)
             except Exception as exc:
                 await self._send_error(identity, sock, exc)
 
         def finished(task):
             del deferred[task]
-            self._deferred_pull_count -= count
             # A worker can shut down before the coroutine first executes.
-            for send in outstanding.values():
-                self._settle_payload(send)
+            for req in tuple(outstanding):
+                self._settle_payload(batch, req)
             self.sender_worker_queue.task_done()
             if not task.cancelled() and (exc := task.exception()) is not None:
                 core.logger.error('Could not send Mooncake pull response: %s', exc)
 
         task = asyncio.create_task(transfer())
-        deferred[task] = outstanding
+        deferred[task] = batch
         task.add_done_callback(finished)
-        return True
+        return task
 
     def get_transfer_results(self):
         results = super().get_transfer_results()
@@ -848,9 +929,12 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         prepared, rejected, projected = [], [], {}
         remote_group_count = remote_regions.group_count
         for req_id, send in ready_reqs:
-            transfer_id, remote_ids = agent_meta.req_blocks[req_id]
-            if (self.reqs_need_send.get(transfer_id) is not send
-                    or (remote_ids and getattr(send, 'hcu_release_requested', False))):
+            transfer_id = send.transfer_id
+            if self.reqs_need_send.get(transfer_id) is not send:
+                rejected.append(req_id)
+                continue
+            _, remote_ids = agent_meta.req_blocks[req_id]
+            if remote_ids and getattr(send, 'hcu_release_requested', False):
                 # Core will report this request as failed and settle D's pull.
                 rejected.append(req_id)
                 continue
