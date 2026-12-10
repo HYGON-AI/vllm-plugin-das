@@ -271,8 +271,6 @@ def activate_extension(context):
             if _key(entry) != (_PLUGIN if selected else _NATIVE):
                 raise RuntimeError('V41 PCP model publication lost its owner')
             if layout is not None:
-                from .dsa_cache_pools import install_exact_pool_planner
-                install_exact_pool_planner()
                 layout.register_kv_cache_layout('das-hcu-v41-pcp', _cache_builder, _localize_cache)
             envs.environment_variables[_FACTOR] = policy_factor
             _state = dict(enabled=pcp_selected, auto=auto, host=host_selected, fp4=fp4,

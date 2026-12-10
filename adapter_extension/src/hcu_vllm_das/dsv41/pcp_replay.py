@@ -4,6 +4,7 @@
 import os
 from dataclasses import replace
 
+from hcu_adapter.bridges.vllm_dsv41.replay import REPLAY_LIVE_ROWS
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -46,10 +47,20 @@ class WindowBalancedPCPManager(PCPManager):
     def _balanced(self, lengths, prefilling):
         peers = self.pcp_world_size
         pages = active_prefill_pages()
-        return (peers == 8 and pages is not None and pages.complete_prompts and not pages.has_cached_prefix
-                and len(lengths) > 0 and prefilling.all()
-                and (lengths >= 2 * peers * self.window).all()
-                and (lengths % peers == 0).all())
+        if (peers != 8 or pages is None or not pages.complete_prompts
+                or not len(lengths) or not prefilling.all()
+                or not (lengths >= 2 * peers * self.window).all()
+                or not (lengths % peers == 0).all()):
+            return False
+        if not pages.has_cached_prefix:
+            return True
+        # Split replay windows only when the token budget limits complete
+        # cached steps to two prompts. A smaller batch at the start or end
+        # of a shorter workload can continue using ordinary rotation.
+        max_tokens = getattr(self, '_max_num_tokens', None)
+        return (len(lengths) <= 2 and max_tokens is not None
+                and 3 * int(lengths[0]) > max_tokens and (lengths == lengths[0]).all()
+                and (lengths % (2 * peers) == 0).all())
 
     def _rotate_replay(self, lengths, prefilling):
         pages = active_prefill_pages()
@@ -65,13 +76,41 @@ class WindowBalancedPCPManager(PCPManager):
             # still fitting in the existing 257-row replay extent.
             limit = self.pcp_world_size if pages.has_cached_prefix else 2 * self.pcp_world_size
             return 1 < len(lengths) <= limit and (tail_rows >= self.window).all()
-        return (pages is not None and pages.complete_prompts and pages.has_cached_prefix
-                and len(lengths) == self.pcp_world_size and prefilling.all()
-                and (lengths == lengths[0]).all()
-                and (lengths >= pieces * self.window).all()
-                and (lengths % pieces == 0).all())
+        if pages is None or not prefilling.all() or not 1 < len(lengths) <= self.pcp_world_size:
+            return False
+        if not (lengths % pieces == 0).all():
+            return False
+        # With at most one short query, every peer owns at most one full
+        # window from the other, rotated queries and one from the short
+        # query. The existing 257-row replay extent can hold both.
+        short = lengths < pieces * self.window
+        chunked = getattr(pages, 'transport_only', False) or (
+            pages.has_cached_prefix and not pages.complete_prompts)
+        if short.any() and (not chunked or int(short.sum()) > 1
+                            or int(lengths.min()) < self.window):
+            return False
+        if pages.has_cached_prefix and not pages.complete_prompts or getattr(pages, 'transport_only', False):
+            # Chunked prefill can mix complete suffixes with a shorter chunk.
+            # Equal-size chunks within each request preserve all PCP extents.
+            return True
+        # Complete cached-prefill steps can fill the token budget before
+        # reaching one request per rank. Spread their disjoint tail windows
+        # across the available ranks while keeping Core's chunk boundaries.
+        return pages.complete_prompts and pages.has_cached_prefix and (lengths == lengths[0]).all()
 
     def _iter_rank_chunks(self, rank, num_scheduled_tokens, is_prefilling):
+        if self._balanced(num_scheduled_tokens, is_prefilling):
+            # Keep Core's two contiguous segments per request. Rotate the longer
+            # prefix across requests to balance the amount of causal history read.
+            peers = self.pcp_world_size
+            tail = self.window // peers
+            for request, length in enumerate(num_scheduled_tokens):
+                prefix = int(length) - self.window
+                width = prefix // peers
+                lane = (rank + request) % peers
+                yield request, lane * width, width
+                yield request, prefix + (peers - 1 - lane) * tail, tail
+            return
         if self._rotate_replay(num_scheduled_tokens, is_prefilling):
             # Preserve both Core chunk boundaries and their order for each
             # prompt. Distribute ownership of the final chunks across peers.
@@ -83,19 +122,7 @@ class WindowBalancedPCPManager(PCPManager):
                 ):
                     yield request, offset, count
             return
-        if not self._balanced(num_scheduled_tokens, is_prefilling):
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-            return
-        # Keep Core's two contiguous segments per request. Rotate the longer
-        # prefix across requests to balance the amount of causal history read.
-        peers = self.pcp_world_size
-        tail = self.window // peers
-        for request, length in enumerate(num_scheduled_tokens):
-            prefix = int(length) - self.window
-            width = prefix // peers
-            lane = (rank + request) % peers
-            yield request, lane * width, width
-            yield request, prefix + (peers - 1 - lane) * tail, tail
+        yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
 
     def partition_batch(self, input_batch, batch_desc):
         local = super().partition_batch(input_batch, batch_desc)
@@ -103,6 +130,10 @@ class WindowBalancedPCPManager(PCPManager):
             # Core creates a fresh local InputBatch for each real forward.
             # Both the complete and trimmed row counts now agree on all ranks.
             local._hcu_equal_replay_window = self.window
+            if active_prefill_pages().has_cached_prefix:
+                local._hcu_cached_replay_projection_rows = (
+                    len(input_batch.num_scheduled_tokens) * self.window
+                )
         elif self._rotate_replay(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
             local._hcu_rotated_replay = len(input_batch.num_scheduled_tokens) * self.window
         return local
@@ -133,6 +164,9 @@ class WindowBalancedModelState(DeepseekV41ModelState):
         replay = layers.replay_batch
         if replay is None:
             return
+        # Core already gathered the retained rows into a contiguous prefix.
+        # Publish its host count before the replay layers run on padded inputs.
+        replay.forward_context.additional_kwargs[REPLAY_LIVE_ROWS] = replay.rows.numel()
         rows = getattr(input_batch, '_hcu_replay_padding', None)
         if getattr(input_batch, '_hcu_equal_replay_window', None) == layers.window:
             rows = replay.rows.numel()
@@ -142,7 +176,11 @@ class WindowBalancedModelState(DeepseekV41ModelState):
         # Publish the same extent to Core's layer input padding and MoE.
         logger.info_once("DSV4.1 balanced PCP replay: %d global rows, %d rows per rank",
                          replay.num_padded, rows)
-        if getattr(input_batch, '_hcu_rotated_replay', None) is not None:
+        cached_rows = getattr(input_batch, '_hcu_cached_replay_projection_rows', None)
+        if (getattr(input_batch, '_hcu_rotated_replay', None) is not None
+                or (cached_rows is not None and replay.num_padded == cached_rows)):
+            # Keep the input GEMM geometry for compact replay. Prompt logprob
+            # requests can retain extra rows and keep their normal projection.
             replay.hcu_projection_rows = replay.num_padded
         replay.num_padded = rows
         ctx = replay.forward_context

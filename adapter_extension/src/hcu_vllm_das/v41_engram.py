@@ -16,7 +16,7 @@ from vllm.distributed import (get_pcp_group, get_tensor_model_parallel_rank,
                               tensor_model_parallel_all_gather)
 from vllm.models.deepseek_v41.common import engram as native
 from vllm.logger import init_logger
-from .engram_host import allocate_table, check_table_storage
+from .engram_host import allocate_mapped, allocate_table, check_table_storage
 from .dsa_prefill_pages import active_prefill_pages
 
 logger = init_logger(__name__)
@@ -62,7 +62,7 @@ class HcuV41PcpEmbedding(native.ParallelEngramEmbedding):
     def _allocate_weights(self):
         if torch.get_default_device().type == 'meta':
             return super()._allocate_weights()
-        return allocate_table(self)
+        return allocate_table(self, allocator=allocate_mapped)
 
     def _storage(self):
         check_table_storage(self)
