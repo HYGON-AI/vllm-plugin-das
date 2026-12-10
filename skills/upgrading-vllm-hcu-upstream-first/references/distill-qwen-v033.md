@@ -1,5 +1,31 @@
 # DeepSeek-R1-Distill-Qwen-32B dense optimization port
 
+## Preserve UVA-offloaded storage
+
+When Core marks a Parameter `_vllm_is_uva_offloaded`, skip NN repacking and
+retain its original layout, storage and GEMM dispatch. Do not assign a device
+copy to `.data` while retaining the UVA flag: Core's loading context only
+rebuilds the mapping if the replacement loses that flag. Non-offloaded weights
+still use NN packing; no attention, KV dtype or serving flags change.
+
+Run `tests/vllm033/test_nn_uva_offload.py` with the real Core and Adapter.
+CPU tests check backing storage, offset, stride, loader attributes, dispatch,
+values and reload; a meta-device test enters Core's real
+`device_loading_context` and verifies storage identity, not only Parameter
+identity or remap count. These contracts do not measure pinned-memory UVA on
+HCU, full-model peak memory, throughput or offloaded-model HumanEval accuracy.
+
+2026-12-10 follow-up: the new storage assertions fail at pre-fix `32861b5e`.
+After the guard, 76 selected CPU contracts pass, including 15 new UVA/control
+cases, real Core pooling conversion, state-dict-only GLM-compatible export and
+bounded shard-copy lifetime checks. Core source is `3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d`;
+its loading-context source file is unchanged from review baseline `6d95a597`.
+Tests use source Python with existing installed native binaries, devices hidden;
+they are not a newly rebuilt wheel or a repeated full-model accuracy run.
+An isolated combined-provider import overlay also passes 53 CPU cases for
+both methods' UVA guards and shared sharded export; this is not combined
+entry-point activation or full-model qualification.
+
 ## Preserve Core conversion subclasses
 
 The NN saver must retain Core's state-dict-only checkpoint contract: if a

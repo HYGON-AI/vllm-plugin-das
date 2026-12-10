@@ -24,6 +24,8 @@ class DistillNNLinearMethod(UnquantizedLinearMethod):
         weight = layer.weight
         if weight.ndim != 2 or weight.dtype != torch.bfloat16:
             raise RuntimeError("Distill-Qwen NN requires a BF16 weight matrix")
+        if getattr(weight, "_vllm_is_uva_offloaded", False):
+            return
         with torch.no_grad():
             weight.data = weight.data.t().contiguous().t()
         weight._hcu_qwen2_nn_layout = True
