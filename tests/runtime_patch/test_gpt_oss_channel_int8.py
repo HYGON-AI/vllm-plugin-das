@@ -69,6 +69,8 @@ def _loader_module(*, tp_size=8, tp_rank=0, use_ep=False, missing=()):
                     experts, 6, 1
                 ),
             }
+            for parameter in self.params.values():
+                parameter.quant_method = "channel"
 
         def named_parameters(self):
             return self.params.items()
@@ -79,7 +81,6 @@ def _loader_module(*, tp_size=8, tp_rank=0, use_ep=False, missing=()):
         ):
             names = set()
             for name, weight in weights:
-                assert not name.endswith("_weight_scale")
                 captured.append((name, weight))
                 names.add(name)
             return names
@@ -180,11 +181,88 @@ def _real_streamed_loader(monkeypatch, tp_size, tp_rank, use_ep, base_layer):
     for projection, channels in [("w13", 2 * intermediate), ("w2", 6)]:
         parameter = torch.nn.Parameter(torch.ones(len(ownership), channels, 1), requires_grad=False)
         parameter.weight_loader = experts.weight_loader
+        parameter.quant_method = "channel"
         experts.register_parameter(f"{projection}_weight_scale", parameter)
     module = ModuleType(patch_gpt_oss_channel_scales.TARGET_MODULE)
     module.__dict__.update(vars(gpt_oss))
     module.GptOssModel = StreamedModel
     return module, model, ownership
+
+
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+@pytest.mark.parametrize("strategy", ["tensor", "block", "group", None])
+def test_non_channel_scale_metadata_delegates_even_with_channel_shaped_weights(
+    projection, strategy,
+):
+    module, model, captured = _loader_module()
+    name = f"layers.0.mlp.experts.routed_experts.{projection}_weight_scale"
+    parameter = model.params[name]
+    if strategy is None:
+        del parameter.quant_method
+    else:
+        parameter.quant_method = strategy
+    parameter.fill_(-1)
+    weight = torch.ones(parameter.shape[0], 1, parameter.shape[1])
+    patch_gpt_oss_channel_scales.apply_to_module(module)
+
+    loaded = model._load_weights_other(4, 0, 8, 0, iter([(name, weight)]), [])
+
+    assert loaded == {name}
+    assert len(captured) == 1
+    assert captured[0][0] == name
+    assert captured[0][1] is weight
+    assert torch.all(parameter == -1)
+
+
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_fp8_block_scales_retain_real_core_loading(monkeypatch, projection, streamed):
+    from compressed_tensors.quantization import QuantizationArgs
+    from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        compressed_tensors_moe_w8a8_fp8 as fp8,
+    )
+
+    module, model, _ = _real_streamed_loader(monkeypatch, 1, 0, False, False)
+    model.config.intermediate_size = 256
+    experts = model.layers[0].mlp.experts.routed_experts
+    method = object.__new__(fp8.CompressedTensorsW8A8Fp8MoEMethod)
+    FusedMoEMethodBase.__init__(method, SimpleNamespace(is_act_and_mul=True))
+    method.weight_quant = QuantizationArgs(
+        num_bits=8, type="float", strategy="block", block_structure=[128, 128],
+        dynamic=False, symmetric=True,
+    )
+    method.input_quant = QuantizationArgs(
+        num_bits=8, type="float", strategy="token", dynamic=True, symmetric=True,
+    )
+    method.block_quant = True
+    method.weight_block_size = [128, 128]
+    method.static_input_scales = False
+    monkeypatch.setattr(fp8, "get_tensor_model_parallel_world_size", lambda: 1)
+    method.create_weights(experts, 4, 256, 256, torch.bfloat16,
+                          weight_loader=experts.weight_loader)
+    experts.quant_method = method
+    fused_name = f"layers.0.mlp.experts.routed_experts.{projection}_weight_scale"
+    parameter = dict(model.named_parameters())[fused_name]
+    assert parameter.quant_method == "block"
+    expected = torch.arange(10, 10 + parameter.numel(), dtype=torch.float32).reshape(
+        parameter.shape,
+    )
+    exported = expected.transpose(1, 2).contiguous()
+    weights = [
+        (f"layers.0.mlp.experts.{expert_id}.{projection}_weight_scale", exported[expert_id])
+        for expert_id in range(4)
+    ] if streamed else [(f"layers.0.mlp.experts.{projection}_weight_scale", exported)]
+
+    original_loaded = model._load_weights_other(4, 0, 8, 0, iter(weights), [])
+    torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+    parameter.data.fill_(-1)
+    assert patch_gpt_oss_channel_scales.apply_to_module(module)
+    loaded = model._load_weights_other(4, 0, 8, 0, iter(weights), [])
+
+    assert loaded == original_loaded == {fused_name}
+    torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+    torch.testing.assert_close(exported, expected.transpose(1, 2), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tp_size,tp_rank", [
@@ -254,6 +332,17 @@ def test_channel_scales_reject_shape_broadcasting():
     with pytest.raises(ValueError, match="shape mismatch"):
         model._load_weights_other(4, 0, 8, 0, [
             ("layers.0.mlp.experts.w13_weight_scale", torch.ones(1, 1, 32))
+        ], [])
+
+
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+@pytest.mark.parametrize("shape", [(4, 6), (4, 6, 1), (4, 2, 3), (4, 1, 1, 6)])
+def test_channel_metadata_still_rejects_invalid_stacked_layouts(projection, shape):
+    module, model, _ = _loader_module()
+    patch_gpt_oss_channel_scales.apply_to_module(module)
+    with pytest.raises(ValueError, match="Expected GPT-OSS channel scales"):
+        model._load_weights_other(4, 0, 8, 0, [
+            (f"layers.0.mlp.experts.{projection}_weight_scale", torch.ones(shape)),
         ], [])
 
 

@@ -31,6 +31,10 @@ are covered by focused loading contracts, not full-model runs.
   down scales use Core's global-to-local expert mapping, then copy the complete
   output-channel scale to every owning TP rank. They must not use Core's
   down-weight slicing, which partitions the input-channel dimension.
+  Interception requires the destination scale parameter's Core `quant_method`
+  metadata to be `channel`, for both stacked and individual down scales.
+  Other strategies and parameters without this metadata retain Core loading,
+  regardless of checkpoint shape. Invalid Channel layouts still fail explicitly.
 - Preserve eager NN-layout router validation while skipping the Python
   `callable()` check during TorchDynamo tracing. Tensor transpose and linear
   execution are unchanged.
@@ -55,7 +59,7 @@ python -m pytest -q tests/patch/test_worker_dispatcher.py \
 python tools/check_patch_test_coverage.py --json
 ```
 
-The three CPU/runtime-contract files pass 594 tests. They include all eight TP
+The three CPU/runtime-contract files pass 614 tests. They include all eight TP
 rank slices, EP slices, target precedence, idempotence, pipeline skipping,
 invalid layouts, destination-shape validation, and fullgraph router compilation.
 The streamed-expert matrix uses real Core model/routed-expert loaders and checks
@@ -64,6 +68,13 @@ gate/up and down scales, EP on/off, noncontiguous expert ownership, and both
 plain and `base_layer` runtime paths. Additional contracts reject malformed or
 broadcasting down scales and retain pipeline-layer skipping. This follow-up is
 CPU validation, not a new full-model accuracy or throughput measurement.
+Non-Channel regressions compare the original and patched Core loaders using
+real FP8 block-scale allocation at TP1, for stacked and individual gate/up and
+down scales. They verify exact final values and loaded-parameter sets. Metadata
+contracts also check that tensor/block/group and unmarked scales pass through
+even when their checkpoint shapes resemble Channel scales; malformed marked
+Channel scales remain errors. These checks do not qualify unsupported Core
+formats or other FP8 parallel topologies.
 The dispatcher inventory and static adapter-coverage checks also pass.
 
 On an HCU/ROCm device:

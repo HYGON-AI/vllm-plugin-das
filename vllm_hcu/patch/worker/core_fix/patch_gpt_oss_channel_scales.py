@@ -68,6 +68,9 @@ def apply_to_module(module: ModuleType) -> bool:
                         yield name, weight
                         continue
                     expert_id, fused_name, _ = streamed
+                    if getattr(params[fused_name], "quant_method", None) != "channel":
+                        yield name, weight
+                        continue
                     experts = self.get_submodule(fused_name.rsplit(".", 1)[0])
                     local_id = experts._map_global_expert_id_to_local_expert_id(expert_id)
                     if local_id == -1:
@@ -86,6 +89,9 @@ def apply_to_module(module: ModuleType) -> bool:
                         )
                     parameter.copy_(scale)
                     loaded_scales.add(fused_name)
+                    continue
+                if getattr(params[name], "quant_method", None) != "channel":
+                    yield name, weight
                     continue
                 if weight.ndim != 3 or weight.shape[1] != 1:
                     raise ValueError(
