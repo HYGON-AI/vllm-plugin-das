@@ -3,10 +3,15 @@
 
 Select through kv_connector_module_path; the native connector stays unchanged.
 Core PCP gathers complete MLA/indexer cache replicas. Only PCP rank zero may
-publish a sender for the TP coordinate. All workers still report completion,
-so Core's world-size aggregator retains KV until the real sender acknowledges.
+publish a sender for the TP coordinate by default. With explicit request
+routing, every PCP rank publishes a sender and owns a stable subset of transfer
+IDs. All workers still report completion, so Core's world-size aggregator
+retains KV until the real sender acknowledges.
 """
 import asyncio
+from functools import partial
+
+import httpx
 
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
@@ -15,12 +20,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
 )
 from vllm.distributed.parallel_state import get_pcp_group
 
+from .environment import mooncake_pcp_request_sender_enabled
+from .layer_split_config import layer_split_enabled
 from .models.hy4_standard.pd_policy import (
     classify_standard_hy4_role,
     committed_remote_prompt_tokens,
     is_standard_dfly_pd,
     is_standard_vl_target,
     requires_last_prompt_replay,
+)
+from .pcp_request_sender import (
+    PcpMooncakeBootstrapServer,
+    PcpRegisterWorkerPayload,
+    parse_bootstrap_entry,
+    pcp_sender_rank,
 )
 
 
@@ -40,20 +53,39 @@ class _SenderListenerAsyncio:
         return getattr(asyncio, name)
 
 
-def _validate(config):
+def _validate(config) -> bool:
+    """Validate both roles and return whether this producer routes by request."""
+    parallel = config.parallel_config
+    transfer = config.kv_transfer_config
+    request_sender = (
+        parallel.prefill_context_parallel_size > 1
+        and transfer.kv_role == 'kv_producer'
+        and mooncake_pcp_request_sender_enabled()
+    )
+    if request_sender:
+        if transfer.get_from_extra_config('bootstrap_server_address', None) is not None:
+            raise ValueError(
+                'PCP request routing does not support bootstrap_server_address; '
+                'use the locally managed bootstrap server'
+            )
+        if layer_split_enabled(config):
+            raise ValueError('PCP request routing cannot be combined with layer split')
     if is_standard_vl_target(config.model_config.hf_config):
         classify_standard_hy4_role(config)
-        return
-    if getattr(config.model_config.hf_config, 'model_type', None) != 'hy_v4':
+    elif getattr(config.model_config.hf_config, 'model_type', None) != 'hy_v4':
         raise ValueError('HY4 PCP Mooncake requires the HY4 text model')
-    parallel = config.parallel_config
-    if parallel.prefill_context_parallel_size > 1:
+    elif parallel.prefill_context_parallel_size > 1:
         if any(getattr(parallel, name) != 1 for name in (
                 'tensor_parallel_size', 'pipeline_parallel_size',
                 'data_parallel_size', 'decode_context_parallel_size')):
             raise ValueError('HY4 PCP Mooncake producer requires TP1/PP1/DP1/DCP1')
-        if config.kv_transfer_config.kv_role != 'kv_producer':
+        if transfer.kv_role != 'kv_producer':
             raise ValueError('HY4 PCP Mooncake supports a PCP producer and non-PCP consumer')
+    return request_sender
+
+
+_BOOTSTRAP_QUERY_ATTEMPTS = 30
+_BOOTSTRAP_QUERY_RETRY_SECONDS = 1
 
 
 class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
@@ -67,7 +99,7 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
     """
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
-        _validate(vllm_config)
+        self._pcp_request_sender = _validate(vllm_config)
         self._standard_dfly_replay = requires_last_prompt_replay(vllm_config)
         self._standard_dfly_sender = (
             is_standard_dfly_pd(vllm_config)
@@ -77,6 +109,17 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
         if ((self._standard_dfly_replay or self._standard_dfly_sender)
                 and (self._has_mamba or self._bounded_replay)):
             raise ValueError('Standard VL DFly PD requires full attention KV without bounded replay')
+
+    def on_new_request(self, request):
+        params = request.kv_transfer_params
+        if self._pcp_request_sender and params and params.get('do_remote_decode'):
+            transfer_id = params.get('transfer_id')
+            if not isinstance(transfer_id, str) or not transfer_id:
+                # Disable the send before Core creates a placeholder or a KV lease.
+                native.logger.warning('Skipping PCP send for %s: invalid transfer_id',
+                                      request.request_id)
+                request.kv_transfer_params = dict(params, do_remote_decode=False)
+        return super().on_new_request(request)
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens):
         if self._standard_dfly_replay:
@@ -111,8 +154,10 @@ def _should_launch_bootstrap_server(config):
 def _init_native(worker, config, engine_id, cache_config):
     # Bootstrap starts in Core's constructor, before the sender listener.
     # Keep its full body and all TP/PP/DP/external-bootstrap ownership rules.
-    initialize = bind_native(native.MooncakeConnectorWorker.__init__,
-        {'should_launch_bootstrap_server': _should_launch_bootstrap_server})
+    bindings = {'should_launch_bootstrap_server': _should_launch_bootstrap_server}
+    if getattr(worker, '_pcp_request_sender', False):
+        bindings['MooncakeBootstrapServer'] = PcpMooncakeBootstrapServer
+    initialize = bind_native(native.MooncakeConnectorWorker.__init__, bindings)
     initialize(worker, config, engine_id, cache_config)
 
 
@@ -143,21 +188,29 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self._native_entered = False
-        _validate(vllm_config)
+        self._pcp_request_sender = _validate(vllm_config)
         self._ready_sends_enabled = (
             is_standard_vl_target(vllm_config.model_config.hf_config)
-            and classify_standard_hy4_role(vllm_config) == 'producer'
+            and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
         )
         self._native_send_tasks = set()
         self._ready_send_slots = None
-        parallel = vllm_config.parallel_config
-        self._canonical_pcp_sender = True
-        self._replica_pending = {}
-        if parallel.prefill_context_parallel_size > 1:
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.pcp_rank = 0
+        self._pcp_receive_tasks = set()
+        if self.pcp_size > 1:
             group = get_pcp_group()
-            if group.world_size != parallel.prefill_context_parallel_size:
+            if group.world_size != self.pcp_size:
                 raise ValueError('HY4 PCP Mooncake group size disagrees with configuration')
-            self._canonical_pcp_sender = group.rank_in_group == 0
+            self.pcp_rank = int(group.rank_in_group)
+            if self._pcp_request_sender:
+                native.logger.info(
+                    'Mooncake PCP request sender enabled: pcp_rank=%d/%d',
+                    group.rank_in_group,
+                    group.world_size,
+                )
+        self._canonical_pcp_sender = self.pcp_rank == 0
+        self._remote_pcp_senders = {}
         try:
             _init_native(self, vllm_config, engine_id, kv_cache_config)
         except BaseException:
@@ -199,8 +252,23 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
         if getattr(self, '_native_entered', False):
             super().__del__()
 
+    async def register_worker_with_bootstrap(self):
+        if not self._pcp_request_sender:
+            return await super().register_worker_with_bootstrap()
+        # Keep Core's timeout, retry budget and backoff. Only extend the payload.
+        payload = partial(
+            PcpRegisterWorkerPayload,
+            pcp_rank=self.pcp_rank,
+            pcp_size=self.pcp_size,
+            tp_size=self.tp_size,
+            pp_size=self.pp_size,
+        )
+        register = bind_native(native.MooncakeConnectorWorker.register_worker_with_bootstrap,
+                               {'RegisterWorkerPayload': payload})
+        return await register(self)
+
     async def _mooncake_sender_listener(self, ready_event):
-        if not self._canonical_pcp_sender:
+        if not self._canonical_pcp_sender and not self._pcp_request_sender:
             ready_event.set()
             return
         if not getattr(self, '_ready_sends_enabled', False):
@@ -232,6 +300,12 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def send_kv_to_decode(self, identity, sock, meta):
+        # Validate before dispatch so Core's sender worker replies with ERROR
+        # for a misrouted pull on both the direct and ready-send paths.
+        if self._pcp_request_sender:
+            for transfer_id, _ in meta.req_blocks.values():
+                if pcp_sender_rank(transfer_id, self.pcp_size) != self.pcp_rank:
+                    raise ValueError('Mooncake transfer was routed to the wrong PCP sender')
         if not getattr(self, '_ready_sends_enabled', False):
             return await super().send_kv_to_decode(identity, sock, meta)
         if self._ready_send_slots is None:
@@ -281,19 +355,167 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                 task.cancel()
             await asyncio.gather(*waiters, return_exceptions=True)
 
-    async def record_send_reqs(self, metadata):
-        if self._canonical_pcp_sender:
-            return await super().record_send_reqs(metadata)
-        for request_id, (transfer_id, blocks) in metadata.reqs_to_send.items():
-            if blocks:
-                self._replica_pending.pop(transfer_id, None)
-                self.finished_sending_reqs.add(request_id)
+    def _fail_pull_metas(self, pull_metas, message):
+        # Core marks failures, queues HMA request errors or invalid blocks,
+        # and waits for every peer before completing a receive. Preserve the
+        # caller's batch: Core removes settled IDs from its per-peer mapping.
+        self._handle_failed_recv(dict(pull_metas), list(pull_metas), message)
+
+    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr):
+        """Discover producer workers, waiting briefly for all PCP registrations."""
+        url = remote_bootstrap_addr + '/query'
+        request_errors = 0
+        async with httpx.AsyncClient(
+            timeout=native.envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+        ) as client:
+            for attempt in range(1, _BOOTSTRAP_QUERY_ATTEMPTS + 1):
+                try:
+                    response = await client.get(url)
+                except httpx.RequestError:
+                    request_errors += 1
+                    if (request_errors >= native._BOOTSTRAP_MAX_ATTEMPTS
+                            or attempt == _BOOTSTRAP_QUERY_ATTEMPTS):
+                        raise
+                    await asyncio.sleep(0.1)
+                    continue
+                # Only a 503 means the PCP registry is still filling up.
+                if response.status_code != 503 or attempt == _BOOTSTRAP_QUERY_ATTEMPTS:
+                    response.raise_for_status()
+                    break
+                await asyncio.sleep(_BOOTSTRAP_QUERY_RETRY_SECONDS)
+
+        # Validate the entire snapshot before publishing any peer.
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError('Mooncake bootstrap query must return a map')
+        discovered = [parse_bootstrap_entry(entry) for entry in data.values()]
+        for engine_id, workers, topology in discovered:
+            self._remote_agents[engine_id] = workers
+            self._tp_size[engine_id] = topology.tp_size if topology else len(workers)
+            if topology:
+                self._remote_pcp_senders[engine_id] = topology
             else:
-                self._replica_pending[transfer_id] = request_id
-        for transfer_id in metadata.reqs_not_processed:
-            # Native request_finished already frees aborted requests. Matching
-            # its cancellation path must not emit a replica-only completion.
-            self._replica_pending.pop(transfer_id, None)
+                self._remote_pcp_senders.pop(engine_id, None)
+
+    def _receive_kv_from_pcp_senders(self, remote_engine_id, pull_metas):
+        topology = self._remote_pcp_senders[remote_engine_id]
+        try:
+            remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
+                self._tp_size[remote_engine_id]
+            )
+        except (AssertionError, KeyError, TypeError, ValueError) as exc:
+            # A TP/topology mismatch happens before a ZMQ task is created;
+            # route setup must complete the requests just like an address or
+            # transfer-id validation failure, otherwise Core waits forever.
+            self._fail_pull_metas(pull_metas, str(exc))
+            return
+        groups = {}
+        for req_id, pull_meta in pull_metas.items():
+            try:
+                sender_rank = pcp_sender_rank(
+                    pull_meta.transfer_id, topology.pcp_size
+                )
+            except ValueError as exc:
+                self._fail_pull_metas({req_id: pull_meta}, str(exc))
+                continue
+            groups.setdefault(sender_rank, {})[req_id] = pull_meta
+
+        for sender_rank, group in groups.items():
+            try:
+                worker_addrs = topology.worker_addrs(
+                    sender_rank,
+                    remote_tp_ranks,
+                    self.pp_rank,
+                    self.pp_size,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                self._fail_pull_metas(group, str(exc))
+                continue
+            for pull_meta in group.values():
+                pull_meta.pull_tasks_count = len(worker_addrs)
+            native.logger.debug(
+                'Mooncake requests %s use PCP sender %d for engine %s, sources=%s',
+                list(group), sender_rank, remote_engine_id, worker_addrs,
+            )
+            for worker_addr in worker_addrs:
+                task = asyncio.create_task(
+                    self.receive_kv_from_single_worker(worker_addr, group)
+                )
+                self._pcp_receive_tasks.add(task)
+                task.add_done_callback(self._pcp_receive_tasks.discard)
+
+    def receive_kv(self, remote_engine_id, pull_metas):
+        topology = self._remote_pcp_senders.get(remote_engine_id)
+        if topology is None:
+            try:
+                return super().receive_kv(remote_engine_id, pull_metas)
+            except (AssertionError, KeyError, TypeError, ValueError) as exc:
+                # Core resolves all peer addresses before scheduling the pulls.
+                self._fail_pull_metas(pull_metas, f'Mooncake route setup failed: {exc}')
+                return
+        self._receive_kv_from_pcp_senders(remote_engine_id, pull_metas)
+
+    async def handle_new_engine_id(self, remote_engine_id, pull_metas):
+        if not pull_metas:
+            return
+        remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
+        if not isinstance(remote_bootstrap_addr, str) or not remote_bootstrap_addr.strip():
+            self._fail_pull_metas(pull_metas, 'Invalid Mooncake bootstrap address')
+            return
+        try:
+            pending = self._pending_bootstrap_queries
+            if remote_bootstrap_addr in pending:
+                await pending[remote_bootstrap_addr].wait()
+            else:
+                pending[remote_bootstrap_addr] = asyncio.Event()
+                try:
+                    await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
+                finally:
+                    pending.pop(remote_bootstrap_addr).set()
+        except Exception as exc:  # noqa: BLE001 - finish malformed discovery
+            self._fail_pull_metas(
+                pull_metas,
+                f'bootstrap discovery failed at {remote_bootstrap_addr}: {exc}',
+            )
+            return
+
+        if remote_engine_id not in self._remote_agents:
+            self._fail_pull_metas(
+                pull_metas,
+                f'engine_id {remote_engine_id} not found at {remote_bootstrap_addr}',
+            )
+            return
+        self.receive_kv(remote_engine_id, pull_metas)
+
+    async def record_send_reqs(self, metadata):
+        if not self._pcp_request_sender and self._canonical_pcp_sender:
+            return await super().record_send_reqs(metadata)
+
+        # Only the owner waits for an ACK. Replicas report final blocks once
+        # and need no state for placeholders or cancelled requests.
+        owned = native.MooncakeConnectorMetadata() if self._pcp_request_sender else None
+        for request_id, (transfer_id, blocks) in metadata.reqs_to_send.items():
+            if owned is not None:
+                try:
+                    if pcp_sender_rank(transfer_id, self.pcp_size) == self.pcp_rank:
+                        owned.reqs_to_send[request_id] = (transfer_id, blocks)
+                        continue
+                except ValueError as exc:
+                    native.logger.error('Skipping PCP send for %s: %s', request_id, exc)
+            if blocks:
+                self.finished_sending_reqs.add(request_id)
+
+        if owned is None:
+            return
+        if metadata.reqs_not_processed:
+            # Core pops cancellations after inserting this batch's placeholders.
+            # Aborts before allocation have no entry to pop on any rank.
+            pending = {tid for tid, blocks in owned.reqs_to_send.values() if not blocks}
+            owned.reqs_not_processed = {
+                tid for tid in metadata.reqs_not_processed
+                if isinstance(tid, str) and (tid in self.reqs_need_send or tid in pending)
+            }
+        await super().record_send_reqs(owned)
 
 
 class MooncakeConnector(native.MooncakeConnector):

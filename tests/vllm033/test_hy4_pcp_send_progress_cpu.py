@@ -66,6 +66,7 @@ def make_worker():
     obj = object.__new__(owned.HY4PCPMooncakeWorker)
     obj._native_entered = False
     obj._canonical_pcp_sender = True
+    obj._pcp_request_sender = False
     obj._ready_sends_enabled = True
     obj._native_send_tasks = set()
     obj.num_sender_tasks = 2
@@ -298,6 +299,31 @@ def test_native_listener_drains_sends_before_socket_close_unblocks_loop_stop():
         if pending:
             loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         loop.close()
+
+
+@pytest.mark.parametrize("ready_send", [False, True])
+def test_wrong_owner_uses_core_error_response(ready_send):
+    async def replay():
+        obj = make_worker()
+        obj._ready_sends_enabled = ready_send
+        obj._pcp_request_sender = True
+        obj.pcp_size = 16
+        obj.pcp_rank = (owned.pcp_sender_rank("wrong", 16) + 1) % 16
+        replies = asyncio.Queue()
+        sock = NS(send_multipart=replies.put)
+        meta = NS(req_blocks={"d": ("wrong", [[1]])})
+        obj.sender_worker_queue.put_nowait((b"peer", meta))
+        task = asyncio.create_task(obj._sender_worker(sock))
+        try:
+            peer, response = await asyncio.wait_for(replies.get(), 1)
+            assert peer == b"peer" and response.status == native.MooncakeXferResponseStatus.ERROR
+            assert "wrong PCP sender" in response.err_msg
+            assert not obj._native_send_tasks and not obj.reqs_need_send
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(replay())
 
 
 def test_other_roles_keep_native_send(monkeypatch):

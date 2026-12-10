@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real Core connector and completion aggregation, without engine/GPU setup."""
 import asyncio
+import gc
+import queue
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace as NS
+import weakref
 
 import pytest
 
 from hcu_vllm_das import hy4_pcp_mooncake as owned
+from hcu_vllm_das.pcp_request_sender import PcpSenderTopology
 from vllm.distributed.kv_transfer.kv_connector.v1 import base
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as native
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -15,19 +21,58 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 
 def config(pcp=2):
+    transfer = NS(engine_id='probe', kv_role='kv_producer',
+                  kv_connector_extra_config={})
+    transfer.get_from_extra_config = lambda name, default: transfer.kv_connector_extra_config.get(name, default)
     return NS(model_config=NS(hf_config=NS(model_type='hy_v4')),
         parallel_config=NS(prefill_context_parallel_size=pcp, data_parallel_size=1,
             tensor_parallel_size=1, pipeline_parallel_size=1, decode_context_parallel_size=1),
-        kv_transfer_config=NS(engine_id='probe', kv_role='kv_producer'))
+        kv_transfer_config=transfer)
 
 
 def worker(canonical=False):
     obj = object.__new__(owned.HY4PCPMooncakeWorker)
     obj._canonical_pcp_sender = canonical
-    obj._replica_pending = {}
+    obj._pcp_request_sender = False
+    obj._pcp_receive_tasks = set()
     obj.reqs_need_send = {}
     obj.finished_sending_reqs = set()
     return obj
+
+
+def receiving_worker(*, hma=False):
+    obj = worker(canonical=True)
+    obj.finished_recving_reqs = set()
+    obj._failed_recv_reqs = queue.Queue()
+    obj._invalid_block_ids = queue.Queue()
+    obj._is_hma_required = hma
+    obj.xfer_stats = NS(record_failed_recv=lambda: None)
+    return obj
+
+
+def pull_meta(blocks, *, transfer_id='transfer', count=0):
+    return native.PullReqMeta(
+        d_req_id='decode-request', transfer_id=transfer_id,
+        local_block_ids=blocks, remote_engine_id='engine',
+        remote_bootstrap_addr='bootstrap', pull_tasks_count=count,
+    )
+
+
+def test_connector_import_without_legacy_package():
+    code = f"""
+import importlib.abc
+import sys
+sys.path[:0] = {sys.path!r}
+class BlockLegacy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] == 'vllm_hcu':
+            raise AssertionError('retired package imported: ' + fullname)
+sys.meta_path.insert(0, BlockLegacy())
+from hcu_vllm_das.hy4_pcp_mooncake import MooncakeConnector
+"""
+    result = subprocess.run([sys.executable, '-B', '-c', code],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_worker_binding_retains_native_constructor_and_globals(monkeypatch):
@@ -66,13 +111,12 @@ def test_replica_placeholders_finish_and_cancel_follow_native_completion_path():
         assert not await obj.fetch_finished_sending_reqs()
         await obj.record_send_reqs(NS(reqs_to_send={'r': ('t', [[3], [5]])}, reqs_not_processed=()))
         assert await obj.fetch_finished_sending_reqs() == {'r'}
-        assert not obj._replica_pending
         await obj.record_send_reqs(NS(reqs_to_send={'cancelled': ('u', [])}, reqs_not_processed=()))
         await obj.record_send_reqs(NS(reqs_to_send={}, reqs_not_processed=('u',)))
         # Core frees an aborted request immediately; it never waits for ACKs.
         # Emitting a replica-only completion would strand an aggregator entry.
         assert not await obj.fetch_finished_sending_reqs()
-        assert not obj._replica_pending and not obj.reqs_need_send
+        assert not obj.reqs_need_send
     asyncio.run(replay())
 
 
@@ -154,6 +198,505 @@ def test_primary_records_ready_and_cancel_with_native_metadata():
     asyncio.run(replay())
 
 
+def _transfers_for_owner(owner, count, pcp_size=2):
+    transfers = []
+    for index in range(128):
+        transfer_id = f"pcp-owner-{index}"
+        if owned.pcp_sender_rank(transfer_id, pcp_size) == owner:
+            transfers.append(transfer_id)
+            if len(transfers) == count:
+                return transfers
+    raise AssertionError(f"not enough transfer IDs found for PCP owner {owner}")
+
+
+@pytest.mark.parametrize('transfer_id', [None, '', 42, ['unhashable']])
+def test_invalid_producer_id_never_creates_lease_or_cancellation(monkeypatch, transfer_id):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', '1')
+    cfg = config(pcp=16)
+    cfg.cache_config = NS(block_size=64)
+    cfg.scheduler_config = NS(disable_hybrid_kv_cache_manager=True)
+    cache = NS(kv_cache_groups=[], transfer_groups=[], has_mamba_layers=False)
+    scheduler = owned.HY4PCPMooncakeScheduler(cfg, 'probe', cache)
+    for status in (native.RequestStatus.FINISHED_LENGTH_CAPPED,
+                   native.RequestStatus.FINISHED_ABORTED):
+        params = dict(do_remote_decode=True, transfer_id=transfer_id)
+        request = NS(request_id='bad', kv_transfer_params=params, status=status)
+        scheduler.on_new_request(request)
+        scheduler.update_state_after_alloc(request, None, 0)
+        assert scheduler.request_finished(request, ([3],)) == (False, None)
+        assert not scheduler._reqs_need_send and not scheduler._reqs_not_processed
+        assert params['do_remote_decode']  # Do not change shared input metadata.
+
+
+def test_invalid_send_and_cancellation_do_not_strand_valid_requests():
+    obj = worker()
+    obj._pcp_request_sender = True
+    obj.pcp_size = 16
+    obj.pcp_rank = 7
+    good, cancel, early, same_step = _transfers_for_owner(7, 4, pcp_size=16)
+
+    async def replay():
+        await obj.record_send_reqs(NS(reqs_to_send={
+            'good': (good, []), 'bad': (42, []), 'cancel': (cancel, []),
+        }, reqs_not_processed=()))
+        assert set(obj.reqs_need_send) == {good, cancel}
+        assert not obj.finished_sending_reqs
+        await obj.record_send_reqs(NS(reqs_to_send={
+            'good': (good, [[7]]), 'bad': (42, [[8]]),
+            'same-step': (same_step, []),
+        }, reqs_not_processed={None, early, cancel, same_step}))
+        assert set(obj.reqs_need_send) == {good}
+        assert obj.reqs_need_send[good].ready.is_set()
+        assert obj.reqs_need_send[good].local_block_ids == [[7]]
+        assert await obj.fetch_finished_sending_reqs() == {'bad'}
+
+    asyncio.run(replay())
+
+
+def test_request_sender_filters_record_send_reqs_by_owner(monkeypatch):
+    forwarded = []
+
+    async def native_record_send_reqs(self, metadata):
+        forwarded.append(metadata)
+
+    monkeypatch.setattr(native.MooncakeConnectorWorker,
+                        'record_send_reqs', native_record_send_reqs)
+    obj = worker(canonical=True)
+    obj._pcp_request_sender = True
+    obj.pcp_rank, obj.pcp_size = 0, 2
+
+    owner_transfer, cancel_owner_transfer = _transfers_for_owner(0, 2)
+    obj.reqs_need_send = {cancel_owner_transfer: object()}
+    (replica_done_transfer, replica_pending_transfer,
+     cancel_replica_transfer) = _transfers_for_owner(1, 3)
+    metadata = native.MooncakeConnectorMetadata()
+    metadata.reqs_to_send = {
+        'owner': (owner_transfer, [[1]]),
+        'replica-done': (replica_done_transfer, [[2]]),
+        'replica-pending': (replica_pending_transfer, []),
+    }
+    metadata.reqs_not_processed = {
+        cancel_owner_transfer, cancel_replica_transfer,
+    }
+
+    asyncio.run(obj.record_send_reqs(metadata))
+
+    assert len(forwarded) == 1
+    assert forwarded[0].reqs_to_send == {
+        'owner': (owner_transfer, [[1]]),
+    }
+    assert forwarded[0].reqs_not_processed == {cancel_owner_transfer}
+    assert obj.finished_sending_reqs == {'replica-done'}
+    assert replica_pending_transfer not in obj.reqs_need_send
+    assert metadata.reqs_to_send['replica-done'] == (replica_done_transfer,
+                                                      [[2]])
+
+
+@pytest.mark.parametrize('address', [None, '', '  ', 42, []])
+def test_invalid_bootstrap_address_leaves_no_waiters(monkeypatch, address):
+    obj = receiving_worker(hma=True)
+    obj._pending_bootstrap_queries = {}
+    obj._remote_agents = {}
+    monkeypatch.setattr(obj, '_connect_to_prefiller_bootstrap',
+                        lambda addr: pytest.fail('invalid address reached discovery'))
+
+    async def replay():
+        for req_id in ('first', 'second'):
+            meta = pull_meta([[1]])
+            meta.d_req_id = req_id
+            meta.remote_bootstrap_addr = address
+            await obj.handle_new_engine_id('engine', {req_id: meta})
+            assert not obj._pending_bootstrap_queries
+            assert meta.failed and obj._failed_recv_reqs.get_nowait() == req_id
+        assert obj.finished_recving_reqs == {'first', 'second'}
+
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize('hma', [False, True])
+@pytest.mark.parametrize('raises', [False, True], ids=['timeout', 'exception'])
+def test_bootstrap_failure_reports_native_load_failure(monkeypatch, hma, raises):
+    obj = receiving_worker(hma=hma)
+    obj._pending_bootstrap_queries = {}
+    obj._remote_agents = {}
+
+    async def no_discovery(remote_bootstrap_addr):
+        if raises:
+            raise ValueError('malformed bootstrap payload')
+
+    monkeypatch.setattr(obj, '_connect_to_prefiller_bootstrap', no_discovery)
+    meta = pull_meta([[11]])
+    batch = {'decode-request': meta}
+    asyncio.run(obj.handle_new_engine_id('late-engine', batch))
+
+    assert not obj._pending_bootstrap_queries
+    assert meta.failed and meta.pull_tasks_count == 0
+    assert batch == {'decode-request': meta}
+    assert obj.finished_recving_reqs == {'decode-request'}
+    assert obj.get_block_ids_with_load_errors() == (set() if hma else {11})
+    assert obj._failed_recv_reqs.qsize() == int(hma)
+    if hma:
+        assert obj._failed_recv_reqs.get_nowait() == 'decode-request'
+
+
+def test_register_retry_uses_core_timeout_and_pcp_payload(monkeypatch):
+    obj = worker()
+    obj._pcp_request_sender = True
+    obj.engine_id, obj.hostname, obj.side_channel_port = 'p', '127.0.0.1', 9001
+    obj.dp_rank = obj.tp_rank = obj.pp_rank = 0
+    obj.tp_size = obj.pp_size = 1
+    obj.pcp_rank, obj.pcp_size = 7, 16
+    obj.vllm_config = NS()
+    calls = []
+
+    class Client:
+        def __init__(self, *, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json):
+            calls.append((self.timeout, json))
+            if len(calls) == 1:
+                raise owned.httpx.ReadTimeout('reply lost')
+            return NS(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(native, 'get_mooncake_bootstrap_addr', lambda _: ('127.0.0.1', 8998))
+    monkeypatch.setattr(native.envs, 'VLLM_MOONCAKE_CONNECTOR_TIMEOUT', 17)
+    monkeypatch.setattr(owned.httpx, 'AsyncClient', Client)
+    asyncio.run(obj.register_worker_with_bootstrap())
+    assert len(calls) == 2 and calls[0] == calls[1]
+    timeout, payload = calls[0]
+    assert timeout == 17 and payload['pcp_rank'] == 7 and payload['pcp_size'] == 16
+
+
+@pytest.mark.parametrize('case', [
+    'dense', 'pcp', 'sparse', 'empty-tp', 'empty-pp', 'unreachable', 'not-ready',
+    'layer-split', 'partial-snapshot',
+])
+def test_bootstrap_query_retries_and_validates_before_publishing(monkeypatch, case):
+    timeouts = []
+    workers = {'0': {'0': 'tcp://127.0.0.1:4000'}}
+    entry = {'engine_id': 'engine', 'worker_addr': workers}
+    data = {'0': entry}
+    if case == 'pcp':
+        entry.update(pcp_request_sender=True, pcp_size=2, tp_size=1, pp_size=1)
+        workers['1'] = {'0': 'tcp://127.0.0.1:4001'}
+    elif case == 'partial-snapshot':
+        data['1'] = {'engine_id': 'incomplete', 'worker_addr': {}}
+    elif case == 'layer-split':
+        entry['enable_dsa_cache_layer_split'] = True
+    elif case == 'sparse':
+        entry.update(pcp_size=2, enable_dsa_cache_layer_split=False)
+        workers['2'] = {'0': 'tcp://127.0.0.1:4001'}
+    elif case == 'empty-tp':
+        workers.clear()
+    elif case == 'empty-pp':
+        workers['0'].clear()
+
+    class Client:
+        def __init__(self, *, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            timeouts.append(self.timeout)
+            if case == 'unreachable' or len(timeouts) == 1:
+                raise owned.httpx.ReadError('connection reset')
+            status = 503 if case == 'not-ready' and len(timeouts) <= 4 else 200
+            return owned.httpx.Response(status, json=data,
+                                        request=owned.httpx.Request('GET', url))
+
+    monkeypatch.setattr(owned, '_BOOTSTRAP_QUERY_RETRY_SECONDS', 0)
+    monkeypatch.setattr(native.envs, 'VLLM_MOONCAKE_CONNECTOR_TIMEOUT', 17)
+    monkeypatch.setattr(native, '_BOOTSTRAP_MAX_ATTEMPTS', 3)
+    monkeypatch.setattr(owned.httpx, 'AsyncClient', Client)
+    obj = receiving_worker(hma=True)
+    obj._pending_bootstrap_queries = {}
+    obj._remote_agents = {}
+    obj._tp_size = {}
+    obj._remote_pcp_senders = {}
+    obj.pp_rank, obj.pp_size = 0, 1
+    obj.transfer_topo = NS(handshake_target_ranks=lambda size: list(range(size)))
+    meta = pull_meta([[1]], transfer_id=_transfers_for_owner(1, 1)[0])
+    targets = []
+
+    async def receive(addr, pull_metas):
+        targets.append((addr, pull_metas['decode-request'].pull_tasks_count))
+
+    async def discover_and_pull():
+        await obj.handle_new_engine_id('engine', {'decode-request': meta})
+        await asyncio.sleep(0)  # Let Core's per-peer receive tasks run.
+
+    monkeypatch.setattr(obj, 'receive_kv_from_single_worker', receive)
+    asyncio.run(discover_and_pull())
+    assert not obj._pending_bootstrap_queries
+
+    if case not in ('dense', 'pcp', 'not-ready'):
+        assert not obj._remote_agents and not targets
+        assert meta.failed and obj.finished_recving_reqs == {'decode-request'}
+        assert obj._failed_recv_reqs.get_nowait() == 'decode-request'
+        assert timeouts == [17] * (3 if case == 'unreachable' else 2)
+        return
+
+    expected_rank = '1' if case == 'pcp' else '0'
+    assert targets == [(workers[expected_rank]['0'], 1)]
+    assert not meta.failed
+    assert timeouts == [17] * (5 if case == 'not-ready' else 2)
+    assert obj._tp_size == {'engine': 1}
+    assert ('engine' in obj._remote_pcp_senders) == (case == 'pcp')
+
+
+def test_mixed_batch_routes_once_per_owner_and_isolates_invalid_id(monkeypatch):
+    obj = receiving_worker(hma=True)
+    workers = {i: {0: f'tcp://localhost:{4000+i}'} for i in range(16)}
+    obj._remote_pcp_senders = {'engine': PcpSenderTopology(16, 1, 1, workers)}
+    obj._tp_size = {'engine': 1}
+    obj.transfer_topo = NS(handshake_target_ranks=lambda size: [0])
+    obj.pp_rank, obj.pp_size = 0, 1
+    batch = {}
+    expected = {}
+    for i in range(64):
+        req_id = str(i)
+        meta = pull_meta([[i]], transfer_id=f'xfer-{i}')
+        meta.d_req_id = req_id
+        batch[req_id] = meta
+        addr = workers[owned.pcp_sender_rank(meta.transfer_id, 16)][0]
+        expected.setdefault(addr, set()).add(req_id)
+    batch['bad'] = pull_meta([[64]], transfer_id='')
+    batch['bad'].d_req_id = 'bad'
+    calls = []
+
+    async def receive(addr, group):
+        calls.append((addr, set(group)))
+
+    async def replay():
+        obj.receive_kv('engine', batch)
+        await asyncio.gather(*obj._pcp_receive_tasks)
+
+    monkeypatch.setattr(obj, 'receive_kv_from_single_worker', receive)
+    asyncio.run(replay())
+    assert len(calls) == len(expected) and dict(calls) == expected
+    assert obj._failed_recv_reqs.get_nowait() == 'bad'
+    assert obj.finished_recving_reqs == {'bad'}
+
+
+def test_default_route_failure_finishes_pull(monkeypatch):
+    def missing_peer(*args):
+        raise KeyError(1)
+
+    monkeypatch.setattr(native.MooncakeConnectorWorker, 'receive_kv', missing_peer)
+    obj = receiving_worker()
+    obj._remote_pcp_senders = {}
+    meta = pull_meta([[7]])
+    obj.receive_kv('engine', {'decode-request': meta})
+    assert meta.failed and obj.finished_recving_reqs == {'decode-request'}
+    assert obj.get_block_ids_with_load_errors() == {7}
+
+
+@pytest.mark.parametrize('failure', ['missing-owner', 'handshake', 'empty-transfer'])
+def test_receive_topology_failure_uses_native_completion(failure):
+    meta = pull_meta([[7, 8]], transfer_id=_transfers_for_owner(1, 1)[0])
+    obj = receiving_worker(hma=True)
+    obj._remote_pcp_senders = {'engine': PcpSenderTopology(
+        pcp_size=2, tp_size=1, pp_size=1,
+        worker_addr={0: {0: 'tcp://127.0.0.1:4000'}},
+    )}
+    obj._tp_size = {'engine': 1}
+    obj.transfer_topo = NS(handshake_target_ranks=lambda size: [0])
+    obj.pp_rank = 0
+    obj.pp_size = 1
+    if failure == 'handshake':
+        def incompatible(size):
+            raise AssertionError('incompatible TP sizes')
+        obj.transfer_topo.handshake_target_ranks = incompatible
+    elif failure == 'empty-transfer':
+        meta.transfer_id = ''
+
+    obj._receive_kv_from_pcp_senders('engine', {'decode-request': meta})
+
+    assert meta.failed and meta.pull_tasks_count == 0
+    assert obj.finished_recving_reqs == {'decode-request'}
+    assert obj._failed_recv_reqs.get_nowait() == 'decode-request'
+    assert not obj.get_block_ids_with_load_errors()
+
+
+def test_failed_peer_waits_for_remaining_peer_before_completing():
+    obj = receiving_worker(hma=True)
+    meta = pull_meta([[13]], count=2)
+    peers = [{'decode-request': meta} for _ in range(2)]
+    error = native.MooncakeXferResponse(
+        native.MooncakeXferResponseStatus.CONTINUE,
+        err_reqs=['decode-request'], err_msg='injected transfer error',
+    )
+    obj.process_pulling_result(error, peers[0])
+    obj.process_pulling_result(error, peers[0])  # Duplicate peer ACK is ignored.
+    assert meta.failed and meta.pull_tasks_count == 1
+    assert not obj.finished_recving_reqs
+    assert obj._failed_recv_reqs.qsize() == 1
+
+    response = native.MooncakeXferResponse(
+        native.MooncakeXferResponseStatus.FINISH, ok_reqs=['decode-request'],
+    )
+    obj.process_pulling_result(response, peers[1])
+    assert meta.pull_tasks_count == 0
+    assert obj.finished_recving_reqs == {'decode-request'}
+    assert obj._failed_recv_reqs.qsize() == 1
+
+
+@pytest.mark.parametrize('blocks', [[], [[]], [[], []]])
+def test_failed_release_only_pull_has_no_scheduler_notification(blocks):
+    obj = receiving_worker(hma=True)
+    meta = pull_meta(blocks)
+    obj._fail_pull_metas({'decode-request': meta}, 'release-only pull failed')
+    assert meta.failed
+    assert not obj.finished_recving_reqs
+    assert obj._failed_recv_reqs.empty()
+    assert not obj.get_block_ids_with_load_errors()
+
+
+def test_invalid_block_drain_preserves_core_queue():
+    obj = receiving_worker()
+    original_queue = obj._invalid_block_ids
+    assert not obj.get_block_ids_with_load_errors()
+    obj._invalid_block_ids.put({13, 17})
+    obj._invalid_block_ids.put({17, 19})
+    assert obj.get_block_ids_with_load_errors() == {13, 17, 19}
+    assert not obj.get_block_ids_with_load_errors()
+    assert obj._invalid_block_ids is original_queue
+
+
+@pytest.mark.parametrize('failure', ['wire-error', 'unfinished', 'transport'])
+def test_native_receiver_finishes_only_unsettled_requests(monkeypatch, failure):
+    from contextlib import contextmanager
+
+    obj = receiving_worker(hma=True)
+    obj._kv_layout_id = 0
+    obj._acked_layout_peers = set()
+    obj._build_pull_metadata = lambda *args, **kwargs: NS()
+    obj._encoder = NS(encode=lambda _: b'pull')
+    obj._xfer_resp_decoder = NS(decode=lambda response: response)
+    obj.async_zmq_ctx = NS()
+    ok, failed = pull_meta([[1]], count=1), pull_meta([[2]], count=1)
+    ok.d_req_id = 'ok'
+    batch = {'ok': ok, 'failed': failed}
+    responses = [native.MooncakeXferResponse(
+        native.MooncakeXferResponseStatus.CONTINUE, ok_reqs=['ok'],
+    )]
+    if failure != 'transport':
+        responses.append(native.MooncakeXferResponse(
+            native.MooncakeXferResponseStatus.ERROR if failure == 'wire-error'
+            else native.MooncakeXferResponseStatus.FINISH,
+            err_msg='injected wire error',
+        ))
+
+    class Socket:
+        def setsockopt(self, *args):
+            pass
+        async def send(self, data):
+            pass
+        async def recv(self):
+            if not responses:
+                raise OSError('injected transport failure')
+            return responses.pop(0)
+
+    @contextmanager
+    def socket(*args, **kwargs):
+        yield Socket()
+
+    monkeypatch.setattr(native, 'make_zmq_socket', socket)
+    asyncio.run(obj.receive_kv_from_single_worker('tcp://localhost:1', batch))
+    assert not ok.failed and failed.failed
+    assert ok.pull_tasks_count == failed.pull_tasks_count == 0
+    assert obj.finished_recving_reqs == {'ok', 'decode-request'}
+    assert obj._failed_recv_reqs.get_nowait() == 'decode-request'
+    assert obj._failed_recv_reqs.empty()
+    assert batch == {'ok': ok, 'failed': failed}
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_request_sender_retains_receive_tasks_until_completion(monkeypatch, failed):
+    obj = receiving_worker(hma=True)
+    obj._remote_pcp_senders = {'engine': PcpSenderTopology(
+        pcp_size=2, tp_size=1, pp_size=1,
+        worker_addr={0: {0: 'tcp://localhost:4000'},
+                     1: {0: 'tcp://localhost:4001'}},
+    )}
+    obj._tp_size = {'engine': 1}
+    obj.transfer_topo = NS(handshake_target_ranks=lambda size: [0])
+    obj.pp_rank = 0
+    obj.pp_size = 1
+    meta = pull_meta([[7]])
+    gates = []
+
+    async def receive(address, batch):
+        gate = asyncio.get_running_loop().create_future()
+        gates.append(weakref.ref(gate))
+        await gate
+        if failed:
+            obj._fail_pull_metas(batch, 'injected transfer failure')
+        else:
+            obj.process_pulling_result(native.MooncakeXferResponse(
+                native.MooncakeXferResponseStatus.FINISH,
+                ok_reqs=list(batch),
+            ), dict(batch))
+
+    monkeypatch.setattr(obj, 'receive_kv_from_single_worker', receive)
+
+    async def replay():
+        obj._receive_kv_from_pcp_senders('engine', {'decode-request': meta})
+        await asyncio.sleep(0)
+        gc.collect()
+        assert len(obj._pcp_receive_tasks) == 1
+        assert gates[0]() is not None, 'Pending receive was garbage collected'
+        gates[0]().set_result(None)
+        await asyncio.gather(*obj._pcp_receive_tasks)
+        assert not obj._pcp_receive_tasks
+
+    asyncio.run(replay())
+    assert meta.failed is failed
+    assert meta.pull_tasks_count == 0
+    assert obj.finished_recving_reqs == {'decode-request'}
+    assert obj._failed_recv_reqs.qsize() == int(failed)
+
+
+@pytest.mark.parametrize('component', ['scheduler', 'worker'])
+def test_request_sender_rejects_external_bootstrap_before_native_init(monkeypatch, component):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', '1')
+    cfg = config(pcp=16)
+    cfg.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = 'localhost:19100'
+    monkeypatch.setattr(owned, '_init_native',
+                        lambda *args: pytest.fail('native worker initialized'))
+    monkeypatch.setattr(native.MooncakeConnectorScheduler, '__init__',
+                        lambda *args: pytest.fail('native scheduler initialized'))
+    cls = (owned.HY4PCPMooncakeWorker if component == 'worker'
+           else owned.HY4PCPMooncakeScheduler)
+    with pytest.raises(ValueError, match='bootstrap_server_address'):
+        cls(cfg, 'probe', NS())
+
+
+@pytest.mark.parametrize('enabled,pcp_size,role', [
+    (False, 16, 'kv_producer'),
+    (True, 1, 'kv_producer'),
+    (True, 1, 'kv_consumer'),
+])
+def test_external_bootstrap_validation_keeps_other_modes(monkeypatch, enabled, pcp_size, role):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', str(int(enabled)))
+    cfg = config(pcp=pcp_size)
+    cfg.kv_transfer_config.kv_role = role
+    cfg.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = 'localhost:19100'
+    owned._validate(cfg)
+
+
 @pytest.fixture
 def native_constructor(monkeypatch):
     """Execute Core's complete constructor; stub device/transport/thread leaves."""
@@ -209,8 +752,6 @@ def native_constructor(monkeypatch):
     cfg.parallel_config.data_parallel_index = 0
     cfg.parallel_config.data_parallel_rank_local = 0
     cfg.parallel_config.local_engines_only = False
-    cfg.kv_transfer_config.kv_connector_extra_config = {}
-    cfg.kv_transfer_config.get_from_extra_config = lambda name, default: cfg.kv_transfer_config.kv_connector_extra_config.get(name, default)
     cfg.cache_config = NS(block_size=64)
     cfg.model_config.use_mla = True
     cfg.model_config.get_total_num_kv_heads = lambda: 1
@@ -235,6 +776,64 @@ def test_real_native_constructor_starts_one_bootstrap_for_sixteen_pcp_ranks(monk
             obj._native_entered = False
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+def test_nonzero_pcp_rank_listens_and_sends_only_when_enabled(
+    monkeypatch, native_constructor, enabled
+):
+    cfg, cache, calls = native_constructor
+    flag = 'VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER'
+    if enabled:
+        monkeypatch.setenv(flag, '1')
+    else:
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setattr(
+        owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=7)
+    )
+
+    async def listener(self, ready):
+        calls.append('listener')
+        ready.set()
+
+    async def replay(obj, transfer_id):
+        ready = threading.Event()
+        await obj._mooncake_sender_listener(ready)
+        assert ready.is_set()
+        assert calls == (['listener'] if enabled else [])
+        for blocks in ([], [[3]]):
+            metadata = NS(reqs_to_send={'r': (transfer_id, blocks)}, reqs_not_processed=())
+            await obj.record_send_reqs(metadata)
+
+    monkeypatch.setattr(native.MooncakeConnectorWorker, '_mooncake_sender_listener', listener)
+    obj = owned.HY4PCPMooncakeWorker(cfg, 'probe', cache)
+    try:
+        assert isinstance(obj._invalid_block_ids, queue.Queue)
+        assert isinstance(obj._failed_recv_reqs, queue.Queue)
+        assert not obj.get_block_ids_with_load_errors()
+        (transfer_id,) = _transfers_for_owner(7, 1, pcp_size=16)
+        asyncio.run(replay(obj, transfer_id))
+        if enabled:
+            assert obj.reqs_need_send[transfer_id].ready.is_set()
+            assert not obj.finished_sending_reqs
+        else:
+            assert not obj.reqs_need_send
+            assert obj.finished_sending_reqs == {'r'}
+    finally:
+        obj.__del__()
+        obj._native_entered = False
+
+
+def test_request_sender_rejects_active_layer_split_before_native_init(monkeypatch):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', '1')
+    monkeypatch.setattr(owned, 'get_pcp_group',
+                        lambda: NS(world_size=2, rank_in_group=0))
+    monkeypatch.setattr(owned, '_init_native',
+                        lambda *args: pytest.fail('native engine initialized'))
+    cfg = config()
+    cfg.additional_config = {'hcu_layer_split': {'enabled': True}}
+    with pytest.raises(ValueError, match='cannot be combined with layer split'):
+        owned.HY4PCPMooncakeWorker(cfg, 'probe', NS())
+
+
 def test_partial_native_constructor_cleans_sender_without_masking_error(monkeypatch, native_constructor):
     cfg, cache, calls = native_constructor
     monkeypatch.setattr(owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=0))
@@ -251,6 +850,7 @@ def test_partial_native_constructor_cleans_sender_without_masking_error(monkeypa
 
 
 def test_external_bootstrap_remains_external_with_pcp(monkeypatch, native_constructor):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', raising=False)
     cfg, cache, calls = native_constructor
     cfg.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = 'localhost:19100'
     monkeypatch.setattr(owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=0))
