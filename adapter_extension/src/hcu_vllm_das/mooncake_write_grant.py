@@ -178,26 +178,39 @@ async def receive(worker, addr, pull_metas):
     first = next(iter(pull_metas.values()))
     engine = first.remote_engine_id
     registration = getattr(first, 'hcu_registration', worker._registration)
-    delay = 0.05
-    while pull_metas:
-        pull_metas = await _receive_once(worker, addr, engine, registration, pull_metas)
-        if pull_metas:
-            # Only an explicitly refused OPEN reaches this point: no COMMIT
-            # or release side effect was possible. Do not pin a registration
-            # or keep a socket open while waiting for cleanup capacity.
-            try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                worker._handle_failed_recv(pull_metas, list(pull_metas), 'Mooncake cleanup cancelled')
-                raise
-            delay = min(5, 2 * delay)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+
+    async with asyncio.TaskGroup() as tasks:
+        def defer_cleanup(releases):
+            tasks.create_task(attempts(releases, delay=0.05))
+
+        async def attempts(pulls, delay=0):
+            while pulls:
+                if delay:
+                    if loop.time() + delay >= deadline:
+                        worker._handle_failed_recv(pulls, list(pulls), 'Mooncake cleanup backpressure timeout')
+                        return
+                    try:
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        worker._handle_failed_recv(pulls, list(pulls), 'Mooncake cleanup cancelled')
+                        raise
+                pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup)
+                delay = min(5, 2 * delay) if delay else 0.05
+
+        await attempts(pull_metas)
 
 
-async def _receive_once(worker, addr, engine, registration, pull_metas):
+async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cleanup):
     remaining = dict(pull_metas)
+    remaining_writes = sum(bool(pull.local_block_ids) for pull in remaining.values())
 
     def settle(req, reason=None):
+        nonlocal remaining_writes
         pull = remaining.pop(req)
+        if pull.local_block_ids:
+            remaining_writes -= 1
         if reason is not None:
             pull.hcu_owner_error = reason or 'Mooncake transfer failed'
         # Neither failed_recving nor invalid_block_ids may escape before the
@@ -215,17 +228,13 @@ async def _receive_once(worker, addr, engine, registration, pull_metas):
             settle(req, 'Mooncake transfer ended without a confirmed result')
         return not remaining
 
-    if not registration.acquire():
-        for req in tuple(remaining):
-            settle(req, 'Mooncake destination registration closed')
-        return
-
+    has_pages = bool(remaining_writes)
+    held = False
     exposed = False
     ticket = None
     try:
-        # Full layout binds the ticket to the actual addresses as well as the
-        # registration generation, page tables, transfers and decode request IDs.
-        has_pages = any(pull.local_block_ids for pull in remaining.values())
+        # OPEN sends only a digest. Do not hold a reference during this
+        # handshake, or for cleanup-only traffic at any stage.
         raw = worker._encoder.encode(worker._build_pull_metadata(remaining, include_layout=has_pages))
         with dealer(worker, addr) as sock:
             await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
@@ -239,13 +248,33 @@ async def _receive_once(worker, addr, engine, registration, pull_metas):
             if offer.state != 'issued' or not offer.ticket:
                 raise ValueError('Owner refused Mooncake destination grant')
             ticket = offer.ticket
-            exposed = True  # An interrupted send has an ambiguous delivery result.
+            if has_pages:
+                if not registration.acquire():
+                    for req, pull in pull_metas.items():
+                        if pull.local_block_ids:
+                            settle(req, 'Mooncake destination registration closed')
+                    return remaining
+                held = True
+                exposed = True  # An interrupted send has an ambiguous delivery result.
             await send(sock, 'commit', engine, ticket, raw)
             while remaining:
                 frame = await reply(sock, ticket)
                 if frame.state == 'closed':
                     exposed = False
                     raise ValueError('Owner closed grant without a result')
+                if frame.state == 'retry_releases':
+                    # P did not record these no-page releases. Their retry
+                    # must not wait for any unrelated writes in this grant.
+                    ids = msgspec.msgpack.decode(frame.result, type=list[str])
+                    if (not ids or len(set(ids)) != len(ids)
+                            or any(req not in remaining or remaining[req].local_block_ids for req in ids)):
+                        raise ValueError('Invalid retryable Mooncake release IDs')
+                    releases = {req: remaining.pop(req) for req in ids}
+                    if not remaining:
+                        exposed = False
+                        return releases
+                    defer_cleanup(releases)
+                    continue
                 if frame.state != 'result':
                     raise ValueError(f'Mooncake grant result unavailable: {frame.state}')
                 result = worker._xfer_resp_decoder.decode(frame.result)
@@ -263,15 +292,18 @@ async def _receive_once(worker, addr, engine, registration, pull_metas):
                     settle(req)
                 for req in errors:
                     settle(req, result.err_msg or 'KV load failed')
+                if held and not remaining_writes:
+                    exposed = held = False
+                    registration.release()
             exposed = False
     except asyncio.CancelledError:
-        exposed = exposed and any(pull.local_block_ids for pull in remaining.values())
+        exposed = exposed and bool(remaining_writes)
         if not exposed:
             for req in tuple(remaining):
                 settle(req, 'Mooncake receive cancelled')
         raise
     except Exception as exc:
-        exposed = exposed and any(pull.local_block_ids for pull in remaining.values())
+        exposed = exposed and bool(remaining_writes)
         if exposed:
             core.logger.warning('Holding destination pages while closing Mooncake grant %s: %s', ticket, exc)
             await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
@@ -279,9 +311,9 @@ async def _receive_once(worker, addr, engine, registration, pull_metas):
         for req in tuple(remaining):
             settle(req, str(exc))
     finally:
-        if not exposed:
+        if held and not exposed:
             registration.release()
-        else:
+        elif exposed:
             # Cancellation during COMMIT/receive/recovery must not free pages.
             # The worker keeps recovery alive independently of the request.
             async def recover():

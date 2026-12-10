@@ -3,6 +3,7 @@ import asyncio
 import ctypes
 import hashlib
 import threading
+from types import SimpleNamespace
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 
@@ -443,8 +444,6 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
 @pytest.mark.parametrize('mixed', [False, True])
 @pytest.mark.parametrize('cleanup_slots', [0, 1])
 def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkeypatch, mixed, cleanup_slots):
-    from types import SimpleNamespace
-
     async def run():
         p, d = cpu_sender, bare_worker()
         monkeypatch.setattr(m.fence, 'MAX_GRANTS', 1)
@@ -510,8 +509,6 @@ def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkey
 
 
 def test_cleanup_offer_cannot_submit_payload(cpu_sender):
-    from types import SimpleNamespace
-
     async def run():
         w = cpu_sender
         w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
@@ -530,3 +527,122 @@ def test_cleanup_offer_cannot_submit_payload(cpu_sender):
         assert not w.reqs_need_send and not w._grants.live and not w._registration.active
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('scenario', [
+    'intent_capacity', 'mixed_intent_capacity', 'unregister_before_offer',
+    'unregister_before_commit', 'payload_unregister_before_offer',
+])
+def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, monkeypatch, scenario):
+    async def run():
+        producer, consumer = cpu_sender, bare_worker()
+        producer._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        consumer._encoder = producer._encoder
+        consumer._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+        targets = []
+        def metadata(pulls, *, include_layout):
+            targets.append(include_layout)
+            return m.core.MooncakeXferMetadata('host', 1, 1, 0,
+                {r: (v.transfer_id, v.local_block_ids) for r, v in pulls.items()}, [], [], [])
+        consumer._build_pull_metadata = metadata
+
+        unregistered = []
+        consumer._kv_unregistered = False
+        consumer.seen_base_addresses = [123]
+
+        def unregister(ptrs):
+            unregistered.extend(ptrs)
+            return 0
+
+        consumer.engine = SimpleNamespace(batch_unregister_memory=unregister)
+        mixed = scenario == 'mixed_intent_capacity'
+        full = scenario.endswith('intent_capacity')
+        payload_only = scenario == 'payload_unregister_before_offer'
+        if full:
+            monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
+            assert producer._remember_early_release('busy')
+
+        blocked = asyncio.Event()
+        resume = asyncio.Event()
+        ctx = consumer.async_zmq_ctx = zmq.asyncio.Context()
+        router = ctx.socket(zmq.ROUTER)
+        endpoint = f'tcp://127.0.0.1:{router.bind_to_random_port("tcp://127.0.0.1")}'
+        commands, jobs = [], []
+
+        async def serve():
+            while True:
+                identity, raw = await router.recv_multipart()
+                command = msgspec.msgpack.decode(raw, type=m.fence.Command)
+                commands.append(command)
+                should_pause = (
+                    (command.operation == 'open' and
+                     ((full and len(commands) == 3) or scenario.endswith('unregister_before_offer')))
+                    or (scenario == 'unregister_before_commit' and command.operation == 'commit')
+                )
+                if should_pause:
+                    blocked.set()
+                    await resume.wait()
+                job = await producer._grant_message(identity, router, raw)
+                if job:
+                    jobs.append(job)
+
+        tid = 'xfer-seeded-cleanup'
+        pull = m.core.PullReqMeta('release', tid, [], 'p', '', pull_tasks_count=1)
+        server = asyncio.create_task(serve())
+        pulls = {} if payload_only else {'release': pull}
+        if mixed or payload_only:
+            pulls['data'] = m.core.PullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
+        receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls))
+        try:
+            if full:
+                # Once the retry OPEN arrives, D has processed the COMMIT reply.
+                while len(commands) < 3:
+                    assert not receive.done(), 'D dropped the cleanup after COMMIT'
+                    await asyncio.sleep(.005)
+                await record_sender_pages(producer, busy=[])
+                assert pull.pull_tasks_count == 1
+                resume.set()
+            else:
+                await blocked.wait()
+                consumer.unregister_kv_caches()
+                assert unregistered == [123] and consumer._kv_unregistered
+                if scenario == 'unregister_before_commit':
+                    producer._registration.close()
+                resume.set()
+
+            if payload_only:
+                await receive
+                assert consumer._failed_recv_reqs.get_nowait() == 'data'
+                assert [cmd.operation for cmd in commands] == ['open']
+                return
+            if mixed:
+                while pull.pull_tasks_count:
+                    await asyncio.sleep(.005)
+                assert not receive.done() and pulls['data'].pull_tasks_count == 1
+                producer.reqs_need_send['data'].ready.reject()
+
+            await receive
+            await asyncio.gather(*jobs)
+            assert targets == ([True, False] if mixed else [False] * (2 if full else 1))
+            assert pull.pull_tasks_count == 0 and not pull.failed
+            assert tid in producer._early_seeded_releases
+            commits = [producer._xfer_meta_decoder.decode(cmd.data).req_blocks
+                       for cmd in commands if cmd.operation == 'commit']
+            first = {'release': (tid, [])}
+            if mixed:
+                first['data'] = ('data', [[2]])
+            assert commits == ([first, {'release': (tid, [])}] if full else [first])
+            await record_sender_pages(producer, **{tid: []})
+            assert tid not in producer._early_seeded_releases
+            await record_sender_pages(producer, **{tid: [[1]]})
+            assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
+            assert tid not in producer.reqs_need_send
+        finally:
+            server.cancel()
+            receive.cancel()
+            await asyncio.gather(server, receive, *jobs, return_exceptions=True)
+            router.close(0)
+            del consumer.async_zmq_ctx
+            ctx.term()
+
+    asyncio.run(asyncio.wait_for(run(), 4))

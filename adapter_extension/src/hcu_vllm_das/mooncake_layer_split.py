@@ -817,7 +817,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 return
             try:
                 meta = self._xfer_meta_decoder.decode(command.data)
-                if grant.cleanup_only and any(blocks for _, blocks in meta.req_blocks.values()):
+                has_pages = any(blocks for _, blocks in meta.req_blocks.values())
+                if grant.cleanup_only and has_pages:
                     raise ValueError('Cleanup-only grant cannot address destination pages')
             except Exception:
                 await respond(self._grants.finish(ticket, grant))
@@ -826,13 +827,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             async def result(parts):
                 await respond(fence.Reply('result', ticket, parts[1]))
 
-            registration = grant.registration
-            if not registration.acquire():
+            async def retry_releases(req_ids):
+                await respond(fence.Reply('retry_releases', ticket, self._encoder.encode(req_ids)))
+
+            registration = grant.registration if has_pages else None
+            if registration is not None and not registration.acquire():
                 await respond(self._grants.finish(ticket, grant))
                 return
 
             async def transfer():
-                await self._dispatch_pull(identity, SimpleNamespace(send_multipart=result), meta, grant)
+                wire = SimpleNamespace(send_multipart=result, retry_releases=retry_releases)
+                await self._dispatch_pull(identity, wire, meta, grant)
                 if grant.writers:
                     await respond(fence.Reply('unknown', ticket))
 
@@ -840,7 +845,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
             def finish(task):
                 self._grants.finish(ticket, grant)
-                if not grant.writers:
+                if registration is not None and not grant.writers:
                     registration.release()
                 if not task.cancelled() and (exc := task.exception()) is not None:
                     core.logger.error('Mooncake grant transfer failed: %s', exc)
@@ -905,7 +910,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def _classify_pull(self, pending, release_ids):
         # Keep temporary references to page tables out of the suspended sender.
-        released, rejected = [], []
+        released, rejected, retry = [], [], []
         pulls = set()
         for req, (tid, blocks) in pending.items():
             send = self.reqs_need_send.get(tid)
@@ -920,14 +925,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                         self._request_release(send)
                     released.append(req)
                 else:
-                    rejected.append(req)
+                    retry.append(req)
             elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases
                   or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
                   or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
                 rejected.append(req)
             else:
                 pulls.add(tid)
-        return released, rejected
+        return released, rejected, retry
 
     async def _dispatch_pull(self, identity, sock, meta, grant):
         status = core.MooncakeXferResponseStatus
@@ -948,8 +953,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # page list counts as a successful send in Core and can retire it.
         release_ids = {tid for tid, blocks in pending.values() if not blocks}
         while pending:
-            released, rejected = self._classify_pull(pending, release_ids)
-            if not released and not rejected:
+            released, rejected, retry = self._classify_pull(pending, release_ids)
+            if grant is None:
+                rejected.extend(retry)
+                retry = []
+            if not released and not rejected and not retry:
                 # Preserve ready siblings when the unpublished queue is full.
                 if grant is not None:
                     waiting = [req for req, (tid, _) in pending.items()
@@ -961,13 +969,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                         rejected = list(pending)[capacity:]
                 if not rejected:
                     break
-            for req in released + rejected:
+            for req in released + rejected + retry:
                 del pending[req]
-            response = core.MooncakeXferResponse(
-                status=status.CONTINUE if pending else status.FINISH,
-                ok_reqs=released or None, err_reqs=rejected or None,
-                err_msg='Prefill transfer is unavailable' if rejected else None)
-            await sock.send_multipart((identity, self._encoder.encode(response)))
+            if retry:
+                await sock.retry_releases(retry)
+            if released or rejected:
+                response = core.MooncakeXferResponse(
+                    status=status.CONTINUE if pending else status.FINISH,
+                    ok_reqs=released or None, err_reqs=rejected or None,
+                    err_msg='Prefill transfer is unavailable' if rejected else None)
+                await sock.send_multipart((identity, self._encoder.encode(response)))
             # The allocation may have changed while sending the response.
         else:
             return
