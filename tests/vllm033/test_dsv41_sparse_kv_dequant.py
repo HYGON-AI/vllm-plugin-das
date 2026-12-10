@@ -2,8 +2,10 @@
 """CPU unit tests for DSV4.1 sparse KV dequantization small-Q padding and op loading."""
 from __future__ import annotations
 
+import runpy
 import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -221,6 +223,85 @@ def test_regular_path_does_not_copy_or_pad(monkeypatch):
     assert len(recorded) == 1
     assert recorded[0]['indices'] is combined_indices
     assert recorded[0]['lens'] is combined_lens
+
+
+
+@pytest.mark.parametrize(
+    ("backend", "failure"),
+    [
+        ("sparse", "padded_indices"),
+        ("sparse", "padded_lens"),
+        ("sparse", "full_ids"),
+        ("paged", "full_ids"),
+    ],
+)
+def test_temporary_oom_falls_back_to_existing_gather(monkeypatch, backend, failure):
+    total_rows = 8
+    calls = []
+    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=calls)
+    out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
+    indices = torch.tensor([[1, 2]], dtype=torch.int32)
+    lengths = torch.tensor([2], dtype=torch.int32)
+    temporaries = []
+
+    def allocation(name, allocate):
+        def inject_oom(*args, **kwargs):
+            if name == failure:
+                raise torch.OutOfMemoryError(f"injected {name} OOM")
+            result = allocate(*args, **kwargs)
+            temporaries.append(weakref.ref(result))
+            return result
+
+        return inject_oom
+
+    def existing_gather(out_arg, *args):
+        assert out_arg is out
+        assert all(ref() is None for ref in temporaries)
+        out_arg.fill_(3)
+
+    fake_rocm = types.SimpleNamespace(dequantize_and_gather_k_cache=existing_gather)
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.deepseek_v41.amd", types.SimpleNamespace(rocm=fake_rocm)
+    )
+    monkeypatch.setattr(
+        sparse_kv_dequant, "_build_full_ids",
+        allocation("full_ids", sparse_kv_dequant._build_full_ids),
+    )
+    if backend == "paged":
+        from hcu_vllm_das import adapter_api
+        from hcu_vllm_das.dsv41 import kv_gather
+
+        monkeypatch.setattr(sparse_kv_dequant, "paged_min_rows", lambda: 1)
+        monkeypatch.setattr(
+            sparse_kv_dequant, "_load_ops", lambda: (None, lambda *args: calls.append(args)),
+        )
+        adapter = types.SimpleNamespace(try_gather_compressed_prefill=lambda *args: False)
+        monkeypatch.setattr(adapter_api, "optional_adapter_module", lambda name: adapter)
+        kv_gather.install_compressed_prefill_gather()
+        fake_rocm.dequantize_and_gather_k_cache(
+            out, cache, seq_lens, None, block_table, 64, 0, False, total_rows,
+        )
+    else:
+        monkeypatch.setitem(
+            sys.modules, "vllm.forward_context",
+            types.SimpleNamespace(get_forward_context=lambda: None),
+        )
+        prefill = runpy.run_module(
+            "hcu_vllm_das.dsv41.prefill_workspace",
+            run_name="hcu_vllm_das.dsv41._oom_test_prefill_workspace",
+        )
+        monkeypatch.setattr(sparse_kv_dequant, "sparse_min_rows", lambda: 1)
+        monkeypatch.setattr(torch, "empty", allocation("padded_indices", torch.empty))
+        monkeypatch.setattr(torch, "zeros", allocation("padded_lens", torch.zeros))
+        source = types.SimpleNamespace(used=prefill["_BUDGET"], buffers={})
+        state = types.SimpleNamespace(
+            source=source, buffer=None, pending_swa=None,
+            pending_compressed=(out, cache, seq_lens, block_table, 64, total_rows, "key"),
+        )
+        prefill["_flush_prepared_pending"](state, indices, lengths, 2)
+
+    assert calls == []
+    assert torch.all(out == 3)
 
 
 def _install_fake_lightop(

@@ -245,34 +245,38 @@ def try_sparse_dequant_compressed(
         return False
     sparse_indices = combined_indices
     sparse_lens = combined_lens
-    if total_rows > num_queries * topk:
-        if not sparse_pad_small_q_enabled():
-            return False
-        padded_queries = (total_rows + topk - 1) // topk
-        if padded_queries <= num_queries or padded_queries > _MAX_INT32:
-            return False
-        # Native dsv4_mark_bitmap_* skips rows whose length is 0 without reading
-        # indices or updating selected_rows, so zero-length padding satisfies
-        # the native n <= q * topk check without altering selection semantics.
-        padded_indices = torch.empty(
-            (padded_queries, width),
-            dtype=combined_indices.dtype,
-            device=combined_indices.device,
+    try:
+        if total_rows > num_queries * topk:
+            if not sparse_pad_small_q_enabled():
+                return False
+            padded_queries = (total_rows + topk - 1) // topk
+            if padded_queries <= num_queries or padded_queries > _MAX_INT32:
+                return False
+            # Native dsv4_mark_bitmap_* skips rows whose length is 0 without reading
+            # indices or updating selected_rows, so zero-length padding satisfies
+            # the native n <= q * topk check without altering selection semantics.
+            padded_indices = torch.empty(
+                (padded_queries, width),
+                dtype=combined_indices.dtype,
+                device=combined_indices.device,
+            )
+            padded_indices[:num_queries].copy_(combined_indices)
+            padded_lens = torch.zeros(
+                (padded_queries,),
+                dtype=combined_lens.dtype,
+                device=combined_lens.device,
+            )
+            padded_lens[:num_queries].copy_(combined_lens)
+            sparse_indices = padded_indices
+            sparse_lens = padded_lens
+        # Fill inactive/SWA slots with physical token 0 so any in-range SWA index
+        # in a multi-request chunk stays in-bounds before SWA gather overwrites it.
+        full_ids = _build_full_ids(
+            seq_lens, block_table, total_rows, out.shape[1], max_gather_len, block_size, 0
         )
-        padded_indices[:num_queries].copy_(combined_indices)
-        padded_lens = torch.zeros(
-            (padded_queries,),
-            dtype=combined_lens.dtype,
-            device=combined_lens.device,
-        )
-        padded_lens[:num_queries].copy_(combined_lens)
-        sparse_indices = padded_indices
-        sparse_lens = padded_lens
-    # Fill inactive/SWA slots with physical token 0 so any in-range SWA index
-    # in a multi-request chunk stays in-bounds before SWA gather overwrites it.
-    full_ids = _build_full_ids(
-        seq_lens, block_table, total_rows, out.shape[1], max_gather_len, block_size, 0
-    )
+    except torch.OutOfMemoryError:
+        # The caller can still gather directly into its existing output buffer.
+        return False
     out_flat = out.view(-1, 1, 512)[:total_rows]
     sparse_op(
         cache_2d,
@@ -321,9 +325,12 @@ def try_paged_dequant_compressed(
     threshold = paged_min_rows() if min_rows is None else min_rows
     if total_rows < threshold:
         return False
-    full_ids = _build_full_ids(
-        seq_lens, block_table, total_rows, out.shape[1], max_gather_len, block_size, -1
-    )
+    try:
+        full_ids = _build_full_ids(
+            seq_lens, block_table, total_rows, out.shape[1], max_gather_len, block_size, -1
+        )
+    except torch.OutOfMemoryError:
+        return False
     out_flat = out.view(-1, 1, 512)[:total_rows]
     paged_op(cache_2d, full_ids, out_flat, block_size)
     return True
