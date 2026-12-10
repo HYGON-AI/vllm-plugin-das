@@ -522,7 +522,8 @@ def test_legacy_router_disconnect_closes_decode_before_first_chunk(spec_version,
 
 
 @pytest.mark.parametrize("blocked_at,prefill_completed", [
-    ("connect", True), ("connect", False), ("write", True), ("read", True),
+    ("connect", True), ("connect", False), ("tls", True), ("tls", False),
+    ("write", True), ("read", True),
 ])
 def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
     monkeypatch, blocked_at, prefill_completed,
@@ -545,6 +546,12 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
     class Wire:
         def __init__(self, is_release):
             self.is_release = is_release
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            assert server_hostname == "d"
+            if not self.is_release:
+                await block()
+            return self
 
         async def write(self, buffer, timeout=None):
             (release_writes if self.is_release else decode_writes).append(buffer)
@@ -585,9 +592,10 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
         # network backend is substituted, so actual delivery traces are used.
         transport = httpx.AsyncHTTPTransport()
         monkeypatch.setattr(transport._pool._network_backend, "connect_tcp", connect_tcp)
+        decode_url = "https://d" if blocked_at == "tls" else "http://d"
         async with (
             httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
-            httpx.AsyncClient(base_url="http://d", timeout=None, transport=transport) as d,
+            httpx.AsyncClient(base_url=decode_url, timeout=None, transport=transport) as d,
         ):
             wire_router(app, p, d)
             request = asyncio.create_task(app(scope, received.get, send))
@@ -603,7 +611,7 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
                 assert prefill_task.done() is prefill_completed
                 finish_prefill.set()
                 await asyncio.wait_for(asyncio.gather(prefill_task, *app.state.kv_release_tasks), timeout=2)
-                if blocked_at == "connect":
+                if blocked_at in ("connect", "tls"):
                     assert not decode_writes and connections == 2
                     headers, _, body = b"".join(release_writes).partition(b"\r\n\r\n")
                     assert headers.startswith(b"POST /v1/completions HTTP/1.1\r\n")

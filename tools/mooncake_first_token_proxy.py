@@ -483,14 +483,14 @@ async def get_decode_response(
         )
 
     headers_started = False
-    connect_cancelled = False
+    connection_setup_cancelled = False
 
     async def trace_delivery(event, info):
-        nonlocal headers_started, connect_cancelled
+        nonlocal headers_started, connection_setup_cancelled
         if event in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
             headers_started = True
-        elif event == "connection.connect_tcp.failed":
-            connect_cancelled = isinstance(info.get("exception"), asyncio.CancelledError)
+        elif event in ("connection.connect_tcp.failed", "connection.start_tls.failed"):
+            connection_setup_cancelled = isinstance(info.get("exception"), asyncio.CancelledError)
 
     client = decode_client_info["client"]
     request = client.build_request(
@@ -500,8 +500,9 @@ async def get_decode_response(
         response = await client.send(request, stream=True)
     except asyncio.CancelledError:
         # Cancellation alone cannot tell us whether D got the request.
-        # A cancelled TCP connect before any header write proves non-delivery.
-        if connect_cancelled and not headers_started:
+        # A cancelled TCP connect or TLS handshake before any header write
+        # proves non-delivery.
+        if connection_setup_cancelled and not headers_started:
             release_after_prefill()
         raise
     except BEFORE_DELIVERY_ERRORS:
