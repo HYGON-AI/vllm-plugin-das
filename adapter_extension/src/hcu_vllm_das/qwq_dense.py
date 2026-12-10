@@ -23,6 +23,7 @@ class QwQNNMethod(UnquantizedLinearMethod):
         # Retain Parameter identity, attributes, TP ranks and reload copy targets.
         with torch.no_grad():
             layer.weight.data = layer.weight.data.t().contiguous().t()
+        layer.weight._hcu_qwen2_nn_layout = True
         self._gemm_impl = nn_gemm
 
 def lightop_silu(x: torch.Tensor) -> torch.Tensor:
@@ -67,6 +68,9 @@ class HcuQwQForCausalLM(Qwen2ForCausalLM):
                        or vllm_config.model_config.dtype != torch.bfloat16
                        or vllm_config.lora_config is not None):
             raise RuntimeError("QwQ dense provider requires BF16 unquantized, no LoRA")
+        if target:
+            from .nn_export import install
+            install()
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if not target:
             return

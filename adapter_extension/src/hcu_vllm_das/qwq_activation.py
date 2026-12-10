@@ -22,12 +22,14 @@ def identity():
     except PackageNotFoundError:
         vendor = "unavailable"
     source = b"".join(Path(__file__).with_name(name).read_bytes() for name in (
-        "qwq_dense.py", "qwen2_registry.py", "qwen2_dispatch.py",
+        "qwq_dense.py", "qwen2_registry.py", "qwen2_dispatch.py", "nn_export.py",
     ))
     return "qwq-nn-silu-v1:" + vendor + ":" + str(enabled()) + ":" + sha256(source).hexdigest()
 
 def check_health():
     _lifecycle.require_runtime_healthy()
+    from .nn_export import check_health as check_export_health
+    check_export_health()
     if _publication is not None:
         qwen2_registry.check_route("qwq-32b", MODULE, "HcuQwQForCausalLM", enabled)
         from vllm import envs

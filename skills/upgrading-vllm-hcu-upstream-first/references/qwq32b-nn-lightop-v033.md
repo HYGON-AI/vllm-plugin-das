@@ -6,18 +6,32 @@ Core already documents deepseek_r1 for QwQ: split reasoning from final code befo
 Preserve each host's backend/KV/prefix recipe and native architecture. Keep startup, scoring, dispatch evidence and clean shutdown separate; do not invent missing historical fingerprints.
 See [commands, results and limits](../../../docs/validation/qwq32b-v033/README.md).
 
-## Review follow-up: shared Qwen2 registry
+## Review follow-up: composition, admission and export
 
-Use the shared qwen2_registry / lazy qwen2_dispatch owner with Distill-Qwen,
-not two competing replacements for Core's Qwen2 registration. Each entry point
-owns its exact model route and compile factor; retain foreign-owner, policy
-and real OS-fork checks. Unrelated models and disabled custom ops instantiate
-the actual Core class. Keep the shared source files identical across model PRs.
+Use the shared `qwen2_registry` / lazy `qwen2_dispatch` owner with Distill-Qwen,
+not two competing replacements for Core's Qwen2 registration. Keep those shared
+files and `nn_export` identical across the two model PRs. Each entry point owns
+its exact model route and compile factor, with foreign-owner and fork checks.
+Unrelated models and disabled custom ops construct the actual official Core
+class. The target is the exact `QwQ-32B` checkpoint basename plus audited model
+geometry, not any parent path containing `qwq`. In particular,
+`/mnt/qwq-experiments/DeepSeek-R1-Distill-Qwen-32B` must retain Core behavior,
+including LoRA admission, without importing the QwQ providers.
 
-Run tests/vllm033/test_qwen2_composition.py on each branch and the combined tree
-with both publication orders. CPU contracts do not repeat model qualification.
+The target constructor installs a guarded official sharded-save wrapper.
+NN-marked Parameters are copied to contiguous logical-order CPU tensors only
+for export; identical aliases share that copy. Partial or differently typed
+storage aliases are rejected before writing incompatible duplicate shard keys.
+Core retains serialization, shard naming/splitting and the load path. Never replace ordinary state_dict
+views with copies, mutate live packed Parameters during export, or duplicate
+the packed model on the GPU. Keep non-NN models on the original saver.
 
-Admission also requires the exact QwQ-32B checkpoint basename plus audited
-geometry. A parent directory containing qwq must not admit another Qwen2
-checkpoint or reject its LoRA setup. test_qwq_admission_cpu.py covers the real
-constructor with only Core allocation isolated, alongside the source negatives.
+Run `tests/vllm033/test_qwen2_composition.py` on each standalone branch and the
+combined installation. Retain the real Adapter lifecycle, both activation
+orders, target/fallback/disabled cases and existing OS-fork negatives.
+`test_qwq_admission_cpu.py` checks the real constructor's LoRA isolation with
+only allocation mocked. `test_nn_sharded_export.py` reproduces the original
+stride failure and round-trips through the actual Core saver and loader,
+including aliases, untouched live NN strides/storage, and owner refusal.
+CPU review regressions do not qualify new device, model, HumanEval or
+performance runs; preserve historical scores under their original source heads.
