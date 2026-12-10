@@ -1,5 +1,16 @@
 # DeepSeek-R1-Distill-Qwen-32B dense optimization port
 
+## Preserve Core conversion subclasses
+
+Allocate derived dispatcher classes normally rather than returning a separate
+causal-LM instance. Core's `as_embedding_model` must retain its converted class,
+initializer and real pooler, including unrelated checkpoints and disabled NN.
+Converted subclasses keep the official Core construction path; NN dispatch is
+limited to direct construction of the registered generation class.
+Run the real Core conversion regression in `test_qwen2_composition.py` on both
+standalone branches and their combination. Only base-model weight allocation
+is isolated; CPU conversion checks are not a new model accuracy result.
+
 For the unquantized BF16 Qwen2 checkpoint (5120 hidden, 27648 intermediate,
 64 layers, 40 query heads / 8 KV heads), retain official model, checkpoint,
 TP loader, scheduler, cache and RMSNorm ownership. This is not DeepSeek-R1

@@ -9,6 +9,8 @@ from .qwen2_registry import routes
 
 class HcuQwen2ForCausalLM(Qwen2ForCausalLM):
     def __new__(cls, *, vllm_config, prefix=""):
+        if cls is not HcuQwen2ForCausalLM:
+            return super().__new__(cls)
         name = str(vllm_config.model_config.model).rstrip("/").rsplit("/", 1)[-1].lower()
         route = routes().get(name)
         if route is not None:
