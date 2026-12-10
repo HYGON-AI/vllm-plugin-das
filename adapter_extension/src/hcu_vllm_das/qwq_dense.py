@@ -20,6 +20,8 @@ class QwQNNMethod(UnquantizedLinearMethod):
     def process_weights_after_loading(self, layer):
         if layer.weight.ndim != 2 or layer.weight.dtype != torch.bfloat16:
             raise RuntimeError("QwQ NN requires a BF16 matrix")
+        if getattr(layer.weight, "_vllm_is_uva_offloaded", False):
+            return
         # Retain Parameter identity, attributes, TP ranks and reload copy targets.
         with torch.no_grad():
             layer.weight.data = layer.weight.data.t().contiguous().t()
