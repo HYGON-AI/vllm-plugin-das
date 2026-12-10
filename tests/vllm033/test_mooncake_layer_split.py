@@ -1004,7 +1004,7 @@ def test_compressor_handoff_stops_before_decoder_recomputed_token(length):
 
 
 @pytest.mark.parametrize('register', ['never', 'before_timeout', 'publish_after_timeout'])
-def test_legacy_empty_pull_only_retires_anonymous_waiters(monkeypatch, register):
+def test_legacy_payload_only_retires_anonymous_waiters(monkeypatch, register):
     async def run():
         worker = bare_worker()
         worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
@@ -1012,15 +1012,15 @@ def test_legacy_empty_pull_only_retires_anonymous_waiters(monkeypatch, register)
         worker._encoder = msgspec.msgpack.Encoder()
         worker.reqs_need_send = {}
         worker.finished_sending_reqs = set()
-        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 0), None)
-        worker.kv_cache_config = NS(transfer_groups=[])
+        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
+        worker.kv_cache_config = NS(transfer_groups=[None])
         responses = []
 
         async def ack(parts):
             responses.append(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
 
-        tid = 'xfer-legacy-empty'
-        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'d': (tid, [])}, [], [], [])
+        tid = 'xfer-legacy-data'
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'d': (tid, [[2]])}, [], [], [])
         pull = asyncio.create_task(worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta))
         while tid not in worker.reqs_need_send:
             await asyncio.sleep(0)
@@ -1050,7 +1050,49 @@ def test_legacy_empty_pull_only_retires_anonymous_waiters(monkeypatch, register)
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
-def test_legacy_release_before_payload_reserves_transfer_until_publication():
+def test_late_legacy_releases_do_not_starve_ready_payload(monkeypatch):
+    async def run():
+        worker = bare_worker()
+        worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
+        worker.opaque_packed_storages = set()
+        worker._encoder = msgspec.msgpack.Encoder()
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
+        worker.kv_cache_config = NS(transfer_groups=[None])
+        slots = asyncio.Semaphore(20)
+
+        async def pull(tid, blocks):
+            async def ack(parts):
+                response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+                assert response.ok_reqs == [tid]
+
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {tid: (tid, blocks)}, [], [], [])
+            async with slots:
+                await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+
+        retired = [f'legacy-{i}' for i in range(20)]
+        allocation = m.core.MooncakeConnectorMetadata()
+        for tid in [*retired, 'ready']:
+            allocation.reqs_to_send[tid] = tid, []
+        await worker.record_send_reqs(allocation)
+        for tid in allocation.reqs_to_send:
+            allocation.reqs_to_send[tid] = tid, [[1]]
+        await worker.record_send_reqs(allocation)
+        await asyncio.gather(*(pull(tid, [[2]]) for tid in retired))
+        assert await worker.fetch_finished_sending_reqs() == set(retired)
+
+        await asyncio.gather(*(pull(tid, []) for tid in retired), pull('ready', [[2]]))
+        assert await worker.fetch_finished_sending_reqs() == {'ready'}
+        assert not worker.reqs_need_send and not worker._legacy_waiters
+
+    # Any release waiting in Core would outlive the entire test.
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('pending_payload', [False, True])
+def test_legacy_release_survives_long_prefill_after_registration(monkeypatch, pending_payload):
     async def run():
         worker = bare_worker()
         worker.reqs_need_send = {}
@@ -1070,22 +1112,32 @@ def test_legacy_release_before_payload_reserves_transfer_until_publication():
             meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {peer: (tid, blocks)}, [], [], [])
             await worker.send_kv_to_decode(peer.encode(), NS(send_multipart=reply), meta)
 
-        release = asyncio.create_task(pull('release', []))
-        while tid not in worker.reqs_need_send:
-            await asyncio.sleep(0)
+        if pending_payload:
+            pending = asyncio.create_task(pull('first-data', [[2]]))
+            while tid not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+        await pull('release', [])
+        assert responses[b'release'].ok_reqs == ['release']
+        if pending_payload:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert not worker.reqs_need_send
+        await pull('data', [[2]])
+        assert responses[b'data'].err_reqs == ['data']
         allocation = m.core.MooncakeConnectorMetadata()
         allocation.reqs_to_send['p'] = tid, []
         await worker.record_send_reqs(allocation)
+        await asyncio.sleep(0.05)  # Publication follows the unregistered intent's TTL.
         await pull('data', [[2]])
         assert responses[b'data'].err_reqs == ['data']
         assert not await worker.fetch_finished_sending_reqs()
         allocation.reqs_to_send['p'] = tid, [[1]]
         await worker.record_send_reqs(allocation)
-        await release
-        assert responses[b'release'].ok_reqs == ['release']
         assert await worker.fetch_finished_sending_reqs() == {'p'}
         assert not await worker.fetch_finished_sending_reqs() and not worker.reqs_need_send
 
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.02)
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
@@ -1116,8 +1168,9 @@ def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
+@pytest.mark.parametrize('prefix', ['xfer-seeded-', 'xfer-legacy-'])
 @pytest.mark.parametrize('outcome', ['publish', 'cancel', 'expire'])
-def test_seeded_release_before_any_registration_is_bounded(monkeypatch, outcome):
+def test_release_before_any_registration_is_bounded(monkeypatch, outcome, prefix):
     async def run():
         worker = bare_worker()
         worker.reqs_need_send = {}
@@ -1133,7 +1186,7 @@ def test_seeded_release_before_any_registration_is_bounded(monkeypatch, outcome)
             await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
             return replies[-1]
 
-        tid = 'xfer-seeded-before-allocation'
+        tid = prefix + 'before-allocation'
         assert (await release(tid)).ok_reqs == ['d']
         timer = worker._early_seeded_releases[tid]
         assert (await release(tid)).ok_reqs == ['d']
@@ -1157,7 +1210,7 @@ def test_seeded_release_before_any_registration_is_bounded(monkeypatch, outcome)
             assert not worker.finished_sending_reqs
         assert not worker._early_seeded_releases and not worker.reqs_need_send
 
-    monkeypatch.setattr(m, 'MAX_EARLY_SEEDED_RELEASES', 1)
+    monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
     monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.02 if outcome == 'expire' else 5)
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 

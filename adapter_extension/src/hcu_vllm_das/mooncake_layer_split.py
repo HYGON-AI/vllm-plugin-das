@@ -62,7 +62,7 @@ CONNECTOR = 'HcuLayerSplitMooncakeConnector'
 MODULE = 'hcu_vllm_das.mooncake_layer_split'
 OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
-MAX_EARLY_SEEDED_RELEASES = 8192
+MAX_EARLY_RELEASES = 8192
 
 
 def draft_context_enabled(config):
@@ -298,6 +298,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._prefill_handoff = None
         self._seeded_registration = None
         self._legacy_waiters = Counter()
+        # Shared by seeded and legacy transfers until P registers the allocation.
         self._early_seeded_releases = {}
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
@@ -529,7 +530,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         intents = self._early_seeded_releases
         if tid in intents:
             return True
-        if len(intents) >= MAX_EARLY_SEEDED_RELEASES:
+        if len(intents) >= MAX_EARLY_RELEASES:
             return False
         intents[tid] = asyncio.get_running_loop().call_later(
             envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, intents.pop, tid, None)
@@ -604,16 +605,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             pulls = {}
             for req, (tid, blocks) in pending.items():
                 send = self.reqs_need_send.get(tid)
-                if not blocks and send is not None:
+                if not blocks and send is not None and send.p_req_id:
                     send.hcu_release_requested = True
                     self._finish_requested_release(tid)
                     released.append(req)
-                elif not blocks and tid.startswith(SEEDED_TRANSFER_PREFIX):
+                elif not blocks:
+                    # An anonymous Core waiter is not a P allocation. Keep the
+                    # intent independently so a payload timeout cannot erase it.
                     if self._remember_early_release(tid):
                         released.append(req)
                     else:
                         rejected.append(req)
-                elif (tid in pulls or (blocks and tid in release_ids) or self._legacy_waiters[tid]
+                elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases or self._legacy_waiters[tid]
                       or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
                       or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
                     rejected.append(req)
