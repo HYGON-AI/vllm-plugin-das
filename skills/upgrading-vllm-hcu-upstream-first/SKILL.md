@@ -15,6 +15,12 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## Hy3 Channel INT8 EP8
+
+For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
+Do not generalize the EP2 native plan or describe the AITER backend label as proof
+of native execution. Retain failed component evidence alongside model results.
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
 迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
@@ -770,3 +776,10 @@ raw canonical weights until post-load packing, include the provider policy in
 compile factors, and keep metadata/shuffle checks separate from GPU numerics,
 changing-input Graph and full GLM/MTP/HumanEval qualification. See
 ../../docs/validation/glm53-channel-fp8-candidate.md.
+
+For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](references/mimo-v2-flash-int8-v033.md). Preserve MOE_C mapping admission and native/fallback validation boundaries.
+
+## MiMo current FLASH_ATTN / E5M2 recipe
+
+Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
+The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.

@@ -150,6 +150,32 @@ def test_real_manager_atomic_exhaustion_and_deferred_free():
     assert manager.usage == 0
 
 
+@pytest.mark.parametrize('active_limit, slots', [(None, 32), (8, 8)])
+def test_compressor_slots_admit_short_requests_beyond_full_context_capacity(
+        active_limit, slots):
+    cfg, _, original = setup()
+    cfg.scheduler_config.max_num_active_seqs = active_limit
+    groups = original.kv_cache_groups
+    units = sum(original.pool_demands)
+    # Use the budget for exactly one full-context reservation bundle.
+    budget = units * pools.unit_cost(cfg, groups)
+    plan = pools.materialize(cfg, groups, units, 0)
+    assert plan.kv_cache_tensors[0].size <= budget
+    assert plan.pool_blocks[-1] == slots + 1  # includes the null page
+    assert pools.materialize(cfg, groups, units * 40, 0).pool_blocks[-1] == 41
+    manager = manager_for(plan)
+    admitted = [request(f'short-{i}', 32) for i in range(slots)]
+    for req in admitted:
+        assert manager.allocate_slots(req, 32, full_sequence_must_fit=True) is not None
+    extra = request('extra', 32)
+    assert manager.allocate_slots(extra, 32, full_sequence_must_fit=True) is None
+    manager.free(admitted.pop())
+    assert manager.allocate_slots(extra, 32, full_sequence_must_fit=True) is not None
+    for req in [*admitted, extra]:
+        manager.free(req)
+    assert manager.usage == 0
+
+
 def test_reported_capacity_is_backed_by_native_admission():
     cfg, _, plan = setup()
     manager = manager_for(plan)
@@ -426,9 +452,22 @@ def test_independent_pools_gloo_transport_preserves_other_pools(tmp_path):
              nprocs=2, join=True)
 
 
+@pytest.fixture
+def exact_core_planner(monkeypatch):
+    from vllm.v1.core import kv_cache_planning as planning
+    from vllm.v1.engine import core
+
+    native = planning.get_kv_cache_configs
+    monkeypatch.setattr(planning, 'get_kv_cache_configs', native)
+    monkeypatch.setattr(core, 'get_kv_cache_configs', native)
+    pools.install_exact_pool_planner()
+    assert core.get_kv_cache_configs is planning.get_kv_cache_configs
+    return core.get_kv_cache_configs
+
+
 @pytest.mark.parametrize('override', [None, 1540])
-def test_core_planning_cross_rank_minimum_and_override(override):
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_configs, get_global_kv_cache_groups
+def test_core_planning_cross_rank_minimum_and_override(override, exact_core_planner):
+    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
     cfg, _, plan = setup()
     cfg.cache_config.num_gpu_blocks_override = override
     groups = plan.kv_cache_groups
@@ -438,7 +477,7 @@ def test_core_planning_cross_rank_minimum_and_override(override):
                return_value=pools.IndependentDSACacheBuilder()):
         groups = get_global_kv_cache_groups(cfg, [specs] * 8)
         assert len(groups) == 3
-        plans = get_kv_cache_configs(cfg, [specs] * 8, budgets, groups)
+        plans = exact_core_planner(cfg, [specs] * 8, budgets, groups)
     assert len({p.num_blocks for p in plans}) == 1
     assert len({p.pool_blocks for p in plans}) == 1
     for p, budget in zip(plans, budgets):
@@ -448,8 +487,23 @@ def test_core_planning_cross_rank_minimum_and_override(override):
             assert p.num_blocks == override // sum(p.pool_demands) * sum(p.pool_demands)
 
 
-def test_core_auto_fit_fits_actual_backing():
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_configs
+def test_compressor_reserve_is_charged_once_against_the_pcp8_budget(exact_core_planner):
+    cfg, _, plan = setup()
+    groups = plan.kv_cache_groups
+    specs = {n: s for g in groups for n, s in placement._specs(g)}
+    budget = 4 * 1024**3
+    units = sum(plan.pool_demands)
+    assert pools.materialize(cfg, groups, 55 * units, 0).kv_cache_tensors[0].size == 4215717888
+    budgets = [budget + rank * 1024**2 for rank in range(8)]
+    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+               return_value=pools.IndependentDSACacheBuilder()):
+        plans = exact_core_planner(cfg, [specs] * 8, budgets, groups)
+    assert {result.num_blocks for result in plans} == {56 * units}
+    assert all(result.kv_cache_tensors[0].size <= budget for result in plans)
+    assert pools.materialize(cfg, groups, 57 * units, 0).kv_cache_tensors[0].size > budget
+
+
+def test_core_auto_fit_fits_actual_backing(exact_core_planner):
     cfg, _, plan = setup()
     cfg.model_config.original_max_model_len = -1
     cfg.device_config = NS(device_type='cpu')
@@ -458,7 +512,7 @@ def test_core_auto_fit_fits_actual_backing():
     budget = 40 * 1024**2
     with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
-        result, = get_kv_cache_configs(cfg, [specs], [budget], groups)
+        result, = exact_core_planner(cfg, [specs], [budget], groups)
     assert 0 < cfg.model_config.max_model_len < 16384
     assert result.kv_cache_tensors[0].size <= budget
     assert get_kv_cache_capacity(cfg, result)[0] >= cfg.model_config.max_model_len

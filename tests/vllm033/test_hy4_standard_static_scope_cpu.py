@@ -44,6 +44,47 @@ def test_explicit_standard_producer_supports_record_and_deploy(inner,recording):
 
 
 @pytest.mark.parametrize('inner',[False,True])
+def test_standalone_static_producer_without_dfly(inner):
+    cfg=config(inner=inner)
+    cfg.kv_transfer_config=None
+    cfg.speculative_config=None
+    assert scope.validate_scope(cfg,options(False)) is True
+
+
+@pytest.mark.parametrize('inner',[False,True])
+def test_standalone_standard_static_producer_accepts_fp8_ds_mla(inner):
+    cfg=config(inner=inner)
+    cfg.kv_transfer_config=None
+    cfg.cache_config.cache_dtype='fp8_ds_mla'
+    assert scope.validate_scope(cfg,options(False)) is True
+
+
+@pytest.mark.parametrize('inner',[False,True])
+def test_pd_static_producer_still_requires_dfly(inner):
+    cfg=config(inner=inner)
+    cfg.speculative_config=None
+    with pytest.raises(ValueError,match='DFly'):
+        scope.validate_scope(cfg,options(False))
+
+
+@pytest.mark.parametrize('inner',[False,True])
+def test_standalone_static_producer_rejects_other_speculative_methods(inner):
+    cfg=config(inner=inner)
+    cfg.kv_transfer_config=None
+    cfg.speculative_config.method='mtp'
+    with pytest.raises(ValueError,match='DFly'):
+        scope.validate_scope(cfg,options(False))
+
+
+@pytest.mark.parametrize('inner',[False,True])
+def test_pd_static_producer_retains_fp8_cache_restriction(inner):
+    cfg=config(inner=inner)
+    cfg.cache_config.cache_dtype='fp8_ds_mla'
+    with pytest.raises(ValueError,match='cache'):
+        scope.validate_scope(cfg,options(False))
+
+
+@pytest.mark.parametrize('inner',[False,True])
 def test_standard_scope_owns_target_sparse_layers_only(inner):
     cfg=config(inner=inner)
     assert scope.owns_layer(cfg,'language_model.model.layers.1.mlp.experts')

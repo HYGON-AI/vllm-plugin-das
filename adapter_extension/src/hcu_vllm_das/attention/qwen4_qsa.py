@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
 
+import logging
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
-import logging
 from types import ModuleType
 
 import torch
 from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
 
+from hcu_vllm_das.attention import qwen4_graph_dispatch
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+from hcu_vllm_das.attention.qwen4_mixed_prefill import (
+    MIN_QUERY_LENGTH,
+    raw_state_backend,
+)
 
 # Core's QSA imports its model module. Start with the model, as Core's
 # registry does, so both modules finish defining their classes.
@@ -135,6 +140,7 @@ def install():
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
+            self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
         elif (
@@ -199,14 +205,108 @@ def install():
         output.zero_()
         if n:
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            logical_indices = layer.topk_indices_buffer[:n]
+            max_seq_len = attn_metadata.max_seq_len
+            if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
+                # The native selector packs valid tokens, including the causal
+                # tail, before padding. FULL capture uses the model length bound.
+                width = (max_seq_len + 15) // 16 * 16
+                logical_indices = logical_indices[:, :width]
+            attention_query, attention_output = query[:n], output[:n]
+            kv_heads = key_cache.shape[-2]
+            mmac_shape = (
+                kv_heads in (1, 2)
+                and key_cache.shape[-1] == 256
+                and query.shape[1:] == (8 * kv_heads, 256)
+            )
+            start = 0
+            use_mmac = False
+            if (
+                self.kv_cache_dtype in _FP8_ARCHES
+                and n >= 512
+                and max_seq_len >= 2048
+                and attn_metadata.max_query_len >= 512
+                and mmac_shape
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = side is not None and side[0].num_prefill_tokens == n
+                if (
+                    side is not None
+                    and not use_mmac
+                    and getattr(layer, "is_draft_layer", None) is False
+                ):
+                    offset = getattr(side[0], "_hcu_mixed_prefill_start", None)
+                    if (
+                        type(offset) is int
+                        and side[0].num_actual_tokens == n
+                        and 0 < offset <= n - MIN_QUERY_LENGTH
+                        and not qwen4_graph_dispatch.in_target_full_capture()
+                        and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())
+                    ):
+                        start = offset
+                        use_mmac = True
+            if (
+                qwen4_graph_dispatch.in_target_full_capture()
+                and self.kv_cache_dtype in _FP8_ARCHES
+                and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+                and mmac_shape
+                and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
+            ):
+                side = layer.indexer._metadata()
+                use_mmac = (
+                    side is not None
+                    and getattr(side[0], "num_prefill_tokens", None) == 0
+                    and getattr(side[0], "num_decode_tokens", None) == n
+                )
+            if start:
+                vendor(
+                    attention_query[:start], key_cache, value_cache,
+                    logical_indices[:start], attn_metadata.block_table,
+                    token_to_req[:start], out=attention_output[:start],
+                    k_scale=layer._k_scale, v_scale=layer._v_scale,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                attention_query = attention_query[start:]
+                logical_indices = logical_indices[start:]
+            if use_mmac:
+                # The native FP8 MMAC reader takes twelve query heads per
+                # KV head. Pad each group separately to preserve the Q-to-KV
+                # mapping for TP1 (16 Q / 2 KV) and TP2 (8 Q / 1 KV).
+                attention_query = torch.nn.functional.pad(
+                    attention_query.unflatten(1, (kv_heads, 8)), (0, 0, 0, 4),
+                ).flatten(1, 2)
+                attention_output = torch.empty_like(attention_query)
             vendor(
-                query[:n], key_cache, value_cache, layer.topk_indices_buffer[:n],
-                attn_metadata.block_table, token_to_req[:n], out=output[:n],
+                attention_query, key_cache, value_cache, logical_indices,
+                attn_metadata.block_table, token_to_req[start:n], out=attention_output,
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
+            if use_mmac:
+                output[start:n].unflatten(1, (kv_heads, 8)).copy_(
+                    attention_output.unflatten(1, (kv_heads, 12))[:, :, :8],
+                )
+                if (
+                    n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
+                    and qwen4_graph_dispatch.in_target_full_warmup()
+                    and query.device.type == "cuda"
+                    and not getattr(self, "_hcu_qsa_g12_warmup_logged", False)
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    qwen4_graph_dispatch.logger.info(
+                        "Qwen4 G12 warmup vendor receipt layer=%s n=%s heads=%s "
+                        "side_decode=%s side_prefill=%s scope=%s",
+                        getattr(layer, "layer_name", None), n, attention_query.shape[1],
+                        side[0].num_decode_tokens, side[0].num_prefill_tokens,
+                        qwen4_graph_dispatch.in_target_full_capture(),
+                    )
+                    self._hcu_qsa_g12_warmup_logged = True
         return output
 
+    qwen4_graph_dispatch.install(
+        (core_model.Qwen4ExpForConditionalGeneration, core_model.Qwen4ExpForCausalLM),
+        attention,
+    )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
     QSAIndexer._select = select

@@ -28,7 +28,8 @@ DEVICE_TIERS = ('device', 'device-gfx938')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
-                          'tests/vllm033/test_e4m3_attention_hcu.py')
+                          'tests/vllm033/test_e4m3_attention_hcu.py',
+                          'tests/vllm033/test_qwen4_qsa_hcu.py')
 
 
 def _has_hcu_contracts(path):
@@ -58,7 +59,7 @@ def test_files(tier):
         directory = directory / 'gfx938'
     candidates = sorted(directory.glob('test_*.py'))
     if tier == 'device-gfx938':
-        # These installed INT8 and paged-attention contracts admit both HCU
+        # These installed INT8 and attention contracts admit both HCU
         # targets. Retain gfx938's own DeepGEMM suite as well.
         candidates.extend(ROOT / name for name in (*INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS)
                           if (ROOT / name).is_file())

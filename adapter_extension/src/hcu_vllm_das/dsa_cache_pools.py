@@ -3,15 +3,19 @@
 
 ``num_blocks`` is an admission accounting unit, not a tensor's page count.
 Each pool has its own native block IDs and an explicitly sized byte interval.
-One reservation bundle holds one maximum-length request in every pool. This
-keeps Core's group-aware capacity formula exact without changing cache specs,
-window lifetimes, or its cross-worker minimum-capacity convergence.
+One reservation bundle holds one maximum-length request in every pool. The
+compressor state pool can hold more requests because its per-request demand
+does not grow with the context length.
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from math import lcm
 
+from vllm.logger import init_logger
+from vllm.v1.core import kv_cache_planning as core_planning
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _get_layer_block_stride
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec, KVCacheConfig, KVCacheTensor, MLAAttentionSpec,
@@ -23,6 +27,8 @@ from .dsa_cache_layer_split import split_config
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
+MIN_COMPRESSOR_SLOTS = 32
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -102,7 +108,7 @@ def pool_geometry(config, groups):
                     *(s.get_block_stride_alignment() for _, s in all_specs))
     pitches = {n: _get_layer_block_stride(s) for n, s in all_specs}
     offsets = [{} for _ in range(width)]
-    costs, demands = [], []
+    costs = []
     for group in groups:
         if len({s.dtype for _, s in _specs(group)}) != 1:
             raise ValueError('Independent KV pool contains mixed precisions')
@@ -123,39 +129,88 @@ def pool_geometry(config, groups):
                 cursor += max((pitches[name] for name in receive_slot), default=0)
             cost = max(cost, cursor)
         costs.append((cost + alignment - 1) // alignment * alignment)
-        spec = group.kv_cache_spec
-        demand_bytes = spec.max_memory_usage_bytes(config)
-        demands.append((demand_bytes + spec.page_size_bytes - 1) // spec.page_size_bytes)
+    return offsets, pitches, tuple(costs), _pool_demands(config, groups)
+
+
+def _pool_demands(config, groups):
+    demands = tuple(
+        (spec.max_memory_usage_bytes(config) + spec.page_size_bytes - 1) // spec.page_size_bytes
+        for spec in (group.kv_cache_spec for group in groups)
+    )
     if min(demands) <= 0:
         raise ValueError('Invalid cache admission demand')
-    return offsets, pitches, tuple(costs), tuple(demands)
+    return demands
+
+
+def _pool_page_floors(config, groups):
+    scheduler = config.scheduler_config
+    active_limit = getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+    compressor_slots = min(MIN_COMPRESSOR_SLOTS, active_limit)
+    return tuple(
+        compressor_slots if all(isinstance(spec, CircularBufferSpec) for _, spec in _specs(group)) else 0
+        for group in groups
+    )
+
+
+@dataclass(frozen=True)
+class _PoolBudget:
+    costs: tuple[int, ...]
+    demands: tuple[int, ...]
+    floors: tuple[int, ...]
+
+    @property
+    def units(self):
+        return sum(self.demands)
+
+    def page_counts(self, bundles):
+        return tuple(max(bundles * demand, floor) + 1
+                     for demand, floor in zip(self.demands, self.floors))
+
+    def size(self, bundles):
+        size = sum(count * cost for count, cost in zip(self.page_counts(bundles), self.costs))
+        size += WIRE_BYTES_PER_UNIT * bundles * self.units
+        return (size + BACKING_ALIGNMENT - 1) // BACKING_ALIGNMENT * BACKING_ALIGNMENT
+
+    def max_bundles(self, available_bytes):
+        marginal = sum(cost * demand for cost, demand in zip(self.costs, self.demands))
+        marginal += WIRE_BYTES_PER_UNIT * self.units
+        low, high = 0, max(0, available_bytes // marginal)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if self.size(middle) <= available_bytes:
+                low = middle
+            else:
+                high = middle - 1
+        return low
+
+
+def _pool_budget(config, groups):
+    _, _, costs, demands = pool_geometry(config, groups)
+    return _PoolBudget(costs, demands, _pool_page_floors(config, groups))
 
 
 def unit_cost(config, groups):
-    _, _, costs, demands = pool_geometry(config, groups)
-    # Include one null page per pool in *every* bundle's budget. Only one set
-    # is allocated, so this is conservative, linear, and replan-idempotent.
-    bundle_bytes = sum(c * (d + 1) for c, d in zip(costs, demands)) + BACKING_ALIGNMENT - 1
-    units = sum(demands)
-    return (bundle_bytes + units - 1) // units + WIRE_BYTES_PER_UNIT
+    # Compatibility for Core callers that require one block price. Admission
+    # uses the exact byte budget, including the one-time pages and alignment.
+    pool = _pool_budget(config, groups)
+    return (pool.size(1) + pool.units - 1) // pool.units
 
 
 def materialize(config, groups, num_blocks, rank):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
-    units = sum(demands)
-    bundles = num_blocks // units
+    pool_budget = _PoolBudget(costs, demands, _pool_page_floors(config, groups))
+    bundles = num_blocks // pool_budget.units
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
-    num_blocks = bundles * units
-    counts = tuple(bundles * d + 1 for d in demands)  # a distinct null page per pool
+    num_blocks = bundles * pool_budget.units
+    counts = pool_budget.page_counts(bundles)
     starts, cursor = [], 0
     for count, cost in zip(counts, costs):
         starts.append(cursor)
         cursor += count * cost
     wire_offset = cursor
     wire_bytes = WIRE_BYTES_PER_UNIT * num_blocks
-    total = (cursor + wire_bytes + BACKING_ALIGNMENT - 1) // BACKING_ALIGNMENT * BACKING_ALIGNMENT
-    assert total <= num_blocks * unit_cost(config, groups)
+    total = pool_budget.size(bundles)
     tensors, layer_pool = [], {}
     layout = config.cache_config.get_resolved_kv_cache_layout()
     for pool, group in enumerate(groups):
@@ -172,6 +227,93 @@ def materialize(config, groups, num_blocks, rank):
         pool_blocks=counts, pool_pitches=costs, pool_demands=demands,
         pool_offsets=tuple(starts), wire_offset=wire_offset, wire_bytes=wire_bytes,
         layer_pool=layer_pool)
+
+
+def _fit_model_len(config, groups, pool, budget, override=None):
+    def fits(candidate):
+        return candidate.size(1) <= budget if override is None else candidate.units <= override
+
+    model = config.model_config
+    original = model.max_model_len
+    if fits(pool):
+        return original
+
+    low, high = 0, original - 1
+    try:
+        while low < high:
+            model.max_model_len = (low + high + 1) // 2
+            candidate = replace(pool, demands=_pool_demands(config, groups))
+            if fits(candidate):
+                low = model.max_model_len
+            else:
+                high = model.max_model_len - 1
+        return low
+    finally:
+        model.max_model_len = original
+
+
+def _plan_independent_pools(config, specs, available_memory, groups):
+    # PCP changes ownership and strides, while every worker has the same
+    # logical groups. Use the limiting worker's bytes for the shared capacity.
+    layer_names = {name for group in groups for name in group.layer_names}
+    if any(spec.keys() != layer_names for spec in specs):
+        raise ValueError('Independent DSA pools require the same KV groups on each PCP rank')
+    budget = min(available_memory)
+    override = config.cache_config.num_gpu_blocks_override
+    model = config.model_config
+    pool = _pool_budget(config, groups)
+    if model.original_max_model_len == -1:
+        fitted = _fit_model_len(config, groups, pool, budget, override)
+        if not fitted:
+            raise ValueError('Cannot auto-fit max_model_len: insufficient independent DSA KV cache capacity')
+        if fitted < model.max_model_len:
+            logger.info('Auto-fit max_model_len: reduced from %d to %d for independent DSA pools',
+                        model.max_model_len, fitted)
+            model.max_model_len = fitted
+            pool = replace(pool, demands=_pool_demands(config, groups))
+
+    if override is None:
+        core_planning._check_enough_kv_cache_memory(
+            budget, lambda: pool.size(1), model.max_model_len,
+            lambda bytes_: _fit_model_len(config, groups, pool, bytes_),
+        )
+        bundles = pool.max_bundles(budget)
+    else:
+        bundles = override // pool.units
+        logger.info('Using an explicit block override of %d for independent DSA pools', override)
+
+    plans = [materialize(config, groups, bundles * pool.units, rank=0) for _ in specs]
+    parallel = config.parallel_config
+    for plan in plans:
+        plan.kv_tp_replicas = core_planning.kv_cache_groups_tp_replicas(
+            plan.kv_cache_groups, parallel.tensor_parallel_size, parallel.decode_context_parallel_size)
+    return plans
+
+
+def install_exact_pool_planner():
+    # The v0.33 builder API takes a block count derived from a linear price.
+    # Independent pools have a fixed reserve and a per-bundle cost, so route
+    # their byte budgets before Core converts them to a block count.
+    original = core_planning.get_kv_cache_configs
+    if getattr(original, '_hcu_exact_dsa_pools', False):
+        return
+    engine = sys.modules.get('vllm.v1.engine.core')
+    if getattr(engine, 'get_kv_cache_configs', original) is not original:
+        raise RuntimeError('Independent DSA KV planner found a different Core planner alias')
+
+    @wraps(original)
+    def plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups):
+        if global_kv_cache_groups and split_config(vllm_config) is not None:
+            from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+            if isinstance(get_kv_cache_config_builder(vllm_config), IndependentDSACacheBuilder):
+                return _plan_independent_pools(
+                    vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
+        return original(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
+
+    plan._hcu_exact_dsa_pools = True
+    core_planning.get_kv_cache_configs = plan
+    if engine is not None and hasattr(engine, 'get_kv_cache_configs'):
+        engine.get_kv_cache_configs = plan
 
 
 def separate_draft_groups(groups, draft_names, *, mark_eagle=False):
