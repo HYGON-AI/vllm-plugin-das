@@ -139,35 +139,113 @@ def test_channel_scales_reject_invalid_export_layout(shape):
         ], [])
 
 
-@pytest.mark.parametrize("tp_rank", [0, 1])
+def _real_streamed_loader(monkeypatch, tp_size, tp_rank, use_ep, base_layer):
+    from vllm.model_executor.models import gpt_oss
+
+    monkeypatch.setattr(gpt_oss, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(gpt_oss, "get_dp_group",
+                        lambda: SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(gpt_oss, "get_pcp_group",
+                        lambda: SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(gpt_oss, "is_pp_missing_parameter", lambda name, model: False)
+    monkeypatch.setattr(gpt_oss.FusedMoEParallelConfig, "flatten_tp_across_dp_and_pcp",
+                        staticmethod(lambda **kwargs: (tp_size, tp_rank)))
+
+    class StreamedModel(gpt_oss.GptOssModel):
+        pass
+
+    model = object.__new__(StreamedModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(intermediate_size=16)
+    model.parallel_config = SimpleNamespace(enable_expert_parallel=use_ep)
+    model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.layers[0].mlp = torch.nn.Module()
+    model.layers[0].mlp.experts = torch.nn.Module()
+    parent = model.layers[0].mlp.experts
+    if base_layer:
+        parent.base_layer = torch.nn.Module()
+        parent = parent.base_layer
+    experts = object.__new__(gpt_oss.GptOssRoutedExperts)
+    torch.nn.Module.__init__(experts)
+    parent.routed_experts = experts
+    ownership = {1: 1, 3: 0} if use_ep else {expert_id: expert_id for expert_id in range(4)}
+    experts.expert_map_manager = SimpleNamespace(
+        map_global_to_local=lambda expert_id: ownership.get(expert_id, -1),
+    )
+    experts.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(tp_rank=0 if use_ep else tp_rank),
+    )
+    experts.quant_method = SimpleNamespace()
+    intermediate = 16 if use_ep else (16 + tp_size - 1) // tp_size
+    for projection, channels in [("w13", 2 * intermediate), ("w2", 6)]:
+        parameter = torch.nn.Parameter(torch.ones(len(ownership), channels, 1), requires_grad=False)
+        parameter.weight_loader = experts.weight_loader
+        experts.register_parameter(f"{projection}_weight_scale", parameter)
+    module = ModuleType(patch_gpt_oss_channel_scales.TARGET_MODULE)
+    module.__dict__.update(vars(gpt_oss))
+    module.GptOssModel = StreamedModel
+    return module, model, ownership
+
+
+@pytest.mark.parametrize("tp_size,tp_rank", [
+    (tp_size, tp_rank) for tp_size in (1, 2, 4, 8) for tp_rank in range(tp_size)
+])
 @pytest.mark.parametrize("use_ep", [False, True])
 @pytest.mark.parametrize("projection", ["w13", "w2"])
-@pytest.mark.parametrize("routed", [False, True])
-def test_single_expert_scales_remain_owned_by_the_original_loader(
-    tp_rank, use_ep, projection, routed,
+@pytest.mark.parametrize("base_layer", [False, True])
+def test_streamed_channel_scales_load_final_values_with_real_core(
+    monkeypatch, tp_size, tp_rank, use_ep, projection, base_layer,
 ):
-    module, model, captured = _loader_module(tp_size=2, tp_rank=tp_rank, use_ep=use_ep)
-    routed_prefix = "routed_experts." if routed else ""
-    name = f"layers.0.mlp.experts.{routed_prefix}7.{projection}_weight_scale"
-    weight = torch.arange(8, dtype=torch.float32).reshape(1, 8)
-
-    def load_streamed(
-        self, ep_rank_end, ep_rank_start, heads_per_rank, head_start,
-        weights, stacked_params_mapping,
-    ):
-        assert (ep_rank_end, ep_rank_start, heads_per_rank, head_start) == (8, 4, 8, 0)
-        for streamed_name, streamed_weight in weights:
-            captured.append((streamed_name, streamed_weight))
-        return {"original-loader-result"}
-
-    module.GptOssModel._load_weights_other = load_streamed
+    module, model, ownership = _real_streamed_loader(
+        monkeypatch, tp_size, tp_rank, use_ep, base_layer,
+    )
     patch_gpt_oss_channel_scales.apply_to_module(module)
-    loaded = model._load_weights_other(8, 4, 8, 0, iter([(name, weight)]), [])
-    expected_name = f"layers.0.mlp.experts.routed_experts.7.{projection}_weight_scale"
-    assert loaded == {"original-loader-result"}
-    assert len(captured) == 1
-    assert captured[0][0] == expected_name
-    assert captured[0][1] is weight
+    prefix = "base_layer." if base_layer else ""
+    fused_name = f"layers.0.mlp.experts.{prefix}routed_experts.{projection}_weight_scale"
+    parameter = dict(model.named_parameters())[fused_name]
+    channels = 32 if projection == "w13" else 6
+    weight = torch.arange(10, 10 + channels, dtype=torch.float32).reshape(1, channels)
+    for expert_id in range(4):
+        parameter.fill_(1)
+        name = f"layers.0.mlp.experts.{expert_id}.{projection}_weight_scale"
+        loaded = model._load_weights_other(4, 0, 8, 0, iter([(name, weight)]), [])
+        expected = torch.ones_like(parameter)
+        if expert_id in ownership:
+            scale = weight
+            if projection == "w13" and not use_ep:
+                width = parameter.shape[1]
+                scale = weight[:, tp_rank * width:(tp_rank + 1) * width]
+            expected[ownership[expert_id]].copy_(scale.t())
+            assert loaded == {fused_name}
+        else:
+            assert loaded == set()
+        torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            weight, torch.arange(10, 10 + channels, dtype=torch.float32).reshape(1, channels),
+            rtol=0, atol=0,
+        )
+
+
+@pytest.mark.parametrize("shape", [(6,), (6, 1), (2, 3), (1, 5), (1, 1, 6)])
+def test_streamed_down_scale_rejects_invalid_or_broadcasting_layout(monkeypatch, shape):
+    module, model, _ = _real_streamed_loader(monkeypatch, 2, 1, False, False)
+    patch_gpt_oss_channel_scales.apply_to_module(module)
+    with pytest.raises(ValueError, match="scales|scale shape mismatch"):
+        model._load_weights_other(4, 0, 8, 0, [
+            ("layers.0.mlp.experts.0.w2_weight_scale", torch.ones(shape)),
+        ], [])
+    assert all(torch.all(parameter == 1) for parameter in model.parameters())
+
+
+def test_streamed_down_scale_skips_missing_pipeline_layer(monkeypatch):
+    module, model, _ = _real_streamed_loader(monkeypatch, 2, 1, False, False)
+    monkeypatch.setattr(module, "is_pp_missing_parameter", lambda name, model: True)
+    patch_gpt_oss_channel_scales.apply_to_module(module)
+    loaded = model._load_weights_other(4, 0, 8, 0, [
+        ("layers.0.mlp.experts.0.w2_weight_scale", torch.ones(1, 6)),
+    ], [])
+    assert loaded == set()
+    assert all(torch.all(parameter == 1) for parameter in model.parameters())
 
 
 def test_channel_scales_reject_shape_broadcasting():

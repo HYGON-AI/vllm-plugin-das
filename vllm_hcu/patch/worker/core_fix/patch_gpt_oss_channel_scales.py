@@ -60,7 +60,32 @@ def apply_to_module(module: ModuleType) -> bool:
                 if gpt_oss.is_pp_missing_parameter(name, self):
                     continue
                 if name not in params:
-                    yield name, weight
+                    streamed = (
+                        self._get_streamed_expert_info(name, params)
+                        if name.endswith(".w2_weight_scale") else None
+                    )
+                    if streamed is None:
+                        yield name, weight
+                        continue
+                    expert_id, fused_name, _ = streamed
+                    experts = self.get_submodule(fused_name.rsplit(".", 1)[0])
+                    local_id = experts._map_global_expert_id_to_local_expert_id(expert_id)
+                    if local_id == -1:
+                        continue
+                    if weight.ndim != 2 or weight.shape[0] != 1:
+                        raise ValueError(
+                            "Expected GPT-OSS streamed down scales [1, channels] "
+                            f"for {name}, got {tuple(weight.shape)}"
+                        )
+                    scale = weight.t().contiguous()
+                    parameter = params[fused_name][local_id]
+                    if parameter.shape != scale.shape:
+                        raise ValueError(
+                            f"GPT-OSS channel scale shape mismatch for {name}: "
+                            f"expected {tuple(parameter.shape)}, got {tuple(scale.shape)}"
+                        )
+                    parameter.copy_(scale)
+                    loaded_scales.add(fused_name)
                     continue
                 if weight.ndim != 3 or weight.shape[1] != 1:
                     raise ValueError(

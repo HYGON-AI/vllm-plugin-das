@@ -25,10 +25,12 @@ are covered by focused loading contracts, not full-model runs.
   experts for EP; replicate down-projection output scales across TP. Validate
   exact destination shapes to prevent silent broadcasting. Other weights stay
   on the original streaming loader, with pipeline-layer filtering retained.
-  Only stacked scale names that resolve directly to runtime parameters are
-  intercepted. Individual expert keys such as `experts.7.w13_weight_scale`
-  retain their original two-dimensional tensors and are delegated to Core's
-  streamed-expert loader, including its TP/EP handling.
+  Stacked scale names resolve directly to runtime parameters. Individual
+  gate/up keys such as `experts.7.w13_weight_scale` retain their original
+  two-dimensional tensors and use Core's streamed-expert loader. Individual
+  down scales use Core's global-to-local expert mapping, then copy the complete
+  output-channel scale to every owning TP rank. They must not use Core's
+  down-weight slicing, which partitions the input-channel dimension.
 - Preserve eager NN-layout router validation while skipping the Python
   `callable()` check during TorchDynamo tracing. Tensor transpose and linear
   execution are unchanged.
@@ -53,13 +55,15 @@ python -m pytest -q tests/patch/test_worker_dispatcher.py \
 python tools/check_patch_test_coverage.py --json
 ```
 
-The three CPU/runtime-contract files pass 484 tests. They include all eight TP
+The three CPU/runtime-contract files pass 594 tests. They include all eight TP
 rank slices, EP slices, target precedence, idempotence, pipeline skipping,
 invalid layouts, destination-shape validation, and fullgraph router compilation.
-Sixteen forwarding contracts cover individual-expert gate/up and down scales
-with both TP ranks, EP on/off, and raw/remapped keys; the original loader keeps
-the same tensor objects and load result. This follow-up is CPU validation, not
-a new full-model accuracy or throughput measurement.
+The streamed-expert matrix uses real Core model/routed-expert loaders and checks
+the final parameter values, not just delegation: TP1/2/4/8 with every rank,
+gate/up and down scales, EP on/off, noncontiguous expert ownership, and both
+plain and `base_layer` runtime paths. Additional contracts reject malformed or
+broadcasting down scales and retain pipeline-layer skipping. This follow-up is
+CPU validation, not a new full-model accuracy or throughput measurement.
 The dispatcher inventory and static adapter-coverage checks also pass.
 
 On an HCU/ROCm device:
@@ -110,7 +114,8 @@ changes, not a fresh native-extension build. A normal plugin installation builds
 that extension; setting `PYTHONPATH` alone on a clean clone is insufficient.
 
 Artifacts are in
-`/public/home/gaofang/gpt_oss_throughput_logs/20261210_140446_plugin_56152c7_native/`:
+`<artifact-root>/20261210_140446_plugin_56152c7_native/`, where
+`<artifact-root>` is the operator's private validation output directory:
 `benchmark.log`, `exit_code`, and `runtime_manifest.txt` record the result,
 source commit, cache paths, and native-extension provenance. After the benchmark,
 all 22 HCU attention tests pass again in 25.05 seconds with the restored vendor
