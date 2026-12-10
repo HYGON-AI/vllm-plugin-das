@@ -232,6 +232,7 @@ def test_regular_path_does_not_copy_or_pad(monkeypatch):
         ("sparse", "padded_indices"),
         ("sparse", "padded_lens"),
         ("sparse", "full_ids"),
+        ("sparse", "native_workspace"),
         ("paged", "full_ids"),
     ],
 )
@@ -293,6 +294,13 @@ def test_temporary_oom_falls_back_to_existing_gather(monkeypatch, backend, failu
         monkeypatch.setattr(sparse_kv_dequant, "sparse_min_rows", lambda: 1)
         monkeypatch.setattr(torch, "empty", allocation("padded_indices", torch.empty))
         monkeypatch.setattr(torch, "zeros", allocation("padded_lens", torch.zeros))
+        if failure == "native_workspace":
+            def fail_sparse_op(*args, **kwargs):
+                assert len(temporaries) == 3
+                assert all(ref() is not None for ref in temporaries)
+                raise torch.OutOfMemoryError("injected native workspace OOM")
+
+            monkeypatch.setattr(sparse_kv_dequant, "_load_ops", lambda: (fail_sparse_op, None))
         source = types.SimpleNamespace(used=prefill["_BUDGET"], buffers={})
         state = types.SimpleNamespace(
             source=source, buffer=None, pending_swa=None,

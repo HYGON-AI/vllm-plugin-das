@@ -274,20 +274,21 @@ def try_sparse_dequant_compressed(
         full_ids = _build_full_ids(
             seq_lens, block_table, total_rows, out.shape[1], max_gather_len, block_size, 0
         )
+        out_flat = out.view(-1, 1, 512)[:total_rows]
+        # LightOp also allocates its sparse selection workspace before launch.
+        sparse_op(
+            cache_2d,
+            full_ids,
+            sparse_indices,
+            sparse_lens,
+            out_flat,
+            topk,
+            block_size,
+            fp8_fnuz=False,
+        )
     except torch.OutOfMemoryError:
         # The caller can still gather directly into its existing output buffer.
         return False
-    out_flat = out.view(-1, 1, 512)[:total_rows]
-    sparse_op(
-        cache_2d,
-        full_ids,
-        sparse_indices,
-        sparse_lens,
-        out_flat,
-        topk,
-        block_size,
-        fp8_fnuz=False,
-    )
     return True
 
 
