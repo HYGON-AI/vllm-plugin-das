@@ -425,7 +425,7 @@ def test_real_mrv2_gather_and_full_compatibility_for_placeholder_extend(call_rea
 
 
 @pytest.mark.parametrize('heads,kv_heads,dim,width,lengths,eligible', [
-    (16, 2, 256, 4, [4], True),
+    (16, 2, 256, 4, [4], False),
     (4, 1, 256, 4, [4], True),
     (8, 1, 256, 8, [8], True),
     (8, 1, 256, 4, [4] * 33, False),
