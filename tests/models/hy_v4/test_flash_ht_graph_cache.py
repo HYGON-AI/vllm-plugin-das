@@ -154,5 +154,22 @@ class RealFingerprint(unittest.TestCase):
         self.assertFalse(torch.cuda.is_initialized())
 
 
+@unittest.skipUnless(importlib.util.find_spec('vllm'), 'installed Core033 required')
+class InstalledCore(unittest.TestCase):
+    def test_actual_reviewed_methods_install_without_initializing_gpu(self):
+        import torch
+        from vllm.compilation.backends import CompilerManager
+
+        self.assertFalse(torch.cuda.is_initialized())
+        with patch.dict(os.environ, {CACHE._FLAG: '1'}), \
+                patch.object(CACHE, '_state', None), \
+                patch.object(CompilerManager, 'load', CompilerManager.load), \
+                patch.object(CompilerManager, 'compile', CompilerManager.compile):
+            self.assertTrue(CACHE.install_compat())
+            self.assertTrue(CACHE.check_health()['legacy_unfingerprinted_entries_rejected'])
+            self.assertFalse(CACHE.install_compat())
+        self.assertFalse(torch.cuda.is_initialized())
+
+
 if __name__ == '__main__':
     unittest.main()

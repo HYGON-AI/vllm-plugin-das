@@ -14,7 +14,7 @@ FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH'
 _FLAGS = ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
           'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', FLAG)
 _MOE_OPS = ('vllm::moe_forward', 'vllm::moe_forward_shared')
-_SPLIT_ABI = 'cb98d564b6ffdb524c46ef2da93cd9f5f5bb9ec727a08cf543bfd809f5243fa6'
+_SPLIT_ABI = 'ce47b90b5809a867b91223d14277c770f4c96779e8de9e15e695173386e6100a'
 _lock = RLock()
 _bindings = {}
 
@@ -40,7 +40,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
                 'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
             or any(getattr(p, name, False) for name in (
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance',
-                'use_ubatching', 'use_sequence_parallel_moe'))
+                'use_ubatching'))
             or p.eplb_config.num_redundant_experts != 0
             or getattr(model.hf_text_config, 'flash_deepep_native1536', False)
             or any(additional.get(name, False) for name in ('hy4_flash_tp_dp', 'hy4_flash_pp'))
@@ -57,7 +57,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or breakable or compilation.mode.name != 'VLLM_COMPILE'
             or compilation.cudagraph_mode.name != 'PIECEWISE' or compilation.cudagraph_mm_encoder
             or compilation.use_inductor_graph_partition or compilation.pass_config.fuse_attn_quant
-            or compilation.pass_config.enable_sp
+            or getattr(compilation.pass_config, 'enable_sp', False)
             or not priority.rms_norm or priority.rms_norm[0] != 'native'
             or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != 'native'):
         raise ValueError('Flash HT Graph requires an explicit target-only native Mooncake '

@@ -97,7 +97,6 @@ class HTPrefillGraph(unittest.TestCase):
             ('parallel_config', 'decode_context_parallel_size', 2),
             ('parallel_config', 'enable_expert_parallel', False),
             ('parallel_config', 'all2all_backend', 'deepep_low_latency'),
-            ('parallel_config', 'use_sequence_parallel_moe', True),
             ('parallel_config', 'enable_dbo', True),
             ('parallel_config', 'enable_eplb', True),
             ('model_config', 'enforce_eager', True),

@@ -18,8 +18,8 @@ _FIELD = 'hy4_ht_fx_graph_fingerprint_v1'
 _FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH'
 _OPS = frozenset(('vllm::moe_forward', 'vllm::moe_forward_shared'))
 _CORE_ABI = {
-    'load': '9bc1a97396a54644ca48ea26ad81900c4b623062132c0f3036e25b0ff368f981',
-    'compile': '79a10fa9be926c82c88c79e26086a4c27d71dc86fc3ad5bbada121d173a43d89',
+    'load': '84e568fda74eaf0831077c5dbdd5167215074b602f76eb77409600794686ade3',
+    'compile': 'cb7fadd90b59714e3cce1a64527349aae82da22366e4ce056c736c2fa83d3924',
 }
 _lock = RLock()
 _state = None
