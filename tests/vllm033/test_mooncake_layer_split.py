@@ -2,6 +2,9 @@
 import asyncio
 import copy
 import ctypes
+import gc
+import hashlib
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 import queue
 import threading
@@ -62,6 +65,13 @@ def bare_worker():
     worker._seeded_registration = None
     worker._early_seeded_releases = {}
     worker._deferred_pull_count = 0
+    worker._reserved_pull_count = 0
+    worker._write_slots = asyncio.Semaphore(10)
+    worker._grants = m.fence.Grants()
+    worker.engine_id = 'p'
+    worker.is_kv_consumer = False
+    worker._grant_recoveries = set()
+    worker._registration = m.fence.Registration()
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
     worker.finished_recving_reqs = set()
@@ -1055,6 +1065,18 @@ def cpu_sender():
     return worker
 
 
+def wire_commit(worker, meta):
+    raw = worker._encoder.encode(meta)
+    ticket = worker._grants.issue(hashlib.sha256(raw).digest(), worker._registration).ticket
+    return worker._encoder.encode(m.fence.Command('commit', worker.engine_id, ticket, raw))
+
+
+def wire_result(data):
+    frame = msgspec.msgpack.decode(data, type=m.fence.Reply)
+    assert frame.state == 'result'
+    return msgspec.msgpack.decode(frame.result, type=m.core.MooncakeXferResponse)
+
+
 @asynccontextmanager
 async def sender_queue(worker):
     worker.sender_worker_queue = messages = asyncio.Queue()
@@ -1062,11 +1084,11 @@ async def sender_queue(worker):
     responses = asyncio.Queue()
 
     async def reply(parts):
-        responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+        responses.put_nowait(wire_result(parts[1]))
 
     def enqueue(requests):
         meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
-        messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+        messages.put_nowait((b'peer', wire_commit(worker, meta)))
 
     sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
     try:
@@ -1083,20 +1105,40 @@ async def record_sender_pages(worker, **requests):
     await worker.record_send_reqs(metadata)
 
 
-@pytest.mark.parametrize('batches,ready_per_batch', [(1, 1), (128, 63)])
+@pytest.mark.parametrize('batches,ready_per_batch', [(1, 1), (256, 63)])
 def test_partial_results_return_deferred_slots(cpu_sender, monkeypatch, batches, ready_per_batch):
     async def run():
         worker = cpu_sender
         waiting = {}
+        completed = []
+        descriptors = []
+
+        class TrackedList(list):
+            pass
+
+        build = worker._build_transfer_params
+
+        async def track(ready, *args):
+            src, dst, sizes, errors, reason = await build(ready, *args)
+            arrays = [TrackedList(values) for values in (src, dst, sizes)]
+            descriptors.extend(weakref.ref(array) for array in arrays)
+            return *arrays, errors, reason
+
+        worker._build_transfer_params = track
         async with sender_queue(worker) as io:
             for i in range(batches):
-                ready = {f'a-{i}-{j}': [[1]] for j in range(ready_per_batch)}
+                ready = {f'a-{i}-{j}': TrackedList([[1]]) for j in range(ready_per_batch)}
                 tid = f'b-{i}'
                 await record_sender_pages(worker, **dict.fromkeys([*ready, tid], []))
                 await record_sender_pages(worker, **ready)
+                completed.extend(weakref.ref(worker.reqs_need_send[r]) for r in ready)
+                completed.extend(weakref.ref(table) for table in ready.values())
                 io.enqueue({req: (req, [[2]]) for req in [*ready, tid]})
                 assert set((await io.next()).ok_reqs) == set(ready)
                 waiting[tid] = [[1]]
+            del ready
+            gc.collect()
+            assert all(ref() is None for ref in completed + descriptors)
             assert worker._deferred_pull_count == batches
             assert set(worker.reqs_need_send) == set(waiting)
             io.enqueue({'C': ('c', [[2]])})
@@ -1238,6 +1280,12 @@ def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
                 resume.set()
             await asyncio.gather(target, return_exceptions=True)
             await joined
+            if copy_status and path != 'direct':
+                assert send.sending == 1 and not await worker.fetch_finished_sending_reqs()
+                with pytest.raises(RuntimeError, match='not drained'):
+                    worker._registration.close()
+                del worker._registration  # Simulate external transport teardown.
+                return
             assert send.sending == 0 and not worker.reqs_need_send
             assert await worker.fetch_finished_sending_reqs() == {'p-a'}
             assert not await worker.fetch_finished_sending_reqs() and not worker._deferred_pull_count
@@ -1254,11 +1302,11 @@ def test_saturated_sender_queue_processes_releases(cpu_sender, monkeypatch, wait
         replies = []
 
         async def reply(parts):
-            replies.append((parts[0], msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)))
+            replies.append((parts[0], wire_result(parts[1])))
 
         def enqueue(identity, requests):
             meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
-            queue_in.put_nowait((identity, worker._encoder.encode(meta)))
+            queue_in.put_nowait((identity, wire_commit(worker, meta)))
 
         async def scenario():
             allocation = m.core.MooncakeConnectorMetadata()
@@ -1308,11 +1356,11 @@ def test_sender_queue_bound_preserves_ready_sibling_and_recovers(cpu_sender, mon
         responses = asyncio.Queue()
 
         async def reply(parts):
-            responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+            responses.put_nowait(wire_result(parts[1]))
 
         def enqueue(requests):
             meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
-            messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+            messages.put_nowait((b'peer', wire_commit(worker, meta)))
 
         sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
         try:
@@ -1357,7 +1405,7 @@ def test_stopping_sender_reaps_deferred_waiters_and_preserves_allocation(cpu_sen
         await worker.record_send_reqs(allocation)
         meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {
             'a': ('registered', [[2]]), 'b': ('anonymous', [[2]])}, [], [], [])
-        messages.put_nowait((b'peer', worker._encoder.encode(meta)))
+        messages.put_nowait((b'peer', wire_commit(worker, meta)))
         initial = asyncio.all_tasks()
         sender = asyncio.create_task(worker._sender_worker(NS()))
         while not worker._deferred_pull_count:
@@ -1737,6 +1785,18 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
             identity, encoded = await sock.recv_multipart()
             if rank == 7:
                 await last_release.wait()
+            if fail_rank is None:
+                worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+                await worker._grant_message(identity, sock, encoded)  # OPEN
+                identity, encoded = await sock.recv_multipart()
+                command = msgspec.msgpack.decode(encoded, type=m.fence.Command)
+                owner_metadata[rank] = worker._xfer_meta_decoder.decode(command.data)
+                async def relay(parts):
+                    if rank == 0:
+                        owner_zero_replies.append(wire_result(parts[1]))
+                    await sock.send_multipart(parts)
+                await (await worker._grant_message(identity, NS(send_multipart=relay), encoded))
+                return
             meta = msgspec.msgpack.decode(encoded, type=m.core.MooncakeXferMetadata)
             owner_metadata[rank] = meta
             assert meta.req_blocks == {req_id: (pull.transfer_id, pull.local_block_ids)
@@ -1748,7 +1808,7 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
                 await sock.send_multipart(parts)
             await worker.send_kv_to_decode(identity, NS(send_multipart=send), meta)
 
-        receive = decoder.receive_kv_from_single_worker
+        receive = (decoder if fail_rank is None else super(m.OwnerWorker, decoder)).receive_kv_from_single_worker
         receivers = {}
 
         async def track_receive(addr, metas):

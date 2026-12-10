@@ -245,7 +245,7 @@ def run_stack(args, services):
     summary = {"status": "failed", "cases": []}
     ready = {
         "P": (f"http://{args.rdma_ip}:{args.p_port}/v1/models",
-              f"http://{args.rdma_ip}:{args.bootstrap_port}/hcu/pcp-owners/v3/query"),
+              f"http://{args.rdma_ip}:{args.bootstrap_port}/hcu/pcp-owners/v4/query"),
         "D": (f"http://{args.rdma_ip}:{args.d_port}/v1/models",),
         "Router": (f"http://127.0.0.1:{args.router_port}/openapi.json",),
     }
