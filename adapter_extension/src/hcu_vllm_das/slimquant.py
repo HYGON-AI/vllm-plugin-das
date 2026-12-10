@@ -80,6 +80,32 @@ class SlimQuantInt8Experts(CompressedTensorsW8A8Int8MoEMethod):
             parameter.weight_loader = load_scale
 
 
+class SlimQuantMarlinConfig(CompressedTensorsConfig):
+    """Recognize the legacy explicit CT name without replacing official math."""
+
+    @classmethod
+    def get_name(cls):
+        return "slimquant_marlin"
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        if (
+            hf_quant_cfg.get("quant_method") == "compressed-tensors"
+            and user_quant == cls.get_name()
+        ):
+            return cls.get_name()
+        return None
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            from .quantization.deepseek_v3_fp8 import get_quant_method
+
+            method = get_quant_method(self, layer, prefix)
+            if method is not None:
+                return method
+        return super().get_quant_method(layer, prefix)
+
+
 class SlimQuantConfig(CompressedTensorsConfig):
     """Distinct format; official CT quantization and MoE kernel selection remain owners."""
 

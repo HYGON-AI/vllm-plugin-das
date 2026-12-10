@@ -67,12 +67,51 @@ def _weights():
     )
 
 
+def test_deepseek_asm_execution_tiles_share_audited_packing(vendor):
+    problem = api.Problem(1, 256, 512, 7168, 7168, 8, torch.bfloat16,
+                          architecture='gfx938')
+    first = api.get_config(problem, use_shuffle=True)
+    second = api.get_config(replace(problem, tokens=128), use_shuffle=True)
+    assert first.vendor_config.config != second.vendor_config.config
+    assert first.layout_key == second.layout_key
+    second.vendor_config.config['PADDED_K'] = 8192
+    assert first.layout_key != api._layout_key(second.problem, second.vendor_config)
+    second.vendor_config.config.pop('PADDED_K')
+    second.vendor_config.config['UNKNOWN_PACKING'] = 1
+    assert first.layout_key != api._layout_key(second.problem, second.vendor_config)
+    other_model = replace(problem, k=6144, n2=6144)
+    assert api._layout_key(other_model, first.vendor_config) != api._layout_key(
+        other_model, second.vendor_config,
+    )
+
+
 def _inputs(problem):
     return (
         torch.zeros(problem.tokens, problem.k, dtype=problem.dtype),
         torch.ones(problem.tokens, problem.topk, dtype=torch.float32),
         torch.zeros(problem.tokens, problem.topk, dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize('deepseek', [False, True])
+def test_unknown_asm_packing_fields_remain_strict(deepseek, vendor):
+    problem = (api.Problem(1, 256, 512, 7168, 7168, 8, torch.bfloat16,
+                           architecture='gfx938') if deepseek else _problem())
+    config = api.get_config(problem, use_shuffle=True).vendor_config
+    config.config['UNKNOWN_PACKING'] = 1
+    first = api._layout_key(problem, config)
+    config.config['UNKNOWN_PACKING'] = 2
+    assert first != api._layout_key(problem, config)
+
+
+def test_other_models_keep_existing_known_asm_execution_tile_contract(vendor):
+    problem = _problem()
+    config = api.get_config(problem, use_shuffle=True).vendor_config
+    first = api._layout_key(problem, config)
+    config.config['BLOCK_SIZE_M'] = 64
+    assert first == api._layout_key(problem, config)
+    config.config['PADDED_K'] = 128
+    assert first != api._layout_key(problem, config)
 
 
 @pytest.mark.parametrize("shuffle", [False, True])

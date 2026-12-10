@@ -15,6 +15,7 @@ from .extension import _require_vllm_033_release_line
 CAPABILITY = "hcu-slimquant-w4a8"
 METHOD = "slimquant_w4a8"
 W8_METHOD = "slimquant_w8a8"
+MARLIN_METHOD = "slimquant_marlin"
 _SPECIALIZED_EXTENSIONS = frozenset({"minimax31_slimquant", "kimi31_slimquant_exp"})
 _SPECIALIZED_CAPABILITIES = frozenset({
     "minimax31-slimquant", "kimi31-slimquant-preload-experimental",
@@ -70,9 +71,11 @@ def activate(context):
         configs = {
             METHOD: implementation.SlimQuantConfig,
             W8_METHOD: implementation.SlimQuantW8A8Config,
+            MARLIN_METHOD: implementation.SlimQuantMarlinConfig,
         }
+        policy = import_module("hcu_vllm_das.quantization.deepseek_v3_fp8_policy")
+        policy.prepare()
         registry = import_module("vllm.model_executor.layers.quantization")
-        # Check both names before publishing either one.
         for method, config in configs.items():
             try:
                 existing = registry.get_quantization_config(method)
@@ -85,6 +88,7 @@ def activate(context):
         try:
             for method, config in configs.items():
                 registry.register_quantization_config(method)(config)
+            policy.publish()
             _published = configs
             check_health()
         except BaseException as error:
@@ -109,6 +113,7 @@ def check_health():
             raise ExtensionCommitError(
                 "SlimQuant registry owner changed; restart the process"
             )
+    import_module("hcu_vllm_das.quantization.deepseek_v3_fp8_policy").check_health()
 
 
 def extension_spec():
@@ -116,7 +121,9 @@ def extension_spec():
         name="das-hcu-slimquant",
         api_version=1,
         priority=70,
-        capabilities=frozenset({CAPABILITY, "hcu-slimquant-w8a8"}),
+        capabilities=frozenset({
+            CAPABILITY, "hcu-slimquant-w8a8", "hcu-slimquant-marlin",
+        }),
         activate=activate,
         check_health=check_health,
     )

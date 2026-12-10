@@ -343,6 +343,45 @@ bound separately; preserve the original evaluation and normalization protocol.
 For explicit FP8 KV names, writer bytes, mixed query/cache dtypes and native
 Flash prefill/decode boundaries, read [Flash KV formats](references/flash-kv-formats.md).
 
+### DeepSeek-V3-0324 channel-FP8 on gfx938 TP8
+
+For the original `--quantization slimquant_marlin` contract, use the public
+SlimQuant extension's CT compatibility class. It recognizes only an explicit
+legacy request on a compressed-tensors checkpoint; automatic CT and other
+quantization names retain their existing owners. Core still owns config parsing,
+Linear/expert loading, routing, models and scheduling. A scoped gfx938 TP8
+H7168/I256/E256/top8 channel-FP8 expert leaf uses the public AITER API; other
+configurations keep official CT dispatch. Never bypass the global ROCm/CDNA gate.
+Check genuine gfx938 admission before claiming quantization dispatch, not only
+after loading weights; negative-device contracts must preserve official CT.
+
+The audited ASM B8 stage1/stage2 packing is independent of SOL_ID/M tuning at
+this exact geometry. Keep PADDED_K in its layout identity and retain strict
+handling of unknown keys/other geometries. Preserve the existing known-ASM
+SOL_ID/M-tile behavior for other models rather than narrowing shared admission.
+Native numerical and changing-input
+Graph probes must reuse one prepared weight owner across the tested token sizes.
+The source/provider policy participates in Core compile factors. Use the existing
+`HCU_DISABLE_OPS=vllm_aiter_fp8_moe` switch; disabling leaves Core authoritative
+and does not silently choose another backend.
+
+Treat the kill policy as startup-only: freeze it in the compile factor, latch
+drift and require restart rather than continuing with packed/captured weights.
+Exercise real Core retained checkpoint storage on reload, not only fresh tensors.
+
+Keep TP8, FLASHMLA, AITER, E4M3 KV, prefix caching, Graph and MTP3 unchanged.
+Check both target and draft quantization. On nmz10/gfx938 the frozen source
+combination passed124 CPU contracts (10 existing hardware skips),12 native
+numerical/Graph cases, the original service and full HumanEval154/164 (93.90%).
+The installed0.28 baseline was152/164 (92.68%) with identical input messages and
+token counts; this is one pass@1 run per runtime, not statistical equivalence.
+Two64-client prefix waves passed128/128 checks. Qualification uses source
+Core/Adapter/Plugin with recorded installed native libraries; the Plugin wheel
+payload and CPU contracts were separately checked. Do not extrapolate this to a
+rebuilt native stack, a fully installed three-wheel model run, other hardware,
+parallel modes or the163840-token context boundary. See
+[migration scope](../../docs/validation/deepseek-v3-0324-channel-fp8-candidate.md).
+
 ### v0.33 DeepSeek-V3 W4A8 with dense FlashMLA
 
 On gfx936 use `--attention-backend FLASHMLA`, `--moe-backend aiter`, and
