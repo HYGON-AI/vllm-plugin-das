@@ -67,7 +67,7 @@ BSHD/BHSD caches. Four LSE comparisons are included within the query-length-two
 cases. Two CUDA graph tests change query values before replay and compare the
 new output to the reference. Tolerances are `atol=0.006`, `rtol=0.02`.
 
-## Full-model reference run
+## Full-model plugin validation
 
 ```bash
 vllm bench throughput \
@@ -81,19 +81,44 @@ vllm bench throughput \
   --num-prompts 100
 ```
 
-On December 10, 2026, the initial direct-source compatibility prototype
-completes 100/100 prompts with exit code 0. Its final reported results are
-12.73 requests/s, 14,668.35 total tokens/s, and 1,629.82 output tokens/s,
-with 102,400 prompt tokens and 12,800 output tokens. The log confirms TRITON
-Int8 MoE, 14.35 GiB of model weights per worker, and completed PIECEWISE/FULL
-graph capture. These are not BF16 expert-weight fallback results.
+On December 10, 2026, commit `56152c73df4588e6640d515e070aa37e1925f9eb`
+completes this command on nmz9 in container `gf_test_vllm_028_1127`:
 
-The plugin implementation is separately validated by the CPU and live HCU
-tests above. The full eight-device benchmark has not been rerun with this
-checkout because other jobs currently occupy the available hosts. The reference
-numbers are not a benchmark measurement of this commit. The prototype also
-reports first-use Triton JIT, a missing tuned MoE configuration, and shutdown
-resource-cleanup warnings, so its throughput is not a tuned steady-state result.
+- 100/100 prompts completed; process exit code 0.
+- 12.11 requests/s, 13,945.03 total tokens/s, 1,549.45 output tokens/s.
+- 102,400 prompt tokens and 12,800 output tokens.
+- TRITON Int8 MoE, 14.35 GiB of model weights per worker, and completed
+  PIECEWISE/FULL graph capture; no BF16 expert-weight fallback or eager-only
+  workaround.
+
+The four installed vLLM, plugin, and FlashAttention files modified during the
+earlier prototype were restored to their original contents before this run.
+The committed checkout was selected using `PYTHONPATH`, with separate fresh
+`VLLM_CACHE_ROOT` and `TORCHINDUCTOR_CACHE_DIR` directories. Source-checkout
+execution also requires the native `vllm_hcu.hcu_ops` extension: this run reused
+the container's installed Python 3.12 extension in the ignored checkout build
+location and recorded matching SHA256 hashes. This validates the Python plugin
+changes, not a fresh native-extension build. A normal plugin installation builds
+that extension; setting `PYTHONPATH` alone on a clean clone is insufficient.
+
+Artifacts are in
+`/public/home/gaofang/gpt_oss_throughput_logs/20261210_140446_plugin_56152c7_native/`:
+`benchmark.log`, `exit_code`, and `runtime_manifest.txt` record the result,
+source commit, cache paths, and native-extension provenance. After the benchmark,
+all 22 HCU attention tests pass again in 25.05 seconds with the restored vendor
+sources and the same checkout. Their output is in `attention_tests.log`, with
+exit code 0 in `attention_tests_exit_code`.
+
+The run reports first-use Triton JIT, a missing tuned MoE configuration, and
+shutdown force-kill/shared-memory cleanup warnings. These do not prevent exit
+code 0; a subsequent process and device check confirms no remaining benchmark
+workers and all eight devices idle with zero reported memory use. Throughput
+is not a tuned steady-state result.
+
+For historical comparison only, the earlier direct-source prototype completed
+100/100 prompts with exit code 0, reporting 12.73 requests/s, 14,668.35 total
+tokens/s, and 1,629.82 output tokens/s. Those numbers are not measurements of
+the committed plugin and do not establish a controlled performance comparison.
 
 Neither the random-input throughput run nor the small attention references
 constitute full-model accuracy validation. An HTTP `vllm serve` smoke test has
