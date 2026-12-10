@@ -10,6 +10,11 @@ def requested(model):
 
 
 def validate_config(config):
+    from .pcp_ep_ht_runtime import requested as pcp_requested, validate_config as validate_pcp
+
+    if pcp_requested(config):
+        validate_pcp(config, require_splitting=True)
+        return
     from .pd_runtime import parallel_pd_enabled
     from .deepep1536_runtime import requested as ll_requested
     from .quantization import _validate_aiter_w4a8_weight_residency
@@ -51,8 +56,9 @@ def validate_moe(config, moe):
 
     validate_config(config)
     p, actual = config.parallel_config, moe.moe_parallel_config
-    ranks = p.tensor_parallel_size * p.data_parallel_size
-    if ((actual.tp_size, actual.dp_size, actual.ep_size, actual.pcp_size) != (1, p.data_parallel_size, ranks, 1)
+    ranks = p.tensor_parallel_size * p.data_parallel_size * p.prefill_context_parallel_size
+    if ((actual.tp_size, actual.dp_size, actual.ep_size, actual.pcp_size)
+            != (1, p.data_parallel_size, ranks, p.prefill_context_parallel_size)
             or not actual.use_ep or actual.enable_eplb or actual.is_sequence_parallel
             or actual.all2all_backend != 'deepep_high_throughput'
             or not 0 <= actual.ep_rank < ranks
@@ -65,6 +71,9 @@ def validate_moe(config, moe):
             or moe.apply_router_weight_on_input
             or moe.max_num_tokens != config.scheduler_config.max_num_batched_tokens):
         raise ValueError('Flash HT experts must preserve the full latent1536 CT geometry and EP membership')
+    if p.prefill_context_parallel_size > 1 and (
+            actual.tp_rank != 0 or actual.dp_rank != 0 or actual.pcp_rank != actual.ep_rank):
+        raise ValueError('Flash PCP HT expert ranks must match the eight PCP token owners')
 
 
 def make_quant_config(source, config):

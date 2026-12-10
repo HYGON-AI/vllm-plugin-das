@@ -30,6 +30,12 @@ def requested(config):
 def enabled(config):
     if not requested(config):
         return False
+    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") == "1":
+        from .pcp_ep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+
+        if ht_requested(config):
+            validate_ht(config)
+            return True
     p, model = config.parallel_config, config.model_config
     hf = model.hf_text_config
     dimensions = (p.tensor_parallel_size, p.prefill_context_parallel_size)

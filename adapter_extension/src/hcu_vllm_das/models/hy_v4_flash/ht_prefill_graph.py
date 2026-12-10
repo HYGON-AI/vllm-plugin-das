@@ -25,19 +25,28 @@ def requested(config):
 
 
 def validate_config(config, *, require_splitting=False, breakable=False):
+    from .pcp_ep_ht_runtime import requested as pcp_requested, validate_topology
+
     model, p, compilation = config.model_config, config.parallel_config, config.compilation_config
     transfer, priority = config.kv_transfer_config, config.kernel_config.ir_op_priority
     additional = getattr(config, 'additional_config', None) or {}
+    pcp = pcp_requested(config)
+    if pcp:
+        validate_topology(config)
+    connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
+    topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
     dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)
     if (not requested(config) or any(os.environ.get(name) != '1' for name in _FLAGS)
             or transfer is None or transfer.kv_connector != 'MooncakeConnector'
-            or transfer.kv_connector_module_path is not None or transfer.kv_role != 'kv_producer'
+            or transfer.kv_connector_module_path != connector_module or transfer.kv_role != 'kv_producer'
             or any(type(value) is not int for value in dimensions)
-            or dimensions not in ((2, 2, 2), (2, 4, 4))
+            or dimensions not in topologies
             or type(p.data_parallel_rank) is not int or not 0 <= p.data_parallel_rank < p.data_parallel_size
             or p.enable_expert_parallel is not True or p.all2all_backend != 'deepep_high_throughput'
-            or any(type(getattr(p, name)) is not int or getattr(p, name) != 1 for name in (
-                'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
+            or any(type(getattr(p, name)) is not int or getattr(p, name) != value
+                   for name, value in (('pipeline_parallel_size', 1),
+                                       ('prefill_context_parallel_size', 8 if pcp else 1),
+                                       ('decode_context_parallel_size', 1)))
             or any(getattr(p, name, False) for name in (
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance',
                 'use_ubatching'))
@@ -61,8 +70,9 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or not priority.rms_norm or priority.rms_norm[0] != 'native'
             or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != 'native'):
         raise ValueError('Flash HT Graph requires an explicit target-only native Mooncake '
-                         'TP2DP2EP4/TP2DP4EP8 producer with PIECEWISE, APC, native norms '
-                         'and bounded W4A8, without DFly/HiSparse/PP/CP/SP/DBO')
+                         'TP2DP2EP4/TP2DP4EP8 or separately opted-in PCP8EP8 producer '
+                         'with PIECEWISE, APC, native norms and bounded W4A8, '
+                         'without DFly/HiSparse/PP/SP/DBO')
     splitting = compilation.splitting_ops
     if splitting is not None and (not isinstance(splitting, list) or not splitting):
         raise ValueError('Flash HT Graph requires native nonempty attention splitting')

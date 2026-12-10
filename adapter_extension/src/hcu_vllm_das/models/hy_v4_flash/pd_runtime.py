@@ -20,6 +20,12 @@ def parallel_pd_enabled(config):
             or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1"
             or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD") != "1"):
         return False
+    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") == "1":
+        from .pcp_ep_ht_runtime import requested as pcp_ht_requested, validate_config as validate_pcp_ht
+
+        if pcp_ht_requested(config):
+            validate_pcp_ht(config, require_splitting=True)
+            return True
     if (transfer.kv_connector != "MooncakeConnector"
             or transfer.kv_connector_module_path is not None
             or transfer.kv_role not in ("kv_producer", "kv_consumer")):

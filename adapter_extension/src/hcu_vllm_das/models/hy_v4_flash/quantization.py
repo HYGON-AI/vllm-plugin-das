@@ -276,8 +276,9 @@ def validate_w4a8_execution(vllm_config):
     """
     validate_flash_quant_parallelism(vllm_config)
     from .pcp_runtime import enabled as pcp_enabled
+    from .deepep_ht_runtime import requested as ht_requested
 
-    if pcp_enabled(vllm_config):
+    if pcp_enabled(vllm_config) and not ht_requested(vllm_config.model_config):
         return True
     if vllm_config.model_config.enforce_eager:
         return False
