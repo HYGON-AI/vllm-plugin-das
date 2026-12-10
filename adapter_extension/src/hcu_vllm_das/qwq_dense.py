@@ -50,7 +50,8 @@ class QwQSiluAndMul(SiluAndMul):
 def is_target(config):
     m = config.model_config
     c = m.hf_config
-    return ("qwq" in str(m.model).lower()
+    name = str(m.model).rstrip("/").rsplit("/", 1)[-1].lower()
+    return (name == "qwq-32b"
             and c.architectures == ["Qwen2ForCausalLM"]
             and c.hidden_size == 5120 and c.intermediate_size == 27648
             and c.num_hidden_layers == 64 and c.num_attention_heads == 40

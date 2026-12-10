@@ -16,3 +16,8 @@ the actual Core class. Keep the shared source files identical across model PRs.
 
 Run tests/vllm033/test_qwen2_composition.py on each branch and the combined tree
 with both publication orders. CPU contracts do not repeat model qualification.
+
+Admission also requires the exact QwQ-32B checkpoint basename plus audited
+geometry. A parent directory containing qwq must not admit another Qwen2
+checkpoint or reject its LoRA setup. test_qwq_admission_cpu.py covers the real
+constructor with only Core allocation isolated, alongside the source negatives.

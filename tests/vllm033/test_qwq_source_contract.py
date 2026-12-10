@@ -21,6 +21,9 @@ def test_qwq_model_scope():
         return ns["is_target"](config)
     assert accepted()
     assert not accepted(model="/models/Qwen2-32B")
+    assert not accepted(model="/mnt/qwq-experiments/DeepSeek-R1-Distill-Qwen-32B")
+    assert not accepted(model="/mnt/qwq-experiments/Qwen2-32B")
+    assert accepted(model="Qwen/QwQ-32B/")
     for field in ("hidden_size","intermediate_size","num_hidden_layers",
                   "num_attention_heads","num_key_value_heads"):
         assert not accepted(**{field:1})
