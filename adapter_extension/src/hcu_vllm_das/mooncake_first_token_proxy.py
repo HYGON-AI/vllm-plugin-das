@@ -25,7 +25,22 @@ BEFORE_DELIVERY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTi
 RETRYABLE_RELEASE_ERRORS = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError)
 RETRYABLE_RELEASE_STATUS = {408, 429, 500, 502, 503, 504}
 RELEASE_ATTEMPTS = 3
+DEFAULT_KV_CLEANUP_TIMEOUT = 60
 SSE_LINE_BREAK = re.compile(br"[\r\n]")
+
+
+class PrefillRequestNotDelivered(Exception):
+    pass
+
+
+class InvalidDecodeContext(ValueError):
+    def __init__(self, message, parameter="prompt"):
+        super().__init__(message)
+        self.parameter = parameter
+
+
+class DecodeContextUnavailable(Exception):
+    pass
 
 
 class RequestDelivery:
@@ -149,9 +164,13 @@ def _consumer_params(prefill, dp_rank, transfer_id, handoff):
     }
 
 
-async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id):
+async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id, decode_max_model_len):
     body = dict(data)
     body.update(stream=False, return_token_ids=True)
+    if decode_max_model_len is not None:
+        # The Router validated the requested output budget against D.
+        # P only needs enough context for the prompt and one output token.
+        body["max_tokens"] = 1
     body.pop("stream_options", None)
     body["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -159,9 +178,16 @@ async def _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id):
         "transfer_id": transfer_id,
         FIRST_TOKEN_KEY: {"version": FIRST_TOKEN_VERSION},
     }
-    response = await prefill["client"].post(
-        endpoint, json=body, headers=upstream_headers(request_id, dp_rank)
-    )
+    delivery = RequestDelivery()
+    try:
+        response = await prefill["client"].post(
+            endpoint, json=body, headers=upstream_headers(request_id, dp_rank),
+            extensions={"trace": delivery.trace},
+        )
+    except httpx.TransportError as error:
+        if delivery.failed_before_delivery(error):
+            raise PrefillRequestNotDelivered(str(error)) from error
+        raise
     try:
         response.raise_for_status()
         return response.json()
@@ -219,12 +245,12 @@ async def _release(prefill, dp_rank, decode, request_id, transfer_id):
 
 def schedule_kv_release(
     prefill_task, prefill, dp_rank, decode, request_id, cleanup_tasks,
-    *, transfer_id=None, require_prefill_success=False,
+    *, transfer_id=None, require_prefill_success=False, cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT,
 ):
     if transfer_id is None:
         transfer_id = f"xfer-{request_id}"  # Legacy Router callers.
 
-    async def cleanup():
+    async def wait_and_release():
         try:
             result = await prefill_task
             if result is not None:
@@ -241,6 +267,13 @@ def schedule_kv_release(
             await _release(prefill, dp_rank, decode, request_id, transfer_id)
         except Exception:
             logger.exception("Cannot release Mooncake prefill %s", request_id)
+
+    async def cleanup():
+        try:
+            async with asyncio.timeout(cleanup_timeout):
+                await wait_and_release()
+        except TimeoutError:
+            logger.warning("Mooncake KV cleanup timed out for transfer %s", transfer_id)
 
     task = asyncio.create_task(cleanup())
     cleanup_tasks.add(task)
@@ -280,17 +313,32 @@ async def _sse_payloads(response):
         line.extend(chunk[start:])
 
 
-def _end_completion(response_identity, usage):
+def _end_completion(response_identity, usage, prefill_result):
     if usage is not None:
-        yield _sse(dict(response_identity, object="text_completion", choices=[], usage=usage))
+        final = dict(response_identity, object="text_completion", choices=[], usage=usage)
+        for key in ("system_fingerprint", "metrics"):
+            if prefill_result.get(key) is not None:
+                final[key] = prefill_result[key]
+        yield _sse(final)
     yield "data: [DONE]\n\n"
 
 
-async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id, *, cleanup_tasks=None):
+async def stream_first_token(
+    prefill, dp_rank, decode, endpoint, data, request_id, *, cleanup_tasks=None,
+    cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT, get_decode_context=None,
+):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
+    decode_max_model_len = None
+    if get_decode_context is not None:
+        decode_max_model_len = await get_decode_context(decode, data.get("model"))
+        if data["max_tokens"] > decode_max_model_len:
+            raise InvalidDecodeContext(
+                f"max_tokens={data['max_tokens']} cannot exceed Decode max_model_len={decode_max_model_len}.",
+                "max_tokens",
+            )
     transfer_id = SEEDED_TRANSFER_PREFIX + request_id
     prefill_task = asyncio.create_task(
-        _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id)
+        _prefill(prefill, dp_rank, endpoint, data, request_id, transfer_id, decode_max_model_len)
     )
     decoder_acknowledged = False
     rejection_cleanup_submitted = False
@@ -309,6 +357,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         params = result.get("kv_transfer_params") or {}
         if not isinstance(prompt, list) or not prompt:
             raise ValueError("Prefiller did not return prompt token IDs")
+        if decode_max_model_len is not None and len(prompt) >= decode_max_model_len:
+            raise InvalidDecodeContext(
+                f"Prompt has {len(prompt)} tokens and leaves no output space in Decode max_model_len={decode_max_model_len}."
+            )
         token_id = seed_token(params, len(prompt))
         if token_id is None or first.get("token_ids") != [token_id]:
             raise ValueError(
@@ -343,13 +395,15 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         # UTF-8 character. Identify the generated token without requiring clients
         # to request (and receive) the entire prompt's token IDs.
         chunk[FIRST_TOKEN_KEY] = identity(handoff)
+        if finished and usage is None and result.get("system_fingerprint") is not None:
+            chunk["system_fingerprint"] = result["system_fingerprint"]
         if continuous_usage is not None:
             chunk["usage"] = continuous_usage
         first_frame = _sse(chunk)
         first_frame_ready = True
         yield first_frame
         if finished:
-            for frame in _end_completion(response_identity, usage):
+            for frame in _end_completion(response_identity, usage, result):
                 yield frame
             return
 
@@ -364,6 +418,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         body["kv_transfer_params"] = _consumer_params(
             prefill, dp_rank, transfer_id, handoff
         )
+        prompt_details = (result.get("usage") or {}).get("prompt_tokens_details") or {}
+        cached_tokens = prompt_details.get("cached_tokens")
+        if type(cached_tokens) is int and 0 <= cached_tokens <= len(prompt):
+            body["kv_transfer_params"]["remote_prefill_cached_tokens"] = cached_tokens
         # Only the actual streaming decode gets this sampling argument. vLLM's
         # separate native rejection notification copies just kv_transfer_params.
         body["vllm_xargs"] = {ROUTER_RELEASE_BEFORE_ALLOC: transfer_id}
@@ -398,8 +456,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                                                choices=[final_choice])
                             if continuous_usage is not None:
                                 final_chunk["usage"] = continuous_usage
+                            if usage is None and result.get("system_fingerprint") is not None:
+                                final_chunk["system_fingerprint"] = result["system_fingerprint"]
                             yield _sse(final_chunk)
-                            for frame in _end_completion(response_identity, usage):
+                            for frame in _end_completion(response_identity, usage, result):
                                 yield frame
                             return
                         continue
@@ -419,7 +479,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             raise RuntimeError("Decoder stream ended without [DONE]")
     except Exception as exc:
         if not first_frame_ready:
-            prefill_rejected = isinstance(exc, httpx.HTTPStatusError)
+            prefill_rejected = isinstance(exc, PrefillRequestNotDelivered) or (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code in (400, 401, 403, 404, 405, 413, 415, 422)
+            )
             raise
         logger.exception("Mooncake first-token request %s failed", request_id)
         yield _sse({"error": {"message": "Mooncake first-token request failed",
@@ -432,5 +495,5 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             schedule_kv_release(
                 prefill_task, prefill, dp_rank, decode, request_id,
                 _cleanup_tasks if cleanup_tasks is None else cleanup_tasks,
-                transfer_id=transfer_id,
+                transfer_id=transfer_id, cleanup_timeout=cleanup_timeout,
             )

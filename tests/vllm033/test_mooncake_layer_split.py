@@ -1027,6 +1027,26 @@ def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
+def test_mixed_prefill_cancellation_batch_publishes_and_cleans_every_registered_request():
+    async def run():
+        worker = bare_worker()
+        worker.reqs_need_send = {}
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['cancel-after'] = 'xfer-seeded-cancel-after', []
+        allocation.reqs_to_send['publish'] = 'xfer-seeded-publish', []
+        await worker.record_send_reqs(allocation)
+        batch = m.core.MooncakeConnectorMetadata()
+        batch.reqs_not_processed = dict.fromkeys(('xfer-seeded-cancel-before', 'xfer-seeded-cancel-after'))
+        batch.reqs_to_send['publish'] = 'xfer-seeded-publish', [[7]]
+        await worker.record_send_reqs(batch)
+        assert set(worker.reqs_need_send) == {'xfer-seeded-publish'}
+        expected = worker.reqs_need_send['xfer-seeded-publish']
+        assert expected.ready.is_set() and expected.local_block_ids == [[7]]
+        assert len(batch.reqs_not_processed) == 2
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('fail_rank,with_releases,release_before_publication,raise_on_transfer', [
     (None, False, False, False), (2, False, False, False), (None, True, False, False),
     (0, True, False, False), (None, True, True, False), (0, True, False, True),

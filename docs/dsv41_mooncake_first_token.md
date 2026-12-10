@@ -24,6 +24,19 @@ The feature covers single-prompt, single-choice streaming `/v1/completions`
 with explicit `max_tokens`. Other request forms use the base path. This
 includes chat, nonstreaming requests, explicit seeds with stochastic sampling,
 logprobs, weight-version tracking, string stops and structured outputs.
+The Router rejects multi-prompt, multi-choice and beam-search requests with
+HTTP 400. Each PD exchange currently owns one KV transfer.
+
+When `OPENAI_API_KEY` is set on the Router, clients must send
+`Authorization: Bearer <key>` for both completion endpoints. The Router
+uses the same configured key for upstream API calls, including Decode's
+`/v1/models` and the smoke model readiness probe.
+
+The Router checks the requested output budget against Decode's advertised
+context length and sends a one-token request to Prefill. Prefill validates
+its own prompt capacity and Decode receives the original output budget.
+Prefill bootstrap polling updates routing after a restart. Each in-flight
+exchange keeps the producer identity selected when it started.
 
 P computes the original N prompt tokens and samples one output token. The
 Router sends that token immediately as SSE. D pulls the N-token context and
@@ -51,6 +64,9 @@ acknowledgement. The release uses a pre-aborted engine request, which a paused
 D can accept. A native HTTP rejection uses its own cleanup notification and
 the response header described above. If the Router process exits before it
 submits its release, the producer connector's normal block timeout applies.
+The Router gives abandoned Prefill requests and background cleanup up to
+`--kv-cleanup-timeout` seconds (60 by default). If that deadline expires,
+the producer connector remains responsible for its ordinary KV timeout.
 
 Deploy the matching P plugin as well. For the seeded path each P owner
 registers the transfer before its forward. A full prefix hit on D and a

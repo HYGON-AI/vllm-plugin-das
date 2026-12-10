@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+import hmac
 import ipaddress
 import itertools
 import json
@@ -25,6 +26,10 @@ from starlette.requests import ClientDisconnect
 
 from hcu_vllm_das.mooncake_first_token import KV_CLEANUP_HEADER
 from hcu_vllm_das.mooncake_first_token_proxy import (
+    DEFAULT_KV_CLEANUP_TIMEOUT,
+    DecodeContextUnavailable,
+    InvalidDecodeContext,
+    PrefillRequestNotDelivered,
     RequestDelivery,
     eligible,
     schedule_kv_release,
@@ -37,7 +42,10 @@ logger = logging.getLogger(__name__)
 TTFT_PROBE = os.environ.get("PD_TTFT_PROBE") == "1"
 KV_RELEASE_SHUTDOWN_TIMEOUT = 10
 BOOTSTRAP_REQUEST_TIMEOUT = 10
+PREFILL_REFRESH_INTERVAL = 2
+DECODE_METADATA_TTL = 30
 MIN_TOKENS_ADAPTER = TypeAdapter(int)
+BOOL_ADAPTER = TypeAdapter(bool)
 
 
 class StreamOptions(BaseModel):
@@ -67,6 +75,35 @@ def stream_options_error(data):
     return None
 
 
+def pd_fanout_field(endpoint, data):
+    for field in ("n", "best_of"):
+        if (value := data.get(field)) is not None:
+            try:
+                if MIN_TOKENS_ADAPTER.validate_python(value) > 1:
+                    return field
+            except ValidationError:
+                continue
+    if (beam_search := data.get("use_beam_search")) is not None:
+        try:
+            if BOOL_ADAPTER.validate_python(beam_search):
+                return "use_beam_search"
+        except ValidationError:
+            pass
+    if endpoint == "/v1/completions":
+        prompt = data.get("prompt")
+        if isinstance(prompt, list) and len(prompt) > 1 and not all(type(token) is int for token in prompt):
+            return "prompt"
+        embeds = data.get("prompt_embeds")
+        if (isinstance(embeds, list) and len(embeds) > 1) or (embeds and prompt):
+            return "prompt_embeds"
+    return None
+
+
+def parameter_error(message, param):
+    return JSONResponse({"error": {"message": message, "type": "BadRequestError",
+                                   "param": param, "code": 400}}, status_code=400)
+
+
 def trace_ttft(event, **values):
     print("PD_TTFT " + json.dumps({"event": event, **values}), flush=True)
 
@@ -86,8 +123,20 @@ def make_http_path(host: str, port: int) -> str:
 def prefiller_cycle(prefill_clients: list[Any]):
     while True:
         for prefill_client in prefill_clients:
-            for i in range(prefill_client["dp_size"]):
-                yield prefill_client, i
+            for rank in tuple(prefill_client["dp_engine_id"]):
+                if rank in prefill_client["dp_engine_id"]:
+                    yield prefill_client, rank
+
+
+async def read_prefill_engines(prefill_client):
+    response = await prefill_client["client"].get(
+        prefill_client["bootstrap_addr"] + "/query", timeout=BOOTSTRAP_REQUEST_TIMEOUT
+    )
+    response.raise_for_status()
+    data = PREFILL_ENGINE_ENTRIES.validate_python(response.json())
+    if not data or data.keys() != set(range(len(data))):
+        raise ValueError("Incomplete Prefill bootstrap topology")
+    return {rank: entry.engine_id for rank, entry in data.items()}
 
 
 async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
@@ -97,24 +146,59 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
                 # Wait for prefill service to be ready
                 response = await prefill_client["client"].get("/health", timeout=BOOTSTRAP_REQUEST_TIMEOUT)
                 response.raise_for_status()
-                response = await prefill_client["client"].get(
-                    prefill_client["bootstrap_addr"] + "/query", timeout=BOOTSTRAP_REQUEST_TIMEOUT
-                )
-                response.raise_for_status()
-                data = PREFILL_ENGINE_ENTRIES.validate_python(response.json())
-                if data and data.keys() == set(range(len(data))):
-                    break
+                engines = await read_prefill_engines(prefill_client)
+                break
             except (httpx.HTTPError, ValueError):
                 pass
             await asyncio.sleep(1)
 
-        prefill_client["dp_engine_id"] = {rank: entry.engine_id for rank, entry in data.items()}
-        dp_size = len(data)
-        prefill_client["dp_size"] = dp_size
-        print(f"Inited prefiller {prefill_client['url']} with dp_size={dp_size}")
+        prefill_client["dp_engine_id"] = engines
+        prefill_client["dp_size"] = len(engines)
+        print(f"Inited prefiller {prefill_client['url']} with dp_size={len(engines)}")
 
     ready.set()
     print("All prefiller instances are ready.")
+
+
+async def refresh_prefill_engines(prefill_client, ready):
+    await ready.wait()
+    while True:
+        await asyncio.sleep(PREFILL_REFRESH_INTERVAL)
+        try:
+            prefill_client["dp_engine_id"] = await read_prefill_engines(prefill_client)
+        except (httpx.HTTPError, ValueError):
+            logger.debug("Prefill bootstrap refresh failed for %s", prefill_client["url"], exc_info=True)
+
+
+async def read_decode_contexts(decode):
+    try:
+        client = decode["client"]
+        response = await client.get("/v1/models", headers=upstream_headers("model-discovery"),
+                                    timeout=BOOTSTRAP_REQUEST_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("Invalid Decode model discovery response")
+        cached = {row["id"]: length for row in rows if isinstance(row, dict)
+                  and isinstance(row.get("id"), str) and type(length := row.get("max_model_len")) is int
+                  and length > 0}
+        if not cached:
+            raise ValueError("Decode model context length is unavailable")
+        return cached
+    except (httpx.HTTPError, ValueError) as exc:
+        raise DecodeContextUnavailable("Could not discover the decode context length") from exc
+
+
+async def decode_context_limit(decode, model):
+    cached, expires_at = decode.get("model_contexts", ({}, 0))
+    if time.monotonic() >= expires_at:
+        async with decode.setdefault("model_context_lock", asyncio.Lock()):
+            cached, expires_at = decode.get("model_contexts", ({}, 0))
+            if time.monotonic() >= expires_at:
+                cached = await read_decode_contexts(decode)
+                decode["model_contexts"] = (cached, time.monotonic() + DECODE_METADATA_TTL)
+    return cached[model] if isinstance(model, str) and model in cached else next(iter(cached.values()))
 
 
 def start_prefill_task(tasks, coroutine, *, name):
@@ -139,6 +223,7 @@ async def lifespan(app: FastAPI):
     app.state.ready = asyncio.Event()
     app.state.prefill_tasks = set()
     app.state.kv_release_tasks = set()
+    app.state.kv_cleanup_timeout = getattr(global_args, "kv_cleanup_timeout", DEFAULT_KV_CLEANUP_TIMEOUT)
 
     # Create prefill clients
     for url, bootstrap_port in global_args.prefill:
@@ -191,9 +276,14 @@ async def lifespan(app: FastAPI):
         get_prefiller_info(app.state.prefill_clients, app.state.ready),
         name="Mooncake prefill discovery",
     )
+    refresh_tasks = [asyncio.create_task(refresh_prefill_engines(client, app.state.ready))
+                     for client in app.state.prefill_clients]
     try:
         yield
     finally:
+        for task in refresh_tasks:
+            task.cancel()
+        await asyncio.gather(*refresh_tasks, return_exceptions=True)
         # Release tasks may still be waiting for their producer to finish.
         if release_tasks := tuple(app.state.kv_release_tasks):
             _, pending = await asyncio.wait(release_tasks, timeout=KV_RELEASE_SHUTDOWN_TIMEOUT)
@@ -249,7 +339,11 @@ def parse_args():
         help="Decode server URL. Can be specified multiple times.",
     )
 
+    parser.add_argument("--kv-cleanup-timeout", type=float, default=DEFAULT_KV_CLEANUP_TIMEOUT,
+                        help="Total seconds for background KV cleanup after a request ends.")
     args = parser.parse_args()
+    if not 0 < args.kv_cleanup_timeout < float("inf"):
+        parser.error("--kv-cleanup-timeout must be a positive finite number")
     args.prefill = _parse_prefill_urls(args.prefill_raw)
     args.decode = _parse_decode_urls(args.decode_raw)
 
@@ -328,10 +422,6 @@ def get_next_client(app, service_type: str):
         return app.state.decode_clients[client_idx]
     else:
         raise ValueError(f"Unknown service type: {service_type}")
-
-
-class PrefillRequestNotDelivered(Exception):
-    pass
 
 
 async def send_request_to_service(
@@ -460,6 +550,12 @@ class FirstTokenStreamingResponse(DisconnectAwareStreamingResponse):
                                     headers=upstream_response_headers(upstream))
                 await response(scope, receive, send)
                 return
+            except InvalidDecodeContext as exc:
+                await parameter_error(str(exc), exc.parameter)(scope, receive, send)
+                return
+            except DecodeContextUnavailable as exc:
+                await upstream_transport_error(str(exc), self.request_id)(scope, receive, send)
+                return
             except Exception:
                 logger.exception("Mooncake prefill request %s failed", self.request_id)
                 response = JSONResponse({"error": {"message": "Mooncake prefill request failed",
@@ -513,6 +609,7 @@ async def get_decode_response(
     request_id: str,
     prefill_task: asyncio.Task,
     cleanup_tasks: set,
+    cleanup_timeout=DEFAULT_KV_CLEANUP_TIMEOUT,
 ):
     """Read D's status before FastAPI sends the downstream response headers."""
     transfer_id = f"xfer-{request_id}"
@@ -530,7 +627,7 @@ async def get_decode_response(
     def release_after_prefill():
         schedule_kv_release(
             prefill_task, prefill_client_info, prefill_dp_rank, decode_client_info,
-            request_id, cleanup_tasks, require_prefill_success=True,
+            request_id, cleanup_tasks, require_prefill_success=True, cleanup_timeout=cleanup_timeout,
         )
 
     delivery = RequestDelivery()
@@ -539,7 +636,7 @@ async def get_decode_response(
         "POST", endpoint, json=req_data, headers=headers, extensions={"trace": delivery.trace}
     )
     try:
-        response = await client.send(request, stream=True)
+        response = await client.send(request, stream=True, follow_redirects=False)
     except (asyncio.CancelledError, httpx.TransportError) as error:
         if not delivery.failed_before_delivery(error):
             raise
@@ -549,6 +646,9 @@ async def get_decode_response(
         return upstream_transport_error("Could not connect to the decode service", request_id)
     streaming_response = None
     try:
+        if response.is_redirect:
+            release_after_prefill()
+            return upstream_transport_error("Decode service returned an unsupported redirect", request_id)
         if response.is_error and response.headers.get(KV_CLEANUP_HEADER) != transfer_id:
             release_after_prefill()
         response_headers = upstream_response_headers(response)
@@ -604,21 +704,33 @@ async def wait_for_legacy_response(prefill_task, decode_request, request_id, rec
 
 
 class LegacyProxyResponse(Response):
-    def __init__(self, prefill_task, decode_request, request_id):
+    def __init__(self, prefill_task, decode_request, request_id, cleanup_timeout):
         super().__init__()
         self.prefill_task = prefill_task
         self.decode_request = decode_request
         self.request_id = request_id
+        self.cleanup_timeout = cleanup_timeout
 
     async def __call__(self, scope, receive, send):
-        response = await wait_for_legacy_response(
-            self.prefill_task, self.decode_request, self.request_id, receive
-        )
-        if response is not None:
-            await response(scope, receive, send)
+        try:
+            response = await wait_for_legacy_response(
+                self.prefill_task, self.decode_request, self.request_id, receive
+            )
+            if response is not None:
+                await response(scope, receive, send)
+        finally:
+            if not self.prefill_task.done():
+                # D may already own cleanup. Bound the abandoned P HTTP
+                # request even in branches that do not schedule release_only.
+                timer = asyncio.get_running_loop().call_later(self.cleanup_timeout, self.prefill_task.cancel)
+                self.prefill_task.add_done_callback(lambda _: timer.cancel())
 
 
 async def _handle_completions(api: str, request: Request):
+    if api_key := os.environ.get("OPENAI_API_KEY"):
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token.encode(), api_key.encode()):
+            raise HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"})
     if not app.state.ready.is_set():
         raise HTTPException(status_code=503, detail="Service Unavailable")
 
@@ -628,6 +740,8 @@ async def _handle_completions(api: str, request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
     if not isinstance(req_data, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    if field := pd_fanout_field(api, req_data):
+        return parameter_error("Mooncake PD supports one prompt and one choice per request.", field)
     first_token = eligible(api, req_data)
     if not first_token and (error := stream_options_error(req_data)):
         return JSONResponse({"error": {"message": error, "type": "BadRequestError",
@@ -636,11 +750,16 @@ async def _handle_completions(api: str, request: Request):
     try:
         request_id = str(uuid.uuid4())
         prefill, dp_rank = get_next_client(request.app, "prefill")
+        # A refresh replaces the engine map. Keep D and cleanup on the same P
+        # instance for the lifetime of this transfer.
+        prefill = prefill.copy()
         decode = get_next_client(request.app, "decode")
+        cleanup_timeout = getattr(request.app.state, "kv_cleanup_timeout", DEFAULT_KV_CLEANUP_TIMEOUT)
         if first_token:
             stream = stream_first_token(
                 prefill, dp_rank, decode, api, req_data, request_id,
                 cleanup_tasks=request.app.state.kv_release_tasks,
+                cleanup_timeout=cleanup_timeout, get_decode_context=decode_context_limit,
             )
             return FirstTokenStreamingResponse(stream, request_id)
 
@@ -663,9 +782,9 @@ async def _handle_completions(api: str, request: Request):
 
         decode_request = get_decode_response(
             prefill, dp_rank, decode, api, req_data, request_id,
-            prefill_task, request.app.state.kv_release_tasks,
+            prefill_task, request.app.state.kv_release_tasks, cleanup_timeout,
         )
-        return LegacyProxyResponse(prefill_task, decode_request, request_id)
+        return LegacyProxyResponse(prefill_task, decode_request, request_id, cleanup_timeout)
 
     except Exception as e:
         import sys

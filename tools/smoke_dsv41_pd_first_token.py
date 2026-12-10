@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,13 +41,25 @@ def check_running(children):
             raise RuntimeError(f"{name} exited with {child.returncode}. See {log}")
 
 
+def api_auth_headers():
+    if api_key := os.environ.get("OPENAI_API_KEY"):
+        return {"Authorization": f"Bearer {api_key}"}
+    return {}
+
+
 def wait_for_url(url, deadline, children):
+    headers = api_auth_headers() if urlsplit(url).path == "/v1/models" else {}
+    request = Request(url, headers=headers)
     while time.monotonic() < deadline:
         check_running(children)
         try:
-            with HTTP.open(url, timeout=2) as response:
+            with HTTP.open(request, timeout=2) as response:
                 if response.status == 200:
                     return
+        except HTTPError as error:
+            error.close()
+            if error.code in (401, 403):
+                raise RuntimeError(f"Authentication failed for {url} (HTTP {error.code}). Check OPENAI_API_KEY.") from error
         except OSError:
             pass
         time.sleep(1)
@@ -65,9 +78,7 @@ def check_completion(router_url, model, limit, timeout):
         "return_token_ids": True,
         "stream_options": {"include_usage": True},
     }
-    headers = {"Content-Type": "application/json"}
-    if api_key := os.environ.get("OPENAI_API_KEY"):
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = {"Content-Type": "application/json", **api_auth_headers()}
     url = f"{router_url.rstrip('/')}/v1/completions"
     request = Request(url, data=json.dumps(options).encode(), headers=headers)
     start = time.perf_counter()

@@ -519,7 +519,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self.finished_sending_reqs.add(send.p_req_id)
 
     async def record_send_reqs(self, metadata):
+        cancelled = metadata.reqs_not_processed
+        if cancelled:
+            metadata = copy.copy(metadata)
+            metadata.reqs_not_processed = set()
         await super().record_send_reqs(metadata)
+        # A request can be aborted before its first allocation reaches this
+        # worker. Settle the rest of the batch even if that ID never existed.
+        for transfer_id in cancelled:
+            send = self.reqs_need_send.pop(transfer_id, None)
+            if send is not None:
+                assert not send.ready.is_set()
         for transfer_id, blocks in metadata.reqs_to_send.values():
             if blocks and transfer_id.startswith(SEEDED_TRANSFER_PREFIX):
                 self._finish_requested_release(transfer_id)
