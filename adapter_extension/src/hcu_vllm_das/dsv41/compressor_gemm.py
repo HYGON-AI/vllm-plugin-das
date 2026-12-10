@@ -65,7 +65,7 @@ class _HipBlasLtRunner:
         self._lock = threading.Lock()
         self._lib: ctypes.CDLL | None = None
         self._desc: ctypes.c_void_p | None = None
-        self._handles: dict[int, ctypes.c_void_p] = {}
+        self._handles: dict[int, tuple[torch.cuda.Stream, ctypes.c_void_p]] = {}
         self._layouts: OrderedDict[
             tuple[int, int, int],
             tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
@@ -160,19 +160,24 @@ class _HipBlasLtRunner:
         self._lib = lib
         return lib
 
-    def _get_handle(self, lib: ctypes.CDLL, device: torch.device) -> ctypes.c_void_p:
+    def _get_handle(
+        self, lib: ctypes.CDLL, device: torch.device, stream: torch.cuda.Stream
+    ) -> ctypes.c_void_p | None:
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
-        handle = self._handles.get(dev_idx)
-        if handle is not None:
-            return handle
+        entry = self._handles.get(dev_idx)
+        if entry is not None:
+            owner, handle = entry
+            # The lock serializes submissions. Only the owning stream also
+            # orders their asynchronous execution, without another handle.
+            return handle if stream == owner else None
         with torch.cuda.device(device):
             h = ctypes.c_void_p()
             st = lib.hipblasLtCreate(ctypes.byref(h))
             if st != 0:
                 raise RuntimeError(f"hipblasLtCreate failed on device {dev_idx}: {st}")
-            self._handles[dev_idx] = h
+            self._handles[dev_idx] = (stream, h)
             return h
 
     def _get_layouts(
@@ -219,13 +224,15 @@ class _HipBlasLtRunner:
             with torch.cuda.device(x.device), self._lock:
                 if self._disabled or torch.cuda.is_current_stream_capturing():
                     return None
+                stream = torch.cuda.current_stream(x.device)
                 lib = self._load_library()
-                handle = self._get_handle(lib, x.device)
+                handle = self._get_handle(lib, x.device, stream)
+                if handle is None:
+                    return None
                 la, lb, lc = self._get_layouts(lib, m, k, n)
                 desc = self._desc
 
                 y = torch.empty((m, n), dtype=torch.float32, device=x.device)
-                stream = torch.cuda.current_stream(x.device).cuda_stream
                 st = lib.hipblasLtMatmul(
                     handle,
                     desc,
@@ -242,7 +249,7 @@ class _HipBlasLtRunner:
                     None,
                     None,
                     0,
-                    stream,
+                    stream.cuda_stream,
                 )
             if st != 0:
                 raise RuntimeError(f"hipblasLtMatmul returned status {st}")

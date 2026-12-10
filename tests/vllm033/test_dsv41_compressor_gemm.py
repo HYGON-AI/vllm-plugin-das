@@ -215,6 +215,52 @@ def test_capture_guard_enters_tensor_device_for_split_n_and_hipblaslt(monkeypatc
     assert checks == [x.device, x.device]
 
 
+
+def test_hipblaslt_handle_is_pinned_to_one_stream(monkeypatch):
+    orig_mm = torch.mm
+    _patch_cpu_cuda_tensor(monkeypatch, orig_mm)
+    _stub_cuda_device_and_capture(monkeypatch)
+    monkeypatch.setattr(torch.version, "hip", "6.0.0")
+    monkeypatch.setenv(compressor_gemm.MODE_ENV, "hipblaslt")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    streams = iter((101, 202, 101))
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda dev: NS(cuda_stream=next(streams))
+    )
+    created = []
+    submissions = []
+
+    def create_handle(ptr):
+        created.append(7)
+        ptr._obj.value = 7
+        return 0
+
+    def submit(handle, *args):
+        submissions.append((handle.value, args[-1]))
+        return 0
+
+    runner = compressor_gemm._HipBlasLtRunner()
+    lib = NS(hipblasLtCreate=create_handle, hipblasLtMatmul=submit)
+    monkeypatch.setattr(runner, "_load_library", lambda: lib)
+    monkeypatch.setattr(runner, "_get_layouts", lambda *args: (None, None, None))
+    monkeypatch.setattr(compressor_gemm, "_runner", runner)
+
+    x = torch.randn((4, 16), dtype=torch.bfloat16)
+    weight = torch.randn((32, 16), dtype=torch.bfloat16)
+    compressor_gemm.compressor_kv_score_mm(x, weight)
+    assert compressor_gemm.get_last_backend() == "hipblaslt"
+
+    actual = compressor_gemm.compressor_kv_score_mm(x, weight)
+    assert compressor_gemm.get_last_backend() == "torch"
+    assert torch.equal(actual, orig_mm(x.float(), weight.T.float()))
+
+    compressor_gemm.compressor_kv_score_mm(x, weight)
+    assert compressor_gemm.get_last_backend() == "hipblaslt"
+    assert created == [7]
+    assert submissions == [(7, 101), (7, 101)]
+
+
 def test_use_fast_compressor_gemm_rewrite_and_foreign_wrapper_rejection(monkeypatch):
     orig_mm = torch.mm
     _patch_cpu_cuda_tensor(monkeypatch, orig_mm)
