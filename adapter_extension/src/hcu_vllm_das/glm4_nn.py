@@ -46,18 +46,18 @@ def after_load(context):
     if getattr(mc.hf_config, "model_type", None) != "glm4":
         return
     import torch
-    from vllm import envs
-    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     if mc.quantization is not None or mc.dtype != torch.bfloat16:
         return
-    if envs.VLLM_BATCH_INVARIANT:
-        raise RuntimeError("GLM4 NN is not qualified for batch-invariant execution")
-    if getattr(cfg.parallel_config, "pipeline_parallel_size", 1) != 1:
-        raise RuntimeError("GLM4 NN is qualified only for PP1")
     from hcu_adapter.bridges.vllm import detect_hcu
     detected = detect_hcu()
     if not detected.detected or detected.architecture != "gfx936":
         return
+    from vllm import envs
+    if envs.VLLM_BATCH_INVARIANT:
+        raise RuntimeError("GLM4 NN is not qualified for batch-invariant execution")
+    if getattr(cfg.parallel_config, "pipeline_parallel_size", 1) != 1:
+        raise RuntimeError("GLM4 NN is qualified only for PP1")
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     runner = context.worker.model_runner
     model = runner.model
     candidates = []

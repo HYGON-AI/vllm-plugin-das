@@ -1,0 +1,115 @@
+"""CPU-only GLM4 admission contracts without Core, Torch or device imports."""
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture
+def admission(monkeypatch):
+    names = (
+        "torch", "hcu_adapter", "hcu_adapter.extensions", "hcu_adapter.bridges",
+        "hcu_adapter.bridges.vllm", "vllm", "vllm.envs", "vllm.model_executor",
+        "vllm.model_executor.layers", "vllm.model_executor.layers.linear",
+    )
+    modules = {name: ModuleType(name) for name in names}
+    for name, module in modules.items():
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    modules["hcu_adapter.extensions"].ExtensionSpec = object
+    modules["torch"].bfloat16 = object()
+    modules["vllm.envs"].VLLM_BATCH_INVARIANT = False
+    detector = Mock(return_value=SimpleNamespace(detected=True, architecture="gfx936"))
+    modules["hcu_adapter.bridges.vllm"].detect_hcu = detector
+    linear = modules["vllm.model_executor.layers.linear"]
+    linear.LinearBase = type("LinearBase", (), {})
+    linear.UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
+    source = (Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
+              / "hcu_vllm_das" / "glm4_nn.py")
+    spec = importlib.util.spec_from_file_location("_glm4_nn_admission", source)
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    pack = Mock(return_value=True)
+    monkeypatch.setattr(policy, "pack_linear", pack)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm4"),
+                                     quantization=None, dtype=modules["torch"].bfloat16),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    return SimpleNamespace(policy=policy, detector=detector, pack=pack, linear=linear,
+                           envs=modules["vllm.envs"], config=config,
+                           context=SimpleNamespace(vllm_config=config))
+
+
+@pytest.mark.parametrize("detected,architecture", [
+    (True, "gfx938"), (True, "gfx90a"), (False, "gfx936"), (False, None),
+])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+def test_non_admitted_hardware_preserves_core_modes(
+    admission, detected, architecture, batch_invariant, pipeline_parallel_size,
+):
+    admission.detector.return_value = SimpleNamespace(
+        detected=detected, architecture=architecture,
+    )
+    admission.envs.VLLM_BATCH_INVARIANT = batch_invariant
+    admission.config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
+
+    admission.policy.after_load(admission.context)
+
+    admission.detector.assert_called_once_with()
+    admission.pack.assert_not_called()
+
+
+@pytest.mark.parametrize("batch_invariant,pipeline_parallel_size,error", [
+    (True, 1, "batch-invariant"), (False, 2, "PP1"),
+])
+def test_admitted_gfx936_retains_execution_mode_restrictions(
+    admission, batch_invariant, pipeline_parallel_size, error,
+):
+    admission.envs.VLLM_BATCH_INVARIANT = batch_invariant
+    admission.config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
+
+    with pytest.raises(RuntimeError, match=error):
+        admission.policy.after_load(admission.context)
+
+    admission.detector.assert_called_once_with()
+    admission.pack.assert_not_called()
+
+
+def test_admitted_gfx936_pp1_still_packs_core_linear(admission):
+    def official_gemm():
+        pass
+
+    official_gemm.__module__ = "vllm.model_executor.layers.utils"
+    layer = admission.linear.LinearBase()
+    layer.quant_method = admission.linear.UnquantizedLinearMethod()
+    layer.quant_method._gemm_impl = official_gemm
+    layer.weight = SimpleNamespace(is_cuda=True,
+                                   dtype=admission.config.model_config.dtype)
+    model = SimpleNamespace(named_modules=lambda: [("projection", layer)])
+    admission.context.worker = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+
+    admission.policy.after_load(admission.context)
+
+    admission.pack.assert_called_once_with(layer)
+
+
+@pytest.mark.parametrize("excluded", ["model", "quantization", "dtype"])
+def test_other_model_contracts_return_before_hardware_admission(admission, excluded):
+    model = admission.config.model_config
+    if excluded == "model":
+        model.hf_config.model_type = "other"
+    elif excluded == "quantization":
+        model.quantization = "compressed-tensors"
+    else:
+        model.dtype = object()
+
+    admission.policy.after_load(admission.context)
+
+    admission.detector.assert_not_called()
+    admission.pack.assert_not_called()

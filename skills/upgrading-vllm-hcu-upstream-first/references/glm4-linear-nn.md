@@ -1,6 +1,12 @@
 # GLM4 BF16 Linear NN layout
 Default enabled for this model-local Plugin on gfx936, BF16 glm4, PP1. Core logical weight shape, parameter identity and loader metadata remain [N,K]; post-load storage is contiguous [K,N] viewed as [N,K]. Only selected UnquantizedLinearMethod instances use NN matmul/addmm; no global Core GEMM or loader replacement. Model lifecycle uses the paired Adapter synchronous uni/mp post-load seam. Batch invariant execution and PP>1 are refused; quantized GLM4 and other model types are not converted. This model-local extension needs the paired Adapter lifecycle API and installed Plugin entry-point metadata; do not infer arbitrary worker/executor compatibility.
 Rollback in a fresh process: HCU_DISABLE_OPS=glm4_linear_nn bash test.sh. Changing the flag in a running process does not undo packed weights.
+Check hardware admission before NN-only execution restrictions. Non-gfx936 or
+undetected hardware must return without rejecting Core PP or batch-invariant
+execution and without accessing the worker model. Admitted BF16 gfx936 still
+rejects PP>1 and batch-invariant execution. The source CI tier runs
+`tests/vllm033/test_glm4_nn_admission.py` without Torch/Core/device dependencies;
+these control-flow contracts do not replace the historical model accuracy gate.
 028 source: Plugin52c7bf4 linear.py, feature introduction3e119f0. Reuse official033 loaders and only transform after loading rather than copying the old Linear hierarchy.
 Validation2026-12-09: TP2 FLASH_ATTN service and HumanEval145/164=88.41%, versus prior143/164=87.20%; same max_tokens30000, temperature0, top_p1, batch8, seed42. Full Graph/compile model execution succeeded. Real rank0/rank1 computation graphs reference glm4_nn.nn_gemm for QKV/o_proj/gate_up/down_proj. Component BF16 CPU/GPU, changed-input Graph, parameter identity/reload and actual Core QKV/merged/row parameter loaders at TP2/TP8 passed. Source evidence in model workspace tool/glm4-nn-validation; report run/20261209_151400/20261209_152837/reports/default_model/humaneval.json.
 This qualifies this model/configuration and NN migration, not all028 shared optimizations, other checkpoints/topologies or a performance speedup. No controlled throughput/latency A/B was run. Retain the user's test.sh command array unchanged; test used physical2,3 and port8203 to preserve original service.
