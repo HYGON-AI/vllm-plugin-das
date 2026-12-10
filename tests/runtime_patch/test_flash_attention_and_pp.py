@@ -3130,3 +3130,38 @@ def test_fa_utils_d256_native_pa_gate(
     assert called == (["triton"] if expect_triton else ["native"])
     if oversized and flag and is_gfx936:
         assert any("qualified bound" in w for w in warnings_logged)
+
+
+@pytest.mark.parametrize("result_kind", ["new", "tuple", "out", "none"])
+def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
+    module = _load_hcu_flash_attention_module(monkeypatch)
+    query = torch.randn(53, 16, 64, dtype=torch.bfloat16)
+    output = torch.full_like(query, float("nan"))
+    expected = torch.ones_like(query)
+
+    def attention(**kwargs):
+        assert kwargs["causal"] is False
+        assert kwargs["out"] is output
+        if result_kind in ("out", "none"):
+            output.copy_(expected)
+            return output if result_kind == "out" else None
+        return (expected, None) if result_kind == "tuple" else expected
+
+    monkeypatch.setattr(module, "_select_flash_attn_varlen_func", lambda: attention)
+    owner = SimpleNamespace(
+        vllm_flash_attn_version=2, kv_cache_dtype="auto", num_kv_heads=16,
+        scale=0.125, sliding_window=None, alibi_slopes=None, logits_soft_cap=0,
+    )
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 10, 53]), max_query_len=43,
+        sliding_window=None,
+    )
+    layer = SimpleNamespace(
+        _q_scale=torch.tensor(1.), _k_scale=torch.tensor(1.),
+        _v_scale=torch.tensor(1.),
+    )
+    result = module.FlashAttentionImpl._forward_encoder_attention(
+        owner, query, query, query, output, metadata, layer,
+    )
+    assert result is output
+    torch.testing.assert_close(result, expected)

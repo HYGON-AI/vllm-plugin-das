@@ -1852,7 +1852,7 @@ class FlashAttentionImpl(AttentionImpl):
             self.sliding_window,
             False,
         )
-        _select_flash_attn_varlen_func()(
+        attention_output = _select_flash_attn_varlen_func()(
             q=query,
             k=key,
             v=value,
@@ -1873,6 +1873,11 @@ class FlashAttentionImpl(AttentionImpl):
             # num_splits=1 if self.batch_invariant_enabled else 0,
         )
 
+        # Some HCU varlen implementations return a new tensor without writing out.
+        if isinstance(attention_output, tuple):
+            attention_output = attention_output[0]
+        if attention_output is not None and attention_output is not output:
+            output.copy_(attention_output)
         return output
 
 
