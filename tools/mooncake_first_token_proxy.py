@@ -476,17 +476,34 @@ async def get_decode_response(
         "transfer_id": transfer_id,
     }
 
-    client = decode_client_info["client"]
-    request = client.build_request("POST", endpoint, json=req_data, headers=headers)
-
     def release_after_prefill():
         schedule_kv_release(
             prefill_task, prefill_client_info, prefill_dp_rank, decode_client_info,
             request_id, cleanup_tasks, require_prefill_success=True,
         )
 
+    headers_started = False
+    connect_cancelled = False
+
+    async def trace_delivery(event, info):
+        nonlocal headers_started, connect_cancelled
+        if event in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
+            headers_started = True
+        elif event == "connection.connect_tcp.failed":
+            connect_cancelled = isinstance(info.get("exception"), asyncio.CancelledError)
+
+    client = decode_client_info["client"]
+    request = client.build_request(
+        "POST", endpoint, json=req_data, headers=headers, extensions={"trace": trace_delivery}
+    )
     try:
         response = await client.send(request, stream=True)
+    except asyncio.CancelledError:
+        # Cancellation alone cannot tell us whether D got the request.
+        # A cancelled TCP connect before any header write proves non-delivery.
+        if connect_cancelled and not headers_started:
+            release_after_prefill()
+        raise
     except BEFORE_DELIVERY_ERRORS:
         # These failures precede delivery. A read/write failure may follow admission.
         release_after_prefill()

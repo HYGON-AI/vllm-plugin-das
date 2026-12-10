@@ -521,6 +521,106 @@ def test_legacy_router_disconnect_closes_decode_before_first_chunk(spec_version,
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("blocked_at,prefill_completed", [
+    ("connect", True), ("connect", False), ("write", True), ("read", True),
+])
+def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
+    monkeypatch, blocked_at, prefill_completed,
+):
+    app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
+    blocked, cancelled, finish_prefill = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    received = asyncio.Queue()
+    data = {**REQUEST, "stream": False, "stream_options": None}
+    received.put_nowait({"type": "http.request", "body": json.dumps(data).encode()})
+    producer_ids, decode_writes, release_writes, sent = [], [], [], []
+    connections = 0
+
+    async def block():
+        blocked.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    class Wire:
+        def __init__(self, is_release):
+            self.is_release = is_release
+
+        async def write(self, buffer, timeout=None):
+            (release_writes if self.is_release else decode_writes).append(buffer)
+            if not self.is_release and blocked_at == "write":
+                await block()
+
+        async def read(self, max_bytes, timeout=None):
+            if not self.is_release:
+                await block()
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+
+        async def aclose(self):
+            pass
+
+        def get_extra_info(self, name):
+            return None
+
+    async def connect_tcp(**kwargs):
+        nonlocal connections
+        connections += 1
+        if connections == 1 and blocked_at == "connect":
+            await block()
+        return Wire(is_release=connections > 1)
+
+    async def send_p(request):
+        producer_ids.append(json.loads(request.content)["kv_transfer_params"]["transfer_id"])
+        await finish_prefill.wait()
+        return httpx.Response(200, json={})
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                 "method": "POST", "scheme": "http", "path": ENDPOINT, "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")]}
+        # Use the real HTTPX transport and httpcore state machine. Only the
+        # network backend is substituted, so actual delivery traces are used.
+        transport = httpx.AsyncHTTPTransport()
+        monkeypatch.setattr(transport._pool._network_backend, "connect_tcp", connect_tcp)
+        async with (
+            httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
+            httpx.AsyncClient(base_url="http://d", timeout=None, transport=transport) as d,
+        ):
+            wire_router(app, p, d)
+            request = asyncio.create_task(app(scope, received.get, send))
+            try:
+                await asyncio.wait_for(blocked.wait(), timeout=2)
+                prefill_task, = app.state.prefill_tasks
+                if prefill_completed:
+                    finish_prefill.set()
+                    await prefill_task
+                received.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(asyncio.shield(request), timeout=2)
+                assert cancelled.is_set() and not sent
+                assert prefill_task.done() is prefill_completed
+                finish_prefill.set()
+                await asyncio.wait_for(asyncio.gather(prefill_task, *app.state.kv_release_tasks), timeout=2)
+                if blocked_at == "connect":
+                    assert not decode_writes and connections == 2
+                    headers, _, body = b"".join(release_writes).partition(b"\r\n\r\n")
+                    assert headers.startswith(b"POST /v1/completions HTTP/1.1\r\n")
+                    params = json.loads(body)["kv_transfer_params"]
+                    assert producer_ids == [params["transfer_id"]]
+                    assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
+                else:
+                    assert decode_writes and connections == 1 and not release_writes
+            finally:
+                request.cancel()
+                finish_prefill.set()
+                await asyncio.gather(request, *app.state.prefill_tasks, *app.state.kv_release_tasks,
+                                     return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_legacy_stream_can_finish_before_prefill_http_response():
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     finish_prefill = asyncio.Event()
