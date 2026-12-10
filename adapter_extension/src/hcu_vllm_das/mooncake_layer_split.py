@@ -14,11 +14,12 @@ import copy
 import secrets
 import threading
 import time
-from collections import Counter
+from collections import Counter as Counter  # Re-exported for standalone Mooncake tooling.
 from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
+import msgspec
 import torch
 import zmq
 from fastapi import HTTPException
@@ -63,6 +64,27 @@ MODULE = 'hcu_vllm_das.mooncake_layer_split'
 OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
 MAX_EARLY_RELEASES = 8192
+
+
+class _PullReadiness:
+    """Wake Core on either publication or rejection; only publication exposes KV."""
+
+    def __init__(self, ready):
+        self._event = ready
+        self._published = ready.is_set()
+
+    def wait(self):
+        return self._event.wait()
+
+    def is_set(self):
+        return self._published
+
+    def set(self):
+        self._published = True
+        self._event.set()
+
+    def reject(self):
+        self._event.set()
 
 
 def draft_context_enabled(config):
@@ -297,7 +319,6 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._l3_store: WorkerStore | None = None
         self._prefill_handoff = None
         self._seeded_registration = None
-        self._legacy_waiters = Counter()
         # Shared by seeded and legacy transfers until P registers the allocation.
         self._early_seeded_releases = {}
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
@@ -519,7 +540,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # awaiting publication has reported its result to D.
         send = self.reqs_need_send.get(transfer_id)
         if (send is not None and getattr(send, 'hcu_release_requested', False)
-                and send.ready.is_set() and not send.sending and not self._legacy_waiters[transfer_id]
+                and send.ready.is_set() and not send.sending
                 and not getattr(send, 'hcu_pull_pending', False)):
             del self.reqs_need_send[transfer_id]
             self.finished_sending_reqs.add(send.p_req_id)
@@ -552,9 +573,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         for transfer_id in cancelled:
             if timer := self._early_seeded_releases.pop(transfer_id, None):
                 timer.cancel()
-            send = self.reqs_need_send.pop(transfer_id, None)
+            send = self.reqs_need_send.get(transfer_id)
             if send is not None:
                 assert not send.ready.is_set()
+                if getattr(send, 'hcu_pull_pending', False):
+                    # Core needs the entry until it reports this pull to D.
+                    send.p_req_id = ''
+                    self._request_release(send)
+                else:
+                    del self.reqs_need_send[transfer_id]
         for transfer_id, blocks in metadata.reqs_to_send.values():
             if timer := self._early_seeded_releases.pop(transfer_id, None):
                 timer.cancel()
@@ -562,25 +589,51 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if blocks:
                 self._finish_requested_release(transfer_id)
 
-    async def _send_with_legacy_waiters(self, identity, sock, meta):
-        # Core can create anonymous entries while waiting for P to allocate.
-        # More than one D notification can be waiting on the same event.
-        waiting = {tid for tid, _ in meta.req_blocks.values()
-                   if not tid.startswith(SEEDED_TRANSFER_PREFIX)
-                   and ((send := self.reqs_need_send.get(tid)) is None or not send.p_req_id)}
-        self._legacy_waiters.update(waiting)
+    def _request_release(self, send):
+        send.hcu_release_requested = True
+        if isinstance(send.ready, _PullReadiness):
+            send.ready.reject()
+        self._finish_requested_release(send.transfer_id)
+
+    async def _send_payloads(self, identity, sock, meta):
+        outstanding = {}
+        for req, (tid, _) in meta.req_blocks.items():
+            send = self.reqs_need_send.get(tid)
+            if send is None:
+                # A legacy pull can precede P's allocation.
+                send = core.SendBlockMeta('', tid, [], asyncio.Event())
+                self.reqs_need_send[tid] = send
+            if not send.ready.is_set() and not isinstance(send.ready, _PullReadiness):
+                send.ready = _PullReadiness(send.ready)
+            send.hcu_pull_pending = True
+            outstanding[req] = send
+
+        def settle(req):
+            send = outstanding.pop(req)
+            send.hcu_pull_pending = False
+            tid = send.transfer_id
+            if self.reqs_need_send.get(tid) is send:
+                if not send.p_req_id:
+                    del self.reqs_need_send[tid]
+                else:
+                    self._finish_requested_release(tid)
+
+        async def forward(parts):
+            # Core decrements sending before reporting each result. A CONTINUE
+            # already settles the listed requests even if a sibling is unready.
+            response = msgspec.msgpack.decode(parts[1], type=core.MooncakeXferResponse)
+            for req in response.ok_reqs or ():
+                settle(req)
+            for req in response.err_reqs or ():
+                settle(req)
+            await sock.send_multipart(parts)
+
+        peer = SimpleNamespace(send_multipart=forward) if len(outstanding) > 1 else sock
         try:
-            return await super().send_kv_to_decode(identity, sock, meta)
+            await super().send_kv_to_decode(identity, peer, meta)
         finally:
-            for tid in waiting:
-                self._legacy_waiters[tid] -= 1
-                if not self._legacy_waiters[tid]:
-                    del self._legacy_waiters[tid]
-                    send = self.reqs_need_send.get(tid)
-                    if send is not None and not send.p_req_id:
-                        del self.reqs_need_send[tid]
-                    else:
-                        self._finish_requested_release(tid)
+            for req in tuple(outstanding):
+                settle(req)
 
     async def send_kv_to_decode(self, identity, sock, meta):
         status = core.MooncakeXferResponseStatus
@@ -602,28 +655,27 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         release_ids = {tid for tid, blocks in pending.values() if not blocks}
         while pending:
             released, rejected = [], []
-            pulls = {}
+            pulls = set()
             for req, (tid, blocks) in pending.items():
                 send = self.reqs_need_send.get(tid)
                 if not blocks and send is not None and send.p_req_id:
-                    send.hcu_release_requested = True
-                    self._finish_requested_release(tid)
+                    self._request_release(send)
                     released.append(req)
                 elif not blocks:
                     # An anonymous Core waiter is not a P allocation. Keep the
                     # intent independently so a payload timeout cannot erase it.
                     if self._remember_early_release(tid):
+                        if send is not None:
+                            self._request_release(send)
                         released.append(req)
                     else:
                         rejected.append(req)
-                elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases or self._legacy_waiters[tid]
+                elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases
                       or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
                       or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
                     rejected.append(req)
                 else:
-                    # An unregistered legacy request may precede P. Core
-                    # creates its placeholder under the legacy waiter guard.
-                    pulls[tid] = send
+                    pulls.add(tid)
             if not released and not rejected:
                 break
             for req in released + rejected:
@@ -639,16 +691,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
         meta = copy.copy(meta)
         meta.req_blocks = pending
-        for send in pulls.values():
-            if send is not None:
-                send.hcu_pull_pending = True
-        try:
-            await self._send_with_legacy_waiters(identity, sock, meta)
-        finally:
-            for tid, send in pulls.items():
-                if send is not None:
-                    send.hcu_pull_pending = False
-                    self._finish_requested_release(tid)
+        await self._send_payloads(identity, sock, meta)
 
     def get_transfer_results(self):
         results = super().get_transfer_results()

@@ -5,7 +5,7 @@ import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
 import queue
 import threading
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -60,7 +60,6 @@ def bare_worker():
     worker._draft_groups = {}
     worker._owner_bootstrap = None
     worker._seeded_registration = None
-    worker._legacy_waiters = Counter()
     worker._early_seeded_releases = {}
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
@@ -1004,16 +1003,9 @@ def test_compressor_handoff_stops_before_decoder_recomputed_token(length):
 
 
 @pytest.mark.parametrize('register', ['never', 'before_timeout', 'publish_after_timeout'])
-def test_legacy_payload_only_retires_anonymous_waiters(monkeypatch, register):
+def test_legacy_payload_only_retires_anonymous_waiters(cpu_sender, monkeypatch, register):
     async def run():
-        worker = bare_worker()
-        worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
-        worker.opaque_packed_storages = set()
-        worker._encoder = msgspec.msgpack.Encoder()
-        worker.reqs_need_send = {}
-        worker.finished_sending_reqs = set()
-        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
-        worker.kv_cache_config = NS(transfer_groups=[None])
+        worker = cpu_sender
         responses = []
 
         async def ack(parts):
@@ -1033,7 +1025,6 @@ def test_legacy_payload_only_retires_anonymous_waiters(monkeypatch, register):
         if register == 'before_timeout':
             await worker.record_send_reqs(publication)
         await pull
-        assert not worker._legacy_waiters
         if register == 'publish_after_timeout':
             assert responses[-1].err_reqs == ['d']
             await worker.record_send_reqs(publication)
@@ -1050,16 +1041,119 @@ def test_legacy_payload_only_retires_anonymous_waiters(monkeypatch, register):
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
-def test_late_legacy_releases_do_not_starve_ready_payload(monkeypatch):
+@pytest.fixture
+def cpu_sender():
+    worker = bare_worker()
+    worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
+    worker.opaque_packed_storages = set()
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker.reqs_need_send = {}
+    worker.finished_sending_reqs = set()
+    worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
+    worker.kv_cache_config = NS(transfer_groups=[None])
+    return worker
+
+
+@pytest.mark.parametrize('cancel_after_release', [False, True])
+def test_release_unblocks_legacy_sender_before_abort_timeout(cpu_sender, monkeypatch, cancel_after_release):
     async def run():
-        worker = bare_worker()
-        worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
-        worker.opaque_packed_storages = set()
-        worker._encoder = msgspec.msgpack.Encoder()
-        worker.reqs_need_send = {}
-        worker.finished_sending_reqs = set()
-        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
-        worker.kv_cache_config = NS(transfer_groups=[None])
+        worker = cpu_sender
+        slots = asyncio.Semaphore(2)
+        responses = {}
+
+        async def pull(req, tid, blocks):
+            async def reply(parts):
+                responses[req] = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {req: (tid, blocks)}, [], [], [])
+            async with slots:
+                await worker.send_kv_to_decode(b'peer', NS(send_multipart=reply), meta)
+
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p-ready'] = 'ready', []
+        await worker.record_send_reqs(allocation)
+        allocation.reqs_to_send['p-ready'] = 'ready', [[1]]
+        await worker.record_send_reqs(allocation)
+        original = asyncio.create_task(pull('original', 'late', [[2]]))
+        while 'late' not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        await pull('release', 'late', [])
+        assert responses['release'].ok_reqs == ['release']
+        if cancel_after_release:
+            cancel = m.core.MooncakeConnectorMetadata()
+            cancel.reqs_not_processed = {'late'}
+            await worker.record_send_reqs(cancel)
+        other = asyncio.create_task(pull('other', 'other', [[2]]))
+        while 'other' not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        await pull('normal', 'ready', [[2]])
+        await original
+        assert responses['original'].err_reqs == ['original']
+        assert responses['normal'].ok_reqs == ['normal']
+        assert not other.done() and 'late' not in worker.reqs_need_send
+        assert await worker.fetch_finished_sending_reqs() == {'p-ready'}
+        await pull('release-other', 'other', [])
+        await other
+        assert responses['other'].err_reqs == ['other']
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('register_first', [False, True])
+def test_failed_pull_retires_while_batch_sibling_waits(cpu_sender, monkeypatch, register_first):
+    async def run():
+        worker = cpu_sender
+        worker.sender_loop = asyncio.get_running_loop()
+        worker._sender_executor = None
+        worker._send_blocks = lambda *args: 1
+        native_build = worker._build_transfer_params
+
+        async def build(ready, *args):
+            if [req for req, _ in ready] == ['a']:
+                return [1], [2], [1], [], None  # Drive Core's transfer-engine error branch.
+            return await native_build(ready, *args)
+        worker._build_transfer_params = build
+
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p-b'] = 'tid-b', []
+        if register_first:
+            allocation.reqs_to_send['p-a'] = 'tid-a', []
+        await worker.record_send_reqs(allocation)
+        responses = asyncio.Queue()
+
+        async def reply(parts):
+            responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+        async def pull(requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            await worker.send_kv_to_decode(b'peer', NS(send_multipart=reply), meta)
+
+        batch = asyncio.create_task(pull({'a': ('tid-a', [[2]]), 'b': ('tid-b', [[2]])}))
+        while not getattr(worker.reqs_need_send.get('tid-b'), 'hcu_pull_pending', False):
+            await asyncio.sleep(0)
+        publication = m.core.MooncakeConnectorMetadata()
+        publication.reqs_to_send['p-a'] = 'tid-a', [[1]]
+        await worker.record_send_reqs(publication)
+        failure = await responses.get()
+        assert failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+        assert failure.err_reqs == ['a'] and 'transfer engine' in failure.err_msg
+        await pull({'release': ('tid-a', [])})
+        assert (await responses.get()).ok_reqs == ['release']
+        assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+        assert not await worker.fetch_finished_sending_reqs() and not batch.done()
+        publication.reqs_to_send = {'p-b': ('tid-b', [[1]])}
+        await worker.record_send_reqs(publication)
+        await batch
+        assert (await responses.get()).ok_reqs == ['b']
+        assert await worker.fetch_finished_sending_reqs() == {'p-b'}
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_late_legacy_releases_do_not_starve_ready_payload(cpu_sender, monkeypatch):
+    async def run():
+        worker = cpu_sender
         slots = asyncio.Semaphore(20)
 
         async def pull(tid, blocks):
@@ -1084,7 +1178,7 @@ def test_late_legacy_releases_do_not_starve_ready_payload(monkeypatch):
 
         await asyncio.gather(*(pull(tid, []) for tid in retired), pull('ready', [[2]]))
         assert await worker.fetch_finished_sending_reqs() == {'ready'}
-        assert not worker.reqs_need_send and not worker._legacy_waiters
+        assert not worker.reqs_need_send
 
     # Any release waiting in Core would outlive the entire test.
     monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
@@ -1119,9 +1213,8 @@ def test_legacy_release_survives_long_prefill_after_registration(monkeypatch, pe
         await pull('release', [])
         assert responses[b'release'].ok_reqs == ['release']
         if pending_payload:
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
+            await pending
+            assert responses[b'first-data'].err_reqs == ['first-data']
         assert not worker.reqs_need_send
         await pull('data', [[2]])
         assert responses[b'data'].err_reqs == ['data']
