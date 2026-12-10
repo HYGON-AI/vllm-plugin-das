@@ -15,6 +15,14 @@ pytestmark = [pytest.mark.hcu, pytest.mark.skipif(
 )]
 
 
+def _scale_values(kv_heads):
+    keys = ((.5, .75, 1.25, 1.75), (1.25, .625, .875, 1.5))
+    values = ((1.25, .5, .625, 1.75), (.75, 1.5, .875, 1.25))
+    if kv_heads not in (2, 4):
+        raise ValueError("scale fixture supports two or four KV heads")
+    return tuple(row[:kv_heads] for row in keys), tuple(row[:kv_heads] for row in values)
+
+
 @pytest.fixture
 def poison_allocations():
     # Masked V lanes must have initialized backing storage. Otherwise Graph
@@ -33,13 +41,16 @@ def poison_allocations():
 
 @pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
-@pytest.mark.parametrize("dim", (64, 128, 192, 256))
+@pytest.mark.parametrize("heads,kv_heads,dim", (
+    (8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128),
+))
 @pytest.mark.parametrize("nq,chunked,wants_lse", (
     ((3, 11), False, True), ((1, 1), False, False),
     ((1, 1), False, True), ((3, 11), True, True), ((0, 14), True, True)))
 @torch.inference_mode()
 def test_native_e4m3_writer_reader_graph(
-    monkeypatch, poison_allocations, layout, dtype, dim, nq, chunked, wants_lse,
+    monkeypatch, poison_allocations, layout, dtype, heads, kv_heads, dim,
+    nq, chunked, wants_lse,
 ):
     import vllm._C_stable_libtorch  # noqa: F401
     if chunked:
@@ -47,14 +58,14 @@ def test_native_e4m3_writer_reader_graph(
         monkeypatch.setattr(e4m3_attention, "_PREFILL_SCRATCH_TARGET_BYTES", 1)
 
     torch.manual_seed(923)
-    h, hk, page = 8, 2, 64
+    page = 64
     nk = (77, 145)
     used_nk = nk
     max_q = max(nq)
-    q = torch.randn(sum(nq), h, dim, device="cuda", dtype=dtype)
-    keys = [torch.randn(n, hk, dim, device="cuda", dtype=dtype) for n in nk]
+    q = torch.randn(sum(nq), heads, dim, device="cuda", dtype=dtype)
+    keys = [torch.randn(n, kv_heads, dim, device="cuda", dtype=dtype) for n in nk]
     values = [torch.randn_like(k) for k in keys]
-    packed = _make_packed_cache(layout_name=layout, num_blocks=24, num_heads=hk,
+    packed = _make_packed_cache(layout_name=layout, num_blocks=24, num_heads=kv_heads,
         block_size=page, head_size=dim, device=q.device, dtype=torch.uint8, block_padding=64)
     impl = _make_impl(layout, dim)
     impl.kv_cache_dtype = "fp8_e4m3"
@@ -64,8 +75,9 @@ def test_native_e4m3_writer_reader_graph(
     lengths = torch.tensor(nk, device="cuda", dtype=torch.int32)
     cu = torch.tensor([0, nq[0], sum(nq)], device="cuda", dtype=torch.int32)
     # Contiguous per-head scales exercise the native writer's scale stride.
-    ks = torch.tensor([[.5, .75], [1.25, .625]], device="cuda")
-    vs = torch.tensor([[1.25, .5], [.75, 1.5]], device="cuda")
+    key_scales, value_scales = _scale_values(kv_heads)
+    ks = torch.tensor(key_scales, device="cuda")
+    vs = torch.tensor(value_scales, device="cuda")
     slots = [torch.empty(n, device="cuda", dtype=torch.int64) for n in nk]
     output = torch.empty_like(q)
     lse = []
@@ -82,7 +94,7 @@ def test_native_e4m3_writer_reader_graph(
             return_softmax_lse=wants_lse)
         assert (result[0] if isinstance(result, tuple) else result) is output
         if wants_lse:
-            assert isinstance(result, tuple) and result[1].shape == (h, sum(nq))
+            assert isinstance(result, tuple) and result[1].shape == (heads, sum(nq))
             lse[:] = [result[1]]
     def check():
         if lse:
@@ -101,7 +113,7 @@ def test_native_e4m3_writer_reader_graph(
                 # Independently check returned log-normalizers as well as output.
                 scaled_k = quant_k[:used_nk[b]].float() * ks[b, :, None]
                 scores = torch.einsum("qhd,khd->hqk", q[start:start+n].float(),
-                    scaled_k.repeat_interleave(h // hk, dim=1)) / math.sqrt(dim)
+                    scaled_k.repeat_interleave(heads // kv_heads, dim=1)) / math.sqrt(dim)
                 positions = torch.arange(used_nk[b], device=q.device)
                 query_positions = used_nk[b] - n + torch.arange(n, device=q.device)
                 scores.masked_fill_(positions[None, :] > query_positions[:, None], -float("inf"))

@@ -213,6 +213,12 @@ def install():
                 width = (max_seq_len + 15) // 16 * 16
                 logical_indices = logical_indices[:, :width]
             attention_query, attention_output = query[:n], output[:n]
+            kv_heads = key_cache.shape[-2]
+            mmac_shape = (
+                kv_heads in (1, 2)
+                and key_cache.shape[-1] == 256
+                and query.shape[1:] == (8 * kv_heads, 256)
+            )
             start = 0
             use_mmac = False
             if (
@@ -220,8 +226,7 @@ def install():
                 and n >= 512
                 and max_seq_len >= 2048
                 and attn_metadata.max_query_len >= 512
-                and query.shape[1:] == (8, 256)
-                and key_cache.shape[-2:] == (1, 256)
+                and mmac_shape
             ):
                 side = layer.indexer._metadata()
                 use_mmac = side is not None and side[0].num_prefill_tokens == n
@@ -244,8 +249,7 @@ def install():
                 qwen4_graph_dispatch.in_target_full_capture()
                 and self.kv_cache_dtype in _FP8_ARCHES
                 and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
-                and query.shape[1:] == (8, 256)
-                and key_cache.shape[-2:] == (1, 256)
+                and mmac_shape
                 and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
             ):
                 side = layer.indexer._metadata()
@@ -266,8 +270,11 @@ def install():
                 logical_indices = logical_indices[start:]
             if use_mmac:
                 # The native FP8 MMAC reader takes twelve query heads per
-                # KV head. Each query head's attention is independent.
-                attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
+                # KV head. Pad each group separately to preserve the Q-to-KV
+                # mapping for TP1 (16 Q / 2 KV) and TP2 (8 Q / 1 KV).
+                attention_query = torch.nn.functional.pad(
+                    attention_query.unflatten(1, (kv_heads, 8)), (0, 0, 0, 4),
+                ).flatten(1, 2)
                 attention_output = torch.empty_like(attention_query)
             vendor(
                 attention_query, key_cache, value_cache, logical_indices,
@@ -276,7 +283,9 @@ def install():
                 kv_cache_dtype=self.kv_cache_dtype,
             )
             if use_mmac:
-                output[start:n].copy_(attention_output[:, :8])
+                output[start:n].unflatten(1, (kv_heads, 8)).copy_(
+                    attention_output.unflatten(1, (kv_heads, 12))[:, :, :8],
+                )
                 if (
                     n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
                     and qwen4_graph_dispatch.in_target_full_warmup()

@@ -78,6 +78,10 @@ def activate(context):
         TokenizerRegistry.register(_MODE, *_TOKENIZER)
         ReasoningParserManager.register_lazy_module(_MODE, *_REASONING)
         ToolParserManager.register_lazy_module(_MODE, *_TOOL)
+        for architecture in (CORE_ARCH, "Qwen4ExpForCausalLM", "Qwen4ExpMTP"):
+            ModelRegistry.register_model(
+                architecture, f"hcu_vllm_das.qwen4.model:{architecture}"
+            )
         setattr(ModelConfig, verify_name, verify)
         _publication = (
             (CONFIG_MAPPING, MODEL_TYPE, Qwen4MoeConfig),

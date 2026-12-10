@@ -106,4 +106,6 @@ def coalesce_prefill(builder, common, extra, *, num_decode_rows=None):
     prefill = FP8Meta.Prefill(
         request_ids=async_tensor_h2d(request_ids, device=builder.device, dtype=torch.int32),
         workspace_starts=starts, chunks=chunks)
-    return replace(extra, prefill=prefill)
+    result = replace(extra, prefill=prefill)
+    result.hcu_workspace_dedup = True
+    return result

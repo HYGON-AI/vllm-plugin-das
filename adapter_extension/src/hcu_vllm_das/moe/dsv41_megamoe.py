@@ -201,6 +201,8 @@ class MegaPrepare(PassThroughPrepareAndFinalize):
 
 
 class MegaExperts(mk.FusedMoEExpertsModular):
+    stage_empty = False
+
     def __init__(self, moe, quant, buffer, l1, l2, mega):
         mk.FusedMoEExpertsModular.__init__(self, moe, quant)
         self.buffer, self.l1, self.l2, self.mega = buffer, l1, l2, mega
@@ -259,7 +261,7 @@ class MegaExperts(mk.FusedMoEExpertsModular):
         if x.shape[0] > self.buffer.num_max_tokens_per_rank:
             raise ValueError("MegaMoE per-rank token capacity exceeded")
         # No early return on an empty rank: peers still need its IPC barriers.
-        if x.shape[0]:
+        if x.shape[0] or self.stage_empty:
             self.stage(x, ids, weights)
         self.launch(output)
 

@@ -5,6 +5,11 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
+[clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
+Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
+geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
+
 Use the requested release, tag or commit; resolve it to an immutable SHA.
 Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root

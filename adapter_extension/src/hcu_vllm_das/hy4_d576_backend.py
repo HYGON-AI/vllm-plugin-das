@@ -3,6 +3,7 @@
 from functools import cache
 
 from . import hy4_d576 as policy
+from . import hy4_cp_gather as gather
 
 
 @cache
@@ -16,6 +17,15 @@ def wrap_backend(base):
     class HY4D576Impl(implementation):
         _bf16_flash_mla_kernel = bind_native(native, {
             'flash_mla_sparse_fwd': policy.sparse_entry(native.__globals__['flash_mla_sparse_fwd'])})
+
+        def _forward_fp8_kv_separate_prefill_decode(self, q, cache, indices, metadata):
+            forward = super()._forward_fp8_kv_separate_prefill_decode
+            extra = metadata.fp8_extra_metadata
+            if (not gather.enabled() or self.kv_cache_dtype != 'fp8_ds_mla'
+                    or q.shape[0] == extra.num_decode_tokens
+                    or getattr(extra, 'hcu_workspace_dedup', False)):
+                return forward(q, cache, indices, metadata)
+            return gather.bind_prefill(forward.__func__)(self, q, cache, indices, metadata)
 
         def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
             token = policy.selected.set(
@@ -59,7 +69,8 @@ def make_attention(*args, **kwargs):
     from vllm.models.hy_v4.nvidia.attention import MLAAttention
     from .environment import custom_ops_enabled
 
-    if not policy.enabled() or not custom_ops_enabled() or not kwargs.get('use_sparse'):
+    if ((not policy.enabled() and not gather.enabled())
+            or not custom_ops_enabled() or not kwargs.get('use_sparse')):
         return MLAAttention(*args, **kwargs)
     from vllm.platforms import current_platform
     if not current_platform.is_rocm() or current_platform.device_name != 'hcu':
