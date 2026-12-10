@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flash-local CT method reusing the existing HIPC/DeepEP HT providers."""
 
+from copy import copy
+from functools import partial
+
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts, modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -24,6 +27,13 @@ class FlashDeepEPHTMethod(HcuCTW4A8MoEMethod):
     def __init__(self, weight, activation, moe, config):
         validate_moe(config, moe)
         super().__init__(weight, activation, moe, config)
+        from lightop.fuse_silu_mul_quant import is_silu_clamp_product_rounding_available
+
+        if not is_silu_clamp_product_rounding_available():
+            raise RuntimeError('Flash HT requires native product-only BF16 activation rounding')
+        # Match Flash's BF16 product store without rounding SiLU separately.
+        self._ops = copy(self._ops)
+        self._ops.clamp_quant = partial(self._ops.clamp_quant, round_silu=False)
 
     @property
     def supports_eplb(self):
