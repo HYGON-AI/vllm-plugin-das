@@ -27,7 +27,8 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 DEVICE_TIERS = ('device', 'device-gfx938')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
-ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',)
+ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
+                          'tests/vllm033/test_e4m3_attention_hcu.py')
 
 
 def _has_hcu_contracts(path):
