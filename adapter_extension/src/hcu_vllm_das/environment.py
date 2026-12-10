@@ -15,6 +15,16 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
+_PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
+_PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
+_PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
+_PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
+_MAMBA_PREFILL_CHECKPOINT_SWITCH = "VLLM_HCU_MAMBA_PREFILL_CHECKPOINT"
+_GDN_CHECKPOINT_BACKEND_ENV = "VLLM_HCU_GDN_CHECKPOINT_BACKEND"
+_GDN_PREFILL_BACKEND_FALLBACK_ENVS = (
+    "VLLM_HCU_GDN_PREFILL_BACKEND",
+    "VLLM_HCU_GDN_BACKEND",
+)
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -119,6 +129,75 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
            "rms_norm_enabled", "fp8_fusions_enabled", "register_compile_factors"]
+
+
+def prefill_ep_idle_enabled() -> bool:
+    """Opt-in online P-only Qwen4Exp TP1 AgRs EP idle attention skip.
+
+    Follows v0.28.1 semantics: disabled by default, enabled when
+    VLLM_HCU_PREFILL_EP_IDLE is true unless VLLM_HCU_USE_CUSTOM_OPS is
+    explicitly set to false.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _PREFILL_EP_IDLE_SWITCH, default=False
+    )
+
+
+def prefill_delayer_enabled() -> bool:
+    """Opt-in bounded DP prefill readiness agreement.
+
+    Follows v0.28.1 semantics: disabled by default, enabled when
+    VLLM_HCU_PREFILL_DELAYER is true unless VLLM_HCU_USE_CUSTOM_OPS is
+    explicitly set to false.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _PREFILL_DELAYER_SWITCH, default=False
+    )
+
+
+def prefill_delayer_max_wait_ms() -> float:
+    """Maximum wait budget in milliseconds for DP prefill readiness agreement."""
+    raw = os.environ.get(_PREFILL_DELAYER_MAX_WAIT_MS, "500")
+    return float(raw)
+
+
+def prefill_delayer_trace_dir() -> str | None:
+    """Optional per-rank JSONL trace directory for prefill delayer decisions."""
+    return os.environ.get(_PREFILL_DELAYER_TRACE_DIR)
+
+
+def mamba_prefill_checkpoint_enabled() -> bool:
+    """Opt-in internal GDN/PLE prefill checkpoint export on vLLM 0.33.
+
+    Disabled by default; honors VLLM_HCU_USE_CUSTOM_OPS=0 as a master kill switch.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _MAMBA_PREFILL_CHECKPOINT_SWITCH, default=False
+    )
+
+
+def mamba_prefill_checkpoint_backend() -> str:
+    """Resolve GDN prefill checkpoint recurrence backend: 'auto', 'aiter', or 'triton'."""
+    raw = os.environ.get(_GDN_CHECKPOINT_BACKEND_ENV)
+    if raw is None or not raw.strip():
+        for fallback in _GDN_PREFILL_BACKEND_FALLBACK_ENVS:
+            candidate = os.environ.get(fallback)
+            if candidate is not None and candidate.strip():
+                raw = candidate
+                break
+    if raw is None or not raw.strip():
+        return "auto"
+    normalized = raw.strip().lower()
+    if normalized == "auto":
+        return "auto"
+    if normalized in ("aiter", "hcu-aiter"):
+        return "aiter"
+    if normalized == "triton":
+        return "triton"
+    raise ValueError(
+        f"{_GDN_CHECKPOINT_BACKEND_ENV} must be one of 'auto', 'aiter', 'hcu-aiter', "
+        f"or 'triton', got {raw!r}"
+    )
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
