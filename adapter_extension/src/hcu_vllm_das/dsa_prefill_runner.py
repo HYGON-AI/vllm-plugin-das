@@ -12,6 +12,7 @@ from .dsa_prefill_pages import (
     active_prefill_pages,
     fresh_prefill_page_ids,
     fresh_swa_prefill_page_ids,
+    is_layer_split_mooncake_producer,
     prefill_pages_scope,
     prefill_requests,
 )
@@ -77,16 +78,6 @@ def _upload_page_lists(page_lists, device):
     return {ids: storage.narrow(0, offset, len(ids)) for ids, offset in offsets.items()}
 
 
-def _is_mooncake_producer(config):
-    transfer = getattr(config, 'kv_transfer_config', None)
-    if (transfer is None or transfer.kv_role != 'kv_producer'
-            or transfer.kv_connector_module_path != 'hcu_vllm_das.mooncake_layer_split'):
-        return False
-    from .mooncake_layer_split import CONNECTOR
-
-    return transfer.kv_connector == CONNECTOR
-
-
 def _add_swa_pages(pages, groups, batch, model_state, device, *,
                    send_only_mooncake=False, requests=None):
     if not groups:
@@ -145,8 +136,12 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
                     pages.swa_replay_by_prefix[prefix] = uploaded[ids]
                     if prefix != replay.first_swa_prefix:
                         pages.swa_replay_history_by_prefix[prefix] = uploaded.get(replay_history)
-                elif prefix == replay.first_swa_prefix and not pages.complete_prompts:
-                    pages.first_swa_replay = FirstSwaReplay(group, requests, keep_prompt_rows)
+                elif prefix == replay.first_swa_prefix:
+                    if pages.complete_prompts:
+                        # The full plan covers the first replay's zero-query halos.
+                        pages.swa_replay_by_prefix[prefix] = uploaded[full]
+                    else:
+                        pages.first_swa_replay = FirstSwaReplay(group, requests, keep_prompt_rows)
 
 
 class LayerSplitPrefillRunnerMixin:
@@ -217,7 +212,7 @@ class LayerSplitPrefillRunnerMixin:
             main_groups = tuple(group for group in groups if group.sliding_window is None)
             swa_groups = tuple(group for group in groups if group.sliding_window is not None)
             metadata = getattr(scheduler_output, 'kv_connector_metadata', None)
-            send_only_mooncake = metadata is not None and _is_mooncake_producer(self.vllm_config)
+            send_only_mooncake = metadata is not None and is_layer_split_mooncake_producer(self.vllm_config)
             requests = (prefill_requests(scheduler_output, send_only_mooncake=send_only_mooncake)
                         if groups and (metadata is None or send_only_mooncake) else None)
             plan = (fresh_prefill_page_ids(scheduler_output, main_groups, requests=requests)
@@ -230,8 +225,8 @@ class LayerSplitPrefillRunnerMixin:
                     for prefix in group.prefixes:
                         by_prefix[prefix] = ids
                         receive_slots[prefix] = (group.slot, indexer_receive_slot(prefix))
-                # Continued chunks keep Core's compute and PCP replay choices.
-                # Their page plan also permits mirroring covered KV in later replay layers.
+                # Plans for continued chunks cover reads and allow later replay
+                # layers to mirror KV written in the current forward.
                 fresh = not scheduler_output.scheduled_cached_reqs.req_ids
                 complete = fresh and all(
                     req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req.req_id] == req.prompt_len

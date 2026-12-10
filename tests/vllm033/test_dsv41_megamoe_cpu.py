@@ -194,6 +194,30 @@ def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
 
 
+@pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
+def test_fp8_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
+    from hcu_vllm_das.moe import dsv41_megamoe as module
+
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(module, "get_forward_context",
+                        lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    seen = []
+
+    def launch(self, output, x, ids, weights):
+        seen.append(x.shape[0])
+        output.copy_(x)
+        assert torch.equal(ids, x) and torch.equal(weights, x)
+
+    monkeypatch.setattr(MegaExperts, "run", launch)
+    experts = object.__new__(module.PCPMegaExperts)
+    experts.buffer = NS(num_max_tokens_per_rank=4)
+    tokens = torch.arange(rows).reshape(-1, 1)
+    output = torch.empty_like(tokens)
+    experts.run(output, tokens, tokens, tokens)
+    assert seen == expected
+    assert torch.equal(output, tokens)
+
+
 def test_identity_routes_and_no_redundant_factory():
     from hcu_vllm_das.models import v41_pcp as model
     from vllm.models.deepseek_v41.amd import model as native
