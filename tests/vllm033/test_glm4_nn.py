@@ -53,7 +53,10 @@ def test_core_merged_and_row_loaders_after_nn():
         torch.testing.assert_close(m.quant_method.apply(m,x),torch.nn.functional.linear(x,row[:,rank*n:(rank+1)*n]),rtol=0.02,atol=0.02)
 
 
-def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(tmp_path, monkeypatch):
+@pytest.mark.parametrize("introspecting_saver", [False, True])
+def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
+    tmp_path, monkeypatch, introspecting_saver,
+):
     from hcu_vllm_das.glm4_nn import _install_sharded_state_export
     from vllm.config import LoadConfig
     from vllm.model_executor.model_loader import ShardedStateLoader
@@ -65,6 +68,17 @@ def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(tmp_path
     model = torch.nn.Module()
     model.projection = layer(param(expected.clone(), 0, 1))
     model.projection.bias = torch.nn.Parameter(bias.clone())
+    if introspecting_saver:
+        original_save = ShardedStateLoader.save_model
+
+        def save_after_qwen_selection(exported_model, path, pattern=None, max_size=None):
+            parameters = dict(exported_model.named_parameters(remove_duplicate=False))
+            assert parameters == dict(model.named_parameters(remove_duplicate=False))
+            assert not any(getattr(parameter, "_hcu_qwen2_nn_layout", False)
+                           for parameter in parameters.values())
+            return original_save(exported_model, path, pattern, max_size)
+
+        monkeypatch.setattr(ShardedStateLoader, "save_model", staticmethod(save_after_qwen_selection))
     pack_linear(model.projection)
     weight = model.projection.weight
     pointer, loader = weight.data_ptr(), weight.weight_loader
@@ -116,6 +130,23 @@ def test_checkpoint_view_does_not_replace_live_state_dict_tensors():
         model.state_dict()["projection.weight"].copy_(replacement)
     torch.testing.assert_close(weight, replacement, rtol=0, atol=0)
     assert weight.stride() == (1, 6)
+
+
+def test_checkpoint_view_preserves_named_parameter_options_and_aliases():
+    from hcu_vllm_das.glm4_nn import _LogicalCheckpoint
+
+    model = torch.nn.Module()
+    model.projection = layer(param(torch.randn(6, 4, dtype=torch.bfloat16), 0, 1))
+    model.alias = model.projection
+    pack_linear(model.projection)
+    checkpoint = _LogicalCheckpoint(model)
+    for recurse in (False, True):
+        for remove_duplicate in (False, True):
+            options = dict(prefix="model", recurse=recurse, remove_duplicate=remove_duplicate)
+            expected = dict(model.named_parameters(**options))
+            actual = dict(checkpoint.named_parameters(**options))
+            assert actual.keys() == expected.keys()
+            assert all(actual[name] is parameter for name, parameter in expected.items())
 
 
 def test_sharded_export_refuses_foreign_instance_override():

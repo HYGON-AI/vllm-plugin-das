@@ -44,6 +44,9 @@ class _LogicalCheckpoint:
     def __init__(self, model):
         self.model = model
 
+    def named_parameters(self, *args, **kwargs):
+        return self.model.named_parameters(*args, **kwargs)
+
     def state_dict(self):
         import torch
         state = self.model.state_dict()

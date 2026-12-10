@@ -12,6 +12,10 @@ The official ShardedStateLoader receives a contiguous logical CPU snapshot of
 noncontiguous weights; live parameters, pointers, loaders and `state_dict()` stay
 unchanged. Export requires host memory for that snapshot, not another full GPU
 weight copy. Reload into a fresh Core-layout model before applying NN packing.
+The export view forwards `named_parameters()` options and parameter identities,
+so a Qwen NN saver installed earlier in the process can inspect GLM parameters
+before forwarding to the official saver. CPU regressions cover this composition
+without changing live weights or the normal `state_dict()` alias semantics.
 CPU tests cover real Core save/load and inference after repacking; this follow-up
 does not claim a new full-model GPU export or sleep/wake qualification.
 Check hardware admission before NN-only execution restrictions. Non-gfx936 or
