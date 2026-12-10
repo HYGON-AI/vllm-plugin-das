@@ -1,8 +1,10 @@
 """Exercise destination-page reuse with the pinned scheduler and real ZMQ sockets."""
 import asyncio
 import ctypes
+import gc
 import hashlib
 import threading
+import weakref
 from types import SimpleNamespace
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
@@ -420,7 +422,7 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
             monkeypatch.setattr(m.fence, 'send', send)
             monkeypatch.setattr(m.fence, 'reply', read_frame)
-            task = asyncio.create_task(m.fence.receive(d, 'owner', pulls))
+            task = asyncio.create_task(m.fence.receive(d, 'owner', pulls.copy()))
             try:
                 await asyncio.wait_for(checked.wait(), 2)
                 assert d.finished_recving_reqs == {'bad', 'noop', 'waiting'}
@@ -483,7 +485,7 @@ def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkey
         pulls = {'release': m.core.PullReqMeta('release', 'cleanup', [], 'p', '', pull_tasks_count=1)}
         if mixed:
             pulls['data'] = m.core.PullReqMeta('data', 'other', [[2]], 'p', '', pull_tasks_count=1)
-        job = asyncio.create_task(m.fence.receive(d, 'owner', pulls))
+        job = asyncio.create_task(m.fence.receive(d, 'owner', pulls.copy()))
         try:
             if not cleanup_slots:
                 await asyncio.wait_for(refused_twice.wait(), 1)
@@ -532,7 +534,7 @@ def test_cleanup_offer_cannot_submit_payload(cpu_sender):
 @pytest.mark.parametrize('scenario', [
     'intent_capacity', 'mixed_intent_capacity', 'unregister_before_offer',
     'unregister_before_commit', 'payload_unregister_before_offer',
-    'retry_open_deadline', 'retry_commit_deadline',
+    'retry_open_deadline', 'retry_commit_deadline', 'producer_reregisters_before_commit',
 ])
 def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, monkeypatch, scenario):
     async def run():
@@ -560,6 +562,7 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
         retry_deadline = scenario.startswith('retry_')
         full = scenario.endswith('intent_capacity') or retry_deadline
         payload_only = scenario == 'payload_unregister_before_offer'
+        producer_reregisters = scenario == 'producer_reregisters_before_commit'
         if payload_only:
             monkeypatch.setattr(m.fence, 'MAX_GRANTS', 1)
         if retry_deadline:
@@ -585,7 +588,7 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                      ((full and len(commands) == 3 and scenario != 'retry_commit_deadline')
                       or (len(commands) == 1 and scenario.endswith('unregister_before_offer'))))
                     or (command.operation == 'commit' and
-                        (scenario == 'unregister_before_commit'
+                        (scenario == 'unregister_before_commit' or (producer_reregisters and len(commands) == 2)
                          or (scenario == 'retry_commit_deadline' and len(commands) == 4)))
                 )
                 if should_pause:
@@ -596,13 +599,31 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                     jobs.append(job)
 
         tid = 'xfer-seeded-cleanup'
+        writes = []
+        if producer_reregisters:
+            await record_sender_pages(producer, **{tid: [], 'data': []})
+            await record_sender_pages(producer, **{tid: [[1]], 'data': [[1]]})
+            producer._write_ready = lambda *args: writes.append(args)
         pull = m.core.PullReqMeta('release', tid, [], 'p', '', pull_tasks_count=1)
         server = asyncio.create_task(serve())
         pulls = {} if payload_only else {'release': pull}
-        if mixed or payload_only:
+        if mixed or payload_only or producer_reregisters:
             pulls['data'] = m.core.PullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
-        receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls))
+        receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls.copy()))
         try:
+            if producer_reregisters:
+                await blocked.wait()
+                producer._registration.close()
+                producer._registration = m.fence.Registration()
+                resume.set()
+                await receive
+                assert consumer._failed_recv_reqs.get_nowait() == 'data'
+                assert pull.pull_tasks_count == 0 and not pull.failed
+                assert 'data' in producer.reqs_need_send and not writes
+                assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
+                assert not await producer.fetch_finished_sending_reqs()
+                assert not producer._grants.live
+                return
             if retry_deadline:
                 await blocked.wait()
                 done, _ = await asyncio.wait({receive}, timeout=0.4)
@@ -668,5 +689,92 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             router.close(0)
             del consumer.async_zmq_ctx
             ctx.term()
+
+    asyncio.run(asyncio.wait_for(run(), 4))
+
+
+def test_completed_pull_tables_are_reclaimed_while_sibling_write_is_unknown(monkeypatch):
+    class BlockTable(list):
+        pass
+
+    class EncodedPull(bytearray):
+        pass
+
+    async def run():
+        worker = bare_worker()
+        worker._owner_peers = {'p': ['slow', 'fast']}
+        worker._validate_destination_ids = lambda _: None
+        worker._build_pull_metadata = lambda pulls, **_: list(pulls)
+        worker._encoder = SimpleNamespace(encode=lambda value: EncodedPull(msgspec.msgpack.encode(value)))
+        worker._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+        pulls = {}
+        completed_ids = [f'data-{i}' for i in range(128)]
+        block_refs = {}
+        for req in [*completed_ids, 'writer']:
+            blocks = BlockTable([[2]])
+            pulls[req] = m.core.PullReqMeta(req, req, blocks, 'p', '')
+            block_refs[req] = weakref.ref(blocks)
+        del blocks
+        pending_cancel = asyncio.Event()
+        close_writer = asyncio.Event()
+        fast_done = asyncio.Event()
+        encoded_refs, tasks = [], []
+        read_count = {'slow': 0, 'fast': 0}
+
+        async def track_receive(addr, pending):
+            tasks.append(asyncio.current_task())
+            await m.fence.receive(worker, addr, pending)
+            if addr == 'fast':
+                fast_done.set()
+
+        async def send(addr, operation, engine, ticket='', data=b''):
+            if operation == 'commit':
+                encoded_refs.append(weakref.ref(data))
+            if operation == 'cancel':
+                pending_cancel.set()
+
+        async def reply(addr, ticket=None):
+            if ticket is None:
+                return m.fence.Reply('issued', addr)
+            read_count[addr] += 1
+            status = m.core.MooncakeXferResponseStatus
+            if addr == 'fast':
+                result = m.core.MooncakeXferResponse(status.FINISH, ok_reqs=[*completed_ids, 'writer'])
+            elif read_count[addr] == 1:
+                result = m.core.MooncakeXferResponse(status.CONTINUE, ok_reqs=completed_ids)
+            elif read_count[addr] == 2:
+                return m.fence.Reply('unknown', ticket)
+            else:
+                await close_writer.wait()
+                return m.fence.Reply('closed', ticket)
+            return m.fence.Reply('result', ticket, msgspec.msgpack.encode(result))
+
+        monkeypatch.setattr(m.fence, 'dealer', lambda _, addr: nullcontext(addr))
+        monkeypatch.setattr(m.fence, 'send', send)
+        monkeypatch.setattr(m.fence, 'reply', reply)
+        worker.receive_kv_from_single_worker = track_receive
+        worker.receive_kv('p', pulls)
+        del pulls
+        try:
+            await pending_cancel.wait()
+            await fast_done.wait()
+            assert worker.finished_recving_reqs == set(completed_ids)
+            assert worker._failed_recv_reqs.empty()
+            with pytest.raises(RuntimeError, match='not drained'):
+                worker._registration.close()
+            gc.collect()
+            assert all(block_refs[req]() is None for req in completed_ids)
+            assert block_refs['writer']() is not None
+            assert len(encoded_refs) == 2 and all(ref() is None for ref in encoded_refs)
+
+            close_writer.set()
+            await asyncio.gather(*tasks)
+            assert await worker.fetch_finished_recving_reqs() == {*completed_ids, 'writer'}
+            assert worker._failed_recv_reqs.get_nowait() == 'writer'
+            assert block_refs['writer']() is None
+            worker._registration.close()
+        finally:
+            close_writer.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), 4))

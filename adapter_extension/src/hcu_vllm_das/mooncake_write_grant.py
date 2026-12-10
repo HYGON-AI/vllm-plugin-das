@@ -175,9 +175,12 @@ async def wait_closed(worker, addr, engine, ticket, settle_unsubmitted):
 
 
 async def receive(worker, addr, pull_metas):
+    # The caller owns this dict for this peer alone. Every receive frame must
+    # share it so that settling a request can free its metadata immediately.
     first = next(iter(pull_metas.values()))
     engine = first.remote_engine_id
     registration = getattr(first, 'hcu_registration', worker._registration)
+    del first
     loop = asyncio.get_running_loop()
     deadline = loop.time() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
 
@@ -209,9 +212,9 @@ async def receive(worker, addr, pull_metas):
         await attempts(pull_metas)
 
 
-async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cleanup):
-    remaining = dict(pull_metas)
-    remaining_writes = sum(bool(pull.local_block_ids) for pull in remaining.values())
+async def _receive_once(worker, addr, engine, registration, remaining, defer_cleanup):
+    write_ids = {req for req, pull in remaining.items() if pull.local_block_ids}
+    remaining_writes = len(write_ids)
 
     def settle(req, reason=None):
         nonlocal remaining_writes
@@ -228,8 +231,12 @@ async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cl
         else:
             worker._complete_pull_task(pull)
 
+    def settle_writes(reason):
+        for req in write_ids:
+            settle(req, reason)
+
     def settle_unsubmitted(writers):
-        if not writers.issubset(pull_metas):
+        if not writers.issubset(write_ids):
             raise ValueError('Invalid writer IDs in Mooncake cancellation reply')
         for req in remaining.keys() - writers:
             settle(req, 'Mooncake transfer ended without a confirmed result')
@@ -248,18 +255,14 @@ async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cl
                        data=hashlib.sha256(raw).digest())
             offer = await reply(sock)
             if offer.state == 'refused':
-                for req, pull in pull_metas.items():
-                    if pull.local_block_ids:
-                        settle(req, 'Owner refused Mooncake destination grant')
+                settle_writes('Owner refused Mooncake destination grant')
                 return remaining
             if offer.state != 'issued' or not offer.ticket:
                 raise ValueError('Owner refused Mooncake destination grant')
             ticket = offer.ticket
             if has_pages:
                 if not registration.acquire():
-                    for req, pull in pull_metas.items():
-                        if pull.local_block_ids:
-                            settle(req, 'Mooncake destination registration closed')
+                    settle_writes('Mooncake destination registration closed')
                     # No COMMIT was sent. Confirm cancellation when reachable;
                     # the owner still expires unused offers if the link is down.
                     try:
@@ -271,7 +274,10 @@ async def _receive_once(worker, addr, engine, registration, pull_metas, defer_cl
                     return remaining
                 held = True
                 exposed = True  # An interrupted send has an ambiguous delivery result.
-            await send(sock, 'commit', engine, ticket, raw)
+            try:
+                await send(sock, 'commit', engine, ticket, raw)
+            finally:
+                del raw
             while remaining:
                 frame = await reply(sock, ticket)
                 if frame.state == 'closed':

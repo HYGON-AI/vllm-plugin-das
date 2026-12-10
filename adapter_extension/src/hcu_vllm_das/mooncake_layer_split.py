@@ -483,11 +483,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self._handle_failed_recv(valid, (req_id,), str(exc))
                 continue
             meta.pull_tasks_count = len(peers)
-        # Shared PullReqMeta instances preserve Core's sticky failure flag and
-        # counter. Each peer gets its own dict in the inherited receiver.
+        # Each owner can drop settled entries while sharing Core's per-request
+        # failure flag and completion counter with the other owners.
         if valid:
             for peer in peers:
-                asyncio.create_task(self.receive_kv_from_single_worker(peer, valid))
+                asyncio.create_task(self.receive_kv_from_single_worker(peer, valid.copy()))
 
     async def receive_kv_from_single_worker(self, worker_addr, pull_metas):
         await fence.receive(self, worker_addr, pull_metas)
@@ -832,7 +832,20 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
             registration = grant.registration if has_pages else None
             if registration is not None and not registration.acquire():
-                await respond(self._grants.finish(ticket, grant))
+                # This owner never submitted a write under the old registration.
+                # Offer a separate retry for releases, which carry no addresses.
+                releases, writes = [], []
+                for req, (_, blocks) in meta.req_blocks.items():
+                    (writes if blocks else releases).append(req)
+                closed = self._grants.finish(ticket, grant)
+                if releases:
+                    await retry_releases(releases)
+                    response = core.MooncakeXferResponse(
+                        status=core.MooncakeXferResponseStatus.FINISH,
+                        err_reqs=writes, err_msg='Mooncake source registration closed')
+                    await respond(fence.Reply('result', ticket, self._encoder.encode(response)))
+                else:
+                    await respond(closed)
                 return
 
             async def transfer():
