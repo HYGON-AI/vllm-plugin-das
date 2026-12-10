@@ -521,12 +521,16 @@ def test_legacy_router_disconnect_closes_decode_before_first_chunk(spec_version,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("blocked_at,prefill_completed", [
-    ("connect", True), ("connect", False), ("tls", True), ("tls", False),
-    ("write", True), ("read", True),
+@pytest.mark.parametrize("blocked_at,prefill_completed,proxy_scheme", [
+    ("connect", True, None), ("connect", False, None),
+    ("tls", True, None), ("tls", False, None),
+    ("write", True, None), ("read", True, None),
+    ("tunnel_response", True, "http"),
+    ("tls", True, "http"), ("tls", False, "https"),
+    ("write", True, "http"), ("read", True, "https"),
 ])
 def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
-    monkeypatch, blocked_at, prefill_completed,
+    monkeypatch, blocked_at, prefill_completed, proxy_scheme,
 ):
     app = runpy.run_path(str(ROUTER_SCRIPT))["app"]
     blocked, cancelled, finish_prefill = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -534,6 +538,7 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
     data = {**REQUEST, "stream": False, "stream_options": None}
     received.put_nowait({"type": "http.request", "body": json.dumps(data).encode()})
     producer_ids, decode_writes, release_writes, sent = [], [], [], []
+    tunnel_requests = []
     connections = 0
 
     async def block():
@@ -546,19 +551,32 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
     class Wire:
         def __init__(self, is_release):
             self.is_release = is_release
+            self.tunnel_open = not proxy_scheme
 
         async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            if server_hostname == "proxy.test":
+                assert proxy_scheme == "https"
+                return self
             assert server_hostname == "d"
-            if not self.is_release:
+            if not self.is_release and blocked_at == "tls":
                 await block()
             return self
 
         async def write(self, buffer, timeout=None):
+            if not self.tunnel_open:
+                if buffer:
+                    tunnel_requests.append(buffer)
+                return
             (release_writes if self.is_release else decode_writes).append(buffer)
             if not self.is_release and blocked_at == "write":
                 await block()
 
         async def read(self, max_bytes, timeout=None):
+            if not self.tunnel_open:
+                if not self.is_release and blocked_at == "tunnel_response":
+                    await block()
+                self.tunnel_open = True
+                return b"HTTP/1.1 200 Connection Established\r\n\r\n"
             if not self.is_release:
                 await block()
             return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
@@ -571,6 +589,7 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
 
     async def connect_tcp(**kwargs):
         nonlocal connections
+        assert kwargs["host"] == ("proxy.test" if proxy_scheme else "d")
         connections += 1
         if connections == 1 and blocked_at == "connect":
             await block()
@@ -590,13 +609,19 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
                  "headers": [(b"content-type", b"application/json")]}
         # Use the real HTTPX transport and httpcore state machine. Only the
         # network backend is substituted, so actual delivery traces are used.
-        transport = httpx.AsyncHTTPTransport()
-        monkeypatch.setattr(transport._pool._network_backend, "connect_tcp", connect_tcp)
-        decode_url = "https://d" if blocked_at == "tls" else "http://d"
+        if proxy_scheme:
+            monkeypatch.delenv("https_proxy", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+            monkeypatch.setenv("HTTPS_PROXY", f"{proxy_scheme}://proxy.test:3128")
+            monkeypatch.setenv("NO_PROXY", "")
+        transport = None if proxy_scheme else httpx.AsyncHTTPTransport()
+        decode_url = "https://d" if proxy_scheme or blocked_at == "tls" else "http://d"
         async with (
             httpx.AsyncClient(base_url="http://p", transport=httpx.MockTransport(send_p)) as p,
             httpx.AsyncClient(base_url=decode_url, timeout=None, transport=transport) as d,
         ):
+            backend = d._transport_for_url(httpx.URL(decode_url))._pool._network_backend
+            monkeypatch.setattr(backend, "connect_tcp", connect_tcp)
             wire_router(app, p, d)
             request = asyncio.create_task(app(scope, received.get, send))
             try:
@@ -611,7 +636,7 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
                 assert prefill_task.done() is prefill_completed
                 finish_prefill.set()
                 await asyncio.wait_for(asyncio.gather(prefill_task, *app.state.kv_release_tasks), timeout=2)
-                if blocked_at in ("connect", "tls"):
+                if blocked_at in ("connect", "tunnel_response", "tls"):
                     assert not decode_writes and connections == 2
                     headers, _, body = b"".join(release_writes).partition(b"\r\n\r\n")
                     assert headers.startswith(b"POST /v1/completions HTTP/1.1\r\n")
@@ -620,6 +645,8 @@ def test_legacy_disconnect_releases_only_if_decode_was_not_delivered(
                     assert params[protocol.FIRST_TOKEN_KEY]["release_only"]
                 else:
                     assert decode_writes and connections == 1 and not release_writes
+                assert len(tunnel_requests) == (connections if proxy_scheme else 0)
+                assert all(data.startswith(b"CONNECT d:443 HTTP/1.1\r\n") for data in tunnel_requests)
             finally:
                 request.cancel()
                 finish_prefill.set()

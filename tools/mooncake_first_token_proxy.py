@@ -482,14 +482,25 @@ async def get_decode_response(
             request_id, cleanup_tasks, require_prefill_success=True,
         )
 
-    headers_started = False
+    decode_headers_started = False
+    proxy_tunnel_started = False
     connection_setup_cancelled = False
 
     async def trace_delivery(event, info):
-        nonlocal headers_started, connection_setup_cancelled
+        nonlocal decode_headers_started, proxy_tunnel_started, connection_setup_cancelled
         if event in ("http11.send_request_headers.started", "http2.send_request_headers.started"):
-            headers_started = True
-        elif event in ("connection.connect_tcp.failed", "connection.start_tls.failed"):
+            # httpcore shares the trace callback with the proxy's CONNECT.
+            # CONNECT establishes the tunnel before the Decode POST is sent.
+            if getattr(info.get("request"), "method", None) == b"CONNECT":
+                proxy_tunnel_started = True
+            else:
+                decode_headers_started = True
+        elif event in (
+            "connection.connect_tcp.failed",
+            "connection.start_tls.failed",
+            "proxy.start_tls.failed",
+            "http_proxy.start_tls.failed",
+        ):
             connection_setup_cancelled = isinstance(info.get("exception"), asyncio.CancelledError)
 
     client = decode_client_info["client"]
@@ -500,9 +511,9 @@ async def get_decode_response(
         response = await client.send(request, stream=True)
     except asyncio.CancelledError:
         # Cancellation alone cannot tell us whether D got the request.
-        # A cancelled TCP connect or TLS handshake before any header write
-        # proves non-delivery.
-        if connection_setup_cancelled and not headers_started:
+        # The connection or proxy tunnel was still being set up if it was
+        # cancelled before the Decode headers began.
+        if not decode_headers_started and (connection_setup_cancelled or proxy_tunnel_started):
             release_after_prefill()
         raise
     except BEFORE_DELIVERY_ERRORS:
