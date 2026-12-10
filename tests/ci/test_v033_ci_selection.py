@@ -119,6 +119,26 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_qwen_cpu_and_device_contracts_reach_their_standard_tiers(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        for name in ('gdn_prefill', 'gdn_decode', 'gdn_conv1d',
+                     'gemma_rms_norm', 'rms_norm_gated'):
+            cpu, device = (f'tests/vllm033/test_{name}{suffix}.py'
+                           for suffix in ('', '_hcu'))
+            self.assertIn(cpu, test_files('portable'))
+            self.assertNotIn(device, test_files('portable'))
+            for tier in ('device', 'device-gfx938'):
+                self.assertEqual(test_files(tier).count(device), 1)
+                self.assertNotIn(cpu, test_files(tier))
+        for tier in ('device', 'device-gfx938'):
+            self.assertEqual(test_files(tier).count('tests/vllm033/test_gdn_lifecycle_hcu.py'), 1)
+        for name in ('test_qwen_gdn_model_routing.py', 'test_rms_norm_gated_opcheck.py'):
+            path = f'tests/vllm033/{name}'
+            self.assertIn(path, test_files('portable'))
+            for tier in ('device', 'device-gfx938'):
+                self.assertNotIn(path, test_files(tier))
+
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import test_files

@@ -908,3 +908,41 @@ takeover decision, and base final-wheel gates were recorded in the
 The explicit AITER W8A8 route, public vendor-kernel evidence, Graph replay,
 model smoke, and isolated HumanEval64 result are recorded in the
 [`vLLM 0.32 AITER INT8 MoE validation`](../docs/validation/vllm032-aiter-int8-moe.md).
+
+## Qwen3.5/3.6 GDN & Norm switches
+
+- `VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM` (default `1`): route eligible BF16/FP16 `GemmaRMSNorm` through LightOp.
+- `VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D` (default `1`): route eligible GDN prefill `causal_conv1d_fn` through HCU vendor kernel.
+- `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
+- `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
+- `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5/3.6 BF16 gated RMSNorm shapes through LightOp.
+
+Plain RMSNorm, GemmaRMSNorm and gated RMSNorm admit their LightOp APIs
+independently on first eligible use. Default-enabled model optimizations do not
+require unused LightOp exports during extension activation. Explicit requests
+for the advertised RMS capability still receive startup preflight, and a failed
+admission remains visible to aggregate health checks even after disabling a switch.
+
+Gated RMSNorm normalizes the last dimension of Core's
+`[tokens, local_value_heads, head_dim]` inputs. Leading dimensions are flattened
+for the two-dimensional native ABI, strided inputs/gates are made contiguous,
+and the original output shape is restored. The verified row limit applies to
+the product of leading dimensions. Both vendor and fallback outputs are
+contiguous, matching the custom op's fake output metadata.
+Explicit Core `-rms_norm_gated` and `-gemma_rms_norm` directives take precedence
+over the Plugin defaults; Core still validates conflicting directives.
+
+HCU decode registers Core's Qwen attention OOT implementation to prevent the
+independent fused MTP frontend from bypassing the selected HCU decode leaves.
+Explicit HCU Triton selection or master OFF retains Core's original fused-MTP
+eligibility. `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile
+factor that invalidates graphs using the previous model routes or fake layout.
+
+The causal conv1d wrapper validates the Core ABI before publication, without
+importing the optional vendor. The first eligible GDN call resolves and validates
+the vendor once. A missing or incompatible vendor fails that call and remains
+visible to aggregate health checks; it never silently selects Core's fallback.
+Disabled or ineligible calls keep Core's fallback without resolving the vendor.
+CUDA Graph capture uses total token capacity as a safe sequence-length upper
+bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
+of this native path remains rejected.

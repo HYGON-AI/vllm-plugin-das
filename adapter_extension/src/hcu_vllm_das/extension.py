@@ -14,7 +14,10 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    register_compile_factors,
+    rms_norm_enabled,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -23,6 +26,9 @@ _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
 _provider_health = None
+_gdn_conv1d_module = None
+_gdn_prefill_module = None
+_gdn_decode_module = None
 
 
 class DasExtensionError(RuntimeError):
@@ -50,7 +56,8 @@ def _require_callable(owner: object, name: str, qualified_name: str) -> None:
         raise DasExtensionError(f"required callable is unavailable: {qualified_name}")
 
 
-def _require_rms_call_arity(function, name, arguments):
+def _require_rms_call_arity(function, name, arguments, keyword_arguments=None):
+    keyword_arguments = keyword_arguments or {}
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as error:
@@ -76,22 +83,56 @@ def _require_rms_call_arity(function, name, arguments):
                 continue
             positional = parameters.posonlyargs + parameters.args
             required = len(positional) - len(parameters.defaults)
-            if (required <= len(arguments) <= len(positional)
-                    and all(default is not None for default in parameters.kw_defaults)):
-                return
+            empty = inspect.Parameter.empty
+            declared = [inspect.Parameter(
+                item.arg,
+                inspect.Parameter.POSITIONAL_ONLY if index < len(parameters.posonlyargs)
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=empty if index < required else None,
+            ) for index, item in enumerate(positional)]
+            declared.extend(inspect.Parameter(
+                item.arg, inspect.Parameter.KEYWORD_ONLY,
+                default=empty if default is None else None,
+            ) for item, default in zip(parameters.kwonlyargs, parameters.kw_defaults))
+            try:
+                inspect.Signature(declared).bind(*arguments, **keyword_arguments)
+            except (TypeError, ValueError):
+                continue
+            return
         raise DasExtensionError(
             f"lightop.norm.{name} builtin lacks a compatible documented "
             f"{len(arguments)}-argument call signature"
         ) from error
     else:
-        signature.bind(*arguments)
+        signature.bind(*arguments, **keyword_arguments)
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    _validate_lightop_functions(lightop_norm, (
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ))
+
+
+def _validate_lightop_gemma_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, (
+        ("gemma_rmsnorm", (object(), object(), 1e-6)),
+        ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
+    ))
+
+
+def _validate_lightop_gated_norm(lightop_norm: object) -> None:
+    _validate_lightop_functions(lightop_norm, ((
+        "layer_norm_fwd_1pass_opt",
+        (
+            object(), object(), object(), None, object(), None, object(),
+            128, 128, 128, 1, 128, 1e-6, 128, 1, False, True, True, True, "silu",
+        ),
+    ),))
+
+
+def _validate_lightop_functions(lightop_norm, signatures):
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -100,20 +141,40 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
         )):
             raise DasExtensionError(f"lightop.norm.{name} must be synchronous")
         try:
-            _require_rms_call_arity(function, name, arguments)
+            _require_rms_call_arity(
+                function, name, arguments,
+                {"out": object()} if name == "gemma_rmsnorm" else None,
+            )
         except (TypeError, ValueError) as error:
+            expected_abi = (
+                "(x, weight, epsilon, out=out) Gemma RMS ABI"
+                if name == "gemma_rmsnorm"
+                else f"{'four' if len(arguments) == 4 else len(arguments)}-positional-argument RMS ABI"
+            )
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {expected_abi} unavailable: lightop.norm.{name}"
             ) from error
 
 
 def get_lightop_norm():
     """Resolve and validate the vendor only when its capability is requested."""
+    return _get_lightop_provider("rms", _validate_lightop_norm)
+
+
+def get_lightop_gemma_norm():
+    return _get_lightop_provider("gemma", _validate_lightop_gemma_norm)
+
+
+def get_lightop_gated_norm():
+    return _get_lightop_provider("gated", _validate_lightop_gated_norm)
+
+
+def _get_lightop_provider(capability, validate):
     from .rms_provider import get_provider, check_provider_health
 
     global _provider_health
     _provider_health = check_provider_health
-    return get_provider(_import_module, _validate_lightop_norm)
+    return get_provider(_import_module, validate, capability=capability)
 
 
 def check_health() -> None:
@@ -121,13 +182,17 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    for mod in (_gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module):
+        mod_health = getattr(mod, "check_health", None)
+        if mod_health is not None:
+            mod_health()
     _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
-    global _activated
+    global _activated, _gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
@@ -135,6 +200,8 @@ def activate_extension(context: ExtensionContext) -> None:
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
+        # Default-enabled model optimizations admit their own APIs on first
+        # eligible use. They must not require unused optional exports at startup.
         if provider_required:
             get_lightop_norm()
         if _activated:
@@ -165,6 +232,8 @@ def activate_extension(context: ExtensionContext) -> None:
         try:
             register_compile_factors(_import_module("vllm.envs"))
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.gemma_rms_norm")
+            _import_module("hcu_vllm_das.rms_norm_gated")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
@@ -172,6 +241,35 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot register DAS operator capabilities: {error}"
             ) from error
+
+        try:
+            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
+            gdn_conv1d.install()
+        except Exception as error:
+            raise DasExtensionError(
+                f"cannot install the HCU causal conv1d provider: {error}"
+            ) from error
+        _gdn_conv1d_module = gdn_conv1d
+        try:
+            gdn_prefill = _import_module("hcu_vllm_das.gdn_prefill")
+            gdn_prefill.install()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU GDN prefill provider: {error}"
+            ) from error
+        _gdn_prefill_module = gdn_prefill
+        try:
+            gdn_decode = _import_module("hcu_vllm_das.gdn_decode")
+            gdn_decode.install()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU GDN decode provider: {error}"
+            ) from error
+        _gdn_decode_module = gdn_decode
         _activated = True
 
 

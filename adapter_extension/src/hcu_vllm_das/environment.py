@@ -11,6 +11,18 @@ _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
+_GEMMA_RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"
+_GEMMA_RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"
+_RMS_NORM_GATED_SWITCH = "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED"
+_RMS_NORM_GATED_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_GATED_ENABLED"
+_CAUSAL_CONV1D_SWITCH = "VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D"
+_CAUSAL_CONV1D_COMPILE_FACTOR = "VLLM_HCU_DAS_CAUSAL_CONV1D_ENABLED"
+_GDN_PREFILL_BACKEND_SWITCH = "VLLM_HCU_GDN_PREFILL_BACKEND"
+_GDN_PREFILL_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_PREFILL_BACKEND"
+_GDN_DECODE_BACKEND_SWITCH = "VLLM_HCU_GDN_DECODE_BACKEND"
+_GDN_DECODE_BACKEND_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_DECODE_BACKEND"
+_GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
+_GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
@@ -43,6 +55,105 @@ def rms_norm_enabled() -> bool:
     master_enabled = custom_ops_enabled()
     child_enabled = _flag(_RMS_NORM_SWITCH, default=False)
     return master_enabled and child_enabled
+
+
+def gemma_rms_norm_enabled() -> bool:
+    """Return whether the LightOp GemmaRMSNorm path is enabled.
+
+    Enabled by default for the Gemma norm owner. Explicit master or child OFF
+    values retain the official path without changing other operator defaults.
+    """
+
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=True)
+    return master_enabled and child_enabled
+
+
+def rms_norm_gated_enabled() -> bool:
+    """Return whether the LightOp Qwen gated RMSNorm path is enabled.
+
+    Enabled by default for Qwen3.5/3.6 GDN; explicit master or child OFF
+    values retain the official FLA Triton path.
+    """
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_RMS_NORM_GATED_SWITCH, default=True)
+    return master_enabled and child_enabled
+
+
+def causal_conv1d_enabled() -> bool:
+    """Return whether the HCU causal conv1d prefill kernel is enabled.
+
+    Like v0.28, enable this provider without environment setup. Explicit master
+    or child OFF values retain the official implementation.
+    """
+
+    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    child_enabled = _flag(_CAUSAL_CONV1D_SWITCH, default=True)
+    return master_enabled and child_enabled
+
+
+def gdn_master_enabled() -> bool:
+    """Return whether the process-wide custom-ops master gate allows GDN routing."""
+    return _flag(_MASTER_SWITCH, default=True)
+
+
+def gdn_prefill_backend() -> str:
+    """Return the HCU GDN prefill backend under the master gate.
+
+    Defaults to ``hcu-aiter`` (with runtime fallback to ``hcu-boltops`` then
+    official ``triton``). Explicit master OFF rolls back to ``triton``.
+    """
+    if not _flag(_MASTER_SWITCH, default=True):
+        return "triton"
+    raw = os.environ.get(_GDN_PREFILL_BACKEND_SWITCH)
+    if raw is None:
+        return "hcu-aiter"
+    normalized = raw.strip().lower()
+    if normalized in _GDN_BACKENDS:
+        return normalized
+    raise ValueError(
+        f"{_GDN_PREFILL_BACKEND_SWITCH} must be one of "
+        f"{sorted(_GDN_BACKENDS)}, got {raw!r}"
+    )
+
+
+def gdn_prefill_compile_identity() -> str:
+    """Compile-cache identity reflecting resolved prefill GDN providers and sources."""
+    from . import gdn_prefill
+
+    return gdn_prefill.compile_identity()
+
+
+def gdn_decode_backend() -> str:
+    """Return the HCU GDN decode backend under the master gate.
+
+    Defaults to ``hcu-aiter`` (with runtime fallback to ``hcu-boltops`` then
+    official ``triton``). Explicit master OFF rolls back to ``triton``.
+    """
+    if not _flag(_MASTER_SWITCH, default=True):
+        return "triton"
+    raw = os.environ.get(_GDN_DECODE_BACKEND_SWITCH)
+    if raw is None:
+        return "hcu-aiter"
+    normalized = raw.strip().lower()
+    if normalized in _GDN_BACKENDS:
+        return normalized
+    raise ValueError(
+        f"{_GDN_DECODE_BACKEND_SWITCH} must be one of "
+        f"{sorted(_GDN_BACKENDS)}, got {raw!r}"
+    )
+
+
+def gdn_decode_compile_identity() -> str:
+    """Compile-cache identity reflecting resolved decode GDN providers and sources."""
+    from . import gdn_decode
+
+    return gdn_decode.compile_identity()
+
+
+def gdn_model_routing_compile_identity() -> str:
+    """Invalidate model graphs when routing or gated-norm metadata changes."""
+    return "qwen-gdn-model-v3"
 
 
 def fp8_fusions_enabled() -> bool:
@@ -107,6 +218,12 @@ def register_compile_factors(vllm_envs: object) -> None:
         raise RuntimeError("vLLM environment compile-factor registry is unavailable")
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
+        _GEMMA_RMS_NORM_COMPILE_FACTOR: gemma_rms_norm_enabled,
+        _RMS_NORM_GATED_COMPILE_FACTOR: rms_norm_gated_enabled,
+        _CAUSAL_CONV1D_COMPILE_FACTOR: causal_conv1d_enabled,
+        _GDN_PREFILL_BACKEND_COMPILE_FACTOR: gdn_prefill_compile_identity,
+        _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
+        _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.
@@ -118,7 +235,12 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "fp8_fusions_enabled", "register_compile_factors"]
+           "rms_norm_enabled", "gemma_rms_norm_enabled", "rms_norm_gated_enabled",
+           "causal_conv1d_enabled", "gdn_master_enabled",
+           "gdn_prefill_backend", "gdn_prefill_compile_identity",
+           "gdn_decode_backend", "gdn_decode_compile_identity",
+           "fp8_fusions_enabled",
+           "register_compile_factors"]
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
