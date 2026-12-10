@@ -3061,27 +3061,44 @@ def test_hcu_gathered_lse_scales_padding_and_aliases(
 
 
 @pytest.mark.parametrize(
-    ("flag", "is_gfx936", "oversized", "expect_triton"),
+    ("flag", "is_gfx936", "case", "expected_path"),
     [
-        (False, True, False, True),   # flag off -> Triton fallback
-        (True, True, False, False),   # flag on + gfx936 + in-bounds -> native PA
-        (True, False, False, True),   # gfx938 -> Triton fallback
-        (True, True, True, True),     # span > qualified bound -> Triton + warning
+        (False, True, "default", "triton"),
+        (True, False, "default", "triton"),
+        (True, True, "default", "native"),
+        (True, True, "fp16", "native"),
+        (True, True, "out_none", "native"),
+        (True, True, "mtp", "native"),
+        (True, True, "span_at_limit", "native"),
+        (True, True, "span_above_limit", "triton"),
+        (True, True, "oversized", "triton"),
+        (True, True, "value_oversized", "triton"),
+        (True, True, "hnd", "triton"),
+        (True, True, "cpu", "triton"),
+        (True, True, "key_inner_stride", "triton"),
+        (True, True, "value_inner_stride", "triton"),
+        (True, True, "overlapping_pages", "triton"),
+        (True, True, "different_page_strides", "triton"),
+        (True, True, "query_stride", "triton"),
+        (True, True, "output_stride", "triton"),
+        (True, True, "strided_metadata", "native"),
+        (True, True, "dropout", "reject"),
+        (True, True, "lse", "reject"),
+        (True, True, "softcap", "triton"),
     ],
 )
 def test_fa_utils_d256_native_pa_gate(
     monkeypatch: pytest.MonkeyPatch,
     flag: bool,
     is_gfx936: bool,
-    oversized: bool,
-    expect_triton: bool,
+    case: str,
+    expected_path: str,
 ) -> None:
-    import vllm_hcu.v1.attention.backends.fa_utils as fa_utils
-
+    fa_utils, _ = _load_hcu_fa_utils_module(
+        monkeypatch, kv_cache_layout="HND" if case == "hnd" else "NHD",
+    )
     monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", flag)
     monkeypatch.setattr(fa_utils, "_is_gfx936_device", lambda _idx: is_gfx936)
-    monkeypatch.setattr(fa_utils, "_flash_attn_layout", lambda: "bshd")
-
     called: list[str] = []
     warnings_logged: list[str] = []
 
@@ -3093,43 +3110,105 @@ def test_fa_utils_d256_native_pa_gate(
         q, k, v, cu_seqlens_q=None, max_seqlen_q=0, seqused_k=None,
         max_seqlen_k=0, block_table=None, out=None, layout="bshd",
         softcap=0.0, q_v=None, cp_world_size=1, return_attn_probs=False,
+        dropout_p=0.0, return_softmax_lse=False, **kwargs,
     ):
         called.append("native")
-        return out
+        assert layout == "bshd"
+        for tensor in (cu_seqlens_q, seqused_k, block_table, *kwargs.values()):
+            if isinstance(tensor, torch.Tensor):
+                assert tensor.is_contiguous()
+        return q if out is None else out
 
-    monkeypatch.setattr(fa_utils, "_softcap_b16_paged_fwd", fake_triton)
+    if expected_path != "reject":
+        monkeypatch.setattr(fa_utils, "_softcap_b16_paged_fwd", fake_triton)
+    monkeypatch.setattr(
+        fa_utils, "run_paged_attention",
+        lambda *args, **kwargs: pytest.fail("D256 gate entered PA adapter"),
+    )
     monkeypatch.setattr(
         fa_utils.logger, "warning_once",
-        lambda msg, *args, **kwargs: warnings_logged.append(msg % args if args else msg),
+        lambda msg, *args, **kwargs: warnings_logged.append(
+            msg % args if args else msg
+        ),
     )
 
-    wrapped = fa_utils._with_kv_cache_layout(fake_native, "flash_attn_varlen_func")
-    kv_shape = (40000, 2, 64, 2, 256) if oversized else (4, 2, 64, 2, 256)
-    kv_dev = "meta" if oversized else "cpu"
-    kv_cache = torch.empty(kv_shape, dtype=torch.bfloat16, device=kv_dev)
+    # Large cache shapes stay on meta; only the dispatcher executes in this test.
+    pages = {
+        "span_at_limit": 20000, "span_above_limit": 20001,
+        "oversized": 40000,
+    }.get(case, 4)
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    kv_cache = torch.empty((pages, 2, 64, 2, 256), dtype=dtype, device="meta")
     k_cache, v_cache = kv_cache.unbind(1)
+    if case in ("key_inner_stride", "value_inner_stride"):
+        strided = torch.empty((4, 64, 2, 512), dtype=dtype, device="meta")[..., ::2]
+        if case == "key_inner_stride":
+            k_cache = strided
+        else:
+            v_cache = strided
+    if case == "overlapping_pages":
+        strides = (256, *k_cache.stride()[1:])
+        k_cache = k_cache.as_strided(k_cache.shape, strides)
+        v_cache = v_cache.as_strided(v_cache.shape, strides)
+    if case in ("different_page_strides", "value_oversized"):
+        page_stride = 3 * 64 * 2 * 256
+        if case == "value_oversized":
+            page_stride = 1_500_000_000
+        v_cache = torch.empty_strided(
+            v_cache.shape, (page_stride, *v_cache.stride()[1:]),
+            dtype=dtype, device="meta",
+        )
 
-    # Fake q.is_cuda=True on CPU tensor via subclass / property mock
     class _FakeCudaTensor(torch.Tensor):
         @property
         def is_cuda(self) -> bool:
             return True
 
-    q = torch.empty((2, 16, 256), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
-    out = torch.empty((2, 16, 256), dtype=torch.bfloat16)
-    cu_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    max_q = 2 if case == "mtp" else 1
+    q = torch.empty((2 * max_q, 16, 256), dtype=dtype)
+    if case == "query_stride":
+        q = torch.empty((2, 16, 512), dtype=dtype)[..., ::2]
+    if case != "cpu":
+        q = q.as_subclass(_FakeCudaTensor)
+    out = torch.empty(q.shape, dtype=dtype)
+    if case == "output_stride":
+        out = torch.empty((2, 16, 512), dtype=dtype)[..., ::2]
+    elif case == "out_none":
+        out = None
+    cu_q = torch.tensor([0, max_q, 2 * max_q], dtype=torch.int32)
     seqused_k = torch.tensor([16, 16], dtype=torch.int32)
     bt = torch.zeros((2, 1), dtype=torch.int32)
+    extras = {}
+    if case == "strided_metadata":
+        cu_q = torch.tensor([0, -1, 1, -1, 2, -1], dtype=torch.int32)[::2]
+        seqused_k = torch.full((4,), 16, dtype=torch.int32)[::2]
+        bt = torch.zeros((2, 4), dtype=torch.int32)[:, ::2]
+        extras["alibi_slopes"] = torch.zeros(32)[::2]
+        for name in ("q_descale", "k_descale", "v_descale"):
+            extras[name] = torch.ones(4).reshape(2, 2).t()
+    elif case == "dropout":
+        extras["dropout_p"] = 0.1
+    elif case == "lse":
+        extras["return_softmax_lse"] = True
+    elif case == "softcap":
+        extras["softcap"] = 5.0
 
-    wrapped(
+    wrapped = fa_utils._with_kv_cache_layout(fake_native, "flash_attn_varlen_func")
+    arguments = dict(
         q=q, k=k_cache, v=v_cache, out=out,
-        cu_seqlens_q=cu_q, max_seqlen_q=1,
-        seqused_k=seqused_k, max_seqlen_k=16,
-        block_table=bt,
+        cu_seqlens_q=cu_q, max_seqlen_q=max_q,
+        seqused_k=seqused_k, max_seqlen_k=16, block_table=bt, **extras,
     )
-    assert called == (["triton"] if expect_triton else ["native"])
-    if oversized and flag and is_gfx936:
-        assert any("qualified bound" in w for w in warnings_logged)
+    if expected_path == "reject":
+        with pytest.raises(NotImplementedError, match="dropout or returning"):
+            wrapped(**arguments)
+        assert not called
+    else:
+        result = wrapped(**arguments)
+        assert result is (q if out is None else out)
+        assert called == [expected_path]
+    if case in ("span_above_limit", "oversized"):
+        assert any("qualified bound" in warning for warning in warnings_logged)
 
 
 @pytest.mark.parametrize("result_kind", ["new", "tuple", "out", "none"])

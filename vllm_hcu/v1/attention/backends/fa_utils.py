@@ -27,15 +27,11 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 _require_compatible_flash_attn()
 logger = init_logger(__name__)
 _D256_NATIVE_PA = hcu_envs.VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA
-# Largest KV cache element span qualified for the gfx936 D256 native PA path.
-#
-# The vendor paged_attention indexes by elements, not bytes, so the relevant
-# bound is 2^31 elements. We deliberately stop well short of it: the path was
-# validated against an FP32 oracle up to 20,000 pages (element span 1.31e9,
-# max_err 1.3e-5 at page 19,999), and nothing qualifies the 1.31e9..2^31 range.
-# Caches larger than this fall back to Triton with a warning rather than
-# silently trusting unvalidated indexing.
-_D256_NATIVE_PA_MAX_SPAN = 1_500_000_000
+# Conservative element span qualified on gfx936: 20,000 interleaved K/V
+# pages with 64 tokens, two KV heads and D256. The last physical page was
+# checked against an FP32 oracle. Do not admit spans beyond that experiment
+# merely because they remain below the theoretical signed-32-bit limit.
+_D256_NATIVE_PA_MAX_SPAN = 20_000 * 2 * 64 * 2 * 256
 
 
 @functools.cache
@@ -288,14 +284,21 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                             and _flash_attn_layout() == "bshd"
                             and q.is_cuda
                             and _is_gfx936_device(q.device.index)
+                            # Direct PA ignores dropout and never returns LSE.
+                            # Preserve the Triton fallback's explicit rejection.
+                            and parameters.get("dropout_p", 0.0) == 0.0
+                            and not parameters.get("return_softmax_lse", False)
                         ):
                             out_t = parameters.get("out")
                             nheads_kv = key_cache.shape[2]
                             # Require the LBNHC page layout native PA assumes:
                             # packed within a page, only dim 0 may be strided.
+                            page_elements = 64 * nheads_kv * 256
                             layout_ok = (
                                 key_cache.stride()[1:] == (nheads_kv * 256, 256, 1)
                                 and v.stride()[1:] == (nheads_kv * 256, 256, 1)
+                                and key_cache.stride(0) >= page_elements
+                                and v.stride(0) == key_cache.stride(0)
                                 and q.is_contiguous()
                                 and (out_t is None or out_t.is_contiguous())
                             )
@@ -323,13 +326,23 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                             # kernel indexes by elements, so that test is too
                             # strict here and would send us back to Triton.
                             # Safety now rests on the element-span bound above.
+                            # Bypass only the cache/page-table adaptation.
+                            # Native PA reads metadata as dense arrays, even
+                            # though gfx936 accepts the strided K/V pages.
+                            for parameter in (
+                                "block_table", "seqused_k", "cu_seqlens_q",
+                                "cu_seqlens_k", "alibi_slopes", "q_descale",
+                                "k_descale", "v_descale",
+                            ):
+                                tensor = parameters.get(parameter)
+                                if isinstance(tensor, torch.Tensor):
+                                    parameters[parameter] = tensor.contiguous()
                             parameters["layout"] = "bshd"
                             return function(**parameters)
                         # Qwen3.5 uses D256. Its strided cache cannot enter PA,
                         # and the native prefix fallback is qualified for D128.
                         return _softcap_b16_paged_fwd(parameters)
-                    else:
-                        return _strided_b16_paged_fwd(parameters)
+                    return _strided_b16_paged_fwd(parameters)
         layout = _flash_attn_layout()
         if layout == "bhsd":
             key_cache = args[1] if len(args) > 1 else kwargs.get("k")
