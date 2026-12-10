@@ -175,6 +175,8 @@ def gpu_mask(value):
 
 def commands(args):
     pd_scripts = args.pd_scripts.resolve()
+    router_script = (args.router_script or pd_scripts / "first_token_router/pd_proxy.py").resolve()
+    require(router_script.is_file(), f"Missing external Router script {router_script}")
     serve = pd_scripts / "serve_pd.sh"
     require(serve.is_file(), f"Missing serving script {serve}")
     env = os.environ.copy()
@@ -205,7 +207,7 @@ def commands(args):
         "P": (["bash", str(serve), "p"], env | {"PD_GPU_SET": ",".join(map(str, args.p_gpus))}),
         "D": (["bash", str(serve), "d"], env | {"PD_GPU_SET": ",".join(map(str, args.d_gpus))}),
         "Router": ([
-            sys.executable, "-u", str(ROOT / "tools/mooncake_first_token_proxy.py"),
+            sys.executable, "-u", str(router_script),
             "--prefill", p_url, str(args.bootstrap_port),
             "--decode", d_url, "--host", "127.0.0.1", "--port", str(args.router_port),
         ], env),
@@ -282,6 +284,7 @@ def main():
     run = modes.add_parser("run", help="Start P, D, and Router in the current container, then test")
     run.add_argument("--plan", action="store_true", help="Print commands without starting a service")
     run.add_argument("--pd-scripts", type=Path, default=DEFAULT_PD_SCRIPTS)
+    run.add_argument("--router-script", type=Path, help="Path to the deployed first-token Router")
     run.add_argument("--adapter-source", type=Path)
     run.add_argument("--expert-map", type=Path, default=DEFAULT_MAP)
     run.add_argument("--p-gpus", type=gpu_mask, default="0,1,2,3")

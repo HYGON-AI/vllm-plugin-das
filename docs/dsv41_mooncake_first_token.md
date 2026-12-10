@@ -10,11 +10,11 @@ D to `kv_consumer`. The D connector uses PCP1 with Layer Split disabled. Use
 compatible cache layouts and the same DSpark context-transfer setting on the
 two servers.
 
-Run the standalone Router from this checkout with the DAS adapter extension
-installed in its Python environment.
+Run the separately deployed first-token Router inside the container. The example uses
+the shared PD scripts directory mounted under `/workspace`.
 
 ```bash
-python -u tools/mooncake_first_token_proxy.py \
+python -u /workspace/dsv41_w4a8_heads_20261127/pd_overlap/first_token_router/pd_proxy.py \
     --prefill http://P:6541 29019 \
     --decode http://D:8020 \
     --host 127.0.0.1 --port 10470
@@ -117,7 +117,8 @@ python tools/smoke_dsv41_pd_first_token.py run --plan
 python tools/smoke_dsv41_pd_first_token.py run --output /workspace/pd_first_token_smoke
 ```
 
-Use `--pd-scripts` and `--expert-map` when those files are mounted elsewhere.
+Use `--router-script` to select a different deployed Router path. Use `--pd-scripts`
+and `--expert-map` when those files are mounted elsewhere.
 Use `probe --router-url http://127.0.0.1:10470` to test a stack started
 separately. The smoke sends streaming requests with output limits 1, 2 and
 16. It checks the P marker and Token ID, the continued stream, final usage
