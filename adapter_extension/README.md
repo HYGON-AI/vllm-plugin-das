@@ -751,21 +751,30 @@ recorded models and recipes. Layouts other than LBHNC and LBNHC are not claimed.
 
 ## RMSNorm eligibility
 
-Provider admission checks the actual four-positional-argument call ABI before
-compile-factor or operator publication. It accepts normal Python signatures and,
-only for uninspectable native builtins, a compatible concrete declaration from
-generated binding documentation, including overloads and optional additions.
-Declarations are parsed without evaluating annotations or defaults. Missing or
-incompatible documentation, uninspectable Python callables, and asynchronous or
-generator providers are rejected. Explicit RMS opt-in, a required `das-hcu` extension, or a required
-`lightop-rms-norm` capability performs these checks before registration.
-With RMS disabled and no explicit requirement, registration retains the official
-fallback and compile factor without importing LightOp. If later enabled, the
-first eligible eager custom-op call resolves and validates the provider once
-per process; ABI/import failures are latched rather than silently falling back.
-The read-only extension health checker reports prior provider failures without
-loading or repairing a provider. Direct custom-op calls also require admission.
-See [optional-provider loading](../docs/validation/vllm033-rms-lazy-provider.md).
+Provider admission checks the actual call ABI before compile-factor or operator
+publication. Plain RMS functions use four positional arguments; Gemma norm uses
+`gemma_rmsnorm(x, weight, epsilon, out=out)` and its fused variant uses four
+positional arguments. Keyword-only `out` and providers returning `None` after
+writing the output are supported. Normal Python signatures and compatible concrete
+native binding declarations are accepted; incompatible, asynchronous or generator
+providers are rejected without invoking the kernel.
+
+The Qwen3.5 Gemma and GDN paths default to ON (see the switch table below).
+Consequently, base-extension activation normally requires `lightop.norm` with
+`gemma_rmsnorm`, `gemma_fused_add_rmsnorm`, `rms_norm`, and
+`fused_add_rms_norm`, plus `causal_conv1d.causal_conv1d_fn_hcu`. Missing native
+dependencies fail activation rather than surfacing on the first request.
+Explicit ordinary RMS opt-in or a required `das-hcu`/`lightop-rms-norm`
+capability also preflights the plain RMS provider. With both norm paths disabled
+and no explicit requirement, registration does not import LightOp.
+
+Provider admission is serialized per process. Enabling Gemma after plain RMS
+admission triggers an additional serialized ABI check. Both initial failures and
+late Gemma failures are retained: direct and Adapter aggregate health checks
+continue reporting them even after switches are disabled, without loading,
+retrying or repairing the provider. Restart after correcting a failed dependency.
+See [optional-provider loading](../docs/validation/vllm033-rms-lazy-provider.md)
+for the original plain-RMS lifecycle validation.
 Admission neither invokes a provider nor proves kernel, Graph or model correctness.
 
 Compiled calls delegate to Core's complete RMSNorm IR, including its compiler
@@ -785,9 +794,9 @@ The eager LightOp RMSNorm path is selected only when all of the following hold:
 - input, weight, and optional residual use the same dtype; and
 - an optional residual has the same shape as the input.
 
-All other cases use vLLM's native RMSNorm implementation. `GemmaRMSNorm`,
-`RMSNormGated`, quantized fusion, model patches, and performance claims are out
-of scope for this release.
+All other cases use vLLM's native RMSNorm implementation. `RMSNormGated`,
+quantized fusion, model patches, and performance claims are out of scope for
+this section. Gemma eligibility is documented below.
 
 The optional eager ordinary and fused RMSNorm paths retain eager native IR's rounding
 order: normalize in FP32, cast to the input/weight dtype, then multiply by the
@@ -799,26 +808,70 @@ oracle, especially before INT8 activation quantization.
 See the scoped [rounding validation](../docs/validation/vllm033-rms-rounding.md)
 for the regression, model results, and component cost.
 
-## Opt in and rollback
+## Qwen3.5 GemmaRMSNorm and GDN causal conv1d
 
-The optimized path defaults to OFF. Enable it explicitly; the master switch
-remains the highest-priority rollback and returns RMSNorm to vLLM's complete
-implementation without uninstalling the plugin:
+GemmaRMSNorm defaults to LightOp for contiguous CUDA BF16/FP16 inputs and
+weights on the same device, matching hidden width, matching optional residual
+shape/dtype/device, and disabled batch-invariant mode. Its raw weight follows Gemma's `(1 + weight)` convention.
+The ordinary call writes into an independent output buffer. The fused call owns
+copies of both inputs so EAGLE auxiliary hidden states sharing their storage are
+not overwritten. Compiled Gemma execution retains Core's complete IR path.
+
+GDN prefill installs the HCU causal conv1d provider through the Core module's
+single imported symbol; no Core source files are changed. It claims 2-D CUDA
+FP16/BF16/FP32 inputs with matching weight/bias/state dtypes, non-empty
+`query_start_loc`, and supported activation (`None`, `"silu"`, `"swish"`, or
+boolean normalized to `"silu"`/`None`). Its defaults match Core's
+`PAD_SLOT_ID` (`-1`) and `NULL_BLOCK_ID` (`0`); when `cache_indices` is
+provided with a distinct non-None `null_block_id`, those entries are remapped
+out-of-place on device to `pad_slot_id` so reserved null rows are skipped
+without mutating `conv_states` or caller indices. Disabled or unsupported calls
+(such as mixed-dtype `mamba_cache_dtype=float32` states or CPU tensors) retain
+Core's implementation and all original arguments.
+
+The claimed HCU GDN path currently supports eager execution only. A compiled
+call fails explicitly with an instruction to use `--enforce-eager`; it never
+silently substitutes the Core HCU Triton path, which failed the scoped GDN
+numerical check. Preserving Core for unsupported/null-row cases is a semantic
+fallback, not a numerical qualification of those serving configurations.
+
+## Defaults, opt in and rollback
+
+Defaults are implemented in code; no shell exports are required for Gemma/GDN.
+
+| Variable | Unset behavior | Explicit OFF |
+| --- | --- | --- |
+| `VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM` | Gemma LightOp enabled | `0` retains Core Gemma norm |
+| `VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D` | HCU GDN conv1d enabled | `0` retains Core conv1d |
+| `VLLM_HCU_USE_CUSTOM_RMS_NORM` | Ordinary RMS LightOp disabled | `0` retains Core RMSNorm |
+| `VLLM_HCU_USE_CUSTOM_OPS` | Per-path defaults above; existing other-path defaults unchanged | `0` disables Gemma, GDN and ordinary RMS optimizations |
+
+Boolean spellings `1/true/yes/on` and `0/false/no/off` are accepted,
+case-insensitively with surrounding whitespace ignored. Invalid values fail
+explicitly. Master OFF overrides child ON. Effective policy participates in
+normal/AOT cache identity; default ON and explicit ON share the same identity.
+Set policy before starting the process; restart to change serving policy.
 
 ```bash
-# Explicitly enable the retained RMSNorm candidate.
+# Optional: explicitly enable ordinary RMSNorm (still defaults OFF).
 export VLLM_HCU_USE_CUSTOM_OPS=1
 export VLLM_HCU_USE_CUSTOM_RMS_NORM=1
 
-# Roll back the optional RMSNorm custom operators.
+# Selective rollback of the default-enabled Qwen3.5 providers.
+export VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM=0
+export VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D=0
+
+# Or disable all three custom operator paths.
 export VLLM_HCU_USE_CUSTOM_OPS=0
 
-# Or roll back only the LightOp RMSNorm path.
-export VLLM_HCU_USE_CUSTOM_RMS_NORM=0
-
-# Roll back FlashAttention without changing the Plugin installation.
-vllm serve /model/Qwen2-0.5B-Instruct --attention-backend TRITON_ATTN
+# Qualified eager GDN execution; default Gemma/GDN switches need no exports.
+vllm serve /model/Qwen3.5-4B --enforce-eager
 ```
+
+The default-enabled Gemma/GDN device checks run in the HCU tier without extra
+`LIVE` switches. Component numerics and input/state contracts do not establish
+end-to-end model quality, EAGLE acceptance rate, compiled GDN support, or serving
+performance on an untested stack.
 
 Device acceptance for v0.33 is tracked separately in the
 [current validation record](../docs/validation/vllm033-upgrade.md).

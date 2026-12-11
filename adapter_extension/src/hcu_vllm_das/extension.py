@@ -14,7 +14,12 @@ from hcu_adapter.extensions import (
     ExtensionSpec,
 )
 
-from .environment import register_compile_factors, rms_norm_enabled
+from .environment import (
+    gemma_rms_norm_enabled,
+    register_compile_factors,
+    rms_norm_enabled,
+    validate_compile_factors,
+)
 from .version import TARGET_VLLM_RELEASE
 
 
@@ -23,6 +28,7 @@ _IMPLEMENTED_EXTENSION_API_VERSION = 1
 _activation_lock = threading.Lock()
 _activated = False
 _provider_health = None
+_gdn_conv1d_module = None
 
 
 class DasExtensionError(RuntimeError):
@@ -50,7 +56,25 @@ def _require_callable(owner: object, name: str, qualified_name: str) -> None:
         raise DasExtensionError(f"required callable is unavailable: {qualified_name}")
 
 
-def _require_rms_call_arity(function, name, arguments):
+def _require_oot_norm_class(vllm_layernorm: object, class_name: str) -> None:
+    qualified = f"vllm.model_executor.layers.layernorm.{class_name}"
+    norm_cls = getattr(vllm_layernorm, class_name, None)
+    _require_callable(norm_cls, "register_oot", f"{qualified}.register_oot")
+    if not isinstance(norm_cls, type):
+        raise DasExtensionError(f"required class is unavailable: {qualified}")
+    register_oot = getattr(norm_cls, "register_oot")
+    try:
+        # Fail closed without invoking a hook that could publish global state.
+        inspect.signature(register_oot).bind(object())
+    except (TypeError, ValueError) as error:
+        raise DasExtensionError(
+            f"required one-argument decorator ABI unavailable: "
+            f"{qualified}.register_oot"
+        ) from error
+
+
+def _require_rms_call_arity(function, name, arguments, keyword_arguments=None):
+    keyword_arguments = keyword_arguments or {}
     try:
         signature = inspect.signature(function)
     except (TypeError, ValueError) as error:
@@ -76,22 +100,41 @@ def _require_rms_call_arity(function, name, arguments):
                 continue
             positional = parameters.posonlyargs + parameters.args
             required = len(positional) - len(parameters.defaults)
-            if (required <= len(arguments) <= len(positional)
-                    and all(default is not None for default in parameters.kw_defaults)):
-                return
+            empty = inspect.Parameter.empty
+            declared = [inspect.Parameter(
+                item.arg,
+                inspect.Parameter.POSITIONAL_ONLY if index < len(parameters.posonlyargs)
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=empty if index < required else None,
+            ) for index, item in enumerate(positional)]
+            declared.extend(inspect.Parameter(
+                item.arg, inspect.Parameter.KEYWORD_ONLY,
+                default=empty if default is None else None,
+            ) for item, default in zip(parameters.kwonlyargs, parameters.kw_defaults))
+            try:
+                inspect.Signature(declared).bind(*arguments, **keyword_arguments)
+            except (TypeError, ValueError):
+                continue
+            return
         raise DasExtensionError(
             f"lightop.norm.{name} builtin lacks a compatible documented "
             f"{len(arguments)}-argument call signature"
         ) from error
     else:
-        signature.bind(*arguments)
+        signature.bind(*arguments, **keyword_arguments)
 
 
 def _validate_lightop_norm(lightop_norm: object) -> None:
-    for name, arguments in (
+    signatures = [
         ("rms_norm", (object(), object(), 1e-6, object())),
         ("fused_add_rms_norm", (object(), object(), object(), 1e-6)),
-    ):
+    ]
+    if gemma_rms_norm_enabled():
+        signatures.extend([
+            ("gemma_rmsnorm", (object(), object(), 1e-6)),
+            ("gemma_fused_add_rmsnorm", (object(), object(), object(), 1e-6)),
+        ])
+    for name, arguments in signatures:
         _require_callable(lightop_norm, name, f"lightop.norm.{name}")
         function = getattr(lightop_norm, name)
         implementations = (function,) if inspect.isroutine(function) else (function, function.__call__)
@@ -100,20 +143,32 @@ def _validate_lightop_norm(lightop_norm: object) -> None:
         )):
             raise DasExtensionError(f"lightop.norm.{name} must be synchronous")
         try:
-            _require_rms_call_arity(function, name, arguments)
+            _require_rms_call_arity(
+                function, name, arguments,
+                {"out": object()} if name == "gemma_rmsnorm" else None,
+            )
         except (TypeError, ValueError) as error:
+            expected_abi = (
+                "(x, weight, epsilon, out=out) Gemma RMS ABI"
+                if name == "gemma_rmsnorm"
+                else "four-positional-argument RMS ABI"
+            )
             raise DasExtensionError(
-                f"required four-positional-argument RMS ABI unavailable: lightop.norm.{name}"
+                f"required {expected_abi} unavailable: lightop.norm.{name}"
             ) from error
 
 
 def get_lightop_norm():
     """Resolve and validate the vendor only when its capability is requested."""
-    from .rms_provider import get_provider, check_provider_health
+    from .rms_provider import get_provider, check_provider_health, validate_gemma_provider
 
     global _provider_health
     _provider_health = check_provider_health
-    return get_provider(_import_module, _validate_lightop_norm)
+    provider = get_provider(_import_module, _validate_lightop_norm)
+    # Recheck optional APIs if Gemma was enabled after provider admission.
+    if gemma_rms_norm_enabled():
+        validate_gemma_provider(provider, _validate_lightop_norm)
+    return provider
 
 
 def check_health() -> None:
@@ -121,17 +176,21 @@ def check_health() -> None:
         raise DasExtensionError("DAS RMS extension has not activated")
     if _provider_health is not None:
         _provider_health()
+    gdn_health = getattr(_gdn_conv1d_module, "check_health", None)
+    if gdn_health is not None:
+        gdn_health()
     _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").check_health()
 
 
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
-    global _activated
+    global _activated, _gdn_conv1d_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
+            or gemma_rms_norm_enabled()
             or "das_hcu" in context.requested_extensions
             or "lightop-rms-norm" in context.requested_capabilities
         )
@@ -150,21 +209,46 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot import required vLLM 0.33 operator API: {error}"
             ) from error
-        rms_norm = getattr(vllm_layernorm, "RMSNorm", None)
-        _require_callable(
-            rms_norm,
-            "register_oot",
-            "vllm.model_executor.layers.layernorm.RMSNorm.register_oot",
-        )
+        _require_oot_norm_class(vllm_layernorm, "RMSNorm")
+        _require_oot_norm_class(vllm_layernorm, "GemmaRMSNorm")
         _require_callable(
             torch_utils,
             "direct_register_custom_op",
             "vllm.utils.torch_utils.direct_register_custom_op",
         )
 
+        # Preflight compile-factor registry and optional GDN dependencies
+        # before any global op, OOT class, or import-hook registration runs.
         try:
-            register_compile_factors(_import_module("vllm.envs"))
+            vllm_envs = _import_module("vllm.envs")
+            validate_compile_factors(vllm_envs)
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot register DAS operator capabilities: {error}"
+            ) from error
+
+        try:
+            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
+            _require_callable(
+                gdn_conv1d, "preflight", "hcu_vllm_das.gdn_conv1d.preflight"
+            )
+            _require_callable(
+                gdn_conv1d, "install", "hcu_vllm_das.gdn_conv1d.install"
+            )
+            gdn_conv1d.preflight()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU causal conv1d provider: {error}"
+            ) from error
+
+        try:
+            register_compile_factors(vllm_envs)
             _import_module("hcu_vllm_das.rms_norm")
+            _import_module("hcu_vllm_das.gemma_rms_norm")
             _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
         except Exception as error:
             if isinstance(error, DasExtensionError):
@@ -172,6 +256,16 @@ def activate_extension(context: ExtensionContext) -> None:
             raise DasExtensionError(
                 f"cannot register DAS operator capabilities: {error}"
             ) from error
+
+        try:
+            gdn_conv1d.install()
+        except Exception as error:
+            if isinstance(error, DasExtensionError):
+                raise
+            raise DasExtensionError(
+                f"cannot install the HCU causal conv1d provider: {error}"
+            ) from error
+        _gdn_conv1d_module = gdn_conv1d
         _activated = True
 
 
