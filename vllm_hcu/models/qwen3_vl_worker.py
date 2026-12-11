@@ -14,3 +14,13 @@ class Qwen3VLWorker(HcuGPUWorker):
 
             register_qwen3_vl_fp8_kernel()
         super().__init__(vllm_config, *args, **kwargs)
+
+    def _start_weight_update(self, is_draft=False):
+        if getattr(self.model_runner, "_qwen3_vl_ngram_v2", False):
+            raise RuntimeError("Restart the Qwen3-VL n-gram worker to change weights")
+        return super()._start_weight_update(is_draft=is_draft)
+
+    def sleep(self, level: int = 1) -> None:
+        if level == 2 and getattr(self.model_runner, "_qwen3_vl_ngram_v2", False):
+            raise RuntimeError("Use a fresh Qwen3-VL n-gram worker after unloading weights")
+        return super().sleep(level=level)

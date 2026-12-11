@@ -132,3 +132,22 @@ def test_compile_policy_separates_the_bf16_query_path(monkeypatch):
     provider.register_compile_policy()
     provider.register_compile_policy()
     assert provider.envs.compile_factors()[provider._COMPILE_FACTOR] == "legacy-hnd-bf16-query-v1"
+
+
+
+def test_q2_repairs_only_earlier_positions_that_cross_residual_threshold():
+    lengths = torch.tensor([0, 128, 129, 130, 512, 513, 641, 4737], dtype=torch.int32)
+    query = torch.arange(2 * len(lengths) * 3).reshape(2 * len(lengths), 1, 3)
+    output = query.clone()
+
+    def native(**arguments):
+        assert arguments["q_descale"] is None
+        assert arguments["max_seqlen_q"] == 1
+        assert arguments["seqused_k"].tolist() == [0, 0, 128, 0, 0, 0, 640, 4736]
+        assert arguments["q"].is_contiguous()
+        return -arguments["q"]
+
+    provider.repair_q2_residual_boundary(native, {"q": query, "seqused_k": lengths}, output)
+    expected = query.clone()
+    expected[torch.tensor([2, 6, 7]) * 2] *= -1
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)

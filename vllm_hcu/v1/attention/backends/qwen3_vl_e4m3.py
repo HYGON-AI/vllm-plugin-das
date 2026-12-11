@@ -243,6 +243,8 @@ _COMPILE_FACTOR = "VLLM_HCU_QWEN3_VL_E4M3_QUERY_POLICY"
 
 
 def _compile_policy():
+    if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
+        return "legacy-hnd-bf16-q1-probability-v1"
     return "legacy-hnd-bf16-query-v1"
 
 
@@ -364,7 +366,32 @@ def _raw_fresh(vendor, q, k, v, out, offsets, max_q, scale):
         out.copy_(produced)
 
 
-def dispatch(vendor, paged, arguments, fresh_key, fresh_value, runs, *, padding, verified):
+def repair_q2_residual_boundary(vendor, arguments, result):
+    """Restore Q1 residual PV for a causal Q2 row ending at token 128."""
+
+    lengths = arguments["seqused_k"]
+    batch = lengths.shape[0]
+    q = arguments["q"]
+    # The earlier query can see 128 tokens of the final 512-token partition
+    # while its neighbor sees 129. The legacy producer otherwise chooses
+    # residual PV from the full row length for both positions.
+    needs_residual = lengths.remainder(512) == 129
+    earlier_query = q.reshape(batch, 2, *q.shape[1:])[:, 0].contiguous()
+    corrections = vendor(**dict(
+        arguments,
+        q=earlier_query,
+        out=torch.empty_like(earlier_query),
+        q_descale=None,
+        max_seqlen_q=1,
+        cu_seqlens_q=torch.arange(batch + 1, device=q.device, dtype=torch.int32),
+        seqused_k=torch.where(needs_residual, lengths - 1, 0),
+    ))
+    # Zero-length Q1 rows are ignored. Keep the second query's native result.
+    earlier_output = result.view(batch, 2, *result.shape[1:])[:, 0]
+    earlier_output.copy_(torch.where(needs_residual[:, None, None], corrections, earlier_output))
+
+
+def dispatch(vendor, paged, arguments, fresh_key, fresh_value, runs, *, padding, verified, q1_descale=None):
     # The caller admits only unit linear scales and this exact gfx938 E4M3 ABI.
     def attend(args, mode):
         q = args["q"]
@@ -378,7 +405,10 @@ def dispatch(vendor, paged, arguments, fresh_key, fresh_value, runs, *, padding,
             ), allow_large_e4m3=True)
             args["out"].copy_(result.view(rows, 2, 32, 128)[:, 1])
         elif width == 1 or (verified and mode == "lookahead" and width in WIDTHS):
-            result = paged(vendor, args, allow_large_e4m3=verified)
+            if mode == "lookahead" and q1_descale is not None:
+                result = paged(vendor, args, allow_large_e4m3=True, q1_descale=q1_descale)
+            else:
+                result = paged(vendor, args, allow_large_e4m3=verified)
             if result.data_ptr() != args["out"].data_ptr():
                 args["out"].copy_(result)
         else:

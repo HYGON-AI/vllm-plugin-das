@@ -99,3 +99,64 @@ def test_qwen_worker_registers_fp8_before_parent_only_for_opted_in_qwen3_vl(monk
     monkeypatch.delenv("HCU_VLLM_QWEN3_VL_WIDE_FP8_TILES")
     worker.Qwen3VLWorker(config)
     assert calls == ["linear", "parent", "parent", "parent"]
+
+
+@pytest.mark.parametrize("unsupported", (
+    None, "nested", "binary", "native_lookahead", "padding", "scales", "rejection", "core",
+))
+def test_legacy_ngram_opens_only_the_qualified_q1_contract(monkeypatch, unsupported):
+    from vllm_hcu.models import qwen3_vl_ngram_v2 as ngram
+
+    for key, value in {
+        "VLLM_HCU_QWEN3_VL_NGRAM_V2": "1",
+        "VLLM_KV_CACHE_LAYOUT": "HND",
+        "VLLM_HCU_USE_FLASH_ATTN_VARLEN": "1",
+        "VLLM_HCU_E4M3_SEGMENTED_PREFILL": "1",
+        "HCU_VLLM_QWEN3_VL_NATIVE_LOOKAHEAD": "1",
+        "HCU_VLLM_QWEN3_VL_PADDED_DECODE": "0",
+        "PA_PARTITION_SIZE": "512",
+        "PA_REFACTORING_DISABLE": "0",
+        "HCU_VLLM_QWEN3_VL_E4M3_64BIT_PA_BINARY": ngram._QUALIFIED_BINARY,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(ngram, "__version__", ngram._QUALIFIED_CORE)
+    model = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_vl"), dtype=torch.bfloat16,
+        max_model_len=8192, get_num_attention_heads=lambda _: 32,
+        get_num_kv_heads=lambda _: 8, get_head_size=lambda: 128,
+    )
+    cfg = SimpleNamespace(
+        model_config=model,
+        parallel_config=SimpleNamespace(
+            worker_cls=ngram._WORKER_PATH, tensor_parallel_size=1,
+            pipeline_parallel_size=1, data_parallel_size=1,
+            prefill_context_parallel_size=1, decode_context_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=256, scheduler_cls=ngram._SCHEDULER_PATH),
+        cache_config=SimpleNamespace(cache_dtype="fp8_e4m3", calculate_kv_scales=False),
+        speculative_config=SimpleNamespace(
+            method="ngram_gpu", num_speculative_tokens=1,
+            prompt_lookup_min=2, prompt_lookup_max=5,
+            rejection_sample_method="standard", enable_adaptive_verification=False,
+            target_model_config=model,
+        ),
+        attention_config=SimpleNamespace(backend=SimpleNamespace(name="FLASH_ATTN")),
+    )
+    if unsupported == "nested":
+        cfg.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3_vl_text"),
+            dtype=model.dtype, max_model_len=model.max_model_len,
+        )
+    elif unsupported == "binary":
+        monkeypatch.setenv("HCU_VLLM_QWEN3_VL_E4M3_64BIT_PA_BINARY", "0" * 64)
+    elif unsupported == "native_lookahead":
+        monkeypatch.delenv("HCU_VLLM_QWEN3_VL_NATIVE_LOOKAHEAD")
+    elif unsupported == "padding":
+        monkeypatch.setenv("HCU_VLLM_QWEN3_VL_PADDED_DECODE", "1")
+    elif unsupported == "scales":
+        cfg.cache_config.calculate_kv_scales = True
+    elif unsupported == "rejection":
+        cfg.speculative_config.rejection_sample_method = "synthetic"
+    elif unsupported == "core":
+        monkeypatch.setattr(ngram, "__version__", "other")
+    assert ngram.requested(cfg) is (unsupported in (None, "nested"))

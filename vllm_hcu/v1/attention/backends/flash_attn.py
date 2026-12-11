@@ -1067,6 +1067,11 @@ class FlashAttentionImpl(AttentionImpl):
             self._qwen3_vl_cache_config = vllm_config.cache_config
             self._qwen3_vl_padded_batches = padded_batches()
             self._qwen3_vl_native_binary = native_binary()
+            self._qwen3_vl_q1_verification = False
+            if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
+                from vllm_hcu.models.qwen3_vl_ngram_v2 import requested
+
+                self._qwen3_vl_q1_verification = self._qwen3_vl_native_binary and requested(vllm_config)
         self.can_return_lse_for_decode = not requires_e4m3_stride_aware_paged_attention(
             self.kv_cache_dtype, self.head_size, self.num_kv_heads,
         )
@@ -1232,6 +1237,7 @@ class FlashAttentionImpl(AttentionImpl):
                     ),
                     key, value, getattr(attn_metadata, "qwen3_vl_e4m3_runs", ()),
                     padding=self._qwen3_vl_padded_batches, verified=self._qwen3_vl_native_binary,
+                    q1_descale=layer._k_scale if self._qwen3_vl_q1_verification else None,
                 )
                 return output
 
