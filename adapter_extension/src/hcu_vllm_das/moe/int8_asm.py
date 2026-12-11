@@ -41,6 +41,43 @@ def _load_dpep_act_quant():
     return fn
 
 
+@functools.lru_cache(maxsize=1)
+def _load_moe_map_sort():
+    if os.environ.get("VLLM_HCU_MOE_MAP_SORT", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_MOE_MAP_SORT_LIB",
+            "~/.local/lib/vllm-hcu/libmoe_map_sort_v1.so",
+        )
+    ).expanduser()
+    try:
+        fn = ctypes.CDLL(str(lib_path)).hcu_moe_map_and_sort_v1
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("moe_map_sort unavailable (%s); retaining _route_kernel + moe_sorting_fwd", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled fused pure-HIP moe_map_and_sort_v1 (%s)", lib_path)
+    return fn
+
+
 def unsupported_reason(arguments: dict[str, object], native: object) -> str | None:
     """Inspect metadata before launching any sorting or expert kernel."""
     if not all(
@@ -178,9 +215,8 @@ def execute(
     top_k = topk_ids.shape[1]
     routes = m * top_k
     block = config["BLOCK_SIZE_M"]
-    sorting_routes, domain = _prepare_sorting_routes(
-        topk_ids, expert_map, global_num_experts, w1.shape[0]
-    )
+    local_num_experts = w1.shape[0]
+    domain = global_num_experts if expert_map is None else local_num_experts
     # At most block-1 padding entries per expert; one extra block per expert
     # gives a conservative upper bound without reading device route counts.
     capacity = routes + domain * block
@@ -192,23 +228,57 @@ def execute(
     )
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
-    native.moe_sorting_fwd(
-        sorting_routes,
-        topk_weights,
-        ids,
-        weights,
-        experts,
-        positions,
-        count,
-        None,
-        domain,
-        block,
-        None,
-    )
 
-    # Zero remote routes before activation and reduction. Each stage writes
-    # only locally owned routes, and capture retains these device-side writes.
-    first = torch.zeros((routes, w1.shape[1]), dtype=output_dtype, device=device)
+    fused_sort = _load_moe_map_sort()
+    max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", "192"))
+    if (
+        fused_sort is not None
+        and m <= max_fused_m
+        and global_num_experts <= 256
+        and domain <= 256
+        and topk_ids.is_cuda
+    ):
+        rc = fused_sort(
+            topk_ids.data_ptr(),
+            1 if topk_ids.dtype == torch.int64 else 0,
+            topk_weights.data_ptr(),
+            expert_map.data_ptr() if expert_map is not None else 0,
+            ids.data_ptr(),
+            weights.data_ptr(),
+            experts.data_ptr(),
+            positions.data_ptr(),
+            count.data_ptr(),
+            m,
+            top_k,
+            global_num_experts,
+            domain,
+            block,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"hcu_moe_map_and_sort_v1 launch failed with rc={rc}")
+    else:
+        sorting_routes, domain = _prepare_sorting_routes(
+            topk_ids, expert_map, global_num_experts, local_num_experts
+        )
+        native.moe_sorting_fwd(
+            sorting_routes,
+            topk_weights,
+            ids,
+            weights,
+            experts,
+            positions,
+            count,
+            None,
+            domain,
+            block,
+            None,
+        )
+
+    # `asm_fmoe_a8` mode=1 only consumes sorted local routes written by mode=0,
+    # so `first` needs no zero-init; `second` must still be zeroed for remote EP
+    # routes consumed by `ops.moe_sum`.
+    first = torch.empty((routes, w1.shape[1]), dtype=output_dtype, device=device)
     hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
     out_type = int(output_dtype == torch.bfloat16)
     native.asm_fmoe_a8(
