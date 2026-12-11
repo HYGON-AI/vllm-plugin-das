@@ -21,6 +21,7 @@ def activate(context):
         install_gdn_conv_ssm_mtp_decode,
         install_hc_combine_mix_tp1,
         install_hc_combine_norm_boltops,
+        install_moe_router_topk,
         install_moe_shared_expert_gated,
     )
 
@@ -32,6 +33,7 @@ def activate(context):
     install_hc_combine_norm_boltops()
     install_hc_combine_mix_tp1()
     install_gdn_conv_ssm_mtp_decode()
+    install_moe_router_topk()
 
 
 def extension_spec():

@@ -773,3 +773,77 @@ def install_hc_combine_mix_tp1() -> None:
     GatedResidual.combine_and_mix = fused_combine_and_mix
     GatedResidual.mix = fused_mix
     logger.info("Qwen4 patched GatedResidual -> hc_combine_mix_tp1 + boltops v4 full-range dispatch")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_moe_router_topk():
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_ROUTER_TOPK", "1") == "0":
+        return None
+    kdir = os.environ.get(
+        "VLLM_HCU_MOE_ROUTER_TOPK_DIR",
+        os.path.join(_NEW_KERNEL_ROOT, "moe_router_topk"),
+    )
+    if kdir and os.path.isdir(kdir) and kdir not in sys.path:
+        sys.path.insert(0, kdir)
+    try:
+        from moe_router_topk import fused_bf16_topk_softmax
+    except Exception as exc:
+        logger.warning("Failed to load moe_router_topk: %s", exc)
+        return None
+    logger.info("Qwen4 enabled fused_bf16_topk_softmax (W8A8-decoupled Wave64 Top-8 Softmax)")
+    return fused_bf16_topk_softmax
+
+
+def install_moe_router_topk() -> None:
+    """Patch FusedTopKRouter._compute_routing to use Wave64 direct-BF16 Top-8 Softmax.
+
+    Covers W8A8 & BF16 Qwen4-35B-A3B (E=256, K=8, softmax) across TP1, TP1+DP2+EP2,
+    and MTP Draft Model without touching the upstream router GEMM.
+    """
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_ROUTER_TOPK", "1") == "0":
+        return
+    fused_topk_fn = _load_moe_router_topk()
+    if fused_topk_fn is None:
+        return
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        FusedTopKRouter,
+    )
+
+    if getattr(FusedTopKRouter._compute_routing, "_hcu_fused_bf16_topk", False):
+        return
+
+    orig_compute_routing = FusedTopKRouter._compute_routing
+
+    @functools.wraps(orig_compute_routing)
+    def patched_compute_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ):
+        if (
+            self.scoring_func == "softmax"
+            and self.top_k == 8
+            and self.global_num_experts == 256
+            and router_logits.is_cuda
+            and router_logits.dim() == 2
+            and router_logits.shape[1] == 256
+            and router_logits.dtype == torch.bfloat16
+        ):
+            weights, ids = fused_topk_fn(
+                router_logits,
+                top_k=8,
+                renormalize=self.renormalize,
+            )
+            if indices_type is not None and indices_type != torch.int32:
+                ids = ids.to(indices_type)
+            return weights, ids
+        return orig_compute_routing(
+            self, hidden_states, router_logits, indices_type, input_ids=input_ids
+        )
+
+    patched_compute_routing._hcu_fused_bf16_topk = True
+    FusedTopKRouter._compute_routing = patched_compute_routing
+    logger.info("Qwen4 patched FusedTopKRouter._compute_routing -> fused_bf16_topk_softmax")
