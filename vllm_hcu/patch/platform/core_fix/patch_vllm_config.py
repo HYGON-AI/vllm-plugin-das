@@ -1037,6 +1037,15 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(get_v2_unsupported_features)
     def hcu_get_v2_model_runner_unsupported_features(self) -> list[str]:
         unsupported = get_v2_unsupported_features(self)
+
+        if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
+            from vllm_hcu.models.qwen3_vl_ngram_v2 import requested
+
+            if requested(self):
+                unsupported = [
+                    feature for feature in unsupported
+                    if feature != "ngram/ngram_gpu speculative decoding"
+                ]
         try:
             hcu_pcp_enabled = _validate_hcu_pcp_scope(self)
         except ValueError:
