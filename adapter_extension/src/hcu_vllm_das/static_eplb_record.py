@@ -13,6 +13,7 @@ disk is complete and loadable.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -72,29 +73,33 @@ def _document(rows, *, model_key: str, model_name: str, num_logical: int,
 def write_offline_map(path, rows, *, model_key: str, model_name: str,
                       num_logical: int, num_redundant: int) -> str:
     """Validate a proposal and atomically replace the map file. Returns its sha256."""
-    import hashlib
-
     output = Path(path).expanduser()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    raw, digest = _prepare_offline_map(output, rows, model_key=model_key, model_name=model_name,
+                                       num_logical=num_logical, num_redundant=num_redundant)
+    _atomic_write(output, raw)
+    return digest
+
+
+def _prepare_offline_map(output, rows, *, model_key, model_name, num_logical, num_redundant):
     payload = json.dumps(_document(rows, model_key=model_key, model_name=model_name,
                                    num_logical=num_logical,
                                    num_redundant=num_redundant), sort_keys=True)
     raw = payload.encode()
+    digest = hashlib.sha256(raw).hexdigest()
     # Build the plan the loader would build, so an unusable proposal is rejected
     # here instead of at the next deployment.
     StaticEplbPlan(
         model_key=model_key,
         model_name=model_name,
         source_path=str(output.resolve().parent / output.name),
-        source_sha256=hashlib.sha256(raw).hexdigest(),
+        source_sha256=digest,
         record_kind='proposal',
         _map_values=tuple(rows),
         num_logical_experts=num_logical,
         num_physical_experts=num_logical + num_redundant,
         num_redundant_experts=num_redundant,
     )
-    _atomic_write(output, raw)
-    return hashlib.sha256(raw).hexdigest()
+    return raw, digest
 
 
 def _atomic_write(output: Path, raw: bytes) -> None:
@@ -115,6 +120,21 @@ def _atomic_write(output: Path, raw: bytes) -> None:
             os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def load_summary_path(cfg, output: Path) -> Path | None:
+    """The optional calibration artifact shared by path validation and publication."""
+    from .models.hy4_standard.pd_policy import is_standard_vl_target
+
+    model = getattr(cfg, 'model_config', None)
+    fp8_v41_mega = (
+        getattr(model, 'quantization', None) == 'hcu_dsv41_channel_fp8'
+        and getattr(getattr(cfg, 'kernel_config', None), 'moe_backend', None)
+        == 'deep_gemm_mega_moe'
+    )
+    if fp8_v41_mega or is_standard_vl_target(getattr(model, 'hf_config', None)):
+        return output.with_name(output.name + '.load.json')
+    return None
 
 
 def summarize_load(load, rows, *, num_ranks):
@@ -180,10 +200,30 @@ class RecordSession:
         self.model_key = model_key
         record_start_file = getattr(options, 'record_start_file', None)
         self.start_file = Path(record_start_file) if record_start_file is not None else None
+        record_flush_file = getattr(options, 'record_flush_file', None)
+        self.flush_file = Path(record_flush_file) if record_flush_file is not None else None
+        self._flush_requested = False
+        self._finalized = False
         self.steps = 0
         self.writes = 0
         self.last_sha256 = None
         self._logger = logger
+
+    def _terminal_flush_due(self, has_attention: bool) -> bool:
+        """Choose one forward for the whole EP group, including empty ranks."""
+        if not torch.distributed.is_initialized():
+            return has_attention and self.flush_file.is_file()
+
+        from vllm.distributed import get_ep_group
+
+        group = get_ep_group()
+        # Only the leader samples the marker. It can appear while peers are
+        # entering prepare(), so local filesystem decisions cannot be combined
+        # with a conditional collective in step().
+        requested = group.rank_in_group == 0 and has_attention and self.flush_file.is_file()
+        flag = torch.tensor([int(requested)], dtype=torch.int32, device='cpu')
+        torch.distributed.broadcast(flag, src=group.ranks[0], group=group.cpu_group)
+        return bool(flag.item())
 
     def prepare(self, num_rows: int) -> bool:
         """Publish this forward's real token count before the routers run.
@@ -199,6 +239,13 @@ class RecordSession:
 
         context = get_forward_context()
         target = self.unpadded[0]
+        if self._finalized:
+            target.zero_()
+            return False
+        if self.flush_file is not None and self._terminal_flush_due(context.attn_metadata is not None):
+            target.zero_()
+            self._flush_requested = True
+            return True
         # Core profiles MoE with non-padding dummy tokens before KV caches and
         # attention metadata exist. Those rows must never enter the counters.
         # Startup can also run dummy forwards with attention metadata. Offline
@@ -222,63 +269,105 @@ class RecordSession:
         return True
 
     def step(self) -> None:
+        if self._flush_requested:
+            self._flush_requested = False
+            self.flush(terminal=True)
+            self._finalized = True
+            return
         self.steps += 1
-        if self.steps % self.options.record_step_interval:
+        if self.flush_file is not None or self.steps % self.options.record_step_interval:
             return
         self.flush()
 
-    def flush(self) -> str | None:
+    def flush(self, *, terminal: bool = False) -> str | None:
         """Sum load across EP ranks and rewrite the proposal from rank 0."""
-        from vllm.distributed import get_ep_group, get_node_count
+        from vllm.distributed import get_ep_group
 
         group = get_ep_group()
-        total = self.load.detach().clone()
-        if torch.distributed.is_initialized():
+        if self.flush_file is not None:
+            # A terminal flush stays outside the device collective sequence
+            # used by the workload's persistent MegaMoE kernels.
+            total = self.load.detach().to(device='cpu', dtype=torch.int64, copy=True)
+            reduce_group = group.cpu_group
+        else:
+            total = self.load.detach().clone()
+            reduce_group = group.device_group
+        distributed = torch.distributed.is_initialized()
+        if distributed:
             torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM,
-                                         group=group.device_group)
+                                         group=reduce_group)
         if int(total.sum().item()) == 0:
             # No routed token has been observed yet; a proposal built from an
             # all-zero load would be an arbitrary permutation, not a placement.
+            if terminal:
+                raise ValueError(
+                    'static EPLB calibration cannot finalize: no routed tokens '
+                    'across the EP group. Remove record_flush_file and collect '
+                    'calibration traffic before requesting a new map.')
             return None
         device_group = group.device_group
-        if device_group.rank() != 0:
-            return None
+        digest = None
+        error = None
+        if device_group.rank() == 0:
+            try:
+                digest = self._publish(total, num_ranks=device_group.size())
+            except Exception as exc:
+                error = exc
+        if terminal and distributed:
+            # Every rank must learn the result of publication before step()
+            # can stop participating in the marker broadcast.
+            published = torch.tensor([int(digest is not None)], dtype=torch.int32, device='cpu')
+            torch.distributed.broadcast(published, src=group.ranks[0], group=group.cpu_group)
+            if not published.item() and error is None:
+                raise RuntimeError('Static EPLB calibration publication failed on EP rank 0')
+        if error is not None:
+            raise error
+        return digest
+
+    def _publish(self, total, *, num_ranks):
+        from vllm.distributed import get_node_count
+
         rows = propose_rows(
             total,
             num_physical=self.num_logical + self.options.num_redundant_experts,
             num_groups=self.num_groups,
             num_nodes=get_node_count(),
-            num_ranks=device_group.size(),
+            num_ranks=num_ranks,
         )
-        self.last_sha256 = write_offline_map(
-            self.options.expert_map_record_path, rows,
+        output = Path(self.options.expert_map_record_path).expanduser()
+        raw, digest = _prepare_offline_map(
+            output, rows,
             model_key=self.model_key,
             model_name=self.cfg.model_config.model,
             num_logical=self.num_logical,
             num_redundant=self.options.num_redundant_experts,
         )
-        from .hy4_static_scope import is_standard
-
-        if is_standard(self.cfg):
-            summary = summarize_load(total, rows, num_ranks=device_group.size())
-            summary.update(map_sha256=self.last_sha256, steps=self.steps,
+        summary_path = load_summary_path(self.cfg, output)
+        if summary_path is not None:
+            summary = summarize_load(total, rows, num_ranks=num_ranks)
+            summary.update(map_sha256=digest, ep_rank0_steps=self.steps,
                            model_name=self.cfg.model_config.model)
-            _atomic_write(Path(self.options.expert_map_record_path + '.load.json'),
+            _atomic_write(summary_path,
                           json.dumps(summary, sort_keys=True, allow_nan=False).encode())
+        # Publish the deployable map last. If publishing it fails after the
+        # summary was written, the summary digest identifies the mismatch.
+        _atomic_write(output, raw)
+        self.last_sha256 = digest
         self.writes += 1
         if self._logger is not None:
             self._logger.info(
-                'Static EPLB calibration wrote %s after %d steps '
+                'Static EPLB calibration wrote %s after %d local steps on EP rank 0 '
                 '(write=%d sha256=%s layers=%d physical=%d redundant=%d)',
                 self.options.expert_map_record_path, self.steps, self.writes,
                 self.last_sha256, len(rows),
                 self.num_logical + self.options.num_redundant_experts,
                 self.options.num_redundant_experts)
-        return self.last_sha256
+        return digest
 
 
 __all__ = [
     'RecordSession',
+    'load_summary_path',
     'propose_rows',
     'write_offline_map',
 ]

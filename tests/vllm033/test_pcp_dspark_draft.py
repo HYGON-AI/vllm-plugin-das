@@ -67,6 +67,25 @@ def test_real_native_draft_attention_and_moe_have_distinct_pcp_widths():
     assert actual.ep_size == actual.pcp_size == 8
 
 
+def test_fp8_pcp_draft_uses_its_ht_provider(monkeypatch):
+    from hcu_vllm_das.moe import dsv41_deepgemm
+    from hcu_vllm_das.quantization import channel_fp8_moe
+
+    native = native_draft_config()
+    native.speculative_config.moe_backend = "deep_gemm"
+    local = draft_config(native)
+    parallel = NS(tp_size=1, dp_size=1, use_deepep_ht_kernels=True,
+                  use_deepep_ll_kernels=False)
+    moe = NS(moe_backend="deep_gemm", pcp_size=8, ep_size=8, moe_parallel_config=parallel)
+    monkeypatch.setattr(channel_fp8_moe, "HcuDSV41ChannelFP8MoEMethod",
+                        lambda *args: "draft")
+    monkeypatch.setattr(dsv41_deepgemm, "HcuDSV41DeepGemmMethod",
+                        lambda *args: "target")
+    for config, expected in ((native, "target"), (local, "draft")):
+        with set_current_vllm_config(config):
+            assert channel_fp8_moe.create_channel_fp8_moe_method(None, None, moe) == expected
+
+
 @pytest.mark.parametrize("target_fixed_ht", [False, True])
 def test_draft_remembers_target_ht_mode_without_enabling_fixed_receive(target_fixed_ht):
     native = native_draft_config(target_fixed_ht=target_fixed_ht)

@@ -24,6 +24,210 @@ def test_existing_static_eplb_contracts(name, case):
     case()
 
 
+def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch, tmp_path):
+    import vllm.forward_context
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    monkeypatch.setattr(vllm.forward_context, 'get_forward_context',
+                        lambda: NS(attn_metadata=object()))
+    start, finish = tmp_path / 'start', tmp_path / 'flush'
+    start.touch()
+    counter = torch.zeros((), dtype=torch.int32)
+    session = RecordSession(
+        model=None, cfg=None, options=NS(record_start_file=str(start),
+                                        record_flush_file=str(finish)),
+        load=None, unpadded=[counter], num_logical=384, num_groups=1, model_key='model',
+    )
+    calls = []
+    monkeypatch.setattr(session, 'flush', lambda *, terminal: calls.append((session.steps, terminal)))
+    assert session.prepare(64) and int(counter) == 64
+    session.step()
+    assert session.steps == 1 and not calls
+
+    start.unlink()
+    finish.touch()
+    # Zero local rows must still participate in the final EP reduction.
+    assert session.prepare(0) and int(counter) == 0
+    session.step()
+    assert calls == [(1, True)]
+    assert not session.prepare(64) and int(counter) == 0
+
+
+def _run_terminal_flush_race(rank, directory, marker_created):
+    from datetime import timedelta
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    dist.init_process_group("gloo", init_method=(directory / "store").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        finish = directory / "finish"
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD)
+        session = RecordSession(
+            model=None, cfg=None, options=NS(record_flush_file=str(finish)),
+            load=None, unpadded=[torch.zeros((), dtype=torch.int32)],
+            num_logical=384, num_groups=1, model_key="model",
+        )
+        original_is_file = Path.is_file
+
+        def observe_marker(path):
+            exists = original_is_file(path)
+            if rank == 0 and path == finish and not exists:
+                finish.touch()
+                marker_created.set()
+            return exists
+
+        with patch("vllm.distributed.get_ep_group", return_value=group), \
+                patch("vllm.forward_context.get_forward_context",
+                      return_value=NS(attn_metadata=object())), \
+                patch.object(Path, "is_file", observe_marker):
+            if rank == 1:
+                assert marker_created.wait(30)
+            rows = 64 if rank == 0 else 0
+            if session.prepare(rows):
+                session.step()
+            assert not session._finalized
+            assert session.prepare(rows)
+            assert int(session.unpadded[0]) == 0
+            participants = torch.ones(1)
+            with patch.object(session, "flush", side_effect=lambda **kw: dist.all_reduce(participants)):
+                session.step()
+            assert participants.item() == 2
+            assert not session.prepare(rows)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
+    mp = torch.multiprocessing
+    marker_created = mp.get_context("spawn").Event()
+    mp.spawn(_run_terminal_flush_race, args=(tmp_path, marker_created), nprocs=2)
+
+
+def _run_terminal_flush_retry(rank, directory, failure):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    dist.init_process_group("gloo", init_method=(directory / "store").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        start, finish = directory / "start", directory / "finish"
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD,
+                   device_group=dist.group.WORLD)
+        cfg = NS(model_config=NS(model="test", hf_config=NS(), quantization="hcu_dsv41_channel_fp8"),
+                 kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+        cfg.additional_config = {"hcu_static_eplb": {
+            "record_start_file": str(start), "record_flush_file": str(finish),
+            "expert_map_record_path": str(directory / "map.json"),
+        }}
+        options = runtime.read_options(cfg)
+        session = RecordSession(model=None, cfg=cfg, options=options,
+                                load=torch.zeros((1, 2), dtype=torch.int32),
+                                unpadded=[torch.tensor(0)], num_logical=2, num_groups=1,
+                                model_key="model")
+        with patch("vllm.distributed.get_ep_group", return_value=group), \
+                patch("vllm.distributed.get_node_count", return_value=1), \
+                patch("vllm.forward_context.get_forward_context", return_value=NS(attn_metadata={})):
+            if failure == "empty":
+                assert session.prepare(1)
+                with pytest.raises(ValueError, match="no routed tokens across the EP group"):
+                    session.step()
+                assert session.steps == session.writes == 0
+                if rank == 0:
+                    assert (directory / "map.json").read_text() == "previous map"
+                    assert not (directory / "map.json.load.json").exists()
+                    finish.unlink()
+                    start.touch()
+                dist.barrier()
+            # Only the non-writer rank receives a sample. Its load must be
+            # included before the writer decides whether this run is empty.
+            if session.prepare(rank):
+                session.load[0, 1] += session.unpadded[0]
+                session.step()
+            dist.barrier()
+            if rank == 0:
+                finish.touch()
+            if failure == "summary":
+                assert session.prepare(0)
+                if rank == 0:
+                    with pytest.raises(IsADirectoryError):
+                        session.step()
+                    assert (directory / "map.json").read_text() == "previous map"
+                    (directory / "map.json.load.json").rmdir()
+                else:
+                    with pytest.raises(RuntimeError, match="publication failed on EP rank 0"):
+                        session.step()
+                assert not session._finalized
+                assert session.writes == 0 and session.last_sha256 is None
+                # The marker stays in place. Both ranks must re-enter the
+                # broadcast and publish the same counters on the next forward.
+                dist.barrier()
+            assert session.prepare(0)
+            session.step()
+            assert not session.prepare(1)
+            assert session.writes == int(rank == 0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("failure", ["empty", "summary"])
+def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure):
+    import json
+    from hashlib import sha256
+
+    if failure == "empty":
+        (tmp_path / "finish").touch()
+    else:
+        (tmp_path / "start").touch()
+        (tmp_path / "map.json.load.json").mkdir()
+    output = tmp_path / "map.json"
+    output.write_text("previous map")
+    torch.multiprocessing.spawn(_run_terminal_flush_retry, args=(tmp_path, failure), nprocs=2)
+    summary = json.loads((tmp_path / "map.json.load.json").read_text())
+    assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
+    assert summary["logical_expert_load"] == [[0, 1]]
+    assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("first,second", [
+    ("expert_map_record_path", "record_start_file"),
+    ("expert_map_record_path", "record_flush_file"),
+    ("record_start_file", "record_flush_file"),
+])
+@pytest.mark.parametrize("alias", ["dot", "parent", "relative", "home", "symlink", "hardlink"])
+def test_calibration_paths_reject_aliases(tmp_path, monkeypatch, first, second, alias):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "subdir").mkdir()
+    paths = dict(expert_map_record_path="map", record_start_file="start", record_flush_file="finish")
+    target = tmp_path / "marker"
+    paths[first] = str(target)
+    if alias == "symlink":
+        (tmp_path / "link").symlink_to(target)  # Also covers a not-yet-created marker.
+        paths[second] = "link"
+    elif alias == "hardlink":
+        target.touch()
+        (tmp_path / "link").hardlink_to(target)
+        paths[second] = "link"
+    else:
+        paths[second] = {"dot": f"{tmp_path}/./marker", "parent": "subdir/../marker", "relative": "marker",
+                         "home": "~/marker"}[alias]
+    with pytest.raises(runtime.StaticEplbError, match="distinct calibration paths"):
+        runtime.read_options(NS(additional_config={"hcu_static_eplb": paths}))
+
+
+def test_periodic_calibration_rejects_map_as_start_marker(tmp_path):
+    paths = dict(expert_map_record_path=str(tmp_path / "map"), record_start_file=f"{tmp_path}/./map")
+    with pytest.raises(runtime.StaticEplbError, match="distinct calibration paths"):
+        runtime.read_options(NS(additional_config={"hcu_static_eplb": paths}))
+
+
 def static_config(cfg, *, recording=False):
     cfg.additional_config = {'hcu_static_eplb': {
         'num_redundant_experts': 32,
@@ -69,6 +273,72 @@ def test_static_eplb_ep_weight_filter(chain, monkeypatch, recording, filter_weig
             'enable_eplb': True,
             'num_redundant_experts': 0 if recording else 32,
         }
+
+
+@pytest.mark.parametrize('load_format', [
+    'sharded_state', 'runai_streamer_sharded', 'tensorizer', 'safetensors',
+])
+@pytest.mark.parametrize('recording', [True, False], ids=['calibrate', 'deploy'])
+def test_static_eplb_loader_admission(chain, monkeypatch, load_format, recording):
+    cfg = static_config(chain.cfg, recording=recording)
+    cfg.load_config = NS(load_format=load_format)
+    cfg.additional_config['hcu_static_eplb']['num_redundant_experts'] = 0
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    if load_format == 'tensorizer' or (not recording and load_format != 'safetensors'):
+        with pytest.raises(runtime.StaticEplbError, match=f'--load-format {load_format}'):
+            runtime.moe_eplb_kwargs(cfg, 'model.layers.0.ffn.experts')
+    else:
+        assert runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('snapshot', ['marked', 'legacy', 'logical'])
+@pytest.mark.parametrize('recording', [False, True], ids=['deploy', 'calibrate'])
+def test_tensorizer_load_model_refuses_static_eplb(chain, monkeypatch, tmp_path, snapshot, recording):
+    from contextlib import closing
+    from replay_v41_static_eplb import write_map
+    from vllm.model_executor.model_loader import tensorizer_loader, utils
+
+    serializer = pytest.importorskip('tensorizer').TensorSerializer
+    weights = tmp_path / 'model.tensors'
+    with closing(serializer(str(weights))) as writer:
+        if snapshot == 'marked':
+            module = torch.nn.Linear(1, 1)
+            module.register_buffer('vllm_tensorized_marker', torch.tensor([1]))
+            writer.write_module(module)
+        else:
+            writer.write_state_dict({'0': torch.tensor(7.), '48': torch.tensor(11.)})
+
+    cfg = static_config(chain.cfg, recording=recording)
+    sidecar = cfg.additional_config['hcu_static_eplb']
+    sidecar['num_redundant_experts'] = 0
+    if not recording:
+        row = list(range(384))
+        row[0], row[48] = row[48], row[0]
+        sidecar['expert_map_path'] = write_map(
+            tmp_path, num_moe_layers=1, num_logical_experts=384,
+            num_physical_experts=384, num_redundant_experts=0, physical_to_logical_map=[row])
+    cfg.device_config = NS(device=torch.device('cpu'))
+    cfg.quant_config = None
+    cfg.model_config.dtype = torch.float32
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    cfg.load_config = NS(load_format='tensorizer', model_loader_extra_config={
+        'tensorizer_config': {'tensorizer_uri': str(weights), 'vllm_tensorized': snapshot == 'legacy'}})
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    monkeypatch.setenv('VLLM_HCU_DSV41_PCP_ATTENTION', '1')
+    # Select the owned model while keeping both Core Tensorizer branches and
+    # the real model's configuration guard in the loading path.
+    def architecture(_):
+        return models.HcuV41PcpForCausalLM, 'DeepseekV41ForCausalLM'
+
+    monkeypatch.setattr(tensorizer_loader, 'get_model_architecture', architecture)
+    monkeypatch.setattr(utils, 'get_model_architecture', architecture)
+    loader = tensorizer_loader.TensorizerLoader(cfg.load_config)
+    assert tensorizer_loader.is_vllm_tensorized(loader.tensorizer_config) == (snapshot != 'logical')
+    with pytest.raises(runtime.StaticEplbError, match='--load-format tensorizer'):
+        loader.load_model(cfg, cfg.model_config)
 
 
 @pytest.mark.parametrize('recording,replay,skip_padding,allowed', [
@@ -215,20 +485,34 @@ def test_composed_scope_rejects_unported_features(chain, monkeypatch, field, val
 
 
 @pytest.mark.parametrize('recording,physical', [(False, 416), (True, 384)])
-def test_deepgemm_accepts_static_physical_capacity(chain, monkeypatch, recording, physical):
+@pytest.mark.parametrize('backend,method_cls', [
+    ('deep_gemm', HcuDSV41DeepGemmMethod),
+    ('deep_gemm_mega_moe', mega.HcuDSV41MegaMoEMethod),
+])
+def test_fp8_accepts_static_physical_capacity(chain, monkeypatch, recording, physical, backend, method_cls):
     cfg = static_config(chain.cfg, recording=recording)
+    cfg.kernel_config.moe_backend = backend
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
     _, moe = mega_config()
     moe.max_num_tokens = 32768
     moe.num_experts = physical
     moe.num_local_experts = physical // 8
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
     monkeypatch.setattr(mega, 'get_current_vllm_config', lambda: cfg)
-    method = HcuDSV41DeepGemmMethod(None, None, moe, 'model.layers.0.ffn.experts')
+    method = method_cls(None, None, moe, 'model.layers.0.ffn.experts')
     assert method.supports_eplb
     assert method.moe.num_experts == physical
-    # MegaMoE keeps its original narrow identity-layout domain.
-    with pytest.raises(ValueError):
-        mega.HcuDSV41MegaMoEMethod(None, None, moe, 'model.layers.0.ffn.experts')
+    assert method.moe.num_local_experts == physical // 8
+
+
+def test_fp8_mega_static_rejects_pcp4(chain, monkeypatch):
+    cfg = static_config(chain.cfg)
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.parallel_config.prefill_context_parallel_size = 4
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    with pytest.raises(runtime.StaticEplbError, match='owned DeepGEMM'):
+        runtime.validate_config(cfg)
 
 
 @pytest.mark.parametrize('physical,global_eplb', [(384, False), (408, False), (416, True)])

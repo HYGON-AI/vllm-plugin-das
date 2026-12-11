@@ -93,7 +93,7 @@ def test_real_megamoe_constructor_admits_416_physical_experts(chain, monkeypatch
         w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
 
 
-@pytest.mark.parametrize("quant", ["hcu_dsv41_channel_fp8", "fp8", None])
+@pytest.mark.parametrize("quant", ["fp8", None])
 def test_static_megamoe_does_not_expand_other_quantization(chain, monkeypatch, quant):
     monkeypatch.setenv("HCU_VLLM_PCP_IMPL", "native")
     cfg = static_config(chain.cfg)
@@ -180,15 +180,22 @@ def test_megamoe_static_dspark_replay_uses_existing_layer_split(monkeypatch):
     assert selected._indexer_cls(None, None) is v41_pcp_layer_split.HcuV41PcpIndexer
 
 
-@pytest.mark.parametrize("bounded_profile", [False, True])
-def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bounded_profile):
+@pytest.mark.parametrize("quantization,bounded_workspace", [
+    ("hcu_dsv41_ct_w4a8", False),
+    ("hcu_dsv41_ct_w4a8", True),
+    ("hcu_dsv41_channel_fp8", True),
+])
+@pytest.mark.parametrize("run_profile", [True, False])
+def test_forward_pool_reserves_workspace_and_releases_segments(
+        monkeypatch, quantization, bounded_workspace, run_profile):
     from contextlib import contextmanager
     import torch
     from vllm import distributed
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
     from hcu_vllm_das import fp4_workspace
     from hcu_vllm_das.moe import dsv41_forward_pool as fp
-    monkeypatch.setattr(fp4_workspace, "uses_bounded_workspace", lambda _: bounded_profile)
+    monkeypatch.setattr(fp4_workspace, "uses_bounded_workspace", lambda _: bounded_workspace)
+    bounded_profile = bounded_workspace and quantization == "hcu_dsv41_ct_w4a8"
 
     events = []
     pools = []
@@ -260,7 +267,7 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         return runner.execute_model(batch(32768))
 
     runner.profile_run = profile
-    config = NS(model_config=NS(quantization="hcu_dsv41_ct_w4a8"),
+    config = NS(model_config=NS(quantization=quantization),
                 kernel_config=NS(moe_backend="deep_gemm"),
                 cache_config=NS(kv_cache_memory_bytes=0))
     @contextmanager
@@ -277,13 +284,14 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
     fp.configure_forward_pool(ctx)
     fp.configure_forward_pool(ctx)
     assert compile_calls == ([] if bounded_profile else ["allocator.so"])
-    assert runner.profile_run() == 32768
+    if run_profile:
+        assert runner.profile_run() == 32768
     assert speculator._hcu_context_tile_rows == 8192
     assert runner.execute_model(batch(8)) == 8
     assert runner.sample_tokens() == "sampled"
     if bounded_profile:
         assert not pools
-        assert events == ["reserve", "profile_split", "sync", "trim"]
+        assert events == (["reserve", "profile_split", "sync", "trim"] if run_profile else ["reserve"])
 
         free_bytes = 1024**3
         events.clear()
@@ -325,5 +333,9 @@ def test_forward_pool_profiles_full_batch_and_releases_segments(monkeypatch, bou
         assert events == ["sync", "trim"]
     else:
         assert compile_calls == ["allocator.so"]
-        assert pools == [0, 1]
-        assert events == ["reserve", ("enter", 0), ("exit", 0), "sync", ("enter", 1), ("exit", 1)]
+        if run_profile:
+            assert pools == [0, 1]
+            assert events == ["reserve", ("enter", 0), ("exit", 0), "sync", ("enter", 1), ("exit", 1)]
+        else:
+            assert pools == [0]
+            assert events == ["reserve", ("enter", 0), ("exit", 0)]

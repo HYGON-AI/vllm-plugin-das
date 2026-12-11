@@ -166,7 +166,7 @@ def test_target_contract_and_excluded_features():
         setattr(owner, name, previous)
 
 
-def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
+def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
     from hcu_vllm_das.moe import dsv41_megamoe as module
     from hcu_vllm_das.moe.dsv41_deepgemm import (
         ChannelDeepGemmExperts, HcuDSV41DeepGemmMethod,
@@ -179,8 +179,43 @@ def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
     monkeypatch.setattr(module, "get_current_vllm_config", lambda: config)
     method = HcuDSV41DeepGemmMethod(None, None, moe, "experts")
     assert method.experts_cls is ChannelDeepGemmExperts
-    with pytest.raises(ValueError, match="SWA bounded replay"):
+
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    config.speculative_config = NS(
+        method="dspark", moe_backend="deep_gemm",
+        draft_model_config=NS(enforce_eager=True),
+    )
+    method = module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    assert method.experts_cls is module.PCPMegaExperts
+    assert method.supports_eplb
+    assert not module.HcuDSV41PCP4MegaMoEMethod.supports_static_eplb
+    config.speculative_config.draft_model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="speculative decoding"):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+
+
+@pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
+def test_fp8_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
+    from hcu_vllm_das.moe import dsv41_megamoe as module
+
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(module, "get_forward_context",
+                        lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    seen = []
+
+    def launch(self, output, x, ids, weights):
+        seen.append(x.shape[0])
+        output.copy_(x)
+        assert torch.equal(ids, x) and torch.equal(weights, x)
+
+    monkeypatch.setattr(MegaExperts, "run", launch)
+    experts = object.__new__(module.PCPMegaExperts)
+    experts.buffer = NS(num_max_tokens_per_rank=4)
+    tokens = torch.arange(rows).reshape(-1, 1)
+    output = torch.empty_like(tokens)
+    experts.run(output, tokens, tokens, tokens)
+    assert seen == expected
+    assert torch.equal(output, tokens)
 
 
 def test_identity_routes_and_no_redundant_factory():
@@ -215,7 +250,15 @@ def test_pcp_reports_ep_local_expert_count(monkeypatch):
         self.n_local_physical_experts = 384
         self.experts = NS(moe_config=NS(num_local_experts=48))
     monkeypatch.setattr(native.DeepseekV4MoE, "__init__", initialize)
-    assert model.HcuV41PcpMoE().n_local_physical_experts == 48
+    config = NS(model_config=NS(quantization="hcu_dsv41_channel_fp8"),
+                kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+    bound = []
+    from hcu_vllm_das.moe import shared_act_quant
+    monkeypatch.setattr(shared_act_quant, "bind_shared_expert_fp8",
+                        lambda cfg, moe: bound.append((cfg, moe)))
+    moe = model.HcuV41PcpMoE(config)
+    assert moe.n_local_physical_experts == 48
+    assert bound == [(config, moe)]
 
 
 @pytest.mark.parametrize("rows", [0, 2])

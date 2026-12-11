@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
+from pathlib import Path
 from types import MethodType
 
 import torch
@@ -40,7 +41,8 @@ _SESSION_ATTR = '_hcu_static_eplb_record_session'
 _INSTALLED_ATTR = '_hcu_static_eplb_routing_installed'
 _LOADERS_BOUND_ATTR = '_hcu_static_eplb_loaders_bound'
 _FIELDS = ('expert_map_path', 'expert_map_record_path', 'num_redundant_experts',
-           'static_dispatch_policy', 'record_step_interval', 'record_start_file')
+           'static_dispatch_policy', 'record_step_interval', 'record_start_file',
+           'record_flush_file')
 
 
 class StaticEplbError(ValueError):
@@ -55,6 +57,7 @@ class StaticEplbOptions:
     static_dispatch_policy: str
     record_step_interval: int
     record_start_file: str | None = None
+    record_flush_file: str | None = None
 
     @property
     def recording(self) -> bool:
@@ -67,7 +70,25 @@ def _optional_path(payload, name):
         return None
     if not isinstance(value, str) or not value.strip():
         raise StaticEplbError(f'{_CONFIG_KEY}.{name} must be a nonempty string')
-    return value
+    return str(Path(value).expanduser().absolute())
+
+
+def _check_calibration_paths(*paths: str | Path | None) -> None:
+    # Resolve aliases for comparison only. Atomic map writes replace the
+    # configured directory entry, including when that entry is a symlink.
+    targets = [Path(path).resolve() for path in paths if path is not None]
+    if len(set(targets)) != len(targets):
+        raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {targets}')
+    inodes = set()
+    for target in targets:
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            continue
+        inode = (stat.st_dev, stat.st_ino)
+        if inode in inodes:
+            raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {target}')
+        inodes.add(inode)
 
 
 def read_options(cfg):
@@ -86,12 +107,24 @@ def read_options(cfg):
     path = _optional_path(payload, 'expert_map_path')
     record_path = _optional_path(payload, 'expert_map_record_path')
     start_file = _optional_path(payload, 'record_start_file')
+    flush_file = _optional_path(payload, 'record_flush_file')
     if (path is None) == (record_path is None):
         raise StaticEplbError(
             f'{_CONFIG_KEY} requires exactly one of expert_map_path '
             '(deploy a placement) or expert_map_record_path (calibrate one)')
     if start_file is not None and record_path is None:
         raise StaticEplbError(f'{_CONFIG_KEY}.record_start_file requires calibration mode')
+    if flush_file is not None and (
+            record_path is None or start_file is None
+            or 'record_step_interval' in payload):
+        raise StaticEplbError(
+            f'{_CONFIG_KEY}.record_flush_file requires distinct calibration paths '
+            'and replaces record_step_interval')
+    if record_path is not None:
+        from .static_eplb_record import load_summary_path
+
+        summary_path = load_summary_path(cfg, Path(record_path))
+        _check_calibration_paths(record_path, summary_path, start_file, flush_file)
     redundant = payload.get('num_redundant_experts', 0)
     if type(redundant) is not int or redundant < 0:
         raise StaticEplbError(
@@ -105,7 +138,8 @@ def read_options(cfg):
     if type(interval) is not int or interval < 1:
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_step_interval must be an integer >= 1')
-    return StaticEplbOptions(path, record_path, redundant, policy, interval, start_file)
+    return StaticEplbOptions(path, record_path, redundant, policy, interval, start_file,
+                             flush_file)
 
 
 def enabled(cfg) -> bool:
@@ -134,21 +168,33 @@ def validate_config(cfg) -> bool:
     # can distribute checkpoint weights to the mapped physical slots.
     if not options.recording and getattr(p, 'enable_ep_weight_filter', False):
         errors.append('static EPLB deployment cannot use --enable-ep-weight-filter')
+    load_format = getattr(getattr(cfg, 'load_config', None), 'load_format', None)
+    if load_format == 'tensorizer':
+        # Core's logical-weight branch skips layer post-load hooks. Its
+        # native snapshot branch also skips model post-load and weight fan-out.
+        errors.append('static EPLB deployment and calibration cannot use --load-format '
+                      'tensorizer: required weight post-processing hooks are bypassed; '
+                      'use --load-format safetensors')
+    if not options.recording and load_format in ('sharded_state', 'runai_streamer_sharded'):
+        errors.append(f'static EPLB deployment cannot use --load-format {load_format}: '
+                      'pre-sharded weights bypass logical-to-physical expert placement')
     if p.all2all_backend != 'deepep_high_throughput':
         errors.append('static EPLB is validated only with deepep_high_throughput')
-    # MegaMoE consumes Core's physical expert IDs; keep other model families
-    # and quantization formats on their existing DeepGEMM admission.
-    w4a8_mega = (
+    # MegaMoE consumes Core's physical expert IDs. Keep each enabled model
+    # family and quantization on its own reviewed topology.
+    v41_mega = (
         cfg.kernel_config.moe_backend == 'deep_gemm_mega_moe'
-        and cfg.model_config.quantization == 'hcu_dsv41_ct_w4a8'
         and not is_hy4_static(cfg)
+        and (cfg.model_config.quantization == 'hcu_dsv41_ct_w4a8'
+             or (cfg.model_config.quantization == 'hcu_dsv41_channel_fp8'
+                 and p.prefill_context_parallel_size == 8))
     )
     hy4_mega = (
         cfg.kernel_config.moe_backend == 'deep_gemm_mega_moe'
         and is_hy4_static(cfg)
         and cfg.model_config.quantization in ('hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8')
     )
-    if cfg.kernel_config.moe_backend != 'deep_gemm' and not (w4a8_mega or hy4_mega):
+    if cfg.kernel_config.moe_backend != 'deep_gemm' and not (v41_mega or hy4_mega):
         errors.append('static EPLB requires the owned DeepGEMM expert path')
     if options.recording and p.enable_dbo:
         errors.append('calibration cannot attribute load across DBO ubatches')
