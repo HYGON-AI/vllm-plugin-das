@@ -6,6 +6,7 @@ import ctypes
 import functools
 import logging
 import os
+import subprocess
 from pathlib import Path
 
 import torch
@@ -76,6 +77,81 @@ def _load_moe_map_sort():
     fn.restype = ctypes.c_int
     _LOG.info("HCU AITER INT8 MoE enabled fused pure-HIP moe_map_and_sort_v1 (%s)", lib_path)
     return fn
+
+
+@functools.lru_cache(maxsize=1)
+def _load_masked_moe_sum():
+    if os.environ.get("VLLM_HCU_MASKED_MOE_SUM", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_MASKED_MOE_SUM_LIB",
+            "~/.local/lib/vllm-hcu/libmasked_moe_sum_v1.so",
+        )
+    ).expanduser()
+    if not lib_path.is_file():
+        build_sh = (
+            Path(__file__).resolve().parent.parent
+            / "csrc"
+            / "masked_moe_sum"
+            / "build.sh"
+        )
+        if build_sh.is_file():
+            try:
+                subprocess.run(
+                    ["bash", str(build_sh), str(lib_path)],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except Exception as exc:
+                _LOG.warning("Failed to build masked_moe_sum (%s): %s", build_sh, exc)
+                return None
+    try:
+        fn = ctypes.CDLL(str(lib_path)).hcu_masked_moe_sum_v1
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("masked_moe_sum unavailable (%s); retaining torch.zeros + ops.moe_sum", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled pure-HIP masked_moe_sum_v1 (%s)", lib_path)
+    return fn
+
+
+def _select_tuned_sol_id1(
+    default_sol_id1: int,
+    sol_id2: int,
+    block: int,
+    m: int,
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+) -> int:
+    """Return empirically optimal bit-exact gfx936 Stage-1 SOL_ID for EP2 E=128 Qwen4."""
+    if os.environ.get("VLLM_HCU_MOE_TUNED_SOL1", "1") == "0":
+        return default_sol_id1
+    if (
+        block == 16
+        and sol_id2 == 20000
+        and w1_shape == (128, 1024, 2048)
+        and w2_shape == (128, 2048, 512)
+    ):
+        if 8 <= m <= 16:
+            return 10006
+        if 17 <= m <= 256:
+            return 10007
+    return default_sol_id1
 
 
 def unsupported_reason(arguments: dict[str, object], native: object) -> str | None:
@@ -277,11 +353,19 @@ def execute(
         )
 
     # `asm_fmoe_a8` mode=1 only consumes sorted local routes written by mode=0,
-    # so `first` needs no zero-init; `second` must still be zeroed for remote EP
-    # routes consumed by `ops.moe_sum`.
+    # so `first` needs no zero-init; when `masked_moe_sum` is active, `second`
+    # also needs no zero-init because remote/invalid routes are skipped.
     first = torch.empty((routes, w1.shape[1]), dtype=output_dtype, device=device)
     hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
     out_type = int(output_dtype == torch.bfloat16)
+    sol_id1 = _select_tuned_sol_id1(
+        config["SOL_ID1"],
+        config["SOL_ID2"],
+        block,
+        m,
+        tuple(w1.shape),
+        tuple(w2.shape),
+    )
     native.asm_fmoe_a8(
         first,
         hidden_q,
@@ -296,7 +380,7 @@ def execute(
         w1_scale,
         None,
         0,
-        config["SOL_ID1"],
+        sol_id1,
         out_type,
         0,
         0,
@@ -320,7 +404,12 @@ def execute(
         activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
         torch.ops._C.silu_and_mul(activated, first)
         bridge_q, bridge_scale = per_token_quant_int8(activated)
-    second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
+
+    masked_sum = _load_masked_moe_sum() if (w2.shape[1] & 7) == 0 else None
+    if masked_sum is not None:
+        second = torch.empty((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
+    else:
+        second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     native.asm_fmoe_a8(
         second,
         bridge_q,
@@ -343,5 +432,22 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
-    ops.moe_sum(second, result)
+    if masked_sum is not None:
+        rc = masked_sum(
+            second.data_ptr(),
+            topk_ids.data_ptr(),
+            1 if topk_ids.dtype == torch.int64 else 0,
+            expert_map.data_ptr() if expert_map is not None else 0,
+            result.data_ptr(),
+            m,
+            top_k,
+            w2.shape[1],
+            global_num_experts,
+            out_type,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"hcu_masked_moe_sum_v1 failed with rc={rc}")
+    else:
+        ops.moe_sum(second, result)
     return result
