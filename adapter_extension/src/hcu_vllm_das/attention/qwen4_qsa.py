@@ -361,12 +361,37 @@ def install():
                 # KV head. Each query head's attention is independent.
                 attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
                 attention_output = torch.empty_like(attention_query)
-            vendor(
-                attention_query, key_cache, value_cache, logical_indices,
-                attn_metadata.block_table, token_to_req[start:n], out=attention_output,
-                k_scale=layer._k_scale, v_scale=layer._v_scale,
-                kv_cache_dtype=self.kv_cache_dtype,
-            )
+            chunk_rows = int(os.getenv("VLLM_HCU_QSA_ATTN_CHUNK_ROWS", "40"))
+            attn_n = attention_query.shape[0]
+            if (
+                not use_mmac
+                and self.kv_cache_dtype == _E5M2
+                and chunk_rows > 0
+                and chunk_rows < attn_n <= 128
+                and getattr(attn_metadata, "max_query_len", 999) <= 16
+            ):
+                t2r_slice = token_to_req[start:n]
+                for off in range(0, attn_n, chunk_rows):
+                    end = min(off + chunk_rows, attn_n)
+                    vendor(
+                        attention_query[off:end],
+                        key_cache,
+                        value_cache,
+                        logical_indices[off:end],
+                        attn_metadata.block_table,
+                        t2r_slice[off:end],
+                        out=attention_output[off:end],
+                        k_scale=layer._k_scale,
+                        v_scale=layer._v_scale,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                    )
+            else:
+                vendor(
+                    attention_query, key_cache, value_cache, logical_indices,
+                    attn_metadata.block_table, token_to_req[start:n], out=attention_output,
+                    k_scale=layer._k_scale, v_scale=layer._v_scale,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
             if use_mmac:
                 output[start:n].copy_(attention_output[:, :8])
                 if (
