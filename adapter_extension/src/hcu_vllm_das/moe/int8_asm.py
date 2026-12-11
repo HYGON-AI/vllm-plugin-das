@@ -356,7 +356,19 @@ def execute(
     # so `first` needs no zero-init; when `masked_moe_sum` is active, `second`
     # also needs no zero-init because remote/invalid routes are skipped.
     first = torch.empty((routes, w1.shape[1]), dtype=output_dtype, device=device)
-    hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
+    prequant = getattr(hidden_states, "_hcu_prequant", None)
+    if (
+        prequant is not None
+        and isinstance(prequant, tuple)
+        and len(prequant) == 2
+        and prequant[0].shape == hidden_states.shape
+        and prequant[0].dtype == torch.int8
+        and prequant[1].shape == (m, 1)
+        and prequant[1].dtype == torch.float32
+    ):
+        hidden_q, hidden_scale = prequant
+    else:
+        hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
     out_type = int(output_dtype == torch.bfloat16)
     sol_id1 = _select_tuned_sol_id1(
         config["SOL_ID1"],
@@ -432,6 +444,21 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
+    ipc_sizes = getattr(hidden_states, "_hcu_ipc_sizes", None)
+    if (
+        masked_sum is not None
+        and ipc_sizes is not None
+        and reuse_output
+        and output_dtype == torch.bfloat16
+        and w2.shape[1] == 2048
+        and top_k <= 32
+        and len(ipc_sizes) == 2
+        and ipc_sizes[0] + ipc_sizes[1] == m
+        and os.environ.get("VLLM_HCU_FUSED_MOE_SUM_RS", "1") != "0"
+    ):
+        # Defer masked_moe_sum directly into 2-GPU HSW IPC ReduceScatter!
+        result._hcu_deferred_moe_sum = (second, topk_ids, expert_map, global_num_experts)
+        return result
     if masked_sum is not None:
         rc = masked_sum(
             second.data_ptr(),

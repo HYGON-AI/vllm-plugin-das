@@ -301,6 +301,365 @@ void ipc_reduce_scatter_bf16_2gpu_kernel(
     }
 }
 
+// ============================================================================
+// Fused Masked MoE Sum + 2-GPU HSW IPC ReduceScatter (BF16, H=2048, top_k<=32)
+//
+// Eliminates:
+//   - Separate `masked_moe_sum` kernel launch + barrier (43x/step)
+//   - Intermediate `[s0+s1, 2048]` BF16 HBM write + readback (43x/step)
+//   - HSW IPC latency by overlapping local `second` reduction with peer P2P push!
+// Bit-exact with `masked_moe_sum_vec8_kernel<true>` + `ipc_reduce_scatter_bf16_2gpu_kernel`.
+// ============================================================================
+static __device__ __forceinline__ uint32_t compute_local_expert_mask(
+    const void* __restrict__ topk_ids,
+    int ids_is_i64,
+    const int32_t* __restrict__ expert_map,
+    int32_t m,
+    int32_t top_k,
+    int32_t global_num_experts,
+    int tid
+) {
+    uint32_t local_bit = 0;
+    if (tid < top_k) {
+        const int64_t idx = (int64_t)m * top_k + tid;
+        int64_t gid = ids_is_i64
+            ? reinterpret_cast<const int64_t*>(topk_ids)[idx]
+            : static_cast<int64_t>(reinterpret_cast<const int32_t*>(topk_ids)[idx]);
+        if (gid >= 0 && gid < global_num_experts) {
+            if (expert_map == nullptr || expert_map[gid] >= 0) {
+                local_bit = 1u;
+            }
+        }
+    }
+    // Warp 0 (lanes 0..63 on gfx936) ballots valid expert bits (top_k <= 32)
+    uint64_t b = __ballot(local_bit != 0);
+    return static_cast<uint32_t>(b & 0xFFFFFFFFULL);
+}
+
+static __device__ __forceinline__ uint4 sum_row_masked_bf16_vec8(
+    const uint4* __restrict__ second4,  // [M, top_k, 256] uint4 (H=2048)
+    int32_t m,
+    int32_t top_k,
+    uint32_t mask,
+    int tid
+) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int64_t base = (int64_t)m * top_k * 256 + tid;
+    uint32_t bits = mask;
+    while (bits != 0u) {
+        int k = __ffs(bits) - 1;
+        bits &= (bits - 1u);
+        uint4 v = second4[base + (int64_t)k * 256];
+        const uint16_t* raw = reinterpret_cast<const uint16_t*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[j] += __uint_as_float(static_cast<uint32_t>(raw[j]) << 16);
+        }
+    }
+    uint4 out_v;
+    uint16_t* out_raw = reinterpret_cast<uint16_t*>(&out_v);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        __hip_bfloat16 b = __float2bfloat16(acc[j]);
+        out_raw[j] = *reinterpret_cast<const uint16_t*>(&b);
+    }
+    return out_v;
+}
+
+__global__ __launch_bounds__(256)
+void ipc_masked_moe_sum_rs_bf16_2gpu_kernel(
+    const uint4* __restrict__ second4,  // [(s0 + s1), top_k, 256] uint4 (H=2048)
+    const void* __restrict__ topk_ids,
+    int32_t ids_is_i64,
+    const int32_t* __restrict__ expert_map,
+    uint4* __restrict__ output4,        // [my_rows, 256] uint4
+    PtrArray data_bufs,
+    PtrArray flag_bufs,
+    uint64_t* __restrict__ call_cnts,
+    int32_t s0,
+    int32_t s1,
+    int32_t top_k,
+    int32_t global_num_experts,
+    int64_t slot_bytes,
+    int64_t region_bytes,
+    int32_t rank
+) {
+    const int bid = blockIdx.x;
+    const int nblocks = gridDim.x;
+    const int tid = threadIdx.x;  // 0..255 -> 1 uint4 (8 bf16) per thread for H=2048
+    const int peer = rank ^ 1;
+
+    __shared__ uint64_t s_call;
+    __shared__ uint32_t s_mask;
+    if (tid == 0) {
+        uint64_t c = call_cnts[bid] + 1;
+        call_cnts[bid] = c;
+        s_call = c;
+    }
+    __syncthreads();
+    const uint64_t call = s_call;
+    const int64_t slot_off = static_cast<int64_t>(call & 1ULL) * slot_bytes;
+
+    const int32_t my_rows = (rank == 0) ? s0 : s1;
+    const int32_t peer_rows = (rank == 0) ? s1 : s0;
+    const int32_t my_row_start = (rank == 0) ? 0 : s0;
+    const int32_t peer_row_start = (rank == 0) ? s0 : 0;
+
+    uint4* peer_ipc4 = reinterpret_cast<uint4*>(
+        reinterpret_cast<uint8_t*>(data_bufs.ptrs[peer]) + slot_off + (int64_t)rank * region_bytes
+    );
+    const uint4* my_recv4 = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const uint8_t*>(data_bufs.ptrs[rank]) + slot_off + (int64_t)peer * region_bytes
+    );
+
+    // 1. Reduce peer's rows directly from `second` and push over HSW IPC
+    for (int32_t r = bid; r < peer_rows; r += nblocks) {
+        const int32_t m = peer_row_start + r;
+        if (tid < 64) {
+            uint32_t mask = compute_local_expert_mask(
+                topk_ids, ids_is_i64, expert_map, m, top_k, global_num_experts, tid
+            );
+            if (tid == 0) s_mask = mask;
+        }
+        __syncthreads();
+        uint4 v = sum_row_masked_bf16_vec8(second4, m, top_k, s_mask, tid);
+        peer_ipc4[(int64_t)r * 256 + tid] = v;
+        if (r + nblocks < peer_rows) __syncthreads();
+    }
+
+    // 2. Signal peer IMMEDIATELY before computing our local rows so HSW push overlaps!
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t* peer_flag = reinterpret_cast<uint64_t*>(flag_bufs.ptrs[peer]) + (int64_t)rank * nblocks + bid;
+        sys_store_release_u64(peer_flag, call);
+    }
+
+    // 3. Overlapped local reduction for up to 2 rows per block (covers my_rows <= 128 with nblocks=64!)
+    constexpr int kMaxRegRows = 2;
+    uint4 reg_loc[kMaxRegRows];
+    #pragma unroll
+    for (int ri = 0; ri < kMaxRegRows; ++ri) {
+        const int32_t r = bid + ri * nblocks;
+        if (r < my_rows) {
+            const int32_t m = my_row_start + r;
+            if (tid < 64) {
+                uint32_t mask = compute_local_expert_mask(
+                    topk_ids, ids_is_i64, expert_map, m, top_k, global_num_experts, tid
+                );
+                if (tid == 0) s_mask = mask;
+            }
+            __syncthreads();
+            reg_loc[ri] = sum_row_masked_bf16_vec8(second4, m, top_k, s_mask, tid);
+            if (ri + 1 < kMaxRegRows && r + nblocks < my_rows) __syncthreads();
+        }
+    }
+
+    // 4. Wait for peer's signal (HSW transfer was overlapped with Step 3!)
+    if (tid == 0) {
+        const uint64_t* my_flag = reinterpret_cast<const uint64_t*>(flag_bufs.ptrs[rank]) + (int64_t)peer * nblocks + bid;
+        while (sys_load_acquire_u64(my_flag) < call) {
+            // spin
+        }
+    }
+    __syncthreads();
+
+    // 5. Add peer's contribution to our register-buffered local rows and store to `output`
+    #pragma unroll
+    for (int ri = 0; ri < kMaxRegRows; ++ri) {
+        const int32_t r = bid + ri * nblocks;
+        if (r < my_rows) {
+            const int64_t off = (int64_t)r * 256 + tid;
+            uint4 a = reg_loc[ri];
+            uint4 b = my_recv4[off];
+            uint4 c;
+            c.x = add_bf16x2_via_fp32(a.x, b.x);
+            c.y = add_bf16x2_via_fp32(a.y, b.y);
+            c.z = add_bf16x2_via_fp32(a.z, b.z);
+            c.w = add_bf16x2_via_fp32(a.w, b.w);
+            output4[off] = c;
+        }
+    }
+
+    // Tail rows if my_rows > kMaxRegRows * nblocks (e.g. > 128)
+    for (int32_t r = bid + kMaxRegRows * nblocks; r < my_rows; r += nblocks) {
+        const int32_t m = my_row_start + r;
+        if (tid < 64) {
+            uint32_t mask = compute_local_expert_mask(
+                topk_ids, ids_is_i64, expert_map, m, top_k, global_num_experts, tid
+            );
+            if (tid == 0) s_mask = mask;
+        }
+        __syncthreads();
+        uint4 a = sum_row_masked_bf16_vec8(second4, m, top_k, s_mask, tid);
+        const int64_t off = (int64_t)r * 256 + tid;
+        uint4 b = my_recv4[off];
+        uint4 c;
+        c.x = add_bf16x2_via_fp32(a.x, b.x);
+        c.y = add_bf16x2_via_fp32(a.y, b.y);
+        c.z = add_bf16x2_via_fp32(a.z, b.z);
+        c.w = add_bf16x2_via_fp32(a.w, b.w);
+        output4[off] = c;
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// Fused Per-Token Dynamic INT8 Quant + 2-GPU HSW IPC AllGather (H=2048)
+//
+// In ONE kernel launch:
+//   - Loads local BF16 hidden_states[r, 0..2047] once (1 uint4/thread)
+//   - Computes per-row absmax / 127.0f in LDS (matches per_token_quant_int8)
+//   - Writes INT8 row + FP32 scale + topk_weights + topk_ids to BOTH local
+//     output and peer's HSW IPC buffer
+//   - Single release/acquire handshake per block, then pulls peer's rows!
+// ============================================================================
+__global__ __launch_bounds__(256)
+void ipc_quant_ag_2gpu_kernel(
+    const uint4* __restrict__ in_bf16,      // [my_rows, 256] uint4 (H=2048)
+    const uint8_t* __restrict__ in_w,       // [my_rows, rb_w]
+    const uint8_t* __restrict__ in_ids,     // [my_rows, rb_ids]
+    int8_t* __restrict__ out_q,             // [s0+s1, 2048]
+    float* __restrict__ out_scale,          // [s0+s1]
+    uint8_t* __restrict__ out_w,            // [s0+s1, rb_w]
+    uint8_t* __restrict__ out_ids,          // [s0+s1, rb_ids]
+    int32_t rb_w,                           // bytes per row of topk_weights (multiple of 4)
+    int32_t rb_ids,                         // bytes per row of topk_ids (multiple of 4)
+    PtrArray data_bufs,
+    PtrArray flag_bufs,
+    uint64_t* __restrict__ call_cnts,
+    int32_t s0,
+    int32_t s1,
+    int64_t slot_bytes,
+    int64_t region_bytes,
+    int32_t rank
+) {
+    const int bid = blockIdx.x;
+    const int nblocks = gridDim.x;
+    const int tid = threadIdx.x;  // 0..255 (4 waves of 64)
+    const int peer = rank ^ 1;
+
+    __shared__ uint64_t s_call;
+    __shared__ float s_wmax[4];
+    if (tid == 0) {
+        uint64_t c = call_cnts[bid] + 1;
+        call_cnts[bid] = c;
+        s_call = c;
+    }
+    __syncthreads();
+    const uint64_t call = s_call;
+    const int64_t slot_off = static_cast<int64_t>(call & 1ULL) * slot_bytes;
+
+    const int32_t my_rows = (rank == 0) ? s0 : s1;
+    const int32_t peer_rows = (rank == 0) ? s1 : s0;
+    const int32_t my_row_start = (rank == 0) ? 0 : s0;
+    const int32_t peer_row_start = (rank == 0) ? s0 : 0;
+
+    // Pack per-row IPC record: [2048B int8 | 4B scale | rb_w | rb_ids] padded to 16B
+    const int64_t off_scale = 2048;
+    const int64_t off_w = off_scale + 4;
+    const int64_t off_ids = off_w + rb_w;
+    const int64_t rec_bytes = (off_ids + rb_ids + 15) & ~15LL;
+
+    uint8_t* peer_ipc =
+        reinterpret_cast<uint8_t*>(data_bufs.ptrs[peer]) + slot_off + (int64_t)rank * region_bytes;
+    const uint8_t* my_recv =
+        reinterpret_cast<const uint8_t*>(data_bufs.ptrs[rank]) + slot_off + (int64_t)peer * region_bytes;
+
+    // 1. Quantize local rows + push (q, scale, w, ids) to local output AND peer IPC buffer
+    for (int32_t r = bid; r < my_rows; r += nblocks) {
+        const uint4 raw4 = in_bf16[(int64_t)r * 256 + tid];
+        const uint16_t* raw16 = reinterpret_cast<const uint16_t*>(&raw4);
+        float vals[8];
+        float tmax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float fv = __uint_as_float(static_cast<uint32_t>(raw16[j]) << 16);
+            vals[j] = fv;
+            float av = fabsf(fv);
+            tmax = (av > tmax) ? av : tmax;
+        }
+        // Wave64 max reduction
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            float o = __shfl_xor(tmax, off, 64);
+            tmax = (o > tmax) ? o : tmax;
+        }
+        if ((tid & 63) == 0) s_wmax[tid >> 6] = tmax;
+        __syncthreads();
+        float amax = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+        float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0e-7f;
+        float inv_scale = 1.0f / scale;
+
+        uint64_t packed8 = 0;
+        int8_t* q8 = reinterpret_cast<int8_t*>(&packed8);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float qf = rintf(vals[j] * inv_scale);
+            qf = fminf(fmaxf(qf, -128.0f), 127.0f);
+            q8[j] = static_cast<int8_t>(static_cast<int32_t>(qf));
+        }
+
+        const int32_t dst_row = my_row_start + r;
+        uint8_t* peer_rec = peer_ipc + (int64_t)r * rec_bytes;
+
+        reinterpret_cast<uint64_t*>(out_q + (int64_t)dst_row * 2048)[tid] = packed8;
+        reinterpret_cast<uint64_t*>(peer_rec)[tid] = packed8;
+
+        if (tid == 0) {
+            out_scale[dst_row] = scale;
+            *reinterpret_cast<float*>(peer_rec + off_scale) = scale;
+        }
+        // Copy topk_weights & topk_ids (4-byte aligned, tiny: 32 bytes each for top_k=8)
+        int32_t nw4 = rb_w >> 2;
+        if (tid < nw4) {
+            uint32_t wv = reinterpret_cast<const uint32_t*>(in_w + (int64_t)r * rb_w)[tid];
+            reinterpret_cast<uint32_t*>(out_w + (int64_t)dst_row * rb_w)[tid] = wv;
+            reinterpret_cast<uint32_t*>(peer_rec + off_w)[tid] = wv;
+        }
+        int32_t ni4 = rb_ids >> 2;
+        if (tid < ni4) {
+            uint32_t iv = reinterpret_cast<const uint32_t*>(in_ids + (int64_t)r * rb_ids)[tid];
+            reinterpret_cast<uint32_t*>(out_ids + (int64_t)dst_row * rb_ids)[tid] = iv;
+            reinterpret_cast<uint32_t*>(peer_rec + off_ids)[tid] = iv;
+        }
+        if (r + nblocks < my_rows) __syncthreads();
+    }
+
+    // 2. Signal peer & wait
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t* peer_flag = reinterpret_cast<uint64_t*>(flag_bufs.ptrs[peer]) + (int64_t)rank * nblocks + bid;
+        const uint64_t* my_flag = reinterpret_cast<const uint64_t*>(flag_bufs.ptrs[rank]) + (int64_t)peer * nblocks + bid;
+        sys_store_release_u64(peer_flag, call);
+        while (sys_load_acquire_u64(my_flag) < call) {
+            // spin
+        }
+    }
+    __syncthreads();
+
+    // 3. Pull peer's packed (q, scale, w, ids) into local outputs
+    for (int32_t r = bid; r < peer_rows; r += nblocks) {
+        const int32_t dst_row = peer_row_start + r;
+        const uint8_t* src_rec = my_recv + (int64_t)r * rec_bytes;
+        // Pull 2048B int8 as 128 x uint4 (tid < 128) or 256 x uint64 (all 256 threads)
+        reinterpret_cast<uint64_t*>(out_q + (int64_t)dst_row * 2048)[tid] =
+            reinterpret_cast<const uint64_t*>(src_rec)[tid];
+        if (tid == 0) {
+            out_scale[dst_row] = *reinterpret_cast<const float*>(src_rec + off_scale);
+        }
+        int32_t nw4 = rb_w >> 2;
+        if (tid < nw4) {
+            reinterpret_cast<uint32_t*>(out_w + (int64_t)dst_row * rb_w)[tid] =
+                reinterpret_cast<const uint32_t*>(src_rec + off_w)[tid];
+        }
+        int32_t ni4 = rb_ids >> 2;
+        if (tid < ni4) {
+            reinterpret_cast<uint32_t*>(out_ids + (int64_t)dst_row * rb_ids)[tid] =
+                reinterpret_cast<const uint32_t*>(src_rec + off_ids)[tid];
+        }
+    }
+}
+
 extern "C" {
 
 int ipc_alloc_uncached(int64_t nbytes, void** out_ptr, uint8_t* out_handle_64) {
@@ -407,6 +766,84 @@ int ipc_reduce_scatter_bf16_2gpu_launch(
         data_bufs, flag_bufs,
         reinterpret_cast<uint64_t*>(call_cnts),
         s0, s1, H, slot_bytes, region_bytes, rank
+    );
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int ipc_masked_moe_sum_rs_bf16_2gpu_launch(
+    const void* second,
+    const void* topk_ids,
+    int32_t ids_is_i64,
+    const void* expert_map,
+    void* output,
+    void* data_buf0, void* data_buf1,
+    void* flag_buf0, void* flag_buf1,
+    void* call_cnts,
+    int32_t s0, int32_t s1,
+    int32_t top_k, int32_t H, int32_t global_num_experts,
+    int64_t slot_bytes, int64_t region_bytes,
+    int32_t rank, int32_t nblocks,
+    hipStream_t stream
+) {
+    if (H != 2048 || top_k <= 0 || top_k > 32) return -1;
+    PtrArray data_bufs{};
+    data_bufs.ptrs[0] = data_buf0; data_bufs.ptrs[1] = data_buf1;
+    PtrArray flag_bufs{};
+    flag_bufs.ptrs[0] = flag_buf0; flag_bufs.ptrs[1] = flag_buf1;
+
+    hipLaunchKernelGGL(
+        ipc_masked_moe_sum_rs_bf16_2gpu_kernel,
+        dim3(nblocks), dim3(256), 0, stream,
+        reinterpret_cast<const uint4*>(second),
+        topk_ids, ids_is_i64,
+        reinterpret_cast<const int32_t*>(expert_map),
+        reinterpret_cast<uint4*>(output),
+        data_bufs, flag_bufs,
+        reinterpret_cast<uint64_t*>(call_cnts),
+        s0, s1, top_k, global_num_experts,
+        slot_bytes, region_bytes, rank
+    );
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int ipc_quant_ag_2gpu_launch(
+    const void* in_bf16,
+    const void* in_w,
+    const void* in_ids,
+    void* out_q,
+    void* out_scale,
+    void* out_w,
+    void* out_ids,
+    int32_t rb_w,
+    int32_t rb_ids,
+    void* data_buf0, void* data_buf1,
+    void* flag_buf0, void* flag_buf1,
+    void* call_cnts,
+    int32_t s0, int32_t s1,
+    int64_t slot_bytes, int64_t region_bytes,
+    int32_t rank, int32_t nblocks,
+    hipStream_t stream
+) {
+    if ((rb_w & 3) != 0 || (rb_ids & 3) != 0) return -1;
+    PtrArray data_bufs{};
+    data_bufs.ptrs[0] = data_buf0; data_bufs.ptrs[1] = data_buf1;
+    PtrArray flag_bufs{};
+    flag_bufs.ptrs[0] = flag_buf0; flag_bufs.ptrs[1] = flag_buf1;
+
+    hipLaunchKernelGGL(
+        ipc_quant_ag_2gpu_kernel,
+        dim3(nblocks), dim3(256), 0, stream,
+        reinterpret_cast<const uint4*>(in_bf16),
+        reinterpret_cast<const uint8_t*>(in_w),
+        reinterpret_cast<const uint8_t*>(in_ids),
+        reinterpret_cast<int8_t*>(out_q),
+        reinterpret_cast<float*>(out_scale),
+        reinterpret_cast<uint8_t*>(out_w),
+        reinterpret_cast<uint8_t*>(out_ids),
+        rb_w, rb_ids,
+        data_bufs, flag_bufs,
+        reinterpret_cast<uint64_t*>(call_cnts),
+        s0, s1, slot_bytes, region_bytes, rank
     );
     return (hipGetLastError() == hipSuccess) ? 0 : -2;
 }

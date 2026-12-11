@@ -86,6 +86,28 @@ def _load_ipc_agrs_lib():
             + [ctypes.c_void_p]
         )
         lib.ipc_reduce_scatter_bf16_2gpu_launch.restype = ctypes.c_int
+
+        lib.ipc_masked_moe_sum_rs_bf16_2gpu_launch.argtypes = (
+            [ctypes.c_void_p] * 2
+            + [ctypes.c_int32]
+            + [ctypes.c_void_p] * 7
+            + [ctypes.c_int32] * 5
+            + [ctypes.c_int64] * 2
+            + [ctypes.c_int32] * 2
+            + [ctypes.c_void_p]
+        )
+        lib.ipc_masked_moe_sum_rs_bf16_2gpu_launch.restype = ctypes.c_int
+
+        lib.ipc_quant_ag_2gpu_launch.argtypes = (
+            [ctypes.c_void_p] * 7
+            + [ctypes.c_int32] * 2
+            + [ctypes.c_void_p] * 5
+            + [ctypes.c_int32] * 2
+            + [ctypes.c_int64] * 2
+            + [ctypes.c_int32] * 2
+            + [ctypes.c_void_p]
+        )
+        lib.ipc_quant_ag_2gpu_launch.restype = ctypes.c_int
     except (OSError, AttributeError) as exc:
         logger.warning("Failed to load ipc_agrs (%s): %s", lib_path, exc)
         return None
@@ -101,7 +123,7 @@ def _row_bytes(t: torch.Tensor) -> int:
 class IpcAgRs2Gpu:
     """Graph-capturable 2-GPU HSW IPC AllGather & BF16 ReduceScatter communicator."""
 
-    NBLOCKS = 32
+    NBLOCKS = 64
     MAX_TENSORS = 4
 
     def __init__(
@@ -268,6 +290,76 @@ class IpcAgRs2Gpu:
             raise RuntimeError(f"ipc_reduce_scatter_bf16_2gpu_launch failed: rc={rc}")
         return output
 
+    def masked_moe_sum_reduce_scatterv_into(
+        self,
+        second: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        global_num_experts: int,
+        output: torch.Tensor,
+        sizes: list[int],
+    ) -> torch.Tensor:
+        s0, s1 = sizes[0], sizes[1]
+        H = second.shape[2]
+        top_k = second.shape[1]
+        assert output.is_contiguous() and output.dtype == torch.bfloat16
+        assert output.shape == (sizes[self.rank], H)
+        assert second.is_contiguous() and second.dtype == torch.bfloat16
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        rc = self.lib.ipc_masked_moe_sum_rs_bf16_2gpu_launch(
+            second.data_ptr(),
+            topk_ids.data_ptr(),
+            1 if topk_ids.dtype == torch.int64 else 0,
+            expert_map.data_ptr() if expert_map is not None else 0,
+            output.data_ptr(),
+            self.data_ptrs[0], self.data_ptrs[1],
+            self.flag_ptrs[0], self.flag_ptrs[1],
+            self.call_cnts.data_ptr(),
+            s0, s1,
+            top_k, H, global_num_experts,
+            self.slot_bytes, self.region_bytes,
+            self.rank, self.NBLOCKS,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ipc_masked_moe_sum_rs_bf16_2gpu_launch failed: rc={rc}")
+        return output
+
+    def quant_all_gatherv(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        sizes: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s0, s1 = sizes[0], sizes[1]
+        total = s0 + s1
+        x = hidden_states.contiguous()
+        w = topk_weights.contiguous()
+        ids = topk_ids.contiguous()
+        rb_w = _row_bytes(w)
+        rb_ids = _row_bytes(ids)
+        out_q = torch.empty((total, 2048), dtype=torch.int8, device=x.device)
+        out_scale = torch.empty((total, 1), dtype=torch.float32, device=x.device)
+        out_w = torch.empty((total,) + tuple(w.shape[1:]), dtype=w.dtype, device=w.device)
+        out_ids = torch.empty((total,) + tuple(ids.shape[1:]), dtype=ids.dtype, device=ids.device)
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        rc = self.lib.ipc_quant_ag_2gpu_launch(
+            x.data_ptr(), w.data_ptr(), ids.data_ptr(),
+            out_q.data_ptr(), out_scale.data_ptr(), out_w.data_ptr(), out_ids.data_ptr(),
+            rb_w, rb_ids,
+            self.data_ptrs[0], self.data_ptrs[1],
+            self.flag_ptrs[0], self.flag_ptrs[1],
+            self.call_cnts.data_ptr(),
+            s0, s1,
+            self.slot_bytes, self.region_bytes,
+            self.rank, self.NBLOCKS,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ipc_quant_ag_2gpu_launch failed: rc={rc}")
+        return out_q, out_scale, out_w, out_ids
+
     def close(self) -> None:
         if self.closed:
             return
@@ -381,11 +473,44 @@ def install_ipc_agrs() -> None:
         comm = _get_or_init_comm(self, dist_group, hidden_states.device, lib)
         if comm is not None:
             sizes = _norm_sizes(self._get_sizes(hidden_states.shape[0], dist_group))
+            total = sizes[0] + sizes[1]
+            # Pre-AllGather INT8 MoE Transport: quantize local [M_local, 2048]
+            # once before HSW IPC AG, halving HSW bytes and per_token_quant work!
+            if (
+                extra_tensors is None
+                and os.environ.get("VLLM_HCU_IPC_INT8_DISPATCH", "1") != "0"
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 2048
+                and 0 < total <= 256
+                and max(sizes[0], sizes[1]) * 2304 <= comm.region_bytes
+                and (_row_bytes(topk_weights) & 3) == 0
+                and (_row_bytes(topk_ids) & 3) == 0
+            ):
+                g_hq, g_hs, g_w, g_ids = comm.quant_all_gatherv(
+                    hidden_states, topk_weights, topk_ids, sizes
+                )
+                carrier = torch.empty(
+                    (total, 2048),
+                    dtype=torch.bfloat16,
+                    device=hidden_states.device,
+                )
+                carrier._hcu_prequant = (g_hq, g_hs)
+                carrier._hcu_ipc_sizes = sizes
+                return carrier, g_w, g_ids
+
             tensors = [hidden_states, topk_weights, topk_ids]
             if extra_tensors is not None:
                 tensors.extend(extra_tensors)
             if comm.can_all_gather(tensors, sizes):
                 gathered = comm.all_gatherv(tensors, sizes)
+                if (
+                    hidden_states.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[1] == 2048
+                ):
+                    gathered[0]._hcu_ipc_sizes = sizes
                 if extra_tensors is None:
                     return gathered[0], gathered[1], gathered[2]
                 return gathered[0], gathered[1], gathered[2], gathered[3:]
@@ -411,6 +536,13 @@ def install_ipc_agrs() -> None:
                     dtype=hidden_states.dtype,
                     device=hidden_states.device,
                 )
+                deferred = getattr(hidden_states, "_hcu_deferred_moe_sum", None)
+                if deferred is not None:
+                    hidden_states._hcu_deferred_moe_sum = None
+                    second, topk_ids, expert_map, global_num_experts = deferred
+                    return comm.masked_moe_sum_reduce_scatterv_into(
+                        second, topk_ids, expert_map, global_num_experts, out, sizes
+                    )
                 return comm.reduce_scatterv_into(hidden_states, out, sizes)
         return orig_combine(self, hidden_states, is_sequence_parallel)
 
@@ -432,6 +564,13 @@ def install_ipc_agrs() -> None:
                 and output.dtype == torch.bfloat16
                 and comm.can_reduce_scatter(hidden_states, sizes)
             ):
+                deferred = getattr(hidden_states, "_hcu_deferred_moe_sum", None)
+                if deferred is not None:
+                    hidden_states._hcu_deferred_moe_sum = None
+                    second, topk_ids, expert_map, global_num_experts = deferred
+                    return comm.masked_moe_sum_reduce_scatterv_into(
+                        second, topk_ids, expert_map, global_num_experts, output, sizes
+                    )
                 return comm.reduce_scatterv_into(hidden_states, output, sizes)
         return orig_combine_into(self, hidden_states, output, is_sequence_parallel)
 
