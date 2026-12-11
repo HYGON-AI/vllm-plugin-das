@@ -1,0 +1,18 @@
+{
+  "service": "run/20261209_151400",
+  "humaneval": {
+    "correct": 145,
+    "total": 164,
+    "score": 0.8841
+  },
+  "baseline": {
+    "correct": 143,
+    "total": 164
+  },
+  "nn_graph_call_sites_per_rank": {
+    "0": 244,
+    "1": 244
+  },
+  "component_test": "tool/glm4-nn-component-extended.log",
+  "coverage": "TP2 service, real Core TP2/TP8 loader CPU tests, BF16 component numerics and changed-input Graph; no full028 optimization equivalence or controlled performance A/B claim"
+}
