@@ -90,25 +90,31 @@ def _load_fast_qsa_select_lib():
     return fn
 
 
-def _can_use_fast_select(
+_HIT_LOGGED = False
+_MISS_LOGGED = False
+
+
+def _can_use_fast_select_reason(
     indexer,
     query: torch.Tensor,
     metadata,
     out: torch.Tensor | None,
-) -> bool:
-    if out is None or not query.is_cuda or not out.is_contiguous():
-        return False
+) -> str | None:
+    if out is None:
+        return "out_is_none"
+    if not query.is_cuda or not out.is_contiguous():
+        return "not_cuda_or_out_noncontig"
     if query.dtype != torch.bfloat16 or not query.is_contiguous():
-        return False
+        return f"query_dtype={query.dtype}_contig={query.is_contiguous()}"
     if query.ndim != 3 or query.shape[1:] != (4, 128):
-        return False
+        return f"query_shape={tuple(query.shape)}"
     num_rows = query.shape[0]
     if num_rows <= 0 or num_rows > _MAX_ROWS:
-        return False
+        return f"num_rows={num_rows}"
     if indexer.token_topk != 2048 or indexer.compress_ratio != 4:
-        return False
+        return f"topk={indexer.token_topk}_cr={indexer.compress_ratio}"
     if out.dtype != torch.int32 or out.shape != (num_rows, 2051):
-        return False
+        return f"out_dtype={out.dtype}_shape={tuple(out.shape)}"
     k_cache = indexer.compressed_key_cache.kv_cache
     if (
         k_cache.dtype != torch.bfloat16
@@ -116,7 +122,7 @@ def _can_use_fast_select(
         or k_cache.ndim != 4
         or k_cache.shape[2:] != (1, 128)
     ):
-        return False
+        return f"k_cache_dtype={k_cache.dtype}_contig={k_cache.is_contiguous()}_shape={tuple(k_cache.shape)}"
     bt = metadata.block_table
     t2r = metadata.token_to_req
     qpos = metadata.logical_positions
@@ -127,18 +133,18 @@ def _can_use_fast_select(
         or qpos.dtype != torch.int64
         or seqlens.dtype != torch.int32
     ):
-        return False
+        return f"meta_dtypes=({bt.dtype},{t2r.dtype},{qpos.dtype},{seqlens.dtype})"
     if not (
         bt.is_contiguous()
         and t2r.is_contiguous()
         and qpos.is_contiguous()
         and seqlens.is_contiguous()
     ):
-        return False
+        return f"meta_contig=({bt.is_contiguous()},{t2r.is_contiguous()},{qpos.is_contiguous()},{seqlens.is_contiguous()})"
     # Ensure compressed sequence length fits in static workspace stride
     if bt.shape[1] * k_cache.shape[1] > _SCORES_STRIDE:
-        return False
-    return True
+        return f"stride_exceeded={bt.shape[1]}*{k_cache.shape[1]}>{_SCORES_STRIDE}"
+    return None
 
 
 def install_fast_qsa_select() -> None:
@@ -150,21 +156,42 @@ def install_fast_qsa_select() -> None:
         return
 
     from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+    from vllm.models.qwen4_exp.common.qsa_cache import QSACompressedKeyCache
 
     if getattr(QSAIndexer._select, "_hcu_fast_qsa_select", False):
         return
+
+    # Pre-allocate the static workspace as soon as the compressed key cache is bound
+    # so CUDA Graph capture (with cudagraph_num_of_warmups=0) always hits fast_qsa_select!
+    orig_bind = QSACompressedKeyCache.bind_kv_cache
+
+    @functools.wraps(orig_bind)
+    def patched_bind(self, kv_cache: torch.Tensor):
+        res = orig_bind(self, kv_cache)
+        if kv_cache.is_cuda and not torch.cuda.is_current_stream_capturing():
+            _get_workspace(kv_cache.device)
+        return res
+
+    QSACompressedKeyCache.bind_kv_cache = patched_bind
 
     prev_select = QSAIndexer._select
 
     @functools.wraps(prev_select)
     def fast_select(self, query, metadata, out):
-        if _can_use_fast_select(self, query, metadata, out):
+        global _HIT_LOGGED, _MISS_LOGGED
+        if query.is_cuda and not torch.cuda.is_current_stream_capturing():
+            _get_workspace(query.device)
+        reason = _can_use_fast_select_reason(self, query, metadata, out)
+        if reason is None:
             dev_idx = (
                 query.device.index
                 if query.device.index is not None
                 else torch.cuda.current_device()
             )
             if dev_idx not in _WS_CACHE and torch.cuda.is_current_stream_capturing():
+                if not _MISS_LOGGED:
+                    logger.warning("Qwen4 fast_qsa_select MISS during capture: workspace unallocated")
+                    _MISS_LOGGED = True
                 return prev_select(self, query, metadata, out)
             k_cache = self.compressed_key_cache.kv_cache
             bt = metadata.block_table
@@ -206,7 +233,19 @@ def install_fast_qsa_select() -> None:
                 stream,
             )
             if rc == 0:
+                if not _HIT_LOGGED:
+                    logger.info(
+                        "Qwen4 fast_qsa_select HIT (rows=%d, comp_bs=%d, bt_cols=%d, capturing=%s)",
+                        query.shape[0],
+                        k_cache.shape[1],
+                        bt.shape[1],
+                        torch.cuda.is_current_stream_capturing(),
+                    )
+                    _HIT_LOGGED = True
                 return out
+        elif not _MISS_LOGGED and query.ndim == 3 and query.shape[0] <= _MAX_ROWS:
+            logger.warning("Qwen4 fast_qsa_select MISS (rows=%d): %s", query.shape[0], reason)
+            _MISS_LOGGED = True
         return prev_select(self, query, metadata, out)
 
     fast_select._hcu_fast_qsa_select = True

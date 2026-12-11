@@ -19,6 +19,7 @@ logger = logging.getLogger("vllm.hcu_das_skinny_lm_head")
 _TLS = threading.local()
 _DP2_LM_HEAD_COMM = None
 _DP2_LM_HEAD_INIT_ATTEMPTED = False
+_DP2_LM_HEAD_HIT_LOGGED = False
 
 
 def _default_lib_path() -> Path:
@@ -316,9 +317,7 @@ def _init_dp2_lm_head_comm(device: torch.device):
 
 
 def _install_dp2_draft_lockstep_hooks() -> None:
-    """Mark lockstep FULL-graph Draft prefill/decode scopes for DP2 vocab-split lm_head."""
-    if os.environ.get("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0":
-        return
+    """Enable draft local argmax reduction and mark lockstep FULL-graph scopes for DP2 vocab-split lm_head."""
     try:
         from vllm.config.compilation import CUDAGraphMode
         from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -337,6 +336,21 @@ def _install_dp2_draft_lockstep_hooks() -> None:
 
     @functools.wraps(orig_capture)
     def patched_capture(self, *args, **kwargs):
+        # Auto-enable local argmax reduction for greedy draft sampling whenever the
+        # draft model exposes get_top_tokens() so fused skinny_lm_head_argmax and
+        # DP2 vocab-split Draft lm_head are actually dispatched!
+        if (
+            not getattr(self, "use_local_argmax_reduction", False)
+            and getattr(self, "draft_logits", None) is None
+            and getattr(self, "acceptance_predictor", None) is None
+            and getattr(self.speculative_config, "draft_sample_method", None)
+            != "probabilistic"
+            and hasattr(self.model, "get_top_tokens")
+        ):
+            self.use_local_argmax_reduction = True
+            logger.info(
+                "Qwen4 auto-enabled draft use_local_argmax_reduction for fused skinny_lm_head"
+            )
         if getattr(self, "dp_size", 1) == 2:
             _init_dp2_lm_head_comm(self.device)
         return orig_capture(self, *args, **kwargs)
@@ -503,6 +517,17 @@ def install_skinny_lm_head() -> None:
                     x2 = hidden_states.reshape(M, K)
                     comm = _DP2_LM_HEAD_COMM
                     if comm.can_all_gather([x2], [M, M]):
+                        global _DP2_LM_HEAD_HIT_LOGGED
+                        if not _DP2_LM_HEAD_HIT_LOGGED:
+                            logger.info(
+                                "Qwen4 DP2 vocab-split Draft lm_head HIT (M_local=%d, M_all=%d, half_N=%d, variant=%d, capturing=%s)",
+                                M,
+                                m_all,
+                                half,
+                                dp_variant,
+                                torch.cuda.is_current_stream_capturing(),
+                            )
+                            _DP2_LM_HEAD_HIT_LOGGED = True
                         x_all = comm.all_gatherv([x2], [M, M])[0]
                         local_offset = 0 if comm.rank == 0 else half
                         w_half = weight.narrow(0, local_offset, half)
