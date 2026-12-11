@@ -132,6 +132,7 @@ class _W4A8MegaTile(MegaExperts):
 
 class W4A8MegaExperts(_W4A8MegaTile):
     short_tile = None
+    short_tile_cls = _W4A8MegaTile
 
     def run(self, output, x, ids, weights):
         # Core pads PCP inputs to the largest rank. Profile/replay may carry a
@@ -283,7 +284,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             # original buffer and tiling. Both buffers enter memory profiling.
             if self.buffer_capacity > 256:
                 with _layer_buffer(ep, self.mega, w1.device, self.moe, 256, "w4a8") as short:
-                    tile = _W4A8MegaTile(self.moe, quant, short, (p1, s1), (p2, s2), self.mega)
+                    tile = experts.short_tile_cls(self.moe, quant, short, (p1, s1), (p2, s2), self.mega)
                     if not getattr(short, "_hcu_workspace_ready", False):
                         tile.launch(torch.empty((0, h), dtype=torch.bfloat16, device=w1.device))
                         short._hcu_workspace_ready = True

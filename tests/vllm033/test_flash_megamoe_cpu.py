@@ -84,7 +84,7 @@ def test_old_shape_specialized_provider_is_rejected_before_import(monkeypatch):
 
 @pytest.mark.parametrize('name,value', [
     ('W4A8_BM', '16'), ('W4A8_L1_LAYOUT', 'plain'),
-    ('W4A8_L1_NGROUP', '4'), ('W4A8_HANG_FIX', '1'),
+    ('W4A8_L1_NGROUP', '4'), ('W4A8_HANG_FIX', '2'),
     ('DG_MEGA_PEER_MEMORY', 'fabric'), ('DG_SF_DIV16_OFF', '1'),
 ])
 def test_incompatible_native_layout_overrides_are_rejected(monkeypatch, name, value):
@@ -98,3 +98,116 @@ def test_incompatible_native_layout_overrides_are_rejected(monkeypatch, name, va
     with pytest.raises(ValueError):
         runtime.validate_provider()
     assert not calls
+
+
+def test_retirement_provider_requires_every_native_entry(monkeypatch):
+    from importlib import metadata
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
+
+    monkeypatch.setattr(metadata, 'version', lambda package: runtime.VERSION)
+    monkeypatch.setenv('W4A8_HANG_FIX', '1')
+    native = NS(**{name: lambda: None for name in runtime.RETIREMENT_SYMBOLS})
+    provider = NS(_C=native)
+    monkeypatch.setattr(common, 'native_w4a8_provider', lambda: provider)
+    assert runtime.validate_provider() is provider
+    for name in runtime.RETIREMENT_SYMBOLS:
+        with monkeypatch.context() as patch:
+            patch.delattr(native, name)
+            with pytest.raises(RuntimeError, match=name):
+                runtime.validate_provider()
+
+
+@pytest.mark.parametrize('rows', [8192, 1, 0])
+def test_retirement_pairs_each_tile_and_stages_selected_slot(monkeypatch, rows):
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    monkeypatch.setattr(common, 'is_forward_context_available', lambda: True)
+    monkeypatch.setattr(common, 'get_forward_context',
+                        lambda: NS(batch_descriptor=NS(num_tokens=8192)))
+    events = []
+    slots = [NS(rows=None), NS(rows=None)]
+
+    class Retirement:
+        epoch = 0
+        pending = None
+
+        def begin(self):
+            assert self.pending is None, 'A previous launch was not consumed'
+            self.pending = self.epoch % 2
+            self.epoch += 1
+            events.append(('begin', self.pending))
+            slots[self.pending].rows = None
+            return slots[self.pending]
+
+    retirement = Retirement()
+
+    def stage(target, x, ids, weights):
+        assert target is slots[retirement.pending]
+        assert torch.equal(ids[:, 0], x[:, 0].long())
+        assert torch.equal(weights[:, 0], x[:, 0].float())
+        target.rows = x.clone()
+        events.append(('stage', retirement.pending, x.shape[0]))
+
+    def launch(output, l1, l2, buffer, **options):
+        assert retirement.pending is not None
+        slot = retirement.pending
+        staged = slots[slot].rows
+        assert (staged is None) == (output.shape[0] == 0)
+        if staged is not None:
+            output.copy_(staged)
+        events.append(('launch', slot, output.shape[0]))
+        retirement.pending = None
+
+    monkeypatch.setattr(flash, 'stage_ct_w4a8', stage)
+    experts = object.__new__(flash.FlashW4A8MegaExperts)
+    experts.moe_config = NS(hidden_dim=8, experts_per_token=2)
+    experts.quant_config = NS(gemm1_clamp_limit=10.)
+    experts.buffer = NS(num_max_tokens_per_rank=1056, _w4a8_hang_fix=retirement)
+    experts.l1 = experts.l2 = None
+    experts.mega = NS(fp8_mega_moe=launch)
+    x = torch.arange(rows, dtype=torch.bfloat16).reshape(rows, 1).expand(rows, 8)
+    ids = x[:, :1].long().expand(rows, 2)
+    weights = x[:, :1].float().expand(rows, 2)
+    output = torch.empty_like(x)
+    experts.run(output, x, ids, weights)
+    torch.testing.assert_close(output, x)
+    assert retirement.epoch == 8 and retirement.pending is None
+    assert [(event[1], event[2]) for event in events if event[0] == 'launch'] == [
+        (index % 2, max(0, min(1056, rows - index * 1056))) for index in range(8)]
+
+
+def test_retirement_short_tile_warmup_and_empty_rank_are_paired(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    calls = []
+    pending = []
+
+    def begin():
+        assert not pending
+        pending.append(True)
+        calls.append('begin')
+
+    def launch(*args, **kwargs):
+        assert pending.pop()
+        calls.append('launch')
+
+    tile = object.__new__(flash.FlashW4A8MegaExperts.short_tile_cls)
+    tile.buffer = NS(num_max_tokens_per_rank=256, _w4a8_hang_fix=NS(begin=begin))
+    tile.moe_config = NS(hidden_dim=8, experts_per_token=2)
+    tile.quant_config = NS(gemm1_clamp_limit=10.)
+    tile.l1 = tile.l2 = None
+    tile.mega = NS(fp8_mega_moe=launch)
+    empty = torch.empty((0, 8), dtype=torch.bfloat16)
+    tile.launch(empty)
+    tile.run(empty, empty, torch.empty((0, 2), dtype=torch.long), torch.empty((0, 2)))
+    assert calls == ['begin', 'launch', 'begin', 'launch'] and not pending
+
+
+def test_unmodified_provider_mode_stages_owner_buffer(monkeypatch):
+    calls = []
+    tile = object.__new__(flash.FlashW4A8MegaExperts.short_tile_cls)
+    tile.buffer = NS(_w4a8_hang_fix=None)
+    x, ids, weights = object(), object(), object()
+    monkeypatch.setattr(flash, 'stage_ct_w4a8', lambda *args: calls.append(args))
+    tile.stage(x, ids, weights)
+    assert calls == [(tile.buffer, x, ids, weights)]

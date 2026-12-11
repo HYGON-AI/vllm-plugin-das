@@ -9,10 +9,35 @@ import torch
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 
-from ...moe.dsv41_w4a8_megamoe import HcuDSV41W4A8MegaMoEMethod, W4A8MegaExperts
+from ...moe.dsv41_w4a8_megamoe import (
+    HcuDSV41W4A8MegaMoEMethod, W4A8MegaExperts, _W4A8MegaTile, stage_ct_w4a8,
+)
 from .deepep_ht_runtime import validate_moe
 from .megamoe_runtime import BACKEND, selected_backend, validate_provider
 from .w4a8 import HYV4FlashW4A8Config
+
+
+class _FlashW4A8Staging:
+    def stage(self, x, ids, weights):
+        retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
+        # begin() waits for peer readers and chooses the workspace to overwrite.
+        target = self.buffer if retirement is None else retirement.begin()
+        stage_ct_w4a8(target, x, ids, weights)
+
+    def launch(self, output):
+        retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
+        if retirement is not None and output.shape[0] == 0:
+            # Empty ranks and the short-buffer warmup still join the collective.
+            retirement.begin()
+        return super().launch(output)
+
+
+class _FlashW4A8Tile(_FlashW4A8Staging, _W4A8MegaTile):
+    pass
+
+
+class FlashW4A8MegaExperts(_FlashW4A8Staging, W4A8MegaExperts):
+    short_tile_cls = _FlashW4A8Tile
 
 
 class FlashMegaMoEConfig(HYV4FlashW4A8Config):
@@ -51,7 +76,7 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
         self._processed = False
         self._failure = None
         self.mega = validate_provider()
-        self.experts_cls = W4A8MegaExperts
+        self.experts_cls = FlashW4A8MegaExperts
         self._graph_output = None
         sizes = config.compilation_config.cudagraph_capture_sizes
         if not sizes or any(type(size) is not int or size <= 0 for size in sizes):
