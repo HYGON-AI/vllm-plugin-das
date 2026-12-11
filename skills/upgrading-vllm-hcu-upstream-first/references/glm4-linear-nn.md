@@ -92,3 +92,39 @@ The historical run's port 8203 is evidence only, not a second endpoint for this 
     evalscope eval --model default_model --api-url "http://127.0.0.1:${GLM4_PORT}/v1" --api-key EMPTY --eval-type openai_api --generation-config '{"timeout":6000,"max_tokens":30000,"temperature":0,"top_p":1}' --eval-batch-size 8 --timeout 6000 --limit 164 --work-dir /path/to/results --datasets humaneval --seed 42
 
 AI assistance was used; human review is required before submission.
+
+## 2026-12-11 cache and live-reload follow-up
+
+The production fixes are `9c3f66c` (AOT policy isolation) and `526d522`
+(same-model sharded reload), after merging upstream `a4799be`.
+`test_glm4_nn_cache.py` covers the actual Core AOT factors in fresh processes
+for on/off/on and off/on/off under one cache root, source identity, duplicate
+activation and foreign ownership. `test_glm4_nn_reload.py` covers plain/NN,
+fresh/same-model, aliases, both checkpoint-hook installation orders, two
+different checkpoint waves, unchanged storage/metadata/dispatch, Core padding,
+dtype conversion and missing-key errors. Do not replace live NN views with
+contiguous copies merely to pass Core's filter.
+
+With devices hidden, the final source-bound contract groups passed 175 and
+50 tests; the source CI tier passed 47. The groups deliberately use
+UnspecifiedPlatform for accelerator-style Core GEMM contracts and CpuPlatform
+for Core configuration/CPU dispatch tests; they overlap and are not a unique
+test count. Core Python source was `3e7a4fe`, with installed native binaries;
+its sharded loader matches review reference `6d95a597`.
+
+A separate composition snapshot with QwQ PR #644 `4cfeef2` passed 229 and
+69 contract tests plus 50 source-tier tests. Preserve both Skill sections,
+entry-point expectations and source-tier test selections when merging; the
+shared checkpoint module must recognize both GLM4 and Qwen NN markers.
+This snapshot resolves those integration conflicts for testing only: #644's
+feature commits were not imported into the GLM4 PR, and either PR landing
+first still requires reconciling the other branch before merging it.
+
+On nmz30, `test_glm4_nn_reload_hcu.py` passed on one BW1100 HCU: two different
+checkpoint waves and six changed-input Graph replays kept live NN storage and
+matched the FP32 reference. The allocated physical card 1 returned to 0% VRAM.
+This directly tests NN reload on gfx938, not the gfx936-only GLM4 model
+admission; that admission remains unchanged. No new whole-model startup,
+cross-policy HCU compiled-artifact execution, HumanEval, TP/PP, pinned-memory
+offload or performance qualification is claimed. Historical model scores above
+are not acceptance results for these follow-up commits.
