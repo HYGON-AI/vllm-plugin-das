@@ -3060,6 +3060,158 @@ def test_hcu_gathered_lse_scales_padding_and_aliases(
     assert torch.all(output[6:] == 9)  # caller-owned padded tail is untouched
 
 
+@pytest.mark.parametrize(
+    ("flag", "is_gfx936", "case", "expected_path"),
+    [
+        (False, True, "default", "triton"),
+        (True, False, "default", "triton"),
+        (True, True, "default", "native"),
+        (True, True, "fp16", "native"),
+        (True, True, "out_none", "native"),
+        (True, True, "mtp", "native"),
+        (True, True, "noncausal_mtp", "triton"),
+        (True, True, "span_at_limit", "native"),
+        (True, True, "span_above_limit", "triton"),
+        (True, True, "oversized", "triton"),
+        (True, True, "value_oversized", "triton"),
+        (True, True, "hnd", "triton"),
+        (True, True, "cpu", "triton"),
+        (True, True, "key_inner_stride", "triton"),
+        (True, True, "value_inner_stride", "triton"),
+        (True, True, "overlapping_pages", "triton"),
+        (True, True, "different_page_strides", "triton"),
+        (True, True, "query_stride", "triton"),
+        (True, True, "output_stride", "triton"),
+        (True, True, "strided_metadata", "native"),
+        (True, True, "dropout", "reject"),
+        (True, True, "lse", "reject"),
+        (True, True, "softcap", "triton"),
+    ],
+)
+def test_fa_utils_d256_native_pa_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: bool,
+    is_gfx936: bool,
+    case: str,
+    expected_path: str,
+) -> None:
+    fa_utils, _ = _load_hcu_fa_utils_module(
+        monkeypatch, kv_cache_layout="HND" if case == "hnd" else "NHD",
+    )
+    monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", flag)
+    monkeypatch.setattr(fa_utils, "_is_gfx936_device", lambda _idx: is_gfx936)
+    called: list[str] = []
+    warnings_logged: list[str] = []
+
+    def fake_triton(params):
+        called.append("triton")
+        return params["out"]
+
+    def fake_native(
+        q, k, v, cu_seqlens_q=None, max_seqlen_q=0, seqused_k=None,
+        max_seqlen_k=0, block_table=None, out=None, layout="bshd",
+        softcap=0.0, q_v=None, cp_world_size=1, return_attn_probs=False,
+        dropout_p=0.0, return_softmax_lse=False, **kwargs,
+    ):
+        called.append("native")
+        assert layout == "bshd"
+        for tensor in (cu_seqlens_q, seqused_k, block_table, *kwargs.values()):
+            if isinstance(tensor, torch.Tensor):
+                assert tensor.is_contiguous()
+        return q if out is None else out
+
+    if expected_path != "reject":
+        monkeypatch.setattr(fa_utils, "_softcap_b16_paged_fwd", fake_triton)
+    monkeypatch.setattr(
+        fa_utils, "run_paged_attention",
+        lambda *args, **kwargs: pytest.fail("D256 gate entered PA adapter"),
+    )
+    monkeypatch.setattr(
+        fa_utils.logger, "warning_once",
+        lambda msg, *args, **kwargs: warnings_logged.append(
+            msg % args if args else msg
+        ),
+    )
+
+    # Large cache shapes stay on meta; only the dispatcher executes in this test.
+    pages = {
+        "span_at_limit": 20000, "span_above_limit": 20001,
+        "oversized": 40000,
+    }.get(case, 4)
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    kv_cache = torch.empty((pages, 2, 64, 2, 256), dtype=dtype, device="meta")
+    k_cache, v_cache = kv_cache.unbind(1)
+    if case in ("key_inner_stride", "value_inner_stride"):
+        strided = torch.empty((4, 64, 2, 512), dtype=dtype, device="meta")[..., ::2]
+        if case == "key_inner_stride":
+            k_cache = strided
+        else:
+            v_cache = strided
+    if case == "overlapping_pages":
+        strides = (256, *k_cache.stride()[1:])
+        k_cache = k_cache.as_strided(k_cache.shape, strides)
+        v_cache = v_cache.as_strided(v_cache.shape, strides)
+    if case in ("different_page_strides", "value_oversized"):
+        page_stride = 3 * 64 * 2 * 256
+        if case == "value_oversized":
+            page_stride = 1_500_000_000
+        v_cache = torch.empty_strided(
+            v_cache.shape, (page_stride, *v_cache.stride()[1:]),
+            dtype=dtype, device="meta",
+        )
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    max_q = 2 if case in ("mtp", "noncausal_mtp") else 1
+    q = torch.empty((2 * max_q, 16, 256), dtype=dtype)
+    if case == "query_stride":
+        q = torch.empty((2, 16, 512), dtype=dtype)[..., ::2]
+    if case != "cpu":
+        q = q.as_subclass(_FakeCudaTensor)
+    out = torch.empty(q.shape, dtype=dtype)
+    if case == "output_stride":
+        out = torch.empty((2, 16, 512), dtype=dtype)[..., ::2]
+    elif case == "out_none":
+        out = None
+    cu_q = torch.tensor([0, max_q, 2 * max_q], dtype=torch.int32)
+    seqused_k = torch.tensor([16, 16], dtype=torch.int32)
+    bt = torch.zeros((2, 1), dtype=torch.int32)
+    extras = {}
+    if case == "strided_metadata":
+        cu_q = torch.tensor([0, -1, 1, -1, 2, -1], dtype=torch.int32)[::2]
+        seqused_k = torch.full((4,), 16, dtype=torch.int32)[::2]
+        bt = torch.zeros((2, 4), dtype=torch.int32)[:, ::2]
+        extras["alibi_slopes"] = torch.zeros(32)[::2]
+        for name in ("q_descale", "k_descale", "v_descale"):
+            extras[name] = torch.ones(4).reshape(2, 2).t()
+    elif case == "dropout":
+        extras["dropout_p"] = 0.1
+    elif case == "lse":
+        extras["return_softmax_lse"] = True
+    elif case == "softcap":
+        extras["softcap"] = 5.0
+
+    wrapped = fa_utils._with_kv_cache_layout(fake_native, "flash_attn_varlen_func")
+    arguments = dict(
+        q=q, k=k_cache, v=v_cache, out=out,
+        cu_seqlens_q=cu_q, max_seqlen_q=max_q,
+        seqused_k=seqused_k, max_seqlen_k=16, block_table=bt, causal=case == "mtp", **extras,
+    )
+    if expected_path == "reject":
+        with pytest.raises(NotImplementedError, match="dropout or returning"):
+            wrapped(**arguments)
+        assert not called
+    else:
+        result = wrapped(**arguments)
+        assert result is (q if out is None else out)
+        assert called == [expected_path]
+    if case in ("span_above_limit", "oversized"):
+        assert any("qualified bound" in warning for warning in warnings_logged)
+
+
 @pytest.mark.parametrize("result_kind", ["new", "tuple", "out", "none"])
 def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     module = _load_hcu_flash_attention_module(monkeypatch)
@@ -3093,3 +3245,89 @@ def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     )
     assert result is output
     torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_len", [2, 7])
+def test_d256_native_pa_noncausal_multi_query_matches_fp32(
+    monkeypatch, dtype, query_len,
+):
+    """Opt-in must preserve full attention for every query, not a causal prefix."""
+    from vllm.v1.attention.ops import triton_unified_attention
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", True)
+    monkeypatch.setattr(fa_utils, "_is_gfx936_device", lambda _idx: True)
+
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    cache = torch.zeros((3, 2, 64, 2, 256), dtype=dtype)
+    key, value = cache.unbind(1)
+    value.copy_(
+        torch.arange(64, dtype=dtype).view(1, 64, 1, 1) / 16
+    )
+    query = torch.zeros((2 * query_len, 4, 256), dtype=dtype)
+    output = torch.full_like(query, float("nan"))
+    cu = torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32)
+    lengths = torch.tensor([query_len + 2, query_len + 5], dtype=torch.int32)
+    table = torch.tensor([[0], [2]], dtype=torch.int32)
+    calls = []
+
+    def gather(sequence):
+        length = int(lengths[sequence])
+        ids = table[sequence].long()
+        k = key.index_select(0, ids).flatten(0, 1)[:length].float()
+        v = value.index_select(0, ids).flatten(0, 1)[:length].float()
+        return k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+
+    def triton(**kwargs):
+        # Exercise the real plugin fallback; replace only the GPU launch.
+        assert kwargs["causal"] is False
+        assert kwargs["k"] is key and kwargs["v"] is value
+        calls.append("triton")
+        q = kwargs["q"].as_subclass(torch.Tensor)
+        for sequence in range(2):
+            begin, end = sequence * query_len, (sequence + 1) * query_len
+            k, v = gather(sequence)
+            result = torch.nn.functional.scaled_dot_product_attention(
+                q[begin:end].float().transpose(0, 1),
+                k.transpose(0, 1), v.transpose(0, 1), is_causal=False,
+            )
+            kwargs["out"][begin:end].copy_(result.transpose(0, 1))
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        # Model the documented vendor defect: it always uses a causal mask.
+        calls.append("native")
+        for sequence in range(2):
+            _, values = gather(sequence)
+            length = int(lengths[sequence])
+            for row in range(query_len):
+                end = length - query_len + row + 1
+                kwargs["out"][sequence * query_len + row].copy_(
+                    values[:end].mean(0)
+                )
+        return kwargs["out"]
+
+    monkeypatch.setattr(triton_unified_attention, "unified_attention", triton)
+    wrapped = fa_utils._with_kv_cache_layout(vendor, "probe")
+    result = wrapped(
+        q=query.as_subclass(FakeCudaTensor), k=key, v=value, out=output,
+        cu_seqlens_q=cu, max_seqlen_q=query_len,
+        seqused_k=lengths, max_seqlen_k=int(lengths.max()),
+        block_table=table, causal=False,
+    )
+    assert result is output
+    # Independent FP32 reference: all valid K/V participate for every query.
+    expected = []
+    for sequence in range(2):
+        k, v = gather(sequence)
+        q = query[sequence * query_len:(sequence + 1) * query_len].float()
+        logits = torch.einsum("qhd,khd->hqk", q, k) * 256 ** -0.5
+        expected.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
+        causal_first = v[:int(lengths[sequence]) - query_len + 1].mean(0)
+        assert not torch.allclose(expected[-1][0], causal_first)
+    torch.testing.assert_close(output.float(), torch.cat(expected), atol=0.002, rtol=0.002)
+    assert calls == ["triton"]

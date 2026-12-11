@@ -17,6 +17,7 @@ from flash_attn import (
     varlen_fwd_unified as _varlen_fwd_unified,
 )
 from torch import Tensor
+from vllm.logger import init_logger
 from vllm_hcu.platforms import envs as hcu_envs
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
 from vllm_hcu.v1.attention._flash_attn_compat import (
@@ -24,6 +25,22 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 )
 
 _require_compatible_flash_attn()
+logger = init_logger(__name__)
+_D256_NATIVE_PA = hcu_envs.VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA
+# Conservative element span qualified on gfx936: 20,000 interleaved K/V
+# pages with 64 tokens, two KV heads and D256. The last physical page was
+# checked against an FP32 oracle. Do not admit spans beyond that experiment
+# merely because they remain below the theoretical signed-32-bit limit.
+_D256_NATIVE_PA_MAX_SPAN = 20_000 * 2 * 64 * 2 * 256
+
+
+@functools.cache
+def _is_gfx936_device(device_index: int | None) -> bool:
+    try:
+        props = torch.cuda.get_device_properties(device_index)
+    except Exception:
+        return False
+    return "gfx936" in getattr(props, "gcnArchName", "")
 
 
 def _flash_attn_layout() -> str:
@@ -254,6 +271,78 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                     )
                 ):
                     if key_cache.shape[-1] == 256:
+                        # Commit 7ca340c (#553) routed every strided D256 B16
+                        # cache to Triton for gfx938 compatibility. On gfx936
+                        # that regressed decode by ~14% end-to-end: native HIP
+                        # paged_attention handles these block-contiguous LBNHC
+                        # views at 0.393 ms/layer vs Triton's 0.722 ms/layer.
+                        # Restore the native path on gfx936 only, behind an
+                        # opt-in switch and the span/layout guards below.
+                        use_native_d256 = False
+                        if (
+                            _D256_NATIVE_PA
+                            and _flash_attn_layout() == "bshd"
+                            and q.is_cuda
+                            and _is_gfx936_device(q.device.index)
+                            # Direct PA ignores dropout and never returns LSE.
+                            # Preserve the Triton fallback's explicit rejection.
+                            and parameters.get("dropout_p", 0.0) == 0.0
+                            and not parameters.get("return_softmax_lse", False)
+                            # Direct PA applies a causal mask even when False is
+                            # requested. With multiple queries that changes the
+                            # result; a single query sees the same global KV.
+                            and (max_q == 1 or parameters.get("causal", False))
+                        ):
+                            out_t = parameters.get("out")
+                            nheads_kv = key_cache.shape[2]
+                            # Require the LBNHC page layout native PA assumes:
+                            # packed within a page, only dim 0 may be strided.
+                            page_elements = 64 * nheads_kv * 256
+                            layout_ok = (
+                                key_cache.stride()[1:] == (nheads_kv * 256, 256, 1)
+                                and v.stride()[1:] == (nheads_kv * 256, 256, 1)
+                                and key_cache.stride(0) >= page_elements
+                                and v.stride(0) == key_cache.stride(0)
+                                and q.is_contiguous()
+                                and (out_t is None or out_t.is_contiguous())
+                            )
+                            k_span = key_cache.shape[0] * key_cache.stride(0)
+                            v_span = v.shape[0] * v.stride(0)
+                            within_span = (
+                                max(k_span, v_span) <= _D256_NATIVE_PA_MAX_SPAN
+                            )
+                            if layout_ok and within_span:
+                                use_native_d256 = True
+                            elif layout_ok and not within_span:
+                                logger.warning_once(
+                                    "[HCU FLASH_ATTN] VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA=1 "
+                                    "requested, but KV cache element span (%d / %d) exceeds "
+                                    "the qualified bound %d; falling back to Triton "
+                                    "unified_attention.",
+                                    k_span,
+                                    v_span,
+                                    _D256_NATIVE_PA_MAX_SPAN,
+                                )
+                        if use_native_d256:
+                            # Go straight to the vendor entry point. The
+                            # run_paged_attention() adapter rejects this cache
+                            # on a *byte*-span > INT32_MAX test, but the vendor
+                            # kernel indexes by elements, so that test is too
+                            # strict here and would send us back to Triton.
+                            # Safety now rests on the element-span bound above.
+                            # Bypass only the cache/page-table adaptation.
+                            # Native PA reads metadata as dense arrays, even
+                            # though gfx936 accepts the strided K/V pages.
+                            for parameter in (
+                                "block_table", "seqused_k", "cu_seqlens_q",
+                                "cu_seqlens_k", "alibi_slopes", "q_descale",
+                                "k_descale", "v_descale",
+                            ):
+                                tensor = parameters.get(parameter)
+                                if isinstance(tensor, torch.Tensor):
+                                    parameters[parameter] = tensor.contiguous()
+                            parameters["layout"] = "bshd"
+                            return function(**parameters)
                         # Qwen3.5 uses D256. Its strided cache cannot enter PA,
                         # and the native prefix fallback is qualified for D128.
                         return _softcap_b16_paged_fwd(parameters)
