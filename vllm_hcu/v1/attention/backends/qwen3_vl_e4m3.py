@@ -242,8 +242,14 @@ def is_gfx938():
 _COMPILE_FACTOR = "VLLM_HCU_QWEN3_VL_E4M3_QUERY_POLICY"
 
 
+def _use_fast_causal_q2():
+    return os.getenv("HCU_VLLM_QWEN3_VL_FAST_CAUSAL_Q2") == "1"
+
+
 def _compile_policy():
     if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
+        if _use_fast_causal_q2():
+            return "legacy-hnd-bf16-fast-causal-q2-v1"
         return "legacy-hnd-bf16-q1-probability-v1"
     return "legacy-hnd-bf16-query-v1"
 
@@ -405,7 +411,10 @@ def dispatch(vendor, paged, arguments, fresh_key, fresh_value, runs, *, padding,
             ), allow_large_e4m3=True)
             args["out"].copy_(result.view(rows, 2, 32, 128)[:, 1])
         elif width == 1 or (verified and mode == "lookahead" and width in WIDTHS):
-            if mode == "lookahead" and q1_descale is not None:
+            use_q1_rounding = q1_descale is not None and not (
+                width == 2 and _use_fast_causal_q2()
+            )
+            if mode == "lookahead" and use_q1_rounding:
                 result = paged(vendor, args, allow_large_e4m3=True, q1_descale=q1_descale)
             else:
                 result = paged(vendor, args, allow_large_e4m3=verified)

@@ -127,12 +127,38 @@ def test_hnd_opt_in_waits_for_resolved_layout_before_dispatch(monkeypatch, reque
 
 
 def test_compile_policy_separates_the_bf16_query_path(monkeypatch):
-    registry = {}
+    registry = dict(provider.envs.environment_variables)
+    registry.pop(provider._COMPILE_FACTOR, None)
     monkeypatch.setattr(provider.envs, "environment_variables", registry)
     provider.register_compile_policy()
     provider.register_compile_policy()
     assert provider.envs.compile_factors()[provider._COMPILE_FACTOR] == "legacy-hnd-bf16-query-v1"
 
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_q2_rounding_mode_dispatch_and_compile_key(monkeypatch, fast):
+    monkeypatch.setenv("VLLM_HCU_QWEN3_VL_NGRAM_V2", "1")
+    monkeypatch.setenv("HCU_VLLM_QWEN3_VL_FAST_CAUSAL_Q2", "1" if fast else "0")
+    expected = "legacy-hnd-bf16-fast-causal-q2-v1" if fast else "legacy-hnd-bf16-q1-probability-v1"
+    assert provider._compile_policy() == expected
+    query = torch.randn(2, 32, 128, dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    unit_descale = torch.tensor(1.0)
+    arguments = dict(q=query, out=output, max_seqlen_q=2, cu_seqlens_q=torch.tensor([0, 2]),
+                     seqused_k=torch.tensor([4737]), block_table=torch.zeros((1, 75), dtype=torch.int32),
+                     causal=True)
+
+    def paged(vendor, args, *, allow_large_e4m3, q1_descale=None):
+        assert allow_large_e4m3 and args["causal"]
+        assert q1_descale is (None if fast else unit_descale)
+        args["out"].copy_(args["q"])
+        return args["out"]
+
+    runs = (("lookahead", 0, 1, 0, 2, 2, 4737),)
+    provider.dispatch(None, paged, arguments, None, None, runs, padding=(), verified=True,
+                      q1_descale=unit_descale)
+    torch.testing.assert_close(output, query, atol=0, rtol=0)
 
 
 def test_q2_repairs_only_earlier_positions_that_cross_residual_threshold():
