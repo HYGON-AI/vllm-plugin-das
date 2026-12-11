@@ -6,6 +6,7 @@ import pytest
 from hcu_vllm_das.glm4_nn import pack_linear,nn_gemm
 from vllm.model_executor import parameter as pm
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from tests.vllm033.test_nn_sharded_export import exporter
 
 def param(data,rank,tp):
     with patch.object(pm,"get_tensor_model_parallel_rank",return_value=rank), patch.object(pm,"get_tensor_model_parallel_world_size",return_value=tp):
@@ -29,6 +30,7 @@ def test_uva_offloaded_weight_retains_core_storage_and_dispatch():
     assert projection.weight is weight
     assert weight.data_ptr() == pointer and weight.stride() == strides
     assert weight._vllm_is_uva_offloaded
+    assert not getattr(weight, "_hcu_glm4_nn_layout", False)
     assert projection.quant_method._gemm_impl is dispatch
     torch.testing.assert_close(weight, expected, rtol=0, atol=0)
 
@@ -198,9 +200,9 @@ def test_core_merged_and_row_loaders_after_nn():
 
 
 @pytest.mark.parametrize("tied", [False, True])
-@pytest.mark.parametrize("introspecting_saver", [False, True])
+@pytest.mark.parametrize("qwen_hook_first", [False, True])
 def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
-    tmp_path, monkeypatch, introspecting_saver, tied,
+    exporter, tmp_path, monkeypatch, qwen_hook_first, tied,
 ):
     from hcu_vllm_das.glm4_nn import _install_sharded_state_export
     from vllm.config import LoadConfig
@@ -215,17 +217,8 @@ def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
     model.projection.bias = torch.nn.Parameter(bias.clone())
     if tied:
         model.alias = model.projection
-    if introspecting_saver:
-        original_save = ShardedStateLoader.save_model
-
-        def save_after_qwen_selection(exported_model, path, pattern=None, max_size=None):
-            parameters = dict(exported_model.named_parameters(remove_duplicate=False))
-            assert parameters == dict(model.named_parameters(remove_duplicate=False))
-            assert not any(getattr(parameter, "_hcu_qwen2_nn_layout", False)
-                           for parameter in parameters.values())
-            return original_save(exported_model, path, pattern, max_size)
-
-        monkeypatch.setattr(ShardedStateLoader, "save_model", staticmethod(save_after_qwen_selection))
+    if qwen_hook_first:
+        exporter[0].install()
     pack_linear(model.projection)
     weight = model.projection.weight
     pointer, loader = weight.data_ptr(), weight.weight_loader

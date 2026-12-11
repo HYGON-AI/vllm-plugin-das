@@ -70,6 +70,7 @@ def pack_linear(layer):
         )
         packed.copy_(weight)
         weight.data = packed
+    weight._hcu_glm4_nn_layout = True
     # Instance-owned dispatch: do not replace Core classes or global GEMM.
     method._gemm_impl = nn_gemm
     return True
@@ -151,10 +152,12 @@ def _install_sharded_state_export(worker):
     from types import MethodType
     from vllm.v1.worker.gpu_worker import Worker
     current = getattr(worker.save_sharded_state, "__func__", None)
+    if current is not _save_sharded_state and current is not Worker.save_sharded_state:
+        raise RuntimeError("GLM4 NN refuses a foreign sharded-state exporter")
+    from .nn_export import install
+    install()
     if current is _save_sharded_state:
         return
-    if current is not Worker.save_sharded_state:
-        raise RuntimeError("GLM4 NN refuses a foreign sharded-state exporter")
     worker.save_sharded_state = MethodType(_save_sharded_state, worker)
 
 
@@ -242,6 +245,8 @@ def check_health():
             or registry.get(FACTOR) is not identity
             or identity() != policy):
         raise RuntimeError("GLM4 NN compile policy changed owner; restart")
+    from .nn_export import check_health as check_checkpoint_health
+    check_checkpoint_health()
 
 
 def extension_spec():

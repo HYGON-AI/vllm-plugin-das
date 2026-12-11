@@ -40,12 +40,20 @@ Release those copies before converting the next shard. With an explicit
 `max_size`, additional NN CPU copies are bounded by one shard or one oversized
 tensor, not all NN projections; `max_size=None` still means one unlimited shard.
 Live parameters, pointers, loaders and normal `state_dict()` stay unchanged.
-Reload into a fresh Core-layout model before applying NN packing. Exact aliases
+Reload into either a fresh Core-layout model or the same packed GLM4 model.
+Packed Parameters carry `_hcu_glm4_nn_layout`; the shared `nn_export` boundary
+recognizes this alongside the Qwen NN marker. A per-call loader view only
+adapts `_filter_subtensors()` and delegates actual loading to the original Core
+`load_weights()`, retaining file selection, padding, dtype conversion and missing
+key errors. Copies target the live logical views without replacing Parameter,
+storage, stride, loader metadata or GEMM dispatch. GLM and Qwen install the same
+owned wrapper idempotently, in either order; the global filter and each loader
+instance remain unchanged. Exact aliases
 of a packed weight are written once so the Core loader can deduplicate them.
 Distinct views of shared storage involving a noncontiguous tensor are refused
 explicitly rather than independently copied into a checkpoint that may not reload.
-The instance-local exporter does not replace or invoke a global Qwen NN saver;
-installing that saver earlier in the process leaves GLM export unchanged. The
+The instance-local streaming exporter does not invoke the shared NN saver;
+installing the shared checkpoint hooks earlier leaves GLM export unchanged. The
 logical checkpoint snapshot helper still forwards `named_parameters()` options
 and identities. CPU regressions cover composition, tied-weight disk reload,
 one/two/three-tensor shard copy lifetimes, and filename/key/value parity with
