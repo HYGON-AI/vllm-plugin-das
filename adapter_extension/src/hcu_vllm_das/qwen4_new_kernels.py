@@ -503,11 +503,11 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             )
             down_all = F.linear(xn, w_down_inject)
             lowrank = down_all[:, :256]
-            injection = down_all[:, 256:260]
+            injection = down_all[:, 256:260].contiguous()
             lowrank = hc_mod.hc_silu(lowrank, 4)
             gate = F.linear(lowrank, w_up)
             out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
-            return out_h, out_blk, injection
+            return out_h.contiguous(), out_blk.contiguous(), injection
 
         @_combine_and_mix_with_inj.register_fake
         def _combine_and_mix_with_inj_fake(
@@ -602,11 +602,11 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             xn = hc_mod.grouped_gemma_rmsnorm(hidden_states, norm_weight, eps, 4)
             down_all = F.linear(xn, w_down_inject)
             lowrank = down_all[:, :256]
-            injection = down_all[:, 256:260]
+            injection = down_all[:, 256:260].contiguous()
             lowrank = hc_mod.hc_silu(lowrank, 4)
             gate = F.linear(lowrank, w_up)
             out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
-            return out_blk, injection
+            return out_blk.contiguous(), injection
 
         @_mix_with_inj.register_fake
         def _mix_with_inj_fake(
