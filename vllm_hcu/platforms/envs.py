@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
+    VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA: bool = False
     VLLM_HCU_FLASH_ATTN_SPLIT_PD: bool = False
     VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV: bool = False
     VLLM_HCU_USE_FLASHMLA: bool = False
@@ -368,6 +369,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # silently acquire the direct-KV path on upgrade.
     "VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV":
     lambda: (os.environ.get("VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV", "False").lower() in
+             ("true", "1")),
+    "VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA":
+    lambda: (os.environ.get("VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA", "False").lower() in
              ("true", "1")),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
