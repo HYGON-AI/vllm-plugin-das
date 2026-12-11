@@ -851,7 +851,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 decode_threshold=self.reorder_batch_threshold,
                 require_uniform=(self.reorder_batch_threshold > 1),
             )
-            if num_decodes > 0:
+            if num_decodes > 0 and self.reorder_batch_threshold == 1:
+                decode_query_len = 1
+            elif num_decodes > 0:
                 query_lens_cpu = torch.diff(
                     common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
                 )
@@ -1183,6 +1185,8 @@ class FlashAttentionImpl(AttentionImpl):
                 _SPLIT_PD
                 and self.attn_type == AttentionType.DECODER
                 and _get_flash_attn_mode() == "varlen"
+                # Pure decode keeps the original dispatch and graph path.
+                and attn_metadata.num_decode_tokens < num_actual_tokens
             ):
                 return self._forward_split_pd(
                     query,
@@ -1200,7 +1204,7 @@ class FlashAttentionImpl(AttentionImpl):
                     value=value,
                 )
             else:
-                if _SPLIT_PD:
+                if _SPLIT_PD and _get_flash_attn_mode() != "varlen":
                     # The split's raw-varlen fast path only exists in varlen
                     # mode. classic/cutlass fall back to their native kernel
                     # dispatch: routing them through the varlen interface

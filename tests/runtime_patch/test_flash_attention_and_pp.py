@@ -3445,3 +3445,32 @@ def test_prefill_direct_kv_consumes_output_and_preserves_padding(
     if num_decode_tokens:
         assert torch.all(output[:num_decode_tokens] == 3)
     assert torch.all(output[7:] == -99)
+
+
+def test_split_pd_pure_decode_keeps_original_forward_dispatch(monkeypatch):
+    module = _load_hcu_flash_attention_module(monkeypatch)
+    impl = _split_pd_impl(monkeypatch, module)
+    impl.num_kv_heads = 1
+    impl.supports_quant_query_input = False
+    impl.dcp_world_size = 1
+    monkeypatch.setattr(module, "_SPLIT_PD", True)
+    monkeypatch.setattr(module, "_get_flash_attn_mode", lambda: "varlen")
+    monkeypatch.setattr(module, "canonicalize_singleton_dim_strides", lambda x: x)
+    calls = []
+    monkeypatch.setattr(module, "_select_flash_attn_varlen_func", lambda: lambda **kw: calls.append(kw))
+    def unexpected(*args, **kwargs):
+        pytest.fail("Pure decode must not enter the split helper")
+    monkeypatch.setattr(impl, "_forward_split_pd", unexpected)
+    metadata = SimpleNamespace(num_actual_tokens=1, num_decode_tokens=1,
+        use_cascade=False, query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([1], dtype=torch.int32), max_query_len=1,
+        max_seq_len=1, block_table=torch.tensor([[0]], dtype=torch.int32),
+        scheduler_metadata=None, causal=True, sliding_window=None)
+    layer = SimpleNamespace(_q_scale=torch.tensor(1.), _k_scale=torch.tensor(1.),
+                            _v_scale=torch.tensor(1.))
+    q = torch.zeros(1, 1, 2)
+    output = torch.empty_like(q)
+    assert impl.forward(layer, q, q, q, torch.zeros(1, 2, 1, 1, 2),
+                        metadata, output) is output
+    assert len(calls) == 1
+    assert calls[0]["max_seqlen_q"] == 1
