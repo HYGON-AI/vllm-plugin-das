@@ -19,7 +19,8 @@
 // ============================================================================
 __global__ __launch_bounds__(256)
 void prepare_ngram_context_kernel(
-    const int32_t* __restrict__ idx_mapping,         // [num_reqs]
+    const void* __restrict__ idx_mapping,            // [num_reqs] int32 or int64
+    int32_t idx_is_i64,
     const int32_t* __restrict__ num_computed_tokens, // [max_reqs]
     const int32_t* __restrict__ all_token_ids,       // [max_reqs, all_tok_stride]
     const int32_t* __restrict__ in_qsl,              // [num_reqs_padded + 1]
@@ -46,11 +47,13 @@ void prepare_ngram_context_kernel(
         const int c = idx % ngram_len;
         int32_t tok = eos_id;
         if (r < num_reqs) {
-            const int32_t req_slot = idx_mapping[r];
+            const int64_t req_slot = idx_is_i64
+                ? reinterpret_cast<const int64_t*>(idx_mapping)[r]
+                : static_cast<int64_t>(reinterpret_cast<const int32_t*>(idx_mapping)[r]);
             const int32_t ctx_end = num_computed_tokens[req_slot];
             const int32_t pos = ctx_end - ngram_len + c;
             if (pos >= 0) {
-                tok = all_token_ids[(int64_t)req_slot * all_tok_stride + pos];
+                tok = all_token_ids[req_slot * all_tok_stride + pos];
             }
         }
         out_ngram_ctx[idx] = tok;
@@ -260,6 +263,7 @@ extern "C" {
 
 int prepare_ngram_context_launch(
     const void* idx_mapping,
+    int32_t idx_is_i64,
     const void* num_computed_tokens,
     const void* all_token_ids,
     const void* in_qsl,
@@ -279,7 +283,8 @@ int prepare_ngram_context_launch(
     hipLaunchKernelGGL(
         prepare_ngram_context_kernel,
         dim3(blocks), dim3(256), 0, stream,
-        reinterpret_cast<const int32_t*>(idx_mapping),
+        idx_mapping,
+        idx_is_i64,
         reinterpret_cast<const int32_t*>(num_computed_tokens),
         reinterpret_cast<const int32_t*>(all_token_ids),
         reinterpret_cast<const int32_t*>(in_qsl),

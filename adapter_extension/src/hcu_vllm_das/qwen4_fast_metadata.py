@@ -45,7 +45,8 @@ def _load_fast_metadata_lib():
     try:
         lib = ctypes.CDLL(str(lib_path))
         lib.prepare_ngram_context_launch.argtypes = (
-            [ctypes.c_void_p] * 6
+            [ctypes.c_void_p, ctypes.c_int32]
+            + [ctypes.c_void_p] * 5
             + [ctypes.c_int32] * 4
             + [ctypes.c_int64, ctypes.c_void_p]
         )
@@ -113,7 +114,7 @@ def _install_fast_ngram_context(lib) -> None:
         in_qsl = input_batch.query_start_loc
 
         if (
-            idx_mapping.dtype == torch.int32
+            idx_mapping.dtype in (torch.int32, torch.int64)
             and num_computed.dtype == torch.int32
             and all_tok.dtype == torch.int32
             and in_qsl.dtype == torch.int32
@@ -127,6 +128,7 @@ def _install_fast_ngram_context(lib) -> None:
             stream = torch.cuda.current_stream(self.device).cuda_stream
             rc = lib.prepare_ngram_context_launch(
                 idx_mapping.data_ptr(),
+                1 if idx_mapping.dtype == torch.int64 else 0,
                 num_computed.data_ptr(),
                 all_tok.data_ptr(),
                 in_qsl.data_ptr(),
@@ -140,6 +142,13 @@ def _install_fast_ngram_context(lib) -> None:
                 stream,
             )
             if rc == 0:
+                if not getattr(patched_prepare_inputs, "_hit_logged", False):
+                    patched_prepare_inputs._hit_logged = True
+                    logger.info(
+                        "Qwen4 fast_metadata prepare_ngram_context HIT (idx_dtype=%s, num_reqs=%d)",
+                        idx_mapping.dtype,
+                        num_reqs,
+                    )
                 model_inputs.update(
                     query_start_loc=query_start_loc,
                     ngram_context=context,
