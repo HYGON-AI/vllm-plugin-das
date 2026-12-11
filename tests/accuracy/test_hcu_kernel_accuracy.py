@@ -1105,3 +1105,73 @@ def test_bf16_indexer_decode_ignores_interleaved_pages(next_n: int) -> None:
                 expected[batch, j, :length],
                 atol=2e-4, rtol=1e-5,
             )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_len", [1, 2, 7])
+@pytest.mark.parametrize("causal", [False, True])
+def test_hcu_d256_opt_in_preserves_causal_semantics_and_graph(
+    monkeypatch, dtype, query_len, causal,
+):
+    from vllm_hcu.v1.attention.backends import fa_utils
+
+    device = _hcu_device()
+    if not fa_utils._is_gfx936_device(device.index):
+        pytest.skip("D256 native PA opt-in is qualified on gfx936 only")
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", True)
+    physical = torch.zeros((3, 2, 64, 2, 256), device=device, dtype=dtype)
+    key, value = physical.unbind(1)
+    value.copy_(
+        torch.arange(64, device=device, dtype=dtype).view(1, 64, 1, 1) / 16
+    )
+    query = torch.zeros((2 * query_len, 4, 256), device=device, dtype=dtype)
+    output = torch.full_like(query, float("nan"))
+    cu = torch.tensor([0, query_len, 2 * query_len], device=device, dtype=torch.int32)
+    lengths = torch.tensor([query_len + 2, query_len + 5], device=device, dtype=torch.int32)
+    table = torch.tensor([[0], [2]], device=device, dtype=torch.int32)
+    calls = []
+    original_fallback = fa_utils._softcap_b16_paged_fwd
+
+    def fallback(parameters):
+        calls.append("triton")
+        return original_fallback(parameters)
+
+    monkeypatch.setattr(fa_utils, "_softcap_b16_paged_fwd", fallback)
+
+    def reference():
+        result = []
+        for sequence in range(2):
+            length = int(lengths[sequence])
+            k = key.index_select(0, table[sequence].long()).flatten(0, 1)[:length].float()
+            v = value.index_select(0, table[sequence].long()).flatten(0, 1)[:length].float()
+            k, v = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+            q = query[sequence * query_len:(sequence + 1) * query_len].float()
+            logits = torch.einsum("qhd,khd->hqk", q, k) / 16
+            if causal:
+                positions = torch.arange(length, device=device)[None, :]
+                ends = length - query_len + torch.arange(query_len, device=device)[:, None]
+                logits.masked_fill_((positions > ends)[None], float("-inf"))
+            result.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
+        return torch.cat(result)
+
+    def run():
+        return fa_utils.flash_attn_varlen_func(
+            q=query, k=key, v=value, out=output,
+            cu_seqlens_q=cu, max_seqlen_q=query_len,
+            seqused_k=lengths, max_seqlen_k=query_len + 5,
+            block_table=table, causal=causal,
+        )
+
+    assert run() is output
+    assert calls == (["triton"] if query_len > 1 and not causal else [])
+    torch.testing.assert_close(output.float(), reference(), atol=0.002, rtol=0.002)
+    for _ in range(3):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    value.add_(0.25)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(output.float(), reference(), atol=0.002, rtol=0.002)

@@ -288,6 +288,10 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                             # Preserve the Triton fallback's explicit rejection.
                             and parameters.get("dropout_p", 0.0) == 0.0
                             and not parameters.get("return_softmax_lse", False)
+                            # Direct PA applies a causal mask even when False is
+                            # requested. With multiple queries that changes the
+                            # result; a single query sees the same global KV.
+                            and (max_q == 1 or parameters.get("causal", False))
                         ):
                             out_t = parameters.get("out")
                             nheads_kv = key_cache.shape[2]

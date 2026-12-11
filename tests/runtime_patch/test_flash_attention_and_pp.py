@@ -3069,6 +3069,7 @@ def test_hcu_gathered_lse_scales_padding_and_aliases(
         (True, True, "fp16", "native"),
         (True, True, "out_none", "native"),
         (True, True, "mtp", "native"),
+        (True, True, "noncausal_mtp", "triton"),
         (True, True, "span_at_limit", "native"),
         (True, True, "span_above_limit", "triton"),
         (True, True, "oversized", "triton"),
@@ -3164,7 +3165,7 @@ def test_fa_utils_d256_native_pa_gate(
         def is_cuda(self) -> bool:
             return True
 
-    max_q = 2 if case == "mtp" else 1
+    max_q = 2 if case in ("mtp", "noncausal_mtp") else 1
     q = torch.empty((2 * max_q, 16, 256), dtype=dtype)
     if case == "query_stride":
         q = torch.empty((2, 16, 512), dtype=dtype)[..., ::2]
@@ -3197,7 +3198,7 @@ def test_fa_utils_d256_native_pa_gate(
     arguments = dict(
         q=q, k=k_cache, v=v_cache, out=out,
         cu_seqlens_q=cu_q, max_seqlen_q=max_q,
-        seqused_k=seqused_k, max_seqlen_k=16, block_table=bt, **extras,
+        seqused_k=seqused_k, max_seqlen_k=16, block_table=bt, causal=case == "mtp", **extras,
     )
     if expected_path == "reject":
         with pytest.raises(NotImplementedError, match="dropout or returning"):
@@ -3244,3 +3245,89 @@ def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     )
     assert result is output
     torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_len", [2, 7])
+def test_d256_native_pa_noncausal_multi_query_matches_fp32(
+    monkeypatch, dtype, query_len,
+):
+    """Opt-in must preserve full attention for every query, not a causal prefix."""
+    from vllm.v1.attention.ops import triton_unified_attention
+
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    monkeypatch.setattr(fa_utils, "_D256_NATIVE_PA", True)
+    monkeypatch.setattr(fa_utils, "_is_gfx936_device", lambda _idx: True)
+
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    cache = torch.zeros((3, 2, 64, 2, 256), dtype=dtype)
+    key, value = cache.unbind(1)
+    value.copy_(
+        torch.arange(64, dtype=dtype).view(1, 64, 1, 1) / 16
+    )
+    query = torch.zeros((2 * query_len, 4, 256), dtype=dtype)
+    output = torch.full_like(query, float("nan"))
+    cu = torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32)
+    lengths = torch.tensor([query_len + 2, query_len + 5], dtype=torch.int32)
+    table = torch.tensor([[0], [2]], dtype=torch.int32)
+    calls = []
+
+    def gather(sequence):
+        length = int(lengths[sequence])
+        ids = table[sequence].long()
+        k = key.index_select(0, ids).flatten(0, 1)[:length].float()
+        v = value.index_select(0, ids).flatten(0, 1)[:length].float()
+        return k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+
+    def triton(**kwargs):
+        # Exercise the real plugin fallback; replace only the GPU launch.
+        assert kwargs["causal"] is False
+        assert kwargs["k"] is key and kwargs["v"] is value
+        calls.append("triton")
+        q = kwargs["q"].as_subclass(torch.Tensor)
+        for sequence in range(2):
+            begin, end = sequence * query_len, (sequence + 1) * query_len
+            k, v = gather(sequence)
+            result = torch.nn.functional.scaled_dot_product_attention(
+                q[begin:end].float().transpose(0, 1),
+                k.transpose(0, 1), v.transpose(0, 1), is_causal=False,
+            )
+            kwargs["out"][begin:end].copy_(result.transpose(0, 1))
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        # Model the documented vendor defect: it always uses a causal mask.
+        calls.append("native")
+        for sequence in range(2):
+            _, values = gather(sequence)
+            length = int(lengths[sequence])
+            for row in range(query_len):
+                end = length - query_len + row + 1
+                kwargs["out"][sequence * query_len + row].copy_(
+                    values[:end].mean(0)
+                )
+        return kwargs["out"]
+
+    monkeypatch.setattr(triton_unified_attention, "unified_attention", triton)
+    wrapped = fa_utils._with_kv_cache_layout(vendor, "probe")
+    result = wrapped(
+        q=query.as_subclass(FakeCudaTensor), k=key, v=value, out=output,
+        cu_seqlens_q=cu, max_seqlen_q=query_len,
+        seqused_k=lengths, max_seqlen_k=int(lengths.max()),
+        block_table=table, causal=False,
+    )
+    assert result is output
+    # Independent FP32 reference: all valid K/V participate for every query.
+    expected = []
+    for sequence in range(2):
+        k, v = gather(sequence)
+        q = query[sequence * query_len:(sequence + 1) * query_len].float()
+        logits = torch.einsum("qhd,khd->hqk", q, k) * 256 ** -0.5
+        expected.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
+        causal_first = v[:int(lengths[sequence]) - query_len + 1].mean(0)
+        assert not torch.allclose(expected[-1][0], causal_first)
+    torch.testing.assert_close(output.float(), torch.cat(expected), atol=0.002, rtol=0.002)
+    assert calls == ["triton"]
