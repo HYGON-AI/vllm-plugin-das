@@ -152,8 +152,11 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
         self._native_entered = False
         _validate(vllm_config)
         self._ready_sends_enabled = (
-            is_standard_vl_target(vllm_config.model_config.hf_config)
-            and classify_standard_hy4_role(vllm_config) == 'producer'
+            (getattr(getattr(vllm_config.model_config, 'hf_text_config', None),
+                     'model_type', None) == 'hy_v4_flash'
+             and vllm_config.kv_transfer_config.kv_role == 'kv_producer')
+            or (is_standard_vl_target(vllm_config.model_config.hf_config)
+                and classify_standard_hy4_role(vllm_config) == 'producer')
         )
         self._native_send_tasks = set()
         self._ready_send_slots = None
