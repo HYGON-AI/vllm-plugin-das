@@ -6,6 +6,8 @@
 构建入口为独立项目 [`adapter_extension/`](adapter_extension/)，分发名为
 `hcu-vllm-das-plugin`，Python 包名为 `hcu_vllm_das`。
 
+Qwen GDN 在 gfx936 上可用 `--gdn-prefill-backend hcu-ck` 启用 [CK prefill 工作槽和 FP32 中途快照](adapter_extension/src/hcu_vllm_das/csrc/gdn_ck/README.md)；默认值仍是 `hcu-aiter`，不选 `hcu-ck` 不改变现有路径。
+
 ## 版本兼容与三仓职责
 
 目标为 epoch 为零的 vLLM 0.33 发布线，接受 patch、RC、dev、post 和 local

@@ -11,7 +11,7 @@ def activate(context) -> None:
     from packaging.version import Version
     from vllm.platforms import current_platform
 
-    from .environment import mamba_prefill_checkpoint_enabled
+    from .environment import gdn_ck_prefill_enabled, mamba_prefill_checkpoint_enabled
 
     if Version(context.vllm_version).release[:2] != (0, 33):
         raise RuntimeError("HCU Mamba checkpoint extension requires vLLM 0.33")
@@ -36,6 +36,10 @@ def activate(context) -> None:
 
     mamba_checkpoint_cache.apply_all()
     mamba_checkpoint_step.apply_worker_patches()
+    if gdn_ck_prefill_enabled():
+        from . import gdn_ck
+
+        gdn_ck.install()
     mamba_prefill_checkpoint.patch_gdn()
     mamba_prefill_checkpoint.patch_ple()
 

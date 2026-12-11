@@ -74,6 +74,50 @@ def test_patch_engine_args_adds_hcu_aiter_choice_and_maps_to_triton():
     assert cfg.additional_config[gdn_aiter.ADDITIONAL_CONFIG_KEY] == "hcu-aiter"
 
 
+def test_patch_engine_args_adds_hcu_ck_choice_and_maps_to_triton():
+    class FakeEngineArgs:
+        def __init__(self, gdn_prefill_backend=None, additional_config=None):
+            self.gdn_prefill_backend = gdn_prefill_backend
+            self.additional_config = (
+                dict(additional_config) if additional_config is not None else {}
+            )
+
+        @staticmethod
+        def add_cli_args(parser):
+            parser.add_argument(
+                "--gdn-prefill-backend",
+                dest="gdn_prefill_backend",
+                choices=["flashinfer", "triton", "cutedsl", "aiter_flydsl", "sycl"],
+                default=None,
+            )
+            return parser
+
+        def create_engine_config(self):
+            if self.gdn_prefill_backend is not None:
+                self.additional_config["gdn_prefill_backend"] = (
+                    self.gdn_prefill_backend
+                )
+            return SimpleNamespace(additional_config=self.additional_config)
+
+    fake_mod = SimpleNamespace(EngineArgs=FakeEngineArgs)
+    assert gdn_aiter.patch_engine_args(fake_mod) is True
+
+    parser = FakeEngineArgs.add_cli_args(argparse.ArgumentParser())
+    ns = parser.parse_args(["--gdn-prefill-backend", "hcu-ck"])
+    assert ns.gdn_prefill_backend == "hcu-ck"
+
+    args = FakeEngineArgs(gdn_prefill_backend=ns.gdn_prefill_backend)
+    cfg = args.create_engine_config()
+    assert args.gdn_prefill_backend == "triton"
+    assert cfg.additional_config["gdn_prefill_backend"] == "triton"
+    assert cfg.additional_config[gdn_aiter.ADDITIONAL_CONFIG_KEY] == "hcu-ck"
+
+    gdn_aiter.record_prefill_backend(SimpleNamespace(additional_config=cfg.additional_config))
+    assert gdn_aiter.requested_prefill_backend() == "hcu-ck"
+    assert gdn_aiter.aiter_prefill_selected() is True
+    assert gdn_aiter.requested_decode_backend() == "hcu-aiter"
+
+
 def test_record_prefill_backend_precedence(monkeypatch):
     # Defaults to hcu-aiter when unset.
     assert gdn_aiter.requested_prefill_backend() == "hcu-aiter"
