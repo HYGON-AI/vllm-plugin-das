@@ -14,7 +14,7 @@ import torch
 
 logger = logging.getLogger("vllm.hcu_das_fast_qsa_select")
 
-_MAX_ROWS = 64
+_MAX_ROWS = 96
 _SCORES_STRIDE = 66560
 _HIST1_BINS = 512
 _CAND_CAP = 16384

@@ -16,7 +16,7 @@
 using shortx4 = short __attribute__((ext_vector_type(4)));
 using floatx4 = float __attribute__((ext_vector_type(4)));
 
-static constexpr int MAX_ROWS = 64;
+static constexpr int MAX_ROWS = 96;
 static constexpr int BLOCK_TOPK = 512;
 static constexpr int COMPRESS_RATIO = 4;
 static constexpr int OUTPUT_WIDTH = BLOCK_TOPK * COMPRESS_RATIO + (COMPRESS_RATIO - 1);  // 2051
@@ -123,22 +123,37 @@ void qsa_prep_groups_and_clear_kernel(
     __syncthreads();
 
     if (tid < 64) {
-        int32_t my_req = (tid < num_rows) ? sReq[tid] : -1;
-        uint64_t active_mask = __ballot(my_req >= 0);
+        int32_t req0 = (tid < num_rows) ? sReq[tid] : -1;
+        int32_t req1 = (tid + 64 < num_rows) ? sReq[tid + 64] : -1;
+        uint64_t act0 = __ballot(req0 >= 0);
+        uint64_t act1 = __ballot(req1 >= 0);
         int32_t g_cnt = 0;
 
-        while (active_mask != 0ull) {
-            int first = __ffsll((unsigned long long)active_mask) - 1;
+        while (act0 != 0ull || act1 != 0ull) {
+            int first = (act0 != 0ull)
+                ? (__ffsll((unsigned long long)act0) - 1)
+                : (64 + __ffsll((unsigned long long)act1) - 1);
             int32_t target_req = sReq[first];
-            uint64_t match_mask = __ballot(my_req == target_req) & active_mask;
+            uint64_t m0 = __ballot(req0 == target_req) & act0;
+            uint64_t m1 = __ballot(req1 == target_req) & act1;
 
             int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
             int32_t n_tok = 0;
-            uint64_t take = match_mask;
-            while (take != 0ull && n_tok < 4) {
-                int idx = __ffsll((unsigned long long)take) - 1;
-                take &= (take - 1ull);
-                active_mask &= ~(1ull << idx);
+            while (m0 != 0ull && n_tok < 4) {
+                int idx = __ffsll((unsigned long long)m0) - 1;
+                m0 &= (m0 - 1ull);
+                act0 &= ~(1ull << idx);
+                if (n_tok == 0) r0 = idx;
+                else if (n_tok == 1) r1 = idx;
+                else if (n_tok == 2) r2 = idx;
+                else r3 = idx;
+                ++n_tok;
+            }
+            while (m1 != 0ull && n_tok < 4) {
+                int bit = __ffsll((unsigned long long)m1) - 1;
+                m1 &= (m1 - 1ull);
+                act1 &= ~(1ull << bit);
+                int idx = 64 + bit;
                 if (n_tok == 0) r0 = idx;
                 else if (n_tok == 1) r1 = idx;
                 else if (n_tok == 2) r2 = idx;
