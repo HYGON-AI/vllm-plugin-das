@@ -20,6 +20,7 @@ def activate(context):
     from .qwen4_skinny_lm_head import install_skinny_lm_head
     from .qwen4_ipc_agrs import install_ipc_agrs
     from .qwen4_fast_metadata import install_fast_metadata
+    from .qwen4_fast_qsa_select import install_fast_qsa_select
     from .qwen4_new_kernels import (
         install_gdn_conv_ssm_mtp_decode,
         install_hc_combine_mix_tp1,
@@ -32,6 +33,7 @@ def activate(context):
 
     install()
     install_bf16_reader()
+    install_fast_qsa_select()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
     install_skinny_lm_head()
