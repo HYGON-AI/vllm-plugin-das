@@ -67,7 +67,7 @@ void build_qsa_metadata_hip_kernel(
     const int64_t* __restrict__ common_slot_mapping,
     const int32_t* __restrict__ block_table,
     int32_t* __restrict__ token_to_req,
-    int32_t* __restrict__ logical_positions,
+    int64_t* __restrict__ logical_positions,
     int32_t* __restrict__ visible_blocks,
     int64_t* __restrict__ slot_mapping,
     int32_t* __restrict__ k_work_metadata,  // nullable: [max_num_work, 2]
@@ -112,7 +112,7 @@ void build_qsa_metadata_hip_kernel(
         }
 
         token_to_req[token_idx] = mapped ? req_idx : 0;
-        logical_positions[token_idx] = log_pos;
+        logical_positions[token_idx] = static_cast<int64_t>(log_pos);
 
         int32_t vis = 0;
         if (mapped && log_pos >= 0) {
@@ -324,7 +324,7 @@ int build_qsa_metadata_hip_launch(
         reinterpret_cast<const int64_t*>(common_slot_mapping),
         reinterpret_cast<const int32_t*>(block_table),
         reinterpret_cast<int32_t*>(token_to_req),
-        reinterpret_cast<int32_t*>(logical_positions),
+        reinterpret_cast<int64_t*>(logical_positions),
         reinterpret_cast<int32_t*>(visible_blocks),
         reinterpret_cast<int64_t*>(slot_mapping),
         reinterpret_cast<int32_t*>(k_work_metadata),

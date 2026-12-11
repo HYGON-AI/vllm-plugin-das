@@ -187,6 +187,10 @@ def _install_fast_qsa_metadata(lib) -> None:
             and seq_lens.dtype == torch.int32
             and block_table.dtype == torch.int32
             and common_slot.dtype == torch.int64
+            and token_to_req_buffer.dtype == torch.int32
+            and logical_positions_buffer.dtype == torch.int64
+            and visible_blocks_buffer.dtype == torch.int32
+            and slot_mapping_buffer.dtype == torch.int64
             and qsl.is_contiguous()
             and seq_lens.is_contiguous()
             and common_slot.is_contiguous()
