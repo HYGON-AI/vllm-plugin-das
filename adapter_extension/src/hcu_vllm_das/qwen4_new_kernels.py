@@ -228,10 +228,205 @@ def install_hc_combine_norm_boltops() -> None:
     logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
 
 
+_GDN_NT_WS_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_gdn_nt_workspace(
+    device: torch.device, L: int, HK: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    key = (dev_idx, HK)
+    cap_l = max(512, L)
+    cached = _GDN_NT_WS_CACHE.get(key)
+    if cached is not None and cached[0].size(0) >= cap_l:
+        return cached[0][:L], cached[1][:L]
+    ws_q = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
+    ws_k = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
+    _GDN_NT_WS_CACHE[key] = (ws_q, ws_k)
+    return ws_q[:L], ws_k[:L]
+
+
+def _load_gdn_conv_ssm_mtp_nt():
+    if os.environ.get("VLLM_HCU_GDN_NT_SSM", "1") == "0":
+        return None
+    import ctypes
+    import math
+    from pathlib import Path
+
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_GDN_NT_SSM_LIB",
+            "~/.local/lib/vllm-hcu/libgdn_conv_ssm_mtp_nt_v1.so",
+        )
+    ).expanduser()
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        launch_fn = lib.gdn_conv_ssm_mtp_nt_launch
+    except (OSError, AttributeError) as exc:
+        logger.warning("Failed to load libgdn_conv_ssm_mtp_nt_v1.so (%s): %s", lib_path, exc)
+        return None
+
+    launch_fn.argtypes = (
+        [ctypes.c_void_p] * 17
+        + [ctypes.c_int] * 13
+        + [ctypes.c_float] * 2
+        + [ctypes.c_int64] * 10
+        + [ctypes.c_void_p]
+    )
+    launch_fn.restype = ctypes.c_int
+
+    if not hasattr(torch.ops, "hcu_gdn_nt") or not hasattr(
+        torch.ops.hcu_gdn_nt, "fused_gdn_conv_ssm_mtp_decode"
+    ):
+        @torch.library.custom_op(
+            "hcu_gdn_nt::fused_gdn_conv_ssm_mtp_decode",
+            mutates_args=("conv_state", "ssm_state", "out"),
+        )
+        def _gdn_nt_op(
+            raw_qkv: torch.Tensor,
+            conv_state: torch.Tensor,
+            conv_weight: torch.Tensor,
+            conv_bias: torch.Tensor | None,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            A_log: torch.Tensor,
+            dt_bias: torch.Tensor,
+            state_indices: torch.Tensor,
+            cu_seqlens: torch.Tensor,
+            num_accepted_tokens: torch.Tensor,
+            ssm_state: torch.Tensor,
+            output_gate: torch.Tensor,
+            norm_weight: torch.Tensor,
+            out: torch.Tensor,
+            max_query_len: int,
+            scale: float,
+            norm_eps: float,
+            apply_silu: bool,
+            output_gate_activation: str,
+        ) -> None:
+            L = int(raw_qkv.size(0))
+            num_reqs = int(state_indices.size(0))
+            if L == 0 or num_reqs == 0:
+                return
+            HV = int(ssm_state.size(1))
+            HK = (int(raw_qkv.size(1)) - HV * 128) // 256
+            ws_q, ws_k = _get_gdn_nt_workspace(raw_qkv.device, L, HK)
+            has_bias = 1 if (conv_bias is not None and conv_bias.numel() > 0) else 0
+            bias_ptr = conv_bias.data_ptr() if has_bias else 0
+            dt_bias_type = (
+                0 if dt_bias.dtype == torch.float32
+                else (1 if dt_bias.dtype == torch.bfloat16 else 2)
+            )
+            nw_is_bf16 = 1 if norm_weight.dtype == torch.bfloat16 else 0
+            ssm_is_fp32 = 1 if ssm_state.dtype == torch.float32 else 0
+            use_sigmoid = 1 if output_gate_activation == "sigmoid" else 0
+            stream = torch.cuda.current_stream(raw_qkv.device).cuda_stream
+            rc = launch_fn(
+                raw_qkv.data_ptr(),
+                conv_state.data_ptr(),
+                conv_weight.data_ptr(),
+                bias_ptr,
+                a.data_ptr(),
+                b.data_ptr(),
+                A_log.data_ptr(),
+                dt_bias.data_ptr(),
+                state_indices.data_ptr(),
+                cu_seqlens.data_ptr(),
+                num_accepted_tokens.data_ptr(),
+                ssm_state.data_ptr(),
+                output_gate.data_ptr(),
+                norm_weight.data_ptr(),
+                ws_q.data_ptr(),
+                ws_k.data_ptr(),
+                out.data_ptr(),
+                num_reqs,
+                L,
+                HK,
+                HV,
+                int(state_indices.size(1)),
+                int(conv_state.size(2)),
+                int(max_query_len),
+                has_bias,
+                1 if apply_silu else 0,
+                ssm_is_fp32,
+                dt_bias_type,
+                nw_is_bf16,
+                use_sigmoid,
+                float(scale),
+                float(norm_eps),
+                int(raw_qkv.stride(0)),
+                int(conv_state.stride(0)),
+                int(conv_state.stride(1)),
+                int(conv_state.stride(2)),
+                int(conv_weight.stride(0)),
+                int(conv_weight.stride(1)),
+                int(a.stride(0)),
+                int(b.stride(0)),
+                int(output_gate.stride(0)),
+                int(ssm_state.stride(0)),
+                stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"gdn_conv_ssm_mtp_nt_launch failed with rc={rc}")
+
+        @_gdn_nt_op.register_fake
+        def _gdn_nt_fake(
+            raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
+            state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
+            output_gate, norm_weight, out, max_query_len, scale, norm_eps,
+            apply_silu, output_gate_activation,
+        ) -> None:
+            return None
+
+    def fused_gdn_conv_ssm_mtp_nt_decode(
+        raw_qkv: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        state_indices: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        ssm_state: torch.Tensor,
+        output_gate: torch.Tensor,
+        norm_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        max_query_len: int | None = None,
+        scale: float | None = None,
+        norm_eps: float = 1e-6,
+        apply_silu: bool = True,
+        output_gate_activation: str = "sigmoid",
+    ) -> torch.Tensor:
+        if scale is None:
+            scale = 1.0 / math.sqrt(128.0)
+        if max_query_len is None:
+            max_query_len = int(state_indices.size(1))
+        if out is None:
+            out = torch.empty_like(output_gate)
+        torch.ops.hcu_gdn_nt.fused_gdn_conv_ssm_mtp_decode(
+            raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
+            state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
+            output_gate, norm_weight, out, int(max_query_len), float(scale),
+            float(norm_eps), bool(apply_silu), str(output_gate_activation),
+        )
+        return out
+
+    logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
+    return fused_gdn_conv_ssm_mtp_nt_decode
+
+
 @functools.lru_cache(maxsize=1)
 def _load_gdn_conv_ssm_mtp_decode():
     if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
         return None
+    nt_fn = _load_gdn_conv_ssm_mtp_nt()
+    if nt_fn is not None:
+        return nt_fn
     kdir = os.environ.get(
         "VLLM_HCU_GDN_CONV_SSM_DIR",
         os.path.join(_NEW_KERNEL_ROOT, "gdn_conv_ssm_mtp_decode"),
@@ -296,6 +491,12 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         if _supports_layer(self):
             self.enable_fused_gdn_spec_decode = True
             self._hcu_fused_gdn_mtp_enabled = True
+            if torch.cuda.is_available():
+                _get_gdn_nt_workspace(
+                    torch.device("cuda", torch.cuda.current_device()),
+                    512,
+                    int(self.num_k_heads),
+                )
         else:
             self._hcu_fused_gdn_mtp_enabled = False
 
