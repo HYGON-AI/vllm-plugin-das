@@ -2,7 +2,43 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
+import logging
+import os
+from pathlib import Path
+
 import torch
+
+_LOG = logging.getLogger(f"vllm.{__name__}")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_dpep_act_quant():
+    if os.environ.get("VLLM_HCU_DPEP_ACT_QUANT", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_DPEP_ACT_QUANT_LIB",
+            "~/.local/lib/dpep-opt/libdpep_act_quant.so",
+        )
+    ).expanduser()
+    try:
+        fn = ctypes.CDLL(str(lib_path)).dpep_act_quant
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("dpep_act_quant unavailable (%s); falling back to silu_and_mul+quant", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled fused dpep_act_quant (%s)", lib_path)
+    return fn
 
 
 def unsupported_reason(arguments: dict[str, object], native: object) -> str | None:
@@ -194,9 +230,25 @@ def execute(
         0,
         0,
     )
-    activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
-    torch.ops._C.silu_and_mul(activated, first)
-    bridge_q, bridge_scale = per_token_quant_int8(activated)
+    fused_aq = _load_dpep_act_quant() if output_dtype == torch.bfloat16 else None
+    if fused_aq is not None and routes > 0:
+        inter = w2.shape[2]
+        bridge_q = torch.empty((routes, inter), dtype=torch.int8, device=device)
+        bridge_scale = torch.empty((routes, 1), dtype=torch.float32, device=device)
+        rc = fused_aq(
+            first.data_ptr(),
+            bridge_q.data_ptr(),
+            bridge_scale.data_ptr(),
+            routes,
+            inter,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"dpep_act_quant launch failed with hipError_t={rc}")
+    else:
+        activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
+        torch.ops._C.silu_and_mul(activated, first)
+        bridge_q, bridge_scale = per_token_quant_int8(activated)
     second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     native.asm_fmoe_a8(
         second,
