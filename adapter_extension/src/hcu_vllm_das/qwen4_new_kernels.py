@@ -226,3 +226,217 @@ def install_hc_combine_norm_boltops() -> None:
     hc_mod.hc_combine_norm = fused_hc_combine_norm
     hc_conn.hc_combine_norm = fused_hc_combine_norm
     logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_gdn_conv_ssm_mtp_decode():
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
+        return None
+    kdir = os.environ.get(
+        "VLLM_HCU_GDN_CONV_SSM_DIR",
+        os.path.join(_NEW_KERNEL_ROOT, "gdn_conv_ssm_mtp_decode"),
+    )
+    if kdir and os.path.isdir(kdir) and kdir not in sys.path:
+        sys.path.insert(0, kdir)
+    try:
+        from gdn_conv_ssm_mtp_decode import fused_gdn_conv_ssm_mtp_decode
+    except Exception as exc:
+        logger.warning("Failed to load gdn_conv_ssm_mtp_decode: %s", exc)
+        return None
+    logger.info("Qwen4 enabled fused gdn_conv_ssm_mtp_decode (conv1d+SiLU+L2Norm+SSM+RMSNormGated)")
+    return fused_gdn_conv_ssm_mtp_decode
+
+
+def install_gdn_conv_ssm_mtp_decode() -> None:
+    """Patch QwenGatedDeltaNetAttention to use 3-stage fused HIP MTP decode.
+
+    Routes pure speculative decode steps through `gdn_conv_ssm_mtp_decode`
+    (eliminating separate causal_conv1d_update, hcu-aiter SSM, and RMSNormGated)
+    while leaving prefill (hcu-ck / hcu-aiter) and mixed batches untouched.
+    """
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
+        return
+    fused_fn = _load_gdn_conv_ssm_mtp_decode()
+    if fused_fn is None:
+        return
+
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn_mod
+
+    cls = gdn_mod.QwenGatedDeltaNetAttention
+    if getattr(cls, "_hcu_fused_gdn_mtp_decode", False):
+        return
+
+    orig_init = cls.__init__
+    orig_can_use = cls._can_use_fused_gdn_mtp_decode
+    orig_decode_spec = cls._forward_core_decode_spec_fused_norm
+    orig_core_fused_norm = cls._forward_core_fused_norm
+    is_conv_state_dim_first = gdn_mod.is_conv_state_dim_first
+
+    def _supports_layer(self) -> bool:
+        norm = getattr(self, "norm", None)
+        return (
+            self.speculative_config is not None
+            and not getattr(self, "gqa_interleaved_layout", True)
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and self.num_v_heads % self.num_k_heads == 0
+            and (self.num_v_heads // self.num_k_heads) in (1, 2, 3, 4, 8)
+            and self.activation in ("silu", "swish", None)
+            and norm is not None
+            and getattr(norm, "norm_before_gate", False)
+            and getattr(norm, "bias", None) is None
+            and getattr(norm, "group_size", None) is None
+            and getattr(norm, "activation", None) in ("silu", "swish", "sigmoid")
+        )
+
+    @functools.wraps(orig_init)
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        if _supports_layer(self):
+            self.enable_fused_gdn_spec_decode = True
+            self._hcu_fused_gdn_mtp_enabled = True
+        else:
+            self._hcu_fused_gdn_mtp_enabled = False
+
+    @functools.wraps(orig_can_use)
+    def patched_can_use(self, attn_metadata) -> bool:
+        if getattr(self, "_hcu_fused_gdn_mtp_enabled", False):
+            state_indices = attn_metadata.spec_state_indices_tensor
+            cu_seqlens = attn_metadata.spec_query_start_loc
+            num_accepted = attn_metadata.num_accepted_tokens
+            if (
+                attn_metadata.spec_sequence_masks is not None
+                and attn_metadata.num_decodes == 0
+                and attn_metadata.num_spec_decodes > 0
+                and state_indices is not None
+                and cu_seqlens is not None
+                and num_accepted is not None
+                and state_indices.dim() == 2
+                and 1 <= state_indices.size(1) <= 8
+                and self.kv_cache[1].dtype in (torch.float32, torch.bfloat16)
+                and self.kv_cache[0].dtype == torch.bfloat16
+            ):
+                return True
+        return orig_can_use(self, attn_metadata)
+
+    @functools.wraps(orig_decode_spec)
+    def patched_decode_spec(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata,
+    ) -> None:
+        if not getattr(self, "_hcu_fused_gdn_mtp_enabled", False):
+            return orig_decode_spec(
+                self,
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                output_gate=output_gate,
+                core_attn_out=core_attn_out,
+                attn_metadata=attn_metadata,
+            )
+
+        state_indices = attn_metadata.spec_state_indices_tensor
+        cu_seqlens = attn_metadata.spec_query_start_loc
+        num_accepted = attn_metadata.num_accepted_tokens
+        num_requests = attn_metadata.num_spec_decodes
+        num_actual_tokens = attn_metadata.num_actual_tokens
+
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        sidx = state_indices[:num_requests]
+        if sidx.dtype != torch.int32:
+            sidx = sidx.to(torch.int32)
+        if not sidx.is_contiguous():
+            sidx = sidx.contiguous()
+        cu = cu_seqlens[: num_requests + 1]
+        if cu.dtype != torch.int32:
+            cu = cu.to(torch.int32)
+        if not cu.is_contiguous():
+            cu = cu.contiguous()
+        acc = num_accepted[:num_requests]
+        if acc.dtype != torch.int32:
+            acc = acc.to(torch.int32)
+        if not acc.is_contiguous():
+            acc = acc.contiguous()
+
+        gate_act = self.norm.activation
+        if gate_act == "swish":
+            gate_act = "silu"
+
+        fused_fn(
+            raw_qkv=mixed_qkv[:num_actual_tokens],
+            conv_state=conv_state,
+            conv_weight=conv_weights,
+            a=a[:num_actual_tokens],
+            b=b[:num_actual_tokens],
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            state_indices=sidx,
+            cu_seqlens=cu,
+            num_accepted_tokens=acc,
+            ssm_state=self.kv_cache[1],
+            output_gate=output_gate[:num_actual_tokens],
+            norm_weight=self.norm.weight,
+            conv_bias=self.conv1d.bias,
+            out=core_attn_out[:num_actual_tokens],
+            max_query_len=int(state_indices.size(1)),
+            scale=float(self.head_k_dim**-0.5),
+            norm_eps=float(self.layer_norm_epsilon),
+            apply_silu=bool(self.activation in ("silu", "swish")),
+            output_gate_activation=gate_act,
+        )
+
+    @functools.wraps(orig_core_fused_norm)
+    def patched_core_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+    ) -> None:
+        if getattr(self, "_hcu_fused_gdn_mtp_enabled", False):
+            from vllm.forward_context import get_forward_context
+
+            attn_metadata_raw = get_forward_context().attn_metadata
+            attn_metadata = (
+                attn_metadata_raw.get(self.prefix)
+                if isinstance(attn_metadata_raw, dict)
+                else None
+            )
+            if (
+                attn_metadata is not None
+                and not (
+                    self._can_use_fused_gdn_mtp_decode(attn_metadata)
+                    and attn_metadata.num_prefills == 0
+                )
+                and not mixed_qkv.is_contiguous()
+            ):
+                mixed_qkv = mixed_qkv.contiguous()
+        return orig_core_fused_norm(
+            self,
+            mixed_qkv=mixed_qkv,
+            b=b,
+            a=a,
+            output_gate=output_gate,
+            core_attn_out=core_attn_out,
+        )
+
+    cls.__init__ = patched_init
+    cls._can_use_fused_gdn_mtp_decode = patched_can_use
+    cls._forward_core_decode_spec_fused_norm = patched_decode_spec
+    cls._forward_core_fused_norm = patched_core_fused_norm
+    cls._hcu_fused_gdn_mtp_decode = True
+    logger.info("Qwen4 patched QwenGatedDeltaNetAttention -> gdn_conv_ssm_mtp_decode")

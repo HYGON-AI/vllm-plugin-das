@@ -18,6 +18,7 @@ def activate(context):
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
     from .qwen4_new_kernels import (
+        install_gdn_conv_ssm_mtp_decode,
         install_hc_combine_norm_boltops,
         install_moe_shared_expert_gated,
     )
@@ -28,6 +29,7 @@ def activate(context):
     install_mtp_local_argmax()
     install_moe_shared_expert_gated()
     install_hc_combine_norm_boltops()
+    install_gdn_conv_ssm_mtp_decode()
 
 
 def extension_spec():
