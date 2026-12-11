@@ -671,6 +671,7 @@ def test_pd_different_groups_native_byte_transfer():
             local, remote, error = worker._prepare_transfer_regions(meta)
             assert error is None
             send = m.core.SendBlockMeta('p', 'x', src_blocks, asyncio.Event())
+            worker.reqs_need_send = {'x': send}
             a, b, sizes, errors, error = await worker._build_transfer_params([('d', send)], meta, local, remote)
             assert not errors and error is None
             compact = copy.copy(meta)

@@ -14,10 +14,12 @@ import copy
 import secrets
 import threading
 import time
-from dataclasses import replace
+from collections import Counter as Counter  # Re-exported for standalone Mooncake tooling.
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import httpx
+import msgspec
 import torch
 import zmq
 from fastapi import HTTPException
@@ -37,7 +39,18 @@ from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 
+from . import mooncake_write_grant as fence
 from .layer_split_config import layer_split_enabled
+from .mooncake_first_token import (
+    FIRST_TOKEN_KEY,
+    FIRST_TOKEN_VERSION,
+    PRODUCER_ENGINE_ID,
+    ROUTER_RELEASE_BEFORE_ALLOC,
+    SEEDED_TRANSFER_PREFIX,
+    enabled as first_token_enabled,
+    handoff_params,
+    seed_token,
+)
 from .dsa_cache_layout import _owner, _specs
 from .mooncake_prefill_handoff import (
     PrefillHandoff, PrefillHandoffPublisher, PrefillHandoffReceiver,
@@ -46,11 +59,46 @@ from .dsv41.mooncake_l3 import (
     OwnerBuffers, PrefixLayout, SchedulerStore, StoreOptions, WorkerStore, open_l3_store,
 )
 
-PROTOCOL = 'hcu-v41-pcp-owners-v3'
+PROTOCOL = 'hcu-v41-pcp-owners-v4'
 CONNECTOR = 'HcuLayerSplitMooncakeConnector'
 MODULE = 'hcu_vllm_das.mooncake_layer_split'
-OWNER_QUERY_PATH = '/hcu/pcp-owners/v3/query'
+OWNER_QUERY_PATH = '/hcu/pcp-owners/v4/query'
 DRAFT_CONTEXT_KEY = 'hcu_dspark_context'
+MAX_EARLY_RELEASES = 8192
+MAX_DEFERRED_PULLS = 8192
+MAX_RESERVED_PULLS = 2 * MAX_DEFERRED_PULLS
+
+
+@dataclass
+class _PullBatch:
+    meta: core.MooncakeXferMetadata
+    outstanding: dict[str, core.SendBlockMeta]
+    grant: fence.Grant | None = None
+    stopping: bool = False
+
+
+class _PullReadiness:
+    """Wake Core on either publication or rejection; only publication exposes KV."""
+
+    def __init__(self, ready, waiting):
+        self._waiting = waiting
+        self._event = ready
+        self._published = ready.is_set()
+
+    def wait(self):
+        return self._event.wait()
+
+    def is_set(self):
+        return self._published
+
+    def set(self):
+        self._published = True
+        self._waiting.discard(self)
+        self._event.set()
+
+    def reject(self):
+        self._waiting.discard(self)
+        self._event.set()
 
 
 def draft_context_enabled(config):
@@ -250,6 +298,8 @@ def validate_peers(data, manifest):
     if not rows:
         raise ValueError('Empty PCP peer set')
     first = rows[0]
+    if first['protocol'] != PROTOCOL:
+        raise ValueError('Peer workers do not implement the destination grant protocol')
     width = first['pcp_size']
     if len(rows) != width or {row['pcp_rank'] for row in rows} != set(range(width)):
         raise ValueError('Incomplete PCP peer set')
@@ -273,6 +323,7 @@ def validate_peers(data, manifest):
 
 
 class OwnerWorker(core.MooncakeConnectorWorker):
+
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self.source_ids = validate_config(vllm_config)
         self._draft_context = draft_context_enabled(vllm_config)
@@ -284,6 +335,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._owner_peers = {}
         self._l3_store: WorkerStore | None = None
         self._prefill_handoff = None
+        self._seeded_registration = None
+        # Shared by seeded and legacy transfers until P registers the allocation.
+        self._early_seeded_releases = {}
+        self._waiting_for_publication = set()
+        self._reserved_pull_count = 0
+        self._grants = fence.Grants()
+        self._grant_recoveries = set()
+        self._registration = fence.Registration()
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -294,6 +353,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         private.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = (
             f'{self._bootstrap_host}:{self._bootstrap_port}')
         super().__init__(private, engine_id, kv_cache_config)
+        self._write_slots = asyncio.Semaphore(getattr(self, 'num_sender_workers', 1))
         if self._physical_blocks_per_logical_kv_block != 1:
             raise ValueError('PCP Mooncake does not support kernel block splitting')
         if self.is_kv_producer and self.pcp_rank == 0:
@@ -303,6 +363,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap.start()
 
     def shutdown(self):
+        if registration := getattr(self, '_registration', None):
+            registration.close()
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -321,10 +383,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             l3.close()
 
     def unregister_kv_caches(self):
+        self._registration.close()
         self.close_l3_store()
         super().unregister_kv_caches()
 
+    def restore_kv_caches(self):
+        was_unregistered = self._kv_unregistered
+        super().restore_kv_caches()
+        if was_unregistered:
+            self._registration = fence.Registration()
+
     def register_kv_caches(self, kv_caches):
+        self._registration.close()
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
         if getattr(self, '_l3_layout', None) is not None:
             self._l3_regions = all_regions
@@ -358,6 +428,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self.is_kv_producer, self.pcp_rank, tuple(self._draft_groups),
                 tuple(i for i in range(len(self.kv_cache_config.transfer_groups))
                       if i not in self._draft_groups))
+        self._registration = fence.Registration()
         if self.is_kv_consumer:
             return
         ready = threading.Event()
@@ -412,11 +483,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self._handle_failed_recv(valid, (req_id,), str(exc))
                 continue
             meta.pull_tasks_count = len(peers)
-        # Shared PullReqMeta instances preserve Core's sticky failure flag and
-        # counter. Each peer gets its own dict in the inherited receiver.
+        # Each owner can drop settled entries while sharing Core's per-request
+        # failure flag and completion counter with the other owners.
         if valid:
             for peer in peers:
-                asyncio.create_task(self.receive_kv_from_single_worker(peer, valid))
+                asyncio.create_task(self.receive_kv_from_single_worker(peer, valid.copy()))
+
+    async def receive_kv_from_single_worker(self, worker_addr, pull_metas):
+        await fence.receive(self, worker_addr, pull_metas)
 
     def _complete_pull_task(self, pull_meta):
         super()._complete_pull_task(pull_meta)
@@ -429,6 +503,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
     def start_load_kv(self, metadata):
+        if self.is_kv_consumer:
+            for pulls in metadata.reqs_to_recv.values():
+                for pull in pulls.values():
+                    pull.hcu_registration = self._registration
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None and (metadata.hcu_l3_loads or metadata.hcu_l3_saves):
             ready = torch.cuda.Event()
@@ -466,6 +544,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             written = torch.cuda.Event()
             written.record()
             written.synchronize()
+        if self.is_kv_producer and any(not blocks and tid.startswith(SEEDED_TRANSFER_PREFIX)
+                                       for tid, blocks in metadata.reqs_to_send.values()):
+            # Same FIFO submission as Core. Keep its future so a pull on a
+            # backlogged sender loop can distinguish queued from retired.
+            self._seeded_registration = asyncio.run_coroutine_threadsafe(
+                self.record_send_reqs(metadata), self.sender_loop)
+            return
         return super().start_load_kv(metadata)
 
     def bind_prefill_handoff(self, endpoints):
@@ -491,10 +576,457 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
                           handoff.step, self.pcp_rank, list(handoff.tables))
 
+    def _finish_requested_release(self, transfer_id):
+        # All callers run on the sender loop. Keep the entry until any pull
+        # awaiting publication has reported its result to D.
+        send = self.reqs_need_send.get(transfer_id)
+        if (send is not None and getattr(send, 'hcu_release_requested', False)
+                and send.ready.is_set() and not send.sending
+                and not getattr(send, 'hcu_pull_pending', False)):
+            del self.reqs_need_send[transfer_id]
+            self.finished_sending_reqs.add(send.p_req_id)
+
+    def _remember_early_release(self, tid):
+        # Sender-loop only. A gateway may have lost P's response before the
+        # scheduler even allocated the request. No KV or Core waiter is needed.
+        intents = self._early_seeded_releases
+        if tid in intents:
+            return True
+        if len(intents) >= MAX_EARLY_RELEASES:
+            return False
+        intents[tid] = asyncio.get_running_loop().call_later(
+            envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, intents.pop, tid, None)
+        return True
+
+    async def record_send_reqs(self, metadata):
+        cancelled = metadata.reqs_not_processed
+        if cancelled:
+            metadata = copy.copy(metadata)
+            metadata.reqs_not_processed = set()
+        # Core leaves an early D placeholder anonymous until publication.
+        # Claim it on allocation so a D waiter timing out cannot remove it.
+        for req_id, (tid, blocks) in metadata.reqs_to_send.items():
+            if not blocks and (send := self.reqs_need_send.get(tid)) is not None and not send.p_req_id:
+                send.p_req_id = req_id
+        await super().record_send_reqs(metadata)
+        # A request can be aborted before its first allocation reaches this
+        # worker. Settle the rest of the batch even if that ID never existed.
+        for transfer_id in cancelled:
+            if timer := self._early_seeded_releases.pop(transfer_id, None):
+                timer.cancel()
+            send = self.reqs_need_send.get(transfer_id)
+            if send is not None:
+                assert not send.ready.is_set()
+                if getattr(send, 'hcu_pull_pending', False):
+                    # Core needs the entry until it reports this pull to D.
+                    send.p_req_id = ''
+                    self._request_release(send)
+                else:
+                    del self.reqs_need_send[transfer_id]
+        for transfer_id, blocks in metadata.reqs_to_send.values():
+            if timer := self._early_seeded_releases.pop(transfer_id, None):
+                timer.cancel()
+                self.reqs_need_send[transfer_id].hcu_release_requested = True
+            if blocks:
+                self._finish_requested_release(transfer_id)
+
+    def _request_release(self, send):
+        send.hcu_release_requested = True
+        if isinstance(send.ready, _PullReadiness):
+            send.ready.reject()
+        self._finish_requested_release(send.transfer_id)
+
+    def _reserve_payloads(self, meta):
+        outstanding = {}
+        for req, (tid, _) in meta.req_blocks.items():
+            send = self.reqs_need_send.get(tid)
+            if send is None:
+                # A legacy pull can precede P's allocation.
+                send = core.SendBlockMeta('', tid, [], asyncio.Event())
+                self.reqs_need_send[tid] = send
+            if not send.ready.is_set():
+                # A previous pull may have been interrupted before publication.
+                event = asyncio.Event() if isinstance(send.ready, _PullReadiness) else send.ready
+                send.ready = _PullReadiness(event, self._waiting_for_publication)
+            send.hcu_pull_pending = True
+            outstanding[req] = send
+
+        return outstanding
+
+    def _settle_payload(self, batch, req):
+        send = batch.outstanding.pop(req)
+        del batch.meta.req_blocks[req]
+        if batch.grant is not None and req not in batch.grant.writers:
+            self._reserved_pull_count -= 1
+        self._waiting_for_publication.discard(send.ready)
+        send.hcu_pull_pending = False
+        tid = send.transfer_id
+        if self.reqs_need_send.get(tid) is send:
+            if not send.p_req_id:
+                del self.reqs_need_send[tid]
+            else:
+                self._finish_requested_release(tid)
+
+    async def _write_ready(self, batch, ids, regions):
+        # Nothing queued for this semaphore owns transport descriptors or a
+        # source read reference. Recheck every reservation after acquisition.
+        async with self._write_slots:
+            ready, rejected = [], []
+            for req in ids:
+                send = batch.outstanding[req]
+                if (batch.stopping or (batch.grant and batch.grant.cancelled)
+                        or self.reqs_need_send.get(send.transfer_id) is not send
+                        or getattr(send, 'hcu_release_requested', False) or not send.ready.is_set()):
+                    rejected.append(req)
+                else:
+                    send.sending += 1
+                    ready.append((req, send))
+            ok = []
+            error = 'Prefill transfer unavailable' if rejected else None
+            try:
+                if ready:
+                    owners = set()
+                    src, dst, lens, bad, why = await self._build_transfer_params(
+                        ready, batch.meta, *regions, descriptor_owners=owners)
+                    rejected.extend(bad)
+                    bad = set(bad)
+                    ok = [req for req, _ in ready if req not in bad]
+                    error = why or error
+                    if src:
+                        remote = f'{batch.meta.remote_hostname}:{batch.meta.remote_port}'
+                        # No await between checking the grant and submitting.
+                        if batch.stopping or (batch.grant and batch.grant.cancelled):
+                            rejected.extend(ok)
+                            ok = []
+                        else:
+                            if batch.grant:
+                                batch.grant.writers = owners
+                            rc = await self.sender_loop.run_in_executor(
+                                self._sender_executor, self._send_blocks, remote, src, dst, lens)
+                            if rc:
+                                if batch.grant is None:
+                                    rejected.extend(req for req in ok if req in owners)
+                                ok = [req for req in ok if req not in owners]
+                                error = error or f'Mooncake transfer engine returned {rc}'
+                            elif batch.grant:
+                                batch.grant.writers.clear()
+                    successful = set(ok)
+                    for req, send in ready:
+                        if req in successful and self.reqs_need_send.get(send.transfer_id) is send:
+                            del self.reqs_need_send[send.transfer_id]
+                            self.finished_sending_reqs.add(send.p_req_id)
+            finally:
+                for req, send in ready:
+                    if batch.grant is not None and req in batch.grant.writers:
+                        # A partial transport failure has no proven local drain either.
+                        # Keep the native read reference and block replacement pulls.
+                        send.hcu_release_requested = True
+                    else:
+                        send.sending -= 1
+            return ok, rejected, error
+
+    async def _send_payloads(self, identity, sock, batch):
+        meta = batch.meta
+        status = core.MooncakeXferResponseStatus
+        waits = {}
+        try:
+            if meta.layout_id and not meta.kv_caches_base_addr:
+                regions = self._lookup_peer_layout(meta)
+                if regions is None:
+                    response = core.MooncakeXferResponse(status=status.LAYOUT_MISS)
+                    await sock.send_multipart((identity, self._encoder.encode(response)))
+                    return
+            else:
+                local, remote, error = self._prepare_transfer_regions(meta)
+                if not error:
+                    error = core._validate_asymmetric_region_lengths(
+                        local_regions=local, remote_regions=remote, local_tp_size=1, remote_tp_size=1,
+                        producer_cache_replicated=self._producer_cache_is_replicated(), total_num_kv_heads=None)
+                if error:
+                    response = core.MooncakeXferResponse(status=status.ERROR, err_msg=error)
+                    await sock.send_multipart((identity, self._encoder.encode(response)))
+                    return
+                regions = local, remote
+
+            waits = {req: asyncio.create_task(send.ready.wait())
+                     for req, send in batch.outstanding.items() if not send.ready.is_set()}
+            while batch.outstanding and not batch.stopping:
+                ids = [req for req, send in batch.outstanding.items()
+                       if req not in waits or waits[req].done() or send.ready.is_set()
+                       or self.reqs_need_send.get(send.transfer_id) is not send]
+                if not ids:
+                    done, _ = await asyncio.wait(waits.values(), return_when=asyncio.FIRST_COMPLETED,
+                                                 timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
+                    if done:
+                        continue
+                    ids = list(batch.outstanding)
+                    ok, rejected, error = [], ids, 'Timeout waiting for P side ready'
+                else:
+                    ok, rejected, error = await self._write_ready(batch, ids, regions)
+                for req in ids:
+                    if task := waits.pop(req, None):
+                        task.cancel()
+                    self._settle_payload(batch, req)
+                if batch.stopping:
+                    return
+                uncertain = bool(batch.grant and batch.grant.writers)
+                if uncertain:
+                    # All remaining unpublished siblings have also missed this transfer.
+                    rejected.extend(batch.outstanding)
+                if ok or rejected:
+                    response = core.MooncakeXferResponse(
+                        status=status.CONTINUE if uncertain or batch.outstanding else status.FINISH,
+                        ok_reqs=ok or None, err_reqs=rejected or None, err_msg=error, layout_id=meta.layout_id)
+                    await sock.send_multipart((identity, self._encoder.encode(response)))
+                if uncertain:
+                    return
+        finally:
+            for task in waits.values():
+                task.cancel()
+            if waits:
+                await asyncio.gather(*waits.values(), return_exceptions=True)
+            for req in tuple(batch.outstanding):
+                self._settle_payload(batch, req)
+
+    async def _send_error(self, identity, sock, exc):
+        core.logger.exception('Error processing Mooncake pull')
+        response = core.MooncakeXferResponse(status=core.MooncakeXferResponseStatus.ERROR, err_msg=str(exc))
+        try:
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+        except Exception:
+            core.logger.exception('Could not send Mooncake pull error response')
+
+    async def _grant_message(self, identity, sock, encoded):
+        command = msgspec.msgpack.decode(encoded, type=fence.Command)
+        ticket = command.ticket
+
+        async def respond(frame):
+            await sock.send_multipart((identity, self._encoder.encode(frame)))
+
+        if command.engine != self.engine_id:
+            await respond(fence.Reply('unknown', ticket))
+        elif command.operation == 'open':
+            await respond(self._grants.issue(command.data, self._registration,
+                                             cleanup_only=ticket == fence.CLEANUP_OFFER))
+        elif command.operation == 'cancel':
+            await respond(self._grants.cancel(ticket))
+        elif command.operation == 'commit':
+            grant, reply = self._grants.commit(ticket, command.data)
+            if grant is None:
+                await respond(reply)
+                return
+            try:
+                meta = self._xfer_meta_decoder.decode(command.data)
+                has_pages = any(blocks for _, blocks in meta.req_blocks.values())
+                if grant.cleanup_only and has_pages:
+                    raise ValueError('Cleanup-only grant cannot address destination pages')
+            except Exception:
+                await respond(self._grants.finish(ticket, grant))
+                return
+
+            async def result(parts):
+                await respond(fence.Reply('result', ticket, parts[1]))
+
+            async def retry_releases(req_ids):
+                await respond(fence.Reply('retry_releases', ticket, self._encoder.encode(req_ids)))
+
+            registration = grant.registration if has_pages else None
+            if registration is not None and not registration.acquire():
+                # This owner never submitted a write under the old registration.
+                # Offer a separate retry for releases, which carry no addresses.
+                releases, writes = [], []
+                for req, (_, blocks) in meta.req_blocks.items():
+                    (writes if blocks else releases).append(req)
+                closed = self._grants.finish(ticket, grant)
+                if releases:
+                    await retry_releases(releases)
+                    response = core.MooncakeXferResponse(
+                        status=core.MooncakeXferResponseStatus.FINISH,
+                        err_reqs=writes, err_msg='Mooncake source registration closed')
+                    await respond(fence.Reply('result', ticket, self._encoder.encode(response)))
+                else:
+                    await respond(closed)
+                return
+
+            async def transfer():
+                wire = SimpleNamespace(send_multipart=result, retry_releases=retry_releases)
+                await self._dispatch_pull(identity, wire, meta, grant)
+                if grant.writers:
+                    await respond(fence.Reply('unknown', ticket))
+
+            task = grant.task = asyncio.create_task(transfer())
+
+            def finish(task):
+                self._grants.finish(ticket, grant)
+                if registration is not None and not grant.writers:
+                    registration.release()
+                if not task.cancelled() and (exc := task.exception()) is not None:
+                    core.logger.error('Mooncake grant transfer failed: %s', exc)
+
+            task.add_done_callback(finish)
+            return task
+        else:
+            await respond(fence.Reply('invalid', ticket))
+
+    async def _sender_worker(self, sock):
+        # Only this envelope can enter the network write path. An old pull
+        # cannot carry live addresses straight into Core.
+        active = set()
+        queue = self.sender_worker_queue
+        def finished(task):
+            active.discard(task)
+            queue.task_done()
+        try:
+            while True:
+                identity, encoded = await queue.get()
+                task = None
+                try:
+                    task = await self._grant_message(identity, sock, encoded)
+                    if task is not None:
+                        active.add(task)
+                        task.add_done_callback(finished)
+                except Exception as exc:
+                    await self._send_error(identity, sock, exc)
+                finally:
+                    del encoded
+                    if task is None:
+                        queue.task_done()
+        finally:
+            for task in active:
+                task.cancel()
+            drain = asyncio.gather(*active, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
+
+    async def _stop_batches(self, batches):
+        for task, batch in batches.items():
+            batch.stopping = True
+            if not any(send.sending for send in batch.outstanding.values()):
+                task.cancel()
+            for send in batch.outstanding.values():
+                if isinstance(send.ready, _PullReadiness):
+                    send.ready.reject()
+        # A second cancellation must not propagate through gather into a
+        # still-running synchronous copy. Core owns its sending counter.
+        drained = asyncio.gather(*batches, return_exceptions=True)
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                continue
+
+    async def send_kv_to_decode(self, identity, sock, meta):
+        await self._dispatch_pull(identity, sock, meta, None)
+
+    def _classify_pull(self, pending, release_ids):
+        # Keep temporary references to page tables out of the suspended sender.
+        released, rejected, retry = [], [], []
+        pulls = set()
+        for req, (tid, blocks) in pending.items():
+            send = self.reqs_need_send.get(tid)
+            if not blocks and send is not None and send.p_req_id:
+                self._request_release(send)
+                released.append(req)
+            elif not blocks:
+                # An anonymous Core waiter is not a P allocation. Keep the
+                # intent independently so a payload timeout cannot erase it.
+                if self._remember_early_release(tid):
+                    if send is not None:
+                        self._request_release(send)
+                    released.append(req)
+                else:
+                    retry.append(req)
+            elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases
+                  or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
+                  or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
+                rejected.append(req)
+            else:
+                pulls.add(tid)
+        return released, rejected, retry
+
+    async def _dispatch_pull(self, identity, sock, meta, grant):
+        status = core.MooncakeXferResponseStatus
+        if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
+            response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
+
+        pending = meta.req_blocks if grant is not None else dict(meta.req_blocks)
+        registration = self._seeded_registration
+        if (registration is not None and not registration.done()
+                and any(tid.startswith(SEEDED_TRANSFER_PREFIX) and tid not in self.reqs_need_send
+                        for tid, _ in pending.values())):
+            await asyncio.shield(asyncio.wrap_future(registration))
+
+        # Empty notifications and payloads share ownership of the same pages.
+        # Never submit a second Core send for that transfer: even an empty
+        # page list counts as a successful send in Core and can retire it.
+        release_ids = {tid for tid, blocks in pending.values() if not blocks}
+        while pending:
+            released, rejected, retry = self._classify_pull(pending, release_ids)
+            if grant is None:
+                rejected.extend(retry)
+                retry = []
+            if not released and not rejected and not retry:
+                # Preserve ready siblings when the unpublished queue is full.
+                if grant is not None:
+                    waiting = [req for req, (tid, _) in pending.items()
+                               if tid not in self.reqs_need_send or not self.reqs_need_send[tid].ready.is_set()]
+                    wait_slots = MAX_DEFERRED_PULLS - len(self._waiting_for_publication)
+                    rejected = waiting[wait_slots:]
+                    capacity = MAX_RESERVED_PULLS - self._reserved_pull_count
+                    if not rejected and len(pending) > capacity:
+                        rejected = list(pending)[capacity:]
+                if not rejected:
+                    break
+            for req in released + rejected + retry:
+                del pending[req]
+            if retry:
+                await sock.retry_releases(retry)
+            if released or rejected:
+                response = core.MooncakeXferResponse(
+                    status=status.CONTINUE if pending else status.FINISH,
+                    ok_reqs=released or None, err_reqs=rejected or None,
+                    err_msg='Prefill transfer is unavailable' if rejected else None)
+                await sock.send_multipart((identity, self._encoder.encode(response)))
+            # The allocation may have changed while sending the response.
+        else:
+            return
+
+        meta = copy.copy(meta)
+        meta.req_blocks = pending
+        outstanding = self._reserve_payloads(meta)
+        if grant is not None:
+            self._reserved_pull_count += len(outstanding)
+            self._waiting_for_publication.update(send.ready for send in outstanding.values()
+                                                 if not send.ready.is_set())
+        batch = _PullBatch(meta, outstanding, grant)
+        task = asyncio.create_task(self._send_payloads(identity, sock, batch))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._stop_batches({task: batch})
+            for req in tuple(outstanding):
+                self._settle_payload(batch, req)
+            raise
+
     def get_transfer_results(self):
         results = super().get_transfer_results()
         l3 = getattr(self, '_l3_store', None)
         return l3.collect(results) if l3 is not None else results
+
+    def _send_blocks(self, remote_session, src_ptrs, dst_ptrs, lengths):
+        try:
+            return super()._send_blocks(remote_session, src_ptrs, dst_ptrs, lengths)
+        except Exception:
+            # Let Core settle its in-flight counters and reply to D when
+            # the synchronous transfer raises instead of returning a status.
+            core.logger.exception('PCP Mooncake transfer to %s failed', remote_session)
+            self.xfer_stats.record_failed_transfer()
+            return -1
 
     def _validate_destination_ids(self, block_ids):
         # Core uses [] for a release notification with no destination pages.
@@ -539,7 +1071,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._remember_peer_layout(meta, prepared)
         return prepared
 
-    async def _build_transfer_params(self, ready_reqs, agent_meta, local_regions, remote_regions):
+    async def _build_transfer_params(self, ready_reqs, agent_meta, local_regions, remote_regions,
+                                     *, descriptor_owners=None):
         """Project named layers into matched virtual groups for native transfer.
 
         P may merge SWA groups while D keeps seven separate block tables. Each
@@ -559,7 +1092,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         prepared, rejected, projected = [], [], {}
         remote_group_count = remote_regions.group_count
         for req_id, send in ready_reqs:
-            transfer_id, remote_ids = agent_meta.req_blocks[req_id]
+            transfer_id = send.transfer_id
+            if self.reqs_need_send.get(transfer_id) is not send:
+                rejected.append(req_id)
+                continue
+            _, remote_ids = agent_meta.req_blocks[req_id]
+            if remote_ids and getattr(send, 'hcu_release_requested', False):
+                # Core will report this request as failed and settle D's pull.
+                rejected.append(req_id)
+                continue
             if len(remote_ids) == 0:
                 # Preserve the signal so Core can ACK the request and release
                 # the producer's blocks without building RDMA descriptors.
@@ -596,9 +1137,25 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             projected[req_id] = (transfer_id, [remote_ids[r.group_index] for r in remote_regions])
         private_meta = copy.copy(agent_meta)
         private_meta.req_blocks = projected
-        src, dst, sizes, errors, error = await core.MooncakeConnectorWorker._build_transfer_params(
-            facade, prepared, private_meta, left, right)
-        return src, dst, sizes, rejected + errors, error or ('Invalid pool block table' if rejected else None)
+        build = core.MooncakeConnectorWorker._build_transfer_params
+        src, dst, sizes = [], [], []
+        error = 'Invalid pool block table' if rejected else None
+        # Core returns flat descriptor arrays. Attribute each nonempty slice to
+        # its request before merging for a single transport submission.
+        for item in prepared:
+            sources, destinations, lengths, failures, reason = await build(
+                facade, [item], private_meta, left, right)
+            if failures:
+                rejected.extend(failures)
+                error = error or reason
+                continue
+            if sources:
+                if descriptor_owners is not None:
+                    descriptor_owners.add(item[0])
+                src.extend(sources)
+                dst.extend(destinations)
+                sizes.extend(lengths)
+        return src, dst, sizes, rejected, error
 
     def _cache_page_count(self, name):
         tensor = next(t for t in self.kv_cache_config.kv_cache_tensors if name in t.layers)
@@ -625,15 +1182,15 @@ def draft_transfer_groups(cache_config, enabled):
 
 
 class OwnerScheduler(core.MooncakeConnectorScheduler):
-    """Transfer the state before the token D recomputes for its first logits.
+    """Transfer the context ending immediately before D's next input.
 
-    PCP only retains the open ratio-2 compressor row. Computing all N tokens
-    on P can close/discard the row needed when D recomputes token N-1. The
-    native recurrent-state truncation helper already handles this lifecycle;
-    apply it to CircularBufferSpec as well as Core's Mamba/bounded-SWA cases.
+    Legacy handoffs transfer N-1 prompt tokens for recurrent state. When P
+    returns the first output token, it transfers all N prompt tokens and D
+    consumes the first output token as its next input.
     """
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self.engine_id = engine_id
         self._l3_store = None
         self._has_compressor_state = any(isinstance(spec, CircularBufferSpec)
             for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
@@ -708,6 +1265,27 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             blocks.get_unhashed_block_ids_all_groups())
         return {i: len(raw[i]) - len(unhashed[i]) for i in self._draft_groups}
 
+    @staticmethod
+    def _first_token_handoff(request):
+        params = request.kv_transfer_params
+        if not params or FIRST_TOKEN_KEY not in params:
+            return None
+        if first_token_enabled():
+            return handoff_params(params)
+        # Legacy dispatch still needs to release producer blocks on D rejection.
+        marker = params[FIRST_TOKEN_KEY]
+        if (params.get('do_remote_prefill') is True and isinstance(marker, dict)
+                and marker.get('version') == FIRST_TOKEN_VERSION
+                and marker.get('release_only') is True):
+            return marker
+        return None
+
+    def uses_prefill_handoff(self, request):
+        params = request.kv_transfer_params or {}
+        return params.get('_p_side_truncated', False) or (
+            params.get('do_remote_decode', False)
+            and self._first_token_handoff(request) is not None)
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         l3 = getattr(self, '_l3_store', None)
@@ -717,18 +1295,39 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             pending = self._reqs_need_recv.get(request.request_id)
             if pending is not None:
                 raw = self.kv_cache_config.select_transfer_block_ids(blocks.get_block_ids())
+                boundary = request.num_prompt_tokens
+                if self._first_token_handoff(request) is None:
+                    boundary -= 1
                 self._select_draft_window(
-                    raw, pending[1], request, request.num_prompt_tokens - 1,
+                    raw, pending[1], request, boundary,
                     cached_pages=self._cached_draft_pages(blocks))
 
     def on_new_request(self, request):
-        super().on_new_request(request)
         params = request.kv_transfer_params
+        handoff = self._first_token_handoff(request)
+        if handoff is not None:
+            if params.get('do_remote_prefill') and self.is_kv_consumer:
+                if handoff.get('release_only') or request.abort_immediately:
+                    request.abort_immediately = True
+                elif not request.output_token_ids:
+                    request.append_output_token_ids(seed_token(params, request.num_prompt_tokens))
+            # P must compute all N prompt tokens. D already has y1 in its
+            # output history and should admit the original prompt at length N.
+            return
+        super().on_new_request(request)
         if self._has_compressor_state and params is not None and params.get('do_remote_decode'):
             self._truncate_mamba_request_for_prefill(request)
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
+        handoff = self._first_token_handoff(request)
+        if (handoff and self.is_kv_consumer and params.get('do_remote_prefill')
+                and not handoff.get('release_only') and params.get('transfer_id')):
+            # Core clears do_remote_prefill on allocation. Until then the Router
+            # still owns cleanup for a seeded stream, even if its SSE error is lost.
+            extra = request.sampling_params.extra_args or {}
+            if extra.get(ROUTER_RELEASE_BEFORE_ALLOC) == params['transfer_id']:
+                params['do_remote_prefill'] = False
         if (self._has_compressor_state and params
                 and params.get('_p_side_truncated')
                 and params.get('do_remote_decode') and params.get('transfer_id')
@@ -745,11 +1344,25 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             result = delay_free_blocks, None
         else:
             result = super().request_finished(request, block_ids)
-        if self._draft_context and self.is_kv_producer and params and params.get('_p_side_truncated'):
-            pending = self._reqs_need_send.get(request.request_id)
-            if result[0] and pending is not None:
-                raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
-                self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+        if (params and params.get('do_remote_decode')
+                and (self._draft_context or handoff is not None) and self.is_kv_producer):
+            if self._draft_context and (params.get('_p_side_truncated') or handoff is not None):
+                pending = self._reqs_need_send.get(request.request_id)
+                if result[0] and pending is not None:
+                    raw = self.kv_cache_config.select_transfer_block_ids(block_ids)
+                    self._select_draft_window(raw, pending[1], request, request.num_prompt_tokens)
+            stopped = request.status == core.RequestStatus.FINISHED_STOPPED
+            if (handoff is not None
+                    and (stopped or request.status == core.RequestStatus.FINISHED_LENGTH_CAPPED)
+                    and request.num_computed_tokens >= request.num_prompt_tokens
+                    and len(request.output_token_ids) == 1):
+                result = result[0], {FIRST_TOKEN_KEY: {
+                    'version': FIRST_TOKEN_VERSION,
+                    'token_id': request.output_token_ids[0],
+                    'prompt_tokens': request.num_prompt_tokens,
+                    'terminal': stopped,
+                    PRODUCER_ENGINE_ID: self.engine_id,
+                }}
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
             save = request.status in (core.RequestStatus.FINISHED_STOPPED,
@@ -759,6 +1372,11 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         return result
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        params = request.kv_transfer_params
+        if (params and params.get('do_remote_prefill')
+                and self._first_token_handoff(request) is not None and self.is_kv_consumer):
+            remaining = max(0, request.num_prompt_tokens - num_computed_tokens)
+            return remaining, remaining > 0
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None:
             return l3.lookup(request, num_computed_tokens)
@@ -823,7 +1441,8 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
         endpoints = getattr(connector_metadata, 'hcu_pd_endpoints', None)
         if endpoints is not None:
             worker.bind_prefill_handoff(endpoints)
-        has_pd_send = any(blocks for _, blocks in connector_metadata.reqs_to_send.values())
+        has_pd_send = any(blocks or tid.startswith(SEEDED_TRANSFER_PREFIX)
+                          for tid, blocks in connector_metadata.reqs_to_send.values())
         if (has_pd_send or getattr(connector_metadata, 'hcu_l3_loads', None)
                 or getattr(connector_metadata, 'hcu_l3_saves', None)):
             # Start Store jobs and publish completed P/D tables before MRV2

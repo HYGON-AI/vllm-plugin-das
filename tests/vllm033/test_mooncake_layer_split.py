@@ -2,10 +2,14 @@
 import asyncio
 import copy
 import ctypes
+import gc
+import hashlib
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 import queue
+import threading
 from collections import OrderedDict, deque
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -58,6 +62,16 @@ def bare_worker():
     worker._draft_context = False
     worker._draft_groups = {}
     worker._owner_bootstrap = None
+    worker._seeded_registration = None
+    worker._early_seeded_releases = {}
+    worker._waiting_for_publication = set()
+    worker._reserved_pull_count = 0
+    worker._write_slots = asyncio.Semaphore(10)
+    worker._grants = m.fence.Grants()
+    worker.engine_id = 'p'
+    worker.is_kv_consumer = False
+    worker._grant_recoveries = set()
+    worker._registration = m.fence.Registration()
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
     worker.finished_recving_reqs = set()
@@ -118,18 +132,19 @@ def test_pd_without_l3_runs_the_prefill_callback(role, width, split, monkeypatch
     assert connector.connector_worker._l3_store is None
 
 
-@pytest.mark.parametrize(('producer', 'blocks', 'early'), [
-    (True, [[1]], True),
-    (True, [], False),
-    (False, [], False),
+@pytest.mark.parametrize(('producer', 'transfer_id', 'blocks', 'early'), [
+    (True, 'transfer', [[1]], True),
+    (True, 'transfer', [], False),
+    (True, 'xfer-seeded-test', [], True),
+    (False, 'transfer', [], False),
 ])
-def test_only_finished_producer_tables_are_submitted_before_forward(producer, blocks, early):
+def test_producer_tables_submitted_before_forward(producer, transfer_id, blocks, early):
     connector = m.HcuLayerSplitMooncakeConnector.__new__(m.HcuLayerSplitMooncakeConnector)
     submissions = []
     connector.connector_worker = NS(is_kv_producer=producer, start_load_kv=submissions.append)
     metadata = m.core.MooncakeConnectorMetadata()
     if producer:
-        metadata.reqs_to_send['p'] = ('transfer', blocks)
+        metadata.reqs_to_send['p'] = (transfer_id, blocks)
 
     connector.bind_connector_metadata(metadata)
     assert submissions == ([metadata] if early else [])
@@ -160,8 +175,11 @@ def test_finished_owner_stores_are_fenced_before_publication(producer, blocks, s
     assert calls == (['record', 'wait', 'publish'] if should_fence else ['publish'])
 
 
-def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
+@pytest.mark.parametrize('first_token', [False, True])
+def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch, first_token):
     from hcu_vllm_das.dsa_cache_scheduler import AsyncScheduler, IndependentAsyncScheduler
+
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
 
     async def wait_until(predicate):
         async with asyncio.timeout(3):
@@ -171,12 +189,7 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
     async def run():
         context = zmq.asyncio.Context()
         publisher = m.PrefillHandoffPublisher(3)
-        owner_scheduler = bare_scheduler()
-        owner_scheduler.is_kv_producer = True
-        owner_scheduler.is_kv_consumer = False
-        owner_scheduler._has_compressor_state = True
-        owner_scheduler._reqs_need_send = {}
-        owner_scheduler._reqs_not_processed = set()
+        owner_scheduler = first_token_scheduler(producer=True)
         owner_scheduler._handoff_publisher = publisher
         owner_scheduler._handoff_step = owner_scheduler._handoff_retired_step = 0
         owner_scheduler._handoff_ready_steps = {}
@@ -185,10 +198,14 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
         scheduler.connector = NS(connector_scheduler=owner_scheduler)
 
         def request(transfer_id, status=m.core.RequestStatus.RUNNING, stale=0, inflight=1):
+            params = {'transfer_id': transfer_id, 'do_remote_decode': True}
+            if first_token:
+                params[m.FIRST_TOKEN_KEY] = {'version': m.FIRST_TOKEN_VERSION}
+            else:
+                params['_p_side_truncated'] = True
             return NS(request_id=transfer_id, status=status, num_stale_output_tokens=stale,
-                      num_in_flight_tokens=inflight, kv_transfer_params={
-                          'transfer_id': transfer_id, 'do_remote_decode': True,
-                          '_p_side_truncated': True})
+                      num_in_flight_tokens=inflight, kv_transfer_params=params,
+                      num_prompt_tokens=65, num_computed_tokens=65, output_token_ids=[19])
 
         requests = [request('finished'), request('aborted'), request('stale', stale=1),
                     request('next_write', inflight=2)]
@@ -200,10 +217,15 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch):
             assert output is model_outputs[0].result()
             assert engine.batch_queue[0][1] is second
             assert not model_outputs[1].done()
+            completed = (m.core.RequestStatus.FINISHED_LENGTH_CAPPED if first_token
+                         else m.core.RequestStatus.FINISHED_STOPPED)
             for req in requests:
                 req.status = (m.core.RequestStatus.FINISHED_ABORTED if req.request_id == 'aborted'
-                              else m.core.RequestStatus.FINISHED_STOPPED)
-                owner_scheduler.request_finished(req, ([5],))
+                              else completed)
+                delayed, response = owner_scheduler.request_finished(req, ([5],))
+                if first_token and req.request_id == 'finished':
+                    assert delayed and response[m.FIRST_TOKEN_KEY]['prompt_tokens'] == 65
+                    assert '_p_side_truncated' not in req.kv_transfer_params
             return {}
 
         monkeypatch.setattr(AsyncScheduler, 'update_from_output', update)
@@ -472,6 +494,7 @@ def test_native_transfer_descriptors_copy_only_owned_live_pages(split):
             assert error is None
             assert worker._lookup_peer_layout(meta) == (local, remote)
             send = m.core.SendBlockMeta('p', 'x', src_blocks, asyncio.Event())
+            worker.reqs_need_send = {'x': send}
             srcs, dsts, sizes, errors, error = await worker._build_transfer_params([('d', send)], meta, local, remote)
             assert not errors and error is None
             base = dst[next(iter(dst))].untyped_storage().data_ptr()
@@ -990,11 +1013,703 @@ def test_compressor_handoff_stops_before_decoder_recomputed_token(length):
         assert request.max_tokens == 1
 
 
-@pytest.mark.parametrize('fail_rank,with_releases', [(None, False), (2, False), (None, True)])
-def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_releases):
+@pytest.mark.parametrize('register', ['never', 'before_timeout', 'publish_after_timeout'])
+def test_legacy_payload_only_retires_anonymous_waiters(cpu_sender, monkeypatch, register):
+    async def run():
+        worker = cpu_sender
+        responses = []
+
+        async def ack(parts):
+            responses.append(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+        tid = 'xfer-legacy-data'
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'d': (tid, [[2]])}, [], [], [])
+        pull = asyncio.create_task(worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta))
+        while tid not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['producer'] = tid, []
+        publication = m.core.MooncakeConnectorMetadata()
+        publication.reqs_to_send['producer'] = tid, [[1]]
+        if register != 'never':
+            await worker.record_send_reqs(allocation)
+        if register == 'before_timeout':
+            await worker.record_send_reqs(publication)
+        await pull
+        if register == 'publish_after_timeout':
+            assert responses[-1].err_reqs == ['d']
+            await worker.record_send_reqs(publication)
+            await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+        if register == 'never':
+            assert responses[-1].err_reqs == ['d']
+            assert not await worker.fetch_finished_sending_reqs()
+        else:
+            assert responses[-1].ok_reqs == ['d']
+            assert await worker.fetch_finished_sending_reqs() == {'producer'}
+        assert not worker.reqs_need_send
+
+    monkeypatch.setattr(m.core.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.05)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.fixture
+def cpu_sender():
+    worker = bare_worker()
+    worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
+    worker.opaque_packed_storages = set()
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker.reqs_need_send = {}
+    worker.finished_sending_reqs = set()
+    worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 1), None)
+    worker.kv_cache_config = NS(transfer_groups=[None])
+    return worker
+
+
+def wire_commit(worker, meta):
+    raw = worker._encoder.encode(meta)
+    ticket = worker._grants.issue(hashlib.sha256(raw).digest(), worker._registration).ticket
+    return worker._encoder.encode(m.fence.Command('commit', worker.engine_id, ticket, raw))
+
+
+def wire_result(data):
+    frame = msgspec.msgpack.decode(data, type=m.fence.Reply)
+    assert frame.state == 'result'
+    return msgspec.msgpack.decode(frame.result, type=m.core.MooncakeXferResponse)
+
+
+@asynccontextmanager
+async def sender_queue(worker):
+    worker.sender_worker_queue = messages = asyncio.Queue()
+    worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+    responses = asyncio.Queue()
+
+    async def reply(parts):
+        responses.put_nowait(wire_result(parts[1]))
+
+    def enqueue(requests):
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+        messages.put_nowait((b'peer', wire_commit(worker, meta)))
+
+    sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
+    try:
+        yield NS(enqueue=enqueue, next=responses.get, join=messages.join, sender=sender)
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+async def record_sender_pages(worker, **requests):
+    metadata = m.core.MooncakeConnectorMetadata()
+    for tid, blocks in requests.items():
+        metadata.reqs_to_send['p-' + tid] = tid, blocks
+    await worker.record_send_reqs(metadata)
+
+
+@pytest.mark.parametrize('batches,ready_per_batch', [(1, 1), (256, 63)])
+def test_partial_results_return_deferred_slots(cpu_sender, monkeypatch, batches, ready_per_batch):
+    async def run():
+        worker = cpu_sender
+        waiting = {}
+        completed = []
+        descriptors = []
+
+        class TrackedList(list):
+            pass
+
+        build = worker._build_transfer_params
+
+        async def track(ready, *args, **kwargs):
+            src, dst, sizes, errors, reason = await build(ready, *args, **kwargs)
+            arrays = [TrackedList(values) for values in (src, dst, sizes)]
+            descriptors.extend(weakref.ref(array) for array in arrays)
+            return *arrays, errors, reason
+
+        worker._build_transfer_params = track
+        async with sender_queue(worker) as io:
+            for i in range(batches):
+                ready = {f'a-{i}-{j}': TrackedList([[1]]) for j in range(ready_per_batch)}
+                tid = f'b-{i}'
+                await record_sender_pages(worker, **dict.fromkeys([*ready, tid], []))
+                await record_sender_pages(worker, **ready)
+                completed.extend(weakref.ref(worker.reqs_need_send[r]) for r in ready)
+                completed.extend(weakref.ref(table) for table in ready.values())
+                io.enqueue({req: (req, [[2]]) for req in [*ready, tid]})
+                assert set((await io.next()).ok_reqs) == set(ready)
+                waiting[tid] = [[1]]
+            del ready
+            gc.collect()
+            assert all(ref() is None for ref in completed + descriptors)
+            assert len(worker._waiting_for_publication) == batches
+            assert set(worker.reqs_need_send) == set(waiting)
+            io.enqueue({'C': ('c', [[2]])})
+            while 'c' not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+            assert len(worker._waiting_for_publication) == batches + 1
+            await record_sender_pages(worker, c=[[1]])
+            assert (await io.next()).ok_reqs == ['C']
+            assert len(worker._waiting_for_publication) == batches
+            await record_sender_pages(worker, **waiting)
+            await io.join()
+            done = [(await io.next()).ok_reqs for _ in waiting]
+            assert sorted(req for group in done for req in group) == sorted(waiting)
+            assert not worker._waiting_for_publication and not worker.reqs_need_send
+            assert len(await worker.fetch_finished_sending_reqs()) == batches * (ready_per_batch + 1) + 1
+
+    if batches == 1:
+        monkeypatch.setattr(m, 'MAX_DEFERRED_PULLS', 2)
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+@pytest.mark.parametrize('replace_allocation', [False, True])
+def test_expiry_between_reservation_and_core_dispatch(cpu_sender, monkeypatch, replace_allocation):
+    async def run():
+        worker = cpu_sender
+        await record_sender_pages(worker, a=[], b=[])
+        await record_sender_pages(worker, a=[[1]])
+        worker.reqs_need_send['a'].expire_time = 0
+
+        async def expire():
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            if replace_allocation:
+                await record_sender_pages(worker, a=[])
+                await record_sender_pages(worker, a=[[7]])
+
+        reserve = worker._reserve_payloads
+        scanned = []
+        def reserve_before_scan(meta):
+            outstanding = reserve(meta)
+            scanned.append(asyncio.create_task(expire()))
+            return outstanding
+        monkeypatch.setattr(worker, '_reserve_payloads', reserve_before_scan)
+
+        async with sender_queue(worker) as io:
+            io.enqueue({'A': ('a', [[2]]), 'B': ('b', [[2]])})
+            failure = await io.next()
+            await scanned[0]
+            assert failure.err_reqs == ['A'] and failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+            await record_sender_pages(worker, b=[[1]])
+            await io.join()
+            assert (await io.next()).ok_reqs == ['B']
+            assert await worker.fetch_finished_sending_reqs() == {'p-b'}
+            assert set(worker.reqs_need_send) == ({'a'} if replace_allocation else set())
+            if replace_allocation:
+                assert worker.reqs_need_send['a'].local_block_ids == [[7]]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_expiry_in_core_wait_reports_failure_while_sibling_is_pending(cpu_sender):
+    async def run():
+        worker = cpu_sender
+        entered = asyncio.Event()
+
+        class Publication(asyncio.Event):
+            async def wait(self):
+                entered.set()
+                return await super().wait()
+
+        await record_sender_pages(worker, a=[], b=[])
+        worker.reqs_need_send['a'].ready = Publication()
+        async with sender_queue(worker) as io:
+            io.enqueue({'A': ('a', [[2]]), 'B': ('b', [[2]])})
+            await entered.wait()
+            await record_sender_pages(worker, a=[[1]])
+            worker.reqs_need_send['a'].expire_time = 0
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            failure = await io.next()
+            assert failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+            assert failure.err_reqs == ['A'] and len(worker._waiting_for_publication) == 1
+            await record_sender_pages(worker, b=[[1]])
+            await io.join()
+            success = await io.next()
+            assert success.ok_reqs == ['B'] and not success.err_reqs
+            assert not worker.reqs_need_send and not worker._waiting_for_publication
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('path', ['queued', 'mixed', 'direct'])
+@pytest.mark.parametrize('copy_status', [0, 1])
+def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
+    async def run():
+        worker = cpu_sender
+        worker.sender_loop = loop = asyncio.get_running_loop()
+        worker._sender_executor = None
+        started = asyncio.Event()
+        resume = threading.Event()
+
+        def copy_pages(*_):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(5)
+            return copy_status
+
+        async def descriptors(ready, *_, descriptor_owners):
+            descriptor_owners.add('A')
+            assert [req for req, _ in ready] == ['A']
+            return [1], [2], [1], [], None
+
+        worker._send_blocks = copy_pages
+        worker._build_transfer_params = descriptors
+        await record_sender_pages(worker, a=[])
+        await record_sender_pages(worker, a=[[1]])
+        send = worker.reqs_need_send['a']
+        requests = {'A': ('a', [[2]])}
+        if path == 'mixed':
+            requests['B'] = ('b', [[2]])
+        async with sender_queue(worker) as io:
+            if path == 'direct':
+                meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+                target = asyncio.create_task(worker.send_kv_to_decode(b'peer', NS(), meta))
+            else:
+                target = io.sender
+                io.enqueue(requests)
+            try:
+                await started.wait()
+                assert send.sending == 1
+                target.cancel()
+                await asyncio.sleep(0)
+                target.cancel()  # Repeated shutdown while the executor is copying.
+                joined = asyncio.create_task(io.join())
+                await asyncio.sleep(0)
+                assert not target.done()
+                if path != 'direct':
+                    assert not joined.done()
+                worker._request_release(send)
+                send.expire_time = 0
+                assert not await worker.fetch_finished_sending_reqs()
+            finally:
+                resume.set()
+            await asyncio.gather(target, return_exceptions=True)
+            await joined
+            if copy_status and path != 'direct':
+                assert send.sending == 1 and not await worker.fetch_finished_sending_reqs()
+                with pytest.raises(RuntimeError, match='not drained'):
+                    worker._registration.close()
+                del worker._registration  # Simulate external transport teardown.
+                return
+            assert send.sending == 0 and not worker.reqs_need_send
+            assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+            assert not await worker.fetch_finished_sending_reqs() and not worker._waiting_for_publication
+
+    asyncio.run(asyncio.wait_for(run(), timeout=4))
+
+
+@pytest.mark.parametrize('waiting,mixed', [(19, False), (20, False), (20, True)])
+def test_saturated_sender_queue_processes_releases(cpu_sender, monkeypatch, waiting, mixed):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = queue_in = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        replies = []
+
+        async def reply(parts):
+            replies.append((parts[0], wire_result(parts[1])))
+
+        def enqueue(identity, requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            queue_in.put_nowait((identity, wire_commit(worker, meta)))
+
+        async def scenario():
+            allocation = m.core.MooncakeConnectorMetadata()
+            allocation.reqs_to_send['p-ready'] = 'ready', []
+            await worker.record_send_reqs(allocation)
+            allocation.reqs_to_send['p-ready'] = 'ready', [[1]]
+            await worker.record_send_reqs(allocation)
+            tids = [f'legacy-{i}' for i in range(waiting)]
+            for tid in tids:
+                enqueue(b'pull', {tid: (tid, [[2]])})
+            while not all(getattr(worker.reqs_need_send.get(tid), 'hcu_pull_pending', False) for tid in tids):
+                await asyncio.sleep(0)
+            assert not replies
+            for tid in tids:
+                batch = {tid: (tid, [])}
+                if mixed and tid == tids[-1]:
+                    batch['ready'] = ('ready', [[2]])
+                enqueue(b'release', batch)
+            if not mixed:
+                enqueue(b'normal', {'ready': ('ready', [[2]])})
+            await queue_in.join()
+            assert sorted(req for peer, resp in replies if peer == b'pull'
+                          for req in resp.err_reqs or []) == sorted(tids)
+            assert sorted(req for _, resp in replies for req in resp.ok_reqs or []) == sorted([*tids, 'ready'])
+            if mixed:
+                assert any(resp.status == m.core.MooncakeXferResponseStatus.CONTINUE for _, resp in replies)
+            assert not worker.reqs_need_send and not worker._waiting_for_publication
+            assert await worker.fetch_finished_sending_reqs() == {'p-ready'}
+
+        workers = [asyncio.create_task(worker._sender_worker(NS(send_multipart=reply))) for _ in range(20)]
+        try:
+            await asyncio.wait_for(scenario(), timeout=3)
+        finally:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(run())
+
+
+def test_sender_queue_bound_preserves_ready_sibling_and_recovers(cpu_sender, monkeypatch):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = messages = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        responses = asyncio.Queue()
+
+        async def reply(parts):
+            responses.put_nowait(wire_result(parts[1]))
+
+        def enqueue(requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            messages.put_nowait((b'peer', wire_commit(worker, meta)))
+
+        sender = asyncio.create_task(worker._sender_worker(NS(send_multipart=reply)))
+        try:
+            pub = m.core.MooncakeConnectorMetadata()
+            pub.reqs_to_send['published'] = 'ready', []
+            await worker.record_send_reqs(pub)
+            pub.reqs_to_send['published'] = 'ready', [[1]]
+            await worker.record_send_reqs(pub)
+            enqueue({'waiting': ('first', [[2]])})
+            enqueue({'excess': ('second', [[2]]), 'ready': ('ready', [[2]])})
+            assert (await responses.get()).err_reqs == ['excess']
+            assert (await responses.get()).ok_reqs == ['ready']
+            assert 'second' not in worker.reqs_need_send and len(worker._waiting_for_publication) == 1
+            pub.reqs_to_send = {'p-first': ('first', [[1]])}
+            await worker.record_send_reqs(pub)
+            await messages.join()
+            assert (await responses.get()).ok_reqs == ['waiting']
+            assert not worker._waiting_for_publication
+            enqueue({'retry': ('second', [[2]])})
+            while 'second' not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+            pub.reqs_to_send = {'p-second': ('second', [[1]])}
+            await worker.record_send_reqs(pub)
+            await messages.join()
+            assert (await responses.get()).ok_reqs == ['retry']
+            assert await worker.fetch_finished_sending_reqs() == {'published', 'p-first', 'p-second'}
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    monkeypatch.setattr(m, 'MAX_DEFERRED_PULLS', 1)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_stopping_sender_reaps_deferred_waiters_and_preserves_allocation(cpu_sender):
+    async def run():
+        worker = cpu_sender
+        worker.sender_worker_queue = messages = asyncio.Queue()
+        worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['producer'] = 'registered', []
+        await worker.record_send_reqs(allocation)
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {
+            'a': ('registered', [[2]]), 'b': ('anonymous', [[2]])}, [], [], [])
+        messages.put_nowait((b'peer', wire_commit(worker, meta)))
+        initial = asyncio.all_tasks()
+        sender = asyncio.create_task(worker._sender_worker(NS()))
+        while not worker._waiting_for_publication:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)  # Let Core install its publication waiters.
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+        await messages.join()
+        assert not worker._waiting_for_publication and not asyncio.all_tasks() - initial
+        assert set(worker.reqs_need_send) == {'registered'}
+        assert not worker.reqs_need_send['registered'].ready.is_set()
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('cancel_after_release', [False, True])
+def test_release_unblocks_legacy_sender_before_abort_timeout(cpu_sender, monkeypatch, cancel_after_release):
+    async def run():
+        worker = cpu_sender
+        slots = asyncio.Semaphore(2)
+        responses = {}
+
+        async def pull(req, tid, blocks):
+            async def reply(parts):
+                responses[req] = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {req: (tid, blocks)}, [], [], [])
+            async with slots:
+                await worker.send_kv_to_decode(b'peer', NS(send_multipart=reply), meta)
+
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p-ready'] = 'ready', []
+        await worker.record_send_reqs(allocation)
+        allocation.reqs_to_send['p-ready'] = 'ready', [[1]]
+        await worker.record_send_reqs(allocation)
+        original = asyncio.create_task(pull('original', 'late', [[2]]))
+        while 'late' not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        await pull('release', 'late', [])
+        assert responses['release'].ok_reqs == ['release']
+        if cancel_after_release:
+            cancel = m.core.MooncakeConnectorMetadata()
+            cancel.reqs_not_processed = {'late'}
+            await worker.record_send_reqs(cancel)
+        other = asyncio.create_task(pull('other', 'other', [[2]]))
+        while 'other' not in worker.reqs_need_send:
+            await asyncio.sleep(0)
+        await pull('normal', 'ready', [[2]])
+        await original
+        assert responses['original'].err_reqs == ['original']
+        assert responses['normal'].ok_reqs == ['normal']
+        assert not other.done() and 'late' not in worker.reqs_need_send
+        assert await worker.fetch_finished_sending_reqs() == {'p-ready'}
+        await pull('release-other', 'other', [])
+        await other
+        assert responses['other'].err_reqs == ['other']
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('register_first', [False, True])
+def test_failed_pull_retires_while_batch_sibling_waits(cpu_sender, monkeypatch, register_first):
+    async def run():
+        worker = cpu_sender
+        worker.sender_loop = asyncio.get_running_loop()
+        worker._sender_executor = None
+        worker._send_blocks = lambda *args: 1
+        native_build = worker._build_transfer_params
+
+        async def build(ready, *args, descriptor_owners):
+            if [req for req, _ in ready] == ['a']:
+                descriptor_owners.add('a')
+                return [1], [2], [1], [], None  # Drive Core's transfer-engine error branch.
+            return await native_build(ready, *args, descriptor_owners=descriptor_owners)
+        worker._build_transfer_params = build
+
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p-b'] = 'tid-b', []
+        if register_first:
+            allocation.reqs_to_send['p-a'] = 'tid-a', []
+        await worker.record_send_reqs(allocation)
+        responses = asyncio.Queue()
+
+        async def reply(parts):
+            responses.put_nowait(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+        async def pull(requests):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, requests, [], [], [])
+            await worker.send_kv_to_decode(b'peer', NS(send_multipart=reply), meta)
+
+        batch = asyncio.create_task(pull({'a': ('tid-a', [[2]]), 'b': ('tid-b', [[2]])}))
+        while not getattr(worker.reqs_need_send.get('tid-b'), 'hcu_pull_pending', False):
+            await asyncio.sleep(0)
+        publication = m.core.MooncakeConnectorMetadata()
+        publication.reqs_to_send['p-a'] = 'tid-a', [[1]]
+        await worker.record_send_reqs(publication)
+        failure = await responses.get()
+        assert failure.status == m.core.MooncakeXferResponseStatus.CONTINUE
+        assert failure.err_reqs == ['a'] and 'transfer engine' in failure.err_msg
+        await pull({'release': ('tid-a', [])})
+        assert (await responses.get()).ok_reqs == ['release']
+        assert await worker.fetch_finished_sending_reqs() == {'p-a'}
+        assert not await worker.fetch_finished_sending_reqs() and not batch.done()
+        publication.reqs_to_send = {'p-b': ('tid-b', [[1]])}
+        await worker.record_send_reqs(publication)
+        await batch
+        assert (await responses.get()).ok_reqs == ['b']
+        assert await worker.fetch_finished_sending_reqs() == {'p-b'}
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_late_legacy_releases_do_not_starve_ready_payload(cpu_sender, monkeypatch):
+    async def run():
+        worker = cpu_sender
+        slots = asyncio.Semaphore(20)
+
+        async def pull(tid, blocks):
+            async def ack(parts):
+                response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+                assert response.ok_reqs == [tid]
+
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {tid: (tid, blocks)}, [], [], [])
+            async with slots:
+                await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+
+        retired = [f'legacy-{i}' for i in range(20)]
+        allocation = m.core.MooncakeConnectorMetadata()
+        for tid in [*retired, 'ready']:
+            allocation.reqs_to_send[tid] = tid, []
+        await worker.record_send_reqs(allocation)
+        for tid in allocation.reqs_to_send:
+            allocation.reqs_to_send[tid] = tid, [[1]]
+        await worker.record_send_reqs(allocation)
+        await asyncio.gather(*(pull(tid, [[2]]) for tid in retired))
+        assert await worker.fetch_finished_sending_reqs() == set(retired)
+
+        await asyncio.gather(*(pull(tid, []) for tid in retired), pull('ready', [[2]]))
+        assert await worker.fetch_finished_sending_reqs() == {'ready'}
+        assert not worker.reqs_need_send
+
+    # Any release waiting in Core would outlive the entire test.
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize('pending_payload', [False, True])
+def test_legacy_release_survives_long_prefill_after_registration(monkeypatch, pending_payload):
+    async def run():
+        worker = bare_worker()
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
+        worker.opaque_packed_storages = set()
+        worker._encoder = msgspec.msgpack.Encoder()
+        worker._prepare_transfer_regions = lambda _: ([], m.PeerRegions([], 0), None)
+        worker.kv_cache_config = NS(transfer_groups=[])
+        responses = {}
+
+        async def reply(parts):
+            responses[parts[0]] = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+
+        tid = 'xfer-legacy'
+        async def pull(peer, blocks):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {peer: (tid, blocks)}, [], [], [])
+            await worker.send_kv_to_decode(peer.encode(), NS(send_multipart=reply), meta)
+
+        if pending_payload:
+            pending = asyncio.create_task(pull('first-data', [[2]]))
+            while tid not in worker.reqs_need_send:
+                await asyncio.sleep(0)
+        await pull('release', [])
+        assert responses[b'release'].ok_reqs == ['release']
+        if pending_payload:
+            await pending
+            assert responses[b'first-data'].err_reqs == ['first-data']
+        assert not worker.reqs_need_send
+        await pull('data', [[2]])
+        assert responses[b'data'].err_reqs == ['data']
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p'] = tid, []
+        await worker.record_send_reqs(allocation)
+        await asyncio.sleep(0.05)  # Publication follows the unregistered intent's TTL.
+        await pull('data', [[2]])
+        assert responses[b'data'].err_reqs == ['data']
+        assert not await worker.fetch_finished_sending_reqs()
+        allocation.reqs_to_send['p'] = tid, [[1]]
+        await worker.record_send_reqs(allocation)
+        assert await worker.fetch_finished_sending_reqs() == {'p'}
+        assert not await worker.fetch_finished_sending_reqs() and not worker.reqs_need_send
+
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.02)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_seeded_release_can_arrive_while_local_registration_is_still_queued():
+    async def run():
+        worker = bare_worker()
+        worker.is_kv_producer = True
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.reqs_need_send = {}
+        worker._encoder = msgspec.msgpack.Encoder()
+        worker.finished_sending_reqs = set()
+        tid = 'xfer-seeded-queued'
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p'] = tid, []
+        worker.start_load_kv(allocation)
+        assert tid not in worker.reqs_need_send
+
+        async def ack(parts):
+            response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+            assert response.ok_reqs == ['release']
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'release': (tid, [])}, [], [], [])
+        await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+        assert not worker.finished_sending_reqs
+        publication = m.core.MooncakeConnectorMetadata()
+        publication.reqs_to_send['p'] = tid, [[7]]
+        await worker.record_send_reqs(publication)
+        assert worker.finished_sending_reqs == {'p'} and not worker.reqs_need_send
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize('prefix', ['xfer-seeded-', 'xfer-legacy-'])
+@pytest.mark.parametrize('outcome', ['publish', 'cancel', 'expire'])
+def test_release_before_any_registration_is_bounded(monkeypatch, outcome, prefix):
+    async def run():
+        worker = bare_worker()
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker._encoder = msgspec.msgpack.Encoder()
+        replies = []
+
+        async def ack(parts):
+            replies.append(msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+
+        async def release(tid):
+            meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {'d': (tid, [])}, [], [], [])
+            await worker.send_kv_to_decode(b'peer', NS(send_multipart=ack), meta)
+            return replies[-1]
+
+        tid = prefix + 'before-allocation'
+        assert (await release(tid)).ok_reqs == ['d']
+        timer = worker._early_seeded_releases[tid]
+        assert (await release(tid)).ok_reqs == ['d']
+        assert worker._early_seeded_releases == {tid: timer}
+        assert (await release('xfer-seeded-other')).err_reqs == ['d']
+        assert not worker.reqs_need_send
+        metadata = m.core.MooncakeConnectorMetadata()
+        if outcome == 'publish':
+            metadata.reqs_to_send['p'] = tid, []
+            await worker.record_send_reqs(metadata)
+            assert timer.cancelled() and worker.reqs_need_send[tid].hcu_release_requested
+            metadata.reqs_to_send['p'] = tid, [[7]]
+            await worker.record_send_reqs(metadata)
+            assert worker.finished_sending_reqs == {'p'}
+        elif outcome == 'cancel':
+            metadata.reqs_not_processed = {tid}
+            await worker.record_send_reqs(metadata)
+            assert timer.cancelled() and not worker.finished_sending_reqs
+        else:
+            await asyncio.sleep(0.05)
+            assert not worker.finished_sending_reqs
+        assert not worker._early_seeded_releases and not worker.reqs_need_send
+
+    monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.02 if outcome == 'expire' else 5)
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_mixed_prefill_cancellation_batch_publishes_and_cleans_every_registered_request():
+    async def run():
+        worker = bare_worker()
+        worker.reqs_need_send = {}
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['cancel-after'] = 'xfer-seeded-cancel-after', []
+        allocation.reqs_to_send['publish'] = 'xfer-seeded-publish', []
+        await worker.record_send_reqs(allocation)
+        batch = m.core.MooncakeConnectorMetadata()
+        batch.reqs_not_processed = dict.fromkeys(('xfer-seeded-cancel-before', 'xfer-seeded-cancel-after'))
+        batch.reqs_to_send['publish'] = 'xfer-seeded-publish', [[7]]
+        await worker.record_send_reqs(batch)
+        assert set(worker.reqs_need_send) == {'xfer-seeded-publish'}
+        expected = worker.reqs_need_send['xfer-seeded-publish']
+        assert expected.ready.is_set() and expected.local_block_ids == [[7]]
+        assert len(batch.reqs_not_processed) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('fail_rank,release_protocol,release_before_publication,raise_on_transfer', [
+    (None, None, False, False), (2, None, False, False), (None, "seeded", False, False),
+    (0, "seeded", False, False), (None, "seeded", True, False), (0, "seeded", False, True),
+    (None, "legacy", False, False), (0, "legacy", False, True), (None, "legacy", True, False),
+])
+def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(
+        fail_rank, release_protocol, release_before_publication, raise_on_transfer):
     """Exercise Core's actual serialized pull/send/ACK path, no RDMA or GPU."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request, RequestStatus
+
+    with_releases = release_protocol is not None
 
     async def run():
         ctx = zmq.asyncio.Context()
@@ -1029,15 +1744,27 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                 remote_engine_id='p', remote_bootstrap_addr='http://unused')
             return req
 
-        scheduler.update_state_after_alloc(request('d', 'x'),
+        data_id = 'xfer-seeded-data' if release_protocol == 'seeded' else 'x'
+        scheduler.update_state_after_alloc(request('d', data_id),
             NS(get_unhashed_block_ids_all_groups=lambda: ([4], [5], [6])), 7)
-        senders = {'x': 'p-request'}
+        senders = {data_id: 'p-request'}
         if with_releases:
-            abort = request('d-abort', 'x-abort')
+            # A rejected, Router-owned seeded stream and its compensating
+            # notification refer to the same live producer blocks on all peers.
+            seeded = request('d-seeded', 'xfer-seeded-abort')
+            seeded.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, token_id=17, prompt_tokens=8)
+            seeded.sampling_params.extra_args = {m.ROUTER_RELEASE_BEFORE_ALLOC: 'xfer-seeded-abort'}
+            seeded.abort_immediately = True
+            seeded.status = RequestStatus.FINISHED_ABORTED
+            scheduler.on_new_request(seeded)
+            assert scheduler.request_finished(seeded, ()) == (False, None)
+            assert 'd-seeded' not in scheduler._reqs_need_recv
+            abort = request('d-abort', 'xfer-seeded-abort')
+            abort.kv_transfer_params[m.FIRST_TOKEN_KEY] = dict(version=1, release_only=True)
             abort.status = RequestStatus.FINISHED_ABORTED
             assert scheduler.request_finished(abort, ()) == (False, None)
-            scheduler.update_state_after_alloc(request('d-prefix', 'x-prefix'), None, 0)
-            senders.update({'x-abort': 'p-abort', 'x-prefix': 'p-prefix'})
+            scheduler.update_state_after_alloc(request('d-prefix', 'xfer-seeded-prefix'), None, 0)
+            senders.update({'xfer-seeded-abort': 'p-abort', 'xfer-seeded-prefix': 'p-prefix'})
         metadata = scheduler.build_connector_meta(None)
         pulls = metadata.reqs_to_recv['p']
         assert pulls['d'].local_block_ids == [[4], [5], [6]]
@@ -1045,17 +1772,45 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
         counts = [0] * 8
         producers, sockets, tasks, addresses, keepalive = [], [], [], [], []
         last_release = asyncio.Event()
+        writing, resume_write = asyncio.Event(), threading.Event()
+        waiting_for_publication = asyncio.Event()
+        owner_zero_replies = []
+        owner_metadata = {}
+        loop = asyncio.get_running_loop()
+
+        class PublicationEvent(asyncio.Event):
+            async def wait(self):
+                waiting_for_publication.set()
+                return await super().wait()
 
         async def serve(worker, sock, rank):
             identity, encoded = await sock.recv_multipart()
             if rank == 7:
                 await last_release.wait()
+            if fail_rank is None:
+                worker._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+                await worker._grant_message(identity, sock, encoded)  # OPEN
+                identity, encoded = await sock.recv_multipart()
+                command = msgspec.msgpack.decode(encoded, type=m.fence.Command)
+                owner_metadata[rank] = worker._xfer_meta_decoder.decode(command.data)
+                async def relay(parts):
+                    if rank == 0:
+                        owner_zero_replies.append(wire_result(parts[1]))
+                    await sock.send_multipart(parts)
+                await (await worker._grant_message(identity, NS(send_multipart=relay), encoded))
+                return
             meta = msgspec.msgpack.decode(encoded, type=m.core.MooncakeXferMetadata)
+            owner_metadata[rank] = meta
             assert meta.req_blocks == {req_id: (pull.transfer_id, pull.local_block_ids)
                                        for req_id, pull in pulls.items()}
-            await worker.send_kv_to_decode(identity, sock, meta)
+            async def send(parts):
+                if rank == 0:
+                    owner_zero_replies.append(
+                        msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse))
+                await sock.send_multipart(parts)
+            await worker.send_kv_to_decode(identity, NS(send_multipart=send), meta)
 
-        receive = decoder.receive_kv_from_single_worker
+        receive = (decoder if fail_rank is None else super(m.OwnerWorker, decoder)).receive_kv_from_single_worker
         receivers = {}
 
         async def track_receive(addr, metas):
@@ -1076,7 +1831,12 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                     caches[region.layer_name][block].fill_(rank + 21)
                 def transfer(remote, srcs, dsts, sizes, rank=rank):
                     counts[rank] += len(sizes)
+                    if with_releases and rank == 0 and not release_before_publication:
+                        loop.call_soon_threadsafe(writing.set)
+                        assert resume_write.wait(10)
                     if rank == fail_rank:
+                        if raise_on_transfer:
+                            raise RuntimeError('injected transfer engine exception')
                         return 1
                     for src, dst, size in zip(srcs, dsts, sizes):
                         ctypes.memmove(dst, src, size)
@@ -1091,6 +1851,8 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
                 ready = asyncio.Event(); ready.set()
                 worker.reqs_need_send = {tid: m.core.SendBlockMeta(pid, tid, [[1], [2], [3]], ready)
                                          for tid, pid in senders.items()}
+                if rank == 0 and release_before_publication:
+                    worker.reqs_need_send[data_id].ready = PublicationEvent()
                 sock = ctx.socket(zmq.ROUTER)
                 port = sock.bind_to_random_port('tcp://127.0.0.1')
                 addresses.append(f'tcp://127.0.0.1:{port}')
@@ -1101,6 +1863,28 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             await decoder._start_load_kv(metadata.reqs_to_recv)
             assert all(pull.pull_tasks_count == 8 for pull in pulls.values())
             await asyncio.sleep(0)  # Register the tasks created by OwnerWorker.receive_kv.
+            if with_releases:
+                blocked = waiting_for_publication if release_before_publication else writing
+                await asyncio.wait_for(blocked.wait(), timeout=5)
+                class Peer:
+                    async def send_multipart(self, parts):
+                        self.response = msgspec.msgpack.decode(parts[1], type=m.core.MooncakeXferResponse)
+                peer = Peer()
+                retry = copy.copy(owner_metadata[0])
+                retry.req_blocks = {'fallback': (data_id, [])}
+                await producers[0].send_kv_to_decode(b'peer', peer, retry)
+                assert peer.response.ok_reqs == ['fallback']
+                frees = await producers[0].fetch_finished_sending_reqs()
+                assert 'p-request' not in frees
+                senders_at_barrier = frees
+                if release_before_publication:
+                    publication = m.core.MooncakeConnectorMetadata()
+                    publication.reqs_to_send['p-request'] = data_id, [[1], [2], [3]]
+                    await producers[0].record_send_reqs(publication)
+                    assert data_id in producers[0].reqs_need_send
+                else:
+                    assert producers[0].reqs_need_send[data_id].sending == 1
+                    resume_write.set()
             await asyncio.wait_for(asyncio.gather(*(receivers[addr] for addr in addresses[:-1])), timeout=15)
             assert all(pull.pull_tasks_count == 1 for pull in pulls.values())
             assert not decoder.finished_recving_reqs
@@ -1108,20 +1892,46 @@ def test_real_zmq_eight_peer_pull_with_cpu_transfer_engine(fail_rank, with_relea
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=15)
             assert decoder.finished_recving_reqs == {'d'}
             assert all(pull.pull_tasks_count == 0 for pull in pulls.values())
-            assert pulls['d'].failed == (fail_rank is not None)
+            assert pulls['d'].failed == (fail_rank is not None or release_before_publication)
             assert not any(pull.failed for req_id, pull in pulls.items() if req_id != 'd')
+            if release_before_publication:
+                assert owner_zero_replies[-1].err_reqs == ['d']
             for rank, worker in enumerate(producers):
+                expected_frees = set(senders.values())
+                if rank == 0 and with_releases:
+                    expected_frees -= senders_at_barrier
+                    assert 'p-request' in expected_frees
+                if rank == 0 and release_before_publication:
+                    assert counts[rank] == 0
+                    assert worker.finished_sending_reqs == expected_frees
+                    assert not worker.reqs_need_send
+                    continue
                 assert counts[rank] == len(worker._regions)
                 if rank != fail_rank:
-                    assert worker.finished_sending_reqs == set(senders.values())
+                    assert worker.finished_sending_reqs == expected_frees
                     assert not worker.reqs_need_send
                     for region in worker._regions:
                         assert torch.all(dest[region.layer_name][[4,5,6][region.group_index]] == rank+21)
+                elif with_releases:
+                    # Even when the copy failed, the pending release is now safe.
+                    assert worker.finished_sending_reqs == expected_frees
+                    assert not worker.reqs_need_send
                 else:
                     assert not worker.finished_sending_reqs
                     assert worker.reqs_need_send['x'].sending == 0
+            if with_releases:
+                assert await producers[0].fetch_finished_sending_reqs() == set(senders.values()) - senders_at_barrier
+                assert not await producers[0].fetch_finished_sending_reqs()
+            if release_protocol == 'seeded':
+                retry.req_blocks = {'stale-data': (data_id, [[4], [5], [6]]),
+                                    'late-release': (data_id, [])}
+                await producers[0].send_kv_to_decode(b'peer', peer, retry)
+                assert peer.response.err_reqs == ['stale-data']
+                assert peer.response.ok_reqs == ['late-release']
+                assert not producers[0].reqs_need_send
             assert not torch.cuda.is_initialized()
         finally:
+            resume_write.set()
             last_release.set()
             for task in tasks:
                 if not task.done(): task.cancel()
@@ -1247,3 +2057,83 @@ def test_non_handoff_stops_and_aborts_keep_native_cleanup(status_name, truncated
     assert scheduler.request_finished(request, ([1],)) == (False, None)
     assert scheduler._reqs_not_processed == {'x'}
     assert not scheduler._reqs_need_send
+
+
+def first_token_scheduler(producer):
+    scheduler = bare_scheduler()
+    scheduler.engine_id = 'p-engine'
+    scheduler.is_kv_producer = producer
+    scheduler.is_kv_consumer = not producer
+    scheduler._has_mamba = False
+    scheduler._has_compressor_state = True
+    scheduler._bounded_replay = True
+    scheduler._reqs_need_send = {}
+    scheduler._reqs_need_recv = {}
+    scheduler._reqs_not_processed = set()
+    scheduler._is_hma_required = False
+    return scheduler
+
+
+@pytest.mark.parametrize('finished_by_stop', [False, True])
+def test_first_token_producer_uses_complete_prompt(monkeypatch, finished_by_stop):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+    scheduler = first_token_scheduler(producer=True)
+    scheduler._draft_context = True
+    scheduler.kv_cache_config = NS(transfer_group_ids=(0,), select_transfer_block_ids=lambda blocks: blocks)
+    windows = []
+    scheduler._select_draft_window = lambda raw, selected, request, boundary: windows.append(boundary)
+    req = NS(kv_transfer_params={'do_remote_decode': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1}},
+             request_id='r', num_prompt_tokens=65, num_computed_tokens=65,
+             output_token_ids=[19], status=m.core.RequestStatus.FINISHED_STOPPED
+             if finished_by_stop else m.core.RequestStatus.FINISHED_LENGTH_CAPPED)
+    scheduler.on_new_request(req)
+    assert req.num_prompt_tokens == 65
+    delayed, result = scheduler.request_finished(req, ([8, 9],))
+    assert delayed is not finished_by_stop
+    assert result['hcu_first_token'] == {'version': 1, 'token_id': 19,
+                                         'prompt_tokens': 65, 'terminal': finished_by_stop,
+                                         'producer_engine_id': 'p-engine'}
+    assert windows == ([] if finished_by_stop else [65])
+
+
+def test_first_token_consumer_uses_full_prompt_as_remote_context(monkeypatch):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', raising=False)
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'token_id': 19,
+                                                     'prompt_tokens': 65}},
+             request_id='r', num_prompt_tokens=65, abort_immediately=False, output_token_ids=[])
+    req.append_output_token_ids = req.output_token_ids.append
+    scheduler.on_new_request(req)
+    scheduler.on_new_request(req)
+    assert req.output_token_ids == [19]
+    assert scheduler.get_num_new_matched_tokens(req, 64) == (1, True)
+    assert scheduler.get_num_new_matched_tokens(req, 65) == (0, False)
+
+
+@pytest.mark.parametrize('first_token', ['0', '1'])
+def test_first_token_release_only_aborts_before_allocating(monkeypatch, first_token):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_FIRST_TOKEN', first_token)
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'release_only': True}},
+             request_id='r-release', abort_immediately=False,
+             status=m.core.RequestStatus.FINISHED_ABORTED)
+    scheduler.on_new_request(req)
+    assert req.abort_immediately
+    assert scheduler.request_finished(req, ()) == (False, None)
+    assert scheduler._reqs_need_recv['r-release'] == (req, [])
+
+
+@pytest.mark.parametrize('owner', [None, 'another-transfer', 'r'])
+def test_preallocation_abort_only_defers_to_matching_router(owner):
+    scheduler = first_token_scheduler(producer=False)
+    req = NS(request_id='r-abort', abort_immediately=True,
+             kv_transfer_params={'do_remote_prefill': True, 'transfer_id': 'r',
+                                 'hcu_first_token': {'version': 1, 'token_id': 17, 'prompt_tokens': 2}},
+             sampling_params=NS(extra_args={m.ROUTER_RELEASE_BEFORE_ALLOC: owner} if owner else {}),
+             status=m.core.RequestStatus.FINISHED_ABORTED)
+    scheduler.on_new_request(req)
+    assert scheduler.request_finished(req, ()) == (False, None)
+    assert scheduler._reqs_need_recv == ({} if owner == 'r' else {'r-abort': (req, [])})
