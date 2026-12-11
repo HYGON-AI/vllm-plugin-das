@@ -12,12 +12,7 @@ from pathlib import Path
 
 import torch
 
-try:
-    from vllm.logger import init_logger
-
-    logger = init_logger(__name__)
-except Exception:
-    logger = logging.getLogger(__name__)
+logger = logging.getLogger("vllm.hcu_das_fast_metadata")
 
 
 def _default_lib_path() -> Path:
