@@ -1,8 +1,14 @@
-# Instance-owned V41 Channel-FP8 router projection
+# Instance-owned V41 router projection and Top-6
 
-The existing owned FP4 decoder construction seam binds one exact GateLinear
-instance after native construction. Native classes, checkpoint parameter names,
-weight storage and TopK are unchanged. Unknown instance forwards, quantized
+The owned FP4 decoder and the non-FP4 `HcuV41HostDecoderLayer` construction
+seams bind the exact GateLinear and MoERunner router after native construction.
+These seams live in `adapter_extension/src/hcu_vllm_das`, which is included in
+the v0.33 wheel. The retired repository-root `vllm_hcu` tree is not a production
+registration path. The PCP-only FP4+EPLB decoder does not carry a contradictory
+`not validate_config` binding condition.
+
+Native classes, checkpoint parameter names and weight storage are unchanged.
+Unknown instance forwards, quantized
 weights, other router tiers, DeepSeekV4 BF16-output policy, non-FP32 outputs,
 TP/PCP/DCP !=1 and the existing custom-ops disable switch retain native behavior.
 The optional Adapter owns tensor/device/shape qualification and the Triton
@@ -20,3 +26,29 @@ Validation artifacts live under `run/dsv4.1/033/fp8_optimization_20261123`:
 maintained kernel/contract/L0 checks, real checkpoint consumer and qualified
 126-scenario gate. Whole model HumanEval164 / trace / serving results must be
 read separately; isolated kernel timing does not establish end-to-end speedup.
+
+The optional fused Top-6 binds only an unmodified `FusedTopKBiasRouter`
+instance with 384 experts, top_k=6, sqrtsoftplus scoring, no hash table
+and no fused shared-expert slots. Other routers retain Core behavior, including
+native EPLB processing around `_compute_routing`. All scoring, correction and
+vision bias, token IDs, index dtype, normalization and scaling are forwarded.
+Core's padding accessor trims an oversized mask; a short/malformed mask is
+passed to qualification unchanged, then falls back to native validation rather
+than silently dropping padding. Missing providers preserve the native method.
+Only FP32 logits are admitted by the companion provider; sigmoid, BF16 and
+FP16 retain native selection until separately qualified.
+
+`VLLM_HCU_USE_CUSTOM_OPS=0` disables both bindings. `HCU_VLLM_TOPK_384_K6=0`
+disables only fused selection. Switches also refuse the eager fast path after
+binding; restart serving when changing a captured/compiled policy.
+
+Review regressions exercise the owned non-FP4 constructor, actual Core router
+selection with provider leaves doubled on CPU, short/long padding, hash routing,
+unsupported shapes, missing providers and rollback. Installed-wheel validation
+must import the packaged sources outside the repository. CPU dispatch evidence
+does not establish gfx938 numerics, Graph behavior or whole-model accuracy.
+
+The existing `run_v41_dp_engram_host_cpu.sh` acceptance replay also runs with
+the master switch unset. Its parallel-config double declares tensor parallelism
+and follows the mocked TP group, so the real owned constructor reaches the
+router hook without weakening production admission or disabling custom ops.
