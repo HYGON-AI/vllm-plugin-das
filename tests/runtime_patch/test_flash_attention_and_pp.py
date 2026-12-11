@@ -3139,3 +3139,309 @@ def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     )
     assert result is output
     torch.testing.assert_close(result, expected)
+
+
+def test_split_pd_env_switch_enables_split_without_disable_qsa(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV", raising=False)
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    assert flash_attn._SPLIT_PD is True
+    assert flash_attn._PREFILL_DIRECT_KV is False
+
+    # Existing VLLM_HCU_DISABLE_QSA=1 users must NOT silently get direct-KV.
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", raising=False)
+    monkeypatch.setenv("VLLM_HCU_DISABLE_QSA", "1")
+    flash_attn_qsa = _load_hcu_flash_attention_module(monkeypatch)
+    assert flash_attn_qsa._SPLIT_PD is True
+    assert flash_attn_qsa._PREFILL_DIRECT_KV is False
+
+    # Explicit opt-in enables direct-KV.
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV", "1")
+    flash_attn_opt = _load_hcu_flash_attention_module(monkeypatch)
+    assert flash_attn_opt._PREFILL_DIRECT_KV is True
+
+
+@pytest.mark.parametrize(
+    ("direct_kv_flag", "query_start_loc", "seq_lens_ub", "expected_direct"),
+    [
+        # Mixed: 2 decodes (len 1) + 1 fresh prefill (q=5, seq=5) -> True
+        (True, [0, 1, 2, 7], [10, 20, 5], True),
+        # Mixed: 1 decode + 1 prefix-cached prefill (q=5, seq=12) -> False
+        (True, [0, 1, 6], [10, 12], False),
+        # Mixed: 2 prefills, one fresh (q=4, seq=4), one cached (q=3, seq=9) -> False
+        (True, [0, 1, 5, 8], [10, 4, 9], False),
+        # Pure prefill: all fresh -> True
+        (True, [0, 4, 9], [4, 5], True),
+        # Feature flag off -> always False even when fresh
+        (False, [0, 1, 6], [10, 5], False),
+    ],
+)
+def test_build_populates_prefill_can_use_direct_kv(
+    monkeypatch: pytest.MonkeyPatch,
+    direct_kv_flag: bool,
+    query_start_loc: list[int],
+    seq_lens_ub: list[int],
+    expected_direct: bool,
+) -> None:
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    builder = _bare_flash_attention_builder(flash_attn)
+    builder.reorder_batch_threshold = 1
+    monkeypatch.setattr(flash_attn, "_SPLIT_PD", True)
+    monkeypatch.setattr(flash_attn, "_PREFILL_DIRECT_KV", direct_kv_flag)
+    monkeypatch.setattr(flash_attn, "get_scheduler_metadata", lambda **kwargs: None)
+
+    common = _padded_draft_metadata(
+        num_actual_tokens=query_start_loc[-1], query_start_loc=query_start_loc
+    )
+    common.seq_lens_cpu_upper_bound = torch.tensor(seq_lens_ub, dtype=torch.int32)
+    metadata = builder.build(0, common)
+    assert metadata.prefill_can_use_direct_kv is expected_direct
+
+
+def test_split_pd_direct_kv_matches_paged_numerically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify mixed-batch _forward_split_pd with direct-KV produces the exact
+    same numerical output as the paged KV cache path."""
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(flash_attn, "_PREFILL_DIRECT_KV", True)
+    impl = _split_pd_impl(monkeypatch, flash_attn)
+    impl.kv_cache_dtype = "auto"
+    headdim = 16
+    nheads_q, nheads_kv, block_size = 4, 2, 4
+    impl.scale = headdim ** -0.5
+
+    def sdpa_oracle(**kwargs):
+        q = kwargs["q"].float()
+        cu_q = kwargs["cu_seqlens_q"]
+        scale = kwargs["softmax_scale"]
+        out = kwargs.get("out")
+        if out is None:
+            out = torch.empty_like(kwargs["q"])
+        bt = kwargs.get("block_table")
+        if bt is None:
+            k_all, v_all = kwargs["k"].float(), kwargs["v"].float()
+            cu_k = kwargs["cu_seqlens_k"]
+            for i in range(cu_q.shape[0] - 1):
+                qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+                ks, ke = int(cu_k[i]), int(cu_k[i + 1])
+                k = k_all[ks:ke].repeat_interleave(nheads_q // nheads_kv, dim=1)
+                v = v_all[ks:ke].repeat_interleave(nheads_q // nheads_kv, dim=1)
+                logits = torch.einsum("qhd,khd->hqk", q[qs:qe], k) * scale
+                ql, kl = qe - qs, ke - ks
+                mask = torch.arange(kl)[None, :] > (kl - ql + torch.arange(ql))[:, None]
+                logits.masked_fill_(mask[None], float("-inf"))
+                res = torch.einsum("hqk,khd->qhd", logits.softmax(-1), v)
+                out[qs:qe].copy_(res.to(out.dtype))
+            return out
+        k_cache, v_cache = kwargs["k"].float(), kwargs["v"].float()
+        seqused_k = kwargs["seqused_k"]
+        for i in range(cu_q.shape[0] - 1):
+            qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+            kl = int(seqused_k[i])
+            nblk = (kl + block_size - 1) // block_size
+            ids = bt[i, :nblk].long()
+            k = k_cache[ids].reshape(-1, nheads_kv, headdim)[:kl].repeat_interleave(
+                nheads_q // nheads_kv, dim=1
+            )
+            v = v_cache[ids].reshape(-1, nheads_kv, headdim)[:kl].repeat_interleave(
+                nheads_q // nheads_kv, dim=1
+            )
+            logits = torch.einsum("qhd,khd->hqk", q[qs:qe], k) * scale
+            ql = qe - qs
+            mask = torch.arange(kl)[None, :] > (kl - ql + torch.arange(ql))[:, None]
+            logits.masked_fill_(mask[None], float("-inf"))
+            res = torch.einsum("hqk,khd->qhd", logits.softmax(-1), v)
+            out[qs:qe].copy_(res.to(out.dtype))
+        return out
+
+    monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func", lambda: sdpa_oracle)
+
+    torch.manual_seed(42)
+    # 2 decode reqs (q_len=1, kv_len=6 and 5) + 1 fresh prefill req (q_len=5, kv_len=5)
+    kv_cache = torch.randn(16, 2, block_size, nheads_kv, headdim, dtype=torch.float32)
+    k_cache, v_cache = kv_cache.unbind(1)
+    query = torch.randn(7, nheads_q, headdim, dtype=torch.float32)
+    key = torch.randn(7, nheads_kv, headdim, dtype=torch.float32)
+    value = torch.randn(7, nheads_kv, headdim, dtype=torch.float32)
+    cu = torch.tensor([0, 1, 2, 7], dtype=torch.int32)
+    seqused = torch.tensor([6, 5, 5], dtype=torch.int32)
+    table = torch.tensor([[3, 1], [7, 2], [9, 4]], dtype=torch.int32)
+    # Scatter the fresh prefill tokens (indices 2..6) into blocks 9 and 4
+    k_cache[9] = key[2:6]
+    v_cache[9] = value[2:6]
+    k_cache[4, 0] = key[6]
+    v_cache[4, 0] = value[6]
+
+    k_descale = torch.ones((3, nheads_kv), dtype=torch.float32)
+    v_descale = torch.ones((3, nheads_kv), dtype=torch.float32)
+    meta_direct = SimpleNamespace(
+        num_reqs=3, num_actual_tokens=7, num_decode_tokens=2, num_decodes=2,
+        decode_query_len=1, prefill_max_query_len=5, max_query_len=5,
+        max_seq_len=6, sliding_window=None, causal=True,
+        prefill_can_use_direct_kv=True,
+    )
+    meta_paged = SimpleNamespace(**{**meta_direct.__dict__, "prefill_can_use_direct_kv": False})
+
+    out_direct = torch.zeros_like(query)
+    out_paged = torch.zeros_like(query)
+    impl._forward_split_pd(
+        query, k_cache, v_cache, out_direct, meta_direct, cu, seqused, table,
+        None, k_descale, v_descale, key=key, value=value,
+    )
+    impl._forward_split_pd(
+        query, k_cache, v_cache, out_paged, meta_paged, cu, seqused, table,
+        None, k_descale, v_descale, key=key, value=value,
+    )
+    torch.testing.assert_close(out_direct, out_paged, atol=1e-5, rtol=1e-5)
+
+
+def test_split_pd_mixed_batch_uses_direct_kv_when_no_prefix_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(flash_attn, "_PREFILL_DIRECT_KV", True)
+    impl = _split_pd_impl(monkeypatch, flash_attn)
+    impl.kv_cache_dtype = "auto"
+    calls: list[dict[str, object]] = []
+
+    def fake_fa(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("block_table") is None:
+            return kwargs["q"] + 10.0
+        return kwargs.get("out")
+
+    monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func", lambda: fake_fa)
+    metadata, query, output, cu, seqused, table, k_descale, v_descale = _split_pd_inputs(7, 4)
+    metadata.prefill_can_use_direct_kv = True
+    key = torch.randn_like(query)
+    value = torch.randn_like(query)
+
+    impl._forward_split_pd(
+        query, object(), object(), output, metadata, cu, seqused, table,
+        None, k_descale, v_descale, key=key, value=value,
+    )
+
+    decode, prefill = calls
+    assert decode["block_table"] is not None
+    assert decode["max_seqlen_q"] == 2
+    assert prefill["block_table"] is None
+    torch.testing.assert_close(prefill["k"], key[4:7])
+    torch.testing.assert_close(prefill["v"], value[4:7])
+    torch.testing.assert_close(prefill["cu_seqlens_q"], torch.tensor([0, 3], dtype=torch.int32))
+    torch.testing.assert_close(prefill["cu_seqlens_k"], torch.tensor([0, 3], dtype=torch.int32))
+    assert prefill["max_seqlen_q"] == 3
+    assert prefill["max_seqlen_k"] == 3
+    torch.testing.assert_close(output[4:7], query[4:7] + 10.0)
+
+
+@pytest.mark.parametrize("can_direct", [True, False])
+def test_split_pd_pure_prefill_direct_kv_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    can_direct: bool,
+):
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(flash_attn, "_PREFILL_DIRECT_KV", True)
+    impl = _split_pd_impl(monkeypatch, flash_attn)
+    impl.kv_cache_dtype = "auto"
+    calls: list[dict[str, object]] = []
+
+    def fake_fa(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("block_table") is None:
+            return kwargs["q"] + 5.0
+        return kwargs.get("out")
+
+    monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func", lambda: fake_fa)
+    metadata, query, output, cu, seqused, table, k_descale, v_descale = _split_pd_inputs(7, 0)
+    metadata.prefill_can_use_direct_kv = can_direct
+    key = torch.randn_like(query)
+    value = torch.randn_like(query)
+
+    impl._forward_split_pd(
+        query, object(), object(), output, metadata, cu, seqused, table,
+        None, k_descale, v_descale, key=key, value=value,
+    )
+
+    (call,) = calls
+    if can_direct:
+        assert call["block_table"] is None
+        torch.testing.assert_close(call["k"], key[:7])
+        torch.testing.assert_close(call["v"], value[:7])
+        torch.testing.assert_close(output[:7], query[:7] + 5.0)
+    else:
+        assert call["block_table"] is not None
+
+
+@pytest.mark.parametrize("case", [
+    "cached", "quantized", "missing_key", "missing_value", "dtype",
+    "capture", "cross_attention",
+])
+def test_prefill_direct_kv_guard_falls_back_to_paged(monkeypatch, case):
+    module = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(module, "_PREFILL_DIRECT_KV", True)
+    monkeypatch.setattr(module.torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
+    impl = _split_pd_impl(monkeypatch, module)
+    metadata, query, output, cu, lengths, table, ks, vs = _split_pd_inputs(7, 4)
+    metadata.num_reqs = 3
+    metadata.prefill_can_use_direct_kv = case != "cached"
+    key, value = torch.randn_like(query), torch.randn_like(query)
+    if case == "quantized":
+        impl.kv_cache_dtype = "fp8"
+    elif case == "missing_key":
+        key = None
+    elif case == "missing_value":
+        value = None
+    elif case == "dtype":
+        key = key.double()
+    elif case == "cross_attention":
+        impl.attn_type = module.AttentionType.ENCODER_DECODER
+    calls = []
+    monkeypatch.setattr(module, "_select_flash_attn_varlen_func", lambda: lambda **kw: calls.append(kw))
+    impl._forward_split_pd(query, object(), object(), output, metadata, cu,
+                           lengths, table, None, ks, vs, key=key, value=value)
+    assert len(calls) == 2
+    assert all(call["block_table"] is not None for call in calls)
+
+
+@pytest.mark.parametrize("num_decode_tokens", [0, 4])
+@pytest.mark.parametrize("result_kind", ["new", "tuple", "out", "none"])
+def test_prefill_direct_kv_consumes_output_and_preserves_padding(
+    monkeypatch, num_decode_tokens, result_kind,
+):
+    module = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(module, "_PREFILL_DIRECT_KV", True)
+    monkeypatch.setattr(module.torch.cuda, "is_current_stream_capturing", lambda: False)
+    impl = _split_pd_impl(monkeypatch, module)
+    impl.sliding_window = None
+    metadata, query, output, cu, lengths, table, ks, vs = _split_pd_inputs(7, num_decode_tokens)
+    metadata.num_reqs = 3
+    metadata.prefill_can_use_direct_kv = True
+    output.fill_(-99)
+    key = torch.randn(8, 8)[:, ::2]
+    value = torch.randn(8, 8)[:, ::2]
+
+    def vendor(**kwargs):
+        assert kwargs["window_size"] == (-1, -1)
+        if kwargs.get("block_table") is not None:
+            kwargs["out"].fill_(3)
+            return kwargs["out"]
+        assert kwargs["k"].is_contiguous() and kwargs["v"].is_contiguous()
+        assert kwargs["cu_seqlens_q"] is kwargs["cu_seqlens_k"]
+        expected = kwargs["q"] + 5
+        if result_kind in ("out", "none"):
+            kwargs["out"].copy_(expected)
+            return kwargs["out"] if result_kind == "out" else None
+        return (expected, None) if result_kind == "tuple" else expected
+
+    monkeypatch.setattr(module, "_select_flash_attn_varlen_func", lambda: vendor)
+    result = impl._forward_split_pd(query, object(), object(), output, metadata,
+                                    cu, lengths, table, None, ks, vs, key=key, value=value)
+    assert result is output
+    torch.testing.assert_close(output[num_decode_tokens:7], query[num_decode_tokens:7] + 5)
+    if num_decode_tokens:
+        assert torch.all(output[:num_decode_tokens] == 3)
+    assert torch.all(output[7:] == -99)

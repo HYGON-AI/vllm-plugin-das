@@ -1105,3 +1105,84 @@ def test_bf16_indexer_decode_ignores_interleaved_pages(next_n: int) -> None:
                 expected[batch, j, :length],
                 atol=2e-4, rtol=1e-5,
             )
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hcu_split_pd_direct_prefill_matches_fp32_and_graph(
+    monkeypatch, mixed, cached, causal, dtype,
+):
+    from vllm_hcu.v1.attention.backends import flash_attn as module
+
+    device = _hcu_device()
+    monkeypatch.setattr(module, "_PREFILL_DIRECT_KV", True)
+    monkeypatch.setattr(module, "_get_flash_attn_mode", lambda: "varlen")
+    torch.manual_seed(1234)
+    nd, nq, pdq, hq, hkv, dim = (2 if mixed else 0), 2, 5, 4, 2, 256
+    decode_tokens = nd * nq
+    total = decode_tokens + pdq
+    query = torch.randn((total, hq, dim), device=device, dtype=dtype) * 0.1
+    key = torch.randn((total, hkv, dim), device=device, dtype=dtype) * 0.1
+    value = torch.randn_like(key) * 0.1
+    physical = torch.randn((nd + 1, 2, 64, hkv, dim), device=device, dtype=dtype) * 0.1
+    kc, vc = physical.unbind(1)
+    plen = pdq + (7 if cached else 0)
+    kc[nd, plen - pdq:plen].copy_(key[decode_tokens:])
+    vc[nd, plen - pdq:plen].copy_(value[decode_tokens:])
+    qlens = [nq] * nd + [pdq]
+    lengths = [9] * nd + [plen]
+    cu_cpu = [0]
+    for n in qlens:
+        cu_cpu.append(cu_cpu[-1] + n)
+    cu = torch.tensor(cu_cpu, device=device, dtype=torch.int32)
+    seq = torch.tensor(lengths, device=device, dtype=torch.int32)
+    table = torch.arange(nd + 1, device=device, dtype=torch.int32).view(-1, 1)
+    output = torch.full((total + 2, hq, dim), -99, device=device, dtype=dtype)
+    meta = SimpleNamespace(
+        num_reqs=nd + 1, num_actual_tokens=total, num_decode_tokens=decode_tokens,
+        num_decodes=nd, decode_query_len=nq, prefill_max_query_len=pdq,
+        max_query_len=pdq, max_seq_len=max(lengths), sliding_window=None,
+        causal=causal, prefill_can_use_direct_kv=not cached,
+    )
+    owner = SimpleNamespace(
+        scale=dim ** -0.5, sliding_window=None, alibi_slopes=None,
+        logits_soft_cap=0.0, vllm_flash_attn_version=2, sinks=None,
+        kv_cache_dtype="auto", attn_type=module.AttentionType.DECODER,
+    )
+    scale = torch.ones((nd + 1, hkv), device=device, dtype=torch.float32)
+
+    def reference():
+        result = []
+        for i, (ql, kl) in enumerate(zip(qlens, lengths)):
+            k = kc[i, :kl].float().repeat_interleave(hq // hkv, 1)
+            v = vc[i, :kl].float().repeat_interleave(hq // hkv, 1)
+            q = query[cu_cpu[i]:cu_cpu[i + 1]].float()
+            logits = torch.einsum("qhd,khd->hqk", q, k) * owner.scale
+            if causal:
+                pos = torch.arange(kl, device=device)[None, :]
+                end = kl - ql + torch.arange(ql, device=device)[:, None]
+                logits.masked_fill_((pos > end)[None], float("-inf"))
+            result.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
+        return torch.cat(result)
+
+    def run():
+        return module.FlashAttentionImpl._forward_split_pd(
+            owner, query, kc, vc, output, meta, cu, seq, table,
+            None, scale, scale, key=key, value=value,
+        )
+
+    assert run() is output
+    torch.testing.assert_close(output[:total].float(), reference(), atol=0.002, rtol=0.03)
+    for _ in range(3):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    vc.add_(0.125)
+    value.add_(0.125)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(output[:total].float(), reference(), atol=0.002, rtol=0.03)
+    assert torch.all(output[total:] == -99)
