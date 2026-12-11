@@ -6,6 +6,7 @@ the latent projections remain in Core; no DeepEP prepare/finalize is inserted.
 """
 
 import torch
+from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 
 from ...moe.dsv41_w4a8_megamoe import HcuDSV41W4A8MegaMoEMethod, W4A8MegaExperts
@@ -61,6 +62,12 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
 
     def _process_weights(self, layer):
         validate_moe(self._config, self.moe)
+        ep = get_ep_group()
+        if not getattr(ep, '_hcu_flash_megamoe_weights_loaded', False):
+            # Shared host registration can finish far apart across ranks.
+            # Wait on Core's CPU group before the first native GPU collective.
+            ep.barrier()
+            ep._hcu_flash_megamoe_weights_loaded = True
         super()._process_weights(layer)
         self._graph_output = torch.empty(
             (self._graph_output_capacity, self.moe.hidden_dim),
