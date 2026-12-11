@@ -134,7 +134,7 @@ def _save_sharded_state(worker, path, pattern=None, max_size=None):
     part, part_index, total_size = {}, 0, 0
     for name, tensor in state.items():
         size = tensor.nelement() * tensor.element_size()
-        if part and max_size is not None and total_size + size > max_size:
+        if max_size is not None and total_size + size > max_size:
             filename = ShardedStateLoader._render_default_pattern(pattern, part=part_index)
             save_file(part, os.path.join(path, filename))
             part, total_size = {}, 0

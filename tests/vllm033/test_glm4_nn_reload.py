@@ -42,6 +42,58 @@ def install_worker(model):
     return worker
 
 
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("qwen_hook_first", [False, True])
+@pytest.mark.parametrize("max_size", [32, 48, 64, None])
+@pytest.mark.parametrize("saver", ["worker", "core"])
+def test_same_directory_export_keeps_core_shard_boundaries_and_cold_reload(
+    exporter, tmp_path, monkeypatch, tied, qwen_hook_first, max_size, saver,
+):
+    from safetensors.torch import load_file
+
+    owner, core, original = exporter
+    if qwen_hook_first:
+        owner.install()
+    model = make_model(monkeypatch, tied)
+    del model.buffer
+    del model.projection.bias
+    worker = object.__new__(Worker)
+    worker.model_runner = SimpleNamespace(model=model)
+    worker.save_sharded_state(str(tmp_path), max_size=max_size)
+    initial_shards = {
+        filename.name: set(load_file(filename))
+        for filename in tmp_path.glob("*.safetensors")
+    }
+    if max_size == 32:
+        assert initial_shards["model-rank-0-part-0.safetensors"] == set()
+    glm4_nn.pack_linear(model.projection)
+    glm4_nn._install_sharded_state_export(worker)
+    with torch.no_grad():
+        model.projection.weight.add_(1)
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    if saver == "worker":
+        worker.save_sharded_state(str(tmp_path), max_size=max_size)
+    else:
+        ShardedStateLoader.save_model(model, str(tmp_path), max_size=max_size)
+    final_shards = {
+        filename.name: set(load_file(filename))
+        for filename in tmp_path.glob("*.safetensors")
+    }
+    restored = make_model(monkeypatch, tied)
+    del restored.buffer
+    del restored.projection.bias
+    with torch.no_grad():
+        for tensor in restored.state_dict().values():
+            tensor.zero_()
+    loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    assert final_shards == initial_shards
+    for name, tensor in restored.state_dict().items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+    if tied:
+        assert restored.alias.weight is restored.projection.weight
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("same_model", [False, True])
 @pytest.mark.parametrize("tied", [False, True])

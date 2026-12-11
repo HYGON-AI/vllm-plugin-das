@@ -95,6 +95,24 @@ AI assistance was used; human review is required before submission.
 
 ## 2026-12-11 cache and live-reload follow-up
 
+### Same-directory export after enabling NN
+
+Keep the Worker NN exporter's shard boundaries identical to the official Core
+saver, including writing an empty first shard when the first tensor exceeds
+`max_size`. Skipping that shard shifts subsequent filenames: overwriting a
+Core checkpoint in the same directory can leave a stale final shard and make
+the standard loader encounter a duplicate key. Do not delete arbitrary shard
+files as a workaround, since other ranks can own files in the directory.
+
+`test_same_directory_export_keeps_core_shard_boundaries_and_cold_reload`
+exports through the actual Worker API before packing and overwrites the same
+directory after packing. A 48-byte BF16 weight with `max_size=32` reproduces
+the boundary. Cover aliases, both Qwen-hook installation orders, Worker/shared
+Core saver entry points and `max_size` below/equal/above the weight size or
+unlimited. Check filenames, per-file keys, cold-reloaded exact values and
+shared Parameter identity. This does not add cleanup guarantees for changed
+models or changed shard limits, nor replace device/service/accuracy validation.
+
 The production fixes are `9c3f66c` (AOT policy isolation) and `526d522`
 (same-model sharded reload), after merging upstream `a4799be`.
 `test_glm4_nn_cache.py` covers the actual Core AOT factors in fresh processes
