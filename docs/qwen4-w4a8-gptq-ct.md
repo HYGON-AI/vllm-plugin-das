@@ -63,7 +63,8 @@ defers to the existing plugin CT shard selector, preserving BF16 storage.
   files, the private native library and the HumanEval runner retain their
   recorded SHA256. The original plugin directory is untouched.
 
-No serving TPS benchmark was run for this loading/accuracy change.
+The initial 2026-12-09 loading acceptance did not include serving TPS.
+The combined-branch benchmark is recorded below.
 The previous SlimQuant accuracy was 154/164; weight format, quantized
 weights and PLE storage differ, so score changes are not attributed to
 the packing adapter alone.
@@ -86,4 +87,93 @@ The verified launcher uses GPU memory utilization 0.60 because the checkpoint
 has about 40.96 GB of BF16 PLE tables. No new environment knobs are introduced.
 The service alias is `Qwen4-35B-A3B-GPTQ-W4A8`. Stop only the PID group recorded
 in this experiment's `active-service.json`; other GPU services are outside
-this task. Changes are committed locally without a push.
+this task. The combined FP8/W4A8 branch below is the baseline for subsequent optimization.
+
+## Combined FP8/W4A8 branch acceptance (2026-12-11)
+
+Branch: `proj_033_qwen4_35B_A3B_FP8_W4A8`.
+Tested code commit: `a25caa3d95c97456e41ec8bf174465295aee985c`; tree `6a734a569b2b69b2e1509b396644118000928e23`.
+The integration preserves the FP8 changes through `a0c52c04` and ports the
+W4A8 decode, HC geometry and GPTQ loading commits from the isolated W4A8
+branch. The local checkout, GitHub branch and container deployment were
+verified against the same commit and tree before testing. Future W4A8
+optimization uses this branch and the isolated deployment directory
+`/pod/workspace/qwen4/codes/vllm-plugin-das-w4a8`.
+
+The container's installed vLLM 0.33 is unchanged. Required F821 lint and
+AST checks pass for all 16 transferred Python files. The merged deployment
+passes the 12-matrix bitexact packing/dequantization checks and the native
+18-tensor loader, coverage and reload-rejection checks. Two generation
+smokes and a thinking smoke pass. Runtime audits confirm 40 target and one
+draft packed INT4 expert methods, BF16 PLE on the GPU, the full 248320 draft
+vocabulary, native learned MTP2, FP8 E4M3 main KV and FP8 indexer KV.
+
+### HumanEval
+
+Original extraction and functional evaluator: **159/164 (96.95% pass@1)**.
+Thinking is enabled in all 164 responses; finish reasons:
+`{"stop": 164}`. There are no truncated responses.
+Each completion budget is `16384 - server-tokenized prompt length`.
+Temperature 0, seed 42, one sample per task, client concurrency 8,
+functional timeout 3 seconds. The exact previous thinking runner is reused
+(SHA256 `98fb203a1a4b530204d9ed10b9259e9369995f417a3b63461d5c5faa2b81acc1`).
+
+Failed tasks: HumanEval/57, HumanEval/62, HumanEval/108, HumanEval/116, HumanEval/145.
+The prior original-procedure score was 156/164. This run also changes the
+physical GPU and serving batch capacity, so the difference is not a
+controlled estimate of the integration's accuracy effect.
+
+A supplemental uniform opening-fence normalization on the same stored
+responses gives 159/164 (96.95%). This diagnostic
+makes no model calls, source-code corrections or resampling; the primary
+score above retains the original extraction.
+
+### Fixed 8K input / 1K output concurrency sweep
+
+Single physical GPU0, TP1, context 16384, `max_num_seqs=128`,
+`max_num_batched_tokens=2048`, GPU memory utilization 0.90, MTP2,
+prefix caching disabled. All concurrency levels use the same service.
+The allocator reports 2,257,091 KV tokens, sufficient for this workload.
+GPU3 used by the earlier run was occupied by another workload.
+
+Official `vllm bench serve`, random fixed 8192-token inputs and 1024-token
+outputs, range ratio 0, no common prefix, streaming `/v1/completions`,
+temperature 0, seed 42 and `ignore_eos=true`. This completions benchmark
+does not apply a chat template. Each level measures `max(8, 4 * concurrency)`
+requests; one initial endpoint check and up to four warmup requests are
+excluded.
+
+| Client concurrency | Requests | Output tokens/s | Mean TTFT ms | Mean TPOT ms | Max running observed | Preemptions |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 148.98 | 1250.23 | 5.497 | 1 | 0 |
+| 2 | 8 | 212.82 | 1760.49 | 7.625 | 2 | 0 |
+| 4 | 16 | 320.05 | 1991.36 | 9.955 | 4 | 0 |
+| 8 | 32 | 431.65 | 2755.70 | 15.205 | 8 | 0 |
+| 16 | 64 | 508.32 | 4208.29 | 26.616 | 16 | 0 |
+| 32 | 128 | 570.12 | 7704.56 | 47.164 | 32 | 0 |
+| 64 | 256 | 632.42 | 14244.68 | 85.704 | 64 | 0 |
+| 128 | 512 | 642.96 | 73553.20 | 121.534 | 91 | 0 |
+
+All 1024 scored requests complete with zero errors. Every request's actual
+input/output lengths are checked against 8192/1024. Output throughput is
+measured total output tokens divided by benchmark wall time, including
+prefill and draining. Per-request decode rate is `1000 / mean_TPOT_ms`;
+it has a different denominator. Scheduler running/waiting counts, cache
+usage and preemption counters are sampled throughout each level.
+At client concurrency 128, the observed running peak is
+91, the waiting peak is
+125, and preemptions are
+0. Client concurrency is the HTTP in-flight
+limit; the running count is measured independently.
+The previous sweep used GPU3, only 60% memory and `max_num_seqs=64`, so
+these measurements should not be presented as a controlled speedup ratio.
+
+Post-run checks verify all 417 plugin Python files,
+all 2993 installed vLLM Python files, the native library,
+evaluator and measured Git tree remain unchanged during acceptance.
+
+Artifacts: `/pod/workspace/qwen4/experiments/fp8-w4a8-branch-20261211`. This directory preserves `service.json`,
+`protocol.json`, exact commands, raw HumanEval requests/responses and
+functional results, runtime/quantization audits, per-request benchmark
+JSON, scheduler samples and source manifests. The supplemental fence-only
+score is in `format-normalized/summary.json`.
