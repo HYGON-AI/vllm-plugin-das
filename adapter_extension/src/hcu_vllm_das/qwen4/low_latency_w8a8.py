@@ -32,7 +32,7 @@ def _qwen4_int8_gemv(Q, W, S, WS, Y, N: tl.constexpr, K: tl.constexpr):
 
 def _small_mm(
     q: torch.Tensor, w: torch.Tensor, qs: torch.Tensor, ws: torch.Tensor,
-    dtype: torch.dtype,
+    dtype: torch.dtype, canonical_scales: bool = False,
 ) -> torch.Tensor:
     m, k = q.shape
     n = w.shape[1]
@@ -53,6 +53,11 @@ def _small_mm(
             q, w, qs, ws, out, n, k, num_warps=4
         )
         return out
+    if canonical_scales and k == 2048 and n == 1024:
+        # Native CT applies the token scale before the channel scale.
+        # hipBLASLt's combined-scale epilogue can round differently.
+        from .low_latency_w8a8_splitk_candidate import small_int8_mfma
+        return small_int8_mfma(q, w, qs, ws, bn=64, bk=256, stages=2)
     if os.getenv("HCU_QWEN4_DENSE_MFMA", "0") == "1" and (
         (k == 2048 and n in (12288, 9216)) or (k == 512 and n == 2048)
     ):
@@ -77,7 +82,7 @@ def _small_mm(
     return out.view(m, n)
 
 
-def _small_mm_fake(q, w, qs, ws, dtype):
+def _small_mm_fake(q, w, qs, ws, dtype, canonical_scales=False):
     return torch.empty((q.shape[0], w.shape[1]), device=q.device, dtype=dtype)
 
 
@@ -105,6 +110,8 @@ direct_register_custom_op("hcu_qwen4_qkv_quant_mm", _qkv_quant_mm, fake_impl=_qk
 
 
 class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
+    _ct_canonical_scales = False
+
     def apply_weights(self, layer, x, bias=None):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         if not torch.compiler.is_compiling() and not hasattr(self, "_eager_metadata"):
@@ -141,7 +148,9 @@ class Qwen4DecodeInt8Kernel(TritonInt8ScaledMMLinearKernel):
         q, qs, zp = ops.scaled_int8_quant(x.contiguous(), None, None, symmetric=True)
         if zp is not None:
             raise RuntimeError("Unexpected zero point for symmetric W8A8 input")
-        return torch.ops.vllm.hcu_qwen4_int8_small_mm(q, w, qs, ws, x.dtype)
+        return torch.ops.vllm.hcu_qwen4_int8_small_mm(
+            q, w, qs, ws, x.dtype, self._ct_canonical_scales
+        )
 
 
 def enable_qwen4_decode_w8a8(module):
@@ -152,11 +161,11 @@ def enable_qwen4_decode_w8a8(module):
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
         CompressedTensorsW8A8Int8,
     )
-    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from .decode_profile import is_ct_decode_config, is_int8_decode_config
 
     # Do not change another model's or another quantization scheme's policy.
     context = get_current_vllm_config_or_none()
-    if not isinstance(getattr(context, "quant_config", None), SlimQuantConfig):
+    if not is_int8_decode_config(getattr(context, "quant_config", None)):
         return
     count = 0
     for name, layer in module.named_modules():
@@ -170,6 +179,7 @@ def enable_qwen4_decode_w8a8(module):
             and kernel.config.input_symmetric
         ):
             scheme.kernel = Qwen4DecodeInt8Kernel(kernel.config, kernel.layer_param_names)
+            scheme.kernel._ct_canonical_scales = is_ct_decode_config(context.quant_config)
             count += 1
     from .low_latency_quant_ba import enable_qwen4_quant_ba
     enable_qwen4_quant_ba(module)

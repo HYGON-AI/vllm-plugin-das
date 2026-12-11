@@ -183,6 +183,25 @@ class QuantizationAuditWorker:
         }
         return {
             "draft_decode": draft_decode,
+            "decode_fusions": {
+                "dense_int8": sum(
+                    type(getattr(getattr(layer, "scheme", None), "kernel", None)).__name__
+                    in {"Qwen4DecodeInt8Kernel", "Qwen4SharedDownKernel"}
+                    for _, model in models for _, layer in model.named_modules()
+                ),
+                "shared_experts": sum(
+                    hasattr(layer, "_hcu_original_shared_forward")
+                    for _, model in models for _, layer in model.named_modules()
+                ),
+                "hyperconnections": sum(
+                    hasattr(layer, "_hcu_original_mix")
+                    for _, model in models for _, layer in model.named_modules()
+                ),
+                "packed_w4a8_blocks": sum(
+                    hasattr(layer, "_hcu_original_w4a8_forward")
+                    for _, model in models for _, layer in model.named_modules()
+                ),
+            },
             "hc_down_m3_warps": 2 if getattr(
                 sys.modules.get("hcu_vllm_das.qwen4.low_latency_w8a8_hc"),
                 "_w4a8_down_2warps", False) else 4,

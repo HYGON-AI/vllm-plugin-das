@@ -85,6 +85,7 @@ def _forward(x: torch.Tensor, key: str, already_sequence_parallel: bool) -> torc
     except ImportError:
         from vllm.model_executor.layers.fused_moe.router.fused_topk_router import _get_padding_mask as get_moe_padding_mask
     from .low_latency_w4a8_fused import block as native_block
+    from .ct_w4a8 import Qwen4CTPackedAiterExperts
 
     gate, up, ups, down, downs, shared_gate = tensors
     method = block.experts.routed_experts.quant_method
@@ -104,6 +105,7 @@ def _forward(x: torch.Tensor, key: str, already_sequence_parallel: bool) -> torc
         x, gate, w1, w2, prepared, up, ups, down, downs, shared_gate,
         renormalize=block.experts.router.renormalize,
         padding=get_moe_padding_mask(x.shape[0]),
+        canonical_scales=type(method) is Qwen4CTPackedAiterExperts,
     )
 
 
@@ -134,9 +136,14 @@ def enable(module):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from ..slimquant import SlimQuantConfig
     from ..slimquant_packed_aiter import SlimQuantPackedAiterExperts
+    from .ct_w4a8 import Qwen4CTPackedAiterExperts
+    from .decode_profile import is_ct_decode_config
 
     context = get_current_vllm_config_or_none()
-    if envs.VLLM_BATCH_INVARIANT or context is None or type(context.quant_config) is not SlimQuantConfig:
+    if envs.VLLM_BATCH_INVARIANT or context is None:
+        return
+    ct_profile = is_ct_decode_config(context.quant_config)
+    if type(context.quant_config) is not SlimQuantConfig and not ct_profile:
         return
     p = context.parallel_config
     if (p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1
@@ -169,7 +176,9 @@ def enable(module):
             and shared is not None and getattr(shared, "_hcu_shared_gate_compatible", False)
             and hasattr(shared, "_hcu_original_shared_forward")
             and type(block.gate.quant_method) is UnquantizedLinearMethod and block.gate.bias is None
-            and type(routed.quant_method) is SlimQuantPackedAiterExperts
+            and type(routed.quant_method) is (
+                Qwen4CTPackedAiterExperts if ct_profile else SlimQuantPackedAiterExperts
+            )
             and routed.quant_method._static_weight_generation
             and type(router) is FusedTopKRouter and router.top_k == 8
             and router.global_num_experts == 256 and router.scoring_func == "softmax"
@@ -178,7 +187,11 @@ def enable(module):
             and not runner.enable_dbo and not runner._fse_fuse_gate
         ):
             continue
-        key = f"{runner.layer_name}:{id(block)}"
+        # vLLM persists custom-op string arguments in its AOT cache. Layer
+        # names survive a worker restart; process-local object ids do not.
+        key = runner.layer_name
+        if key in _layers and _layers[key] is not block:
+            raise RuntimeError(f"Duplicate Qwen4 W4A8 layer name: {key}")
         _layers[key] = block
         _stats[key] = dict(name=name, selected=0, fallback=0, unsupported_tensors=0)
         block._hcu_original_w4a8_forward = block.forward

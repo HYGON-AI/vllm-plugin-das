@@ -75,12 +75,12 @@ direct_register_custom_op(
 def enable_qwen4_tiny_router():
     from vllm import envs
     from vllm.config import get_current_vllm_config_or_none
-    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from .decode_profile import is_int8_decode_config
 
     if envs.VLLM_BATCH_INVARIANT or os.getenv("HCU_QWEN4_TINY_ROUTER", "0") != "1":
         return
     context = get_current_vllm_config_or_none()
-    if not isinstance(getattr(context, "quant_config", None), SlimQuantConfig):
+    if not is_int8_decode_config(getattr(context, "quant_config", None)):
         return
     if "Qwen4ExpForConditionalGeneration" not in (getattr(context.model_config.hf_config, "architectures", None) or []):
         return

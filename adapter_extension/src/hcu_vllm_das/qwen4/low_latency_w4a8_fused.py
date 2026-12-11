@@ -114,7 +114,7 @@ def pair_quant(first,shared,*,debug=False):
 
 @triton.jit
 def _finish_route_shared_up(P,RQ,RS,Q,S,TW,TI,SORTED,EXPERTS,COUNT,PAD,DQ,DS,UP,UPS,GU,
-                             RENORM:tl.constexpr,HAS_PAD:tl.constexpr):
+                             RENORM:tl.constexpr,HAS_PAD:tl.constexpr,CANONICAL_SCALES:tl.constexpr):
     pid=tl.program_id(0)
     if pid<3:
         _finish_route(P,RQ,RS,Q,S,TW,TI,SORTED,EXPERTS,COUNT,PAD,3,8,RENORM,HAS_PAD)
@@ -126,12 +126,16 @@ def _finish_route_shared_up(P,RQ,RS,Q,S,TW,TI,SORTED,EXPERTS,COUNT,PAD,DQ,DS,UP,
         for row in tl.static_range(3):
             q=tl.load(DQ+row*512+k)
             acc=tl.sum(_shared_up_dot4(w,q[None,:]),axis=1).to(tl.float32)
-            # hipBLASLt combines the scales before multiplying the INT32 dot.
-            scale=tl.load(DS+row)*ws
-            tl.store(GU+row*1024+n,acc*scale)
+            if CANONICAL_SCALES:
+                value=(acc*tl.load(DS+row))*ws
+            else:
+                # SlimQuant's hipBLASLt epilogue combines both scales.
+                scale=tl.load(DS+row)*ws
+                value=acc*scale
+            tl.store(GU+row*1024+n,value)
 
 
-def finish_route_shared_up(p,dq,ds,rq,rs,up,ups,padding,renormalize):
+def finish_route_shared_up(p,dq,ds,rq,rs,up,ups,padding,renormalize,canonical_scales=False):
     q=torch.empty_like(rq);s=torch.empty_like(rs)
     weights=torch.empty((3,8),device=q.device,dtype=torch.float32)
     ids=torch.empty((3,8),device=q.device,dtype=torch.int32)
@@ -140,8 +144,8 @@ def finish_route_shared_up(p,dq,ds,rq,rs,up,ups,padding,renormalize):
     count=torch.empty((1,),device=q.device,dtype=torch.int32)
     shared_up=torch.empty((3,1024),device=q.device,dtype=torch.bfloat16)
     _finish_route_shared_up[(131,)](p,rq,rs,q,s,weights,ids,sorted_ids,experts,count,padding,
-        dq.view(torch.int32),ds,up.t().view(torch.int32),ups,shared_up,renormalize,padding is not None,
-        num_warps=4,num_stages=1,enable_fp_fusion=True)
+        dq.view(torch.int32),ds,up.t().view(torch.int32),ups,shared_up,renormalize,padding is not None,canonical_scales,
+        num_warps=4,num_stages=1,enable_fp_fusion=not canonical_scales)
     return q,s,weights,ids,sorted_ids,experts,count,shared_up
 
 @triton.jit
@@ -178,7 +182,7 @@ def pair_quant_shared_down(first,shared_up,down,scales,x,gate):
     _pair_quant_down_gate[(24+2048//bn,)](first,shared_up,rq,rs,down.t().view(torch.int32),scales,x,gate,shared,x.stride(0),bn,num_warps=4,enable_fp_fusion=False)
     return rq,rs,shared
 
-def block(x,gate,w1,w2,prepared,up,ups,down,downs,shared_gate,*,renormalize=True,padding=None):
+def block(x,gate,w1,w2,prepared,up,ups,down,downs,shared_gate,*,renormalize=True,padding=None,canonical_scales=False):
     from hcu_vllm_das.qwen4.low_latency_moe_finish_candidate import moe_sum_shared
     assert x.shape==(3,2048)
     m=3;topk=8;n=1024;k=2048;split=8
@@ -188,7 +192,7 @@ def block(x,gate,w1,w2,prepared,up,ups,down,downs,shared_gate,*,renormalize=True
     configs[1]=dict(configs[1],MODE=21201102)
     p,dq,ds,rq,rs=project_and_quant(x,gate)
     q,s,weights,ids,sorted_ids,experts,count,shared_up=finish_route_shared_up(
-        p,dq,ds,rq,rs,up,ups,padding,renormalize)
+        p,dq,ds,rq,rs,up,ups,padding,renormalize,canonical_scales)
     route=(sorted_ids,experts,count)
     first=x.new_empty((m,topk,n));second=x.new_empty((m,topk,k));out=torch.empty_like(x)
     flags=dict(compute_type=tl.bfloat16,use_fp8_w8a8=False,use_int8_w8a8=False,use_int8_w4a8=True,use_fp4_w4a8=False,use_int8_w8a16=False,use_int4_w4a16=False,use_fp4_w4a16=False,use_int4_w4a16_base=False,use_w16a16=False)
