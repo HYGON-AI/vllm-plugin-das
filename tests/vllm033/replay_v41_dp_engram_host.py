@@ -107,9 +107,18 @@ def registration_and_decoder():
         # Public target entry uses a checked native outer-code bridge; heavy VL
         # allocation boundary is doubled while its actual decoder was built above.
         obj=object.__new__(bridge.HcuV41PcpForCausalLM)
-        def outer(self,*,vllm_config,prefix=''):torch.nn.Module.__init__(self);self.language_model=NS(model=NS(layers=[decoder]))
+        head=torch.nn.Identity();original_head_method=object();head.quant_method=original_head_method
+        def outer(self,*,vllm_config,prefix=''):
+            torch.nn.Module.__init__(self)
+            # Native LLM construction always publishes an lm_head, including
+            # ordinary configs with no serialized projection scales.
+            self.language_model=NS(model=NS(layers=[decoder]),lm_head=head)
         with patch.object(bridge,'_HOST_OUTER_INIT',outer):obj.__init__(vllm_config=c)
         assert type(obj.language_model.model.layers[0].engram.embed_tokens) is prod.HcuV41HostEmbedding
+        assert obj.language_model.lm_head is head
+        assert head.quant_method is original_head_method
+        assert obj._hcu_fp8_lm_head is False
+        assert obj._hcu_serialized_fp8_lm_head is False
         with patch.dict(os.environ,{'VLLM_HCU_DSV41_ENGRAM_HOST':'0'}):reject(activation.check_health)
 
 
