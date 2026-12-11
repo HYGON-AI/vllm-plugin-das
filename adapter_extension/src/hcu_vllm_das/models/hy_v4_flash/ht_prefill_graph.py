@@ -26,6 +26,7 @@ def requested(config):
 
 def validate_config(config, *, require_splitting=False, breakable=False):
     from .pcp_ep_ht_runtime import requested as pcp_requested, validate_topology
+    from .megamoe_runtime import selected_backend
 
     model, p, compilation = config.model_config, config.parallel_config, config.compilation_config
     transfer, priority = config.kv_transfer_config, config.kernel_config.ir_op_priority
@@ -56,7 +57,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or model.enforce_eager is not False or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash' or model.quantization != 'compressed-tensors'
             or model.multimodal_config is None or model.multimodal_config.language_model_only is not True
-            or config.kernel_config.moe_backend != 'deep_gemm'
+            or config.kernel_config.moe_backend != selected_backend(config)
             or config.cache_config.cache_dtype != 'fp8_ds_mla' or config.cache_config.enable_prefix_caching is not True
             or config.speculative_config is not None or config.lora_config is not None
             or config.attention_config.hisparse_config is not None

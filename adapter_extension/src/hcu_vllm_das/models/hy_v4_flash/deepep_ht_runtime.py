@@ -53,6 +53,7 @@ def validate_config(config):
 
 def validate_moe(config, moe):
     import torch
+    from .megamoe_runtime import selected_backend
 
     validate_config(config)
     p, actual = config.parallel_config, moe.moe_parallel_config
@@ -64,7 +65,7 @@ def validate_moe(config, moe):
             or not 0 <= actual.ep_rank < ranks
             or (moe.num_experts, moe.num_logical_experts, moe.num_local_experts,
                 moe.hidden_dim, moe.intermediate_size, moe.experts_per_token) != (512, 512, 512 // ranks, 1536, 1536, 16)
-            or moe.moe_backend != 'deep_gemm' or moe.in_dtype != torch.bfloat16
+            or moe.moe_backend != selected_backend(config) or moe.in_dtype != torch.bfloat16
             or moe.activation.value != 'silu' or not moe.is_act_and_mul or moe.has_bias
             or moe.is_lora_enabled or moe.swiglu_limit != 10
             or moe.swiglu_alpha not in (None, 1.) or moe.swiglu_beta not in (None, 0.)
@@ -78,8 +79,14 @@ def validate_moe(config, moe):
 
 def make_quant_config(source, config):
     from .deepep_ht_w4a8_moe import FlashDeepEPHTConfig
+    from .megamoe_runtime import requested as mega_requested
 
     validate_config(config)
-    result = FlashDeepEPHTConfig.for_moe(source)
+    cls = FlashDeepEPHTConfig
+    if mega_requested(config):
+        from .megamoe_w4a8 import FlashMegaMoEConfig
+
+        cls = FlashMegaMoEConfig
+    result = cls.for_moe(source)
     result._runtime_config = config
     return result
