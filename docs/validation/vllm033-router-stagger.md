@@ -45,3 +45,8 @@ selection with provider leaves doubled on CPU, short/long padding, hash routing,
 unsupported shapes, missing providers and rollback. Installed-wheel validation
 must import the packaged sources outside the repository. CPU dispatch evidence
 does not establish gfx938 numerics, Graph behavior or whole-model accuracy.
+
+The existing `run_v41_dp_engram_host_cpu.sh` acceptance replay also runs with
+the master switch unset. Its parallel-config double declares tensor parallelism
+and follows the mocked TP group, so the real owned constructor reaches the
+router hook without weakening production admission or disabling custom ops.
