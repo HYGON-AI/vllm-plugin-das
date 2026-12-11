@@ -5,6 +5,8 @@ The provider owns dispatch, expert arithmetic and combine. Shared experts and
 the latent projections remain in Core; no DeepEP prepare/finalize is inserted.
 """
 
+from contextlib import contextmanager
+
 import torch
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
@@ -17,19 +19,52 @@ from .megamoe_runtime import BACKEND, selected_backend, validate_provider
 from .w4a8 import HYV4FlashW4A8Config
 
 
+@contextmanager
+def _retirement_scope(buffer, *tensors):
+    if getattr(buffer, '_w4a8_hang_fix', None) is None:
+        yield
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError('Flash MegaMoE retirement must remain outside captured graphs')
+    caller = torch.cuda.current_stream(buffer.x.device)
+    stream = getattr(buffer, '_hcu_flash_retirement_stream', None)
+    if stream is None:
+        # Buffers are shared between layers, so their execution stream is too.
+        stream = torch.cuda.Stream(device=buffer.x.device)
+        buffer._hcu_flash_retirement_stream = stream
+    for tensor in tensors:
+        if tensor.is_cuda:
+            tensor.record_stream(stream)
+    if caller == stream:
+        yield
+        return
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream):
+            yield
+    finally:
+        caller.wait_stream(stream)
+
+
 class _FlashW4A8Staging:
+    def run(self, output, x, ids, weights):
+        with _retirement_scope(self.buffer, output, x, ids, weights):
+            return super().run(output, x, ids, weights)
+
     def stage(self, x, ids, weights):
-        retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
-        # begin() waits for peer readers and chooses the workspace to overwrite.
-        target = self.buffer if retirement is None else retirement.begin()
-        stage_ct_w4a8(target, x, ids, weights)
+        with _retirement_scope(self.buffer, x, ids, weights):
+            retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
+            # begin() waits for peer readers and chooses the workspace to overwrite.
+            target = self.buffer if retirement is None else retirement.begin()
+            stage_ct_w4a8(target, x, ids, weights)
 
     def launch(self, output):
-        retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
-        if retirement is not None and output.shape[0] == 0:
-            # Empty ranks and the short-buffer warmup still join the collective.
-            retirement.begin()
-        return super().launch(output)
+        with _retirement_scope(self.buffer, output):
+            retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
+            if retirement is not None and output.shape[0] == 0:
+                # Empty ranks and the short-buffer warmup still join the collective.
+                retirement.begin()
+            return super().launch(output)
 
 
 class _FlashW4A8Tile(_FlashW4A8Staging, _W4A8MegaTile):

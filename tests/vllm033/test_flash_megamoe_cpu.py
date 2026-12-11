@@ -1,5 +1,6 @@
 """Real Core selector/storage checks with the GPU provider excluded."""
 
+from contextlib import contextmanager
 from types import SimpleNamespace as NS
 
 import pytest
@@ -117,8 +118,42 @@ def test_retirement_provider_requires_every_native_entry(monkeypatch):
                 runtime.validate_provider()
 
 
+@pytest.fixture
+def retirement_cuda(monkeypatch):
+    events = []
+
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(('wait', self.name, other.name))
+
+    state = NS(current=Stream('loader'), capture=False, created=[])
+
+    def create(device):
+        stream = Stream('native' + str(len(state.created)))
+        state.created.append(stream)
+        return stream
+
+    @contextmanager
+    def use(stream):
+        previous, state.current = state.current, stream
+        try:
+            yield
+        finally:
+            state.current = previous
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: state.capture)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device=None: state.current)
+    monkeypatch.setattr(torch.cuda, 'Stream', create)
+    monkeypatch.setattr(torch.cuda, 'stream', use)
+    state.events, state.Stream = events, Stream
+    return state
+
+
 @pytest.mark.parametrize('rows', [8192, 1, 0])
-def test_retirement_pairs_each_tile_and_stages_selected_slot(monkeypatch, rows):
+def test_retirement_pairs_each_tile_and_stages_selected_slot(monkeypatch, rows, retirement_cuda):
     from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
 
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
@@ -163,7 +198,8 @@ def test_retirement_pairs_each_tile_and_stages_selected_slot(monkeypatch, rows):
     experts = object.__new__(flash.FlashW4A8MegaExperts)
     experts.moe_config = NS(hidden_dim=8, experts_per_token=2)
     experts.quant_config = NS(gemm1_clamp_limit=10.)
-    experts.buffer = NS(num_max_tokens_per_rank=1056, _w4a8_hang_fix=retirement)
+    experts.buffer = NS(num_max_tokens_per_rank=1056, _w4a8_hang_fix=retirement,
+                        x=torch.empty(0))
     experts.l1 = experts.l2 = None
     experts.mega = NS(fp8_mega_moe=launch)
     x = torch.arange(rows, dtype=torch.bfloat16).reshape(rows, 1).expand(rows, 8)
@@ -177,7 +213,7 @@ def test_retirement_pairs_each_tile_and_stages_selected_slot(monkeypatch, rows):
         (index % 2, max(0, min(1056, rows - index * 1056))) for index in range(8)]
 
 
-def test_retirement_short_tile_warmup_and_empty_rank_are_paired(monkeypatch):
+def test_retirement_short_tile_warmup_and_empty_rank_are_paired(monkeypatch, retirement_cuda):
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     calls = []
     pending = []
@@ -192,7 +228,8 @@ def test_retirement_short_tile_warmup_and_empty_rank_are_paired(monkeypatch):
         calls.append('launch')
 
     tile = object.__new__(flash.FlashW4A8MegaExperts.short_tile_cls)
-    tile.buffer = NS(num_max_tokens_per_rank=256, _w4a8_hang_fix=NS(begin=begin))
+    tile.buffer = NS(num_max_tokens_per_rank=256, _w4a8_hang_fix=NS(begin=begin),
+                     x=torch.empty(0))
     tile.moe_config = NS(hidden_dim=8, experts_per_token=2)
     tile.quant_config = NS(gemm1_clamp_limit=10.)
     tile.l1 = tile.l2 = None
@@ -211,3 +248,54 @@ def test_unmodified_provider_mode_stages_owner_buffer(monkeypatch):
     monkeypatch.setattr(flash, 'stage_ct_w4a8', lambda *args: calls.append(args))
     tile.stage(x, ids, weights)
     assert calls == [(tile.buffer, x, ids, weights)]
+
+
+def test_retirement_stream_survives_loader_capture_and_runtime_callers(retirement_cuda):
+    cuda = retirement_cuda
+    buffer = NS(_w4a8_hang_fix=object(), x=torch.empty(0))
+    recorded, native = [], []
+    tensor = NS(is_cuda=True, record_stream=lambda stream: recorded.append(stream.name))
+    for name in ('loader', 'capture', 'runtime'):
+        cuda.current = cuda.Stream(name)
+        with flash._retirement_scope(buffer, tensor):
+            native.append(cuda.current.name)
+        assert cuda.current.name == name
+    assert native == recorded == ['native0'] * 3
+    assert len(cuda.created) == 1
+    assert cuda.events == [event for name in ('loader', 'capture', 'runtime')
+                           for event in (('wait', 'native0', name), ('wait', name, 'native0'))]
+
+
+def test_retirement_stream_belongs_to_shared_buffer_and_nested_calls(retirement_cuda):
+    cuda = retirement_cuda
+    shared = NS(_w4a8_hang_fix=object(), x=torch.empty(0))
+    first, second = NS(buffer=shared), NS(buffer=shared)
+    with flash._retirement_scope(first.buffer):
+        with flash._retirement_scope(second.buffer):
+            assert cuda.current is shared._hcu_flash_retirement_stream
+    assert len(cuda.created) == 1
+    assert cuda.events == [('wait', 'native0', 'loader'), ('wait', 'loader', 'native0')]
+    other = NS(_w4a8_hang_fix=object(), x=torch.empty(0))
+    with flash._retirement_scope(other):
+        assert cuda.current.name == 'native1'
+    assert len(cuda.created) == 2
+
+
+def test_retirement_scope_keeps_true_graph_capture_rejected(retirement_cuda):
+    cuda = retirement_cuda
+    cuda.capture = True
+    buffer = NS(_w4a8_hang_fix=object(), x=torch.empty(0))
+    with pytest.raises(RuntimeError, match='outside captured graphs'):
+        with flash._retirement_scope(buffer):
+            pytest.fail('Captured native retirement must not execute')
+    assert not cuda.created and not cuda.events
+
+
+def test_retirement_scope_restores_caller_and_waits_after_failure(retirement_cuda):
+    cuda = retirement_cuda
+    buffer = NS(_w4a8_hang_fix=object(), x=torch.empty(0))
+    with pytest.raises(ValueError, match='native failure'):
+        with flash._retirement_scope(buffer):
+            raise ValueError('native failure')
+    assert cuda.current.name == 'loader'
+    assert cuda.events == [('wait', 'native0', 'loader'), ('wait', 'loader', 'native0')]
