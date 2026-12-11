@@ -1,11 +1,71 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Instance-owned Channel-FP8 router projection; native selection is unchanged."""
+"""Instance-owned router projection and qualified 384-expert Top-6 dispatch."""
 from types import MethodType
 
 import torch
 
 from ..adapter_api import optional_adapter_module
-from ..environment import fp8_fusions_enabled
+from ..environment import _flag, fp8_fusions_enabled
+
+
+def _topk_enabled():
+    return fp8_fusions_enabled() and _flag('HCU_VLLM_TOPK_384_K6', default=True)
+
+
+def _eligible_topk(router, method):
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
+
+    return (type(router) is FusedTopKBiasRouter
+            and method is FusedTopKBiasRouter._compute_routing
+            and router.global_num_experts == 384 and router.top_k == 6
+            and router.scoring_func in ('sigmoid', 'sqrtsoftplus')
+            and router._hash_indices_table is None
+            and router.num_fused_shared_experts == 0)
+
+
+def _compute_routing(router, hidden_states, router_logits, indices_type, *, input_ids=None):
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import _get_padding_mask
+
+    original, module = router._hcu_topk_384_k6_binding
+    if (_topk_enabled() and _eligible_topk(router, original.__func__)
+            and router_logits.ndim == 2 and hidden_states.ndim >= 1
+            and hidden_states.shape[0] == router_logits.shape[0]
+            and (router.bias_vl is None or input_ids is not None)):
+        options = dict(
+            scoring_func=router.scoring_func, topk=router.top_k,
+            renormalize=router.renormalize,
+            routed_scaling_factor=router.routed_scaling_factor,
+            indices_dtype=indices_type,
+            # Core trims a long mask. Preserve a short/malformed mask so the
+            # provider refuses it and the original path reports its error.
+            is_padding=_get_padding_mask(router_logits.shape[0]),
+            input_ids=input_ids,
+            bias_vl=router.bias_vl.data if router.bias_vl is not None else None,
+            image_sentinel_lo=router.image_sentinel_lo,
+        )
+        bias = (router.e_score_correction_bias.data
+                if router.e_score_correction_bias is not None else None)
+        if module.supported_topk_384_k6(router_logits, bias, **options):
+            return module.fused_topk_bias_384_k6(router_logits, bias, **options)
+    return original(hidden_states, router_logits, indices_type, input_ids=input_ids)
+
+
+def bind_topk_router(moe):
+    """Bind the router owned by this MoERunner; Core classes stay untouched."""
+    if not _topk_enabled():
+        return False
+    router = getattr(getattr(moe, 'experts', None), 'router', None)
+    if getattr(router, '_hcu_topk_384_k6_binding', None) is not None:
+        return getattr(router._compute_routing, '__func__', None) is _compute_routing
+    original = getattr(router, '_compute_routing', None)
+    if not _eligible_topk(router, getattr(original, '__func__', None)):
+        return False
+    module = optional_adapter_module('hcu_adapter.kernels.fused_topk_bias_384_triton')
+    if module is None:
+        return False
+    router._hcu_topk_384_k6_binding = (original, module)
+    router._compute_routing = MethodType(_compute_routing, router)
+    return True
 
 
 def _eligible(gate):
@@ -33,7 +93,8 @@ def _forward(gate, x):
     original, module = gate._hcu_stagger_router_binding
     # Re-evaluate mutable output / backend policy and tensor metadata. A new
     # weight allocation or an in-place checkpoint reload reads live weights.
-    if (_eligible_bound(gate) and module.supported(x, gate.weight)):
+    if (fp8_fusions_enabled() and _eligible_bound(gate)
+            and module.supported(x, gate.weight)):
         return gate._return(module.project(x, gate.weight))
     return original(x)
 
@@ -57,14 +118,15 @@ def bind_router(config, moe):
     if (p.tensor_parallel_size != 1 or p.prefill_context_parallel_size != 1
             or p.decode_context_parallel_size != 1):
         return False
+    topk_bound = bind_topk_router(moe)
     gate = getattr(moe, 'gate', None)
     if getattr(gate, '_hcu_stagger_router_binding', None) is not None:
         return getattr(gate.forward, '__func__', None) is _forward
     if not _eligible(gate):
-        return False
+        return topk_bound
     module = optional_adapter_module('hcu_adapter.kernels.router_stagger_triton')
     if module is None:
-        return False
+        return topk_bound
     gate._hcu_stagger_router_binding = (gate.forward, module)
     gate.forward = MethodType(_forward, gate)
     return True
