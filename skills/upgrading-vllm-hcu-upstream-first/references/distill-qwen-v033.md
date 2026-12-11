@@ -1,5 +1,32 @@
 # DeepSeek-R1-Distill-Qwen-32B dense optimization port
 
+## Preserve live NN storage during sharded reload
+
+The sharded saver fix alone does not qualify in-place reload. Core's original
+subtensor filter uses a flat view which rejects NN strides. Keep Core's actual
+load implementation for file/source selection, iteration, dtype conversion,
+padding and missing-key checks. Only for NN-marked parameters, call it through
+a per-call read-through loader view with an alias-aware subtensor filter.
+That filter returns original logical tensor views, not contiguous copies.
+Never temporarily patch the global filter or the caller's loader instance;
+concurrent ordinary-model loads must retain Core behavior. Validate both save
+and load owners/signatures before publishing, and health-check both afterwards.
+
+Run tests/vllm033/test_nn_sharded_export.py on each model branch and their
+combined provider import overlay. Cover repeated loading into the same NN
+model, exact values and forward results, Parameter/storage/stride identity,
+parameter/buffer aliases, mixed UVA/NN parameters, custom filenames/shards,
+source overrides, padding/dtype handling, failures and concurrent ordinary
+loads. Do not replace this with loading into a newly constructed model.
+
+2026-12-11: selected CPU contracts pass (Distill-Qwen 93, QwQ 98; combined
+NN/UVA/export/reload contracts 79). The original five-case review probe now
+passes every control, fresh-load and same-instance-load case. On one BW1100
+HCU, both actual NN methods retain weight/bias storage across two checkpoint
+reload waves each; 12 changed-input Graph numerical checks pass in total.
+This is a small projection component probe, not full-model startup,
+HumanEval, an HTTP weight-update endpoint or pinned-memory UVA qualification.
+
 ## Preserve UVA-offloaded storage
 
 When Core marks a Parameter `_vllm_is_uva_offloaded`, skip NN repacking and
@@ -94,7 +121,8 @@ Core for default/custom patterns, small/oversized shards and tied parameters.
 Partial/differently typed storage aliases are rejected before serialization;
 they are not silently converted into incompatible duplicate shard keys.
 Live Parameters, strides, ordinary
-`state_dict` views and the original sharded load/copy path remain unchanged.
+`state_dict` views remain unchanged. Core owns sharded file iteration and copy;
+the per-call NN-aware filter described above also permits in-place reload.
 Do not implement this by globally making `model.state_dict()` return copies:
 Core uses those views as load destinations. Do not temporarily repack live
 weights or allocate a second packed model on the GPU. Reject foreign saver

@@ -1,4 +1,4 @@
-"""Normalize opted-in NN tensors only at the official sharded export boundary."""
+"""Preserve NN logical views at the official sharded checkpoint boundaries."""
 
 from functools import wraps
 from inspect import signature
@@ -14,9 +14,16 @@ _lifecycle = adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
 _publication = None
 
 
-def _logical_state(model, names, loader):
+def _nn_names(model):
+    if not callable(getattr(model, "named_parameters", None)):
+        return []
+    return [name for name, parameter in model.named_parameters(remove_duplicate=False)
+            if getattr(parameter, "_hcu_qwen2_nn_layout", False)]
+
+
+def _logical_state(tensors, names, loader):
     storages = {}
-    for name, tensor in model.state_dict().items():
+    for name, tensor in tensors.items():
         if tensor.numel():
             key = tensor.device, tensor.untyped_storage().data_ptr()
             storages.setdefault(key, {})[name] = tensor
@@ -33,11 +40,23 @@ def _logical_state(model, names, loader):
             if (other.dtype, other.storage_offset(), other.shape, other.stride()) != (
                 tensor.dtype, tensor.storage_offset(), tensor.shape, tensor.stride(),
             ):
-                raise RuntimeError("NN export requires identical aliases or disjoint storages")
+                raise RuntimeError("NN checkpoint requires identical aliases or disjoint storages")
         name = min(group)
         state[name] = tensor
         normalized.add(name)
     return state, normalized
+
+
+class _NNLoadView:
+    def __init__(self, loader, names):
+        self._loader = loader
+        self._names = names
+
+    def __getattr__(self, name):
+        return getattr(self._loader, name)
+
+    def _filter_subtensors(self, tensors):
+        return _logical_state(tensors, self._names, self._loader)[0]
 
 
 def _save_nn_model(model, names, loader, path, pattern, max_size):
@@ -46,7 +65,7 @@ def _save_nn_model(model, names, loader, path, pattern, max_size):
     import torch
     from safetensors.torch import save_file
 
-    state, normalized = _logical_state(model, names, loader)
+    state, normalized = _logical_state(model.state_dict(), names, loader)
     part = {}
     part_index = 0
     total_size = 0
@@ -73,9 +92,11 @@ def check_health():
     if _publication is not None:
         from vllm.model_executor.model_loader.sharded_state_loader import ShardedStateLoader
 
-        loader, wrapper = _publication
-        if loader is not ShardedStateLoader or loader.save_model is not wrapper:
-            raise ExtensionCommitError("NN sharded export changed owner; restart")
+        loader, save_wrapper, load_wrapper = _publication
+        if (loader is not ShardedStateLoader
+                or loader.save_model is not save_wrapper
+                or loader.load_weights is not load_wrapper):
+            raise ExtensionCommitError("NN sharded checkpoint changed owner; restart")
 
 
 def install():
@@ -98,19 +119,36 @@ def install():
         ):
             raise RuntimeError("NN export requires the official v0.33 sharded saver")
 
+        original_load = ShardedStateLoader.load_weights
+        load_parameters = tuple(signature(original_load).parameters.values())
+        if (
+            original_load.__module__ != ShardedStateLoader.__module__
+            or hasattr(original_load, "__wrapped__")
+            or original_load.__qualname__ != "ShardedStateLoader.load_weights"
+            or tuple(parameter.name for parameter in load_parameters) != ("self", "model", "model_config")
+            or any(parameter.kind != parameter.POSITIONAL_OR_KEYWORD
+                   or parameter.default is not parameter.empty for parameter in load_parameters)
+        ):
+            raise RuntimeError("NN checkpoint requires the official v0.33 sharded loader")
+
         @wraps(original)
         def save_model(model, path, pattern=None, max_size=None):
             check_health()
-            if not callable(getattr(model, "named_parameters", None)):
-                return original(model, path, pattern, max_size)
-            names = [name for name, parameter in model.named_parameters(remove_duplicate=False)
-                     if getattr(parameter, "_hcu_qwen2_nn_layout", False)]
+            names = _nn_names(model)
             if names:
                 return _save_nn_model(model, names, ShardedStateLoader, path, pattern, max_size)
             return original(model, path, pattern, max_size)
 
+        @wraps(original_load)
+        def load_weights(self, model, model_config):
+            check_health()
+            names = _nn_names(model)
+            context = _NNLoadView(self, names) if names else self
+            return original_load(context, model, model_config)
+
         ShardedStateLoader.save_model = staticmethod(save_model)
-        _publication = ShardedStateLoader, save_model
+        ShardedStateLoader.load_weights = load_weights
+        _publication = ShardedStateLoader, save_model, load_weights
 
     _lifecycle.run_once("qwen2-nn-export", publish)
     check_health()
