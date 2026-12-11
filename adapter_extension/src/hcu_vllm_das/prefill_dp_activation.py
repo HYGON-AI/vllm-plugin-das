@@ -50,6 +50,7 @@ def activate(context) -> None:
         from . import deepep_ht_sm
 
         deepep_ht_sm.apply_ht_per_token_quant()
+        deepep_ht_sm.apply_ht_opt_layout()
 
     if ep_idle_on:
         from hcu_adapter.bridges.vllm_model_load import register_post_model_load
