@@ -2515,6 +2515,52 @@ def test_hcu_fa_nonpaged_descales_keep_original_shape(monkeypatch):
     assert calls["flash_attn_varlen_func"][0]["k_descale"] is scale
 
 
+@pytest.mark.parametrize("layout", ["bshd", "bhsd"])
+@pytest.mark.parametrize("query_len", [1, 2, 4, 8])
+@pytest.mark.parametrize("with_lse", [False, True])
+def test_paged_attention_sinks_avoid_multiquery_pa28(
+    monkeypatch, layout, query_len, with_lse,
+):
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    key = torch.zeros((2, 64, 1, 64) if layout == "bshd" else (2, 1, 64, 64))
+    sinks = torch.arange(8, dtype=torch.bfloat16)
+    kwargs = dict(
+        q=torch.zeros(2 * query_len, 8, 64), k=key, v=key,
+        cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
+        max_seqlen_q=query_len, max_seqlen_k=50,
+        seqused_k=torch.tensor([30, 50], dtype=torch.int32),
+        block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+        s_aux=sinks, layout=layout, causal=True, window_size=(16, 0),
+        return_softmax_lse=with_lse,
+    )
+    calls = []
+
+    def stride_aware(arguments):
+        calls.append("stride-aware")
+        assert arguments is kwargs and arguments["s_aux"] is sinks
+        return "output"
+
+    def gathered(vendor, arguments):
+        calls.append("gathered")
+        assert arguments is kwargs and arguments["s_aux"] is sinks
+        return "output", "lse"
+
+    def vendor(**arguments):
+        calls.append("vendor")
+        assert arguments["s_aux"] is sinks
+        return "output"
+
+    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", stride_aware)
+    monkeypatch.setattr(fa_utils, "_run_gathered_paged_attention_with_lse", gathered)
+    result = fa_utils.run_paged_attention(vendor, kwargs)
+    expected_path = "vendor" if query_len == 1 else (
+        "gathered" if with_lse else "stride-aware"
+    )
+    assert calls == [expected_path]
+    expected_result = ("output", "lse") if query_len > 1 and with_lse else "output"
+    assert result == expected_result
+
+
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 @pytest.mark.parametrize("query_len", [1, 3])
 @pytest.mark.parametrize("with_lse", [False, True])

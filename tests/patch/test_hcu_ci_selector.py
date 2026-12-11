@@ -263,10 +263,19 @@ def test_every_registered_hcu_test_file_routes_to_one_of_its_jobs() -> None:
     assert missing == {}
 
 
-def test_registered_hcu_test_routes_without_workflow_pattern_or_fallback() -> None:
+@pytest.mark.parametrize(
+    "test_file",
+    [
+        "tests/accuracy/test_aiter_batched_gemm_bf16.py",
+        "tests/accuracy/test_gpt_oss_attention_sinks.py",
+    ],
+)
+def test_registered_hcu_test_routes_without_workflow_pattern_or_fallback(
+    test_file: str,
+) -> None:
     jobs, groups, fallback = select_jobs(
         _config(),
-        ["tests/accuracy/test_aiter_batched_gemm_bf16.py"],
+        [test_file],
     )
     assert {job["registry_job"] for job in jobs} == {"accuracy-gfx938"}
     assert groups == ["registered-hcu-test"]
