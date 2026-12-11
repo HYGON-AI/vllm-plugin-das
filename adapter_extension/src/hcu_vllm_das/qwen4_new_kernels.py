@@ -847,3 +847,131 @@ def install_moe_router_topk() -> None:
     patched_compute_routing._hcu_fused_bf16_topk = True
     FusedTopKRouter._compute_routing = patched_compute_routing
     logger.info("Qwen4 patched FusedTopKRouter._compute_routing -> fused_bf16_topk_softmax")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_qsa_output_gate():
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "1") == "0":
+        return None
+    import ctypes
+    from pathlib import Path
+
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_QSA_GATE_LIB",
+            "~/.local/lib/vllm-hcu/libqsa_gate_v1.so",
+        )
+    ).expanduser()
+    try:
+        fn = ctypes.CDLL(str(lib_path)).hcu_qsa_output_gate_inplace_bf16
+    except (OSError, AttributeError) as exc:
+        logger.warning("Failed to load qsa_gate (%s): %s", lib_path, exc)
+        return None
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    logger.info("Qwen4 enabled pure-HIP qsa_output_gate_inplace (%s)", lib_path)
+    return fn
+
+
+def install_qsa_output_gate() -> None:
+    """Patch Qwen4ExpQSAAttention.forward to use 1-launch in-place HIP bf16x8 output gating."""
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "1") == "0":
+        return
+    gate_fn = _load_qsa_output_gate()
+    if gate_fn is None:
+        return
+
+    from importlib import import_module
+
+    from vllm.models.qwen4_exp.amd import model as core_model
+    from vllm.platforms import current_platform
+
+    qsa_mod = import_module(core_model.Qwen4ExpQSAAttention.__module__)
+    cls = qsa_mod.Qwen4ExpQSAAttention
+    if getattr(cls.forward, "_hcu_fused_qsa_gate", False):
+        return
+
+    if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
+        torch.ops.hcu_das_qwen4, "qsa_output_gate_inplace"
+    ):
+
+        @torch.library.custom_op(
+            "hcu_das_qwen4::qsa_output_gate_inplace",
+            mutates_args=("attn_output",),
+        )
+        def _qsa_output_gate_inplace(
+            attn_output: torch.Tensor,
+            gate: torch.Tensor,
+        ) -> None:
+            numel = attn_output.numel()
+            if numel == 0:
+                return
+            if (
+                attn_output.is_cuda
+                and gate.is_cuda
+                and attn_output.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and attn_output.is_contiguous()
+                and gate.is_contiguous()
+                and (numel & 7) == 0
+            ):
+                rc = gate_fn(
+                    attn_output.data_ptr(),
+                    gate.data_ptr(),
+                    numel,
+                    torch.cuda.current_stream(attn_output.device).cuda_stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"hcu_qsa_output_gate_inplace_bf16 failed ({rc})")
+                return
+            attn_output.mul_(torch.sigmoid(gate))
+
+        @_qsa_output_gate_inplace.register_fake
+        def _qsa_output_gate_inplace_fake(
+            attn_output: torch.Tensor,
+            gate: torch.Tensor,
+        ) -> None:
+            return None
+
+    orig_forward = cls.forward
+    encode_layer_name = qsa_mod._encode_layer_name
+    op_qsa_gate = torch.ops.hcu_das_qwen4.qsa_output_gate_inplace
+
+    @functools.wraps(orig_forward)
+    def fused_forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self.use_fused_qsa_prepare:
+            return orig_forward(self, positions, hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        encoded_layer_name = encode_layer_name(self.layer_name)
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        gate = torch.empty_like(attn_output)
+        if current_platform.opaque_attention_op():
+            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        else:
+            qsa_mod.qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        op_qsa_gate(attn_output, gate)
+        output, _ = self.o_proj(attn_output.view(num_tokens, -1))
+        return output
+
+    fused_forward._hcu_fused_qsa_gate = True
+    cls.forward = fused_forward
+    logger.info("Qwen4 patched Qwen4ExpQSAAttention.forward -> qsa_output_gate_inplace")

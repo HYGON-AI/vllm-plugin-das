@@ -23,6 +23,7 @@ def activate(context):
         install_hc_combine_norm_boltops,
         install_moe_router_topk,
         install_moe_shared_expert_gated,
+        install_qsa_output_gate,
     )
 
     install()
@@ -34,6 +35,7 @@ def activate(context):
     install_hc_combine_mix_tp1()
     install_gdn_conv_ssm_mtp_decode()
     install_moe_router_topk()
+    install_qsa_output_gate()
 
 
 def extension_spec():
