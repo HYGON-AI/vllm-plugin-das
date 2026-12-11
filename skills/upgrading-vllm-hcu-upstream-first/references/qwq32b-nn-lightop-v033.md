@@ -24,6 +24,26 @@ safetensors 0.8.0 accept ordinary device tensors in the reference saver.
 The regression enforces explicit, bounded CPU staging in this Plugin's NN
 export path rather than relying on that version-specific serializer behavior.
 
+2026-12-11 follow-up: portable checkpoint/UVA/NN contracts pass 91 cases,
+Core model/composition contracts pass 66, and source CI passes 17. CI selection
+and version checks pass 31 cases with 371 subtests. One BW1100 passes all eight
+real HCU mixed-export/reload cases. The tested `nn_export.py` SHA256 is
+`0ff867e2a5907312d30b1ca4d4baa6ce1fe1c9c1786f5d51c5803f4e3a60dfbf`.
+The unchanged TP2 serving script passes health and 32-token generation with
+FLASH_ATTN, fp8_e4m3 and FULL_AND_PIECEWISE Graph. Runtime source fingerprints
+are unchanged, and both allocated cards return to 3 MiB. The original SIGTERM
+shutdown still force-terminates workers/EngineCore and emits nanobind warnings;
+this is not clean-shutdown qualification. No HumanEval is rerun. Source Python
+uses existing installed native binaries; the installed package version alone
+does not identify the candidate source.
+
+Keep QwQ-only Skill links, entry-point expectations and source-test declarations
+separate from GLM4's additions. This allows the two PRs to merge without dropping
+either provider, adding GLM4 features to this branch or weakening exact inventory
+checks. A synthetic union with GLM4 head `6af7b63c` passes 169 NN/checkpoint/cache
+contracts, 77 model/composition contracts and 50 source contracts. These groups
+overlap and are not an additive unique-case count or a combined-model GPU run.
+
 ## Respect the Core SwiGLU opt-out
 
 Use Core's `SiluAndMul.enabled()` policy before replacing a QwQ MLP's
