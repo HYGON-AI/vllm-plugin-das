@@ -17,6 +17,7 @@ def activate(context):
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
+    from .qwen4_skinny_lm_head import install_skinny_lm_head
     from .qwen4_new_kernels import (
         install_gdn_conv_ssm_mtp_decode,
         install_hc_combine_mix_tp1,
@@ -31,6 +32,7 @@ def activate(context):
     install_bf16_reader()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
+    install_skinny_lm_head()
     install_moe_shared_expert_gated()
     install_hc_combine_norm_boltops()
     install_hc_combine_mix_tp1()
