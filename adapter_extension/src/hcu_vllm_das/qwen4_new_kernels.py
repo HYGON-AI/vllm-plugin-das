@@ -440,3 +440,336 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     cls._forward_core_fused_norm = patched_core_fused_norm
     cls._hcu_fused_gdn_mtp_decode = True
     logger.info("Qwen4 patched QwenGatedDeltaNetAttention -> gdn_conv_ssm_mtp_decode")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_hc_combine_mix_tp1():
+    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
+        return None
+    kdir = os.environ.get(
+        "VLLM_HCU_HC_TP1_DIR",
+        os.path.join(_NEW_KERNEL_ROOT, "hc_combine_mix_tp1"),
+    )
+    if kdir and os.path.isdir(kdir) and kdir not in sys.path:
+        sys.path.insert(0, kdir)
+    try:
+        from hc_combine_mix_tp1 import hc_combine_and_mix_tp1, hc_mix_tp1
+    except Exception as exc:
+        logger.warning("Failed to load hc_combine_mix_tp1: %s", exc)
+        return None
+    logger.info("Qwen4 enabled pure-HIP hc_combine_mix_tp1 (decode T <= %s)",
+                os.environ.get("VLLM_HCU_HC_TP1_MAX_ROWS", "256"))
+    return hc_combine_and_mix_tp1, hc_mix_tp1
+
+
+def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
+    import torch.nn.functional as F
+    import vllm.models.qwen4_exp.amd.ops.hc as hc_mod
+
+    max_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MAX_ROWS", "256"))
+
+    if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
+        torch.ops.hcu_das_qwen4, "hc_combine_and_mix_with_inj"
+    ):
+
+        @torch.library.custom_op(
+            "hcu_das_qwen4::hc_combine_and_mix_with_inj",
+            mutates_args=(),
+        )
+        def _combine_and_mix_with_inj(
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor,
+            prev_injection: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down_inject: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+                out_h, out_blk, out_inj = hc_combine_and_mix_tp1(
+                    prev_block_output,
+                    hidden_states,
+                    prev_injection,
+                    norm_weight,
+                    w_down_inject,
+                    w_up,
+                    eps=eps,
+                    use_combine=True,
+                )
+                return out_h, out_blk, out_inj
+            out_h, xn = hc_mod.hc_combine_norm(
+                hidden_states, prev_block_output, prev_injection, norm_weight, eps, 4
+            )
+            down_all = F.linear(xn, w_down_inject)
+            lowrank = down_all[:, :256]
+            injection = down_all[:, 256:260]
+            lowrank = hc_mod.hc_silu(lowrank, 4)
+            gate = F.linear(lowrank, w_up)
+            out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
+            return out_h, out_blk, injection
+
+        @_combine_and_mix_with_inj.register_fake
+        def _combine_and_mix_with_inj_fake(
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor,
+            prev_injection: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down_inject: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            return (
+                hidden_states.new_empty(hidden_states.shape),
+                hidden_states.new_empty((rows, 2048)),
+                hidden_states.new_empty((rows, 4)),
+            )
+
+        @torch.library.custom_op(
+            "hcu_das_qwen4::hc_combine_and_mix_no_inj",
+            mutates_args=(),
+        )
+        def _combine_and_mix_no_inj(
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor,
+            prev_injection: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+                out_h, out_blk, _ = hc_combine_and_mix_tp1(
+                    prev_block_output,
+                    hidden_states,
+                    prev_injection,
+                    norm_weight,
+                    w_down,
+                    w_up,
+                    eps=eps,
+                    use_combine=False,
+                )
+                return out_h, out_blk
+            out_h, xn = hc_mod.hc_combine_norm(
+                hidden_states, prev_block_output, prev_injection, norm_weight, eps, 4
+            )
+            lowrank = F.linear(xn, w_down)
+            lowrank = hc_mod.hc_silu(lowrank, 4)
+            gate = F.linear(lowrank, w_up)
+            out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
+            return out_h, out_blk
+
+        @_combine_and_mix_no_inj.register_fake
+        def _combine_and_mix_no_inj_fake(
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor,
+            prev_injection: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            return (
+                hidden_states.new_empty(hidden_states.shape),
+                hidden_states.new_empty((rows, 2048)),
+            )
+
+        @torch.library.custom_op(
+            "hcu_das_qwen4::hc_mix_with_inj",
+            mutates_args=(),
+        )
+        def _mix_with_inj(
+            hidden_states: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down_inject: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+                _, out_blk, out_inj = hc_mix_tp1(
+                    hidden_states,
+                    norm_weight,
+                    w_down_inject,
+                    w_up,
+                    eps=eps,
+                    use_combine=True,
+                )
+                return out_blk, out_inj
+            xn = hc_mod.grouped_gemma_rmsnorm(hidden_states, norm_weight, eps, 4)
+            down_all = F.linear(xn, w_down_inject)
+            lowrank = down_all[:, :256]
+            injection = down_all[:, 256:260]
+            lowrank = hc_mod.hc_silu(lowrank, 4)
+            gate = F.linear(lowrank, w_up)
+            out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
+            return out_blk, injection
+
+        @_mix_with_inj.register_fake
+        def _mix_with_inj_fake(
+            hidden_states: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down_inject: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rows = hidden_states.size(0)
+            return (
+                hidden_states.new_empty((rows, 2048)),
+                hidden_states.new_empty((rows, 4)),
+            )
+
+        @torch.library.custom_op(
+            "hcu_das_qwen4::hc_mix_no_inj",
+            mutates_args=(),
+        )
+        def _mix_no_inj(
+            hidden_states: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> torch.Tensor:
+            rows = hidden_states.size(0)
+            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+                _, out_blk, _ = hc_mix_tp1(
+                    hidden_states,
+                    norm_weight,
+                    w_down,
+                    w_up,
+                    eps=eps,
+                    use_combine=False,
+                )
+                return out_blk
+            xn = hc_mod.grouped_gemma_rmsnorm(hidden_states, norm_weight, eps, 4)
+            lowrank = F.linear(xn, w_down)
+            lowrank = hc_mod.hc_silu(lowrank, 4)
+            gate = F.linear(lowrank, w_up)
+            return hc_mod.hc_gate_mix(xn, gate, 4)
+
+        @_mix_no_inj.register_fake
+        def _mix_no_inj_fake(
+            hidden_states: torch.Tensor,
+            norm_weight: torch.Tensor,
+            w_down: torch.Tensor,
+            w_up: torch.Tensor,
+            eps: float,
+        ) -> torch.Tensor:
+            rows = hidden_states.size(0)
+            return hidden_states.new_empty((rows, 2048))
+
+    return (
+        torch.ops.hcu_das_qwen4.hc_combine_and_mix_with_inj,
+        torch.ops.hcu_das_qwen4.hc_combine_and_mix_no_inj,
+        torch.ops.hcu_das_qwen4.hc_mix_with_inj,
+        torch.ops.hcu_das_qwen4.hc_mix_no_inj,
+    )
+
+
+def install_hc_combine_mix_tp1() -> None:
+    """Patch GatedResidual.combine_and_mix & mix to use pure-HIP hc_combine_mix_tp1 for decode
+    (T <= 256) and seamlessly keep BoltOPs v4 / Core for prefill (T > 256).
+    """
+    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
+        return
+    loaded = _load_hc_combine_mix_tp1()
+    if loaded is None:
+        return
+    from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
+
+    if getattr(GatedResidual.combine_and_mix, "_hcu_hc_tp1", False):
+        return
+
+    hc_combine_and_mix_tp1, hc_mix_tp1 = loaded
+    (
+        combine_and_mix_with_inj,
+        combine_and_mix_no_inj,
+        mix_with_inj,
+        mix_no_inj,
+    ) = _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1)
+
+    orig_combine_and_mix = GatedResidual.combine_and_mix
+    orig_mix = GatedResidual.mix
+
+    def _eligible(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.hc_lowrank == 256
+            and hidden_states.dim() == 2
+            and self.hc_norm.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+        )
+
+    @functools.wraps(orig_combine_and_mix)
+    def fused_combine_and_mix(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor,
+        prev_injection: torch.Tensor,
+    ):
+        if _eligible(self, hidden_states):
+            if self.use_combine:
+                w_down = self.input_mix_weight_down_block_inject.weight
+                if w_down.dtype == torch.bfloat16:
+                    return combine_and_mix_with_inj(
+                        hidden_states,
+                        prev_block_output,
+                        prev_injection,
+                        self.hc_norm.weight,
+                        w_down,
+                        self.input_mix_weight_up.weight,
+                        float(self.config.rms_norm_eps),
+                    )
+            else:
+                w_down = self.input_mix_weight_down.weight
+                if w_down.dtype == torch.bfloat16:
+                    out_h, out_blk = combine_and_mix_no_inj(
+                        hidden_states,
+                        prev_block_output,
+                        prev_injection,
+                        self.hc_norm.weight,
+                        w_down,
+                        self.input_mix_weight_up.weight,
+                        float(self.config.rms_norm_eps),
+                    )
+                    return out_h, out_blk, None
+        return orig_combine_and_mix(
+            self, hidden_states, prev_block_output, prev_injection
+        )
+
+    @functools.wraps(orig_mix)
+    def fused_mix(self, hidden_states: torch.Tensor):
+        if _eligible(self, hidden_states):
+            if self.use_combine:
+                w_down = self.input_mix_weight_down_block_inject.weight
+                if w_down.dtype == torch.bfloat16:
+                    out_blk, out_inj = mix_with_inj(
+                        hidden_states,
+                        self.hc_norm.weight,
+                        w_down,
+                        self.input_mix_weight_up.weight,
+                        float(self.config.rms_norm_eps),
+                    )
+                    return hidden_states, out_blk, out_inj
+            else:
+                w_down = self.input_mix_weight_down.weight
+                if w_down.dtype == torch.bfloat16:
+                    out_blk = mix_no_inj(
+                        hidden_states,
+                        self.hc_norm.weight,
+                        w_down,
+                        self.input_mix_weight_up.weight,
+                        float(self.config.rms_norm_eps),
+                    )
+                    return hidden_states, out_blk, None
+        return orig_mix(self, hidden_states)
+
+    fused_combine_and_mix._hcu_hc_tp1 = True
+    fused_mix._hcu_hc_tp1 = True
+    GatedResidual.combine_and_mix = fused_combine_and_mix
+    GatedResidual.mix = fused_mix
+    logger.info("Qwen4 patched GatedResidual -> hc_combine_mix_tp1 + boltops v4 full-range dispatch")
