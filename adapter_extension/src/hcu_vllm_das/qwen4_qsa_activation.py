@@ -5,6 +5,8 @@ from hcu_adapter.extensions import ExtensionSpec
 
 
 def activate(context):
+    import os
+    import torch
     from packaging.version import Version
     from vllm.platforms import current_platform
 
@@ -12,6 +14,17 @@ def activate(context):
         raise RuntimeError("HCU QSA requires vLLM 0.33")
     if not current_platform.is_rocm() or current_platform.device_name != "hcu":
         raise RuntimeError("HCU QSA requires the HCU platform")
+
+    # On gfx936, SharedExperts aux_stream inside FULL HIP graphs serializes with
+    # routed MoE and adds ~27 us/layer (~1.16 ms/step) of inter-stream barriers.
+    if torch.cuda.is_available():
+        arch = getattr(
+            torch.cuda.get_device_properties(torch.cuda.current_device()),
+            "gcnArchName",
+            "",
+        ).split(":")[0]
+        if arch == "gfx936":
+            os.environ.setdefault("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "1")
 
     from .attention.qwen4_qsa import install
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
