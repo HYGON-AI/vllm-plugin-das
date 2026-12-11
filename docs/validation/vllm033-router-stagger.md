@@ -28,13 +28,15 @@ maintained kernel/contract/L0 checks, real checkpoint consumer and qualified
 read separately; isolated kernel timing does not establish end-to-end speedup.
 
 The optional fused Top-6 binds only an unmodified `FusedTopKBiasRouter`
-instance with 384 experts, top_k=6, sigmoid/sqrtsoftplus scoring, no hash table
+instance with 384 experts, top_k=6, sqrtsoftplus scoring, no hash table
 and no fused shared-expert slots. Other routers retain Core behavior, including
 native EPLB processing around `_compute_routing`. All scoring, correction and
 vision bias, token IDs, index dtype, normalization and scaling are forwarded.
 Core's padding accessor trims an oversized mask; a short/malformed mask is
 passed to qualification unchanged, then falls back to native validation rather
 than silently dropping padding. Missing providers preserve the native method.
+Only FP32 logits are admitted by the companion provider; sigmoid, BF16 and
+FP16 retain native selection until separately qualified.
 
 `VLLM_HCU_USE_CUSTOM_OPS=0` disables both bindings. `HCU_VLLM_TOPK_384_K6=0`
 disables only fused selection. Switches also refuse the eager fast path after

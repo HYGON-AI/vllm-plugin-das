@@ -18,7 +18,7 @@ def _eligible_topk(router, method):
     return (type(router) is FusedTopKBiasRouter
             and method is FusedTopKBiasRouter._compute_routing
             and router.global_num_experts == 384 and router.top_k == 6
-            and router.scoring_func in ('sigmoid', 'sqrtsoftplus')
+            and router.scoring_func == 'sqrtsoftplus'
             and router._hash_indices_table is None
             and router.num_fused_shared_experts == 0)
 

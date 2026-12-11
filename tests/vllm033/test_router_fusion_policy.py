@@ -99,7 +99,7 @@ def test_owned_host_constructor_installs_live_projection_and_top6(routing, monke
     assert options['renormalize'] is False
 
 
-@pytest.mark.parametrize('reason', ['hash', 'shape', 'feature_off', 'master_off', 'shared_slots'])
+@pytest.mark.parametrize('reason', ['hash', 'shape', 'sigmoid', 'feature_off', 'master_off', 'shared_slots'])
 @torch.inference_mode()
 def test_active_top6_keeps_exact_native_fallback(routing, monkeypatch, reason):
     assert routing.binding.bind_topk_router(routing.moe)
@@ -108,6 +108,8 @@ def test_active_top6_keeps_exact_native_fallback(routing, monkeypatch, reason):
         routing.router._hash_indices_table = torch.zeros(1, 6, dtype=torch.int32)
     elif reason == 'shape':
         logits = torch.zeros(2, 383)
+    elif reason == 'sigmoid':
+        routing.router.scoring_func = 'sigmoid'
     elif reason == 'feature_off':
         monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
     elif reason == 'master_off':
