@@ -364,37 +364,59 @@ void qsa_hist_splitk_kernel(
     __syncthreads();
 
     const uint32_t* srow = scores_u32 + (int64_t)r * scores_stride;
-    uint32_t zc = 0u;
+
+    // Run-length coalesced per-thread accumulator: eliminates ALL LDS atomic bank
+    // contention when consecutive scores share a bucket (zeros, constant fill, or
+    // smooth/clustered real prompt scores!).
+    uint32_t run_bkt = 0u;
+    uint32_t run_cnt = 0u;
+    auto push_bkt = [&](uint32_t bkt, uint32_t cnt) {
+        if (bkt == run_bkt) {
+            run_cnt += cnt;
+        } else {
+            if (run_cnt > 0u) atomicAdd(&sHist[run_bkt], run_cnt);
+            run_bkt = bkt;
+            run_cnt = cnt;
+        }
+    };
 
     for (int idx = v4_start + tid; idx < v4_end; idx += 256) {
         uint4 v = reinterpret_cast<const uint4*>(srow)[idx];
-        if ((v.x | v.y | v.z | v.w) == 0u) {
-            zc += 4u;
+        uint32_t b0 = score_to_bucket1(v.x);
+        uint32_t b1 = score_to_bucket1(v.y);
+        uint32_t b2 = score_to_bucket1(v.z);
+        uint32_t b3 = score_to_bucket1(v.w);
+        if (b0 == b1 && b0 == b2 && b0 == b3) {
+            push_bkt(b0, 4u);
         } else {
-            if (v.x == 0u) zc += 1u; else atomicAdd(&sHist[score_to_bucket1(v.x)], 1u);
-            if (v.y == 0u) zc += 1u; else atomicAdd(&sHist[score_to_bucket1(v.y)], 1u);
-            if (v.z == 0u) zc += 1u; else atomicAdd(&sHist[score_to_bucket1(v.z)], 1u);
-            if (v.w == 0u) zc += 1u; else atomicAdd(&sHist[score_to_bucket1(v.w)], 1u);
+            push_bkt(b0, 1u);
+            push_bkt(b1, 1u);
+            push_bkt(b2, 1u);
+            push_bkt(b3, 1u);
         }
     }
     if (sp == hist_splits - 1) {
         int tail_start = total_v4 << 2;
         for (int c = tail_start + tid; c < vis; c += 256) {
-            uint32_t b = srow[c];
-            if (b == 0u) zc += 1u;
-            else atomicAdd(&sHist[score_to_bucket1(b)], 1u);
+            push_bkt(score_to_bucket1(srow[c]), 1u);
         }
     }
 
-    // Wave-reduce zc and flush ONCE per wave!
-    if (zc > 0u) {
-        zc += __shfl_xor(zc, 1, 64);
-        zc += __shfl_xor(zc, 2, 64);
-        zc += __shfl_xor(zc, 4, 64);
-        zc += __shfl_xor(zc, 8, 64);
-        zc += __shfl_xor(zc, 16, 64);
-        zc += __shfl_xor(zc, 32, 64);
-        if ((tid & 63) == 0) atomicAdd(&sHist[0], zc);
+    // Wave-reduce when all lanes in a wave hold the same bucket (e.g. zeros / const),
+    // otherwise flush directly!
+    uint32_t first_bkt = __shfl(run_bkt, 0, 64);
+    uint64_t same_mask = __ballot(run_bkt == first_bkt);
+    if (same_mask == ~0ull) {
+        uint32_t total = run_cnt;
+        total += __shfl_xor(total, 1, 64);
+        total += __shfl_xor(total, 2, 64);
+        total += __shfl_xor(total, 4, 64);
+        total += __shfl_xor(total, 8, 64);
+        total += __shfl_xor(total, 16, 64);
+        total += __shfl_xor(total, 32, 64);
+        if ((tid & 63) == 0 && total > 0u) atomicAdd(&sHist[first_bkt], total);
+    } else if (run_cnt > 0u) {
+        atomicAdd(&sHist[run_bkt], run_cnt);
     }
     __syncthreads();
 
@@ -587,6 +609,87 @@ void qsa_select_and_expand_kernel(
     const bool use_cand_buf = (cnt_eq1 <= (uint32_t)CAND_CAP);
     int32_t* c_idx = cand_idx_buf + (int64_t)r * CAND_CAP;
     uint32_t* c_val = cand_val_buf + (int64_t)r * CAND_CAP;
+
+    // Fast path for huge non-zero tied buckets (e.g. constant/clustered scores where
+    // cnt_eq1 > CAND_CAP): check exact min==max in one atomic-free pass; if all items
+    // in b1 share the exact same 32-bit score, take the last `need1` in reverse index
+    // order (100% deterministic parity, ZERO HIST2/HIST3 LDS atomic contention!).
+    if (!use_cand_buf) {
+        uint32_t t_min = 0xFFFFFFFFu;
+        uint32_t t_max = 0u;
+        const int vis_vec_f = vis & ~3;
+        for (int base = tid * 4; base < vis_vec_f; base += 512 * 4) {
+            uint4 v = *reinterpret_cast<const uint4*>(srow + base);
+            uint32_t vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t bits = vals[k];
+                uint32_t bkt = score_to_bucket1(bits);
+                if (bkt > b1) {
+                    uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                    if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = base + k;
+                } else if (bkt == b1) {
+                    if (bits < t_min) t_min = bits;
+                    if (bits > t_max) t_max = bits;
+                }
+            }
+        }
+        for (int c = vis_vec_f + tid; c < vis; c += 512) {
+            uint32_t bits = srow[c];
+            uint32_t bkt = score_to_bucket1(bits);
+            if (bkt > b1) {
+                uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
+            } else if (bkt == b1) {
+                if (bits < t_min) t_min = bits;
+                if (bits > t_max) t_max = bits;
+            }
+        }
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            uint32_t om = __shfl_xor(t_min, off, 64);
+            uint32_t ox = __shfl_xor(t_max, off, 64);
+            if (om < t_min) t_min = om;
+            if (ox > t_max) t_max = ox;
+        }
+        __shared__ uint32_t sMinW[8], sMaxW[8];
+        if ((tid & 63) == 0) {
+            sMinW[tid >> 6] = t_min;
+            sMaxW[tid >> 6] = t_max;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t gmin = sMinW[0], gmax = sMaxW[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sMinW[w] < gmin) gmin = sMinW[w];
+                if (sMaxW[w] > gmax) gmax = sMaxW[w];
+            }
+            sMeta[6] = gmin;
+            sMeta[7] = gmax;
+        }
+        __syncthreads();
+        if (sMeta[6] == sMeta[7]) {
+            if (cnt_gt1 == 0u && cnt_eq1 == (uint32_t)vis) {
+                sTopIdx[tid] = vis - 1 - tid;
+                __syncthreads();
+                expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+                return;
+            }
+            for (int base = vis - 1; base >= 0; base -= 512) {
+                if (sMeta[5] >= need1) break;
+                int c = base - tid;
+                bool ie = (c >= 0 && score_to_bucket1(srow[c]) == b1);
+                uint32_t eqp = warp_atomic_alloc(ie, &sMeta[5]);
+                if (ie && eqp < need1) sTopIdx[cnt_gt1 + eqp] = c;
+                __syncthreads();
+            }
+            expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+            return;
+        }
+        if (tid == 0) sMeta[4] = 0u;
+        __syncthreads();
+    }
 
     #pragma unroll
     for (int i = tid; i < HIST2_BINS; i += 512) sHist2[i] = 0u;
