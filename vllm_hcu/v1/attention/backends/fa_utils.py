@@ -736,7 +736,7 @@ def requires_e4m3_stride_aware_paged_attention(
 
 
 def run_paged_attention(
-    vendor: Callable[..., Any], kwargs: dict[str, Any]
+    vendor: Callable[..., Any], kwargs: dict[str, Any], *, allow_large_e4m3: bool = False,
 ) -> Any:
     """Adapt decode and MTP calls to the contiguous vendor PA ABI."""
     key_cache = kwargs.get("k")
@@ -773,9 +773,25 @@ def run_paged_attention(
     value, value_ratio = _page_view(arguments["v"])
     if key_ratio != value_ratio:
         raise ValueError("HCU PA requires K and V to have the same page stride")
-    if key_ratio is None or max(
-        key.numel() * key.element_size(), value.numel() * value.element_size(),
-    ) > torch.iinfo(torch.int32).max:
+    oversized = max(key.numel() * key.element_size(), value.numel() * value.element_size()) > torch.iinfo(torch.int32).max
+    verified_large = (
+        allow_large_e4m3 and key_ratio == 2
+        and kwargs.get("layout") == "bhsd"
+        and key.dtype == value.dtype == torch.float8_e4m3fn
+        and key.shape[1:] == value.shape[1:] == (8, 64, 128)
+        and kwargs["q"].dtype == torch.bfloat16
+        and kwargs["q"].shape[1:] == (32, 128)
+        and 1 <= kwargs["max_seqlen_q"] <= 4
+        and 1 <= kwargs["max_seqlen_k"] <= 8192
+        and kwargs.get("causal") is True
+        and kwargs.get("window_size", (-1, -1)) == (-1, -1)
+        and kwargs.get("softcap", 0.0) == 0.0
+        and not kwargs.get("return_softmax_lse", False)
+        and not kwargs.get("return_attn_probs", False)
+        and all(kwargs.get(name) is None for name in
+                ("q_descale", "k_descale", "v_descale", "alibi_slopes", "s_aux"))
+    )
+    if key_ratio is None or (oversized and not verified_large):
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
         # full cache. LSE consumers need the bounded B16 varlen composition;
