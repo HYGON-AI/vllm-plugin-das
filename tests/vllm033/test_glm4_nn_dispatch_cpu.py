@@ -13,6 +13,10 @@ from hcu_vllm_das import glm4_nn
 def worker(monkeypatch):
     monkeypatch.setattr(model_load, "_callbacks", model_load._Callbacks())
     monkeypatch.setattr(glm4_nn, "_active", False)
+    monkeypatch.setattr(glm4_nn, "_compile_publication", None)
+    from vllm import envs
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
+    envs.environment_variables.pop(glm4_nn.FACTOR, None)
     monkeypatch.setenv("HCU_DISABLE_OPS", "")
     config = SimpleNamespace(
         model_config=SimpleNamespace(

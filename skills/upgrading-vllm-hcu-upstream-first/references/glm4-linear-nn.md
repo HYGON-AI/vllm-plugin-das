@@ -1,6 +1,15 @@
 # GLM4 BF16 Linear NN layout
 Default enabled for this model-local Plugin on gfx936, BF16 glm4, PP1. Core logical weight shape, parameter identity and loader metadata remain [N,K]; post-load storage is contiguous [K,N] viewed as [N,K]. Only selected UnquantizedLinearMethod instances use NN matmul/addmm; no global Core GEMM or loader replacement. Model lifecycle uses the paired Adapter synchronous uni/mp post-load seam. Batch invariant execution and PP>1 are refused; quantized GLM4 and other model types are not converted. This model-local extension needs the paired Adapter lifecycle API and installed Plugin entry-point metadata; do not infer arbitrary worker/executor compatibility.
 Rollback in a fresh process: HCU_DISABLE_OPS=glm4_linear_nn bash test.sh. Changing the flag in a running process does not undo packed weights.
+Both enabled and disabled activation publish `VLLM_HCU_GLM4_NN_POLICY` to
+Core's `envs.environment_variables`. Its value includes the effective
+`glm4_linear_nn` switch and SHA256 of the GLM4 implementation and shared NN
+checkpoint boundary. The official AOT factors therefore isolate fresh-process
+on/off runs even with the same cache root; equivalent policy can reuse its key.
+Foreign factor ownership, a changed source identity or a live switch change
+fails the health check and requires a restart. CPU tests exercise the real
+`aot_compile_hash_factors()` in both switch directions, not HCU compiled-artifact
+execution; the latter remains a separate hardware gate.
 The paired Adapter must support `register_post_model_load(..., applies_to=...)`.
 GLM4 scope is evaluated before the public Worker/executor admission; unrelated
 models, quantized/non-BF16 models and non-gfx936 devices do not opt into this seam.

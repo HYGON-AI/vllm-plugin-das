@@ -4,8 +4,37 @@ import logging
 from hcu_adapter.extensions import ExtensionSpec
 
 OWNER = "glm4-bf16-linear-nn"
+FACTOR = "VLLM_HCU_GLM4_NN_POLICY"
 _active = False
+_compile_publication = None
 _log = logging.getLogger(__name__)
+
+
+def enabled():
+    from hcu_adapter.infra.kill_switch import op_disabled
+    return not op_disabled("glm4_linear_nn")
+
+
+def identity():
+    from hashlib import sha256
+    from pathlib import Path
+    source = b"".join(Path(__file__).with_name(name).read_bytes() for name in (
+        "glm4_nn.py", "nn_export.py",
+    ))
+    return "glm4-nn-v1:" + str(enabled()) + ":" + sha256(source).hexdigest()
+
+
+def _register_compile_factor():
+    global _compile_publication
+    from vllm import envs
+    if _compile_publication is not None:
+        check_health()
+        return
+    if FACTOR in envs.environment_variables:
+        raise RuntimeError("GLM4 NN found a foreign compile factor")
+    policy = identity()
+    envs.environment_variables[FACTOR] = identity
+    _compile_publication = envs.environment_variables, policy
 
 
 def nn_gemm(layer, x, weight, bias=None):
@@ -188,8 +217,11 @@ def after_load(context):
 
 def activate(context):
     global _active
-    from hcu_adapter.infra.kill_switch import op_disabled
-    if op_disabled("glm4_linear_nn"):
+    if _active:
+        check_health()
+        return
+    _register_compile_factor()
+    if not enabled():
         _active = True
         return
     if not str(context.vllm_version).startswith("0.33."):
@@ -202,6 +234,14 @@ def activate(context):
 def check_health():
     if not _active:
         raise RuntimeError("GLM4 NN lifecycle owner is not active")
+    from vllm import envs
+    if _compile_publication is None:
+        raise RuntimeError("GLM4 NN compile policy is not active")
+    registry, policy = _compile_publication
+    if (registry is not envs.environment_variables
+            or registry.get(FACTOR) is not identity
+            or identity() != policy):
+        raise RuntimeError("GLM4 NN compile policy changed owner; restart")
 
 
 def extension_spec():
