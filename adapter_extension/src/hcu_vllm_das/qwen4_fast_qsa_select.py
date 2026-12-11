@@ -79,8 +79,10 @@ def _load_fast_qsa_select_lib():
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int64,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int64,
         ctypes.c_int,
         ctypes.c_float,
         ctypes.c_void_p,
@@ -118,11 +120,15 @@ def _can_use_fast_select_reason(
     k_cache = indexer.compressed_key_cache.kv_cache
     if (
         k_cache.dtype != torch.bfloat16
-        or not k_cache.is_contiguous()
         or k_cache.ndim != 4
         or k_cache.shape[2:] != (1, 128)
+        or k_cache.stride(1) != 128
+        or k_cache.stride(3) != 1
     ):
-        return f"k_cache_dtype={k_cache.dtype}_contig={k_cache.is_contiguous()}_shape={tuple(k_cache.shape)}"
+        return (
+            f"k_cache_dtype={k_cache.dtype}_strides={tuple(k_cache.stride())}"
+            f"_shape={tuple(k_cache.shape)}"
+        )
     bt = metadata.block_table
     t2r = metadata.token_to_req
     qpos = metadata.logical_positions
@@ -135,12 +141,16 @@ def _can_use_fast_select_reason(
     ):
         return f"meta_dtypes=({bt.dtype},{t2r.dtype},{qpos.dtype},{seqlens.dtype})"
     if not (
-        bt.is_contiguous()
+        bt.ndim == 2
+        and bt.stride(1) == 1
         and t2r.is_contiguous()
         and qpos.is_contiguous()
         and seqlens.is_contiguous()
     ):
-        return f"meta_contig=({bt.is_contiguous()},{t2r.is_contiguous()},{qpos.is_contiguous()},{seqlens.is_contiguous()})"
+        return (
+            f"meta_contig=(bt_s={tuple(bt.stride())},{t2r.is_contiguous()},"
+            f"{qpos.is_contiguous()},{seqlens.is_contiguous()})"
+        )
     # Ensure compressed sequence length fits in static workspace stride
     if bt.shape[1] * k_cache.shape[1] > _SCORES_STRIDE:
         return f"stride_exceeded={bt.shape[1]}*{k_cache.shape[1]}>{_SCORES_STRIDE}"
@@ -226,8 +236,10 @@ def install_fast_qsa_select() -> None:
                 query.shape[0],
                 k_cache.shape[0],
                 k_cache.shape[1],
+                k_cache.stride(0),
                 bt.shape[0],
                 bt.shape[1],
+                bt.stride(0),
                 _SCORES_STRIDE,
                 _INV_SQRT_128,
                 stream,

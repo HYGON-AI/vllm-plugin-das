@@ -367,8 +367,13 @@ def _install_dp2_draft_lockstep_hooks() -> None:
         mm_inputs=None,
         skip_sample=False,
     ):
+        # Note: SpeculatorCudaGraphManager.capture calls forward_fn(CUDAGraphMode.NONE)
+        # inside `with torch.cuda.graph(...)` for FULL graph capture, whereas PIECEWISE
+        # capture only captures compiled regions inside `_run_model` (never `sample_draft`).
+        # Therefore `torch.cuda.is_current_stream_capturing()` uniquely identifies lockstep
+        # FULL-graph capture of `_prefill` / `_generate_draft`.
         enable = (
-            cudagraph_runtime_mode == CUDAGraphMode.FULL
+            torch.cuda.is_current_stream_capturing()
             and not skip_sample
             and _DP2_LM_HEAD_COMM is not None
         )
@@ -413,7 +418,7 @@ def _install_dp2_draft_lockstep_hooks() -> None:
         num_speculative_steps,
     ):
         enable = (
-            cudagraph_runtime_mode == CUDAGraphMode.FULL
+            torch.cuda.is_current_stream_capturing()
             and _DP2_LM_HEAD_COMM is not None
         )
         if not enable:

@@ -185,7 +185,9 @@ void qsa_score_vmmac_kernel(
     uint32_t* __restrict__ scores_u32,
     int num_pages,
     int comp_page_size,
+    int64_t k_page_stride_u16,
     int page_table_width,
+    int64_t pt_row_stride,
     int scores_stride,
     int num_splits,
     float score_inv_scale
@@ -237,8 +239,8 @@ void qsa_score_vmmac_kernel(
     }
     __syncthreads();
 
-    const int32_t* pt_row = page_table_ptr + (int64_t)req_id * page_table_width;
-    const int64_t page_stride_u16 = (int64_t)comp_page_size * K_DIM;
+    const int32_t* pt_row = page_table_ptr + (int64_t)req_id * pt_row_stride;
+    const int64_t page_stride_u16 = k_page_stride_u16;
 
     uint32_t* rp0 = scores_u32 + (int64_t)r0 * scores_stride;
     uint32_t* rp1 = (n_tok > 1) ? (scores_u32 + (int64_t)r1 * scores_stride) : rp0;
@@ -763,8 +765,10 @@ int fast_qsa_select_launch(
     int num_rows,
     int num_pages,
     int comp_page_size,
+    int64_t k_page_stride_u16,
     int num_requests,
     int page_table_width,
+    int64_t pt_row_stride,
     int scores_stride,
     float score_inv_scale,
     void* stream_ptr
@@ -807,7 +811,9 @@ int fast_qsa_select_launch(
         reinterpret_cast<uint32_t*>(scores_u32_ws),
         num_pages,
         comp_page_size,
+        k_page_stride_u16,
         page_table_width,
+        pt_row_stride,
         scores_stride,
         num_splits,
         score_inv_scale
