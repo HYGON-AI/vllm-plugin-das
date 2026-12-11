@@ -1,0 +1,188 @@
+{
+  "accepted": true,
+  "model": "Qwen3.8-27B",
+  "run": "gdn-native-20261207-r1",
+  "humaneval": {
+    "tasks": 164,
+    "passed": 159,
+    "accuracy": 0.9695121951219512
+  },
+  "protocol": {
+    "batch": 64,
+    "seed": 42,
+    "max_tokens": 16384,
+    "repeat": 1,
+    "review_timeout": 30,
+    "thinking": false,
+    "threshold": 0.9
+  },
+  "environment": {
+    "arch": "gfx936",
+    "TP": 2,
+    "KV": "fp8_e5m2",
+    "MTP": 3,
+    "runner": "MRV2",
+    "Graph": "default"
+  },
+  "source_binding": {
+    "base": "1f405c7a0a659d13a40dbb347ea7578bbace4abc",
+    "source": "/public/home/muyufan/workspace/vllm_033/review-gdn-provider/latest-20261206",
+    "wip": {
+      "adapter_extension/pyproject.toml": "5b192c98b4276bbe5a222ec01ec1cb72b637a3e4fb46de1cf49ea87bb9226f36",
+      "adapter_extension/src/hcu_vllm_das/qwen38_gdn_prefill.py": "91608b14fb07ac3b5d1fd567afe7adcc2afdc5ddabc250b43a751d6345de538a",
+      "tests/vllm033/test_qwen38_gdn_prefill.py": "0d15d6972eaf9dadf35d5a81e4c5ff2249d124cf9433e941d8895db1aa672bb0",
+      "tests/vllm033/test_package_boundary.py": "7aa8f8a97beac2ffa69889cf01a5e61398d7903e24c8a3788b2de0ce28eb974c"
+    },
+    "state": "GDN unqualified; strict long-state numeric failures retained; no model acceptance"
+  },
+  "plugin_wheel": {
+    "passed": true,
+    "wheel": "/public/home/muyufan/workspace/vllm_033/evidence/gdn-latest-qsa-20261206/wheels/hcu_vllm_das_plugin-0.33.0-py3-none-any.whl",
+    "sha256": "c42d814d46e012a976736bfe5a53ef058d643e462a73c58be5fab14cba99f497",
+    "state": "packaging only; GDN numerical/model gates pending"
+  },
+  "installed": {
+    "vllm": {
+      "version": "0.33.0+dtk2610.torch2130.261204.g6d95a5.mtp2d.r1",
+      "RECORD_sha256": "6fee1f1349a6eedf2843bad9797ead5b3209581e8f093d6ca222501c10e7dffe"
+    },
+    "hcu-adapter": {
+      "version": "0.0.1+dtk2610.torch2130.261204.flashgap.r3",
+      "RECORD_sha256": "a6cf3982f4542e6f2655dfcd3597d18336f8c51ccf1d67b080922ba0b381ab61"
+    },
+    "sgl-kernel": {
+      "version": "0.0.1+dtk2610.torch2130.261204.flashgap.r3",
+      "RECORD_sha256": "1ab5bfd69e8a9cc24eade7481e589bc441612415ed78e94401f6d27b15951feb"
+    },
+    "hcu-vllm-das-plugin": {
+      "version": "0.33.0",
+      "RECORD_sha256": "f78ced5fa1e6c570fa69b27cfb9f386b8ee71e039c0d981014f138cbff25e586"
+    },
+    "aiter": {
+      "version": "0.1.9+dtk2610.torch2130.261205.gb9a94d3.gdn.native.r2",
+      "RECORD_sha256": "a64203329c2dc394bdc2049e7372d113d9618100c8ecb2036a9303a802a69965"
+    }
+  },
+  "cpu_passed": 29,
+  "full_chain_strict_numeric_cases": 6,
+  "full_chain_changed_input_graph_cases": 6,
+  "worker_bindings": [
+    {
+      "rank": 0,
+      "state": {
+        "enabled": true,
+        "model_scope": true,
+        "native_host_calls": 13200,
+        "identity": "a94ca001761fe7a48606c1a45463e829afb3eb5bf9246d064d376662e5e99c28"
+      }
+    },
+    {
+      "rank": 1,
+      "state": {
+        "enabled": true,
+        "model_scope": true,
+        "native_host_calls": 13200,
+        "identity": "a94ca001761fe7a48606c1a45463e829afb3eb5bf9246d064d376662e5e99c28"
+      }
+    }
+  ],
+  "server_returncode": 0,
+  "checkpoint": {
+    "assets": 30,
+    "manifest_sha256": "4d8c215ee7b057cd9579f855236e437f96fbfe330642556e51f8dc6d058bbf84",
+    "fresh_before": true,
+    "fresh_after": true
+  },
+  "prefixes": {
+    "prefix-r1": {
+      "exact": true,
+      "warm_hits": 5248.0,
+      "cold_hits": 0.0
+    },
+    "prefix-varied-r1": {
+      "exact": true,
+      "warm_hits": 5312.0,
+      "cold_hits": 0.0
+    },
+    "prefix-chat-r1": {
+      "exact": true,
+      "warm_hits": 5312.0,
+      "cold_hits": 0.0
+    }
+  },
+  "full_chain_cases": [
+    {
+      "case": "4-12-0",
+      "max_abs": [
+        6.103515625e-05,
+        0.00016672536730766296
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "case": "4-12-1",
+      "max_abs": [
+        6.103515625e-05,
+        0.0001435745507478714
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "case": "8-24-0",
+      "max_abs": [
+        6.103515625e-05,
+        0.00013792142271995544
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "case": "8-24-1",
+      "max_abs": [
+        6.103515625e-05,
+        0.00018806010484695435
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "case": "16-48-0",
+      "max_abs": [
+        6.103515625e-05,
+        0.00028386153280735016
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "case": "16-48-1",
+      "max_abs": [
+        6.103515625e-05,
+        0.0001969505101442337
+      ],
+      "graph_exact": [
+        true,
+        true
+      ]
+    }
+  ],
+  "split_baseline": {
+    "official": "91d593c23731f0e2b35e2fc055a3bfa9b5833cc5",
+    "qsa_commit_included": false,
+    "historical_accepted_commit": "eab471cba72c3871acad38270c3c659c2534e031",
+    "standalone_model_qualified": false,
+    "reason": "Original accepted=true above applies only to its original source_binding; split keeps four GDN source/test bytes unchanged. New source tuple requires requalification."
+  }
+}

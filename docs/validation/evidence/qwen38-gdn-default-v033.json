@@ -1,0 +1,140 @@
+{
+  "base": "c7cb8a30d2fb3d7e158c9393518431c37b850def",
+  "status": "component-qualified; final R3 model evaluation pending",
+  "source_binding": {
+    "base": "c7cb8a30d2fb3d7e158c9393518431c37b850def",
+    "source": "/public/home/muyufan/workspace/vllm_033/delivery-repos/qwen38-gdn/vllm-plugin-das",
+    "changed_files": {
+      "adapter_extension/src/hcu_vllm_das/qwen38_gdn_prefill.py": "283911ff4817da8d8f0d2aa805067f535986e97a510e903d1d6c2999c9304553",
+      "tests/vllm033/test_qwen38_gdn_prefill.py": "b4a8826ed7fa6c9f36e1436c9ea3d77f30ef25e4044ef7e39c6a3fa25e7f8226"
+    },
+    "switch": "unset",
+    "install_scope": "Plugin-only isolated overlay over frozen R2 Core/Adapter/kernel/AITER"
+  },
+  "cpu": {
+    "passed": 44,
+    "failed": 0,
+    "skipped": 0
+  },
+  "payload": {
+    "passed": true,
+    "runtime_sha256": "283911ff4817da8d8f0d2aa805067f535986e97a510e903d1d6c2999c9304553",
+    "wheel_sha256": "8d2fe39f9fbadf69af984d869edbf758054214e2ae407b9a69f03b6b0a2c7acd",
+    "installed_source_equal": true
+  },
+  "installed": {
+    "passed": true,
+    "wheel": "/public/home/muyufan/workspace/vllm_033/evidence/gdn-default-on-609-r3-20261207/wheels/hcu_vllm_das_plugin-0.33.0-py3-none-any.whl",
+    "sha256": "8d2fe39f9fbadf69af984d869edbf758054214e2ae407b9a69f03b6b0a2c7acd",
+    "roots": {
+      "vllm": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "hcu-adapter": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "sgl-kernel": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "aiter": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "hcu-vllm-das-plugin": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r3-20261207/lib/python3.12/site-packages"
+    },
+    "scope": "new Plugin wheel over read-only frozen four paired distributions; not a new five-wheel install"
+  },
+  "records": [
+    {
+      "distribution": "vllm",
+      "version": "0.33.0+dtk2610.torch2130.261204.g6d95a5.mtp2d.r1",
+      "root": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "RECORD_sha256": "4bab10b568a688c704ba94509ef394f4ce66f08215c3fbe8fafb7086fa96cd83",
+      "hashed_files_checked": 3604,
+      "bad": []
+    },
+    {
+      "distribution": "hcu-adapter",
+      "version": "0.0.1+dtk2610.torch2130.261204.flashgap.r3",
+      "root": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "RECORD_sha256": "a6cf3982f4542e6f2655dfcd3597d18336f8c51ccf1d67b080922ba0b381ab61",
+      "hashed_files_checked": 383,
+      "bad": []
+    },
+    {
+      "distribution": "sgl-kernel",
+      "version": "0.0.1+dtk2610.torch2130.261204.flashgap.r3",
+      "root": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "RECORD_sha256": "1ab5bfd69e8a9cc24eade7481e589bc441612415ed78e94401f6d27b15951feb",
+      "hashed_files_checked": 36,
+      "bad": []
+    },
+    {
+      "distribution": "hcu-vllm-das-plugin",
+      "version": "0.33.0",
+      "root": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r3-20261207/lib/python3.12/site-packages",
+      "RECORD_sha256": "2edbf9340b17d2e21a74755d7d3fe2e7966da9c0f6b81480a8260b33c1983e00",
+      "hashed_files_checked": 330,
+      "bad": []
+    },
+    {
+      "distribution": "aiter",
+      "version": "0.1.9+dtk2610.torch2130.261205.gb9a94d3.gdn.native.r2",
+      "root": "/public/home/muyufan/workspace/vllm_033/.venv-gdn-default-609-r2-20261207/lib/python3.12/site-packages",
+      "RECORD_sha256": "a64203329c2dc394bdc2049e7372d113d9618100c8ecb2036a9303a802a69965",
+      "hashed_files_checked": 7606,
+      "bad": []
+    }
+  ],
+  "real_int32_native": {
+    "passed": true,
+    "scope": "installed-wheel actual Qwen ModelConfig, official runner construction through public Adapter registry and native H leaf; no weights/service/HumanEval qualification",
+    "state": {
+      "enabled": true,
+      "model_scope": true,
+      "native_host_calls": 1,
+      "identity": "3cacebc915587d03192459d3f02e18965dac51f0f299d71b8eb7ae7675198cb8"
+    },
+    "compile_factor": "qwen-gdn-h-v1:1:None:3cacebc915587d03192459d3f02e18965dac51f0f299d71b8eb7ae7675198cb8",
+    "max_abs": [
+      0.0009765625,
+      0.0009765625,
+      0.00012588780373334885
+    ],
+    "runner_mro": [
+      "hcu_vllm_das.qwen38_gdn_prefill.QwenGdnGuardedRunner",
+      "hcu_vllm_das.qwen38_gdn_prefill._ReplayGuard",
+      "vllm.v1.worker.gpu.model_runner.GPUModelRunner",
+      "vllm.v1.worker.lora_model_runner_mixin.LoRAModelRunnerMixin",
+      "builtins.object"
+    ],
+    "actual_runner_refused_policy_change_before_core_execution": true
+  },
+  "changed_metadata_graph": {
+    "passed": true,
+    "cases": [
+      {
+        "with_state": false,
+        "offset_dtype": "torch.int32",
+        "changed_metadata_graph_exact": [
+          true,
+          true
+        ],
+        "state": {
+          "enabled": true,
+          "model_scope": true,
+          "native_host_calls": 6,
+          "identity": "3cacebc915587d03192459d3f02e18965dac51f0f299d71b8eb7ae7675198cb8"
+        }
+      },
+      {
+        "with_state": true,
+        "offset_dtype": "torch.int32",
+        "changed_metadata_graph_exact": [
+          true,
+          true
+        ],
+        "state": {
+          "enabled": true,
+          "model_scope": true,
+          "native_host_calls": 12,
+          "identity": "3cacebc915587d03192459d3f02e18965dac51f0f299d71b8eb7ae7675198cb8"
+        }
+      }
+    ]
+  },
+  "model_run": "Qwen3.8-27B/gdn-default-609-20261207-r3",
+  "model_accepted": false,
+  "note": "Do not substitute historical R2 or combined-branch accuracy for this R3 commit."
+}
