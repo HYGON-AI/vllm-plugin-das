@@ -42,13 +42,10 @@ direct_register_custom_op(op_name="hcu_qwq_silu_and_mul",
                          op_func=lightop_silu, fake_impl=fake_silu, mutates_args=[])
 
 class QwQSiluAndMul(SiluAndMul):
-    @staticmethod
-    def forward_native(x):
-        return torch.ops.vllm.hcu_qwq_silu_and_mul(x)
     def forward_cuda(self, x):
-        return self.forward_native(x)
+        return torch.ops.vllm.hcu_qwq_silu_and_mul(x)
     def forward_hip(self, x):
-        return self.forward_native(x)
+        return self.forward_cuda(x)
 
 def is_target(config):
     m = config.model_config
@@ -84,12 +81,15 @@ class HcuQwQForCausalLM(Qwen2ForCausalLM):
                 method = copy.copy(module.quant_method)
                 method.__class__ = QwQNNMethod
                 module.quant_method = method
-        for layer in self.model.layers:
-            if hasattr(layer, "mlp"):
-                if type(layer.mlp.act_fn) is not SiluAndMul:
-                    raise RuntimeError("QwQ found a foreign activation provider")
-                layer.mlp.act_fn = QwQSiluAndMul()
+        lightop_enabled = SiluAndMul.enabled()
+        if lightop_enabled:
+            for layer in self.model.layers:
+                if hasattr(layer, "mlp"):
+                    if type(layer.mlp.act_fn) is not SiluAndMul:
+                        raise RuntimeError("QwQ found a foreign activation provider")
+                    layer.mlp.act_fn = QwQSiluAndMul()
         from vllm.logger import init_logger
         init_logger(__name__).info_once(
-            "HCU QwQ: Core TP loaders + NN physical weights + LightOp SwiGLU; "
-            "Core compiled RMSNorm retained")
+            "HCU QwQ: Core TP loaders + NN physical weights + %s SwiGLU; "
+            "Core compiled RMSNorm retained",
+            "LightOp" if lightop_enabled else "Core native")

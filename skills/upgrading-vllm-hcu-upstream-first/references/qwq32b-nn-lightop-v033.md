@@ -1,5 +1,54 @@
 # QwQ dense port
 
+## Respect the Core SwiGLU opt-out
+
+Use Core's `SiluAndMul.enabled()` policy before replacing a QwQ MLP's
+activation. With `custom_ops=["all", "-silu_and_mul"]` or `["none"]`, retain
+the original Core activation instance and its native/compiled-native path.
+Keep the independent NN linear-weight optimization enabled. Explicit
+`["none", "+silu_and_mul"]` still selects the LightOp provider.
+
+The QwQ subclass must inherit Core's `forward_native`; only its CUDA/HIP
+methods call the LightOp custom op. Do not alias native to a vendor operator:
+Core can select native when custom ops are disabled, including for direct
+construction of the subclass. Log the selected SwiGLU policy accurately.
+
+Run `tests/vllm033/test_qwq_admission_cpu.py` with real Core configuration and
+dispatch, while an import guard makes LightOp unavailable. Cover BF16 decode,
+prefill and batched inputs, exact native output and input preservation,
+disabled-op bookkeeping, original activation identity and retained NN layout.
+Enabled CUDA/HIP dispatch tests use a vendor leaf double; they do not qualify
+LightOp numerics or device Graph execution. Model-construction tests isolate
+base-model allocation and TP identity, not the dispatch or NN implementation.
+
+2026-12-11: the pre-fix source fails all eight opt-out checks; the two enabled
+construction controls pass. After repair, the 14 new cases pass and the
+selected QwQ/admission/activation/composition/NN/UVA/export CPU regression
+passes 104 cases. These are source-Python CPU contracts using installed native
+binaries, not a rebuilt wheel or a new full-model accuracy result.
+
+The source tier also passes 17 cases. A subsequent BW1100 TP2 startup uses
+the unchanged model script: FLASH_ATTN, fp8_e4m3 KV, default compiled Graph,
+hermes/deepseek_r1 parsers, 16384 batched tokens and 64 sequences. Health and
+one HTTP generation request pass (32 completion tokens). The effective Core
+configuration has base mode `none`; both rank graphs retain NN source
+locations and 64 native SiLU calls, with zero LightOp custom-op calls. This
+qualifies the native opt-out path, not an explicitly enabled LightOp device
+run. The tested `qwq_dense.py` SHA256 is
+`2873765d46db1fc5508f4db12e83783b66afbdf6c3b231cc0a0e3059cfadb4e3`.
+All runtime-source and serving-script hashes match before/after. The legacy
+helper's aggregate remains false because the Skill documentation changed its
+Git-status fingerprint during startup; keep that raw receipt and the separate
+runtime-hash comparison instead of rewriting it or claiming every gate passed.
+
+The original script's SIGTERM cleanup still logs `EngineDeadError`, forced
+EngineCore termination and nanobind leak warnings, as in the preceding
+startup run. Both allocated cards return to 3 MiB / 0% utilization, with no
+remaining service/worker or listener. Startup, request completion and resource
+release pass; clean shutdown is not qualified. HumanEval is not rerun at the
+user's request. This fix and its tests use AI assistance; remote CI remains
+a separate gate.
+
 ## Preserve live NN storage during sharded reload
 
 The sharded saver fix alone does not qualify in-place reload. Core's original
