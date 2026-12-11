@@ -150,7 +150,13 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         tensor_architecture = _device_architecture(hidden_states.device)
         if tensor_architecture is None or tensor_architecture != published_architecture:
             raise ValueError('INT8 ASM tensor device differs from the published provider architecture')
-        if (expert_tokens_meta is not None or apply_router_weight_on_input
+        allow_ht_meta = (
+            self.moe_config.moe_parallel_config.all2all_backend
+            == 'deepep_high_throughput'
+            and isinstance(expert_tokens_meta, mk.ExpertTokensMetadata)
+        )
+        if ((expert_tokens_meta is not None and not allow_ht_meta)
+                or apply_router_weight_on_input
                 or a1q_scale is not None or a2_scale is not None
                 or global_num_experts != self.moe_config.num_experts):
             raise ValueError('INT8 ASM received an unsupported routing/quantization contract')
