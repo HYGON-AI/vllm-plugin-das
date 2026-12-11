@@ -1,0 +1,214 @@
+{
+  "run_id": "qwen38_gdn_c64_retry_20261211_162407",
+  "phase": "complete",
+  "model": "Qwen3.8-27B-Channel-FP8",
+  "workload": "Pure text4096->1024;2*C measured requests;separate C-request warmup output64",
+  "configuration": "MTP3,FP8 KV,FP32 SSM,original LightOp GEMM,BoltOps GDN decode,profiler off",
+  "scope": "C1..32 from previous boot;C64 rerun after reboot with same configuration",
+  "rows": [
+    {
+      "completed": 2,
+      "failed": 0,
+      "duration": 44.46710279299987,
+      "mean_ttft_ms": 1162.140736999845,
+      "mean_tpot_ms": 20.596810808406868,
+      "output_throughput": 46.05651979472793,
+      "total_output_tokens": 2048,
+      "concurrency": 1,
+      "spec_acceptance": 82.82312925170068,
+      "spec_length": 3.4846938775510203,
+      "start_time": "2026-12-11T15:49:37.641232+08:00",
+      "finish_time": "2026-12-11T15:50:39.985714+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 92.53,
+      "dcu_h200_pct": 49.77468906811622
+    },
+    {
+      "completed": 4,
+      "failed": 0,
+      "duration": 62.89753113699953,
+      "mean_ttft_ms": 1580.3829324997878,
+      "mean_tpot_ms": 28.272637370234637,
+      "output_throughput": 65.12179295365894,
+      "total_output_tokens": 4096,
+      "concurrency": 2,
+      "spec_acceptance": 50.05090612909794,
+      "spec_length": 2.5015271838729385,
+      "start_time": "2026-12-11T15:51:08.254876+08:00",
+      "finish_time": "2026-12-11T15:52:28.725270+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 161.16,
+      "dcu_h200_pct": 40.40816142570051
+    },
+    {
+      "completed": 8,
+      "failed": 0,
+      "duration": 65.14393475799989,
+      "mean_ttft_ms": 2528.5165097499203,
+      "mean_tpot_ms": 26.127036699902128,
+      "output_throughput": 125.75230572780217,
+      "total_output_tokens": 8192,
+      "concurrency": 4,
+      "spec_acceptance": 64.13366630990606,
+      "spec_length": 2.924009989297182,
+      "start_time": "2026-12-11T15:53:05.054981+08:00",
+      "finish_time": "2026-12-11T15:54:31.606967+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 343.21,
+      "dcu_h200_pct": 36.640047122112456
+    },
+    {
+      "completed": 16,
+      "failed": 0,
+      "duration": 92.28008191599929,
+      "mean_ttft_ms": 4228.739079125035,
+      "mean_tpot_ms": 37.8148276673387,
+      "output_throughput": 177.54643970639327,
+      "total_output_tokens": 16384,
+      "concurrency": 8,
+      "spec_acceptance": 46.02228682170543,
+      "spec_length": 2.380668604651163,
+      "start_time": "2026-12-11T15:55:05.875856+08:00",
+      "finish_time": "2026-12-11T15:56:58.648630+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 624.33,
+      "dcu_h200_pct": 28.437915798759192
+    },
+    {
+      "completed": 32,
+      "failed": 0,
+      "duration": 123.33792115300002,
+      "mean_ttft_ms": 6839.908842625078,
+      "mean_tpot_ms": 47.83250999132451,
+      "output_throughput": 265.67660370529086,
+      "total_output_tokens": 32768,
+      "concurrency": 16,
+      "spec_acceptance": 52.0385567278885,
+      "spec_length": 2.561156701836655,
+      "start_time": "2026-12-11T15:57:41.084880+08:00",
+      "finish_time": "2026-12-11T16:00:04.085611+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 1054.38,
+      "dcu_h200_pct": 25.19742443002436
+    },
+    {
+      "completed": 64,
+      "failed": 0,
+      "duration": 185.90539577400068,
+      "mean_ttft_ms": 11470.671818765666,
+      "mean_tpot_ms": 72.11520638975443,
+      "output_throughput": 352.5233881843325,
+      "total_output_tokens": 65536,
+      "concurrency": 32,
+      "spec_acceptance": 51.25753293845896,
+      "spec_length": 2.5377259881537686,
+      "start_time": "2026-12-11T16:01:06.706853+08:00",
+      "finish_time": "2026-12-11T16:04:36.524309+08:00",
+      "source_run": "qwen38_gdn_sweep_20261211_154337",
+      "h200_tps": 1888.13,
+      "dcu_h200_pct": 18.670504053446134
+    },
+    {
+      "completed": 128,
+      "failed": 0,
+      "duration": 321.2656847070001,
+      "mean_ttft_ms": 20747.997301539053,
+      "mean_tpot_ms": 126.19455114264116,
+      "output_throughput": 407.9863061613317,
+      "total_output_tokens": 131072,
+      "concurrency": 64,
+      "spec_acceptance": 51.16418487719977,
+      "spec_length": 2.5349255463159928,
+      "start_time": "2026-12-11T16:33:34.680482+08:00",
+      "finish_time": "2026-12-11T16:39:24.899197+08:00",
+      "source_run": "qwen38_gdn_c64_retry_20261211_162407",
+      "h200_tps": 2216.5,
+      "dcu_h200_pct": 18.40678123895022
+    }
+  ],
+  "c64_run_thermal_peaks_including_init_warmup": {
+    "5": {
+      "samples": 4660,
+      "frequencies_mhz": [
+        800.0
+      ],
+      "chip_hotpot_c_sampled_peak": 67.75,
+      "hbm_hotpot_c_sampled_peak": 56.0,
+      "total_power_w_sampled_peak": 322.245
+    },
+    "6": {
+      "samples": 4660,
+      "frequencies_mhz": [
+        800.0
+      ],
+      "chip_hotpot_c_sampled_peak": 70.75,
+      "hbm_hotpot_c_sampled_peak": 59.0,
+      "total_power_w_sampled_peak": 206.955
+    }
+  },
+  "c64_complete": true,
+  "hardware_fault": false,
+  "error": null,
+  "cleanup_error": null,
+  "averages": {
+    "mean_ttft_ms": 6936.908174472055,
+    "mean_tpot_ms": 51.27908286708606,
+    "output_throughput": 205.80905089050535,
+    "h200_tps": 911.4628571428572,
+    "dcu_h200_pct": 31.076503305301298,
+    "sum_throughput_ratio_pct": 22.580080941054526,
+    "scope": "Arithmetic mean across seven concurrency stages; sum_throughput_ratio is separate and not an aggregate benchmark"
+  },
+  "c64_final_health": {
+    "run_id": "qwen38_gdn_c64_retry_20261211_162407",
+    "verified": true,
+    "boot_id": "f7410080-0839-4153-86bd-e95b82873602",
+    "measured_requests": 128,
+    "measured_output_tokens": 131072,
+    "warmup_requests": 64,
+    "failed_requests": 0,
+    "smoke_passed": true,
+    "kernel_faults": [],
+    "gpu_free": true,
+    "port_closed": true,
+    "profiler_off": true
+  },
+  "initial_c64_attempt": {
+    "status": "interrupted, excluded from performance table",
+    "last_downloaded_progress": "66/128",
+    "console_confirmation": "stuck or rebooting",
+    "cause": "undetermined; no VMFault recorded in downloaded logs"
+  },
+  "bs1_audit": {
+    "duration": 44.46710279299987,
+    "completed": 2,
+    "failed": 0,
+    "input_lens": [
+      4148,
+      4148
+    ],
+    "output_lens": [
+      1024,
+      1024
+    ],
+    "latencies": [
+      20.199220286000127,
+      24.26613610200002
+    ],
+    "ttfts": [
+      1.1453448290003507,
+      1.1789366449993395
+    ],
+    "total_input_tokens": 8296,
+    "total_output_tokens": 2048,
+    "spec_decode_acceptance_rate": 82.82312925170068,
+    "spec_decode_acceptance_length": 3.4846938775510203
+  },
+  "limitations": [
+    "Each stage is a single run with2*C measured requests and different random seed.",
+    "C1..32 and C64 were measured on different boots.",
+    "H200 reference supplied by user; software,MTP,frequency not independently verified.",
+    "No full dataset accuracy or long-running stability qualification.",
+    "Result data predates the documentation scripts; shell syntax and equivalent command construction checked without GPU execution."
+  ]
+}
