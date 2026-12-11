@@ -2,6 +2,7 @@
 
 import importlib
 import importlib.util
+import os
 from types import SimpleNamespace
 import weakref
 
@@ -143,15 +144,19 @@ def test_state_dict_only_checkpoint_keeps_official_saver_contract(exporter, tmp_
 
 
 @pytest.mark.parametrize("weights_per_shard", [1, 2])
-def test_nn_cpu_copies_are_released_between_shards(exporter, tmp_path, monkeypatch, weights_per_shard):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_nn_cpu_copies_are_released_between_shards(
+    exporter, tmp_path, monkeypatch, weights_per_shard, mixed,
+):
     import safetensors.torch
 
     owner, core, original = exporter
     model = torch.nn.Module()
     for index in range(8):
         weight = torch.arange(1024, dtype=torch.bfloat16).reshape(32, 32) + index
-        parameter = torch.nn.Parameter(weight.t().contiguous().t())
-        parameter._hcu_qwen2_nn_layout = True
+        marked = not mixed or index % 2 == 0
+        parameter = torch.nn.Parameter(weight.t().contiguous().t() if marked else weight)
+        parameter._hcu_qwen2_nn_layout = marked
         model.register_parameter("weight_" + str(index), parameter)
     tracked = {}
     original_to = torch.Tensor.to
@@ -191,7 +196,85 @@ def test_nn_cpu_copies_are_released_between_shards(exporter, tmp_path, monkeypat
     assert exported.keys() == model.state_dict().keys()
     for name, tensor in model.state_dict().items():
         torch.testing.assert_close(exported[name], tensor, rtol=0, atol=0)
-        assert tensor.stride() == (1, 32)
+        expected_stride = (1, 32) if not mixed or int(name.split("_")[-1]) % 2 == 0 else (32, 1)
+        assert tensor.stride() == expected_stride
+
+
+def assert_mixed_export_stages_cpu_copies(exporter, tmp_path, monkeypatch, device, max_size, tied):
+    import safetensors.torch
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    model = make_model(tied).to(device)
+    model.embedding = torch.nn.Embedding(5, 4, dtype=torch.bfloat16, device=device)
+    model.norm = torch.nn.LayerNorm(4, dtype=torch.bfloat16, device=device)
+    reference = tmp_path / "reference"
+    actual = tmp_path / "actual"
+    reference.mkdir()
+    actual.mkdir()
+    original(model, str(reference), max_size=max_size)
+    model.projection.weight.data = model.projection.weight.data.t().contiguous().t()
+    model.projection.weight._hcu_qwen2_nn_layout = True
+    expected = {name: tensor.to(device="cpu", copy=True) for name, tensor in model.state_dict().items()}
+    snapshots = {name: (parameter, parameter.untyped_storage(), parameter.stride())
+                 for name, parameter in model.named_parameters(remove_duplicate=False)}
+    live_state = model.state_dict()
+    staged = []
+    saved_names = set()
+    original_save = safetensors.torch.save_file
+
+    def save_shard(state, path):
+        assert all(reference() is None for reference in staged)
+        for name, tensor in state.items():
+            assert tensor.device.type == "cpu"
+            assert tensor.is_contiguous()
+            assert tensor.untyped_storage().data_ptr() != live_state[name].untyped_storage().data_ptr()
+            assert tensor.dtype == live_state[name].dtype
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+            staged.append(weakref.ref(tensor))
+        saved_names.update(state)
+        original_save(state, path)
+
+    monkeypatch.setattr(safetensors.torch, "save_file", save_shard)
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(actual), max_size=max_size)
+    assert all(reference() is None for reference in staged)
+    assert {path.name for path in actual.iterdir()} == {path.name for path in reference.iterdir()}
+    for path in actual.iterdir():
+        baseline = safetensors.torch.load_file(str(reference / path.name))
+        exported = safetensors.torch.load_file(str(path))
+        assert exported.keys() == baseline.keys()
+        for name in exported:
+            torch.testing.assert_close(exported[name], baseline[name], rtol=0, atol=0)
+    assert saved_names == set(expected) - ({"projection.weight"} if tied else set())
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(-7)
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    loader.load_weights(model, SimpleNamespace(model=str(actual), model_weights=None))
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        original_parameter, storage, stride = snapshots[name]
+        assert parameter is original_parameter
+        assert parameter.untyped_storage() is storage and parameter.stride() == stride
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor.cpu(), expected[name], rtol=0, atol=0)
+    assert model.projection.weight._hcu_qwen2_nn_layout is True
+    if tied:
+        assert model.alias is model.projection.weight
+
+
+@pytest.mark.parametrize("max_size", [None, 16, 32, 96])
+@pytest.mark.parametrize("tied", [False, True])
+def test_mixed_nn_export_stages_independent_cpu_copies(exporter, tmp_path, monkeypatch, max_size, tied):
+    assert_mixed_export_stages_cpu_copies(exporter, tmp_path, monkeypatch, "cpu", max_size, tied)
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires prepared HCU")
+@pytest.mark.parametrize("max_size", [None, 16, 32, 96])
+@pytest.mark.parametrize("tied", [False, True])
+def test_hcu_mixed_nn_export_stages_cpu_copies_and_reloads(exporter, tmp_path, monkeypatch, max_size, tied):
+    assert_mixed_export_stages_cpu_copies(exporter, tmp_path, monkeypatch, "cuda", max_size, tied)
 
 
 @pytest.mark.parametrize("max_size", [None, 16, 32, 96, 1000])

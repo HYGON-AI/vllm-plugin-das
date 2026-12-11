@@ -1,5 +1,29 @@
 # QwQ dense port
 
+## Stage every exported shard on CPU
+
+For an NN-marked model, copy every tensor in the current output shard to an
+independent CPU allocation, including ordinary embedding, norm, bias and
+buffer tensors. Apply `contiguous_format` only to NN logical views. Do not
+leave ordinary device tensors for the serializer to stage implicitly, and do
+not change the original state-dict tensors or live Parameters. Unmarked models
+and state-dict-only checkpoint facades still delegate to the official saver.
+
+Keep Core's alias filtering, filename rendering, shard-size boundaries and
+oversized-tensor behavior. Release all CPU copies before staging the next
+shard. Extend weak-reference lifetime checks to mixed NN/ordinary shards,
+not only all-NN models. Run `test_nn_sharded_export.py` with `-m 'not hcu'`
+for portable contracts and with `VLLM033_HCU_TEST=1 -m hcu` on one free HCU.
+Check the actual tensors passed to `save_file`, exact serialized values and
+same-instance reload storage/stride/identity for tied and untied weights.
+Both device tiers must select the HCU cases; portable runs exclude them.
+
+Do not claim every safetensors version rejects accelerator tensors, or that
+every Core revision explicitly stages CPU copies. The tested Core and
+safetensors 0.8.0 accept ordinary device tensors in the reference saver.
+The regression enforces explicit, bounded CPU staging in this Plugin's NN
+export path rather than relying on that version-specific serializer behavior.
+
 ## Respect the Core SwiGLU opt-out
 
 Use Core's `SiluAndMul.enabled()` policy before replacing a QwQ MLP's
