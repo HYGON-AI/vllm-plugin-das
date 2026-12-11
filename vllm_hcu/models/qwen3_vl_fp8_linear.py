@@ -70,16 +70,19 @@ def _wide_fp8_mm_fake(a, b, scale_a, scale_b, bias, out_dtype):
 
 
 class Gfx938Qwen3VLFP8Kernel(PerTensorTorchFP8ScaledMMLinearKernel):
-    """Use the DTK gfx938 kernel only on BF16-output per-tensor FP8 layers."""
+    """Use the DTK scaled-MM kernel on BF16-output per-tensor FP8 layers."""
 
     @classmethod
     def is_supported(cls, compute_capability=None):
         if not current_platform.is_rocm() or not torch.cuda.is_available():
             return False, "requires a visible ROCm device"
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
-        if getattr(properties, "gcnArchName", "").split(":", 1)[0] != "gfx938":
-            return False, "requires DTK gfx938"
-        return True, None
+        arch = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+        if arch == "gfx938" or (
+            arch == "gfx946" and os.getenv("HCU_VLLM_QWEN3_VL_GFX946") == "1"
+        ):
+            return True, None
+        return False, "requires gfx938 or opted-in gfx946"
 
     @classmethod
     def can_implement(cls, config):

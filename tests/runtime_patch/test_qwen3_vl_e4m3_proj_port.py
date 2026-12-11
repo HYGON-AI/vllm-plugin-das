@@ -177,3 +177,59 @@ def test_q2_repairs_only_earlier_positions_that_cross_residual_threshold():
     expected = query.clone()
     expected[torch.tensor([2, 6, 7]) * 2] *= -1
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width,padding,expected_width", ((1, {2}, 2), (4, (), 4)))
+def test_gfx946_keeps_native_pages_scales_and_output(width, padding, expected_width):
+    from vllm_hcu.v1.attention.backends import qwen3_vl_gfx946 as gfx946
+
+    query = torch.ones((2 * width, 32, 128)).to(gfx946.FP8)
+    cache = torch.zeros((3, 8, 128, 128)).to(gfx946.FP8)
+    out = torch.empty_like(query, dtype=torch.bfloat16)
+    scale = torch.tensor([0.75])
+    table = torch.tensor([[2], [1]], dtype=torch.int32)
+    args = dict(q=query, k=cache, v=cache, out=out, layout="bhsd",
+                max_seqlen_q=width, max_seqlen_k=128, block_table=table,
+                cu_seqlens_q=torch.arange(3) * width, seqused_k=torch.tensor([128, 113]),
+                causal=True, q_descale=scale, k_descale=scale, v_descale=scale)
+
+    def vendor(**call):
+        assert call["causal"] and call["max_seqlen_q"] == expected_width
+        assert call["block_table"] is table and call["k"] is call["v"] is cache
+        assert call["q_descale"] is call["k_descale"] is call["v_descale"] is scale
+        shape = call["q"].shape
+        return torch.arange(shape[0], dtype=out.dtype)[:, None, None].expand(shape).contiguous()
+
+    gfx946.dispatch(vendor, args, None, None, (), padding=padding)
+    assert out[:, 0, 0].tolist() == ([1, 3] if width == 1 else list(range(8)))
+
+
+def test_gfx946_cached_prefill_gathers_valid_pages_and_fresh_skips_cache():
+    from vllm_hcu.v1.attention.backends import qwen3_vl_gfx946 as gfx946
+
+    q = torch.ones((34, 32, 128)).to(gfx946.FP8)
+    k = torch.zeros((3, 8, 128, 128)).to(gfx946.FP8)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    fresh = torch.ones((34, 8, 128), dtype=torch.bfloat16)
+    scale = torch.tensor([0.5])
+    args = dict(q=q, k=k, v=k, out=out, block_table=torch.tensor([[2, 9], [0, 1]]),
+                layout="bhsd", max_seqlen_q=17, max_seqlen_k=129, cu_seqlens_q=torch.tensor([0, 17, 34]),
+                seqused_k=torch.tensor([17, 129]), q_descale=scale, k_descale=scale, v_descale=scale)
+    seen = []
+
+    def vendor(**call):
+        seen.append(call["block_table"])
+        assert call["layout"] == "bshd"
+        assert call["k"].is_contiguous()
+        if call["block_table"] is None:
+            assert call["k"].dtype is gfx946.FP8
+            assert call["k"][0, 0, 0].item() == 2.0
+        return torch.ones_like(call["out"])
+
+    # The padded page ID 9 is outside the allocation and must never be read.
+    gfx946.dispatch(vendor, args, fresh, fresh, (), padding=())
+    assert seen.pop().tolist() == [[0, 1], [2, 3]]
+    runs = (("fresh", 0, 1, 0, 17, 17, 17), ("extend", 1, 2, 17, 34, 17, 129))
+    gfx946.dispatch(vendor, args, fresh, fresh, runs, padding=())
+    assert seen[0] is None and seen[1].tolist() == [[0, 1]]
+    assert out.eq(1).all()

@@ -293,8 +293,20 @@ _WORKER_PATH = "vllm_hcu.models.qwen3_vl_worker.Qwen3VLWorker"
 _SCHEDULER_PATH = "vllm_hcu.models.qwen3_vl_scheduler.PhaseGatedNgramScheduler"
 
 
+def _gfx946_profile():
+    from vllm_hcu.v1.attention.backends.qwen3_vl_gfx946 import opted_in
+
+    return opted_in() and __version__ in {
+        "0.28.1+das.b95ba2d.dtk2704",
+        "0.28.1+dtk2704.torch2130.2612021820.gb95ba2",
+    }
+
+
 def requested(config) -> bool:
-    if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") != "1" or __version__ != _QUALIFIED_CORE:
+    if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") != "1":
+        return False
+    gfx946 = _gfx946_profile()
+    if not gfx946 and __version__ != _QUALIFIED_CORE:
         return False
     spec = getattr(config, "speculative_config", None)
     if getattr(spec, "method", None) != "ngram_gpu":
@@ -320,10 +332,10 @@ def requested(config) -> bool:
         and config.scheduler_config.scheduler_cls == _SCHEDULER_PATH
         and parallel.worker_cls == _WORKER_PATH
         and getattr(config.attention_config.backend, "name", None) == "FLASH_ATTN"
-        and spec.num_speculative_tokens == 1
+        and 1 <= spec.num_speculative_tokens <= (3 if gfx946 else 1)
         and 1 <= spec.prompt_lookup_min <= spec.prompt_lookup_max <= 5
-        and spec.rejection_sample_method == "standard"
-        and not spec.enable_adaptive_verification
+        and getattr(spec, "rejection_sample_method", "standard") == "standard"
+        and not getattr(spec, "enable_adaptive_verification", False)
         and config.cache_config.cache_dtype == "fp8_e4m3"
         and not getattr(config.cache_config, "calculate_kv_scales", False)
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size
@@ -333,10 +345,14 @@ def requested(config) -> bool:
         and os.getenv("VLLM_HCU_USE_FLASH_ATTN_VARLEN") == "1"
         and os.getenv("VLLM_HCU_E4M3_SEGMENTED_PREFILL") == "1"
         and os.getenv("HCU_VLLM_QWEN3_VL_NATIVE_LOOKAHEAD") == "1"
-        and os.getenv("HCU_VLLM_QWEN3_VL_PADDED_DECODE") != "1"
-        and os.getenv("PA_PARTITION_SIZE") == "512"
-        and os.getenv("PA_REFACTORING_DISABLE", "0") == "0"
-        and os.getenv("HCU_VLLM_QWEN3_VL_E4M3_64BIT_PA_BINARY") == _QUALIFIED_BINARY
+        and (
+            getattr(config.cache_config, "block_size", None) == 128 if gfx946 else (
+                os.getenv("HCU_VLLM_QWEN3_VL_PADDED_DECODE") != "1"
+                and os.getenv("PA_PARTITION_SIZE") == "512"
+                and os.getenv("PA_REFACTORING_DISABLE", "0") == "0"
+                and os.getenv("HCU_VLLM_QWEN3_VL_E4M3_64BIT_PA_BINARY") == _QUALIFIED_BINARY
+            )
+        )
     )
 
 
@@ -350,10 +366,16 @@ def install_factory():
     @functools.wraps(original)
     def factory(config, device):
         if requested(config):
-            from vllm_hcu.v1.attention.backends.qwen3_vl_e4m3 import is_gfx938, native_binary
+            if _gfx946_profile():
+                from vllm_hcu.v1.attention.backends.qwen3_vl_gfx946 import native_binary
 
-            if not is_gfx938() or not native_binary():
-                raise RuntimeError("Qwen3-VL V2 n-gram requires the qualified gfx938 FlashAttention")
+                if not native_binary():
+                    raise RuntimeError("Qwen3-VL V2 n-gram requires the pinned gfx946 FlashAttention")
+            else:
+                from vllm_hcu.v1.attention.backends.qwen3_vl_e4m3 import is_gfx938, native_binary
+
+                if not is_gfx938() or not native_binary():
+                    raise RuntimeError("Qwen3-VL V2 n-gram requires the qualified gfx938 FlashAttention")
             return NgramGPUSpeculator(config, device)
         return original(config, device)
 
@@ -366,9 +388,12 @@ def bind_request_state(speculator, state):
 
     if not isinstance(speculator, NgramGPUSpeculator):
         raise RuntimeError("The qualified legacy GPU n-gram factory was not installed")
-    state.all_token_ids = StagedWriteTensor(
-        (state.max_num_reqs, state.max_model_len), dtype=torch.int32, device=state.device,
-    )
+    if not _gfx946_profile():
+        state.all_token_ids = StagedWriteTensor(
+            (state.max_num_reqs, state.max_model_len), dtype=torch.int32, device=state.device,
+        )
+    elif getattr(getattr(state, "all_token_ids", None), "gpu", None) is None:
+        raise RuntimeError("Qwen3-VL gfx946 V2 n-gram requires Core's resident token history")
     speculator.req_states = state
 
 
@@ -383,13 +408,20 @@ def verify_model_attention(model):
     ]
     if not layers:
         raise RuntimeError("Qwen3-VL Q1-probability verification requires decoder attention")
+    gfx946 = _gfx946_profile()
+    backend_flag = "_qwen3_vl_gfx946" if gfx946 else "_qwen3_vl_q1_verification"
     scales = []
     for layer in layers:
-        if not getattr(layer.impl, "_qwen3_vl_q1_verification", False):
-            raise RuntimeError("Qwen3-VL n-gram requires the qualified Q1-probability backend")
-        for scale in (layer._k_scale, layer._v_scale):
+        if not getattr(layer.impl, backend_flag, False):
+            raise RuntimeError("Qwen3-VL n-gram requires the configured E4M3 backend")
+        layer_scales = (layer._q_scale, layer._k_scale, layer._v_scale) if gfx946 else (
+            layer._k_scale, layer._v_scale,
+        )
+        for scale in layer_scales:
             if scale.dtype != torch.float32 or scale.device.type != "cuda" or scale.numel() != 1:
-                raise RuntimeError("Qwen3-VL n-gram requires scalar FP32 CUDA KV scales")
+                raise RuntimeError("Qwen3-VL n-gram requires scalar FP32 CUDA attention scales")
             scales.append(scale.reshape(()))
-    if not (torch.stack(scales) == 1.0).all().item():
-        raise RuntimeError("Qwen3-VL n-gram requires unit KV scales")
+    values = torch.stack(scales)
+    valid = torch.isfinite(values) & (values > 0) if gfx946 else values == 1.0
+    if not valid.all().item():
+        raise RuntimeError("Qwen3-VL n-gram received invalid attention scales")

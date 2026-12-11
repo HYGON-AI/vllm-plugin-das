@@ -150,6 +150,7 @@ def _qwen3_vl_e4m3_policy(vllm_config):
     from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
     from .qwen3_vl_e4m3 import enabled, is_gfx938
+    from .qwen3_vl_gfx946 import native_binary as gfx946_binary
 
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
@@ -160,7 +161,7 @@ def _qwen3_vl_e4m3_policy(vllm_config):
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and get_hcu_flash_attn_mode(vllm_config) == "varlen"
         and is_hnd_layout(vllm_config.cache_config, allow_requested=True)
-        and is_gfx938()
+        and (is_gfx938() or (vllm_config.cache_config.block_size == 128 and gfx946_binary()))
     )
 
 
@@ -604,12 +605,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self._qwen3_vl_native_lookahead = False
         if self._qwen3_vl_e4m3_enabled:
             from .qwen3_vl_e4m3 import native_binary
+            from .qwen3_vl_gfx946 import native_binary as gfx946_binary
 
             spec = vllm_config.speculative_config
             self._qwen3_vl_native_lookahead = (
                 spec is not None and spec.method == "ngram_gpu"
                 and os.getenv("HCU_VLLM_QWEN3_VL_NATIVE_LOOKAHEAD") == "1"
-                and native_binary()
+                and (native_binary() or gfx946_binary())
             )
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -1055,7 +1057,9 @@ class FlashAttentionImpl(AttentionImpl):
             and self.sliding_window == (-1, -1) and self.logits_soft_cap == 0.0
             and max(self.pcp_world_size, self.dcp_world_size) == 1
         )
+        self._qwen3_vl_gfx946 = False
         if self._qwen3_vl_e4m3_enabled:
+            from . import qwen3_vl_gfx946 as gfx946
             from .qwen3_vl_e4m3 import (
                 native_binary,
                 padded_batches,
@@ -1063,9 +1067,13 @@ class FlashAttentionImpl(AttentionImpl):
             )
 
             register_compile_policy()
-            self.supports_quant_query_input = False
+            self._qwen3_vl_gfx946 = gfx946.native_binary()
+            if not self._qwen3_vl_gfx946:
+                self.supports_quant_query_input = False
             self._qwen3_vl_cache_config = vllm_config.cache_config
-            self._qwen3_vl_padded_batches = padded_batches()
+            self._qwen3_vl_padded_batches = (
+                gfx946.native_padding_batches() if self._qwen3_vl_gfx946 else padded_batches()
+            )
             self._qwen3_vl_native_binary = native_binary()
             self._qwen3_vl_q1_verification = False
             if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
@@ -1211,6 +1219,33 @@ class FlashAttentionImpl(AttentionImpl):
             max_seqlen_k = attn_metadata.max_seq_len
             block_table = attn_metadata.block_table
             scheduler_metadata = attn_metadata.scheduler_metadata
+
+            if (getattr(self, "_qwen3_vl_gfx946", False) and num_actual_tokens > 0
+                    and is_hnd_layout(self._qwen3_vl_cache_config)
+                    and attn_metadata.causal is True
+                    and attn_metadata.sliding_window in (None, (-1, -1))
+                    and 0 < max_seqlen_k <= 8192
+                    and query.dtype == key_cache.dtype == value_cache.dtype == torch.float8_e4m3fn
+                    and key_cache.shape[1:] == value_cache.shape[1:] == (128, 8, 128)):
+                from .fa_utils import _flash_attn_varlen_func
+                from .qwen3_vl_gfx946 import dispatch
+
+                logger.info_once("Using the Qwen3-VL gfx946 E4M3 paged provider", scope="local")
+                dispatch(
+                    _flash_attn_varlen_func,
+                    dict(
+                        q=query[:num_actual_tokens], k=key_cache.transpose(1, 2),
+                        v=value_cache.transpose(1, 2), out=output[:num_actual_tokens],
+                        cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q,
+                        max_seqlen_k=max_seqlen_k, seqused_k=seqused_k,
+                        block_table=block_table, layout="bhsd", causal=True,
+                        q_descale=layer._q_scale.reshape(1), k_descale=layer._k_scale.reshape(1),
+                        v_descale=layer._v_scale.reshape(1), softmax_scale=self.scale, fa_version=2,
+                    ),
+                    key, value, getattr(attn_metadata, "qwen3_vl_e4m3_runs", ()),
+                    padding=self._qwen3_vl_padded_batches,
+                )
+                return output
 
             if (getattr(self, "_qwen3_vl_e4m3_enabled", False) and num_actual_tokens > 0
                     and is_hnd_layout(self._qwen3_vl_cache_config)

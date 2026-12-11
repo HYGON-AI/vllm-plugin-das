@@ -103,6 +103,7 @@ def test_qwen_worker_registers_fp8_before_parent_only_for_opted_in_qwen3_vl(monk
 
 @pytest.mark.parametrize("unsupported", (
     None, "nested", "binary", "native_lookahead", "padding", "scales", "rejection", "core",
+    "gfx946", "gfx946_bad_page",
 ))
 def test_legacy_ngram_opens_only_the_qualified_q1_contract(monkeypatch, unsupported):
     from vllm_hcu.models import qwen3_vl_ngram_v2 as ngram
@@ -159,4 +160,11 @@ def test_legacy_ngram_opens_only_the_qualified_q1_contract(monkeypatch, unsuppor
         cfg.speculative_config.rejection_sample_method = "synthetic"
     elif unsupported == "core":
         monkeypatch.setattr(ngram, "__version__", "other")
-    assert ngram.requested(cfg) is (unsupported in (None, "nested"))
+    elif unsupported in ("gfx946", "gfx946_bad_page"):
+        monkeypatch.setenv("HCU_VLLM_QWEN3_VL_GFX946", "1")
+        monkeypatch.setenv("HCU_VLLM_QWEN3_VL_PADDED_DECODE", "1")
+        monkeypatch.delenv("HCU_VLLM_QWEN3_VL_E4M3_64BIT_PA_BINARY")
+        monkeypatch.setattr(ngram, "__version__", "0.28.1+das.b95ba2d.dtk2704")
+        cfg.cache_config.block_size = 128 if unsupported == "gfx946" else 64
+        cfg.speculative_config.num_speculative_tokens = 3
+    assert ngram.requested(cfg) is (unsupported in (None, "nested", "gfx946"))

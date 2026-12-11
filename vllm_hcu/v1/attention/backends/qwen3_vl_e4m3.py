@@ -247,6 +247,10 @@ def _use_fast_causal_q2():
 
 
 def _compile_policy():
+    from .qwen3_vl_gfx946 import opted_in
+
+    if opted_in():
+        return "gfx946-hnd-native-e4m3-page128-v1"
     if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
         if _use_fast_causal_q2():
             return "legacy-hnd-bf16-fast-causal-q2-v1"
