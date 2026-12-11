@@ -230,7 +230,8 @@ def execute(
     count = torch.empty(1, device=device, dtype=torch.int32)
 
     fused_sort = _load_moe_map_sort()
-    max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", "192"))
+    default_max_m = "192" if domain <= 128 else "128"
+    max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
     if (
         fused_sort is not None
         and m <= max_fused_m

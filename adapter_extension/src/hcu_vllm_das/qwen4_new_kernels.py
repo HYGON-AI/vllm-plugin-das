@@ -467,6 +467,10 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     import vllm.models.qwen4_exp.amd.ops.hc as hc_mod
 
     max_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MAX_ROWS", "256"))
+    min_batch_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MIN_BATCH_ROWS", "128"))
+
+    def _use_hc_tp1(rows: int) -> bool:
+        return rows == 1 or (min_batch_rows <= rows <= max_rows)
 
     if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
         torch.ops.hcu_das_qwen4, "hc_combine_and_mix_with_inj"
@@ -486,7 +490,7 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             rows = hidden_states.size(0)
-            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
                 out_h, out_blk, out_inj = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -540,7 +544,7 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             rows = hidden_states.size(0)
-            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
                 out_h, out_blk, _ = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -559,7 +563,7 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             lowrank = hc_mod.hc_silu(lowrank, 4)
             gate = F.linear(lowrank, w_up)
             out_blk = hc_mod.hc_gate_mix(xn, gate, 4)
-            return out_h, out_blk
+            return out_h.contiguous(), out_blk.contiguous()
 
         @_combine_and_mix_no_inj.register_fake
         def _combine_and_mix_no_inj_fake(
@@ -589,7 +593,7 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             rows = hidden_states.size(0)
-            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
                 _, out_blk, out_inj = hc_mix_tp1(
                     hidden_states,
                     norm_weight,
@@ -634,7 +638,7 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             eps: float,
         ) -> torch.Tensor:
             rows = hidden_states.size(0)
-            if 1 <= rows <= max_rows and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
                 _, out_blk, _ = hc_mix_tp1(
                     hidden_states,
                     norm_weight,
