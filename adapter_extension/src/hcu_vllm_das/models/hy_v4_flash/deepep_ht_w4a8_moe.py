@@ -34,6 +34,17 @@ class FlashDeepEPHTMethod(HcuCTW4A8MoEMethod):
         # Match Flash's BF16 product store without rounding SiLU separately.
         self._ops = copy(self._ops)
         self._ops.clamp_quant = partial(self._ops.clamp_quant, round_silu=False)
+        from .ht_prefill_graph import requested as graph_requested
+
+        self._graph_output = None
+        self._graph_output_capacity = 0
+        if graph_requested(config):
+            sizes = config.compilation_config.cudagraph_capture_sizes
+            if not sizes or any(type(size) is not int or size <= 0 for size in sizes):
+                raise ValueError('Flash HT graphs require explicit positive capture sizes')
+            self._graph_output_capacity = max(sizes)
+            if self._graph_output_capacity > self._capacity:
+                raise ValueError('Flash HT graph size exceeds the admitted token capacity')
 
     @property
     def supports_eplb(self):
@@ -66,6 +77,24 @@ class FlashDeepEPHTMethod(HcuCTW4A8MoEMethod):
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
             experts = make_experts(self.moe, self.moe_quant_config, self._packed.weights, self._ops, prepare)
             self.moe_kernel = mk.FusedMoEKernel(prepare, experts)
+            if self._graph_output_capacity:
+                self._graph_output = torch.empty(
+                    (self._graph_output_capacity, self.moe.hidden_dim),
+                    dtype=self.moe.in_dtype, device=layer.w13_weight_packed.device,
+                )
         except BaseException:
             self._failed = True
             raise
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        result = super().apply(layer, x, topk_weights, topk_ids,
+                               shared_experts, shared_experts_input)
+        if self._graph_output_capacity and x.shape[0] <= self._graph_output_capacity:
+            if shared_experts is not None or self._graph_output is None:
+                raise RuntimeError('Flash HT graph output storage is not ready')
+            # Dynamic HT is outside capture; its next captured consumer must
+            # see the same input address on every replay of this layer.
+            output = self._graph_output[:x.shape[0]]
+            output.copy_(result)
+            return output
+        return result
