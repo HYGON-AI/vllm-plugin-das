@@ -500,21 +500,26 @@ def _gather_prefill_pages(arguments: dict[str, Any]) -> dict[str, Any] | None:
     max_q = arguments.get("max_seqlen_q")
     if max_q is None or int(max_q) <= 16:
         return None
-    # Only the leading ceil(seqused_k / page) table entries are real; the rest
-    # may hold stale page IDs that must not be pulled into the copy.
-    per_row = (seqused.long() + page - 1) // page
-    used = torch.arange(table.shape[1], device=table.device) < per_row[:, None]
-    ids = table.long()[used]
-    if ids.numel() == 0:
+    # On gfx946, GPU CUB sort/select after native prefix-prefill can hang.
+    # Copy only the per-sequence lengths to the host, then gather valid page
+    # slices without unique or boolean indexing. Shared pages may be copied
+    # more than once; remapping each reference preserves the attention inputs.
+    counts = ((seqused.detach().cpu().long() + page - 1) // page).tolist()
+    counts = [max(0, min(int(n), table.shape[1])) for n in counts]
+    if not sum(counts):
         return None
-    unique, inverse = torch.unique(ids, return_inverse=True)
+    ids = torch.cat([table[row, :count].long() for row, count in enumerate(counts) if count])
     remapped = torch.zeros_like(table)
-    remapped[used] = inverse.to(table.dtype)
+    offset = 0
+    for row, count in enumerate(counts):
+        if count:
+            remapped[row, :count] = torch.arange(offset, offset + count, device=table.device, dtype=table.dtype)
+            offset += count
     prepared = dict(arguments)
     prepared.update(
         q=q.contiguous(),
-        k=k.index_select(0, unique).contiguous(),
-        v=v.index_select(0, unique).contiguous(),
+        k=k.index_select(0, ids).contiguous(),
+        v=v.index_select(0, ids).contiguous(),
         block_table=remapped.contiguous(),
     )
     return prepared
@@ -761,8 +766,22 @@ def run_paged_attention(
                 for cache in caches
             ):
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
-    # Match the vendor's 64-token direct-PA admission, including uniform MTP.
-    if not _uses_direct_paged_attention(kwargs):
+    # gfx946's E4M3 prefix ABI handles 64- and 128-token pages natively. It
+    # dispatches on Q dtype and consumes all three descales; the older mixed
+    # B16-Q/FP8-KV PA adapter below must not dequantize Q or fold its scales.
+    query, value_cache = kwargs.get("q"), kwargs.get("v")
+    native_fp8_prefix = (
+        isinstance(query, torch.Tensor)
+        and isinstance(key_cache, torch.Tensor)
+        and isinstance(value_cache, torch.Tensor)
+        and query.dtype == key_cache.dtype == value_cache.dtype
+        and query.dtype == torch.float8_e4m3fn
+        and callable(getattr(flash_attn_2_cuda, "fp8_prefix_prefill_varlen_fwd", None))
+        and callable(getattr(flash_attn_2_cuda, "fp8_prefix_decode_varlen_fwd", None))
+        and _device_arch() == "gfx946"
+    )
+    # Match the older vendor's 64-token direct-PA admission, including MTP.
+    if native_fp8_prefix or not _uses_direct_paged_attention(kwargs):
         prefill = _gather_prefill_pages(kwargs)
         if prefill is not None:
             return vendor(**prefill)
