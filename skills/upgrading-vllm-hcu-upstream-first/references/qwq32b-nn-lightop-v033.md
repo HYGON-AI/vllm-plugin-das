@@ -1,5 +1,32 @@
 # QwQ dense port
 
+## Preserve live NN storage during sharded reload
+
+The sharded saver fix alone does not qualify in-place reload. Core's original
+subtensor filter uses a flat view which rejects NN strides. Keep Core's actual
+load implementation for file/source selection, iteration, dtype conversion,
+padding and missing-key checks. Only for NN-marked parameters, call it through
+a per-call read-through loader view with an alias-aware subtensor filter.
+That filter returns original logical tensor views, not contiguous copies.
+Never temporarily patch the global filter or the caller's loader instance;
+concurrent ordinary-model loads must retain Core behavior. Validate both save
+and load owners/signatures before publishing, and health-check both afterwards.
+
+Run tests/vllm033/test_nn_sharded_export.py on each model branch and their
+combined provider import overlay. Cover repeated loading into the same NN
+model, exact values and forward results, Parameter/storage/stride identity,
+parameter/buffer aliases, mixed UVA/NN parameters, custom filenames/shards,
+source overrides, padding/dtype handling, failures and concurrent ordinary
+loads. Do not replace this with loading into a newly constructed model.
+
+2026-12-11: selected CPU contracts pass (Distill-Qwen 93, QwQ 98; combined
+NN/UVA/export/reload contracts 79). The original five-case review probe now
+passes every control, fresh-load and same-instance-load case. On one BW1100
+HCU, both actual NN methods retain weight/bias storage across two checkpoint
+reload waves each; 12 changed-input Graph numerical checks pass in total.
+This is a small projection component probe, not full-model startup,
+HumanEval, an HTTP weight-update endpoint or pinned-memory UVA qualification.
+
 ## Preserve UVA-offloaded storage
 
 When Core marks a Parameter `_vllm_is_uva_offloaded`, skip NN repacking and
@@ -84,7 +111,8 @@ identical NN aliases. Release copies before converting the next shard; explicit
 `max_size` bounds extra NN copies by a shard or one oversized tensor, whereas
 `None` retains Core's single unbounded shard. Test weak-reference lifetimes,
 default/custom patterns and oversized shards against the real Core saver.
-Core retains the load path. Never replace ordinary state_dict
+Core retains sharded file iteration and copy, with the per-call NN-aware
+filter described above for in-place reload. Never replace ordinary state_dict
 views with copies, mutate live packed Parameters during export, or duplicate
 the packed model on the GPU. Keep non-NN models on the original saver.
 

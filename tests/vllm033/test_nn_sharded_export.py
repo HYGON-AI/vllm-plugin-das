@@ -27,6 +27,9 @@ def exporter(monkeypatch):
     original = core.ShardedStateLoader.save_model
     original = getattr(original, "__wrapped__", original)
     monkeypatch.setattr(core.ShardedStateLoader, "save_model", staticmethod(original))
+    original_load = core.ShardedStateLoader.load_weights
+    original_load = getattr(original_load, "__wrapped__", original_load)
+    monkeypatch.setattr(core.ShardedStateLoader, "load_weights", original_load)
     monkeypatch.setattr(nn_export, "_publication", None)
     monkeypatch.setattr(nn_export, "_lifecycle", adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
         runtime_action="qwen2-nn-export", error_type=ExtensionCommitError,
@@ -265,3 +268,247 @@ def test_exporter_health_rejects_late_replacement(exporter, monkeypatch):
     monkeypatch.setattr(core.ShardedStateLoader, "save_model", staticmethod(original))
     with pytest.raises(ExtensionCommitError, match="changed owner"):
         owner.check_health()
+
+
+@pytest.mark.parametrize("module_name,method_name", METHODS)
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("max_size", [None, 32])
+@pytest.mark.parametrize("pattern", [None, "tp-{rank}-chunk-{part}.safetensors"])
+def test_sharded_reload_updates_live_nn_storage(
+    exporter, tmp_path, module_name, method_name, tied, max_size, pattern,
+):
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    method_type = getattr(importlib.import_module("hcu_vllm_das." + module_name), method_name)
+    model = make_model(tied)
+    method = method_type()
+    method.process_weights_after_loading(model.projection)
+    weight = model.projection.weight
+    storage = weight.untyped_storage()
+    pointer, stride = weight.data_ptr(), weight.stride()
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(tmp_path), pattern=pattern, max_size=max_size)
+    loader = core.ShardedStateLoader(LoadConfig(
+        load_format="sharded_state", model_loader_extra_config={"pattern": pattern},
+    ))
+    config = SimpleNamespace(model="unused-model-path", model_weights=str(tmp_path))
+    for replacement in (-7, -11):
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(replacement)
+        loader.load_weights(model, config)
+        assert model.projection.weight is weight
+        assert weight.untyped_storage() is storage
+        assert (weight.data_ptr(), weight.stride()) == (pointer, stride)
+        assert weight._hcu_qwen2_nn_layout is True
+        if tied:
+            assert model.alias is weight
+        for name, tensor in model.state_dict().items():
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+        inputs = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+        torch.testing.assert_close(
+            method.apply(model.projection, inputs, model.projection.bias),
+            torch.nn.functional.linear(inputs, expected["projection.weight"], expected["projection.bias"]),
+            rtol=0, atol=0,
+        )
+
+
+def test_nn_reload_retains_core_padding_dtype_and_errors(exporter, tmp_path):
+    from safetensors.torch import save_file
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    model = make_model(False)
+    model.projection.weight.data = model.projection.weight.data.t().contiguous().t()
+    model.projection.weight._hcu_qwen2_nn_layout = True
+    weight = model.projection.weight
+    pointer, stride = weight.data_ptr(), weight.stride()
+    checkpoint = {"projection.weight": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+                  "projection.bias": torch.arange(3, dtype=torch.float32),
+                  "buffer": model.buffer.clone()}
+    path = tmp_path / "model-rank-0-part-0.safetensors"
+    save_file(checkpoint, str(path))
+    owner.install()
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    with torch.no_grad():
+        weight.fill_(-7)
+    loader.load_weights(model, config)
+    expected = torch.full_like(weight, -7)
+    expected[:2, :3].copy_(checkpoint["projection.weight"])
+    torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+    assert model.projection.weight is weight
+    assert (weight.data_ptr(), weight.stride()) == (pointer, stride)
+    save_file({name: tensor for name, tensor in checkpoint.items() if name != "projection.bias"}, str(path))
+    with pytest.raises(ValueError, match="Missing keys.*projection.bias"):
+        loader.load_weights(model, config)
+    path.unlink()
+    with pytest.raises(ValueError, match="Could not find checkpoint files"):
+        loader.load_weights(model, config)
+    owner.check_health()
+
+
+def test_concurrent_nn_and_ordinary_reload_do_not_patch_loader_state(exporter, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    packed = make_model(False)
+    ordinary = make_model(False)
+    packed.projection.weight.data = packed.projection.weight.data.t().contiguous().t()
+    packed.projection.weight._hcu_qwen2_nn_layout = True
+    owner.install()
+    core.ShardedStateLoader.save_model(packed, str(tmp_path))
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    original_iterator = loader.iterate_over_files
+    original_filter = core.ShardedStateLoader._filter_subtensors
+    barrier = Barrier(2, timeout=30)
+    snapshots = [(model.projection.weight, model.projection.weight.untyped_storage(),
+                  model.projection.weight.stride()) for model in (packed, ordinary)]
+
+    def iterate(paths):
+        assert core.ShardedStateLoader._filter_subtensors is original_filter
+        assert "_filter_subtensors" not in loader.__dict__
+        barrier.wait()
+        yield from original_iterator(paths)
+
+    monkeypatch.setattr(loader, "iterate_over_files", iterate)
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    with torch.no_grad():
+        packed.projection.weight.zero_()
+        ordinary.projection.weight.zero_()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(loader.load_weights, model, config) for model in (packed, ordinary)]
+        for future in futures:
+            future.result(timeout=60)
+    expected = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+    for model, (weight, storage, stride) in zip((packed, ordinary), snapshots):
+        assert model.projection.weight is weight
+        assert weight.untyped_storage() is storage and weight.stride() == stride
+        torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+    assert core.ShardedStateLoader._filter_subtensors is original_filter
+    assert "_filter_subtensors" not in loader.__dict__
+    owner.check_health()
+
+
+def test_nn_reload_iterator_failure_keeps_ordinary_loader_and_core_filter(exporter, tmp_path, monkeypatch):
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    model = make_model(False)
+    model.projection.weight.data = model.projection.weight.data.t().contiguous().t()
+    model.projection.weight._hcu_qwen2_nn_layout = True
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(tmp_path))
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    original_filter = core.ShardedStateLoader._filter_subtensors
+    original_iterator = loader.iterate_over_files
+
+    def failure(paths):
+        raise RuntimeError("iterator failure")
+
+    monkeypatch.setattr(loader, "iterate_over_files", failure)
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    with pytest.raises(RuntimeError, match="iterator failure"):
+        loader.load_weights(model, config)
+    assert core.ShardedStateLoader._filter_subtensors is original_filter
+    assert "_filter_subtensors" not in loader.__dict__
+    monkeypatch.setattr(loader, "iterate_over_files", original_iterator)
+    loader.load_weights(make_model(False), config)
+    loader.load_weights(model, config)
+    owner.check_health()
+
+
+@pytest.mark.parametrize("preserve_metadata", [False, True])
+def test_foreign_loader_is_rejected_before_any_publication(exporter, monkeypatch, preserve_metadata):
+    from functools import wraps
+    from hcu_adapter.extensions import ExtensionCommitError
+
+    owner, core, original = exporter
+    original_load = core.ShardedStateLoader.load_weights
+    foreign = lambda self, model, model_config: None
+    if preserve_metadata:
+        foreign = wraps(original_load)(foreign)
+    monkeypatch.setattr(core.ShardedStateLoader, "load_weights", foreign)
+    with pytest.raises(ExtensionCommitError, match="official v0.33 sharded loader"):
+        owner.install()
+    assert core.ShardedStateLoader.load_weights is foreign
+    assert core.ShardedStateLoader.save_model is original
+    monkeypatch.setattr(core.ShardedStateLoader, "load_weights", original_load)
+    with pytest.raises(ExtensionCommitError, match="official v0.33 sharded loader"):
+        owner.check_health()
+
+
+def test_health_rejects_late_loader_replacement(exporter, monkeypatch):
+    from hcu_adapter.extensions import ExtensionCommitError
+
+    owner, core, original = exporter
+    original_load = core.ShardedStateLoader.load_weights
+    owner.install()
+    monkeypatch.setattr(core.ShardedStateLoader, "load_weights", original_load)
+    with pytest.raises(ExtensionCommitError, match="changed owner"):
+        owner.check_health()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_reload_buffer_aliases_are_preserved_or_rejected_before_writes(exporter, tmp_path, partial):
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    model = make_model(False)
+    model.projection.weight.data = model.projection.weight.data.t().contiguous().t()
+    model.projection.weight._hcu_qwen2_nn_layout = True
+    weight = model.projection.weight
+    model.register_buffer("alias_buffer", weight.detach())
+    expected = weight.detach().clone()
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(tmp_path))
+    if partial:
+        model.alias_buffer = weight.detach()[:2]
+    with torch.no_grad():
+        weight.fill_(-7)
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    if partial:
+        with pytest.raises(RuntimeError, match="identical aliases or disjoint"):
+            loader.load_weights(model, config)
+        assert torch.all(weight == -7)
+    else:
+        loader.load_weights(model, config)
+        torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.alias_buffer, expected, rtol=0, atol=0)
+    assert model.alias_buffer.untyped_storage() is weight.untyped_storage()
+
+
+@pytest.mark.parametrize("module_name,method_name", METHODS)
+def test_mixed_nn_and_uva_reload_preserves_both_storages(exporter, tmp_path, module_name, method_name):
+    from vllm.config import LoadConfig
+
+    owner, core, original = exporter
+    model = make_model(False)
+    model.offloaded = torch.nn.Linear(4, 3, bias=False, dtype=torch.bfloat16)
+    model.offloaded.weight._vllm_is_uva_offloaded = True
+    method_type = getattr(importlib.import_module("hcu_vllm_das." + module_name), method_name)
+    method_type().process_weights_after_loading(model.projection)
+    method_type().process_weights_after_loading(model.offloaded)
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    snapshots = {name: (parameter, parameter.untyped_storage(), parameter.stride())
+                 for name, parameter in model.named_parameters()}
+    owner.install()
+    core.ShardedStateLoader.save_model(model, str(tmp_path))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    for name, parameter in model.named_parameters():
+        original_parameter, storage, stride = snapshots[name]
+        assert parameter is original_parameter
+        assert parameter.untyped_storage() is storage and parameter.stride() == stride
+        torch.testing.assert_close(parameter, expected[name], rtol=0, atol=0)
+    assert model.offloaded.weight._vllm_is_uva_offloaded is True
+    assert not getattr(model.offloaded.weight, "_hcu_qwen2_nn_layout", False)
+    assert model.projection.weight._hcu_qwen2_nn_layout is True
