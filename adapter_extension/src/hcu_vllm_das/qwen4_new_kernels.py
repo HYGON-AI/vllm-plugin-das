@@ -975,3 +975,29 @@ def install_qsa_output_gate() -> None:
     fused_forward._hcu_fused_qsa_gate = True
     cls.forward = fused_forward
     logger.info("Qwen4 patched Qwen4ExpQSAAttention.forward -> qsa_output_gate_inplace")
+
+
+def install_mtp_share_qsa_indices() -> None:
+    """Opt-in MTP Draft QSA index reuse across draft steps 1..K-1.
+
+    When VLLM_HCU_MTP_SHARE_QSA_INDICES=1, sets `_share_mtp_indices = True` on
+    LLMBaseProposer so MTP step 0 selects QSA sparse indices once and steps 1..K-1
+    reuse them (`set_skip_topk(True)`), avoiding redundant Draft QSA topk scoring.
+    """
+    if os.environ.get("VLLM_HCU_MTP_SHARE_QSA_INDICES", "0") != "1":
+        return
+    from vllm.v1.spec_decode.llm_base_proposer import LLMBaseProposer
+
+    if getattr(LLMBaseProposer.__init__, "_hcu_mtp_share_qsa_indices", False):
+        return
+
+    orig_init = LLMBaseProposer.__init__
+
+    @functools.wraps(orig_init)
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._share_mtp_indices = True
+        logger.info("Qwen4 MTP enabled Draft QSA index reuse across draft steps (_share_mtp_indices=True)")
+
+    patched_init._hcu_mtp_share_qsa_indices = True
+    LLMBaseProposer.__init__ = patched_init
