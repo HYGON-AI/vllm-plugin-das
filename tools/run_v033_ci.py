@@ -16,10 +16,10 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_TESTS = ['tests/vllm033/test_vllm_033_contract.py',
+SOURCE_TESTS = ['tests/vllm033/test_qwq_source_contract.py',
+                'tests/vllm033/test_vllm_033_contract.py',
                 'tests/vllm033/test_e4m3_scale_fixture.py',
-                'tests/vllm033/test_package_boundary.py',
-                'tests/vllm033/test_qwq_source_contract.py']
+                'tests/vllm033/test_package_boundary.py']
 PUBLIC_SELECTOR_TEST = 'tests/vllm033/test_flash_public_selector.py'
 PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
                          'foreign-before', 'duplicate', 'clear', 'foreign',
