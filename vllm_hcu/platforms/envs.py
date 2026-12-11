@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    VLLM_HCU_MLP_DOWN_SPLITK: bool = False
+    VLLM_HCU_ATTN_GEMM_TUNED: bool = False
     VLLM_USE_NN : bool = False
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
@@ -329,6 +331,10 @@ def resolve_hcu_flash_attn_mode(explicit_mode: Optional[str]) -> str:
     return "varlen"
 
 hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
+    # Experimental Qwen3-VL-8B BF16 NN tuning, qualified on gfx946 / 96 CU.
+    # Latched at ops import; restart workers to change the selected routes.
+    "VLLM_HCU_MLP_DOWN_SPLITK": lambda: os.getenv("VLLM_HCU_MLP_DOWN_SPLITK", "0") == "1",
+    "VLLM_HCU_ATTN_GEMM_TUNED": lambda: os.getenv("VLLM_HCU_ATTN_GEMM_TUNED", "0") == "1",
     # path to the logs of redirect-output, abstrac of related are ok
 
     # If set, vLLM will transpose weight to use nn layout
