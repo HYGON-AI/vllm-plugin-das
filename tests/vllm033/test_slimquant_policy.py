@@ -56,6 +56,7 @@ def test_packed_postload_binds_selected_provider_storage(family, layout, accepte
         memory_reserved=lambda: 0, memory_allocated=lambda: 0,
         empty_cache=lambda: None))
     namespace = {"torch": fake_torch, "lifecycle": NS(check_health=lambda: None),
+        "prepare_legacy_moec": lambda *args: None,
         "runtime_utils": NS(replace_parameter=setattr), "logger": NS(info=lambda *a: None)}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
     method = NS(_prepare_weights=prepare, _quant_type="w4a8",
@@ -70,4 +71,46 @@ def test_packed_postload_binds_selected_provider_storage(family, layout, accepte
     assert calls[0]["backend"] == "auto"
     assert layer.w13_weight is p1 and layer.w2_weight is p2
     assert method._prepared == (p1, p2, prepared)
+    assert layer._slimquant_ready
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_legacy_postload_uses_single_layout_after_complete_load(complete):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+
+    path = Path(__file__).resolve().parents[2] / "adapter_extension/src/hcu_vllm_das/slimquant_packed_aiter.py"
+    tree = ast.parse(path.read_text())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SlimQuantPackedAiterExperts")
+    function = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "process_weights_after_loading")
+    first, second = object(), object()
+    provider = NS(weights=(first, second))
+    calls = []
+
+    def prepare(moe, layer):
+        calls.append((moe, layer))
+        return provider
+
+    namespace = {
+        "prepare_legacy_moec": prepare,
+        "lifecycle": NS(check_health=lambda: None),
+        "runtime_utils": NS(replace_parameter=setattr),
+        "torch": NS(cuda=NS(empty_cache=lambda: None)),
+        "logger": NS(info=lambda *args: None),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    method = NS(moe=object())
+    layer = NS(
+        _slimquant_geometry=(1, 2, 3), _slimquant_ready=False,
+        _slimquant_loaded={"w2_weight": {(0, "w2")} if complete else set()},
+    )
+    if not complete:
+        with pytest.raises(ValueError, match="incomplete"):
+            namespace[function.name](method, layer)
+        assert not calls
+        return
+    namespace[function.name](method, layer)
+    assert layer.w13_weight is first and layer.w2_weight is second
+    assert method._legacy_moec is provider and method._prepared is None
     assert layer._slimquant_ready
