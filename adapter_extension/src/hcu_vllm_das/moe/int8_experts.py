@@ -4,6 +4,7 @@ import torch
 
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym, kInt8StaticChannelSym,
@@ -29,6 +30,20 @@ def _parallel_supported(p):
                            and p.all2all_backend == "allgather_reducescatter")
 
 
+def is_deepseek_v4_clamped_profile(config):
+    parallel = config.moe_parallel_config
+    return (
+        parallel.use_ep and parallel.ep_size == 8 and parallel.tp_size == 1
+        and config.in_dtype == torch.bfloat16
+        and (config.num_experts, config.num_logical_experts,
+             config.num_local_experts, config.hidden_dim,
+             config.intermediate_size_per_partition, config.experts_per_token)
+        == (256, 256, 32, 4096, 2048, 6)
+        and config.routing_method == RoutingMethodType.DeepseekV4
+        and config.swiglu_limit == 10
+    )
+
+
 def config_rejection(config):
     m = config
     if m.in_dtype not in (torch.bfloat16, torch.float16):
@@ -38,6 +53,7 @@ def config_rejection(config):
     if m.has_bias or m.is_lora_enabled or m.apply_router_weight_on_input:
         return 'INT8 ASM does not support bias, LoRA or router-weight-on-input'
     p = m.moe_parallel_config
+    deepseek_v4 = is_deepseek_v4_clamped_profile(m)
     if not _parallel_supported(p):
         return 'INT8 ASM topology is not validated (TP-only EP2/EP8 with allgather_reducescatter or ordinary TP)'
     if p.use_ep:
@@ -49,10 +65,10 @@ def config_rejection(config):
             (8, 256, 256, 32, 4096, 2048, 8),
             (8, 192, 192, 24, 4096, 1536, 8),
         }
-        if (m.in_dtype != torch.bfloat16 or geometry not in profiles
+        if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
                 or m.elastic_ep_max_dp_size not in (None, 1)):
             return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
-        arches = ('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938')
+        arches = (('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:
@@ -61,7 +77,7 @@ def config_rejection(config):
             or m.intermediate_size_per_partition != m.intermediate_size_per_partition_unpadded
             or m.intermediate_pad not in (None, 0) or m.tp_shard_with_padding):
         return 'INT8 ASM padded weight storage is unsupported'
-    if m.swiglu_limit not in (None, 0.0) or any(value is not None for value in (
+    if (m.swiglu_limit not in (None, 0.0) and not deepseek_v4) or any(value is not None for value in (
         m.swiglu_alpha, m.swiglu_beta, m.activation_situ_beta, m.activation_situ_linear_beta,
     )):
         return 'INT8 ASM activation parameters are unsupported'
@@ -171,7 +187,7 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                         self.moe_config.hidden_dim, self.moe_config.intermediate_size_per_partition)
                     or hidden_states.ndim != 2 or hidden_states.shape[1] != self.moe_config.hidden_dim
                     or hidden_states.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
-                    or tuple(topk_ids.shape) != (hidden_states.shape[0], 8)):
+                    or tuple(topk_ids.shape) != (hidden_states.shape[0], self.moe_config.experts_per_token)):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
         elif expert_map is not None:
             raise ValueError('INT8 ASM received an unexpected non-EP routing map')
