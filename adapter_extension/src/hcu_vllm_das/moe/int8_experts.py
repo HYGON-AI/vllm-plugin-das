@@ -68,8 +68,7 @@ def config_rejection(config):
         if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
                 or m.elastic_ep_max_dp_size not in (None, 1)):
             return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
-        arches = (('gfx938',) if deepseek_v4 else
-                  ('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
+        arches = (('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:

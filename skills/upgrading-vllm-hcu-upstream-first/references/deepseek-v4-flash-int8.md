@@ -1,5 +1,10 @@
 # DeepSeek-V4-Flash channel INT8 candidate
 
+For the final frozen-source runs on 2026-12-12, read
+[current commands, results and dependency boundaries](deepseek-v4-flash-int8-qualification.md).
+The earlier combinations and failures below remain historical evidence and do
+not replace that source-bound report.
+
 This is a candidate, not an end-to-end qualified serving recipe. The original
 model command and complete HumanEval remain required before publication.
 
@@ -101,3 +106,14 @@ This qualifies that tested source combination, not rebuilt installed artifacts,
 near-maximum-context behavior, performance or old-runtime accuracy equivalence.
 Preserve the earlier 162/164 result and failed strict audit as historical
 evidence rather than relabeling them as passing runs.
+# BW1000 gfx936 candidate boundary
+
+The exact clamped V4 profile now accepts genuine gfx936 and gfx938. Other
+geometry, topology, dtype, routing and clamp restrictions are unchanged.
+The explicit native Triton plan still receives `gemm1_limit=10`; missing or
+unqualified plans fail instead of silently dropping clamp semantics.
+The device harness is shared, but separate architecture-selected tests
+verify the actual device identity before launching. The final gfx936 run passed
+the device, Graph and original-command service gates and scored161/164 with
+two truncations; see the current qualification report for the failed strict
+audit, user acceptance and private Core/native dependencies.

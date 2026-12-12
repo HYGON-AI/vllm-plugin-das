@@ -10,18 +10,29 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
-## DeepSeek-V4-Flash Channel INT8
-
-For the DeepSeek-V4-Flash channel INT8 candidate, read
-[top6/clamp10 and scale-loading boundaries](references/deepseek-v4-flash-int8.md).
-CPU admission and scale-name checks do not qualify its sparse MLA, Graph or MTP
-execution. Keep its real-weight serving and full-evaluation gates separate.
-
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
 Do not generalize the EP2 native plan or describe the AITER backend label as proof
 of native execution. Retain failed component evidence alongside model results.
+
+## DeepSeek-V4-Flash Channel INT8
+
+The BW1000 candidate adds genuine gfx936 admission to the same exact
+EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
+before native launch if that plan is unavailable; do not use an unclamped
+fallback. `tests/vllm033/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
+same six local EP cases and eighteen changing-route Graph replays as gfx938.
+The 2026-12-12 gfx936 original-command startup, main/MTP Graph and both actual
+64-client waves passed. Complete HumanEval scored161/164, with zero request
+errors and two30000-token truncations; its strict all-stop audit remains failed.
+The user accepted the measured accuracy for submission, not a clean audit.
+See [current commands, results and Core dependencies](references/deepseek-v4-flash-int8-qualification.md).
+
+For the DeepSeek-V4-Flash channel INT8 candidate, read
+[top6/clamp10 and scale-loading boundaries](references/deepseek-v4-flash-int8.md).
+CPU admission and scale-name checks do not qualify its sparse MLA, Graph or MTP
+execution. Keep its real-weight serving and full-evaluation gates separate.
 
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 

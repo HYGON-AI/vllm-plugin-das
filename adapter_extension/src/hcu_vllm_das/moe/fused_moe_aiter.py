@@ -288,7 +288,7 @@ def apply_aiter_int8_moe(
 
         if (not is_deepseek_v4_clamped_profile(moe_config)
                 or config_rejection(moe_config) is not None):
-            raise ValueError("AITER INT8 clamp10 requires the exact DeepSeekV4 gfx938 EP8 profile")
+            raise ValueError("AITER INT8 clamp10 requires the exact DeepSeekV4 gfx936/gfx938 EP8 profile")
     problem = (m, e, n1, n2, k, top_k)
     api = _load_aiter_api()
     found, selected = api.get_config(

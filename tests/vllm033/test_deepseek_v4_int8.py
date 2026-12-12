@@ -13,9 +13,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 
 
-@pytest.fixture
-def profile(monkeypatch):
-    monkeypatch.setattr(experts, '_device_architecture', lambda *args: 'gfx938')
+@pytest.fixture(params=['gfx936', 'gfx938'])
+def profile(monkeypatch, request):
+    monkeypatch.setattr(experts, '_device_architecture', lambda *args: request.param)
     parallel = FusedMoEParallelConfig(
         tp_size=1, pcp_size=1, dp_size=1, ep_size=8,
         tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=0, sp_size=1,
@@ -45,8 +45,9 @@ def test_clamp_admission_does_not_expand_to_other_profiles(profile, field, value
     assert experts.config_rejection(profile) is not None
 
 
-def test_deepseek_v4_does_not_claim_unqualified_gfx936(profile, monkeypatch):
-    monkeypatch.setattr(experts, '_device_architecture', lambda *args: 'gfx936')
+@pytest.mark.parametrize('architecture', ['gfx928', 'gfx942', None])
+def test_deepseek_v4_does_not_claim_unqualified_architectures(profile, monkeypatch, architecture):
+    monkeypatch.setattr(experts, '_device_architecture', lambda *args: architecture)
     assert experts.config_rejection(profile) is not None
 
 
