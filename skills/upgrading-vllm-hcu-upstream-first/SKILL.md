@@ -10,6 +10,12 @@ For the DeepEP auto HT/LL and V2 capture lifecycle, read
 Keep the Adapter platform bridge and explicit transport policy; do not edit
 Core files, infer decode from a small batch, or silently change backends.
 
+For DeepSeek-V4-Flash-0731 Channel-FP8 on gfx938 TP1/DP8/EP, read
+[model routing, scale loading and validation](references/dsv4-channel-fp8.md).
+The clean-Core combination serves the original command and scores 157/164 on
+full HumanEval, with seven retained cutoffs. The v0.28 comparison is pending;
+do not claim baseline equivalence or completion of all release gates.
+
 For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 [clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128

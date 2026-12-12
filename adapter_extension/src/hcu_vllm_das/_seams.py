@@ -139,6 +139,12 @@ def _hy4_channel_fp8_config_provider():
     return HcuHY4ChannelFP8Config
 
 
+def _dsv4_channel_fp8_config_provider():
+    from .quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config
+
+    return HcuDSV4ChannelFP8Config
+
+
 def _engram_edp_install():
     from .v41_engram_edp import install_engram_edp_guard
 
@@ -206,6 +212,7 @@ def bind_ct_w4a8() -> None:
     if callable(additional):
         additional('hcu_hy4_ct_w4a8', _hy4_ct_w4a8_config_provider)
         additional('hcu_hy4_channel_fp8', _hy4_channel_fp8_config_provider)
+        additional('hcu_dsv4_channel_fp8', _dsv4_channel_fp8_config_provider)
     from .environment import dsv41_megamoe_forward_pool_enabled
     if dsv41_megamoe_forward_pool_enabled():
         from hcu_adapter.bridges.vllm_model_load import register_post_model_load

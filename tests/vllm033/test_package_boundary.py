@@ -28,6 +28,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_prefill_dp": "hcu_vllm_das.prefill_dp_activation:extension_spec",
         "das_hcu_aiter_int8": "hcu_vllm_das.int8_activation:extension_spec",
         "das_hcu_dsv41": "hcu_vllm_das.dsv41_activation:extension_spec",
+        "das_hcu_dsv4_channel_fp8": "hcu_vllm_das.dsv4_activation:extension_spec",
         "das_hcu_ct_w4a8": "hcu_vllm_das.ct_w4a8_activation:extension_spec",
         "das_hcu_v41_indexer": "hcu_vllm_das.v41_indexer_activation:extension_spec",
         "das_hcu_v41_pcp": "hcu_vllm_das.v41_pcp_activation:extension_spec",

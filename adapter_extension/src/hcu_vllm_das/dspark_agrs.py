@@ -54,12 +54,15 @@ def is_owned_draft(cfg):
 
 def _owned_quant_kind(cfg):
     from .quantization.ct_w4a8 import HcuDSV41CTW4A8Config
+    from .quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config
     from .quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
 
     if isinstance(cfg.quant_config, HcuDSV41CTW4A8Config):
         return "ct_w4a8"
     if isinstance(cfg.quant_config, HcuDSV41ChannelFP8Config):
         return "channel_fp8"
+    if isinstance(cfg.quant_config, HcuDSV4ChannelFP8Config):
+        return "dsv4_channel_fp8"
     return None
 
 
@@ -78,8 +81,15 @@ def draft_config(cfg):
         raise ValueError(
             "owned draft AG-RS requires HCU CT W4A8 or Channel-FP8 quantization"
         )
-    if spec is None or spec.method != 'dspark' or spec.draft_model_config.hf_config.model_type not in ('deepseek_v41', 'deepseek_v41_text'):
-        raise ValueError('owned draft AG-RS requires native V41 DSpark')
+    model_types = ('deepseek_v4',) if kind == 'dsv4_channel_fp8' else (
+        'deepseek_v41', 'deepseek_v41_text',
+    )
+    if spec is None or spec.method != 'dspark' or spec.draft_model_config.hf_config.model_type not in model_types:
+        raise ValueError('owned draft AG-RS requires matching native DeepSeek DSpark')
+    if kind == 'dsv4_channel_fp8' and (
+        p.all2all_backend != 'deepep_auto' or p.data_parallel_size != 8
+    ):
+        raise ValueError('V4 Channel-FP8 draft AG-RS requires the DP8 DeepEP auto target')
     if any(getattr(p, name) != 1 for name in ('tensor_parallel_size', 'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size')):
         raise ValueError('DSpark AG-RS requires TP1/PP1/PCP1/DCP1')
     if type(p.data_parallel_size) is not int or p.data_parallel_size <= 1 or not p.enable_expert_parallel:

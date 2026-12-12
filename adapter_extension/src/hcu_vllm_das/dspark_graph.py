@@ -56,6 +56,17 @@ def native_decode_dspark(config) -> bool:
     if parallel is None:
         parallel = getattr(config, "parallel_config", None)
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    backend = getattr(parallel, "all2all_backend", None)
+    if backend == "deepep_auto":
+        from .quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config
+
+        backend_owned = (
+            getattr(hf, "model_type", None) == "deepseek_v4"
+            and isinstance(getattr(config, "quant_config", None), HcuDSV4ChannelFP8Config)
+            and getattr(parallel, "data_parallel_size", None) == 8
+        )
+    else:
+        backend_owned = backend == "deepep_low_latency"
     return bool(
         spec is not None
         and getattr(spec, "method", None) == "dspark"
@@ -71,7 +82,7 @@ def native_decode_dspark(config) -> bool:
         and type(getattr(parallel, "data_parallel_size", None)) is int
         and parallel.data_parallel_size > 1
         and bool(getattr(parallel, "enable_expert_parallel", False))
-        and getattr(parallel, "all2all_backend", None) == "deepep_low_latency"
+        and backend_owned
     )
 
 
