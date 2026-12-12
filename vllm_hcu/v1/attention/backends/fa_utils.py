@@ -593,6 +593,13 @@ def _run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
         output if output is not None and output.is_contiguous()
         else torch.empty(q.shape, device=q.device, dtype=dtype)
     )
+    from .gfx946_d256_pa import try_gfx946_d256
+
+    if (output is None or output is native_output) and try_gfx946_d256(
+        q, k, v, native_output, arguments, scales, window
+    ):
+        return native_output
+
     scale = arguments.get("softmax_scale")
     unified_attention(
         q=q.contiguous(), k=k, v=v, out=native_output,
