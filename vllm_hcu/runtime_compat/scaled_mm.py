@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from functools import cache
 from inspect import signature
@@ -77,6 +78,14 @@ def _make_lightop_scaled_mm(
             )
         m, k = input.shape
         n = weight.shape[1]
+        if os.getenv("VLLM_HCU_GFX946_QWEN_FP8_TILES", "0") == "1":
+            from .gfx946_qwen_fp8 import try_gfx946_qwen_fp8
+
+            tuned_output = try_gfx946_qwen_fp8(
+                input, weight, scale_a, scale_b, out_dtype, bias
+            )
+            if tuned_output is not None:
+                return tuned_output
         status, output = lightop_gemm(
             input,
             weight.t(),

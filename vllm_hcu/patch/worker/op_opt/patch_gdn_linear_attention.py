@@ -9,6 +9,7 @@ import inspect
 from types import ModuleType
 
 import torch
+from vllm.logger import init_logger
 
 from ._common import (
     PatchCompatibilityError,
@@ -19,6 +20,7 @@ from ._common import (
 )
 from ._aiter_fla import make_aiter_gdn_resolver
 from ._boltops_fla import make_boltops_gdn_resolver
+from ._gfx946_gdn import prefer_boltops_qwen_verification
 from ._gdn_backend import (
     AITER,
     BOLTOPS,
@@ -34,6 +36,8 @@ from ._gdn_common import (
     shape_dim,
     use_nn_layout,
 )
+
+logger = init_logger(f"vllm.{__name__}")
 
 TARGET_MODULE = (
     "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
@@ -287,6 +291,11 @@ def apply_to_module(module: ModuleType) -> bool:
         bound = sigmoid_signature.bind(*args, **kwargs)
         bound.apply_defaults()
         provider, kernel = select_sigmoid()
+        if provider == AITER and prefer_boltops_qwen_verification(bound.arguments):
+            alternative = resolve_boltops_sigmoid()
+            if alternative is not None:
+                provider, kernel = BOLTOPS, alternative
+                logger.info_once("gfx946 GDN Q4 verification uses BoltOps for large batches")
         if provider == AITER:
             reason = _aiter_sigmoid_unsupported(bound.arguments)
             if reason is not None:

@@ -531,6 +531,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> AttentionCGSupport:
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
+        if (
+            os.getenv("VLLM_HCU_GFX946_D256_PA", "0") in ("1", "2d")
+            and requires_e4m3_stride_aware_paged_attention(
+                vllm_config.cache_config.cache_dtype,
+                kv_cache_spec.head_size,
+                kv_cache_spec.num_kv_heads,
+            )
+        ):
+            # Short-query tiles are chosen from metadata during capture.
+            # Let long and mixed queries use the live dispatch.
+            return AttentionCGSupport.UNIFORM_BATCH
         if _SPLIT_PD:
             from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
