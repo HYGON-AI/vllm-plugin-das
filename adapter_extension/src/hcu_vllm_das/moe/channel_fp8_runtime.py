@@ -101,6 +101,10 @@ def validate_packed_layout(weight, packed):
 
 
 def select_channel_backend(parallel, *, requested=None):
+    if getattr(parallel, "all2all_backend", None) == "deepep_auto":
+        if requested != "deep_gemm":
+            raise ChannelFP8RuntimeError("DeepEP auto channel-FP8 requires explicit deep_gemm")
+        return "auto"
     if getattr(parallel, "all2all_backend", None) == "allgather_reducescatter":
         # Owned DSpark draft: AG-RS gather + contiguous DeepGEMM, no RocSHMEM.
         if requested not in (None, "auto", "deep_gemm"):

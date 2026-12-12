@@ -166,9 +166,38 @@ def _check_ll_buffer(buffer):
 class HcuChannelFP8LLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
     """Own HCU channel dispatch; inherit native handle slots and combine."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, clean_before_dispatch=False, **kwargs):
         super().__init__(*args, **kwargs)
         _check_ll_buffer(self.buffer)
+        self._clean_before_dispatch = clean_before_dispatch
+        if clean_before_dispatch:
+            try:
+                signature = inspect.signature(self.buffer.clean_low_latency_buffer)
+                if "num_topk" not in signature.parameters:
+                    raise TypeError("dispatch top-k is missing")
+                signature.bind(1, 4096, 256, quant_group_size=0, num_topk=6)
+            except (AttributeError, TypeError, ValueError) as error:
+                raise ChannelFP8PrepareError(
+                    f"DeepEP auto requires top-k-aware LL cleanup: {error}"
+                ) from error
+
+    def _clean_shared_buffer_once(self, hidden, num_experts, num_topk):
+        from vllm.forward_context import get_forward_context
+
+        cleaned = get_forward_context().additional_kwargs.setdefault(
+            "hcu_deepep_auto_cleaned_buffers", {},
+        )
+        geometry = self.max_tokens_per_rank, hidden, num_experts, num_topk
+        key = id(self.buffer)
+        if key in cleaned:
+            if cleaned[key] != geometry:
+                raise ChannelFP8PrepareError("DeepEP auto shared LL layout changed within a forward")
+            return
+        self.buffer.clean_low_latency_buffer(
+            self.max_tokens_per_rank, hidden, num_experts,
+            quant_group_size=0, num_topk=num_topk,
+        )
+        cleaned[key] = geometry
 
     def prepare_async(self, a1, topk_weights, topk_ids, num_experts, expert_map,
                       apply_router_weight_on_input, quant_config,
@@ -186,6 +215,8 @@ class HcuChannelFP8LLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
                 raise ChannelFP8PrepareError("Channel-FP8 router-weight input requires topk=1")
             a1 = a1 * topk_weights.to(a1.dtype)
         ids = self._map_global_to_physical_ids(topk_ids)
+        if self._clean_before_dispatch:
+            self._clean_shared_buffer_once(a1.shape[1], num_experts, ids.shape[1])
         returned = self.buffer.low_latency_dispatch(
             a1, ids, topk_weights, self.max_tokens_per_rank, num_experts,
             quant_type=2, quant_group_size=0, fp8_round_scale=False,
@@ -221,7 +252,8 @@ class HcuChannelFP8LLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
         return hook, receive
 
 
-def make_channel_prepare(moe, quant_config, routing_tables, config=None):
+def make_channel_prepare(moe, quant_config, routing_tables, config=None,
+                         clean_before_dispatch=False):
     """Use Core's manager/handle factory and reconstruct only the owned owner.
 
     Native constructors retain buffer lifetime and routing-table conversion;
@@ -229,6 +261,8 @@ def make_channel_prepare(moe, quant_config, routing_tables, config=None):
     """
     _check_quant_config(quant_config)
     parallel = moe.moe_parallel_config
+    if clean_before_dispatch and not parallel.use_deepep_ll_kernels:
+        raise ChannelFP8PrepareError("Shared-buffer cleanup requires a DeepEP LL owner")
     if parallel.all2all_backend == "allgather_reducescatter":
         from hcu_vllm_das.dspark_agrs import make_channel_draft_prepare
         from vllm.config import get_current_vllm_config
@@ -260,6 +294,7 @@ def make_channel_prepare(moe, quant_config, routing_tables, config=None):
         use_fp8_dispatch=True, global_to_physical=native.global_to_physical,
         physical_to_global=native.physical_to_global,
         local_expert_global_ids=native.local_expert_global_ids,
+        clean_before_dispatch=clean_before_dispatch,
     )
 
 
