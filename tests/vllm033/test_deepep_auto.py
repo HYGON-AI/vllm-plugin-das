@@ -1,0 +1,370 @@
+"""CPU manager, per-call snapshot and Core configuration contracts."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from hcu_vllm_das.moe import deepep_auto as candidate
+from vllm.config import CUDAGraphMode, ParallelConfig
+from vllm.forward_context import BatchDescriptor
+from vllm.platforms.interface import Platform
+
+
+def test_rdma_hint_checks_intermediate_capacities_not_only_final(monkeypatch):
+    import deep_ep
+
+    hints = {1: 1024, 2: -1024, 3: 4096}
+    monkeypatch.setattr(deep_ep.Buffer, "get_low_latency_rdma_size_hint",
+                        lambda **kwargs: hints[kwargs["num_max_dispatch_tokens_per_rank"]])
+    with pytest.raises(ValueError, match="overflow at capacity 2"):
+        candidate.validated_rdma_size_hint(3, 4096, 8, 256)
+
+
+@pytest.mark.parametrize("hint", [0, -1, True, None, 2**64])
+def test_rdma_hint_rejects_invalid_native_sizes(monkeypatch, hint):
+    import deep_ep
+
+    monkeypatch.setattr(deep_ep.Buffer, "get_low_latency_rdma_size_hint", lambda **kwargs: hint)
+    with pytest.raises(ValueError, match="overflow"):
+        candidate.validated_rdma_size_hint(1, 4096, 8, 256)
+
+
+def test_rdma_hint_allows_realistic_sizes_above_two_gib(monkeypatch):
+    import deep_ep
+
+    monkeypatch.setattr(deep_ep.Buffer, "get_low_latency_rdma_size_hint",
+                        lambda **kwargs: 2**31 + 4096 * kwargs["num_max_dispatch_tokens_per_rank"])
+    assert candidate.validated_rdma_size_hint(512, 4096, 8, 256) == 2**31 + 4096 * 512
+
+
+@pytest.mark.parametrize("mode,uniform,expected", [
+    (CUDAGraphMode.FULL, True, True),
+    (CUDAGraphMode.PIECEWISE, False, False),
+    (CUDAGraphMode.PIECEWISE, True, False),
+    (CUDAGraphMode.NONE, True, False),
+    (CUDAGraphMode.NONE, False, False),
+])
+def test_forward_policy_does_not_guess_prefill_from_small_token_counts(mode, uniform, expected):
+    context = SimpleNamespace(cudagraph_runtime_mode=mode,
+                              batch_descriptor=BatchDescriptor(8, uniform=uniform))
+    assert candidate.use_low_latency(context, 512) is expected
+
+
+@pytest.mark.parametrize("descriptor", [None, BatchDescriptor(8, uniform=False)])
+def test_full_graph_refuses_unknown_phase(descriptor):
+    with pytest.raises(RuntimeError, match="uniform decode"):
+        candidate.use_low_latency(SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.FULL, batch_descriptor=descriptor,
+        ), 512)
+
+
+def test_full_graph_checks_capacity_before_native_dispatch():
+    with pytest.raises(ValueError, match="capacity"):
+        candidate.use_low_latency(SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            batch_descriptor=BatchDescriptor(513, uniform=True),
+        ), 512)
+
+
+def test_concrete_mode_required():
+    with pytest.raises(ValueError, match="concrete"):
+        candidate.use_low_latency(SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        ), 512)
+
+
+def test_v2_full_capture_accepts_real_context_without_uniform_legacy_descriptor():
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
+
+    config = VllmConfig()
+    with set_forward_context(None, config, num_tokens=8,
+                             cudagraph_runtime_mode=CUDAGraphMode.FULL):
+        context = get_forward_context()
+        assert context.batch_descriptor.num_tokens == 8
+        assert not context.batch_descriptor.uniform
+        assert candidate.use_low_latency(context, 512, token_rows=8,
+                                         full_decode_only=True)
+        with pytest.raises(RuntimeError, match="uniform decode"):
+            candidate.use_low_latency(context, 512, token_rows=8)
+        with pytest.raises(ValueError, match="capacity"):
+            candidate.use_low_latency(context, 512, token_rows=513,
+                                      full_decode_only=True)
+
+
+def test_full_decode_contract_still_checks_descriptor_input_agreement():
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                              batch_descriptor=BatchDescriptor(8, uniform=True))
+    with pytest.raises(ValueError, match="differ"):
+        candidate.use_low_latency(context, 512, token_rows=16, full_decode_only=True)
+
+
+def test_v2_full_capture_and_warmup_keep_ll_with_runtime_mode_none():
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from hcu_vllm_das.dsv4_graph import capture_scope
+
+    config = VllmConfig()
+    with capture_scope(CUDAGraphMode.FULL), set_forward_context(
+            None, config, num_tokens=8, cudagraph_runtime_mode=CUDAGraphMode.NONE):
+        context = get_forward_context()
+        assert context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+        assert candidate.use_low_latency(context, 512, token_rows=8,
+                                         full_decode_only=True)
+    with set_forward_context(None, config, num_tokens=8):
+        assert not candidate.use_low_latency(get_forward_context(), 512,
+                                             token_rows=8, full_decode_only=True)
+
+
+def test_real_core_config_accepts_auto_without_changing_ordinary_backends():
+    from hcu_vllm_das.dsv4_config import publish_backend_choice
+    from pydantic import TypeAdapter, ValidationError
+    from vllm.engine.arg_utils import get_kwargs
+
+    publish_backend_choice()
+    assert ParallelConfig(all2all_backend="deepep_auto").all2all_backend == "deepep_auto"
+    assert ParallelConfig().all2all_backend == "allgather_reducescatter"
+    assert not hasattr(Platform, "get_custom_all2all_manager_cls")
+    assert "deepep_auto" in get_kwargs(ParallelConfig)["all2all_backend"]["choices"]
+    with pytest.raises(ValidationError):
+        TypeAdapter(ParallelConfig).validate_python({"all2all_backend": "unknown_backend"})
+
+
+def test_capture_factory_carries_descriptor_in_warmup_and_capture_and_resets():
+    from hcu_vllm_das.dsv4_graph import capture_mode, scoped_factory
+
+    seen = []
+
+    def create(desc, warmup):
+        def forward(mode):
+            seen.append((warmup, mode, capture_mode()))
+            if not warmup:
+                raise ValueError("capture failure")
+        return forward
+
+    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL)
+    factory = scoped_factory(create)
+    factory(desc, warmup=True)(CUDAGraphMode.NONE)
+    assert capture_mode() is None
+    with pytest.raises(ValueError, match="capture failure"):
+        factory(desc, warmup=False)(CUDAGraphMode.NONE)
+    assert capture_mode() is None
+    assert seen == [(True, CUDAGraphMode.NONE, CUDAGraphMode.FULL),
+                    (False, CUDAGraphMode.NONE, CUDAGraphMode.FULL)]
+
+
+def test_runner_factory_does_not_rebind_core_manager_or_modify_core_method():
+    from hcu_vllm_das.dsv4_runner import HcuV4GraphManager, HcuV4ModelRunner
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    original = GPUModelRunner.initialize_kv_cache
+    private = HcuV4ModelRunner.initialize_kv_cache
+    assert private.__code__ is original.__code__
+    assert original.__globals__["ModelCudaGraphManager"] is ModelCudaGraphManager
+    assert private.__globals__["ModelCudaGraphManager"] is HcuV4GraphManager
+
+
+@pytest.mark.parametrize("group,enabled,custom", [
+    ("ep:0", True, True), ("ep:0", False, False), ("tp:0", True, False),
+])
+def test_native_communicator_seam_preserves_backend_and_only_selects_ep(
+        monkeypatch, group, enabled, custom):
+    from hcu_vllm_das.moe import dsv4_communicator as communicator
+
+    calls = []
+    config = SimpleNamespace(parallel_config=SimpleNamespace(all2all_backend="deepep_auto"))
+    monkeypatch.setattr(communicator, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(communicator, "get_all2all_manager_cls", lambda backend: "sample.Manager")
+    manager = object()
+    monkeypatch.setattr(communicator, "resolve_obj_by_qualname",
+                        lambda path: lambda *args: manager)
+
+    def initialize(self, *args, use_all2all):
+        calls.append(use_all2all)
+        self.cpu_group = args[0]
+        self.is_ep_communicator = group.startswith("ep:")
+        self.all2all_backend = "deepep_auto"
+        self.use_all2all = self.is_ep_communicator and use_all2all
+        self.all2all_manager = None
+
+    monkeypatch.setattr(communicator.CudaCommunicator, "__init__", initialize)
+    instance = communicator.HcuV4Communicator(object(), unique_name=group, use_all2all=enabled)
+    assert calls == [False if custom else enabled]
+    assert (instance.all2all_manager is manager) == custom
+    assert config.parallel_config.all2all_backend == "deepep_auto"
+
+
+def test_buffer_is_shared_and_live_dimensions_cannot_change():
+    manager = candidate.DeepEPAutoAll2AllManager.__new__(candidate.DeepEPAutoAll2AllManager)
+    manager._auto_buffer = manager._auto_dimensions = None
+    with pytest.raises(RuntimeError, match="before HT"):
+        manager.get_handle({})
+    handle = object()
+    dimensions = {"max_num_tokens_per_dp_rank": 512}
+    parent = candidate.DeepEPLLAll2AllManager
+    with patch.object(parent, "get_handle", return_value=handle) as allocate:
+        assert manager.get_handle(dimensions) is handle
+        assert manager.get_handle({}) is handle
+        assert manager.get_handle(dict(dimensions)) is handle
+        assert allocate.call_count == 1
+        with pytest.raises(ValueError, match="dimensions"):
+            manager.get_handle({"max_num_tokens_per_dp_rank": 1024})
+
+
+def test_dispatch_uses_one_snapshot_for_prepare_expert_finalize():
+    events = []
+
+    class Kernel:
+        can_overlap_shared_experts = True
+        prepare_finalize = SimpleNamespace(topk_indices_dtype=lambda: "int64")
+        fused_experts = object()
+
+        def __init__(self, label):
+            self.label = label
+
+        def output_is_reduced(self):
+            return True
+
+        def apply(self, hidden, first, second, *args, **kwargs):
+            events.extend((self.label, first, second))
+            return self.label
+
+    weights = SimpleNamespace(w1=object(), w2=object(), s1=object(), s2=object(),
+                              validate=lambda *args: None)
+    low = SimpleNamespace(w1=object(), w2=object())
+    dispatcher = candidate.ChannelFP8AutoKernel(Kernel("ht"), Kernel("ll"), weights, low, 512)
+    modes = [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE]
+    for mode in modes:
+        context = SimpleNamespace(cudagraph_runtime_mode=mode,
+                                  batch_descriptor=BatchDescriptor(8, uniform=True))
+        with patch.object(candidate, "get_forward_context", return_value=context):
+            assert dispatcher.apply(None, weights.w1, weights.w2) == ("ll" if mode == CUDAGraphMode.FULL else "ht")
+    assert events == ["ll", low.w1, low.w2, "ht", weights.w1, weights.w2,
+                      "ht", weights.w1, weights.w2]
+
+
+class NativeBufferContract:
+    def __init__(self):
+        self.events = []
+
+    def clean_low_latency_buffer(self, capacity, hidden, experts,
+                                 quant_group_size=0, num_topk=8):
+        self.events.append(("clean", capacity, hidden, experts,
+                            quant_group_size, num_topk))
+
+    def low_latency_dispatch(self, x, topk_idx, topk_weight, capacity, experts,
+                             quant_type=2, quant_group_size=0, fp8_round_scale=False,
+                             async_finish=False, return_recv_hook=True):
+        self.events.append(("dispatch", topk_idx.shape[1]))
+        return (None, None), None, ("handle",), None, lambda: None
+
+    def low_latency_combine(self, x, topk_idx, topk_weights, handle,
+                            async_finish=False, zero_copy=False,
+                            return_recv_hook=True, out=None):
+        raise AssertionError("This CPU contract does not execute transport")
+
+
+@pytest.mark.parametrize("clean_before_dispatch", [False, True])
+def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_before_dispatch):
+    import torch
+    from hcu_vllm_das.moe.channel_fp8_prepare import HcuChannelFP8LLPrepareAndFinalize
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+
+    buffer = NativeBufferContract()
+    layers = [HcuChannelFP8LLPrepareAndFinalize(
+        buffer, 2, 8, use_fp8_dispatch=True,
+        clean_before_dispatch=clean_before_dispatch,
+    ) for _ in range(2)]
+    hidden = torch.zeros(1, 4096, dtype=torch.bfloat16)
+    ids = torch.arange(6).view(1, 6)
+    weights = torch.full((1, 6), 1 / 6, dtype=torch.float32)
+    quant = FusedMoEQuantConfig.make(torch.float8_e4m3fn,
+                                    per_act_token_quant=True, per_out_ch_quant=True,
+                                    is_scale_swizzled=False)
+    for _ in range(2):
+        with set_forward_context(None, VllmConfig(), num_tokens=1):
+            for layer in layers:
+                layer.prepare_async(hidden, weights, ids, 256, None, False, quant)
+    expected = [("dispatch", 6), ("dispatch", 6)]
+    if clean_before_dispatch:
+        expected.insert(0, ("clean", 2, 4096, 256, 0, 6))
+    assert buffer.events == expected * 2
+
+
+def test_auto_rejects_cleanup_abi_without_dispatch_topk():
+    from hcu_vllm_das.moe.channel_fp8_prepare import (
+        ChannelFP8PrepareError, HcuChannelFP8LLPrepareAndFinalize,
+    )
+
+    class LegacyBuffer(NativeBufferContract):
+        def clean_low_latency_buffer(self, capacity, hidden, experts, quant_group_size=0):
+            raise AssertionError("An incompatible cleanup ABI must not execute")
+
+    with pytest.raises(ChannelFP8PrepareError, match="top-k-aware"):
+        HcuChannelFP8LLPrepareAndFinalize(LegacyBuffer(), 2, 8,
+                                         clean_before_dispatch=True)
+
+
+def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch):
+    import torch
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig, FusedMoEParallelConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from hcu_vllm_das.moe.channel_fp8_prepare import _check_quant_config
+    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=1, pcp_size=1, dp_size=8, ep_size=8, tp_rank=0, pcp_rank=0,
+        dp_rank=0, ep_rank=0, sp_size=1, use_ep=True,
+        all2all_backend="deepep_auto", enable_eplb=False,
+    )
+    moe = FusedMoEConfig(
+        num_experts=256, experts_per_token=6, hidden_dim=4096,
+        intermediate_size=2048, num_local_experts=32, num_logical_experts=256,
+        activation=MoEActivation.SILU, device="cpu", routing_method=None,
+        moe_parallel_config=parallel, in_dtype=torch.bfloat16, moe_backend="deep_gemm",
+    )
+    config = SimpleNamespace(
+        use_v2_model_runner=True, parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False,
+        ), compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[512],
+        ), offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ), scheduler_config=SimpleNamespace(max_num_seqs=64),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+    )
+    layer = SimpleNamespace(
+        w13_weight=object(), w2_weight=object(),
+        w13_weight_scale=torch.ones(1), w2_weight_scale=torch.ones(1),
+        swiglu_limit=10.0, _expert_routing_tables=lambda: None,
+    )
+    method = SimpleNamespace(_config=config, moe=moe)
+    method.get_fused_moe_quant_config = lambda target: (
+        HcuDSV41ChannelFP8MoEMethod.get_fused_moe_quant_config(method, target)
+    )
+    buffer = object()
+    prepare = SimpleNamespace(buffer=buffer, num_dispatchers=lambda: 8)
+    monkeypatch.setattr(candidate, "make_channel_prepare", lambda *args, **kwargs: prepare)
+    packed = SimpleNamespace(w1=object(), w2=object(),
+                             s1=torch.full((1,), 2.0), s2=torch.full((1,), 3.0))
+    monkeypatch.setattr(candidate.runtime, "pack_channel_weights",
+                        lambda *args, **kwargs: packed)
+    monkeypatch.setattr(candidate, "replace_parameter", setattr)
+    monkeypatch.setattr(candidate, "ChannelFP8AutoKernel", lambda *args, **kwargs: args)
+    monkeypatch.setattr(candidate.mk, "FusedMoEKernel", lambda prepare, expert: expert)
+    candidate.build_auto_kernel(method, layer)
+    for expert in method.moe_kernel[:2]:
+        quant = expert.quant_config
+        _check_quant_config(quant)
+        assert not quant.is_scale_swizzled
+        assert quant.gemm1_clamp_limit == 10.0
+        assert quant.w1_scale is packed.s1
+        assert quant.w2_scale is packed.s2
