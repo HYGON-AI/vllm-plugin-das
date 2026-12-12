@@ -16,7 +16,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_TESTS = ['tests/vllm033/test_vllm_033_contract.py',
+SOURCE_TESTS = ['tests/vllm033/test_qwq_source_contract.py',
+                'tests/vllm033/test_vllm_033_contract.py',
                 'tests/vllm033/test_e4m3_scale_fixture.py',
                 'tests/vllm033/test_package_boundary.py']
 PUBLIC_SELECTOR_TEST = 'tests/vllm033/test_flash_public_selector.py'
@@ -31,7 +32,8 @@ INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
                           'tests/vllm033/test_e4m3_attention_hcu.py',
                           'tests/vllm033/test_qwen4_qsa_hcu.py')
-DENSE_DEVICE_TESTS = ('tests/vllm033/test_distill_qwen_dense_hcu.py',)
+DENSE_DEVICE_TESTS = ('tests/vllm033/test_distill_qwen_dense_hcu.py',
+                      'tests/vllm033/test_nn_sharded_export.py')
 
 
 def _has_hcu_contracts(path):

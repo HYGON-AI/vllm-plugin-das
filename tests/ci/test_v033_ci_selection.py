@@ -163,6 +163,7 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm033/test_hy4_replica_distribution_gpu.py',
              'tests/vllm033/test_hy4_prefill_workspace_gpu.py',
              'tests/vllm033/test_minimax31_ll_gpu.py',
+             'tests/vllm033/test_nn_sharded_export.py',
              'tests/vllm033/test_dsv41_dspark_context_kv.py'})
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'junit.xml'
@@ -174,6 +175,15 @@ class SelectionTests(unittest.TestCase):
                     validate_result(report)
             report.write_text('<testsuite><testcase name="real"/></testsuite>')
             validate_result(report)
+
+    def test_nn_checkpoint_staging_runs_on_both_devices_and_portable(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        suite = 'tests/vllm033/test_nn_sharded_export.py'
+        for tier in ('device', 'device-gfx938', 'portable'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        self.assertNotIn(suite, test_files('source'))
 
     def test_active_indexpool_contract_runs_only_in_device_tier(self):
         sys.path.insert(0, str(ROOT / 'tools'))

@@ -79,7 +79,7 @@ def _save_nn_model(model, names, loader, path, pattern, max_size):
             total_size = 0
         part[name] = (
             tensor.to(device="cpu", copy=True, memory_format=torch.contiguous_format)
-            if name in normalized else tensor
+            if name in normalized else tensor.to(device="cpu", copy=True)
         )
         total_size += size
     if part:
