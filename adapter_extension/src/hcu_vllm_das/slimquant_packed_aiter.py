@@ -3,9 +3,8 @@
 
 from __future__ import annotations
 
-import logging
-
 import torch
+from vllm.logger import init_logger
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor import utils as runtime_utils
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
@@ -15,8 +14,9 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
+from .slimquant_legacy_moec import prepare_legacy_moec
 
-logger = logging.getLogger(__name__)
+logger = init_logger("vllm.hcu_vllm_das.slimquant_packed_aiter")
 
 
 def map_packed_ep_expert_ids(topk_ids, expert_map):
@@ -124,6 +124,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             )
         self._use_ep = parallel.use_ep
         self._provider = None
+        self._legacy_moec = None
 
     def prepare(self):
         try:
@@ -291,6 +292,16 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             }
             if seen != required:
                 raise ValueError(f"incomplete packed SlimQuant generation for {name}")
+        legacy = prepare_legacy_moec(self.moe, layer)
+        if legacy is not None:
+            for name, weight in zip(("w13_weight", "w2_weight"), legacy.weights):
+                runtime_utils.replace_parameter(layer, name, weight)
+            self._legacy_moec = legacy
+            self._prepared = None
+            layer._slimquant_ready = True
+            torch.cuda.empty_cache()
+            logger.info("SlimQuant AITER legacy MOE_C: gfx936 EP8 checkpoint scales, native INT4 x16")
+            return
         s1, s2 = layer.w13_weight_scale, layer.w2_weight_scale
         free_before, _ = torch.cuda.mem_get_info()
         cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
@@ -359,6 +370,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         x, topk_weights, topk_ids = prepare_packed_provider_inputs(
             x, topk_weights, topk_ids
         )
+        if self._legacy_moec is not None:
+            return self._legacy_moec(x, topk_weights, topk_ids)
         p1, p2, prepared = self._prepared
         return self._provider(
             x,
