@@ -39,6 +39,7 @@ from . import (
     patch_nixl_utils,
     patch_qwen4_exp_pp,
     patch_slimquant_registry,
+    patch_visual_flash_attn,
     patch_vllm_config,
 )
 
@@ -61,6 +62,7 @@ _ORDERED_ADAPTERS = (
     patch_hy_v3_reasoning_parser,
     patch_hy_v3_tool_parser,
     patch_minimax_m3_video_processor,
+    patch_visual_flash_attn,
     patch_step5_envs,
     patch_step5_config_exports,
     patch_step5_config_registry,

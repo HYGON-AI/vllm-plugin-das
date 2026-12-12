@@ -204,7 +204,20 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
     def __init__(self, vllm_config, device):
         self._hcu_pcp_manager_cls = None
+        self._qwen3_vl_ngram_v2 = False
+        if os.getenv("VLLM_HCU_QWEN3_VL_NGRAM_V2") == "1":
+            from vllm_hcu.models.qwen3_vl_ngram_v2 import (
+                bind_request_state,
+                install_factory,
+                requested,
+            )
+
+            self._qwen3_vl_ngram_v2 = requested(vllm_config)
+            if self._qwen3_vl_ngram_v2:
+                install_factory()
         super().__init__(vllm_config, device)
+        if self._qwen3_vl_ngram_v2:
+            bind_request_state(self.speculator, self.req_states)
         # Upstream creates the selected manager during KV-cache
         # initialization. Keep the adapter attribute available before that
         # lifecycle point without allocating a second manager.
@@ -261,6 +274,10 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         """Load and materialize derived weights in the worker weights pool."""
 
         super().load_model(load_dummy_weights=load_dummy_weights)
+        if self._qwen3_vl_ngram_v2:
+            from vllm_hcu.models.qwen3_vl_ngram_v2 import verify_model_attention
+
+            verify_model_attention(self.model)
         from vllm_hcu.model_executor.layers.fused_moe.glm53_router_gemv import (
             bind_glm53_router_gates,
         )
@@ -288,6 +305,8 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                 skinny_lm_head.enable_for_model(model)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if self._qwen3_vl_ngram_v2:
+            raise RuntimeError("Restart the Qwen3-VL n-gram worker to change weights")
         from vllm_hcu.model_executor.layers.quantization.grouped_w4a16_moe_runtime import (
             snapshot_grouped_w4a16_scale_owners,
             refresh_grouped_w4a16_scale_caches,
@@ -368,6 +387,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                     "kv_cache_allocation_context"
                 ] = kv_cache_allocation_context
             super_initialize_kv_cache(kv_cache_config, **initialize_kwargs)
+        if self._qwen3_vl_ngram_v2:
+            from vllm_hcu.v1.attention.kv_cache_layout import is_hnd_layout
+
+            if not is_hnd_layout(self.cache_config):
+                raise RuntimeError("Qwen3-VL n-gram requires resolved HND KV storage")
         if pcp_size > 1 and self.pcp_manager is None:
             raise RuntimeError(
                 "official MRV2 did not initialize the selected HCU PCP manager"

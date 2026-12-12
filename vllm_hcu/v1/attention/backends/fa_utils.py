@@ -736,7 +736,8 @@ def requires_e4m3_stride_aware_paged_attention(
 
 
 def run_paged_attention(
-    vendor: Callable[..., Any], kwargs: dict[str, Any]
+    vendor: Callable[..., Any], kwargs: dict[str, Any], *, allow_large_e4m3: bool = False,
+    q1_descale: torch.Tensor | None = None,
 ) -> Any:
     """Adapt decode and MTP calls to the contiguous vendor PA ABI."""
     key_cache = kwargs.get("k")
@@ -763,6 +764,8 @@ def run_paged_attention(
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
     # Match the vendor's 64-token direct-PA admission, including uniform MTP.
     if not _uses_direct_paged_attention(kwargs):
+        if q1_descale is not None:
+            raise ValueError("Q1-compatible verification requires direct paged attention")
         prefill = _gather_prefill_pages(kwargs)
         if prefill is not None:
             return vendor(**prefill)
@@ -773,9 +776,31 @@ def run_paged_attention(
     value, value_ratio = _page_view(arguments["v"])
     if key_ratio != value_ratio:
         raise ValueError("HCU PA requires K and V to have the same page stride")
-    if key_ratio is None or max(
-        key.numel() * key.element_size(), value.numel() * value.element_size(),
-    ) > torch.iinfo(torch.int32).max:
+    oversized = max(key.numel() * key.element_size(), value.numel() * value.element_size()) > torch.iinfo(torch.int32).max
+    verified_large = (
+        allow_large_e4m3 and key_ratio == 2
+        and kwargs.get("layout") == "bhsd"
+        and key.dtype == value.dtype == torch.float8_e4m3fn
+        and key.shape[1:] == value.shape[1:] == (8, 64, 128)
+        and kwargs["q"].dtype == torch.bfloat16
+        and kwargs["q"].shape[1:] == (32, 128)
+        and 1 <= kwargs["max_seqlen_q"] <= 4
+        and 1 <= kwargs["max_seqlen_k"] <= 8192
+        and kwargs.get("causal") is True
+        and kwargs.get("window_size", (-1, -1)) == (-1, -1)
+        and kwargs.get("softcap", 0.0) == 0.0
+        and not kwargs.get("return_softmax_lse", False)
+        and not kwargs.get("return_attn_probs", False)
+        and all(kwargs.get(name) is None for name in
+                ("q_descale", "k_descale", "v_descale", "alibi_slopes", "s_aux"))
+    )
+    if q1_descale is not None and (
+        not verified_large or arguments["max_seqlen_q"] != 2
+        or q1_descale.dtype != torch.float32 or q1_descale.numel() != 1
+        or q1_descale.device != arguments["q"].device
+    ):
+        raise ValueError("Q1-compatible verification requires qualified gfx938 E4M3")
+    if key_ratio is None or (oversized and not verified_large):
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
         # full cache. LSE consumers need the bounded B16 varlen composition;
@@ -830,7 +855,15 @@ def run_paged_attention(
             query = (query.float() * arguments["k_descale"]).to(query.dtype)
         value_scale = arguments.get("v_descale")
         arguments.update(q=query, q_descale=None, k_descale=None, v_descale=None)
+    if q1_descale is not None:
+        # The qualified legacy ABI uses the optional descale's presence to
+        # select the Q1 kernel. It does not read this unit sentinel for BF16 Q.
+        arguments["q_descale"] = q1_descale
     result = vendor(**arguments)
+    if q1_descale is not None:
+        from .qwen3_vl_e4m3 import repair_q2_residual_boundary
+
+        repair_q2_residual_boundary(vendor, arguments, result)
     if value_scale is not None:
         produced = result[0] if isinstance(result, tuple) else result
         produced.mul_(value_scale)
