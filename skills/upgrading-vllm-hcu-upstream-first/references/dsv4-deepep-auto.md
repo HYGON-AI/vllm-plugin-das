@@ -1,47 +1,26 @@
-# DeepEP auto Channel-FP8 transport and capture lifecycle
+# DeepSeek-V4 Channel-FP8：DeepEP auto 与默认 Graph
 
-This feature supplies optional HT/LL execution for the paired gfx938
-DeepSeek-V4 Channel-FP8 port; the model-specific extension activates it in a
-separate dependent feature. It does not enable a transport for arbitrary models.
+28 来源：`1228d9e6c37ab883d8c2e30f072c9bc9cdcabe0e`（auto）、
+`2434b9b64c6dddeb654122e3c0882a5a0147922f`（DeepGEMM）、
+`2f876dd5d5961cd240b4f4f8d6f0eb045967429b`（#405，真实 top-k cleanup）。
 
-Adapter owns its platform registration bridge. Plugin publishes `deepep_auto`
-in the audited v0.33 Pydantic schema and supplies its own communicator instead
-of adding Core APIs or relabeling the user's backend. Existing backend choices
-remain present. Unknown schema ownership or an official implementation of the
-same backend requires re-evaluation rather than blind replacement.
+Plugin 使用 Adapter all-to-all 注册桥及官方 communicator/runner 扩展接口。
+在经核对的 v0.33 Pydantic schema 中加入 `deepep_auto`，保留官方选项，拒绝
+未知或已由官方接管的同名 schema；不写回 Core、不篡改用户选择的 backend。
 
-Use real forward/capture descriptors: eager/piecewise prefill uses HT, and the
-qualified decode-only FULL lifecycle uses LL. V2 warmup/capture uses a private
-runner/manager factory with ContextVar state; Core ForwardContext, manager
-classes and cross-rank padding/synchronization remain unchanged. A small batch
-or an internal runtime mode of NONE is not sufficient evidence of decode.
+- 限定真实 gfx938 的 V4 Channel-FP8、TP1/DP8/EP8、PP1/PCP1/DCP1。
+  不支持的 DBO/EPLB/LoRA/bias、expert reload/offload 显式拒绝。
+- eager/piecewise prefill 走 HT；经官方 V2 解析的 decode-only FULL 走 LL。
+  不根据小 batch 猜 decode，也不把 capture 内部 runtime NONE 误当 prefill。
+- runner/manager 子类使用私有 factory 与 ContextVar 传递真实 capture descriptor，
+  warmup/capture 两阶段都一致；保留 Core ForwardContext、类及跨 rank 同步。
+- 逐容量核对 RDMA hint 的正值、单调性与 native ABI，不能只看最终正值。
+- HT/LL 共用 native buffer，不共用两套 packed expert 权重；拒绝 live 尺寸漂移。
+  每 forward 每 buffer 的首个 LL dispatch 以实际 top-k6 清理，操作必须进入 Graph，
+  不能仅在 Python 跟踪上一模式或沿用 native 默认 top-k8。
+- 两套独立量化配置均使用非 swizzle token scales，保留 scale 存储身份和 clamp10。
 
-Validate every RDMA capacity, not only the final hint. Shared HT traffic can
-dirty the LL buffer, so clean once per forward/buffer using exact capacity,
-hidden, expert count and top-k. Require the audited top-k-aware native cleanup
-ABI. Cleanup must be captured for Graph replay rather than tracked only in
-Python state. HT and LL quantization both use the audited non-swizzled token
-scale layout and preserve packed scale storage identity and clamp10.
-
-Legacy sources include Plugin `1228d9e6c37ab883d8c2e30f072c9bc9cdcabe0e`,
-`2434b9b64c6dddeb654122e3c0882a5a0147922f` and
-`2f876dd5d5961cd240b4f4f8d6f0eb045967429b` (#405). Adapt to the target
-interfaces rather than copying legacy global patches.
-
-Regression entry: `tests/vllm033/test_deepep_auto.py`. CPU doubles verify
-capacity, capture, cleanup and quantization contracts, not native communication
-accuracy. The full paired model's service, original command, complete HumanEval
-and remaining baseline limitations must be recorded separately.
-
-The submission-time intermediate trees pass 37 combined CPU tests from this
-suite and the paired Adapter registry suite with GPUs hidden. Model activation,
-scale aliases and C4 files are absent from those intermediate trees, so this
-also verifies the proposed feature-commit dependency boundary.
-
-This delivery is tied to Core `3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d`,
-Adapter base `d83d04a7acae9f640575aa5546894620dc2366f8` and Plugin base
-`9ff7c4f6b2140e0c97cec7c578aec6b849afd9c8`. Requalify native/source drift;
-do not broaden support or infer whole-model performance gains from CPU tests.
-
-Rollback the dependent model extension before this feature and restart; never
-replace a live manager or switch a loaded layer's physical packed layout.
+`test_deepep_auto.py` 覆盖容量、schema、真实 Core V2 factory、布局及 cleanup 契约。
+最终组合已于2026-12-12在nmz10完成原参数 DP8/EP 默认 Graph 服务、功能探针及完整
+HumanEval：28 156/164，33 158/164。CPU替身测试本身不是 GPU 传输或精度证明。
+依赖模型/DSpark 激活的后续特性；不为任意模型开启此传输，也不承诺调优后吞吐。
