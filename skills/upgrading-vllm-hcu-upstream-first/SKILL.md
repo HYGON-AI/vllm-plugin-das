@@ -10,6 +10,13 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## DeepSeek-V4-Flash Channel INT8
+
+For the DeepSeek-V4-Flash channel INT8 candidate, read
+[top6/clamp10 and scale-loading boundaries](references/deepseek-v4-flash-int8.md).
+CPU admission and scale-name checks do not qualify its sparse MLA, Graph or MTP
+execution. Keep its real-weight serving and full-evaluation gates separate.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).

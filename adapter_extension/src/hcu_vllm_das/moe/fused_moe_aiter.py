@@ -281,6 +281,14 @@ def apply_aiter_int8_moe(
         raise ValueError("AITER INT8 MoE top-k weights and IDs must match")
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
+    clamp_limit = getattr(moe_config, "swiglu_limit", None)
+    clamped = clamp_limit not in (None, 0.0)
+    if clamped:
+        from .int8_experts import config_rejection, is_deepseek_v4_clamped_profile
+
+        if (not is_deepseek_v4_clamped_profile(moe_config)
+                or config_rejection(moe_config) is not None):
+            raise ValueError("AITER INT8 clamp10 requires the exact DeepSeekV4 gfx938 EP8 profile")
     problem = (m, e, n1, n2, k, top_k)
     api = _load_aiter_api()
     found, selected = api.get_config(
@@ -295,7 +303,8 @@ def apply_aiter_int8_moe(
         api.quant_type_w8a8,
         activation=activation_name,
         use_shuffle=0,
-        **({"spec_sol_type": "asm"} if asm_only else {}),
+        **({"spec_sol_type": "triton"} if clamped else
+           {"spec_sol_type": "asm"} if asm_only else {}),
     )
     # Actual local lookup remains authoritative. Reuse a global routing
     # profile only for the exact installed-stage qualification, never label it
@@ -398,6 +407,8 @@ def apply_aiter_int8_moe(
                and problem[1:] == (24, 3072, 4096, 4096, 8))
     unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
+        if clamped:
+            raise ValueError("DeepSeekV4 clamp10 has no admissible public AITER Triton plan")
         reason = (
             "config-miss"
             if not found
@@ -420,7 +431,10 @@ def apply_aiter_int8_moe(
             quant_config=quant_config,
         )
 
-    _record_once(logging.INFO, "selected", problem, solution, selected)
+    if clamped and solution != "triton":
+        raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
+    _record_once(logging.INFO, "selected:deepseek-v4-clamp10" if clamped else "selected",
+                 problem, solution, selected)
     return api.aiter_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -443,6 +457,7 @@ def apply_aiter_int8_moe(
         routed_scaling_factor=1.0,
         use_weight_shuffle=False,
         output_dtype=output_dtype,
+        **({"gemm1_limit": clamp_limit} if clamped else {}),
         **({"output": output} if output is not None else {}),
     )
 
