@@ -42,6 +42,19 @@ class _Source:
         self.context = ctx
         self.buffers = {}
         self.used = 0
+        self._selector_epoch = None
+
+    def bind_selectors(self, batch):
+        # A KV source can outlive several index sources. Keep only the
+        # publication identity, never its selector tensors or metadata.
+        epoch = batch.epoch if batch is not None else None
+        if epoch is self._selector_epoch:
+            return
+        if self._selector_epoch is not None:
+            for key in tuple(self.buffers):
+                if key[0] == 'sparse':
+                    self.used -= self.buffers.pop(key)[0].nbytes
+        self._selector_epoch = epoch
 
 
 class _ChunkReads:
@@ -77,9 +90,12 @@ def _gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
     state = _scope.get()
     original = rocm.dequantize_and_gather_k_cache
     if gather_lens is None and offset == 0 and not use_fnuz and max_gather_len is not None:
+        source = state.source
+        if state.index == 0:
+            # Reclaim the previous batch before any chunk competes for space.
+            source.bind_selectors(_selector_context().get())
         start, end, _, _ = state.chunks[state.index]
         state.index += 1
-        source = state.source
         key = (block_table.data_ptr(), block_table.stride(), tuple(block_table.shape),
                state.lengths[start:end], state.ratio, tuple(out.shape), block_size)
         entry = source.buffers.get(key)
@@ -262,6 +278,7 @@ class _SelectorBatch:
     budget = 16 * 1024**2
 
     def __init__(self, context, source, metadata, topk, stream, layer_id):
+        self.epoch = object()
         self.context = context
         self.source = source
         self.metadata = metadata
@@ -333,12 +350,19 @@ def _selector_device(device):
             and torch.cuda.get_device_properties(device).gcnArchName.split(':', 1)[0] == 'gfx938')
 
 
+def _invalidate_selectors(pages):
+    pages.prefill_selectors = None
+    # An ineligible layer may never enter the prepared reader.
+    if pages.prepared_kv_source is not None:
+        pages.prepared_kv_source.bind_selectors(None)
+
+
 def _selector_batch(layer, stock, pages, q, compressed, metadata, swa_metadata, mxfp8_out):
     if pages is None:
         return None
     if layer.is_index_source:
         # The indexer can write through a kernel without bumping Tensor._version.
-        pages.prefill_selectors = None
+        _invalidate_selectors(pages)
     if (compressed is None or metadata is None or mxfp8_out is not None
             or layer._use_aiter_sparse_mla or not layer.use_pcp
             or swa_metadata.num_decodes or swa_metadata.num_prefill_tokens <= 0
@@ -371,7 +395,7 @@ def _selector_batch(layer, stock, pages, q, compressed, metadata, swa_metadata, 
         batch.layer_id = layer.layer_id
         return batch
     # A replay view or a nonmonotonic visit cannot inherit this publication.
-    pages.prefill_selectors = None
+    _invalidate_selectors(pages)
     return None
 
 

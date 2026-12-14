@@ -439,10 +439,63 @@ def test_two_layers_share_kv_across_selector_budget(
     assert all(ref() is None for ref in selectors)
 
     if fits and kv_space:
-        # A fresh index source may publish different rows at the same offsets.
-        batch = ws._SelectorBatch(None, "next_index", None, topk_ids, None, 2)
-        read_layer()
-        assert calls == ["sparse", "sparse"]
+        # Three index sources share the same KV source and chunk offsets. If
+        # obsolete rows accumulate, the third pair cannot reuse its first read.
+        ws._BUDGET = 2 * out.nbytes
+        usage = []
+        retired = []
+        for index in (2, 3):
+            retired.append(weakref.ref(target))
+            batch = ws._SelectorBatch(None, f"index{index}", None, topk_ids, None, 2 * index - 2)
+            target = read_layer()
+            assert read_layer() is target
+            usage.append((len(source.buffers), source.used))
+        assert calls == ["sparse"] * 3
+        assert usage == [(1, out.nbytes)] * 2
+        assert all(ref() is None for ref in retired)
+        assert len(swa_writes) == 6
+
+
+def test_index_invalidation_releases_all_sparse_chunks_but_keeps_dense(monkeypatch, sparse_kv_dequant):
+    def gather(out, *args):
+        out.fill_(9)
+
+    ws = _load_workspace(
+        monkeypatch, sparse_kv_dequant, types.SimpleNamespace(dequantize_and_gather_k_cache=gather)
+    )
+    ws.can_defer_sparse_dequant = lambda *args: True
+    ws.try_sparse_dequant_compressed = lambda *args: True
+    source = ws._Source("kv", torch.empty(1), None)
+    batch = ws._SelectorBatch(None, "index", None, None, None, 0)
+    pages = types.SimpleNamespace(prepared_kv_source=source, prefill_selectors=batch)
+    seq = torch.tensor([8], dtype=torch.int32)
+    table = torch.tensor([[1]], dtype=torch.int32)
+    state = ws._ChunkReads(source, (8,), 2)
+    state.chunks = [(0, 1, 8, 8)] * 3
+    scope = ws._scope.set(state)
+    token = ws._selector_context().set(batch)
+    try:
+        # Different output sizes make the byte accounting independent of entry count.
+        for rows in (8, 16, 24):
+            out = torch.empty((1, rows, 512), dtype=torch.bfloat16)
+            ws._gather(out, source.tensor, seq, None, table, 64, 0, False, 8)
+            selector_id = object() if rows != 16 else None
+            ws._flush_prepared_pending(state, table, seq, 1, selector_id)
+            if rows == 16:
+                dense = state.buffer
+        assert len(source.buffers) == 3 and source.used == 48 * 1024
+    finally:
+        ws._selector_context().reset(token)
+        ws._scope.reset(scope)
+
+    # Even an ineligible new index layer invalidates the previous publication.
+    layer = types.SimpleNamespace(is_index_source=True)
+    for _ in range(2):
+        assert ws._selector_batch(layer, None, pages, None, None, None, None, None) is None
+        assert pages.prefill_selectors is None
+        assert len(source.buffers) == 1 and source.used == dense.nbytes
+        assert next(iter(source.buffers.values()))[0] is dense
+        assert torch.all(dense == 9)
 
 
 def _install_fake_lightop(
