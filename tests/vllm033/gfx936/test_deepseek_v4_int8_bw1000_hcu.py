@@ -11,3 +11,8 @@ pytestmark = pytest.mark.hcu
 def test_deepseek_v4_clamp10_local_experts_and_changed_route_graph():
     helper = Path(__file__).resolve().parents[1] / '_deepseek_v4_int8_device.py'
     runpy.run_path(str(helper))['run_component']('gfx936')
+
+
+def test_deepseek_v4_nonuniform_scales_and_changed_route_graph():
+    helper = Path(__file__).resolve().parents[1] / '_deepseek_v4_int8_device.py'
+    runpy.run_path(str(helper))['run_component']('gfx936', 'nonuniform')

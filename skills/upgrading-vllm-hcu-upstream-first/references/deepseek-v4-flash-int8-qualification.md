@@ -99,3 +99,39 @@ vllm serve hygon/DeepSeek-V4-Flash-Channel-INT8-w8a8 \
 证据ID：nmz的`graph-persistent-memory-candidate-nmz105-20261212_015417`，
 811的`nmz-final-source-811-20261212_125725`。完整预测和review的SHA256分别保存在
 对应`accuracy-audit.json`，源码清单和native来源与实际服务命令一并归档。
+
+## PR #656 风险回归补强（2026-12-14）
+
+- **P2：gfx936 设备测试漏收。** `device` tier 原来只扫描顶层测试，导致
+  `gfx936/test_deepseek_v4_int8_bw1000_hcu.py` 不属于任何实际设备任务。
+  现在同时扫描 gfx936 子目录；架构分类回归要求 gfx936/gfx938 的专属测试
+  只进入各自设备 tier，不混入另一架构或 portable。严格拒绝 skip 的门禁不变。
+- **P3：数值覆盖不足。** 保留原有精确 clamp 用例，另加专家维和输出通道维
+  同时变化的正 FP32 scale、正负 gate/up、非均匀第二投影通道权重，以及独立
+  Torch 动态 INT8 量化参考。四种错误 scale 广播和移除 clamp 的负对照必须
+  被数值门禁识别；执行前后 scale 必须逐值不变。
+- 原始用例仍要求数值完全一致。新增非均匀用例要求 rtol/atol 各 0.02，
+  非零参考的相对 L2 小于 0.02；全非本地路由要求输出精确为零。所有变输入、
+  变路由 Graph 重放必须与同输入 eager 逐值相等，而不是只比较两次重放。
+- 补齐缺失计划、ASM/CK/MOE_C 计划、shuffle 布局、未验证拓扑及其他激活参数
+  的拒绝回归；确认既有 clamp10 路径仍然 fail-closed，不调用无 clamp fallback。
+  本轮没有确认新的 P1 缺陷，也没有修改生产专家内核、量化 dtype 或后端选择。
+
+CPU 准入、派发、公共 AITER、provider 和既有 clamped INT8 回归 **245 passed**；
+CI 架构分类、mixed-tier 和 release selection 回归 **27 passed**。设备测试实际
+清单确认 gfx936 和 gfx938 分别进入 `device` 和 `device-gfx938`。
+
+nmz10 的空闲物理 GPU7（真实 gfx938），容器 `gf_test_vllm_033_1130_2`，
+最终严格 `-m hcu --strict-markers` 回归 **2 passed、零 skip**：两个独立子进程
+共 12 个本地 EP 用例、36 次变输入/路由 Graph 重放。原始精确参考和新增
+非均匀参考均通过，负对照均被识别。仅暴露 GPU7，没有停止或复用 GPU0 的工作。
+这是 PR Plugin 源码在已安装 Core/Adapter/native 上的组件验证，并非原模型
+冻结全栈、完整 TP8 通信或新增 wheel 的验收。
+
+811 的主机名 `m09r3n08` 在当前环境无法解析，因此本轮没有重跑 gfx936 真机；
+CI 已收集该测试不等于它已在设备上通过。此前两机 HumanEval、截断及源码 overlay
+验收边界保持原样；本轮没有重跑整模型 TP8、HumanEval、65536-token 边界或
+重新安装 wheel 的全栈 CI，不把组件回归外推为这些门禁通过。
+
+证据位于独立工程的 `run/pr656-review-fixes-20261214/`，保留初始环境配置错误、
+全非本地路由导致相对误差分母为零的测试迭代记录，以及最终日志和源码摘要。

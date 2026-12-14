@@ -11,13 +11,13 @@ import pytest
 TAG = 'HCU_DEEPSEEK_V4_INT8_RESULT='
 
 
-def run_component(expected_arch):
+def run_component(expected_arch, variant='clamp'):
     if os.environ.get('HCU_VLLM033_AITER_INT8_LIVE') != '1':
         pytest.skip(f'set HCU_VLLM033_AITER_INT8_LIVE=1 on idle {expected_arch} devices')
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
                        HCU_DEEPSEEK_V4_EXPECTED_ARCH=expected_arch)
     process = subprocess.Popen(
-        [sys.executable, '-P', '-B', __file__, '--component'],
+        [sys.executable, '-P', '-B', __file__, '--component', variant],
         env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, start_new_session=True,
     )
@@ -33,9 +33,58 @@ def run_component(expected_arch):
     assert len(records) == 1, stdout
     assert records[0]['cases'] == 6 and records[0]['changed_replays'] == 18, stdout
     assert records[0]['observed_clamped_triton_calls'] >= 6, stdout
+    assert records[0]['variant'] == variant, stdout
+    if variant == 'nonuniform':
+        assert records[0]['negative_controls'] == 4, stdout
 
 
-def _component():
+def _quantize_int8(values):
+    scale = values.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 127
+    return (values.float() / scale).round().clamp(-127, 127), scale
+
+
+def _nonuniform_reference(hidden, ids, routing, coefficients, scale1, scale2,
+                          expert_map, clamp=True):
+    import torch
+    from torch.nn import functional
+
+    quantized, input_scale = _quantize_int8(hidden)
+    restored = quantized[:, :2] * input_scale
+    result = torch.zeros_like(hidden, dtype=torch.float32)
+    local_ids = expert_map[ids.long()]
+    for expert in local_ids.unique().tolist():
+        if expert < 0:
+            continue
+        rows, slots = torch.where(local_ids == expert)
+        gate = (restored[rows, :1] * scale1[expert, :2048, 0]).bfloat16().float()
+        up = (restored[rows, 1:] * scale1[expert, 2048:, 0]).bfloat16().float()
+        if clamp:
+            gate = gate.clamp(max=10)
+            up = up.clamp(-10, 10)
+        activated = (functional.silu(gate) * up).bfloat16()
+        codes, activation_scale = _quantize_int8(activated)
+        channel_weights = 2.0 ** (torch.arange(8, device=hidden.device) % 4)
+        down = (codes[:, :8] * channel_weights).sum(-1, keepdim=True) * coefficients[expert].float()
+        down = down * activation_scale * scale2[expert, :, 0]
+        result.index_add_(0, rows, down * routing[rows, slots, None])
+    return result.bfloat16()
+
+
+def _assert_numerics(actual, expected, variant):
+    import torch
+
+    tolerance = 0.02 if variant == 'nonuniform' else 0
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    if variant == 'nonuniform':
+        expected_norm = expected.float().norm()
+        if expected_norm == 0:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            return
+        relative = (actual.float() - expected.float()).norm() / expected_norm
+        assert relative < 0.02, f'relative L2={relative.item()} exceeds 0.02'
+
+
+def _component(variant):
     import torch
     from hcu_adapter.bridges.vllm import hcu_runtime_plugin
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -58,9 +107,18 @@ def _component():
     w2[:, :, 0] = coefficients[:, None]
     scale1 = torch.ones((32, 4096, 1), device=device)
     scale2 = torch.full((32, 4096, 1), 1 / 64, device=device)
+    if variant == 'nonuniform':
+        expert_axis = torch.arange(32, device=device)[:, None]
+        channel_axis = torch.arange(4096, device=device)[None, :]
+        scale1.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 16).unsqueeze(-1))
+        scale2.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 64).unsqueeze(-1))
+        channel_weights = (2 ** (torch.arange(8, device=device) % 4)).to(torch.int8)
+        w2[:, :, :8] = coefficients[:, None, None] * channel_weights
+    frozen_scales = (scale1.clone(), scale2.clone())
     observed = 0
     replays = 0
     cases = 0
+    negative_controls = 0
 
     def observe(frame, event, argument):
         nonlocal observed
@@ -109,6 +167,10 @@ def _component():
                     signs = 1 - 2 * ((torch.arange(rows, device=device) + epoch) % 2)
                     hidden[:, 0] = 32
                     hidden[:, 1] = signs * 32
+                    if variant == 'nonuniform':
+                        hidden[:, 0] = torch.where(
+                            (torch.arange(rows, device=device) + epoch) % 3 == 0, -32, 32,
+                        )
                     local_ids = (torch.arange(rows * 6, device=device).reshape(rows, 6)
                                  + epoch * 7) % 32
                     ids.copy_(local_ids + rank * 32)
@@ -119,6 +181,10 @@ def _component():
                         [.5, .25, .125, .0625, .03125, .03125], device=device,
                     ).roll(epoch)
                     weights.copy_(route_weights.expand(rows, 6))
+                    if variant == 'nonuniform':
+                        return _nonuniform_reference(
+                            hidden, ids, weights, coefficients, scale1, scale2, expert_map,
+                        )
                     local = expert_map[ids.long()]
                     contributions = coefficients[local.clamp_min(0).long()].float()
                     contributions = torch.where(local >= 0, contributions, 0)
@@ -137,8 +203,24 @@ def _component():
                     execute()
                 finally:
                     sys.setprofile(None)
-                torch.testing.assert_close(output, reference, rtol=0, atol=0)
+                _assert_numerics(output, reference, variant)
                 assert torch.count_nonzero(output) > 0
+                if variant == 'nonuniform' and rank == 0 and rows == 16:
+                    for scale_index in (0, 1):
+                        for axis in (0, 1):
+                            scales = [scale1, scale2]
+                            scale = scales[scale_index]
+                            scales[scale_index] = scale.narrow(axis, 0, 1).expand_as(scale)
+                            broadcast = _nonuniform_reference(
+                                hidden, ids, weights, coefficients, *scales, expert_map,
+                            )
+                            assert not torch.allclose(broadcast, reference, rtol=0.02, atol=0.02)
+                            negative_controls += 1
+                    unclamped = _nonuniform_reference(
+                        hidden, ids, weights, coefficients, scale1, scale2, expert_map,
+                        clamp=False,
+                    )
+                    assert not torch.allclose(unclamped, reference, rtol=0.02, atol=0.02)
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
@@ -150,18 +232,24 @@ def _component():
                 previous = output.clone()
                 for epoch in (1, 2, 3):
                     reference = update(epoch)
+                    execute()
+                    eager = output.clone()
                     output.fill_(float('nan'))
                     graph.replay()
-                    torch.testing.assert_close(output, reference, rtol=0, atol=0)
+                    torch.testing.assert_close(output, eager, rtol=0, atol=0)
+                    _assert_numerics(output, reference, variant)
                     assert not torch.equal(output, previous)
                     previous.copy_(output)
                     replays += 1
                 cases += 1
+    for actual, expected in zip((scale1, scale2), frozen_scales):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     print(TAG + json.dumps(dict(cases=cases, changed_replays=replays,
-                               observed_clamped_triton_calls=observed)), flush=True)
+                               observed_clamped_triton_calls=observed,
+                               variant=variant, negative_controls=negative_controls)), flush=True)
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] != ['--component']:
-        raise SystemExit('Use pytest or --component')
-    _component()
+    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform'):
+        raise SystemExit('Use pytest or --component {clamp,nonuniform}')
+    _component(sys.argv[2])
