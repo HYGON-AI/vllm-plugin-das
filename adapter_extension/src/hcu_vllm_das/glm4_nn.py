@@ -7,6 +7,8 @@ OWNER = "glm4-bf16-linear-nn"
 FACTOR = "VLLM_HCU_GLM4_NN_POLICY"
 _active = False
 _compile_publication = None
+_layout_publications = []
+LAYOUT_CONFIG = "hcu_glm4_nn_layout"
 _log = logging.getLogger(__name__)
 
 
@@ -172,12 +174,35 @@ def applies_to(context):
     if (getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
             or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)):
         return False
+    load = getattr(cfg, "load_config", None)
+    if (getattr(load, "load_format", None) == "ipc_cache"
+            and (getattr(load, "model_loader_extra_config", None) or {}).get(
+                "mode", "zero_copy") != "copy"):
+        return False
     import torch
     if mc.dtype != torch.bfloat16:
         return False
     from hcu_adapter.bridges.vllm import detect_hcu
     detected = detect_hcu()
     return bool(detected.detected and detected.architecture == "gfx936")
+
+
+def _publish_layout(config, names):
+    metadata = getattr(config, "additional_config", None)
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        raise RuntimeError("GLM4 NN requires dict additional_config for its compile policy")
+    policy = dict(layout="nn-v1", worker=getattr(config.parallel_config, "worker_cls", None),
+                  layers=sorted(names))
+    previous = next((record for record in _layout_publications if record[0] is config), None)
+    if LAYOUT_CONFIG in metadata and (
+        previous is None or metadata[LAYOUT_CONFIG] != previous[1] or policy != previous[1]
+    ):
+        raise RuntimeError("GLM4 NN layout compile policy changed owner; restart")
+    config.additional_config = dict(metadata, **{LAYOUT_CONFIG: policy})
+    if previous is None:
+        _layout_publications.append((config, dict(policy, layers=list(policy['layers']))))
 
 
 def after_load(context):
@@ -213,8 +238,12 @@ def after_load(context):
         if offloaded:
             return
         raise RuntimeError("GLM4 NN found no Core Linear modules")
+    metadata = getattr(cfg, "additional_config", None)
+    if metadata is not None and not isinstance(metadata, dict):
+        raise RuntimeError("GLM4 NN requires dict additional_config for its compile policy")
     _install_sharded_state_export(context.worker)
     count = sum(pack_linear(layer) for _, layer in candidates)
+    _publish_layout(cfg, [name for name, _ in candidates])
     _log.info("GLM4_NN_ACTIVE converted=%d total=%d; Core logical [N,K], physical [K,N], unchanged loaders", count, len(candidates))
 
 
@@ -245,6 +274,11 @@ def check_health():
             or registry.get(FACTOR) is not identity
             or identity() != policy):
         raise RuntimeError("GLM4 NN compile policy changed owner; restart")
+    for config, layout in _layout_publications:
+        metadata = getattr(config, "additional_config", None)
+        if (not isinstance(metadata, dict) or metadata.get(LAYOUT_CONFIG) != layout
+                or getattr(config.parallel_config, "worker_cls", None) != layout['worker']):
+            raise RuntimeError("GLM4 NN effective layout policy changed; restart")
     from .nn_export import check_health as check_checkpoint_health
     check_checkpoint_health()
 

@@ -101,6 +101,20 @@ def test_admitted_gfx936_pp1_still_packs_core_linear(admission):
 
     admission.pack.assert_called_once_with(layer)
     admission.exporter.assert_called_once_with(admission.context.worker)
+    assert admission.config.additional_config[admission.policy.LAYOUT_CONFIG]['layers'] == ['projection']
+
+
+@pytest.mark.parametrize('mode', [None, 'zero_copy', 'copy'])
+def test_ipc_shared_storage_is_not_repacked(admission, mode):
+    options = {} if mode is None else {'mode': mode}
+    admission.config.load_config = SimpleNamespace(
+        load_format='ipc_cache', model_loader_extra_config=options)
+    assert admission.policy.applies_to(admission.context) == (mode == 'copy')
+    if mode != 'copy':
+        admission.policy.after_load(admission.context)
+        admission.pack.assert_not_called()
+        admission.exporter.assert_not_called()
+        admission.detector.assert_not_called()
 
 
 @pytest.mark.parametrize("include_resident", [False, True])

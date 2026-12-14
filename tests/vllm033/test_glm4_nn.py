@@ -17,6 +17,31 @@ def layer(p):
     return m
 
 
+@pytest.mark.parametrize('mode', [None, 'zero_copy', 'copy'])
+def test_ipc_admission_preserves_zero_copy_pointer_and_copy_independence(monkeypatch, mode):
+    from hcu_vllm_das import glm4_nn
+
+    daemon = torch.randn(6, 4, dtype=torch.bfloat16)
+    projection = layer(param(daemon.clone() if mode == 'copy' else daemon, 0, 1))
+    pointer = projection.weight.data_ptr()
+    dispatch = projection.quant_method._gemm_impl
+    config = NS(model_config=NS(hf_config=NS(model_type='glm4'), runner_type='generate',
+                               quantization=None, dtype=torch.bfloat16),
+                load_config=NS(load_format='ipc_cache', model_loader_extra_config=(
+                    {} if mode is None else {'mode': mode})))
+    monkeypatch.setattr('hcu_adapter.bridges.vllm.detect_hcu',
+                        lambda: NS(detected=True, architecture='gfx936'))
+    if glm4_nn.applies_to(NS(vllm_config=config)):
+        glm4_nn.pack_linear(projection)
+        assert projection.weight.data_ptr() != daemon.data_ptr()
+        assert projection.weight.stride() == (1, 6)
+    else:
+        glm4_nn.after_load(NS(vllm_config=config))
+        assert projection.weight.data_ptr() == pointer == daemon.data_ptr()
+        assert projection.quant_method._gemm_impl is dispatch
+    torch.testing.assert_close(projection.weight, daemon, rtol=0, atol=0)
+
+
 def test_uva_offloaded_weight_retains_core_storage_and_dispatch():
     projection = layer(param(torch.randn(6, 4, dtype=torch.bfloat16), 0, 1))
     weight = projection.weight
