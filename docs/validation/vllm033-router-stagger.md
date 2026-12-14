@@ -68,3 +68,16 @@ feature OFF versus ON matches expert IDs and weights within atol=rtol=1e-5;
 changing logits and bias in HIP Graph replay also matches native. CPU policy
 regressions include missing/old contracts and runtime contract loss. These
 operator/constructor checks do not establish multi-rank model accuracy or TPOT.
+
+The native/Graph regression lives in
+`tests/vllm033/gfx938/test_router_fusion_hcu.py` with the `hcu` marker, so
+`run_v033_ci.py --tier device-gfx938` collects it. Portable policy cases remain
+in `test_router_fusion_policy.py`; neither the portable tier with devices
+hidden nor the gfx936 tier selects this gfx938-only numerical regression.
+The runner's rejection of skipped/xfail results remains unchanged. Both files
+share test-only decoder construction/ownership fixtures from
+`tests/fixtures/v41_router_fusion.py`.
+
+The follow-up validation passes 43 portable routing/runtime cases without skips,
+121 stdlib CI checks, and the moved gfx938 native/Graph case. The portable
+JUnit now passes the unchanged strict result gate.

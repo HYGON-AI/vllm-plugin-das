@@ -136,6 +136,19 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertNotIn(suite, test_files(tier))
 
+    def test_router_numeric_graph_contract_runs_only_on_gfx938(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import _has_hcu_contracts, test_files
+        policy = 'tests/vllm033/test_router_fusion_policy.py'
+        numeric = 'tests/vllm033/gfx938/test_router_fusion_hcu.py'
+        self.assertIn(policy, test_files('portable'))
+        for tier in ('device', 'device-gfx938'):
+            self.assertNotIn(policy, test_files(tier))
+        self.assertTrue(_has_hcu_contracts(ROOT / numeric))
+        self.assertEqual(test_files('device-gfx938').count(numeric), 1)
+        for tier in ('portable', 'device', 'source'):
+            self.assertNotIn(numeric, test_files(tier))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import validate_result, test_files
