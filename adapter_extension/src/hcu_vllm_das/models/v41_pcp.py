@@ -405,7 +405,7 @@ class HcuV41Fp4DecoderLayer(native.DeepseekV4DecoderLayer):
             init = _FP4_HOST_DECODER_INIT if use_host_target(cfg) else _FP4_DECODER_INIT
         init(self, *args, **kwargs)
         self._hcu_paired_attention_norm = False
-        if not use_pcp or cfg.parallel_config.prefill_context_parallel_size == 4:
+        if not use_pcp or cfg.parallel_config.prefill_context_parallel_size in (4, 8):
             from ..shared_expert_int8 import bind_shared_expert
 
             bind_shared_expert(cfg, self.ffn)
@@ -464,7 +464,7 @@ class HcuV41Fp4EplbDecoderLayer(native.DeepseekV4DecoderLayer):
     def __init__(self, *args, **kwargs):
         _FP4_EPLB_DECODER_INIT(self, *args, **kwargs)
         cfg = args[0] if args else kwargs['vllm_config']
-        if cfg.parallel_config.prefill_context_parallel_size == 4:
+        if cfg.parallel_config.prefill_context_parallel_size in (4, 8):
             from ..shared_expert_int8 import bind_shared_expert
 
             bind_shared_expert(cfg, self.ffn)

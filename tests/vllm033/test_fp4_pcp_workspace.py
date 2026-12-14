@@ -117,9 +117,22 @@ def test_real_pcp_attention_keeps_native_schedule_and_source_cache(chain, ratio)
     assert attention.indexer.k_cache.get_kv_cache_spec(cfg).num_states == 64 // ratio
 
 
+@pytest.mark.parametrize('memory_gib,enabled', [(96, False), (144, True)])
+def test_w4a8_pcp8_short_prefill_row_policy(chain, monkeypatch, memory_gib, enabled):
+    cfg = pcp_config(chain.cfg)
+    cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    monkeypatch.setattr(torch.cuda, 'get_device_properties',
+                        lambda _device: NS(total_memory=memory_gib * 1024**3))
+    attention = impl.Fp4PcpAttention(
+        vllm_config=cfg, prefix='model.layers.0.self_attn',
+        topk_indices_buffer=torch.full((16, 4), -77, dtype=torch.int32))
+    assert attention.indexer.indexer_op.fp4_widen_short_prefill is enabled
+
+
+@pytest.mark.parametrize('widen_short_prefill,expected_rows', [(False, [2, 2, 1]), (True, [5])])
 @pytest.mark.parametrize('use_candidates', [False, True])
 def test_prefill_subchunks_keep_windows_candidates_and_release_scores(
-    chain, monkeypatch, use_candidates,
+    chain, monkeypatch, use_candidates, widen_short_prefill, expected_rows,
 ):
     layer = make_attention(chain).indexer.indexer_op
     bind_cache(layer.k_cache)
@@ -132,6 +145,7 @@ def test_prefill_subchunks_keep_windows_candidates_and_release_scores(
     chunk.cu_seqlen_ke = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32)
     layer.max_model_len = 1048576
     layer.fp4_max_logits_bytes = 4 * 32768 * 2
+    layer.fp4_widen_short_prefill = widen_short_prefill
     if use_candidates:
         layer.candidate_blocks = torch.arange(10, dtype=torch.int32).reshape(5, 2)
     layer.candidate_block_size = 2
@@ -160,7 +174,7 @@ def test_prefill_subchunks_keep_windows_candidates_and_release_scores(
     monkeypatch.setattr(scorer, '_select', select)
     weights = torch.arange(5 * 32, dtype=torch.float32).reshape(5, 32)
     output = reader.execute(layer, torch.empty(5, 128), query(5), weights)
-    assert [len(x[0]) for x in seen] == [2, 2, 1]
+    assert [len(x[0]) for x in seen] == expected_rows
     assert torch.equal(torch.cat([x[0] for x in seen]), chunk.cu_seqlen_ks)
     assert torch.equal(torch.cat([x[1] for x in seen]), chunk.cu_seqlen_ke)
     assert torch.equal(torch.cat([x[2] for x in seen]), weights)

@@ -16,7 +16,9 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_TESTS = ['tests/vllm033/test_vllm_033_contract.py',
+SOURCE_TESTS = ['tests/vllm033/test_qwq_source_contract.py',
+                'tests/vllm033/test_vllm_033_contract.py',
+                'tests/vllm033/test_e4m3_scale_fixture.py',
                 'tests/vllm033/test_package_boundary.py']
 PUBLIC_SELECTOR_TEST = 'tests/vllm033/test_flash_public_selector.py'
 PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
@@ -28,6 +30,7 @@ DEVICE_TIERS = ('device', 'device-gfx938')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
+                          'tests/vllm033/test_e4m3_attention_hcu.py',
                           'tests/vllm033/test_qwen4_qsa_hcu.py')
 QWEN_DEVICE_TESTS = ('tests/vllm033/test_gdn_prefill_hcu.py',
                      'tests/vllm033/test_gdn_decode_hcu.py',
@@ -35,6 +38,8 @@ QWEN_DEVICE_TESTS = ('tests/vllm033/test_gdn_prefill_hcu.py',
                      'tests/vllm033/test_gdn_conv1d_hcu.py',
                      'tests/vllm033/test_gemma_rms_norm_hcu.py',
                      'tests/vllm033/test_rms_norm_gated_hcu.py')
+DENSE_DEVICE_TESTS = ('tests/vllm033/test_distill_qwen_dense_hcu.py',
+                      'tests/vllm033/test_nn_sharded_export.py')
 
 
 def _has_hcu_contracts(path):
@@ -64,10 +69,11 @@ def test_files(tier):
         directory = directory / 'gfx938'
     candidates = sorted(directory.glob('test_*.py'))
     if tier == 'device-gfx938':
-        # These installed INT8, attention and GDN contracts admit both HCU
+        # These installed INT8, attention, GDN and dense contracts admit both HCU
         # targets. Retain gfx938's own DeepGEMM suite as well.
         candidates.extend(ROOT / name for name in (
-                          *INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS, *QWEN_DEVICE_TESTS)
+                          *INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS,
+                          *QWEN_DEVICE_TESTS, *DENSE_DEVICE_TESTS)
                           if (ROOT / name).is_file())
     return [p.relative_to(ROOT).as_posix()
             for p in candidates

@@ -27,6 +27,10 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
+_PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
+_PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
+_PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
+_PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -47,6 +51,13 @@ def custom_ops_enabled() -> bool:
     """Return the process-wide rollback state for DAS custom operators."""
 
     return _flag(_MASTER_SWITCH, default=False)
+
+
+def distill_qwen_nn_enabled() -> bool:
+    """Retain the v0.28 NN switch for the admitted Distill profile."""
+    master = _flag(_MASTER_SWITCH, default=True)
+    nn_enabled = _flag("VLLM_USE_NN", default=True)
+    return master and nn_enabled
 
 
 def rms_norm_enabled() -> bool:
@@ -241,6 +252,41 @@ __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
            "gdn_decode_backend", "gdn_decode_compile_identity",
            "fp8_fusions_enabled",
            "register_compile_factors"]
+
+
+def prefill_ep_idle_enabled() -> bool:
+    """Opt-in online P-only Qwen4Exp TP1 AgRs EP idle attention skip.
+
+    Follows v0.28.1 semantics: disabled by default, enabled when
+    VLLM_HCU_PREFILL_EP_IDLE is true unless VLLM_HCU_USE_CUSTOM_OPS is
+    explicitly set to false.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _PREFILL_EP_IDLE_SWITCH, default=False
+    )
+
+
+def prefill_delayer_enabled() -> bool:
+    """Opt-in bounded DP prefill readiness agreement.
+
+    Follows v0.28.1 semantics: disabled by default, enabled when
+    VLLM_HCU_PREFILL_DELAYER is true unless VLLM_HCU_USE_CUSTOM_OPS is
+    explicitly set to false.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _PREFILL_DELAYER_SWITCH, default=False
+    )
+
+
+def prefill_delayer_max_wait_ms() -> float:
+    """Maximum wait budget in milliseconds for DP prefill readiness agreement."""
+    raw = os.environ.get(_PREFILL_DELAYER_MAX_WAIT_MS, "500")
+    return float(raw)
+
+
+def prefill_delayer_trace_dir() -> str | None:
+    """Optional per-rank JSONL trace directory for prefill delayer decisions."""
+    return os.environ.get(_PREFILL_DELAYER_TRACE_DIR)
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:

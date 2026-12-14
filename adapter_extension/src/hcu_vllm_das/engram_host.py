@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Registered private HCU host storage for source-owned Engram tables.
+"""Private mapped HCU host storage for source-owned Engram tables.
 
 Registration lifetime follows numpy-backed Torch storage (including Parameters
 and native UVA views). Never substitute a pageable host address on failure.
@@ -22,6 +22,12 @@ class _HipRuntime:
     def __init__(self):
         path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
         self.lib = ctypes.CDLL(path)
+        self._allocate = self.lib.hipHostMalloc
+        self._allocate.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint)
+        self._allocate.restype = ctypes.c_int
+        self._free = self.lib.hipHostFree
+        self._free.argtypes = (ctypes.c_void_p,)
+        self._free.restype = ctypes.c_int
         self._register = self.lib.hipHostRegister
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
@@ -31,6 +37,18 @@ class _HipRuntime:
         self._pointer = self.lib.hipHostGetDevicePointer
         self._pointer.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint)
         self._pointer.restype = ctypes.c_int
+
+    def allocate_mapped(self, nbytes):
+        pointer = ctypes.c_void_p()
+        result = self._allocate(ctypes.byref(pointer), nbytes, 2)  # hipHostMallocMapped
+        if result or not pointer.value:
+            raise RuntimeError(f'Engram hipHostMalloc failed: code={result}, bytes={nbytes}')
+        return pointer.value
+
+    def free(self, pointer):
+        result = self._free(pointer)
+        if result:
+            raise RuntimeError(f'Engram hipHostFree failed: code={result}')
 
     def register(self, pointer, nbytes):
         # hipHostRegisterMapped exposes the mapping through the native UVA op.
@@ -66,6 +84,13 @@ def _release(mapping, pointer, hip):
         logger.exception('HCU Engram host unregister failed')
 
 
+def _rollback_host_allocation(release, pointer, error):
+    try:
+        release(pointer)
+    except Exception as cleanup_error:
+        error.add_note(f'HCU Engram allocation cleanup failed: {cleanup_error}')
+
+
 def allocate_registered(nbytes):
     if not isinstance(nbytes, int) or nbytes <= 0:
         raise ValueError('HCU Engram storage requires a positive byte count')
@@ -82,19 +107,40 @@ def allocate_registered(nbytes):
             raise RuntimeError('HCU did not recognize registered Engram memory as pinned')
         if not hip.device_pointer(pointer):
             raise RuntimeError('HCU Engram host memory has no device pointer')
-    except BaseException:
-        hip.unregister(pointer)
+    except BaseException as error:
+        _rollback_host_allocation(hip.unregister, pointer, error)
         raise
     finalizer = weakref.finalize(owner, _release, mapping, pointer, hip)
     finalizer.atexit = False
     return tensor
 
 
-def allocate_table(table):
-    """Return native FP8/E8M0 views of one registered private allocation."""
+def allocate_mapped(nbytes):
+    """Allocate exact-size HIP-owned backing for private PCP tables."""
+    if not isinstance(nbytes, int) or nbytes <= 0:
+        raise ValueError('HCU Engram storage requires a positive byte count')
+    hip = runtime()
+    pointer = hip.allocate_mapped(nbytes)
+    try:
+        buffer = (ctypes.c_uint8 * nbytes).from_address(pointer)
+        owner = np.ctypeslib.as_array(buffer)
+        tensor = torch.from_numpy(owner)
+        if not tensor.is_pinned() or not hip.device_pointer(pointer):
+            raise RuntimeError('HCU Engram mapped allocation is not GPU-accessible')
+        # Tensor views and Parameters retain the ndarray that owns this finalizer.
+        finalizer = weakref.finalize(owner, hip.free, pointer)
+    except BaseException as error:
+        _rollback_host_allocation(hip.free, pointer, error)
+        raise
+    finalizer.atexit = False
+    return tensor
+
+
+def allocate_table(table, allocator=allocate_registered):
+    """Return native FP8/E8M0 views of one mapped private allocation."""
     scale_dim = table.dim // table.block_size
     weight_bytes = table.part_num_embeddings * table.dim
-    table._packed = allocate_registered(weight_bytes + table.part_num_embeddings * scale_dim)
+    table._packed = allocator(weight_bytes + table.part_num_embeddings * scale_dim)
     weight = table._packed[:weight_bytes].view(torch.float8_e4m3fn).view(-1, table.dim)
     scales = table._packed[weight_bytes:].view(-1, scale_dim)
     table._hcu_storage = (weight.data_ptr(), scales.data_ptr(), tuple(weight.shape), tuple(scales.shape))

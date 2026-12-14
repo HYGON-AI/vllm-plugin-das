@@ -5,10 +5,23 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
+[clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
+Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
+geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
+
 Use the requested release, tag or commit; resolve it to an immutable SHA.
 Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
+
+For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
+
+## Hy3 Channel INT8 EP8
+
+For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
+Do not generalize the EP2 native plan or describe the AITER backend label as proof
+of native execution. Retain failed component evidence alongside model results.
 
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
@@ -17,6 +30,11 @@ For v0.33, `adapter_extension` is the production project; repository-root
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## Choose an owner before carrying a patch
+
+For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
+Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
+port NN physical layout only, retaining official compiled SwiGLU. The old
+HIP SwiGLU override was inactive under the original command's custom-op policy.
 
 - Core owns models, algorithms, scheduling, cache allocation and official
   execution interfaces. Reuse its supported implementation and registries.
@@ -765,3 +783,10 @@ raw canonical weights until post-load packing, include the provider policy in
 compile factors, and keep metadata/shuffle checks separate from GPU numerics,
 changing-input Graph and full GLM/MTP/HumanEval qualification. See
 ../../docs/validation/glm53-channel-fp8-candidate.md.
+
+For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](references/mimo-v2-flash-int8-v033.md). Preserve MOE_C mapping admission and native/fallback validation boundaries.
+
+## MiMo current FLASH_ATTN / E5M2 recipe
+
+Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
+The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.

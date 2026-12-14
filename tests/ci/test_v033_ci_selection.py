@@ -139,6 +139,12 @@ class SelectionTests(unittest.TestCase):
             for tier in ('device', 'device-gfx938'):
                 self.assertNotIn(path, test_files(tier))
 
+    def test_e4m3_model_geometry_suite_runs_on_gfx938(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        self.assertIn('tests/vllm033/test_e4m3_attention_hcu.py', test_files('device-gfx938'))
+        self.assertNotIn('tests/vllm033/test_e4m3_attention_hcu.py', test_files('portable'))
+
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import test_files
@@ -149,6 +155,17 @@ class SelectionTests(unittest.TestCase):
         for tier in ('portable', 'source'):
             with self.subTest(tier=tier):
                 self.assertNotIn(suite, test_files(tier))
+
+    def test_distill_qwen_numerics_and_replay_run_on_both_devices(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        suite = 'tests/vllm033/test_distill_qwen_dense_hcu.py'
+        for tier in ('device', 'device-gfx938'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        self.assertIn('tests/vllm033/test_distill_qwen_dense.py', test_files('portable'))
+        self.assertNotIn(suite, test_files('portable'))
+        self.assertNotIn(suite, test_files('source'))
 
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
@@ -166,6 +183,7 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm033/test_hy4_replica_distribution_gpu.py',
              'tests/vllm033/test_hy4_prefill_workspace_gpu.py',
              'tests/vllm033/test_minimax31_ll_gpu.py',
+             'tests/vllm033/test_nn_sharded_export.py',
              'tests/vllm033/test_dsv41_dspark_context_kv.py'})
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'junit.xml'
@@ -177,6 +195,15 @@ class SelectionTests(unittest.TestCase):
                     validate_result(report)
             report.write_text('<testsuite><testcase name="real"/></testsuite>')
             validate_result(report)
+
+    def test_nn_checkpoint_staging_runs_on_both_devices_and_portable(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        suite = 'tests/vllm033/test_nn_sharded_export.py'
+        for tier in ('device', 'device-gfx938', 'portable'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        self.assertNotIn(suite, test_files('source'))
 
     def test_active_indexpool_contract_runs_only_in_device_tier(self):
         sys.path.insert(0, str(ROOT / 'tools'))

@@ -30,7 +30,7 @@ def config(width=8, layout='BLHNC'):
         model_config=NS(enforce_eager=True, supports_kv_cache_grouping=False,
                         hf_config=NS(kv_source_layer_ids=[2, 8, 14, 20])),
         speculative_config=None, kv_transfer_config=None,
-        scheduler_config=NS(disable_hybrid_kv_cache_manager=False),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=False, max_num_seqs=128),
         cache_config=NS(prefix_cache_retention_interval=None, num_gpu_blocks_override=None,
                         disable_hybrid_kv_cache_manager=False,
                         get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout]),

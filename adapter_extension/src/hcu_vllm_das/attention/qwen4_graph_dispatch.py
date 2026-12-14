@@ -123,7 +123,7 @@ def install(target_models, qsa_layer):
                 getattr(impl, "num_heads", None),
                 getattr(impl, "num_kv_heads", None),
                 getattr(impl, "head_size", None),
-            ) == (8, 1, 256):
+            ) in ((8, 1, 256), (16, 2, 256)):
                 # Keep GDN's prefill_runs_as_decode_np and other per-row state.
                 return state._replace(decode_graph_eligible=False), None
         return result

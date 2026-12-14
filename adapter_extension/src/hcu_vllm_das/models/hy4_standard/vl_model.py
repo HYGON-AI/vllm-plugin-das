@@ -278,8 +278,8 @@ class HYV4VLForConditionalGeneration(
         if self._hy4_role == "producer":
             from .pcp_model_state import HYV4PCPProducerModelState
             return HYV4PCPProducerModelState
-        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-        return DefaultModelState
+        from .d576_model_state import HYV4D576ModelState
+        return HYV4D576ModelState
 
     def get_expert_mapping(self):
         return self.language_model.get_expert_mapping()

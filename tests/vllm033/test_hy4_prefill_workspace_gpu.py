@@ -26,7 +26,7 @@ def test_native_prefill_coalescing_and_changed_input_graph(lengths, queries, req
     from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as adapter
     from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
     from vllm import _custom_ops as ops
-    from vllm.v1.worker.workspace import init_workspace_manager
+    from vllm.v1.worker.workspace import init_workspace_manager, current_workspace_manager
     from hcu_vllm_das import hy4_prefill_backend as backend
     require_available()
     assert backend.HcuHY4PCPWorkspaceBackend.get_impl_cls() is adapter.HcuSparseFlashMLABackend.get_impl_cls()
@@ -101,8 +101,11 @@ def test_native_prefill_coalescing_and_changed_input_graph(lengths, queries, req
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph): captured = run(changed)
+    workspace = current_workspace_manager().get_simultaneous(*impl.workspace_specs)[1]
     for factor in (.5, -1.):
         latent.mul_(factor); rope.add_(.01); write(); query.mul_(factor); impl.sinks.add_(.1)
         reference = run(original).clone()
+        workspace.fill_(float('nan'))
+        captured.fill_(float('nan'))
         graph.replay()
         torch.testing.assert_close(captured, reference, rtol=0, atol=0)
