@@ -15,6 +15,8 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
@@ -28,6 +30,11 @@ of native execution. Retain failed component evidence alongside model results.
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## Choose an owner before carrying a patch
+
+For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
+Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
+port NN physical layout only, retaining official compiled SwiGLU. The old
+HIP SwiGLU override was inactive under the original command's custom-op policy.
 
 - Core owns models, algorithms, scheduling, cache allocation and official
   execution interfaces. Reuse its supported implementation and registries.

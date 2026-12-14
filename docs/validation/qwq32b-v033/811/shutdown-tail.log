@@ -1,0 +1,85 @@
+(APIServer pid=190) INFO 12-09 16:36:20 [launcher.py:272] [shutdown] API server: stopping engine client mode=abort timeout=0s
+(APIServer pid=190) INFO 12-09 16:36:20 [core_client.py:792] [shutdown] MPClient: start timeout=0s
+(APIServer pid=190) INFO 12-09 16:36:20 [core_client.py:794] [shutdown] MPClient: stopping engine manager
+(APIServer pid=190) INFO 12-09 16:36:20 [utils.py:349] [shutdown] EngineCore process manager: using 15.0s cleanup grace after immediate request abort
+(APIServer pid=190) INFO 12-09 16:36:20 [utils.py:628] [shutdown] Process manager: send sigterm to process EngineCore
+(EngineCore pid=661) INFO 12-09 16:36:20 [core.py:1525] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=661) INFO 12-09 16:36:20 [core.py:1717] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=661) INFO 12-09 16:36:20 [core.py:1748] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=661) INFO 12-09 16:36:20 [core.py:1573] [shutdown] EngineCore: exiting busy loop
+(EngineCore pid=661) INFO 12-09 16:36:20 [multiproc_executor.py:580] [shutdown] Executor: waiting for worker exit count=2
+(Worker_TP0 pid=1056) INFO 12-09 16:36:20 [multiproc_executor.py:944] Parent process exited, terminating worker queues
+(APIServer pid=190) INFO 12-09 16:36:21 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, GPU KV cache usage: 0.0%
+(EngineCore pid=661) WARNING 12-09 16:36:25 [multiproc_executor.py:592] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=2
+nanobind: leaked 4 instances!
+ - leaked instance 0x7f03bf783588 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7f03bf783568 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7f03bf783548 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7f03bf783528 of type "triton._C.libtriton.ir.attribute"
+nanobind: leaked 69 types!
+ - leaked type "triton._C.libtriton.ir.block"
+ - leaked type "triton._C.libtriton.nvidia.cublas.CublasLt"
+ - leaked type "triton._C.libtriton.distributed.ir.BlockYieldOp"
+ - leaked type "triton._C.libtriton.ir.integer_attr"
+ - leaked type "triton._C.libtriton.ir.source_mgr_diag"
+ - leaked type "BUFFER_TYPE"
+ - leaked type "triton._C.libtriton.ir.operation"
+ - leaked type "triton._C.libtriton.ir.ForOp"
+ - leaked type "PADDING_OPTION"
+ - leaked type "ROUNDING_MODE"
+ - ... skipped remainder
+nanobind: leaked 562 functions!
+ - leaked function "set_attr"
+ - leaked function "create_descriptor_load"
+ - leaked function "create_warpgroup_mma"
+ - leaked function "create_clc_load_result"
+ - leaked function "create_block_with_parent"
+ - leaked function "create_local_gather"
+ - leaked function "block_scaled_matmul_nvfp4"
+ - leaked function "create_set_auto_layout"
+ - leaked function "get_result"
+ - leaked function "get_num_regions"
+ - ... skipped remainder
+nanobind: this is likely caused by a reference counting issue in the binding code.
+See https://nanobind.readthedocs.io/en/latest/refleaks.html(APIServer pid=190) WARNING 12-09 16:36:35 [utils.py:648] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=190) WARNING 12-09 16:36:35 [utils.py:653] [shutdown] Process manager: force killing remaining process EngineCore pid 661
+(APIServer pid=190) INFO 12-09 16:36:35 [core_client.py:796] [shutdown] MPClient: engine manager stopped
+(APIServer pid=190) INFO 12-09 16:36:35 [core_client.py:797] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=190) INFO 12-09 16:36:35 [core_client.py:799] [shutdown] MPClient: complete
+(APIServer pid=190) INFO 12-09 16:36:35 [launcher.py:281] [shutdown] API server: engine client stopped
+(APIServer pid=190) INFO 12-09 16:36:35 [launcher.py:284] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=190) INFO 12-09 16:36:35 [launcher.py:306] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+nanobind: leaked 4 instances!
+ - leaked instance 0x7fbe74b8f388 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7fbe74b8f328 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7fbe74b8f348 of type "triton._C.libtriton.ir.attribute"
+ - leaked instance 0x7fbe74b8f368 of type "triton._C.libtriton.ir.attribute"
+nanobind: leaked 69 types!
+ - leaked type "triton._C.libtriton.ir.block"
+ - leaked type "triton._C.libtriton.nvidia.cublas.CublasLt"
+ - leaked type "triton._C.libtriton.distributed.ir.BlockYieldOp"
+ - leaked type "triton._C.libtriton.ir.integer_attr"
+ - leaked type "triton._C.libtriton.ir.source_mgr_diag"
+ - leaked type "BUFFER_TYPE"
+ - leaked type "triton._C.libtriton.ir.operation"
+ - leaked type "triton._C.libtriton.ir.ForOp"
+ - leaked type "PADDING_OPTION"
+ - leaked type "ROUNDING_MODE"
+ - ... skipped remainder
+nanobind: leaked 562 functions!
+ - leaked function "arg"
+ - leaked function "pseudoinvert"
+ - leaked function "get_slice_layout"
+ - leaked function "create_hcu_mls_load_to_shared"
+ - leaked function "create_packed_arith"
+ - leaked function "create_bitcast"
+ - leaked function "get_in_dim_names"
+ - leaked function "__init__"
+ - leaked function "create_fp_to_fp"
+ - leaked function "get_function_ty"
+ - ... skipped remainder
+nanobind: this is likely caused by a reference counting issue in the binding code.
+See https://nanobind.readthedocs.io/en/latest/refleaks.html
