@@ -14,16 +14,20 @@ from types import ModuleType
 
 import torch
 from vllm import envs
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
     TritonAttentionMetadata,
+    TritonAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.kv_cache_interface import KVCacheSpec, KVQuantMode
 
 logger = init_logger(__name__)
+
+_FA_QUERY_LEN_THRESHOLD = 16
 
 
 def _gemma4_flash_attention(
@@ -51,8 +55,24 @@ def _gemma4_flash_attention(
     )
 
 
+class Gemma4FAAttentionMetadataBuilder(TritonAttentionMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> AttentionCGSupport:
+        # Replay bypasses Python dispatch. Only capture decode batches that
+        # always use Triton, including speculative decoding below the FA cutoff.
+        if vllm_config.uniform_decode_query_len > _FA_QUERY_LEN_THRESHOLD:
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return AttentionCGSupport.UNIFORM_BATCH
+
+
 class Gemma4FAAttentionBackend(TritonAttentionBackend):
-    """Preserve Triton's cache, metadata, graph and backend-name contracts."""
+    """Reuse Triton's cache and metadata with decode-only full graphs."""
+
+    @staticmethod
+    def get_builder_cls() -> type[Gemma4FAAttentionMetadataBuilder]:
+        return Gemma4FAAttentionMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[Gemma4FAAttentionImpl]:
@@ -101,7 +121,7 @@ class Gemma4FAAttentionImpl(TritonAttentionImpl):
         # this check is not a multimodal routing or graph-replay guard.
         q_len = metadata.max_query_len
         return (
-            q_len > 16
+            q_len > _FA_QUERY_LEN_THRESHOLD
             and metadata.num_actual_tokens > 0
             and not metadata.use_cascade
             and getattr(metadata, "causal", True) is True
