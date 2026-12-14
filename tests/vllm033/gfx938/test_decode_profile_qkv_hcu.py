@@ -17,6 +17,45 @@ def _require_gfx938():
     assert arch.split(':', 1)[0] == 'gfx938', f'requires gfx938, got {arch}'
 
 
+def test_zero_starts_cache_preserves_real_capture_allocation_and_replay(monkeypatch):
+    _require_gfx938()
+    device = torch.device('cuda', torch.cuda.current_device())
+    cache = {}
+    monkeypatch.setattr(fp4_indexer_lightop, '_ZERO_STARTS_CACHE', cache)
+
+    def capture(rows):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            assert torch.cuda.is_current_stream_capturing()
+            starts = fp4_indexer_lightop._zero_starts(rows, device)
+            result = starts.clone()
+        return graph, starts, result
+
+    cold_graph, cold, cold_result = capture(2)
+    assert cache == {} and cold.shape == (2,)
+    warm = fp4_indexer_lightop._zero_starts(2, device)
+    pool = cache[device]
+    assert pool.shape == (4096,)
+    hit_graph, hit, hit_result = capture(1)
+    assert hit.data_ptr() == warm.data_ptr() == pool.data_ptr()
+    growth_graph, grown, growth_result = capture(4097)
+    assert grown.shape == (4097,) and grown.data_ptr() != pool.data_ptr()
+    assert cache[device] is pool
+    for graph, starts, result in ((cold_graph, cold, cold_result),
+                                  (hit_graph, hit, hit_result),
+                                  (growth_graph, grown, growth_result)):
+        for _ in range(2):
+            if starts is not hit:
+                starts.fill_(11)
+            result.fill_(7)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert result.dtype == torch.int32 and torch.count_nonzero(result) == 0
+    eager_growth = fp4_indexer_lightop._zero_starts(4097, device)
+    assert cache[device].shape == (4097,)
+    assert eager_growth.data_ptr() != pool.data_ptr()
+
+
 @torch.inference_mode()
 def test_profile_peak_covers_32768_row_lazy_rotation_on_hcu(monkeypatch):
     _require_gfx938()

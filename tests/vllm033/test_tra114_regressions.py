@@ -4,10 +4,41 @@
 from __future__ import annotations
 
 from types import ModuleType, SimpleNamespace
+import sys
 
 import torch
 
 from hcu_vllm_das import fp4_indexer_lightop, qkv_split
+
+
+def test_zero_starts_cpu_cache_miss_hit_and_growth_never_query_cuda(monkeypatch):
+    monkeypatch.setattr(fp4_indexer_lightop, '_ZERO_STARTS_CACHE', {})
+    capture_code = torch.cuda.is_current_stream_capturing.__code__
+    capture_calls = []
+
+    def observe(frame, event, arg):
+        if event == 'call' and frame.f_code is capture_code:
+            capture_calls.append(frame.f_code.co_name)
+
+    # Observe the real CUDA API without replacing it. Some HIP builds return
+    # False here even without a device; CPU-only Torch builds raise instead.
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        device = torch.device('cpu')
+        first = fp4_indexer_lightop._zero_starts(2, device)
+        hit = fp4_indexer_lightop._zero_starts(1, device)
+        grown = fp4_indexer_lightop._zero_starts(4097, device)
+        grown_hit = fp4_indexer_lightop._zero_starts(3, device)
+    finally:
+        sys.setprofile(previous)
+    assert capture_calls == []
+    for tensor, rows in ((first, 2), (hit, 1), (grown, 4097), (grown_hit, 3)):
+        assert tensor.shape == (rows,) and tensor.dtype == torch.int32
+        assert tensor.device == device and torch.count_nonzero(tensor) == 0
+    assert first.data_ptr() == hit.data_ptr()
+    assert grown.data_ptr() == grown_hit.data_ptr() != first.data_ptr()
+    assert fp4_indexer_lightop._ZERO_STARTS_CACHE[device].shape == (4097,)
 
 
 def test_f001_fp4_query_never_caches_stale_bf16_across_piecewise_batches(monkeypatch):

@@ -59,7 +59,7 @@ def _zero_starts(n: int, device: torch.device) -> torch.Tensor:
     """Return a read-only zero int32 [n] slice without launching FillFunctor<int>."""
     buf = _ZERO_STARTS_CACHE.get(device)
     if buf is None or buf.shape[0] < n:
-        if torch.cuda.is_current_stream_capturing():
+        if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
             return torch.zeros((n,), dtype=torch.int32, device=device)
         cap = max(n, 4096)
         buf = torch.zeros((cap,), dtype=torch.int32, device=device)
@@ -595,7 +595,10 @@ def execute(layer, hidden, query, weights):
                         _select(logits, starts, lengths, selected, None,
                                 layer.candidate_block_size, False)
                 del logits, lengths, starts
-        del gathered
+        # Contiguous query slices are passed directly to the provider, so no
+        # local view retains this full BF16 allocation after the prefill loop.
+        # Release it before decode staging and logits extend the live peak.
+        del gathered, prefill_bf16
     if meta.num_decode_tokens:
         n = meta.num_decode_tokens
         d = meta.decode

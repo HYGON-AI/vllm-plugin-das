@@ -70,3 +70,34 @@ the strict result gate continues to reject skipped tests.
 The follow-up validation passes 183 related portable cases without skips and
 both moved gfx938 cases, including native Q/KV Inf-scale byte parity. All
 four affected portable/device JUnit reports pass the unchanged strict gate.
+
+## Mixed-batch lifetime and CPU zero-start correction (2026-12-14)
+
+The prefill loop kept its full rotated BF16 query alive until `execute()`
+returned, overlapping decode staging and logits in a mixed batch. Release
+`gathered` and `prefill_bf16` together after the final prefill chunk. The query
+slices passed to the provider are inline temporaries, so no local slice pins
+the released storage. Rotation still happens once across all prefill chunks
+in each execution, and metadata-None profiling still executes the full
+rotation while reader scratch is live.
+
+A regression uses two decode rows, three prefill rows in three chunks and
+one padding row, including reused and independent KV gathers. At decode entry
+it checks weak references to the full rotation and every query slice, plus
+the native `StorageWeakRef.expired()` handle for the underlying allocation.
+Two executions update the same query and position buffers in place and check
+the prefill values, row outputs and padding exclusion. A separate
+pure-decode case confirms no BF16 rotation occurs.
+
+`_zero_starts()` now checks `device.type == 'cuda'` before querying capture on
+a cache miss or growth. The independent CPU cache miss/hit/growth test observes
+the real capture function without replacing any CUDA interface; the full-chain
+fixture no longer replaces that function either. The original code reproduced
+both failures: a live BF16 tensor at decode entry, and the real HIP Torch
+`no ROCm-capable device` exception for a CPU zero-start request. After the fix,
+84 related portable cases pass without skips. A gfx938 regression also covers
+real capture with a cold cache, a warmed-cache hit and growth beyond capacity,
+including changed-output replay and eager growth after capture. These checks
+do not measure whole-model memory or TPOT.
+
+Round-four relevant portable checks pass 186 cases without skips. All three gfx938 cases pass, covering cold/hit/growing zero-start capture and replay, the 32768-row profile and native Q/KV byte parity. Mixed-batch release is verified with tensor, view and StorageWeakRef checks; no model-level memory or TPOT measurement is claimed.
