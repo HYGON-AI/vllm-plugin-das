@@ -74,15 +74,34 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             or config.offload_config.prefetch.offload_group_size
         ):
             raise ValueError("AITER packed SlimQuant requires resident expert weights")
-        if not callable(
+        reload_api = callable(
             getattr(FusedMoEMethodBase, "validate_weight_update", None)
-        ) or not all(
+        ) and all(
             callable(getattr(runtime_utils, name, None))
             for name in ("register_derived_buffer", "set_derived_buffer")
-        ):
-            raise ValueError(
-                "packed SlimQuant requires Core derived-buffer reload APIs and weight-update preflight"
+        )
+        self._static_weight_generation = False
+        if not reload_api:
+            import vllm
+            from packaging.version import Version
+
+            architectures = getattr(
+                getattr(config, "model_config", None), "hf_config", None
             )
+            architectures = getattr(architectures, "architectures", ()) or ()
+            parallel_config = getattr(config, "parallel_config", None)
+            if not (
+                Version(vllm.__version__).release[:2] == (0, 33)
+                and bool({"Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"}.intersection(architectures))
+                and getattr(parallel_config, "world_size", None) == 1
+            ):
+                raise ValueError(
+                    "packed SlimQuant requires Core reload APIs or static Qwen4 TP1 on vLLM 0.33"
+                )
+            # 0.33 has no derived-buffer or weight-update preflight seam.
+            # Accept exactly one complete raw generation, then reject every
+            # loader call before it can write into the prepared INT4 layout.
+            self._static_weight_generation = True
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1
@@ -222,6 +241,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 _dtype=dtype,
             ):
                 lifecycle.check_health()
+                if self._static_weight_generation and layer._slimquant_ready:
+                    raise RuntimeError(
+                        "Static Qwen4 INT4 weights require restart to update"
+                    )
                 if not 0 <= expert_id < global_experts:
                     raise ValueError("Packed SlimQuant expert ID outside the model")
                 local_id = (
@@ -349,6 +372,15 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         # output after this routed-only return. Do not execute them twice.
         if self._use_ep:
             topk_ids = map_packed_ep_expert_ids(topk_ids, layer.expert_map)
+        # The opt-in static Qwen4 profile retains native packed GEMMs and
+        # activation quantization, specializing only tiny route metadata.
+        from .qwen4.low_latency_w4a8 import eligible_experts
+
+        if eligible_experts(self, layer, x):
+            from .qwen4.low_latency_w4a8_native import experts
+
+            p1, p2, prepared = self._prepared
+            return experts(x, p1, p2, prepared, topk_weights, topk_ids)
         x, topk_weights, topk_ids = prepare_packed_provider_inputs(
             x, topk_weights, topk_ids
         )

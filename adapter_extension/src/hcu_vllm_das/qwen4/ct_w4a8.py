@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 channel-INT4/token-INT8 compressed-tensors on native AITER."""
+from __future__ import annotations
+
+import re
+from types import MethodType
+
+import torch
+from vllm.config import get_current_vllm_config_or_none
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.utils import set_weight_attrs
+
+from ..quantization.ct_w4a8_schema import schema_matches
+from ..slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+NAME = "hcu_qwen4_ct_w4a8"
+
+
+def ct_to_signed_bytes(packed):
+    """Reorder CT offset-binary, low-first nibbles without changing values."""
+    if packed.dtype != torch.int32 or packed.ndim != 2 or not packed.is_contiguous():
+        raise ValueError("Qwen4 CT experts require contiguous rank-2 packed INT32")
+    raw = packed.view(torch.uint8)
+    return (((raw << 4) | (raw >> 4)) ^ 0x88).view(torch.int8)
+
+
+class Qwen4CTW4A8Config(CompressedTensorsConfig):
+    @classmethod
+    def get_name(cls):
+        return NAME
+
+    def get_embedding_method(self, prefix, embedding_method_base):
+        # vLLM 0.33 has no generic embedding hook. Let the plugin's CT PLE
+        # selector resolve every serialized shard and preserve BF16 tables.
+        return None
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        from vllm.platforms import current_platform
+
+        if user_quant not in (None, "compressed-tensors", NAME):
+            return None
+        if not current_platform.is_rocm() or getattr(hf_config, "model_type", "") not in (
+            "qwen4_moe", "qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp",
+        ):
+            return None
+        if not isinstance(hf_quant_cfg, dict) or hf_quant_cfg.get("quant_method") != "compressed-tensors":
+            return None
+        groups = hf_quant_cfg.get("config_groups", {})
+        if any(
+            schema_matches(g.get("weights"), g.get("input_activations"))
+            and g.get("format", hf_quant_cfg.get("format")) == "pack-quantized"
+            for g in groups.values()
+        ):
+            return NAME
+        return None
+
+    def get_scheme_dict(self, layer, layer_name=None):
+        # Core 0.33 moves draft layer0 to runtime layer40, but preserves CT
+        # regexes verbatim. Match against checkpoint MTP paths, including its
+        # BF16 fc/attention/router ignores, before native CT scheme selection.
+        ctx = get_current_vllm_config_or_none()
+        model = getattr(ctx, "model_config", None)
+        arches = getattr(getattr(model, "hf_config", None), "architectures", ()) or ()
+        if "Qwen4ExpMTP" in arches and layer_name and layer_name.startswith("model."):
+            layer_name = "mtp." + layer_name.removeprefix("model.")
+            start = model.hf_text_config.num_hidden_layers
+            layer_name = re.sub(
+                r"(?<=\.layers\.)\d+",
+                lambda m: str(int(m.group()) - start), layer_name,
+            )
+        return super().get_scheme_dict(layer, layer_name)
+
+    def get_quant_method(self, layer, prefix):
+        if not isinstance(layer, RoutedExperts):
+            return super().get_quant_method(layer, prefix)
+        schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in (
+            layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
+        )]
+        if not all(
+            s is not None and schema_matches(s.get("weights"), s.get("input_activations"))
+            and s.get("format") == "pack-quantized" for s in schemes
+        ) or not all(s == schemes[0] for s in schemes):
+            raise ValueError(f"Qwen4 CT experts require uniform channel INT4/token INT8: {prefix}: {schemes}")
+        method = Qwen4CTPackedAiterExperts(layer.moe_config)
+        method.prepare()
+        return method
+
+
+class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
+    """Convert only serialization; retain native routing and INT4 execution."""
+
+    def create_weights(self, layer, num_experts, hidden_size,
+                       intermediate_size_per_partition, params_dtype, **attrs):
+        if self.moe.moe_parallel_config.tp_size != 1 or self._use_ep:
+            raise ValueError("Qwen4 CT packed loading currently requires TP1/EP1")
+        super().create_weights(layer, num_experts, hidden_size,
+                               intermediate_size_per_partition, params_dtype, **attrs)
+        width = intermediate_size_per_partition
+        self._ct_shapes_seen = set()
+        original_mapping = layer.get_expert_mapping
+
+        def mapping(_layer, *args, **kwargs):
+            result = []
+            for param, weight, expert, shard in original_mapping(*args, **kwargs):
+                if not re.search(r"experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.$", weight):
+                    continue
+                for source, target in (("weight_packed", "weight"),
+                                       ("weight_scale", "weight_scale"),
+                                       ("weight_shape", "weight_shape")):
+                    result.append((param + target, weight + source, expert, shard))
+            return result
+
+        layer.get_expert_mapping = MethodType(mapping, layer)
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            parameter = getattr(layer, name)
+            loader = parameter.weight_loader
+            is_scale = name.endswith("_scale")
+
+            def load(param, loaded_weight, weight_name, shard_id, expert_id,
+                     return_success=False, *, _loader=loader, _scale=is_scale):
+                if _scale:
+                    if loaded_weight.dtype not in (torch.bfloat16, torch.float32):
+                        raise ValueError("Qwen4 CT channel scales must be BF16/FP32")
+                    # The reused provider multiplies its serialized scale by16.
+                    # This exact power-of-two conversion restores native CT units.
+                    value = loaded_weight.float() / 16.0
+                else:
+                    value = ct_to_signed_bytes(loaded_weight.to(param.device))
+                return _loader(param, value, weight_name, shard_id, expert_id, return_success)
+
+            parameter.weight_loader = load
+
+        for name in ("w13_weight_shape", "w2_weight_shape"):
+            parameter = torch.nn.Parameter(
+                torch.empty((num_experts, 2), dtype=torch.int64), requires_grad=False,
+            )
+
+            def load_shape(param, loaded_weight, weight_name, shard_id, expert_id,
+                           return_success=False):
+                if layer._slimquant_ready:
+                    raise RuntimeError("Qwen4 CT metadata reload requires restart")
+                expected = (hidden_size, width) if shard_id == "w2" else (width, hidden_size)
+                if (loaded_weight.dtype != torch.int64 or tuple(loaded_weight.shape) != (2,)
+                        or tuple(loaded_weight.tolist()) != expected
+                        or shard_id not in ("w1", "w2", "w3") or not 0 <= expert_id < num_experts):
+                    raise ValueError("Invalid Qwen4 CT expert weight_shape metadata")
+                param.data[expert_id].copy_(loaded_weight)
+                self._ct_shapes_seen.add((expert_id, shard_id))
+                return True if return_success else None
+
+            set_weight_attrs(parameter, dict(weight_loader=load_shape))
+            layer.register_parameter(name, parameter)
+
+    def process_weights_after_loading(self, layer):
+        expected = {(e, s) for e in range(self.moe.num_local_experts) for s in ("w1", "w2", "w3")}
+        if self._ct_shapes_seen != expected:
+            raise ValueError("Incomplete Qwen4 CT expert shape metadata")
+        super().process_weights_after_loading(layer)
