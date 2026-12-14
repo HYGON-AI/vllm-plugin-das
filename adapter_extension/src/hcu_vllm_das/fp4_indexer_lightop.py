@@ -501,7 +501,11 @@ def execute(layer, hidden, query, weights):
         # persistent WorkspaceManager. Keep the estimate transient too: Core
         # memory_profiling records allocated_bytes.all.peak after it is freed.
         temporary = torch.empty((size,), dtype=torch.uint8, device=hidden.device)
-        del temporary
+        # Real prefill keeps the original lazy query plus a full rotated BF16
+        # view. Exercise its actual intermediates while reader scratch is live
+        # so Core's peak allocator profile accounts for this deferred work too.
+        profile_bf16 = query.bf16
+        del profile_bf16, temporary
         return layer.topk_indices_buffer
     from .v41_indexer import _select
     cache = cache_view(layer.k_cache.kv_cache)

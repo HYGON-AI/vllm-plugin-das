@@ -41,3 +41,19 @@ Source: `b0fa7de02ec6e620525a7e1f55b73a3f86459ad6`. CPU contracts passed
 105 cases (one device test skipped), plus 18 draft Q/RoPE cases. The changing
 batch regression simulates buffer reuse on CPU; it is not a HIP Graph result.
 Earlier device/model/performance results apply to their recorded revisions.
+
+## Deferred-query profiling correction (2026-12-14)
+
+Metadata-None profiling now materializes the full lazy BF16 query while the
+reader scratch reservation is live. Core's allocator peak therefore observes
+the retained unrotated query, full rotated view and actual rotation
+intermediates, instead of budgeting only a bounded scoring-row slice. The
+profile releases the rotated view on return; real pure-decode execution stays
+lazy and prefill still rotates once locally per execution without cross-batch
+caching.
+
+A CPU lifetime regression checks rotation during the scratch lifetime. A real
+gfx938 allocator test with 32768 query rows verifies that the profiling peak
+covers the full rotation peak and that the transient allocation is released.
+This addresses startup KV-budget undercounting; it does not establish complete
+model memory/accuracy or vendor-private scratch qualification.

@@ -154,6 +154,89 @@ def test_f003_qkv_split_contract_rejects_v1_and_aligns_preflight_admitted(monkey
         qkv_split._declined_devices.update(saved_decl)
 
 
+def test_profile_observes_full_deferred_rotation_with_workspace_live(monkeypatch):
+    import weakref
+
+    q = torch.ones(4, 32, 128, dtype=torch.bfloat16)
+    positions = torch.arange(4)
+    rope = torch.cat((torch.ones(4, 32), torch.zeros(4, 32)), dim=1)
+    query = fp4_indexer_lightop.Fp4Query(
+        torch.zeros(4, 32, 64, dtype=torch.uint8), torch.zeros(4, 32, dtype=torch.int32),
+        lazy_bf16=(q, positions, rope))
+    layer = SimpleNamespace(
+        fp4_staging_plan=None, fp4_decode_rows=4, max_model_len=16,
+        max_total_seq_len=16, topk_tokens=4, fp4_max_logits_bytes=1024,
+        fp4_page_records=64, fp4_decode_group_rows=None, fp4_widen_short_prefill=False,
+        topk_indices_buffer=torch.empty(4, 4, dtype=torch.int32))
+    monkeypatch.setattr(fp4_indexer_lightop, 'get_forward_context',
+                        lambda: SimpleNamespace(attn_metadata=None))
+    monkeypatch.setattr(fp4_indexer_lightop, 'workspace_bytes', lambda **kw: 33)
+    monkeypatch.setattr(fp4_indexer_lightop, 'reserve_staging_plan', lambda *args: None)
+    allocations, rotations = [], []
+    original_empty = torch.empty
+    original_rotate = fp4_indexer_lightop.rotate_bf16
+
+    def empty(*args, **kwargs):
+        out = original_empty(*args, **kwargs)
+        if args[0] == (33,):
+            allocations.append(weakref.ref(out))
+        return out
+
+    def rotate(*args):
+        assert allocations and allocations[-1]() is not None
+        out = original_rotate(*args)
+        rotations.append((tuple(args[0].shape), weakref.ref(out)))
+        return out
+
+    monkeypatch.setattr(torch, 'empty', empty)
+    monkeypatch.setattr(fp4_indexer_lightop, 'rotate_bf16', rotate)
+    result = fp4_indexer_lightop.execute(layer, torch.zeros(4, 128), query, torch.ones(4, 32))
+    assert result is layer.topk_indices_buffer
+    assert len(rotations) == 1 and rotations[0][0] == (4, 32, 128)
+    assert query._bf16 is None
+    assert allocations[-1]() is None and rotations[0][1]() is None
+
+
+@torch.inference_mode()
+def test_profile_peak_covers_32768_row_lazy_rotation_on_hcu(monkeypatch):
+    if not _is_gfx938():
+        pytest.skip('gfx938 HIP allocator required')
+    rows = 32768
+    device = torch.device('cuda:0')
+    q = torch.zeros(rows, 32, 128, device=device, dtype=torch.bfloat16)
+    positions = torch.arange(rows, device=device, dtype=torch.int64)
+    rope = torch.cat((torch.ones(rows, 32, device=device),
+                      torch.zeros(rows, 32, device=device)), dim=1)
+    query = fp4_indexer_lightop.Fp4Query(
+        torch.zeros(rows, 32, 64, device=device, dtype=torch.uint8),
+        torch.zeros(rows, 32, device=device, dtype=torch.int32),
+        lazy_bf16=(q, positions, rope))
+    hidden = torch.empty(rows, 1, device=device, dtype=torch.bfloat16)
+    weights = torch.ones(rows, 32, device=device)
+    layer = SimpleNamespace(
+        fp4_staging_plan=None, fp4_decode_rows=128, max_model_len=65536,
+        max_total_seq_len=65536, topk_tokens=512, fp4_max_logits_bytes=32 * 1024**2,
+        fp4_page_records=64, fp4_decode_group_rows=None, fp4_widen_short_prefill=False,
+        topk_indices_buffer=torch.empty(rows, 512, device=device, dtype=torch.int32))
+    monkeypatch.setattr(fp4_indexer_lightop, 'get_forward_context',
+                        lambda: SimpleNamespace(attn_metadata=None))
+    fp4_indexer_lightop._zero_starts(4096, device)
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    rotated = query.bf16
+    torch.cuda.synchronize()
+    rotation_peak = torch.cuda.max_memory_allocated() - baseline
+    del rotated
+    torch.cuda.reset_peak_memory_stats()
+    fp4_indexer_lightop.execute(layer, hidden, query, weights)
+    torch.cuda.synchronize()
+    profile_peak = torch.cuda.max_memory_allocated() - baseline
+    assert profile_peak >= rotation_peak
+    assert profile_peak >= q.numel() * q.element_size()
+    assert torch.cuda.memory_allocated() == baseline
+    assert query._bf16 is None
+
+
 def test_f003_qkv_split_inf_scale_255_parity_vs_core_on_hcu():
     if not _is_gfx938():
         pytest.skip("gfx938 ROCm GPU required")
