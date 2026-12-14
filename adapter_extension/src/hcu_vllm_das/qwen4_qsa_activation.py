@@ -34,6 +34,7 @@ def activate(context):
     from .qwen4_ipc_agrs import install_ipc_agrs
     from .qwen4_fast_metadata import install_fast_metadata
     from .qwen4_fast_qsa_select import install_fast_qsa_select
+    from .qwen4_dmtp import install_qwen4_dmtp
     from .qwen4_new_kernels import (
         install_gdn_conv_ssm_mtp_decode,
         install_hc_combine_mix_tp1,
@@ -59,6 +60,7 @@ def activate(context):
     install_moe_router_topk()
     install_qsa_output_gate()
     install_mtp_share_qsa_indices()
+    install_qwen4_dmtp()
 
 
 def extension_spec():

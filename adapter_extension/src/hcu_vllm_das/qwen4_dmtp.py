@@ -1,0 +1,1374 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4-35B-A3B DMTP (DFlash2 + HyperConnection + MTP prefix) plugin adaptation.
+
+Zero-core-edit plugin support for `/models/Qwen4_35B_A3B_dmtp` (DFlash2DraftModel
+with HyperConnections, output-gated Q/K GemmaRMSNorm attention, grouped conv,
+candidate selector, and Qwen4Exp aux hidden state extraction).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+import os
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+_INSTALLED = False
+
+
+def _is_qwen4_dmtp_draft_config(hf_config: Any) -> bool:
+    dc = getattr(hf_config, "dflash_config", None) or {}
+    return bool(dc.get("use_hc", False) and dc.get("mtp_prefix", False))
+
+
+def _patch_qwen4_config_verification() -> None:
+    from vllm.model_executor.models.config import (
+        Qwen4ExpForConditionalGenerationConfig,
+    )
+
+    orig = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if getattr(orig, "_hcu_qwen4_dmtp_patched", False):
+        return
+
+    @staticmethod
+    def wrapped_verify_and_update_config(vllm_config) -> None:
+        spec_config = vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.method == "dflash"
+            and spec_config.draft_model_config is not None
+            and _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
+        ):
+            # Temporarily hide speculative_config while running the rest of
+            # Qwen4Exp's verification (PP/PLE/MRoPE checks), then restore.
+            vllm_config.speculative_config = None
+            try:
+                orig(vllm_config)
+            finally:
+                vllm_config.speculative_config = spec_config
+            return
+        orig(vllm_config)
+
+    wrapped_verify_and_update_config._hcu_qwen4_dmtp_patched = True  # type: ignore[attr-defined]
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config = (
+        wrapped_verify_and_update_config
+    )
+
+
+def _patch_qwen4_target_aux_hidden_states() -> None:
+    """Expose SupportsEagle3 aux_hidden_states (post_next_hc_mix) on Qwen4Exp."""
+    from itertools import islice
+    from vllm.distributed import get_pp_group
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+    from vllm.models.qwen4_exp.amd.model import (
+        Qwen4ExpDecoderLayer,
+        Qwen4ExpForCausalLM,
+        Qwen4ExpForConditionalGeneration,
+        Qwen4ExpModel,
+        sp_all_gather,
+        sp_shard,
+    )
+    from vllm.sequence import IntermediateTensors
+
+    if getattr(Qwen4ExpModel, "_hcu_qwen4_dmtp_aux_patched", False):
+        return
+
+    # Patch Qwen4ExpDecoderLayer.forward to optionally record block_input
+    # right after attn_hyper_connection.combine_and_mix (post_next_hc_mix).
+    orig_layer_forward = Qwen4ExpDecoderLayer.forward
+
+    def wrapped_layer_forward(self, *args, **kwargs):
+        capture_list = getattr(self, "_hcu_dmtp_capture_sink", None)
+        if capture_list is None:
+            return orig_layer_forward(self, *args, **kwargs)
+
+        # Hook attn_hyper_connection once per call to record block_input.
+        attn_hc = self.attn_hyper_connection
+        orig_cam = attn_hc.combine_and_mix
+        orig_mix = attn_hc.mix
+
+        def _cap_cam(*a, **kw):
+            hs, bi, inj = orig_cam(*a, **kw)
+            capture_list.append(bi)
+            return hs, bi, inj
+
+        def _cap_mix(*a, **kw):
+            hs, bi, inj = orig_mix(*a, **kw)
+            capture_list.append(bi)
+            return hs, bi, inj
+
+        attn_hc.combine_and_mix = _cap_cam
+        attn_hc.mix = _cap_mix
+        try:
+            return orig_layer_forward(self, *args, **kwargs)
+        finally:
+            attn_hc.combine_and_mix = orig_cam
+            attn_hc.mix = orig_mix
+
+    Qwen4ExpDecoderLayer.forward = wrapped_layer_forward  # type: ignore[method-assign]
+
+    # Patch Qwen4ExpModel.forward to collect aux hidden states when configured.
+    orig_model_forward = Qwen4ExpModel.forward
+
+    def wrapped_model_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+    ):
+        aux_layers: tuple[int, ...] = getattr(self, "_aux_hidden_state_layers", ())
+        if not aux_layers:
+            return orig_model_forward(
+                self,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
+            )
+
+        num_layers = len(self.layers)
+        # vLLM's get_eagle3_aux_layers_from_config converts 0-indexed
+        # target_layer_ids [0, 10, 20, 30, 39] to 1-indexed (1, 11, 21, 31, 40).
+        # For 1-indexed lid < num_layers, post_next_hc_mix after layer (lid - 1)
+        # is the block_input produced by layers[lid].attn_hyper_connection.
+        # For lid == num_layers, it is sample_hidden_states from final_mixer.
+        sinks: dict[int, list[torch.Tensor]] = {}
+        for lid in aux_layers:
+            if 1 <= lid < num_layers:
+                sink: list[torch.Tensor] = []
+                sinks[lid] = sink
+                self.layers[lid]._hcu_dmtp_capture_sink = sink
+
+        try:
+            out = orig_model_forward(
+                self,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
+            )
+        finally:
+            for lid in sinks:
+                self.layers[lid]._hcu_dmtp_capture_sink = None
+
+        if isinstance(out, IntermediateTensors):
+            return out
+
+        aux_outputs: list[torch.Tensor] = []
+        for lid in aux_layers:
+            if lid >= num_layers:
+                aux_outputs.append(out)
+            elif lid in sinks and sinks[lid]:
+                feat = sinks[lid][-1]
+                if self.use_hc_sequence_parallel:
+                    feat = sp_all_gather(feat)[: positions.shape[-1]]
+                aux_outputs.append(feat)
+            else:
+                aux_outputs.append(out)
+        return out, aux_outputs
+
+    Qwen4ExpModel.forward = wrapped_model_forward  # type: ignore[method-assign]
+    Qwen4ExpModel._hcu_qwen4_dmtp_aux_patched = True
+
+    def _set_aux_layers(self, layers: tuple[int, ...]) -> None:
+        inner = (
+            self.language_model.model
+            if hasattr(self, "language_model")
+            else self.model
+        )
+        inner._aux_hidden_state_layers = tuple(int(x) for x in layers)
+
+    def _get_aux_layers(self) -> tuple[int, ...]:
+        inner = (
+            self.language_model.model
+            if hasattr(self, "language_model")
+            else self.model
+        )
+        return getattr(inner, "_aux_hidden_state_layers", ())
+
+    def _get_default_aux_layers(self) -> tuple[int, ...]:
+        inner = (
+            self.language_model.model
+            if hasattr(self, "language_model")
+            else self.model
+        )
+        n = len(inner.layers)
+        return (0, n // 4, n // 2, (3 * n) // 4, n - 1)
+
+    for cls in (Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration):
+        cls.supports_eagle3 = True
+        cls.set_aux_hidden_state_layers = _set_aux_layers
+        cls.get_eagle3_aux_hidden_state_layers = _get_aux_layers
+        cls.get_eagle3_default_aux_hidden_state_layers = _get_default_aux_layers
+
+
+def _build_qwen4_dmtp_draft_classes():
+    """Build Qwen4 DMTP DFlash2 draft model classes lazily on demand."""
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+    from vllm.distributed import get_tensor_model_parallel_world_size
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        QKVParallelLinear,
+        ReplicatedLinear,
+        RowParallelLinear,
+    )
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.models.qwen2 import Qwen2MLP as Qwen3MLP
+    from vllm.model_executor.models.qwen3_dflash import (
+        DFlashQwen3ForCausalLM,
+        DFlashQwen3Model,
+        _dflash_layer_causal,
+        _get_dflash_fc_input_size,
+        _resolve_layer_attention,
+    )
+    from vllm.model_executor.models.qwen3_dflash2 import (
+        CandidateSelector,
+        DFlashGroupedConv,
+    )
+    from vllm.model_executor.models.utils import (
+        AutoWeightsLoader,
+        WeightsMapper,
+        get_draft_quant_config,
+        maybe_prefix,
+    )
+    from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.compilation.backends import set_model_tag
+    from vllm.forward_context import get_forward_context
+    from vllm import _custom_ops as ops
+
+    _FP8_ATTN_MOD = None
+    _FP8_ATTN_TRIED = False
+    _FP8_ATTN_WS_CACHE: dict[int, object] = {}
+
+    def _get_dmtp_fp8_attn():
+        nonlocal _FP8_ATTN_MOD, _FP8_ATTN_TRIED
+        if _FP8_ATTN_TRIED:
+            return _FP8_ATTN_MOD
+        _FP8_ATTN_TRIED = True
+        if os.environ.get("VLLM_HCU_DMTP_FP8_ATTN", "1") == "0":
+            return None
+        kdir = os.environ.get(
+            "VLLM_HCU_DMTP_FP8_ATTN_DIR",
+            "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/dmtp_paged_attn_fp8_e5m2",
+        )
+        if os.path.isdir(kdir):
+            import sys as _sys
+            if kdir not in _sys.path:
+                _sys.path.insert(0, kdir)
+        try:
+            import dmtp_paged_attn_fp8_e5m2 as _mod
+            _FP8_ATTN_MOD = _mod
+            logger.info(
+                "Qwen4 DMTP enabled custom HIP fp8_e5m2 paged attention (%s).",
+                getattr(_mod, "__file__", kdir),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Qwen4 DMTP custom HIP fp8_e5m2 attention unavailable (%s); "
+                "falling back to standard Attention.",
+                exc,
+            )
+            _FP8_ATTN_MOD = None
+        return _FP8_ATTN_MOD
+
+    def _get_dmtp_fp8_ws(mod, device: torch.device):
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        ws = _FP8_ATTN_WS_CACHE.get(idx)
+        if ws is None:
+            ws = mod.DMTPAttnWorkspace.for_max_ctas(
+                max_ctas=512, max_q_len=8, device=device
+            )
+            _FP8_ATTN_WS_CACHE[idx] = ws
+        return ws
+
+    def _unpack_kv_cache_fp8_e5m2(
+        kv_cache: torch.Tensor, head_dim: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if kv_cache.ndim == 5:
+            k_cache, v_cache = kv_cache[0], kv_cache[1]
+        elif kv_cache.ndim == 4:
+            # BLHNC / TritonAttentionImpl: [B, H, N, 2*hs] -> ([B, N, H, hs], [B, N, H, hs])
+            k_cache, v_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+        else:
+            raise ValueError(f"Unsupported KV cache ndim={kv_cache.ndim}, shape={kv_cache.shape}")
+        if k_cache.dtype != torch.float8_e5m2:
+            k_cache = k_cache.view(torch.float8_e5m2)
+            v_cache = v_cache.view(torch.float8_e5m2)
+        return k_cache, v_cache
+
+    class Qwen4DMTPAttention(nn.Module):
+        def __init__(
+            self,
+            *,
+            hidden_size: int,
+            num_heads: int,
+            num_kv_heads: int,
+            rope_parameters: dict,
+            max_position: int,
+            head_dim: int,
+            rms_norm_eps: float,
+            sliding_window: int | None,
+            causal: bool,
+            is_neox_style: bool,
+            use_output_gate: bool,
+            zero_centered_qk_norm: bool,
+            cache_config: CacheConfig | None,
+            quant_config: QuantizationConfig | None,
+            q_len: int = 8,
+            prefix: str,
+        ) -> None:
+            super().__init__()
+            self.layer_name = prefix
+            self.hidden_size = hidden_size
+            tp_size = get_tensor_model_parallel_world_size()
+            self.total_num_heads = num_heads
+            self.num_heads = num_heads // tp_size
+            self.total_num_kv_heads = num_kv_heads
+            self.num_kv_heads = max(1, num_kv_heads // tp_size)
+            self.head_dim = head_dim
+            self.q_size = self.num_heads * self.head_dim
+            self.kv_size = self.num_kv_heads * self.head_dim
+            self.scaling = self.head_dim**-0.5
+            self.causal = causal
+            self.sliding_window = sliding_window
+            self.use_output_gate = use_output_gate
+            self.zero_centered_qk_norm = zero_centered_qk_norm
+
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            if use_output_gate:
+                self.output_gate_proj = ColumnParallelLinear(
+                    hidden_size,
+                    self.total_num_heads * self.head_dim,
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.output_gate_proj",
+                    return_bias=False,
+                )
+            else:
+                self.output_gate_proj = None
+
+            self.o_proj = RowParallelLinear(
+                self.total_num_heads * self.head_dim,
+                hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.o_proj",
+            )
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                max_position=max_position,
+                is_neox_style=is_neox_style,
+                rope_parameters=rope_parameters,
+            )
+            self.sliding_window = sliding_window
+            self._q_len = int(q_len)
+            self._fp8_attn_mod = None
+            self._use_fp8_e5m2_attn = False
+            draft_cache_config = cache_config
+            if (
+                cache_config is not None
+                and getattr(cache_config, "cache_dtype", "auto") == "fp8_e5m2"
+            ):
+                fp8_mod = (
+                    _get_dmtp_fp8_attn()
+                    if (
+                        self.num_heads == 16
+                        and self.num_kv_heads == 2
+                        and self.head_dim == 256
+                        and not self.causal
+                    )
+                    else None
+                )
+                if fp8_mod is not None:
+                    self._fp8_attn_mod = fp8_mod
+                    self._use_fp8_e5m2_attn = True
+                else:
+                    import copy as _copy
+
+                    draft_cache_config = _copy.copy(cache_config)
+                    draft_cache_config.cache_dtype = os.environ.get(
+                        "VLLM_HCU_QWEN4_DMTP_KV_DTYPE", "auto"
+                    )
+            # When using our custom HIP fp8_e5m2 kernel, window_size=2048 is
+            # enforced directly inside the kernel via self.sliding_window.
+            # On Prefill nodes (VLLM_HCU_DMTP_FULL_ATTN_SPEC=1, default),
+            # registering FullAttentionSpec (per_layer_sliding_window=None)
+            # merges all 5 draft layers into 1 FullAttentionManager group and
+            # preserves fine-grained prefix cache matching (--prefix-match-unit 32
+            # -> 85%+ hit on 60K).
+            # On Decode nodes (VLLM_HCU_DMTP_FULL_ATTN_SPEC=0), keeping
+            # per_layer_sliding_window=2048 avoids allocating full-context KV
+            # blocks for the 5 draft layers, reclaiming ~490K tokens/card of
+            # KV cache capacity for long-context concurrency (250K / 60K).
+            use_full_attn_spec = (
+                self._use_fp8_e5m2_attn
+                and os.environ.get("VLLM_HCU_DMTP_FULL_ATTN_SPEC", "1") != "0"
+            )
+            attn_kv_sliding_window = (
+                None if use_full_attn_spec else sliding_window
+            )
+            self.attn = Attention(
+                self.num_heads,
+                self.head_dim,
+                self.scaling,
+                num_kv_heads=self.num_kv_heads,
+                cache_config=draft_cache_config,
+                quant_config=quant_config,
+                per_layer_sliding_window=attn_kv_sliding_window,
+                prefix=f"{prefix}.attn",
+            )
+            if self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
+                _fp8_m = self._fp8_attn_mod
+                _hd = self.head_dim
+
+                def _fp8_e5m2_do_kv_cache_update(
+                    layer, key, value, kv_cache, slot_mapping
+                ):
+                    if kv_cache is None or kv_cache.numel() == 0:
+                        return
+                    kc, vc = _unpack_kv_cache_fp8_e5m2(kv_cache, _hd)
+                    _fp8_m.store_kv_fp8_e5m2(
+                        key, value, kc, vc, slot_mapping, kv_layout="NHD"
+                    )
+
+                self.attn.impl.do_kv_cache_update = _fp8_e5m2_do_kv_cache_update
+            norm_cls = GemmaRMSNorm if zero_centered_qk_norm else RMSNorm
+            self.q_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
+            self.k_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
+
+        def forward(
+            self,
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+        ) -> torch.Tensor:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q_shape, k_shape = q.shape, k.shape
+            q = self.q_norm(
+                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+            ).view(q_shape)
+            k = self.k_norm(
+                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+            ).view(k_shape)
+            q, k = self.rotary_emb(positions, q, k)
+            if self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
+                fc = get_forward_context()
+                am = fc.attn_metadata
+                if am is None:
+                    attn_output = torch.zeros_like(q)
+                else:
+                    meta = am[self.attn.layer_name] if isinstance(am, dict) else am
+                    kv_cache = self.attn.kv_cache
+                    if isinstance(kv_cache, (list, tuple)):
+                        kv_cache = kv_cache[fc.virtual_engine]
+                    if kv_cache is None or kv_cache.numel() == 0:
+                        attn_output = torch.zeros_like(q)
+                    else:
+                        kc, vc = _unpack_kv_cache_fp8_e5m2(kv_cache, self.head_dim)
+                        sm = fc.slot_mapping
+                        layer_sm = (
+                            sm[self.attn.layer_name] if isinstance(sm, dict) else sm
+                        )
+                        q_3d = q.view(-1, self.num_heads, self.head_dim)
+                        k_3d = k.view(-1, self.num_kv_heads, self.head_dim)
+                        v_3d = v.view(-1, self.num_kv_heads, self.head_dim)
+                        n_tok = q_3d.shape[0]
+                        n_req = n_tok // self._q_len
+                        if layer_sm is not None:
+                            self._fp8_attn_mod.store_kv_fp8_e5m2(
+                                k_3d,
+                                v_3d,
+                                kc,
+                                vc,
+                                layer_sm[:n_tok],
+                                kv_layout="NHD",
+                            )
+                        ws = _get_dmtp_fp8_ws(self._fp8_attn_mod, q.device)
+                        win = (
+                            int(self.sliding_window)
+                            if self.sliding_window is not None
+                            else -1
+                        )
+                        attn_out_3d = self._fp8_attn_mod.dmtp_paged_attn_fp8_e5m2(
+                            q_3d,
+                            kc,
+                            vc,
+                            meta.block_table[:n_req],
+                            meta.seq_lens[:n_req],
+                            q_len=self._q_len,
+                            window_size=win,
+                            softmax_scale=self.scaling,
+                            kv_layout="NHD",
+                            workspace=ws,
+                        )
+                        attn_output = attn_out_3d.view(q_shape)
+            else:
+                attn_output = self.attn(q, k, v)
+            if self.output_gate_proj is not None:
+                gate = self.output_gate_proj(hidden_states)
+                attn_output = attn_output * torch.sigmoid(gate)
+            output, _ = self.o_proj(attn_output)
+            return output
+
+    class Qwen4DMTPDecoderLayer(nn.Module):
+        def __init__(
+            self,
+            vllm_config: VllmConfig,
+            *,
+            config,
+            layer_idx: int,
+            cache_config: CacheConfig | None = None,
+            quant_config: QuantizationConfig | None = None,
+            prefix: str = "",
+        ) -> None:
+            super().__init__()
+            dc = config.dflash_config
+            speculative_config = vllm_config.speculative_config
+            assert speculative_config is not None
+
+            hc_cfg = HyperConnectionConfig(
+                hc_count=int(dc.get("hc_count", 4)),
+                hidden_size=config.hidden_size,
+                params_dtype=vllm_config.model_config.dtype,
+                hc_lowrank=int(dc.get("hc_lowrank", 256)),
+                rms_norm_eps=config.rms_norm_eps,
+                hc_per_branch_norm=bool(dc.get("hc_per_branch_norm", True)),
+            )
+            self.attn_hc = GatedResidual(
+                hc_cfg, use_combine=True, prefix=maybe_prefix(prefix, "attn_hc")
+            )
+            self.mlp_hc = GatedResidual(
+                hc_cfg, use_combine=True, prefix=maybe_prefix(prefix, "mlp_hc")
+            )
+
+            conv_args = dict(
+                hidden_size=config.hidden_size,
+                taps=int(dc["conv_kernel_size"]),
+                group_size=int(dc["conv_group_size"]),
+                block_size=1 + speculative_config.num_speculative_tokens,
+                params_dtype=vllm_config.model_config.dtype,
+                quant_config=quant_config,
+            )
+            self.attention_conv = DFlashGroupedConv(
+                **conv_args, prefix=maybe_prefix(prefix, "attention_conv")
+            )
+            self.mlp_conv = DFlashGroupedConv(
+                **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
+            )
+
+            sliding_window, _ = _resolve_layer_attention(config, layer_idx)
+            if layer_idx in set(dc.get("full_attention_layer_ids", [])):
+                sliding_window = None
+            causal = _dflash_layer_causal(config, layer_idx)
+
+            rope_params = dict(getattr(config, "rope_parameters", None) or {})
+            if not rope_params:
+                rope_params = {
+                    "rope_type": "default",
+                    "rope_theta": getattr(config, "rope_theta", 10000000.0),
+                    "partial_rotary_factor": float(
+                        dc.get(
+                            "partial_rotary_factor",
+                            getattr(config, "partial_rotary_factor", 0.25),
+                        )
+                    ),
+                }
+                rs = getattr(config, "rope_scaling", None) or {}
+                if "mrope_section" in rs:
+                    rope_params["mrope_section"] = rs["mrope_section"]
+                if "mrope_interleaved" in rs:
+                    rope_params["mrope_interleaved"] = rs["mrope_interleaved"]
+
+            zcg = dc.get("zero_centered_gamma", {}) or {}
+            self.self_attn = Qwen4DMTPAttention(
+                hidden_size=config.hidden_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                rope_parameters=rope_params,
+                max_position=config.max_position_embeddings,
+                head_dim=config.head_dim,
+                rms_norm_eps=config.rms_norm_eps,
+                sliding_window=sliding_window,
+                causal=causal,
+                is_neox_style=bool(dc.get("rope_is_neox_style", True)),
+                use_output_gate=bool(dc.get("use_attn_output_gate", True)),
+                zero_centered_qk_norm=bool(zcg.get("block_norms", True)),
+                cache_config=cache_config,
+                quant_config=quant_config,
+                q_len=1 + speculative_config.num_speculative_tokens,
+                prefix=maybe_prefix(prefix, "self_attn"),
+            )
+            self.mlp = Qwen3MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "mlp"),
+            )
+            self.clip_mlp_output = dc.get("clip_mlp_output", None)
+
+        def forward(
+            self,
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor | None,
+            prev_injection: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if prev_block_output is not None and prev_injection is not None:
+                hidden_states, block_input, injection = self.attn_hc.combine_and_mix(
+                    hidden_states, prev_block_output, prev_injection
+                )
+            else:
+                hidden_states, block_input, injection = self.attn_hc.mix(hidden_states)
+
+            x, coeffs = self.attention_conv.prepare(block_input)
+            x = self.self_attn(positions=positions, hidden_states=x)
+            attn_out = self.attention_conv.finish(x, coeffs)
+
+            hidden_states, block_input, injection = self.mlp_hc.combine_and_mix(
+                hidden_states, attn_out, injection
+            )
+            x, coeffs = self.mlp_conv.prepare(block_input)
+            x = self.mlp(x)
+            mlp_out = self.mlp_conv.finish(x, coeffs)
+            if self.clip_mlp_output is not None:
+                lim = float(self.clip_mlp_output)
+                mlp_out = mlp_out.clamp(min=-lim, max=lim)
+            return hidden_states, mlp_out, injection
+
+    class MTPPrefixConditioner(nn.Module):
+        def __init__(
+            self,
+            hidden_size: int,
+            rank: int,
+            eps: float,
+            zero_centered: bool,
+            params_dtype: torch.dtype,
+            prefix: str,
+        ) -> None:
+            super().__init__()
+            norm_cls = GemmaRMSNorm if zero_centered else RMSNorm
+            self.norm = norm_cls(hidden_size, eps=eps)
+            self.down_proj = ReplicatedLinear(
+                hidden_size,
+                rank,
+                bias=False,
+                params_dtype=params_dtype,
+                quant_config=None,
+                prefix=maybe_prefix(prefix, "down_proj"),
+                return_bias=False,
+            )
+            self.proj = ReplicatedLinear(
+                rank,
+                hidden_size,
+                bias=False,
+                params_dtype=params_dtype,
+                quant_config=None,
+                prefix=maybe_prefix(prefix, "proj"),
+                return_bias=False,
+            )
+
+        def forward(self, h_mtp: torch.Tensor) -> torch.Tensor:
+            return self.proj(self.down_proj(self.norm(h_mtp)))
+
+    class Qwen4DMTPDFlash2Model(DFlashQwen3Model):
+        def __init__(
+            self,
+            *,
+            vllm_config: VllmConfig,
+            start_layer_id: int = 0,
+            prefix: str = "",
+        ) -> None:
+            nn.Module.__init__(self)
+            self.do_not_compile = True
+            speculative_config = vllm_config.speculative_config
+            assert speculative_config is not None
+            self.config = speculative_config.draft_model_config.hf_config
+            self.vocab_size = self.config.vocab_size
+            self.quant_config = get_draft_quant_config(vllm_config)
+            dc = self.config.dflash_config
+            self.use_aux_hidden_state = True
+            self.hc_count = int(dc.get("hc_count", 4))
+            self.input_embedding_scale = float(dc.get("input_embedding_scale", 1.0))
+
+            current_vllm_config = get_current_vllm_config()
+
+            self.embed_tokens = VocabParallelEmbedding(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
+            self.mask_token_id = dc.get("mask_token_id", None)
+            self.mask_embedding = nn.Parameter(
+                torch.zeros(
+                    self.config.hidden_size, dtype=vllm_config.model_config.dtype
+                ),
+                requires_grad=False,
+            )
+            self.has_separate_mask_embedding = False
+
+            # Shift DFlash2 layer names by +1 (41..45) so Native MTP can own
+            # layer 40 (model.layers.40.self_attn.attn) without static_forward_context collision.
+            dflash_start_id = start_layer_id + 1
+            self.layers = nn.ModuleList(
+                [
+                    Qwen4DMTPDecoderLayer(
+                        current_vllm_config,
+                        config=self.config,
+                        layer_idx=layer_idx,
+                        cache_config=current_vllm_config.cache_config,
+                        quant_config=self.quant_config,
+                        prefix=maybe_prefix(
+                            prefix, f"layers.{layer_idx + dflash_start_id}"
+                        ),
+                    )
+                    for layer_idx in range(self.config.num_hidden_layers)
+                ]
+            )
+            self.fc = ReplicatedLinear(
+                input_size=int(dc.get("fc_in_features", _get_dflash_fc_input_size(vllm_config))),
+                output_size=self.config.hidden_size,
+                bias=False,
+                params_dtype=vllm_config.model_config.dtype,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "fc"),
+                return_bias=False,
+            )
+            zcg = dc.get("zero_centered_gamma", {}) or {}
+            self._hidden_norm_zero_centered = bool(zcg.get("hidden_norm", True))
+            self._qk_norm_zero_centered = bool(zcg.get("block_norms", True))
+            self.hidden_norm = (
+                GemmaRMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
+                if self._hidden_norm_zero_centered
+                else RMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
+            )
+            hc_cfg = HyperConnectionConfig(
+                hc_count=self.hc_count,
+                hidden_size=self.config.hidden_size,
+                params_dtype=vllm_config.model_config.dtype,
+                hc_lowrank=int(dc.get("hc_lowrank", 256)),
+                rms_norm_eps=self.config.rms_norm_eps,
+                hc_per_branch_norm=bool(dc.get("hc_per_branch_norm", True)),
+            )
+            self.hc_mixer = GatedResidual(
+                hc_cfg, use_combine=False, prefix=maybe_prefix(prefix, "hc_mixer")
+            )
+            with set_model_tag("dflash2_candidate_selector"):
+                self.candidate_selector = CandidateSelector(
+                    hidden_size=self.config.hidden_size,
+                    vocab_size=self.config.vocab_size,
+                    rank=int(dc["selector_rank"]),
+                    top_k=int(dc["selector_top_k"]),
+                    params_dtype=vllm_config.model_config.dtype,
+                    prefix=maybe_prefix(prefix, "candidate_selector"),
+                )
+            self.mtp_prefix_conditioner = MTPPrefixConditioner(
+                hidden_size=self.config.hidden_size,
+                rank=int(dc.get("mtp_t1_residual_rank", 256)),
+                eps=float(dc.get("mtp_t1_residual_eps", 1e-6)),
+                zero_centered=bool(dc.get("mtp_t1_residual_norm_zero_centered_gamma", False)),
+                params_dtype=vllm_config.model_config.dtype,
+                prefix=maybe_prefix(prefix, "mtp_prefix_conditioner"),
+            )
+
+        def _build_fused_kv_buffers(self) -> None:
+            super()._build_fused_kv_buffers()
+            # Account for zero-centered gamma (1 + weight) in ops.rms_norm!
+            if self._hidden_norm_zero_centered:
+                self._hidden_norm_weight = (
+                    self.hidden_norm.weight.detach() + 1.0
+                ).contiguous()
+            if self._qk_norm_zero_centered:
+                self._k_norm_weights = (self._k_norm_weights + 1.0).contiguous()
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            input_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if input_embeds is None:
+                input_embeds = self.embed_input_ids(input_ids) * self.input_embedding_scale
+            hidden_states = input_embeds.repeat(1, self.hc_count)
+            block_output = None
+            injection = None
+            for layer in self.layers:
+                hidden_states, block_output, injection = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    prev_block_output=block_output,
+                    prev_injection=injection,
+                )
+            _, sample_hidden_states, _ = self.hc_mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+            return sample_hidden_states
+
+    class Qwen4DMTPDFlash2ForCausalLM(DFlashQwen3ForCausalLM):
+        model_cls = Qwen4DMTPDFlash2Model
+        packed_modules_mapping = {
+            "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+            "gate_up_proj": ["gate_proj", "up_proj"],
+            "input_mix_weight_down_block_inject": [
+                "input_mix_weight_down",
+                "block_inject_weight",
+                "_input_mix_padding",
+            ],
+        }
+
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            dc = self.config.dflash_config
+            softcap = float(dc.get("final_logit_softcapping") or 0.0)
+            self.candidate_logits_processor = LogitsProcessor(
+                vllm_config.model_config.get_vocab_size(),
+                scale=float(dc.get("output_multiplier", 1.0)),
+                soft_cap=softcap if softcap > 0 else None,
+            )
+
+        def compute_candidates(
+            self, hidden_states: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.candidate_logits_processor.get_top_k_tokens(
+                self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            )
+
+        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+            # Map checkpoint keys to Qwen4DMTPDFlash2ForCausalLM parameter paths.
+            # Notice hc_mixer has use_combine=False so it keeps input_mix_weight_down,
+            # while attn_hc/mlp_hc use merged input_mix_weight_down_block_inject.
+            params_dict = dict(self.named_parameters())
+            loaded_params: set[str] = set()
+
+            qkv_shards = {"q_proj": "q", "k_proj": "k", "v_proj": "v"}
+            mlp_shards = {"gate_proj": 0, "up_proj": 1}
+
+            for raw_name, loaded_weight in weights:
+                name = raw_name if raw_name.startswith("model.") else f"model.{raw_name}"
+
+                # 1) QKV projection
+                matched = False
+                for src, shard_id in qkv_shards.items():
+                    if f".{src}." in name:
+                        target_name = name.replace(f".{src}.", ".qkv_proj.")
+                        param = params_dict[target_name]
+                        param.weight_loader(param, loaded_weight, shard_id)
+                        loaded_params.add(target_name)
+                        matched = True
+                        break
+                if matched:
+                    continue
+
+                # 2) Gate/Up MLP projection
+                for src, shard_id in mlp_shards.items():
+                    if f".{src}." in name:
+                        target_name = name.replace(f".{src}.", ".gate_up_proj.")
+                        param = params_dict[target_name]
+                        param.weight_loader(param, loaded_weight, shard_id)
+                        loaded_params.add(target_name)
+                        matched = True
+                        break
+                if matched:
+                    continue
+
+                # 3) Merged HC down + block_inject on attn_hc / mlp_hc (not hc_mixer)
+                if ".hc_mixer." not in name and (
+                    ".input_mix_weight_down." in name or ".block_inject_weight." in name
+                ):
+                    shard_id = 0 if ".input_mix_weight_down." in name else 1
+                    target_name = name.replace(
+                        ".input_mix_weight_down.",
+                        ".input_mix_weight_down_block_inject.",
+                    ).replace(
+                        ".block_inject_weight.",
+                        ".input_mix_weight_down_block_inject.",
+                    )
+                    param = params_dict[target_name]
+                    param.weight_loader(param, loaded_weight, shard_id)
+                    loaded_params.add(target_name)
+                    continue
+
+                # 4) Direct parameter copy
+                if name in params_dict:
+                    param = params_dict[name]
+                    weight_loader = getattr(param, "weight_loader", None)
+                    if weight_loader is not None:
+                        weight_loader(param, loaded_weight)
+                    else:
+                        param.data.copy_(loaded_weight)
+                    loaded_params.add(name)
+                else:
+                    logger.warning("Qwen4 DMTP: unexpected weight key %s", raw_name)
+
+            # Zero-fill padding rows on merged HC weights
+            for pname, param in params_dict.items():
+                if pname.endswith("input_mix_weight_down_block_inject.weight"):
+                    # Last pad_size rows (256+4=260 -> padded to 272 => 12 rows)
+                    if param.shape[0] > 260:
+                        param.data[260:].zero_()
+
+            # Mark shared/optional parameters not stored in draft checkpoint
+            for opt_name in (
+                "model.mask_embedding",
+                "model.embed_tokens.weight",
+                "lm_head.weight",
+            ):
+                if opt_name in params_dict:
+                    loaded_params.add(opt_name)
+
+            self.model._build_fused_kv_buffers()
+            logger.info(
+                "Qwen4 DMTP loaded %d parameter tensors successfully.",
+                len(loaded_params),
+            )
+            return loaded_params
+
+    return Qwen4DMTPDFlash2ForCausalLM
+
+
+def _patch_dflash2_model_and_speculator() -> None:
+    from vllm.model_executor.models import qwen3_dflash2
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_spec
+
+    if getattr(qwen3_dflash2, "_hcu_qwen4_dmtp_patched", False):
+        return
+
+    # 1) Dispatch Qwen4DMTPDFlash2ForCausalLM via a real subclass so
+    # issubclass(model_class, SupportsQuant) works seamlessly.
+    orig_cls = qwen3_dflash2.DFlash2Qwen3ForCausalLM
+
+    class _DFlash2DispatchProxy(orig_cls):
+        def __new__(cls, *args, vllm_config=None, prefix="", **kwargs):
+            if (
+                vllm_config is not None
+                and vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.draft_model_config is not None
+                and _is_qwen4_dmtp_draft_config(
+                    vllm_config.speculative_config.draft_model_config.hf_config
+                )
+            ):
+                dmtp_cls = _build_qwen4_dmtp_draft_classes()
+                return dmtp_cls(vllm_config=vllm_config, prefix=prefix)
+            return super().__new__(orig_cls)
+
+    _DFlash2DispatchProxy.__name__ = orig_cls.__name__
+    _DFlash2DispatchProxy.__qualname__ = orig_cls.__qualname__
+    qwen3_dflash2.DFlash2Qwen3ForCausalLM = _DFlash2DispatchProxy  # type: ignore[assignment]
+    qwen3_dflash2.EntryClass = _DFlash2DispatchProxy  # type: ignore[assignment]
+    qwen3_dflash2._hcu_qwen4_dmtp_patched = True
+
+    # 2) Dispatch Qwen4DMTPSpeculator (Stage 1 Native MTP -> T1 + h_MTP ->
+    # mtp_prefix_conditioner at slot 1 -> Stage 2 DFlash2 -> T2..T7)
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_spec
+
+    orig_dflash2_cls = dflash2_spec.DFlash2Speculator
+
+    class Qwen4DMTPSpeculator(orig_dflash2_cls):
+        _speculator_name = "Qwen4DMTP"
+
+        def __init__(self, vllm_config, device):
+            import copy as _copy
+            from vllm.config import SpeculativeConfig
+            from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+                CandidateSampler,
+            )
+            from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+            spec_cfg = vllm_config.speculative_config
+            dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
+            restored = False
+            if isinstance(dc, dict) and dc.get("sample_from_anchor"):
+                dc["sample_from_anchor"] = False
+                restored = True
+            try:
+                super().__init__(vllm_config, device)
+            finally:
+                if restored and isinstance(dc, dict):
+                    dc["sample_from_anchor"] = True
+
+            self._dc = dc or {}
+            full_scored_slots = list(
+                self._dc.get("scored_query_slots", [1, 2, 3, 4, 5, 6])
+            )
+            self._mtp_slot = int(self._dc.get("mtp_t1_input_slot", 1))
+            # Support flexible num_speculative_tokens k in [2..7]:
+            # Stage 1 Native MTP predicts T1 (1 token), Stage 2 DFlash2 predicts
+            # the remaining (k - 1) tokens from the first (k - 1) scored slots.
+            want_dflash_steps = max(1, self.num_speculative_steps - 1)
+            self._scored_slots = full_scored_slots[:want_dflash_steps]
+            self._num_dflash_steps = len(self._scored_slots)
+            self._slot_idx_tensor = torch.tensor(
+                self._scored_slots, dtype=torch.long, device=device
+            )
+            self.dflash_candidate_sampler = CandidateSampler(
+                self.max_num_reqs, self._num_dflash_steps, self.top_k, device
+            )
+            self._dflash_draft_tokens = torch.zeros(
+                self.max_num_reqs,
+                self._num_dflash_steps,
+                dtype=torch.int32,
+                device=device,
+            )
+            # Fixed-address staging buffers for FULL CUDA Graph capture/replay
+            self._stage1_t1_buf = torch.zeros(
+                self.max_num_reqs, dtype=torch.int32, device=device
+            )
+            self._stage1_h_mtp_buf = torch.zeros(
+                self.max_num_reqs,
+                self.hidden_size,
+                dtype=self.dtype,
+                device=device,
+            )
+
+            # Build 1-step Native MTP helper using the target checkpoint's MTP layer.
+            mtp_vllm_config = _copy.copy(vllm_config)
+            mtp_spec_cfg = SpeculativeConfig(
+                target_model_config=vllm_config.model_config,
+                target_parallel_config=vllm_config.parallel_config,
+                method="mtp",
+                num_speculative_tokens=1,
+            )
+            mtp_vllm_config.speculative_config = mtp_spec_cfg
+            self.mtp_helper = MTPSpeculator(mtp_vllm_config, device)
+            # Capture h_MTP into fixed-address buffer right before MTP samples T1
+            # so both eager and FULL CUDA Graph replays populate _stage1_h_mtp_buf.
+            orig_sample_draft = self.mtp_helper.sample_draft
+
+            def _capture_sample_draft(sample_hidden_states, *a, **kw):
+                n = min(sample_hidden_states.shape[0], self._stage1_h_mtp_buf.shape[0])
+                self._stage1_h_mtp_buf[:n].copy_(sample_hidden_states[:n])
+                return orig_sample_draft(sample_hidden_states, *a, **kw)
+
+            self.mtp_helper.sample_draft = _capture_sample_draft
+            self._target_inner = None
+
+        def load_model(self, target_model: nn.Module) -> None:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            target_lm = (
+                target_model.get_language_model()
+                if hasattr(target_model, "get_language_model")
+                else target_model
+            )
+            target_inner = target_lm.model
+            self._target_inner = target_inner
+
+            # Allocate _mtp_hidden_buffer on target Qwen4ExpModel so every target
+            # forward retains the pre-final-mixer multi-stream hidden state.
+            if (
+                getattr(target_inner, "_mtp_hidden_buffer", None) is None
+                and get_pp_group().is_last_rank
+            ):
+                cfg = target_inner.config
+                target_inner._mtp_hidden_buffer = torch.empty(
+                    self.vllm_config.scheduler_config.max_num_batched_tokens,
+                    cfg.hc_count * cfg.hidden_size,
+                    dtype=self.vllm_config.model_config.dtype,
+                    device=self.device,
+                )
+
+            # 1) Load DFlash2 draft model & record ONLY its 5 attention layers
+            super().load_model(target_model)
+            dflash_layers = set(self.draft_attn_layer_names)
+
+            # 2) Load Native MTP 1-layer draft model & record ONLY its 1 QSA layer
+            self.mtp_helper.load_model(target_model)
+            self.mtp_helper.draft_attn_layer_names = (
+                set(self.mtp_helper.draft_attn_layer_names) - dflash_layers
+            )
+            self.draft_attn_layer_names = dflash_layers
+            logger.info(
+                "Qwen4 DMTP Stage 1 (Native MTP: %d attn layers) + "
+                "Stage 2 (DFlash2: %d attn layers) loaded.",
+                len(self.mtp_helper.draft_attn_layer_names),
+                len(self.draft_attn_layer_names),
+            )
+
+        def set_attn(
+            self,
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+        ) -> None:
+            super().set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+            )
+            self.mtp_helper.set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+            )
+
+        def init_cudagraph_manager(self, cudagraph_mode) -> None:
+            super().init_cudagraph_manager(cudagraph_mode)
+            self.mtp_helper.init_cudagraph_manager(cudagraph_mode)
+
+        def capture(self) -> None:
+            self.mtp_helper.capture()
+            super().capture()
+
+        def propose(
+            self,
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=None,
+            dummy_run=False,
+            skip_attn_for_dummy_run=False,
+            mm_inputs=None,
+            is_profile=False,
+            num_speculative_tokens=None,
+        ) -> torch.Tensor:
+            num_reqs = input_batch.num_reqs
+            if dummy_run and dp_sync_state is not None:
+                num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+
+            # Stage 1: Native MTP (1 step) -> T1 + h_MTP (written into _stage1_h_mtp_buf)
+            # Match last_hidden_states.shape[0] (padded token count under CUDA Graph).
+            num_mtp_hidden_rows = last_hidden_states.shape[0]
+            mtp_target_hidden = (
+                self._target_inner._mtp_hidden_buffer[:num_mtp_hidden_rows]
+                if self._target_inner is not None
+                and getattr(self._target_inner, "_mtp_hidden_buffer", None) is not None
+                else last_hidden_states
+            )
+            mtp_draft = self.mtp_helper.propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                mtp_target_hidden,
+                None,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=None,
+                is_profile=is_profile,
+                num_speculative_tokens=1 if num_speculative_tokens != 0 else 0,
+            )
+            if num_reqs > 0:
+                self._stage1_t1_buf[:num_reqs].copy_(mtp_draft[:num_reqs, 0])
+
+            # Stage 2: DFlash2 conditioned on [A, T1 + cond(h_MTP), MASK x 6]
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+
+        @torch.inference_mode()
+        def _run_model(
+            self,
+            num_tokens: int,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        ) -> torch.Tensor:
+            from vllm.forward_context import set_forward_context
+
+            qpr = self.num_query_per_req
+            n_reqs = num_tokens // qpr
+            input_ids = self.input_buffers.input_ids[:num_tokens]
+            positions = self.input_buffers.positions[:num_tokens]
+
+            # Overwrite slot 1 (mtp_t1_input_slot) with T1 from fixed buffer
+            if n_reqs > 0:
+                input_ids[self._mtp_slot : n_reqs * qpr : qpr].copy_(
+                    self._stage1_t1_buf[:n_reqs]
+                )
+
+            inputs_embeds = (
+                self.model.embed_input_ids(input_ids)
+                * self.model.model.input_embedding_scale
+            )
+
+            # Inject W_up W_down RMSNorm(h_MTP) into slot 1 embedding ONLY
+            if n_reqs > 0:
+                cond = self.model.model.mtp_prefix_conditioner(
+                    self._stage1_h_mtp_buf[:n_reqs]
+                )
+                inputs_embeds[self._mtp_slot : n_reqs * qpr : qpr] = (
+                    inputs_embeds[self._mtp_slot : n_reqs * qpr : qpr] + cond
+                )
+
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                slot_mapping=slot_mappings,
+            ):
+                last_hidden_states = self.model(
+                    input_ids=None,
+                    positions=positions,
+                    inputs_embeds=inputs_embeds,
+                )
+            return last_hidden_states
+
+        def _generate_draft(
+            self,
+            num_reqs: int,
+            num_tokens_padded: int,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode=None,
+        ) -> None:
+            from vllm.config import CUDAGraphMode
+
+            if cudagraph_runtime_mode is None:
+                cudagraph_runtime_mode = CUDAGraphMode.NONE
+            last_hidden_states = self._run_model(
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+            qpr = self.num_query_per_req
+            # Extract scored_query_slots [1, 2, 3, 4, 5, 6] -> predicts T2..T7
+            hidden_states = (
+                last_hidden_states[: num_reqs * qpr]
+                .view(num_reqs, qpr, -1)
+                .index_select(1, self._slot_idx_tensor)
+            )
+            candidate_ids, unary_logits = self.model.compute_candidates(
+                hidden_states.flatten(0, 1)
+            )
+            candidate_ids = candidate_ids.view(
+                num_reqs, self._num_dflash_steps, self.top_k
+            )
+            unary_logits = unary_logits.view_as(candidate_ids)
+
+            # Predecessor anchor for T2..T7 is T1 (slot 1)!
+            anchor_ids = self._stage1_t1_buf[:num_reqs]
+            scores = self.model.model.candidate_selector(
+                candidate_ids, unary_logits, hidden_states, anchor_ids
+            )
+
+            # Slice sample_pos & sample_idx_mapping for positions 1..6 (6 steps)
+            pos_6 = (
+                self.sample_pos[: num_reqs * self.num_speculative_steps]
+                .view(num_reqs, self.num_speculative_steps)[:, 1 : 1 + self._num_dflash_steps]
+                .reshape(-1)
+            )
+            idx_6 = (
+                self.sample_idx_mapping[: num_reqs * self.num_speculative_steps]
+                .view(num_reqs, self.num_speculative_steps)[:, 1 : 1 + self._num_dflash_steps]
+                .reshape(-1)
+            )
+            self.dflash_candidate_sampler.sample(
+                candidate_ids,
+                scores,
+                num_reqs,
+                pos_6,
+                idx_6,
+                self.temperature,
+                self.seeds,
+                self._dflash_draft_tokens,
+                None,
+                self.use_fp64_gumbel,
+            )
+
+            # Combine Stage 1 T1 + Stage 2 T2..T7 into self.draft_tokens[:num_reqs, 0:7]
+            self.draft_tokens[:num_reqs, 0].copy_(self._stage1_t1_buf[:num_reqs])
+            self.draft_tokens[:num_reqs, 1 : 1 + self._num_dflash_steps].copy_(
+                self._dflash_draft_tokens[:num_reqs]
+            )
+
+    class _DFlash2SpeculatorProxy(orig_dflash2_cls):
+        def __new__(cls, vllm_config, device):
+            spec_cfg = vllm_config.speculative_config
+            if (
+                spec_cfg is not None
+                and spec_cfg.draft_model_config is not None
+                and _is_qwen4_dmtp_draft_config(spec_cfg.draft_model_config.hf_config)
+            ):
+                return Qwen4DMTPSpeculator(vllm_config, device)
+            return super().__new__(orig_dflash2_cls)
+
+    dflash2_spec.DFlash2Speculator = _DFlash2SpeculatorProxy  # type: ignore[assignment]
+
+
+def install_qwen4_dmtp() -> None:
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
+        return
+    _patch_qwen4_config_verification()
+    _patch_qwen4_target_aux_hidden_states()
+    _patch_dflash2_model_and_speculator()
+    _INSTALLED = True
+    logger.info("Qwen4 DMTP (DFlash2 + HC) plugin support installed.")
