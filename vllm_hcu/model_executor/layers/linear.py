@@ -5,6 +5,7 @@
 
 import os
 import itertools
+import weakref
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
 
@@ -50,6 +51,93 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+def _refresh_vision_padding_after_load(param, owner):
+    """Only a preserved canonical parameter loader qualifies persistent pads."""
+    if param.dtype != torch.int8 or tuple(param.shape) != (1152, 4304):
+        return
+    loader = getattr(param, "weight_loader", None)
+    loader_func = getattr(loader, "__func__", None)
+    valid = (type(owner) is RowParallelLinear
+             and getattr(loader, "__self__", None) is owner
+             and getattr(loader, "__func__", None) in (
+                 RowParallelLinear.weight_loader, RowParallelLinear.weight_loader_v2))
+    if not valid and type(owner) is RowParallelLinear and loader is not None:
+        from vllm_hcu.ops.vision_padded_linear import _TrackedDefaultWeightLoader
+        valid = (type(loader) is _TrackedDefaultWeightLoader
+                 and loader.owner() is owner and loader.matches(param))
+        if valid:
+            loader_func = loader.original
+    param._vllm_hcu_vision_pad_loader_tracked = valid
+    if not valid:
+        return
+    param._vllm_hcu_vision_pad_loader_owner = weakref.ref(owner)
+    param._vllm_hcu_vision_pad_loader_func = loader_func
+    refresh = getattr(param, "_vllm_hcu_vision_pad_refresh", None)
+    if refresh is not None:
+        refresh(param)
+
+
+def _vision_default_loader_source(layer, method):
+    """Qualify only the real HCU/Triton path which drops loader attributes."""
+    if (type(layer) is not RowParallelLinear or getattr(layer, "tp_size", None) != 1
+            or getattr(layer, "quant_method", None) is not method
+            or not henvs.custom_quantization_gemm_enabled()
+            or os.environ.get("VLLM_HCU_VISION_GELU_QUANT", "0").lower() not in ("1", "true")
+            or not (os.environ.get("VLLM_HCU_VISION_FC2_PADDING", "0").lower() in ("1", "true")
+                    or os.environ.get("VLLM_HCU_VISION_FC2_SPLIT_PADDING", "0") == "1")):
+        return None
+    weight = getattr(layer, "weight", None)
+    if (not isinstance(weight, torch.nn.Parameter) or weight.dtype != torch.int8
+            or tuple(weight.shape) != (1152, 4304)):
+        return None
+    loader = getattr(weight, "weight_loader", None)
+    if (getattr(loader, "__self__", None) is not layer
+            or getattr(loader, "__func__", None) not in (
+                RowParallelLinear.weight_loader, RowParallelLinear.weight_loader_v2)):
+        return None
+    from vllm_hcu.model_executor.layers.quantization.slimquant_w4a8 import (
+        SlimQuantW4A8Int8LinearMethod, CompressedTensorsW8A8Int8,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonInt8ScaledMMLinearKernel,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    scheme = getattr(layer, "scheme", None)
+    kernel = getattr(scheme, "kernel", None)
+    if (type(method) is not SlimQuantW4A8Int8LinearMethod
+            or type(scheme) is not CompressedTensorsW8A8Int8
+            or type(kernel) is not TritonInt8ScaledMMLinearKernel):
+        return None
+    process = getattr(kernel.process_weights_after_loading, "__func__", None)
+    scheme_process = getattr(scheme.process_weights_after_loading, "__func__", None)
+    if (process is not TritonInt8ScaledMMLinearKernel.process_weights_after_loading
+            or process.__module__ != "vllm.model_executor.kernels.linear.scaled_mm.triton"
+            or process.__qualname__ != "TritonInt8ScaledMMLinearKernel.process_weights_after_loading"
+            or scheme_process is not CompressedTensorsW8A8Int8.process_weights_after_loading
+            or not getattr(scheme_process, "_vllm_hcu_w8a8_int8_wrapper", False)
+            or scheme_process.__globals__.get("__name__") != "vllm_hcu.patch.worker.op_opt.patch_compressed_tensors_w8a8_int8"
+            or getattr(scheme_process, "__wrapped__", None) is not getattr(
+                CompressedTensorsW8A8Int8, "_vllm_hcu_original_process_weights", None)):
+        return None
+    if (default_weight_loader.__module__ != "vllm.model_executor.model_loader.weight_utils"
+            or default_weight_loader.__qualname__ != "default_weight_loader"):
+        return None
+    return default_weight_loader
+
+
+def _bind_vision_default_loader_after_process(layer, original):
+    if original is None:
+        return
+    weight = getattr(layer, "weight", None)
+    if (type(weight) is not torch.nn.Parameter or weight.dtype != torch.int8
+            or tuple(weight.shape) != (1152, 4304) or not weight.is_contiguous()):
+        return
+    from vllm_hcu.ops.vision_padded_linear import _bind_tracked_default_loader
+    _bind_tracked_default_loader(weight, layer, original)
+
 
 WEIGHT_LOADER_V2_SUPPORTED = [
     "UnquantizedLinearMethod",
@@ -1890,6 +1978,16 @@ class RowParallelLinear(LinearBase):
             disable_tp=disable_tp,
         )
 
+        # Forward and weight reload may run outside the model config context.
+        # Keep sleep policy on the layer across Parameter replacements.
+        if (self.input_size_per_partition, output_size) == (4304, 1152):
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            self._hcu_vision_sleep_mode = getattr(
+                getattr(config, "model_config", None), "enable_sleep_mode", False
+            )
+
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
 
@@ -1965,6 +2063,7 @@ class RowParallelLinear(LinearBase):
             loaded_weight = loaded_weight.t()
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
+        _refresh_vision_padding_after_load(param, self)
 
     def weight_loader_v2(self, param: BasevLLMParameter, loaded_weight: torch.Tensor):
         # Special case for loading scales off disk, which often do not
@@ -1974,6 +2073,8 @@ class RowParallelLinear(LinearBase):
             loaded_weight = loaded_weight.reshape(1)
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight, is_quantization=self.is_quantization)
+
+        _refresh_vision_padding_after_load(param, self)
 
     def _forward_with_hcu_quanted(
         self,

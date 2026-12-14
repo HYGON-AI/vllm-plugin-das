@@ -5357,6 +5357,11 @@ class GPUModelRunner(
 
         refresh_hcu_w4a8_scale_caches(model)
         refresh_grouped_w4a16_scale_caches(model, previous_grouped_owners)
+        from vllm_hcu.ops.vision_padded_linear import (
+            refresh_vision_padded_weight_caches,
+        )
+
+        refresh_vision_padded_weight_caches(model)
 
         # logging and validation
         counter_after_reloading = time.perf_counter()
