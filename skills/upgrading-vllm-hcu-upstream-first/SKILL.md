@@ -29,6 +29,10 @@ For v0.33, `adapter_extension` is the production project; repository-root
 
 For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
 
+For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
+[shared registration and dispatch checks](references/dsv4-coactivation.md).
+Do not register competing model wrappers or runner factories.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).

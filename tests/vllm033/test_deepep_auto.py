@@ -74,6 +74,39 @@ def test_concrete_mode_required():
         ), 512)
 
 
+def test_core_keeps_large_piecewise_buckets_out_of_full_decode_capacity():
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+
+    manager = CudaGraphManager.__new__(CudaGraphManager)
+    manager.compilation_config = SimpleNamespace(
+        cudagraph_capture_sizes=[6, 384, 512], max_cudagraph_capture_size=512,
+    )
+    manager.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    manager.max_num_reqs = 64
+    manager.decode_query_len = 6
+    manager.varlen_decode = False
+    manager.lora_capture_cases = [0]
+    manager.ubatch_runner = None
+    manager.vllm_config = SimpleNamespace(
+        speculative_config=None, cache_config=SimpleNamespace(use_kda_recoverssm=False),
+    )
+    manager._capture_descs = {}
+    manager._candidates = {}
+    manager._init_candidates()
+    full = manager._capture_descs[CUDAGraphMode.FULL]
+    piecewise = manager._capture_descs[CUDAGraphMode.PIECEWISE]
+    assert max(descriptor.num_tokens for descriptor in full) == 384
+    assert max(descriptor.num_tokens for descriptor in piecewise) == 512
+    for descriptor in full:
+        context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                                  batch_descriptor=BatchDescriptor(descriptor.num_tokens, uniform=True))
+        assert candidate.use_low_latency(context, 384, token_rows=descriptor.num_tokens)
+    assert not candidate.use_low_latency(SimpleNamespace(
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        batch_descriptor=BatchDescriptor(512, uniform=False),
+    ), 384, token_rows=512)
+
+
 def test_v2_full_capture_accepts_real_context_without_uniform_legacy_descriptor():
     from vllm.config import VllmConfig
     from vllm.forward_context import get_forward_context, set_forward_context
@@ -234,7 +267,7 @@ def test_dispatch_uses_one_snapshot_for_prepare_expert_finalize():
     weights = SimpleNamespace(w1=object(), w2=object(), s1=object(), s2=object(),
                               validate=lambda *args: None)
     low = SimpleNamespace(w1=object(), w2=object())
-    dispatcher = candidate.ChannelFP8AutoKernel(Kernel("ht"), Kernel("ll"), weights, low, 512)
+    dispatcher = candidate.DeepEPAutoKernel(Kernel("ht"), Kernel("ll"), weights, low, 512)
     modes = [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE]
     for mode in modes:
         context = SimpleNamespace(cudagraph_runtime_mode=mode,
@@ -268,6 +301,8 @@ class NativeBufferContract:
 
 @pytest.mark.parametrize("clean_before_dispatch", [False, True])
 def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_before_dispatch):
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     import torch
     from hcu_vllm_das.moe.channel_fp8_prepare import HcuChannelFP8LLPrepareAndFinalize
     from vllm.config import VllmConfig
@@ -296,6 +331,8 @@ def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_be
 
 
 def test_auto_rejects_cleanup_abi_without_dispatch_topk():
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     from hcu_vllm_das.moe.channel_fp8_prepare import (
         ChannelFP8PrepareError, HcuChannelFP8LLPrepareAndFinalize,
     )
@@ -309,13 +346,19 @@ def test_auto_rejects_cleanup_abi_without_dispatch_topk():
                                          clean_before_dispatch=True)
 
 
-def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch):
+@pytest.mark.parametrize("tokens", [None, 5, 7])
+def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens):
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     import torch
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig, FusedMoEParallelConfig,
     )
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from hcu_vllm_das.moe.channel_fp8_prepare import _check_quant_config
+    from hcu_vllm_das.moe import channel_fp8_prepare, channel_fp8_runtime
+    from vllm.model_executor.layers.fused_moe import modular_kernel
+    from vllm.model_executor import utils as core_utils
     from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 
     parallel = FusedMoEParallelConfig(
@@ -339,7 +382,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
             uva=SimpleNamespace(cpu_offload_gb=0),
             prefetch=SimpleNamespace(offload_group_size=0),
         ), scheduler_config=SimpleNamespace(max_num_seqs=64),
-        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        speculative_config=None if tokens is None else SimpleNamespace(num_speculative_tokens=tokens),
     )
     layer = SimpleNamespace(
         w13_weight=object(), w2_weight=object(),
@@ -352,15 +395,16 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     )
     buffer = object()
     prepare = SimpleNamespace(buffer=buffer, num_dispatchers=lambda: 8)
-    monkeypatch.setattr(candidate, "make_channel_prepare", lambda *args, **kwargs: prepare)
+    monkeypatch.setattr(channel_fp8_prepare, "make_channel_prepare", lambda *args, **kwargs: prepare)
     packed = SimpleNamespace(w1=object(), w2=object(),
                              s1=torch.full((1,), 2.0), s2=torch.full((1,), 3.0))
-    monkeypatch.setattr(candidate.runtime, "pack_channel_weights",
+    monkeypatch.setattr(channel_fp8_runtime, "pack_channel_weights",
                         lambda *args, **kwargs: packed)
-    monkeypatch.setattr(candidate, "replace_parameter", setattr)
+    monkeypatch.setattr(core_utils, "replace_parameter", setattr)
     monkeypatch.setattr(candidate, "ChannelFP8AutoKernel", lambda *args, **kwargs: args)
-    monkeypatch.setattr(candidate.mk, "FusedMoEKernel", lambda prepare, expert: expert)
+    monkeypatch.setattr(modular_kernel, "FusedMoEKernel", lambda prepare, expert: expert)
     candidate.build_auto_kernel(method, layer)
+    assert method.moe_kernel[4] == 64 * (1 + (tokens or 0))
     for expert in method.moe_kernel[:2]:
         quant = expert.quant_config
         _check_quant_config(quant)

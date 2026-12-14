@@ -1,19 +1,14 @@
-"""Per-forward HT/LL dispatch with one jointly sized native DeepEP buffer."""
+"""Per-forward HCU DeepEP HT/LL selection and owned buffer geometry."""
 
-from dataclasses import replace
 import sys
 
+import torch
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.distributed.device_communicators.all2all import DeepEPLLAll2AllManager
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe import modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.model_executor.utils import replace_parameter
-
-from . import channel_fp8_runtime as runtime
-from .channel_fp8_prepare import make_channel_prepare
 
 logger = init_logger(__name__)
 
@@ -105,7 +100,7 @@ def use_low_latency(context, capacity, *, token_rows=None, full_decode_only=Fals
     raise ValueError("DeepEP auto requires a concrete Core CUDA Graph runtime mode")
 
 
-class ChannelFP8AutoKernel:
+class DeepEPAutoKernel:
     is_monolithic = False
 
     def __init__(self, ht_kernel, ll_kernel, ht_weights, ll_weights, capacity,
@@ -145,10 +140,28 @@ class ChannelFP8AutoKernel:
         kernel, packed = ((self.ll_kernel, self.ll_weights) if low_latency
                           else (self.ht_kernel, self.ht_weights))
         logger.info_once("DeepEP auto selected %s", "LL/masked" if low_latency else "HT/contiguous")
+        if not low_latency and BreakableCUDAGraphCapture.is_active():
+            from ..dsv4_breakable import apply_ht_capture
+
+            return apply_ht_capture(
+                kernel, hidden_states, packed.w1, packed.w2, *args, **kwargs,
+            )
         return kernel.apply(hidden_states, packed.w1, packed.w2, *args, **kwargs)
 
 
+# Preserve the public FP8 constructor while sharing capture-safe dispatch.
+ChannelFP8AutoKernel = DeepEPAutoKernel
+
+
 def build_auto_kernel(method, layer):
+    # FP8 leaves are lazy: a mixed-only installation must not import them.
+    from dataclasses import replace
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.utils import replace_parameter
+    from . import channel_fp8_runtime as runtime
+    from .channel_fp8_prepare import make_channel_prepare
+
     config, moe = method._config, method.moe
     graph_mode = config.compilation_config.cudagraph_mode
     if not config.use_v2_model_runner or graph_mode not in (
@@ -175,7 +188,8 @@ def build_auto_kernel(method, layer):
         1 + (speculative.num_speculative_tokens if speculative is not None else 0)
     )
     capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
-    if capture_sizes and max(capture_sizes) > capacity:
+    if (graph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and capture_sizes and max(capture_sizes) > capacity):
         raise ValueError("DeepEP auto Graph buckets exceed the decode LL capacity")
     ht_moe = replace(moe, moe_parallel_config=replace(
         parallel, all2all_backend="deepep_high_throughput",
