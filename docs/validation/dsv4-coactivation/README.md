@@ -37,3 +37,12 @@ Raw passing logs are stored beside this file. Historical HumanEval results are
 not reclassified as validation of these revised sources. This review fix did
 not rerun GPU serving, native Graph replay or full HumanEval. Both paired fixes
 must be merged before claiming the coinstalled configuration is supported.
+
+## Follow-up: process-local activation
+
+The 2026-12-14 follow-up moves inherited-publication validation into the
+lifecycle transaction and adds real fork/failure-latching tests. The updated
+merged CPU cohort passes 199 tests without skips. See
+[fork policy and validation](fork-policy-20261214.md): an inherited active
+Adapter runner still fails closed with a spawn diagnostic; GPU fork support
+is not claimed.
