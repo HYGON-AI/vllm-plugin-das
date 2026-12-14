@@ -878,9 +878,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
             async def transfer():
                 wire = SimpleNamespace(send_multipart=result, retry_releases=retry_releases)
-                await self._dispatch_pull(identity, wire, meta, grant)
-                if grant.writers:
-                    await respond(fence.Reply('unknown', ticket))
+                try:
+                    await self._dispatch_pull(identity, wire, meta, grant)
+                except Exception:
+                    core.logger.exception('Mooncake pull failed for grant %s', ticket)
+                else:
+                    if not grant.writers:
+                        return
+                # Prompt D to cancel this ticket without claiming that writes
+                # have drained. Only finish() can retire a writer-free grant.
+                await respond(fence.Reply('unknown', ticket))
 
             task = grant.task = asyncio.create_task(transfer())
 

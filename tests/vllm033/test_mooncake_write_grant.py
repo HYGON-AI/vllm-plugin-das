@@ -47,9 +47,14 @@ def test_ticket_is_single_use_even_after_retirement(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('phase', ['queued', 'writing', 'cancel_receiver', 'lost_ack', 'ambiguous_error'])
+@pytest.mark.parametrize('phase', [
+    'queued', 'writing', 'cancel_receiver', 'lost_ack', 'ambiguous_error',
+    'layout_exception', 'descriptor_exception', 'write_exception',
+])
 def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, phase):
     async def run():
+        before_write = phase in ('queued', 'layout_exception', 'descriptor_exception')
+        uncertain = phase in ('ambiguous_error', 'write_exception')
         scheduler = scheduler_for(False, True)
         manager = scheduler.kv_cache_manager
         old, new = request('old', 128), request('new', 128)
@@ -69,6 +74,12 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         consumer._build_pull_metadata = lambda pulls, include_layout: m.core.MooncakeXferMetadata(
             'localhost', 1, 1, 0, {r: (p.transfer_id, p.local_block_ids) for r, p in pulls.items()},
             [], [], [])
+        if phase == 'layout_exception':
+            # Exercise Core's assertion on inconsistent layer names and indices.
+            del producer._prepare_transfer_regions
+            consumer._build_pull_metadata = lambda pulls, include_layout: m.core.MooncakeXferMetadata(
+                'localhost', 1, 1, 0, {'old': ('t', tables)}, [123], [64], [64],
+                registered_layer_names=['layer'], registered_layer_indices=[], registered_group_indices=[0])
         meta = m.core.PullReqMeta('old', 't', tables, 'p', '', pull_tasks_count=1)
         await record_sender_pages(producer, t=[])
         await record_sender_pages(producer, t=[[1]])
@@ -82,6 +93,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
 
         async def descriptors(ready, metadata, *_, descriptor_owners):
             descriptor_owners.add('old')
+            if phase == 'descriptor_exception':
+                raise ValueError('injected descriptor failure')
             dst = metadata.req_blocks['old'][1][0][0]
             return [1], [dst], [1], [], None
 
@@ -91,6 +104,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
                 assert resume.wait(5)
             copies.append(dst[0])
             page[dst[0]] = 17
+            if phase == 'write_exception':
+                raise RuntimeError('injected failure after write submission')
             return int(phase == 'ambiguous_error')
 
         producer._build_transfer_params = descriptors
@@ -100,12 +115,15 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         port = router.bind_to_random_port('tcp://127.0.0.1')
         addr = f'tcp://127.0.0.1:{port}'
         commits = []
+        notifications, cancels = [], []
         jobs = []
         make_dealer = m.fence.dealer
 
         def dealer(worker, addr):
             sock = make_dealer(worker, addr)
-            sock.setsockopt(zmq.RCVTIMEO, 250)
+            # A lost exception notification must not pass via the socket timeout.
+            if not phase.endswith('_exception'):
+                sock.setsockopt(zmq.RCVTIMEO, 250)
             return sock
 
         monkeypatch.setattr(m.fence, 'dealer', dealer)
@@ -117,6 +135,7 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
                 if command.operation == 'commit':
                     commits.append(raw)
                 if command.operation == 'cancel':
+                    cancels.append(command.ticket)
                     cancelled.set()
                 job = await producer._grant_message(identity, transport, raw)
                 if job:
@@ -125,6 +144,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         class Transport:
             async def send_multipart(self, parts):
                 frame = msgspec.msgpack.decode(parts[1], type=m.fence.Reply)
+                if frame.state == 'unknown' and not cancelled.is_set():
+                    notifications.append(frame.ticket)
                 if phase != 'lost_ack' or frame.state != 'result':
                     await router.send_multipart(parts)
 
@@ -134,22 +155,30 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
             server = asyncio.create_task(serve())
             recv = asyncio.create_task(consumer.receive_kv_from_single_worker(addr, {'old': meta}))
             try:
-                if phase != 'queued':
+                if not before_write:
                     await started.wait()
                 scheduler.finish_requests('old', RequestStatus.FINISHED_ABORTED)
                 if phase == 'cancel_receiver':
                     recv.cancel()
                     await asyncio.gather(recv, return_exceptions=True)
-                await cancelled.wait()
+                if phase.endswith('_exception'):
+                    await asyncio.wait_for(cancelled.wait(), 2)
+                    ticket = msgspec.msgpack.decode(commits[0], type=m.fence.Command).ticket
+                    assert notifications == [ticket] and cancels[0] == ticket
+                else:
+                    await cancelled.wait()
                 assert manager.allocate_slots(new, 128) is None
-                if phase in ('writing', 'cancel_receiver', 'ambiguous_error'):
+                if phase in ('writing', 'cancel_receiver') or uncertain:
                     assert not consumer.finished_recving_reqs and consumer._failed_recv_reqs.empty()
                     assert consumer._invalid_block_ids.empty()
                     with pytest.raises(RuntimeError, match='not drained'):
                         consumer._registration.close()
-                if phase == 'ambiguous_error':
+                if uncertain:
                     # A transport error does not prove remote DMA has drained.
                     assert not recv.done()
+                    assert producer.reqs_need_send['t'].sending == 1
+                    with pytest.raises(RuntimeError, match='not drained'):
+                        producer._registration.close()
                     assert producer._grants.cancel(msgspec.msgpack.decode(
                         commits[0], type=m.fence.Command).ticket).state == 'unknown'
                     return
@@ -171,7 +200,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
                     await peer.send(commits[0])
                     assert (await m.fence.reply(peer)).state == 'closed'
                 assert page[cell] == 93
-                assert copies == ([] if phase == 'queued' else [cell])
+                assert copies == ([] if before_write else [cell])
+                assert not producer._registration.active and not producer._grants.live
                 consumer._registration.close()
             finally:
                 resume.set()
@@ -184,7 +214,7 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
                 router.close(0)
                 del consumer.async_zmq_ctx
                 ctx.term()
-                if phase == 'ambiguous_error':
+                if uncertain:
                     # The simulated process is gone; do not invoke Core's destructor.
                     del consumer._registration, producer._registration
 
