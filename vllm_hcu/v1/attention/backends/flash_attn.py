@@ -1415,6 +1415,9 @@ class FlashAttentionImpl(AttentionImpl):
         can_direct_kv = (
             _PREFILL_DIRECT_KV
             and self.attn_type == AttentionType.DECODER
+            # Shared-KV consumers must read their producer's cache, not
+            # potentially unrelated step projections from this layer.
+            and self.kv_sharing_target_layer_name is None
             and getattr(attn_metadata, "prefill_can_use_direct_kv", False)
             and key is not None
             and value is not None
