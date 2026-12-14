@@ -231,6 +231,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             self.moe.experts_per_token, prepared.layout,
         )
 
+    def _prepare_routes(self, x, topk_weights, topk_ids, experts):
+        torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
+                            'AITER W4A8 expert ID out of range')
+        valid = topk_ids >= 0
+        active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
+        # Core Graph padding may contain -1 routes, NaN weights/activations.
+        # Mask both operands before multiplication and keep all padding on GPU.
+        values = torch.where(active, x, 0)
+        weights = torch.where(valid, topk_weights, 0)
+        ids = _unique_padded_route_ids(topk_ids)
+        return values, weights, ids, active
+
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
         if not self._weights_processed or (not raw_offload and getattr(self, '_prepared', None) is None):
@@ -259,15 +271,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if x.shape[0] == 0:
             return torch.empty_like(x)
         experts = layer.w13_weight_packed.shape[0]
-        torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
-                            'AITER W4A8 expert ID out of range')
-        valid = topk_ids >= 0
-        active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
-        # Core Graph padding may contain -1 routes, NaN weights/activations.
-        # Mask both operands before multiplication and keep all padding on GPU.
-        values = torch.where(active, x, 0)
-        weights = torch.where(valid, topk_weights, 0)
-        ids = _unique_padded_route_ids(topk_ids)
+        values, weights, ids, active = self._prepare_routes(
+            x, topk_weights, topk_ids, experts,
+        )
         if raw_offload:
             native_weights = (packed_byte_view(layer.w13_weight_packed),
                               packed_byte_view(layer.w2_weight_packed))
