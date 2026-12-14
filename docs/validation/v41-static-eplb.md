@@ -62,15 +62,17 @@ can distribute the weights, so the filter can discard weights needed by the
 new layout, including W4A8 packed weights. Deployment rejects this combination
 at startup.
 
-Deploy the map from a checkpoint that loads logical expert weights, such as
-`safetensors`. The `sharded_state` and `runai_streamer_sharded` loaders copy
-pre-sharded tensors directly into physical slots. Deployment rejects these
-formats even with zero redundant experts because the map can still permute slots.
-Static EPLB deployment and calibration require a loader that runs the layer
-and model post-load hooks. Use a logical checkpoint with
-`--load-format safetensors`. On vLLM 0.33, the Tensorizer logical-weight path
-skips layer hooks, and the vLLM-native snapshot path also skips the model hook
-that publishes routing and starts calibration.
+Use a logical checkpoint with `--load-format safetensors` for both calibration
+and deployment. Static EPLB rejects `sharded_state` and `runai_streamer_sharded`
+in both modes. During calibration, vLLM 0.33 selects shards by TP and PP rank.
+With TP1/PP1/PCP8 all eight EP ranks can read the same 48 experts and pass
+shape checks, corrupting the recorded load. During deployment these loaders
+copy physical slots directly, bypassing any permutation in the map even with
+zero redundant experts.
+
+Both modes also reject `tensorizer`. On vLLM 0.33, its logical-weight path
+skips layer post-load hooks, and the vLLM-native snapshot path also skips
+the model hook that publishes routing and starts calibration.
 
 Calibration uses identity placement with zero deployed redundancy. The
 configured redundant count determines the proposed map. Replace

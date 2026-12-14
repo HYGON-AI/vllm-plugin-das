@@ -275,22 +275,48 @@ def test_static_eplb_ep_weight_filter(chain, monkeypatch, recording, filter_weig
         }
 
 
-@pytest.mark.parametrize('load_format', [
-    'sharded_state', 'runai_streamer_sharded', 'tensorizer', 'safetensors',
+@pytest.mark.parametrize('load_format,allowed', [
+    ('sharded_state', False), ('runai_streamer_sharded', False), ('tensorizer', False),
+    ('auto', True), ('safetensors', True), ('runai_streamer', True),
 ])
 @pytest.mark.parametrize('recording', [True, False], ids=['calibrate', 'deploy'])
-def test_static_eplb_loader_admission(chain, monkeypatch, load_format, recording):
+def test_static_eplb_loader_admission(chain, monkeypatch, load_format, allowed, recording):
     cfg = static_config(chain.cfg, recording=recording)
     cfg.load_config = NS(load_format=load_format)
     cfg.additional_config['hcu_static_eplb']['num_redundant_experts'] = 0
     cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
     cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
-    if load_format == 'tensorizer' or (not recording and load_format != 'safetensors'):
+    if allowed:
+        assert runtime.validate_config(cfg)
+    else:
         with pytest.raises(runtime.StaticEplbError, match=f'--load-format {load_format}'):
             runtime.moe_eplb_kwargs(cfg, 'model.layers.0.ffn.experts')
-    else:
-        assert runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('load_format', ['sharded_state', 'runai_streamer_sharded'])
+@pytest.mark.parametrize('recording', [True, False], ids=['calibrate', 'deploy'])
+def test_sharded_loader_rejected_before_reading_experts(chain, monkeypatch, load_format, recording):
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader import get_model_loader, utils
+
+    # TP1/PP1/PCP8 gives all eight EP ranks the same TP/PP shard key.
+    # Keep the usual 32 proposed replicas: calibration still loads 48 of
+    # the 384 original experts per rank, so a wrong shard fits exactly.
+    cfg = static_config(chain.cfg, recording=recording)
+    cfg.load_config = LoadConfig(load_format=load_format)
+    cfg.model_config.dtype = torch.float32
+    cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
+    cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
+    monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
+    monkeypatch.setenv('VLLM_HCU_DSV41_PCP_ATTENTION', '1')
+    monkeypatch.setattr(utils, 'get_model_architecture',
+                        lambda _: (models.HcuV41PcpForCausalLM, 'DeepseekV41ForCausalLM'))
+    loader = get_model_loader(cfg.load_config)
+    monkeypatch.setattr(loader, 'load_weights', lambda *args, **kwargs: pytest.fail(
+        'static EPLB must reject pre-sharded weights before reading any shard'))
+    with pytest.raises(runtime.StaticEplbError, match=f'--load-format {load_format}'):
+        loader.load_model(cfg, cfg.model_config)
 
 
 @pytest.mark.parametrize('snapshot', ['marked', 'legacy', 'logical'])
