@@ -72,7 +72,7 @@ assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
 route_factor = 'VLLM_HCU_DAS_GDN_MODEL_ROUTING'
-assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v3'
+assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v3|core-fused-mtp=0'
 current_route_hash = aot_compile_hash_factors(config)
 getter = envs.environment_variables.pop(route_factor)
 assert aot_compile_hash_factors(config) != current_route_hash
@@ -166,3 +166,26 @@ def test_qwen35_defaults_leave_legacy_opt_in_policy_unchanged(monkeypatch):
     assert environment.fp8_fusions_enabled()
     assert not environment.custom_ops_enabled()
     assert not environment.rms_norm_enabled()
+
+
+@pytest.mark.parametrize("master,backend,allowed", [
+    (None, None, False), ("1", "hcu-aiter", False),
+    (" true ", " HCU-AITER ", False), ("yes", "hcu-boltops", False),
+    (None, "triton", True), ("on", " TRITON ", True),
+    ("0", "hcu-aiter", True), (" off ", "hcu-boltops", True),
+    ("no", None, True), ("false", "ignored-under-master-off", True),
+])
+def test_model_compile_identity_uses_effective_fusion_policy(monkeypatch, master, backend, allowed):
+    from hcu_vllm_das.environment import (
+        gdn_core_fused_mtp_allowed, gdn_model_routing_compile_identity,
+    )
+    for key, value in (("VLLM_HCU_USE_CUSTOM_OPS", master),
+                       ("VLLM_HCU_GDN_DECODE_BACKEND", backend)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    assert gdn_core_fused_mtp_allowed() is allowed
+    assert gdn_model_routing_compile_identity() == (
+        f"qwen-gdn-model-v3|core-fused-mtp={int(allowed)}"
+    )

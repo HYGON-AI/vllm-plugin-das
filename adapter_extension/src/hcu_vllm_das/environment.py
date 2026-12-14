@@ -163,8 +163,13 @@ def gdn_decode_compile_identity() -> str:
 
 
 def gdn_model_routing_compile_identity() -> str:
-    """Invalidate model graphs when routing or gated-norm metadata changes."""
-    return "qwen-gdn-model-v3"
+    """Version model graphs and include frontend policy even if vendor leaves are missing."""
+    return f"qwen-gdn-model-v3|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
+
+
+def gdn_core_fused_mtp_allowed() -> bool:
+    """Retain Core fusion only for explicit Triton or effective master OFF."""
+    return gdn_decode_backend() == "triton"
 
 
 def fp8_fusions_enabled() -> bool:

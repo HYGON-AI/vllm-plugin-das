@@ -25,7 +25,7 @@ from types import ModuleType
 
 import torch
 
-from .environment import gdn_decode_backend, gdn_master_enabled
+from .environment import gdn_core_fused_mtp_allowed, gdn_decode_backend, gdn_master_enabled
 from .gdn_backend import (
     AITER,
     BOLTOPS,
@@ -364,14 +364,14 @@ def _prepare_decode_attention_oot(qwen, importer):
 
         @property
         def enable_fused_gdn_spec_decode(self):
-            return self._hcu_core_fused_spec_decode and gdn_decode_backend() == TRITON
+            return self._hcu_core_fused_spec_decode and gdn_core_fused_mtp_allowed()
 
         @enable_fused_gdn_spec_decode.setter
         def enable_fused_gdn_spec_decode(self, enabled):
             self._hcu_core_fused_spec_decode = enabled
 
         def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
-            return (gdn_decode_backend() == TRITON
+            return (gdn_core_fused_mtp_allowed()
                     and super()._can_use_fused_gdn_mtp_decode(attn_metadata))
 
     return custom_op, HcuQwenGatedDeltaNetAttention, target
