@@ -429,10 +429,14 @@ def test_uncommitted_offer_expiry_is_final(monkeypatch):
 
 
 @pytest.mark.parametrize('mixed', [False, True], ids=['release-only', 'mixed'])
-@pytest.mark.parametrize('fault', ['open_send', 'open_reply', 'commit_send', 'commit_reply'])
+@pytest.mark.parametrize('fault', ['open_send', 'open_reply', 'open_silent', 'commit_send', 'commit_reply'])
 def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
     async def run():
         worker = bare_worker()
+        timeout = 1
+        if fault == 'open_silent':
+            timeout = 0.4
+            monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', timeout)
         pull = m.core.PullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
         pulls = {'release': pull}
         if mixed:
@@ -453,6 +457,10 @@ def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
                 raise zmq.Again()
 
         async def reply(sock, ticket=None):
+            if fault == 'open_silent' and operations == ['open']:
+                # Only the first OPEN deadline can interrupt this wait in
+                # time to back off and complete the retry within the budget.
+                await asyncio.Event().wait()
             if len(layouts) == 1 and fault == operations[-1] + '_reply':
                 raise zmq.Again()
             if operations[-1] == 'cancel':
@@ -466,7 +474,7 @@ def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
         monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
         monkeypatch.setattr(m.fence, 'send', send)
         monkeypatch.setattr(m.fence, 'reply', reply)
-        await asyncio.wait_for(m.fence.receive(worker, 'addr', pulls.copy()), 1)
+        await asyncio.wait_for(m.fence.receive(worker, 'addr', pulls.copy()), timeout)
         if fault.startswith('open'):
             assert operations == ['open', 'open', 'commit']
             assert layouts == [mixed, False] and commits == [{'release': 't'}]
