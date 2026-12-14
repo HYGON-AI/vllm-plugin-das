@@ -33,7 +33,8 @@ def identity():
         "quantization/dsv4_slimquant_weights.py", "moe/deepep_auto.py",
         "moe/dsv4_slimquant.py", "moe/ct_w4a8_runtime.py", "moe/ct_w4a8_prepare.py",
         "dspark_agrs.py", "dspark_graph.py",
-        "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py", "dsv4_breakable.py",
+        "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py",
+        "dsv4_registration.py", "models/dsv4_dispatch.py", "dsv4_breakable.py",
         "moe/dsv4_communicator.py",
     ):
         digest.update(relative.encode())
@@ -86,32 +87,21 @@ def activate(context):
     def publish():
         global _publication, _runner_registration
         from hcu_adapter.bridges.vllm_all2all import register_all2all_backend
-        from hcu_adapter.bridges.vllm_model_runner import register_model_runner_factory
         from hcu_adapter.features.dsa.deepseek_v4_indexer import publish_compile_factor
         from .dsv4_config import publish_backend_choice
-        from .dsv4_graph import create_runner, matches
+        from .dsv4_registration import publish as publish_shared
         from vllm import envs
-        from vllm.model_executor.models.registry import ModelRegistry
         if _FACTOR in envs.environment_variables:
             raise RuntimeError("V4 SlimQuant W4A8 found a foreign compile factor")
-        for name, class_name in _MODELS.items():
-            entry = ModelRegistry.models.get(name)
-            if (getattr(entry, "module_name", None) != "vllm.models.deepseek_v4"
-                    or getattr(entry, "class_name", None) != class_name):
-                raise RuntimeError(f"V4 model {name!r} has an unknown existing owner")
         policy = identity()
         publish_compile_factor()
         publish_backend_choice()
         register_all2all_backend(
             "deepep_auto", _MANAGER, communicator_path=_COMMUNICATOR,
         )
-        _runner_registration = register_model_runner_factory(
-            "dsv4-slimquant", matches=matches, create=create_runner,
-        )
-        for name, class_name in _MODELS.items():
-            ModelRegistry.register_model(name, f"hcu_vllm_das.models.dsv4_slimquant:{class_name}")
+        entries, _runner_registration = publish_shared()
         envs.environment_variables[_FACTOR] = identity
-        _publication = {name: ModelRegistry.models[name] for name in _MODELS}, policy
+        _publication = entries, policy
 
     _lifecycle.run_once("dsv4-slimquant", publish)
     check_health()

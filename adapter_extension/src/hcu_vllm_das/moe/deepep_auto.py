@@ -147,3 +147,91 @@ class DeepEPAutoKernel:
                 kernel, hidden_states, packed.w1, packed.w2, *args, **kwargs,
             )
         return kernel.apply(hidden_states, packed.w1, packed.w2, *args, **kwargs)
+
+
+# Preserve the public FP8 constructor while sharing capture-safe dispatch.
+ChannelFP8AutoKernel = DeepEPAutoKernel
+
+
+def build_auto_kernel(method, layer):
+    # FP8 leaves are lazy: a mixed-only installation must not import them.
+    from dataclasses import replace
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.utils import replace_parameter
+    from . import channel_fp8_runtime as runtime
+    from .channel_fp8_prepare import make_channel_prepare
+
+    config, moe = method._config, method.moe
+    graph_mode = config.compilation_config.cudagraph_mode
+    if not config.use_v2_model_runner or graph_mode not in (
+        CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+    ):
+        raise ValueError("DeepEP auto requires Core V2 decode-only FULL Graph policy")
+    parallel = moe.moe_parallel_config
+    target = config.parallel_config
+    if not (
+        parallel.use_ep and parallel.tp_size == 1 and parallel.dp_size == 8
+        and parallel.ep_size == 8 and parallel.pcp_size == 1
+        and target.pipeline_parallel_size == 1
+        and target.decode_context_parallel_size == 1
+        and not target.enable_dbo and not parallel.enable_eplb
+        and not moe.is_lora_enabled and not moe.has_bias
+    ):
+        raise ValueError("V4 channel-FP8 DeepEP auto requires TP1/DP8/EP8, PP1/PCP1/DCP1, without DBO/EPLB/LoRA/bias")
+    offload = config.offload_config
+    if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
+        raise ValueError("DeepEP auto packed expert reload/offload is not qualified")
+    speculative = config.speculative_config
+    capacity = config.scheduler_config.max_num_seqs * (
+        1 + (speculative.num_speculative_tokens if speculative is not None else 0)
+    )
+    capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
+    if (graph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and capture_sizes and max(capture_sizes) > capacity):
+        raise ValueError("DeepEP auto Graph buckets exceed the decode LL capacity")
+    ht_moe = replace(moe, moe_parallel_config=replace(
+        parallel, all2all_backend="deepep_high_throughput",
+    ))
+    ll_moe = replace(moe, moe_parallel_config=replace(
+        parallel, all2all_backend="deepep_low_latency",
+    ), max_num_tokens=capacity)
+    quant = method.get_fused_moe_quant_config(layer)
+    tables = layer._expert_routing_tables()
+    ll_prepare = make_channel_prepare(ll_moe, quant, tables, config=config,
+                                      clean_before_dispatch=True)
+    ht_prepare = make_channel_prepare(ht_moe, quant, tables, config=config)
+    if ht_prepare.buffer is not ll_prepare.buffer:
+        raise RuntimeError("DeepEP auto HT and LL must share one native buffer")
+    raw = (layer.w13_weight, layer.w2_weight,
+           layer.w13_weight_scale, layer.w2_weight_scale)
+    ll_packed = runtime.pack_channel_weights(
+        *raw, layout="masked", max_tokens=capacity,
+        num_dispatchers=ll_prepare.num_dispatchers(),
+    )
+    ht_packed = runtime.pack_channel_weights(*raw, layout="contiguous")
+    for name, tensor in zip(
+        ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+        (ht_packed.w1, ht_packed.w2, ht_packed.s1, ht_packed.s2),
+    ):
+        replace_parameter(layer, name, tensor)
+    method.moe_quant_config = method.get_fused_moe_quant_config(layer)
+    ht_experts = runtime.ChannelFP8ContiguousExperts(ht_moe, method.moe_quant_config)
+    ll_quant = FusedMoEQuantConfig.make(
+        quant.quant_dtype, w1_scale=ll_packed.s1, w2_scale=ll_packed.s2,
+        per_act_token_quant=True, per_out_ch_quant=True, is_scale_swizzled=False,
+        gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
+    )
+    ll_experts = runtime.ChannelFP8MaskedExperts(
+        ll_moe, ll_quant, max_num_tokens=capacity,
+        num_dispatchers=ll_prepare.num_dispatchers(),
+    )
+    ht_experts.packed, ll_experts.packed = ht_packed, ll_packed
+    method.moe_kernel = ChannelFP8AutoKernel(
+        mk.FusedMoEKernel(ht_prepare, ht_experts),
+        mk.FusedMoEKernel(ll_prepare, ll_experts),
+        ht_packed, ll_packed, capacity,
+        full_decode_only=graph_mode != CUDAGraphMode.NONE,
+    )
+    method._packed = ht_packed

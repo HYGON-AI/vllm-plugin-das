@@ -36,9 +36,12 @@ def scoped_factory(factory):
 
 
 def matches(config):
+    from .dsv4_registration import is_channel_quantization
+
     return (
         config.model_config.hf_config.model_type == "deepseek_v4"
         and config.parallel_config.all2all_backend == "deepep_auto"
+        and is_channel_quantization(config.quant_config)
     )
 
 

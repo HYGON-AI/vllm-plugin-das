@@ -276,3 +276,139 @@ def test_dispatch_uses_one_snapshot_for_prepare_expert_finalize():
             assert dispatcher.apply(None, weights.w1, weights.w2) == ("ll" if mode == CUDAGraphMode.FULL else "ht")
     assert events == ["ll", low.w1, low.w2, "ht", weights.w1, weights.w2,
                       "ht", weights.w1, weights.w2]
+
+
+class NativeBufferContract:
+    def __init__(self):
+        self.events = []
+
+    def clean_low_latency_buffer(self, capacity, hidden, experts,
+                                 quant_group_size=0, num_topk=8):
+        self.events.append(("clean", capacity, hidden, experts,
+                            quant_group_size, num_topk))
+
+    def low_latency_dispatch(self, x, topk_idx, topk_weight, capacity, experts,
+                             quant_type=2, quant_group_size=0, fp8_round_scale=False,
+                             async_finish=False, return_recv_hook=True):
+        self.events.append(("dispatch", topk_idx.shape[1]))
+        return (None, None), None, ("handle",), None, lambda: None
+
+    def low_latency_combine(self, x, topk_idx, topk_weights, handle,
+                            async_finish=False, zero_copy=False,
+                            return_recv_hook=True, out=None):
+        raise AssertionError("This CPU contract does not execute transport")
+
+
+@pytest.mark.parametrize("clean_before_dispatch", [False, True])
+def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_before_dispatch):
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
+    import torch
+    from hcu_vllm_das.moe.channel_fp8_prepare import HcuChannelFP8LLPrepareAndFinalize
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+
+    buffer = NativeBufferContract()
+    layers = [HcuChannelFP8LLPrepareAndFinalize(
+        buffer, 2, 8, use_fp8_dispatch=True,
+        clean_before_dispatch=clean_before_dispatch,
+    ) for _ in range(2)]
+    hidden = torch.zeros(1, 4096, dtype=torch.bfloat16)
+    ids = torch.arange(6).view(1, 6)
+    weights = torch.full((1, 6), 1 / 6, dtype=torch.float32)
+    quant = FusedMoEQuantConfig.make(torch.float8_e4m3fn,
+                                    per_act_token_quant=True, per_out_ch_quant=True,
+                                    is_scale_swizzled=False)
+    for _ in range(2):
+        with set_forward_context(None, VllmConfig(), num_tokens=1):
+            for layer in layers:
+                layer.prepare_async(hidden, weights, ids, 256, None, False, quant)
+    expected = [("dispatch", 6), ("dispatch", 6)]
+    if clean_before_dispatch:
+        expected.insert(0, ("clean", 2, 4096, 256, 0, 6))
+    assert buffer.events == expected * 2
+
+
+def test_auto_rejects_cleanup_abi_without_dispatch_topk():
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
+    from hcu_vllm_das.moe.channel_fp8_prepare import (
+        ChannelFP8PrepareError, HcuChannelFP8LLPrepareAndFinalize,
+    )
+
+    class LegacyBuffer(NativeBufferContract):
+        def clean_low_latency_buffer(self, capacity, hidden, experts, quant_group_size=0):
+            raise AssertionError("An incompatible cleanup ABI must not execute")
+
+    with pytest.raises(ChannelFP8PrepareError, match="top-k-aware"):
+        HcuChannelFP8LLPrepareAndFinalize(LegacyBuffer(), 2, 8,
+                                         clean_before_dispatch=True)
+
+
+@pytest.mark.parametrize("tokens", [None, 5, 7])
+def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens):
+    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
+    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
+    import torch
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig, FusedMoEParallelConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from hcu_vllm_das.moe.channel_fp8_prepare import _check_quant_config
+    from hcu_vllm_das.moe import channel_fp8_prepare, channel_fp8_runtime
+    from vllm.model_executor.layers.fused_moe import modular_kernel
+    from vllm.model_executor import utils as core_utils
+    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=1, pcp_size=1, dp_size=8, ep_size=8, tp_rank=0, pcp_rank=0,
+        dp_rank=0, ep_rank=0, sp_size=1, use_ep=True,
+        all2all_backend="deepep_auto", enable_eplb=False,
+    )
+    moe = FusedMoEConfig(
+        num_experts=256, experts_per_token=6, hidden_dim=4096,
+        intermediate_size=2048, num_local_experts=32, num_logical_experts=256,
+        activation=MoEActivation.SILU, device="cpu", routing_method=None,
+        moe_parallel_config=parallel, in_dtype=torch.bfloat16, moe_backend="deep_gemm",
+    )
+    config = SimpleNamespace(
+        use_v2_model_runner=True, parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False,
+        ), compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[512],
+        ), offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ), scheduler_config=SimpleNamespace(max_num_seqs=64),
+        speculative_config=None if tokens is None else SimpleNamespace(num_speculative_tokens=tokens),
+    )
+    layer = SimpleNamespace(
+        w13_weight=object(), w2_weight=object(),
+        w13_weight_scale=torch.ones(1), w2_weight_scale=torch.ones(1),
+        swiglu_limit=10.0, _expert_routing_tables=lambda: None,
+    )
+    method = SimpleNamespace(_config=config, moe=moe)
+    method.get_fused_moe_quant_config = lambda target: (
+        HcuDSV41ChannelFP8MoEMethod.get_fused_moe_quant_config(method, target)
+    )
+    buffer = object()
+    prepare = SimpleNamespace(buffer=buffer, num_dispatchers=lambda: 8)
+    monkeypatch.setattr(channel_fp8_prepare, "make_channel_prepare", lambda *args, **kwargs: prepare)
+    packed = SimpleNamespace(w1=object(), w2=object(),
+                             s1=torch.full((1,), 2.0), s2=torch.full((1,), 3.0))
+    monkeypatch.setattr(channel_fp8_runtime, "pack_channel_weights",
+                        lambda *args, **kwargs: packed)
+    monkeypatch.setattr(core_utils, "replace_parameter", setattr)
+    monkeypatch.setattr(candidate, "ChannelFP8AutoKernel", lambda *args, **kwargs: args)
+    monkeypatch.setattr(modular_kernel, "FusedMoEKernel", lambda prepare, expert: expert)
+    candidate.build_auto_kernel(method, layer)
+    assert method.moe_kernel[4] == 64 * (1 + (tokens or 0))
+    for expert in method.moe_kernel[:2]:
+        quant = expert.quant_config
+        _check_quant_config(quant)
+        assert not quant.is_scale_swizzled
+        assert quant.gemm1_clamp_limit == 10.0
+        assert quant.w1_scale is packed.s1
+        assert quant.w2_scale is packed.s2

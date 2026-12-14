@@ -58,11 +58,11 @@ def native_decode_dspark(config) -> bool:
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
     backend = getattr(parallel, "all2all_backend", None)
     if backend == "deepep_auto":
-        from .quantization.dsv4_slimquant import HcuDSV4SlimQuantConfig
+        from .dsv4_registration import is_channel_quantization
 
         backend_owned = (
             getattr(hf, "model_type", None) == "deepseek_v4"
-            and isinstance(getattr(config, "quant_config", None), HcuDSV4SlimQuantConfig)
+            and is_channel_quantization(getattr(config, "quant_config", None))
             and getattr(parallel, "data_parallel_size", None) == 8
         )
     else:
