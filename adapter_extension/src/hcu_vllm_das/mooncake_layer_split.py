@@ -343,6 +343,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._grants = fence.Grants()
         self._grant_recoveries = set()
         self._registration = fence.Registration()
+        self._grants_suspended = False
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -365,6 +366,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
     def shutdown(self):
         if registration := getattr(self, '_registration', None):
             registration.close()
+            self._grants_suspended = False
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -386,15 +388,20 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._registration.close()
         self.close_l3_store()
         super().unregister_kv_caches()
+        # Core skips ranks without local regions. D still needs their ACKs,
+        # so grant suspension cannot be inferred from _kv_unregistered.
+        self._grants_suspended = True
 
     def restore_kv_caches(self):
-        was_unregistered = self._kv_unregistered
         super().restore_kv_caches()
-        if was_unregistered:
+        if self._grants_suspended:
+            # Leave pre-sleep and mid-sleep tickets bound to the closed generation.
             self._registration = fence.Registration()
+            self._grants_suspended = False
 
     def register_kv_caches(self, kv_caches):
         self._registration.close()
+        self._grants_suspended = False
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
         if getattr(self, '_l3_layout', None) is not None:
             self._l3_regions = all_regions

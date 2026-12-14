@@ -72,6 +72,7 @@ def bare_worker():
     worker.is_kv_consumer = False
     worker._grant_recoveries = set()
     worker._registration = m.fence.Registration()
+    worker._grants_suspended = False
     worker._layout_by_peer = OrderedDict()
     worker._prepared_transfer_regions = {}
     worker.finished_recving_reqs = set()

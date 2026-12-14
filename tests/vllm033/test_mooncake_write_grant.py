@@ -5,6 +5,7 @@ import gc
 import hashlib
 import threading
 import weakref
+from unittest.mock import Mock
 from types import SimpleNamespace
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
@@ -262,6 +263,88 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
         assert not w.reqs_need_send and not w._registration.active
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('owns_memory', [False, True], ids=['ack-only', 'registered'])
+def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory):
+    async def run():
+        w = cpu_sender
+        w.seen_base_addresses = [123] if owns_memory else []
+        w._kv_data_lens = [4096] if owns_memory else []
+        w._kv_unregistered = False
+        w.engine = Mock()
+        w.engine.batch_unregister_memory.return_value = 0
+        w.engine.batch_register_memory.return_value = 0
+        w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        raw = w._encoder.encode(m.core.MooncakeXferMetadata(
+            'host', 1, 1, 0, {'d': ('x', [[2]])}, [], [], []))
+        frames = []
+
+        async def reply(parts):
+            frames.append(msgspec.msgpack.decode(parts[1], type=m.fence.Reply))
+
+        async def message(op, ticket=''):
+            data = raw if op == 'commit' else hashlib.sha256(raw).digest()
+            cmd = m.fence.Command(op, w.engine_id, ticket, data)
+            job = await w._grant_message(b'peer', SimpleNamespace(send_multipart=reply), w._encoder.encode(cmd))
+            if job:
+                await job
+            return frames.pop()
+
+        before = await message('open')
+        w.unregister_kv_caches()
+        w.unregister_kv_caches()
+        assert w._kv_unregistered is owns_memory
+        asleep = await message('open')
+        w.restore_kv_caches()
+        assert not w._kv_unregistered
+        for offer in (before, asleep):
+            assert offer.state == 'issued'
+            assert (await message('commit', offer.ticket)).state == 'closed'
+
+        # D sends a nonempty table even to a PCP peer with no local regions.
+        await record_sender_pages(w, x=[])
+        await record_sender_pages(w, x=[[1]])
+        fresh = await message('open')
+        current = w._registration
+        w.restore_kv_caches()  # A redundant wake must not invalidate a live offer.
+        assert w._registration is current
+        result = await message('commit', fresh.ticket)
+        assert result.state == 'result'
+        response = msgspec.msgpack.decode(result.result, type=m.core.MooncakeXferResponse)
+        assert response.ok_reqs == ['d'] and not response.err_reqs
+        assert w.finished_sending_reqs == {'p-x'} and not w._grants.live
+        assert w.engine.batch_register_memory.call_count == int(owns_memory)
+        assert w.engine.batch_unregister_memory.call_count == int(owns_memory)
+
+    asyncio.run(run())
+
+
+def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
+    w = cpu_sender
+    w.seen_base_addresses, w._kv_data_lens = [123], [4096]
+    w._kv_unregistered = False
+    w.engine = Mock()
+    w.engine.batch_unregister_memory.return_value = 0
+    w.engine.batch_register_memory.side_effect = [1, 0]
+
+    prior = w._registration
+    assert prior.acquire()
+    with pytest.raises(RuntimeError, match='not drained'):
+        w.unregister_kv_caches()
+    w.restore_kv_caches()
+    assert w._registration is prior and prior.active == 1
+    w.engine.batch_unregister_memory.assert_not_called()
+    prior.release()
+
+    w.unregister_kv_caches()
+    with pytest.raises(RuntimeError, match='registration failed'):
+        w.restore_kv_caches()
+    assert w._kv_unregistered and not w._registration.acquire()
+    w.restore_kv_caches()
+    assert not w._kv_unregistered and not prior.acquire()
+    assert w._registration.acquire()
+    w._registration.release()
 
 
 def test_uncommitted_offer_expiry_is_final(monkeypatch):
