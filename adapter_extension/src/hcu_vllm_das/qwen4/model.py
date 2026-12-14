@@ -60,7 +60,11 @@ class Qwen4ExpForCausalLM(_PLECheckpointLoader, CoreQwen4ExpForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
-        super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
+        from .w4a8_head import configure_head
+
+        config = local_config(vllm_config)
+        super().__init__(vllm_config=config, prefix=prefix)
+        configure_head(self, config)
 
 
 class Qwen4ExpForConditionalGeneration(
@@ -69,7 +73,11 @@ class Qwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
-        super().__init__(vllm_config=local_config(vllm_config), prefix=prefix)
+        from .w4a8_head import configure_head
+
+        config = local_config(vllm_config)
+        super().__init__(vllm_config=config, prefix=prefix)
+        configure_head(self.language_model, config)
 
 
 class Qwen4ExpMTP(_PLECheckpointLoader, CoreQwen4ExpMTP):
