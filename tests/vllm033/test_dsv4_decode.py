@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contract checks for the explicitly selected V4 DSpark extension."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+from hcu_vllm_das import dsv4_decode as port
+from test_dsv4_prefill import config
+
+
+def decode_config():
+    cfg = config("deep_gemm")
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.parallel_config.data_parallel_size = 8
+    cfg.parallel_config.all2all_backend = "deepep_low_latency"
+    cfg.model_config.hf_config.dspark_block_size = 5
+    cfg.speculative_config = NS(method="dspark", num_speculative_tokens=5)
+    return cfg
+
+
+@pytest.mark.parametrize("owner,key,value", [
+    ("parallel_config", "prefill_context_parallel_size", 8),
+    ("parallel_config", "data_parallel_size", 4),
+    ("parallel_config", "all2all_backend", "deepep_high_throughput"),
+    ("speculative_config", "num_speculative_tokens", 3),
+    ("kernel_config", "moe_backend", "deep_gemm_mega_moe"),
+    ("cache_config", "enable_prefix_caching", True),
+])
+def test_decode_scope(owner, key, value):
+    cfg = decode_config()
+    port.validate(cfg)
+    setattr(getattr(cfg, owner), key, value)
+    with pytest.raises(ValueError):
+        port.validate(cfg)
+
+
+def test_registration(monkeypatch):
+    class Registry:
+        models = {k: NS(module_name="vllm.models.deepseek_v4", class_name=cls)
+                  for k, (cls, _) in port._MODELS.items()}
+
+        @classmethod
+        def register_model(cls, name, path):
+            module, symbol = path.split(":")
+            cls.models[name] = NS(module_name=module, class_name=symbol)
+
+    monkeypatch.setattr(port, "_registry", lambda: Registry)
+    monkeypatch.setattr(port, "_entries", {})
+    requested = NS(requested_extensions={port.ENTRY}, requested_capabilities=set())
+    draft = Registry.models["DSparkDraftModel"]
+    Registry.models["DSparkDraftModel"] = object()
+    with pytest.raises(RuntimeError):
+        port.activate(requested)
+    assert Registry.models[port.ARCH].class_name == port.ARCH
+    Registry.models["DSparkDraftModel"] = draft
+    port.activate(requested)
+    port.activate(requested)
+    port.check_health()
+    Registry.models["DSparkDraftModel"] = draft
+    with pytest.raises(RuntimeError):
+        port.check_health()
+
+
+def test_draft_and_target_use_private_decoder():
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    assert dec.HcuV4DecodeForCausalLM.model_cls is dec.Backbone
+    assert dec.Draft.__init__.__globals__["DeepseekV4DecoderLayer"] is dec.Decoder
+    assert dec.dspark.DSparkDeepseekV4Model.__init__.__globals__["DeepseekV4DecoderLayer"] is dec.core.DeepseekV4DecoderLayer
+    assert dec._init_decoder.__globals__["DeepseekV4MoE"] is dec.DecodeMoE
+    assert dec.DecodeAttention._dense.__globals__["flash_mla_with_kvcache"] is dec._decode
+    marker = object()
+    assert list(dec._weights([("mtp.2.ffn.w2.scale", marker), ("mtp.1.norm.weight", marker)])) == [
+        ("mtp.2.ffn.w2.weight_scale", marker), ("mtp.1.norm.weight", marker)]
+
+
+@pytest.mark.parametrize("width", [1, 6])
+def test_decode_c4_nonzero_pages(monkeypatch, width):
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import _paged
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    monkeypatch.setattr(ops, "current_workspace_manager", lambda: NS(
+        get_simultaneous=lambda spec: (torch.empty(spec[0], dtype=spec[1], device="cuda"),)))
+    rng = torch.Generator(device="cuda").manual_seed(38)
+    def fp8(*shape):
+        return torch.randint(-2, 3, shape, dtype=torch.int8, device="cuda",
+                             generator=rng).to(torch.float8_e4m3fn)
+    q, k = fp8(2, width, 64, 128), fp8(4, 64, 128)
+    weights = torch.randint(-1, 3, (2 * width, 64), generator=rng, device="cuda").float()
+    scales = torch.randint(1, 4, (4, 64), generator=rng, device="cuda").float()
+    cache = torch.cat((k.view(torch.uint8).flatten(1), scales.view(torch.uint8)), dim=1)
+    cache = cache.view(4, 64, 1, 132)
+    tables = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([[65] * width, [113] * width], device="cuda", dtype=torch.int32)
+    lengths[0, 0] = 63
+    logits = _paged(q, cache, weights, lengths, tables, None, 128, compress_ratio=4)
+    for i in range(2 * width):
+        pages = tables[i // width].long()
+        keys = k.float()[pages].view(128, 128)
+        ref = (keys @ q.float().flatten(0, 1)[i].T).relu() @ weights[i]
+        ref *= scales[pages].flatten()
+        end = lengths.flatten()[i].item()
+        torch.testing.assert_close(logits[i, :end], ref[:end], atol=0, rtol=0)
+
+
+def test_decode_plans_scoped_to_step_and_layer_type(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    monkeypatch.setattr(dec, "_provider", lambda: (None, lambda: (object(), None)))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(gcnArchName="gfx938"))
+    q = NS(device=None, shape=(6, 64, 512))
+    seen = []
+
+    def dense(q, cache, meta, attn, swa, out):
+        seen.append(meta.tile_sched_swaonly if swa else getattr(
+            meta, f"tile_sched_c{layer.compress_ratio}a"))
+
+    layer = NS(kv_cache_dtype="fp8_ds_mla", _dense=dense)
+    for _ in range(2):
+        step = NS(tile_sched_swaonly=None, tile_sched_c4a=None, tile_sched_c128a=None)
+        for ratio in (1, 4, 128, 1, 4, 128):
+            layer.compress_ratio = ratio
+            dec.DecodeAttention._forward_decode(
+                layer, q, None, None, step, None, ratio == 1, None, False)
+        assert seen[-6:-3] == seen[-3:]
+    assert None not in seen and len(set(seen)) == 6
+
+
+@pytest.mark.parametrize("page", [2, 64])
+def test_decode_dense_graph(monkeypatch, page):
+    """Nonzero SWA + compressed pages, masked padding, fresh lengths on replay."""
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    from flash_mla.flash_mla_interface import flash_mla_with_kvcache, get_mla_metadata
+
+    monkeypatch.setattr(dec, "_provider", lambda: (flash_mla_with_kvcache, get_mla_metadata))
+    monkeypatch.setattr(dec.vllm_flashmla_decode, "_require_dispatch_healthy", lambda: None)
+    generator = torch.Generator().manual_seed(52)
+
+    def bank(size):
+        values = torch.randint(-2, 3, (128, 512), generator=generator).float()
+        packed = torch.cat([values[:, :448].to(torch.float8_e4m3fn).view(torch.uint8),
+                            values[:, 448:].bfloat16().view(torch.uint8)], 1)
+        # Simulate padded page pitch as used by the unified KV allocator.
+        storage = torch.empty((128 // size, size * 584 + 256), dtype=torch.uint8)
+        storage[:, :size * 576].copy_(packed.reshape(128 // size, -1))
+        storage[:, size * 576:].fill_(127)
+        cache = storage.cuda()[:, :size * 584].view(-1, size, 1, 584)
+        return values, cache
+
+    main, swa = bank(32)
+    extra, cache = bank(page)
+    q = torch.randn(6, 1, 64, 512, generator=generator).bfloat16().cuda()
+    out = torch.empty_like(q)
+    sink = torch.linspace(-1, 1, 64, device="cuda")
+    ids = torch.arange(128, dtype=torch.int32, device="cuda").expand(6, 1, -1).contiguous()
+    more = torch.full((6, 1, 8192 if page == 2 else 512), -1, dtype=torch.int32, device="cuda")
+    more[:, :, :128] = ids.flip(-1)
+    lengths = torch.tensor([0, 1, 9, 17, 43, 127], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([0, 0, 3, 8, 64, 126], dtype=torch.int32, device="cuda")
+    scale = 512 ** -0.5
+
+    def layer(plan, indices, result):
+        returned, _ = dec._decode(q=q, k_cache=swa, block_table=None, cache_seqlens=None, head_dim_v=512,
+                    tile_scheduler_metadata=plan, softmax_scale=scale,
+                    is_fp8_kvcache=True, indices=ids, topk_length=lengths, attn_sink=sink,
+                    extra_k_cache=cache, extra_indices_in_kvcache=indices,
+                    extra_topk_length=counts, out=result)
+        assert returned is result
+
+    other = torch.empty_like(out)
+    different = more.clone()
+    different[:, :, :128] = ids
+
+    def run():
+        plan = get_mla_metadata()[0]
+        layer(plan, more, out)
+        layer(plan, different, other)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in range(2):
+        counts[2:].add_(step)
+        lengths[1:].add_(step)
+        graph.replay()
+        independent = torch.empty_like(other)
+        layer(get_mla_metadata()[0], different, independent)
+        torch.testing.assert_close(other, independent, atol=0, rtol=0)
+        for i, (n, m) in enumerate(zip(lengths.tolist(), counts.tolist())):
+            kv = torch.cat((main[:n], extra.flip(0)[:m]))
+            scores = (q[i, 0].float().cpu() @ kv.T) * scale
+            probs = torch.cat((scores, sink.cpu()[:, None]), dim=1).softmax(1)
+            ref = probs[:, :-1] @ kv
+            torch.testing.assert_close(out[i, 0].float().cpu(), ref, atol=0.025, rtol=0.02)
+
+
+@pytest.mark.parametrize("mode,choice,expected", [
+    ("aiter", "auto", 32), ("aiter", "1", 1), ("aiter", "16", 16), ("stock", "auto", 1),
+])
+def test_decode_mhc_policy(monkeypatch, mode, choice, expected):
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    def init(layer):
+        layer.hc_mult, layer.hidden_size = 4, 4096
+        layer.mhc_pre = layer.mhc_fused_post_pre = lambda x, n_splits=1: (x, n_splits)
+
+    monkeypatch.setattr(dec, "_init_decoder", init)
+    monkeypatch.setattr(dec, "_tune_linears", lambda _: None)
+    monkeypatch.setattr(dec.vllm_mhc, "selected_mode", lambda: mode)
+    monkeypatch.setattr(dec.vllm_mhc, "selected_split_k", lambda mode: choice)
+    layer = NS()
+    dec.Decoder.__init__(layer)
+    assert layer.mhc_pre("pre") == ("pre", expected)
+    assert layer.mhc_fused_post_pre("fused") == ("fused", expected)
+
+
+@pytest.mark.parametrize("rows", [6, 48, 384])
+def test_decode_mhc_split_graph(rows):
+    import torch
+    from hcu_adapter.kernels.mhc_aiter import MhcAiterRuntime, load_provider
+    from hcu_vllm_das.models.dsv4_decode import _SplitProjection
+
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    runtime = MhcAiterRuntime(load_provider(), None, None, None, None)
+    op = _SplitProjection(runtime.pre, 32)
+    gen = torch.Generator(device="cuda").manual_seed(55)
+    residual = torch.randn(rows, 4, 4096, device="cuda", dtype=torch.bfloat16, generator=gen)
+    args = (residual, torch.randn(24, 16384, device="cuda", generator=gen) * .01,
+            torch.ones(3, device="cuda") * .2, torch.randn(24, device="cuda", generator=gen),
+            1e-6, 1e-6, 1e-6, 2., 20)
+    op(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = op(*args)
+    for delta in [0., .2]:
+        residual.add_(delta)
+        reference = runtime.pre(*args)
+        graph.replay()
+        for got, ref in zip(result, reference):
+            if ref.dtype == torch.float32:
+                torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+            else:
+                torch.testing.assert_close(got, ref, atol=.02, rtol=.01)
+
+
+@pytest.mark.parametrize("m", [6, 12, 16, 48])
+def test_decode_scaled_mm_tiles(m):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    assert dec.triton_scaled_mm.__globals__["scaled_mm_kernel"] is dec.scaled_mm_kernel
+    assert dec._decode_mm.__code__ is dec.triton_scaled_mm.__code__
+    kernel = object.__new__(dec._DecodeFP8)
+    gen = torch.Generator(device="cuda").manual_seed(123)
+    for n, k in [(1536, 4096), (32768, 1024), (4096, 8192),
+                 (8192, 1024), (4096, 4096), (4096, 2048)]:
+        a = torch.randn(m, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+        b = torch.randn(n, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+        sa = torch.rand(m, 1, generator=gen, device="cuda")
+        sb = torch.rand(n, 1, generator=gen, device="cuda")
+        kw = dict(A=a, B=b.T, out_dtype=torch.bfloat16, As=sa, Bs=sb,
+                  bias=None, output_shape=(m, n))
+        def run():
+            return kernel.apply_scaled_mm(**kw)
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run()
+        for _ in range(2):
+            sa.uniform_(generator=gen)
+            graph.replay()
+            ref = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n", [512, 1024, 2048])
+def test_decode_compressor_graph(n):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    original = dec.rocm.DeepseekV4ROCMAiterMLAAttention._prepare_and_attn
+    assert original.__globals__["torch"] is torch
+    assert dec.DecodeAttention._prepare_and_attn.__globals__["torch"].mm is dec._compressor_mm
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn(6, 4096, device="cuda", generator=gen, dtype=torch.bfloat16)
+    w = torch.randn(n, 4096, device="cuda", generator=gen, dtype=torch.bfloat16)
+    def run():
+        return dec._compressor_mm(x, w.T, out_dtype=torch.float32)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    for _ in range(3):
+        x.normal_(generator=gen)
+        graph.replay()
+        assert out.dtype == torch.float32
+        ref = x.double() @ w.double().T
+        torch.testing.assert_close(out.double(), ref, atol=5e-4, rtol=1e-5)
+    if n == 1024:
+        # The vendor's parallel reduction may differ across two calls.
+        # Check dispatch separately from the FP64 numerical check above.
+        from unittest.mock import patch
+        with patch.object(torch, "mm", wraps=torch.mm) as native:
+            run()
+        native.assert_called_once()
+
+
+@pytest.mark.parametrize("switch,real,bench", [
+    (None, True, False), ("1", True, True), ("0", False, False),
+])
+def test_decode_wo_a_transfer_scope(monkeypatch, switch, real, bench):
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if switch is None:
+        monkeypatch.delenv(dec.WO_A_TOKEN_MAJOR_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(dec.WO_A_TOKEN_MAJOR_SWITCH, switch)
+    assert dec._allow_wo_a_layout(None) is real
+    kv = NS(kv_connector="DecodeBenchConnector", kv_connector_module_path=None)
+    assert dec._allow_wo_a_layout(kv) is bench
+    kv.kv_connector_module_path = "custom"
+    assert not dec._allow_wo_a_layout(kv)
+    kv.kv_connector_module_path = None
+    kv.kv_connector = "MooncakeConnector"
+    assert not dec._allow_wo_a_layout(kv)
+
+
+def test_decode_wo_a_fallback(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    parent = dec.rocm.DeepseekV4ROCMAiterMLAAttention
+    monkeypatch.setattr(parent, "_o_proj", lambda self, x, pos: pos)
+    layer = object.__new__(dec.DecodeAttention)
+    torch.nn.Module.__init__(layer)
+    layer._direct_wo_a = True
+    layer._wo_b_scale = layer._wo_a_fp8_weight = None
+    x = torch.ones(6, 64, 512, dtype=torch.bfloat16)
+    assert layer._o_proj(x, 42) == 42
+    layer._direct_wo_a = False
+    assert layer._o_proj(x, 43) == 43
+
+
+@pytest.mark.parametrize("rows", [5, 6, 12, 48, 49])
+def test_decode_wo_a_graph(rows):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    device = torch.device("cuda:0")
+    if not dec.wo_a_layout.qualify_wo_a_layout(device):
+        pytest.skip("Native BMM preflight not admitted")
+    layer = object.__new__(dec.DecodeAttention)
+    torch.nn.Module.__init__(layer)
+    layer._direct_wo_a = True
+    layer._wo_b_scale = layer._wo_a_fp8_weight = None
+    layer.n_local_groups, layer.o_lora_rank = 8, 1024
+    layer.rotary_emb, layer.rope_head_dim = None, 64
+    layer.wo_b = lambda z: z
+    gen = torch.Generator(device=device).manual_seed(73)
+    with torch.inference_mode():
+        w = torch.randn(8192, 4096, device=device, generator=gen, dtype=torch.bfloat16)
+        layer.wo_a = NS(weight=w)
+        x = torch.randn(rows, 64, 512, device=device, generator=gen, dtype=w.dtype)
+        layer._o_proj(x, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = layer._o_proj(x, None)
+        for _ in range(2):
+            x.normal_(generator=gen)
+            graph.replay()
+            ref = dec.rocm.DeepseekV4ROCMAiterMLAAttention._o_proj(layer, x, None)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+            assert out.is_contiguous()

@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-node V4 Flash DSpark. Preserve Core's speculator and KV ownership."""
+from copy import copy
+from functools import cache, partial
+from types import MethodType
+
+import torch
+from hcu_adapter.bridges import vllm_flashmla_decode, vllm_mhc
+from hcu_adapter.kernels.mla_decode_io_triton import try_mask_copy
+from vllm.config import get_current_vllm_config, set_current_vllm_config
+from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
+    scaled_mm_kernel,
+    triton_scaled_mm,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
+from vllm.models.deepseek_v4.amd import dspark, rocm
+from vllm.models.deepseek_v4.amd import model as core
+
+from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
+
+from .. import dsv4_decode as scope
+from .. import wo_a_layout
+from ..environment import WO_A_TOKEN_MAJOR_SWITCH, _flag
+from ..hy4_constructor import bind_constructor
+from ..quantization.channel_fp8_moe import create_channel_fp8_moe_method
+from .dsv4_attention import _Indexer, _forward_mqa, _prefill
+from .dsv4_prefill import CompressedTensorsConfig, RoutedExperts, V4Gate, _SplitProjection
+
+
+def _method(self, layer, prefix):
+    if not isinstance(layer, RoutedExperts):
+        return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
+    scheme = self.target_scheme_map["Linear"]
+    return create_channel_fp8_moe_method(
+        scheme["weights"], scheme["input_activations"], layer.moe_config, prefix)
+
+
+def _config(cfg):
+    scope.check_health()
+    scope.validate(cfg)
+    if not isinstance(cfg.quant_config, CompressedTensorsConfig):
+        raise ValueError("Expected a compressed-tensors DSpark checkpoint")
+    local = copy(cfg)
+    local.quant_config = copy(cfg.quant_config)
+    local.quant_config.get_quant_method = MethodType(_method, local.quant_config)
+    return local
+
+
+def _weights(weights):
+    for name, tensor in weights:
+        if name.endswith(".scale"):
+            name = name.removesuffix(".scale") + ".weight_scale"
+        yield name, tensor
+
+
+@cache
+def _provider():
+    if vllm_flashmla_decode.selected_mode() == "native":
+        vllm_flashmla_decode._require_dispatch_healthy()
+        return vllm_flashmla_decode._native_provider()
+    return None
+
+
+def _decode(*, out, **kwargs):
+    # Core's dense FlashMLA path already computes C4 global slots and supplies
+    # C128 and SWA counts. The DTK binding returns a tensor instead of out=.
+    vllm_flashmla_decode._require_dispatch_healthy()
+    result, lse = _provider()[0](**kwargs)
+    if not try_mask_copy(result[:, 0], out[:, 0], kwargs["topk_length"],
+                         kwargs["extra_topk_length"]):
+        raise RuntimeError("Unexpected V4 FlashMLA output layout")
+    return out, lse
+
+
+def _compressor_mm(x, weight_t, *, out_dtype):
+    # The two C4 projections on Core's auxiliary streams are NT. Keep
+    # HCA (N=1024) and larger graph sizes on Core's preferred backend.
+    if (out_dtype == torch.float32 and x.dtype == weight_t.dtype == torch.bfloat16
+            and 0 < x.size(0) <= 16 and x.size(1) == 4096
+            and weight_t.size(1) in (512, 2048) and x.is_cuda
+            and x.is_contiguous() and weight_t.T.is_contiguous()
+            and torch.cuda.get_device_properties(x.device).gcnArchName.startswith("gfx938")):
+        from hcu_adapter.kernels.gemm import cublaslt_gemm_nt
+
+        out = x.new_empty((x.size(0), weight_t.size(1)), dtype=torch.float32)
+        cublaslt_gemm_nt(x, weight_t.T, out)
+        return out
+    return torch.mm(x, weight_t, out_dtype=out_dtype)
+
+
+class _CompressorOps:
+    """Local binding for the two torch.mm calls in Core's ROCm fork/join."""
+
+    mm = staticmethod(_compressor_mm)
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+
+def _allow_wo_a_layout(transfer):
+    # The offline benchmark can opt in without changing real KV handoffs.
+    if transfer is None:
+        return _flag(WO_A_TOKEN_MAJOR_SWITCH, default=True)
+    return (
+        transfer.kv_connector == "DecodeBenchConnector"
+        and transfer.kv_connector_module_path is None
+        and _flag(WO_A_TOKEN_MAJOR_SWITCH, default=False)
+    )
+
+
+class DecodeAttention(rocm.DeepseekV4ROCMAiterMLAAttention):
+    _prepare_and_attn = bind_constructor(
+        rocm.DeepseekV4ROCMAiterMLAAttention._prepare_and_attn,
+        {"torch": _CompressorOps()})
+
+    _dense = bind_constructor(DeepseekV4FlashMLAAttention._forward_decode,
+                              {"flash_mla_with_kvcache": _decode})
+
+    def _forward_decode(self, q, positions, kv_cache, swa_metadata, attn_metadata,
+                        swa_only, output, adaptive_splits):
+        provider = _provider()
+        if (not provider or adaptive_splits or q.shape[1:] != (64, 512)
+                or self.kv_cache_dtype != "fp8_ds_mla"
+                or not torch.cuda.get_device_properties(q.device).gcnArchName.startswith("gfx938")):
+            return super()._forward_decode(q, positions, kv_cache, swa_metadata, attn_metadata,
+                                           swa_only, output, adaptive_splits)
+        # Core creates/resets these fields per step but leaves them empty
+        # on ROCm. Reuse its per-type lifetime with DTK's plan factory.
+        # C4 layers select different slots but the same number of keys
+        # (min(compressed length, 512)) for each valid token. C128 and
+        # SWA use the lengths from Core. No slot indices are cached.
+        field = "tile_sched_swaonly" if swa_only else f"tile_sched_c{self.compress_ratio}a"
+        if getattr(swa_metadata, field) is None:
+            setattr(swa_metadata, field, provider[1]()[0])
+        self._dense(q, kv_cache, swa_metadata, attn_metadata, swa_only, output)
+        return 0
+
+    _forward_prefill = bind_constructor(
+        rocm.DeepseekV4ROCMAiterMLAAttention._forward_prefill,
+        {"rocm_sparse_attn_prefill": _prefill})
+
+    def _get_indexer_cls(self, vllm_config):
+        return _Indexer
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        device = self.q_norm.weight.device
+        self.forward_mqa = MethodType(_forward_mqa(device), self)
+        # Core has already applied inverse RoPE. Reuse the extension's
+        # BLAS parity check and token-major BMM for this BF16 layout only.
+        self._direct_wo_a = (
+            _allow_wo_a_layout(get_current_vllm_config().kv_transfer_config)
+            and (self.n_local_heads, self.head_dim, self.n_local_groups,
+                 self.o_lora_rank) == (64, 512, 8, 1024)
+            and device.type == "cuda"
+            and torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx938")
+            and wo_a_layout.qualify_wo_a_layout(device)
+        )
+        if self._direct_wo_a:
+            core.logger.info_once("V4 Flash decode token-major WO_A admitted")
+
+    def _o_proj(self, o, positions):
+        if (self._direct_wo_a and self._wo_a_fp8_weight is None
+                and self._wo_b_scale is None and o.ndim == 3
+                and 0 < o.shape[0] <= 48 and o.shape[1:] == (64, 512)
+                and o.dtype == torch.bfloat16 and o.is_cuda and o.is_contiguous()
+                and not torch.is_grad_enabled() and not torch.is_autocast_enabled("cuda")):
+            z = wo_a_layout._project(
+                wo_a_layout.native._get_cached_wo_a_bf16, self.wo_a, o)
+            return self.wo_b(z)
+        return super()._o_proj(o, positions)
+
+
+class DecodeMoE(core.DeepseekV4MoE):
+    __init__ = bind_constructor(core.DeepseekV4MoE.__init__, {"GateLinear": V4Gate})
+
+
+_init_decoder = bind_constructor(core.DeepseekV4DecoderLayer.__init__, {
+    "DeepseekV4ROCMAiterMLAAttention": DecodeAttention,
+    "DeepseekV4MoE": DecodeMoE,
+})
+
+
+class _DecodeLaunch:
+    """Keep Core's layout checks, allocation and kernel. Only tune the launch."""
+
+    def __getitem__(self, grid):
+        return partial(scaled_mm_kernel[grid], num_warps=1, num_stages=1)
+
+
+_decode_mm = bind_constructor(triton_scaled_mm, {"scaled_mm_kernel": _DecodeLaunch()})
+
+
+class _DecodeFP8(TritonFP8ScaledMMLinearKernel):
+    """Reuse Core's scaled MM with smaller tiles on gfx938 decode shapes."""
+
+    def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
+        m, k = A.shape
+        n = B.shape[1]
+        if (0 < m <= 16 and A.dtype == B.dtype == torch.float8_e4m3fn
+                and out_dtype == torch.bfloat16 and bias is None
+                and (n, k) in {(1536, 4096), (32768, 1024), (4096, 8192),
+                               (8192, 1024), (4096, 4096), (4096, 2048)}):
+            # Narrow M has little reuse; keep enough N tiles for all CUs.
+            bn = 32 if k == 1024 else 16
+            return _decode_mm(
+                A, B, As.contiguous(), Bs.contiguous(), out_dtype,
+                block_size_m=16, block_size_n=bn, block_size_k=256,
+                use_heuristic=False,
+            ).view(*output_shape)
+        return super().apply_scaled_mm(A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
+                                       bias=bias, output_shape=output_shape)
+
+
+def _tune_linears(decoder):
+    if not torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx938"):
+        return
+    count = 0
+    for layer in decoder.modules():
+        scheme = getattr(layer, "scheme", None)
+        kernel = getattr(scheme, "fp8_linear", None)
+        if (type(kernel) is TritonFP8ScaledMMLinearKernel
+                and kernel.config.activation_quant_key == kFp8DynamicTokenSym):
+            scheme.fp8_linear = _DecodeFP8(kernel.config, kernel.layer_param_names)
+            count += 1
+    if count:
+        core.logger.info_once("V4 Flash gfx938 small-batch FP8 tiles: %d projections", count)
+
+
+class Decoder(core.DeepseekV4DecoderLayer):
+    def __init__(self, *args, **kwargs):
+        _init_decoder(self, *args, **kwargs)
+        _tune_linears(self)
+        # Adapter's auto split applies only to delayed pre (V4.1). V4
+        # uses plain pre and fused post + pre, both exposing n_splits.
+        mode = vllm_mhc.selected_mode()
+        if mode == "aiter" and (self.hc_mult, self.hidden_size) == (4, 4096):
+            choice = vllm_mhc.selected_split_k(mode)
+            splits = 32 if choice == "auto" else int(choice)
+            if splits > 1:
+                self.mhc_pre = _SplitProjection(self.mhc_pre, splits)
+                self.mhc_fused_post_pre = _SplitProjection(self.mhc_fused_post_pre, splits)
+
+
+class Backbone(core.DeepseekV4Model):
+    __init__ = bind_constructor(core.DeepseekV4Model.__init__, {"DeepseekV4DecoderLayer": Decoder})
+
+
+class HcuV4DecodeForCausalLM(core.DeepseekV4ForCausalLM):
+    model_cls = Backbone
+
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__(vllm_config=_config(vllm_config), prefix=prefix)
+
+    def load_weights(self, weights):
+        return super().load_weights(_weights(weights))
+
+
+class Draft(dspark.DSparkDeepseekV4Model):
+    __init__ = bind_constructor(dspark.DSparkDeepseekV4Model.__init__,
+                                {"DeepseekV4DecoderLayer": Decoder})
+
+
+_init_draft = bind_constructor(dspark.DSparkDeepseekV4ForCausalLM.__init__,
+                               {"DSparkDeepseekV4Model": Draft})
+
+
+class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
+    def __init__(self, *, vllm_config, prefix=""):
+        local = _config(vllm_config)
+        # Core draft layer construction also reads the active configuration.
+        with set_current_vllm_config(local):
+            _init_draft(self, vllm_config=local, prefix=prefix)
+
+    def load_weights(self, weights):
+        return super().load_weights(_weights(weights))

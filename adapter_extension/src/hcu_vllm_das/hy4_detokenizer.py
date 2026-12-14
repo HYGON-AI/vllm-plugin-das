@@ -16,7 +16,7 @@ def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens):
         return prompt_token_ids
     # Search adjacent UTF-8 boundaries with work independent of prompt length.
     # An earlier replacement character can mask a clean, shorter suffix.
-    for size in (32, 33, 34, 35, 64, 65, 66, 67, 4, 5, 6, 7):
+    for size in (32, 33, 34, 35, 64, 65, 66, 67, 4, 5, 6, 7, 3, 2, 1):
         if size >= len(prompt_token_ids):
             continue
         tail = prompt_token_ids[-size:]

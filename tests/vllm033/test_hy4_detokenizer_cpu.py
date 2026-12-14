@@ -48,6 +48,18 @@ def test_clean_short_suffix_after_replacement(skip_special_tokens):
         assert shortened.step(t, token) == original.step(t, token)
 
 
+@pytest.mark.parametrize('suffix', ['x', 'ab', '汉'])
+def test_short_clean_tail_after_replacement_run(suffix):
+    t = tokenizer()
+    ids = t.encode('\ufffd' * 40 + suffix).ids
+    tail = choose_prompt_tail(t, ids, True)
+    assert tail == t.encode(suffix).ids
+    original = decoders.DecodeStream(ids=ids)
+    shortened = decoders.DecodeStream(ids=tail)
+    for token in t.encode('\ufffd' * 8 + '汉🙂 end').ids:
+        assert shortened.step(t, token) == original.step(t, token)
+
+
 def test_budget_and_fallback_keep_original_identity():
     class AlwaysReplacement:
         decoder = decoders.ByteLevel()
@@ -59,7 +71,7 @@ def test_budget_and_fallback_keep_original_identity():
     t = AlwaysReplacement()
     ids = [0] * 85000
     assert choose_prompt_tail(t, ids, True) is ids
-    assert len(t.sizes) == 12 and sum(t.sizes) == 418
+    assert len(t.sizes) == 15 and sum(t.sizes) == 424
 
 
 def test_constructor_is_idempotent_and_does_not_mutate_request():

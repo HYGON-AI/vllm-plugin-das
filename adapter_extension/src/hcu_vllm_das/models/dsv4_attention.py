@@ -127,6 +127,17 @@ def _global_scores(module, inputs):
     return restore(scores.contiguous()), positions, rotary
 
 
+def _paged(q, cache, weights, lengths, tables, schedule, max_model_len, *, compress_ratio):
+    # V4 C4 stores token-major FP8 rows followed by one FP32 scale per row.
+    # The generic V4.1 decode scorer assumes shuffled 16x16 tiles.
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits_triton
+
+    if compress_ratio != 4 or cache.shape[1] != 64:
+        raise ValueError("V4 requires C4 with 64 index keys per page")
+    return rocm_fp8_paged_mqa_logits_triton(
+        q, cache, weights, lengths, tables, max_model_len, cache_layout="NORMAL")
+
+
 @cache
 def _v4_indexer():
     # The AITER FP8 scorer fails HCU LLVM lowering at long C4 lengths.
@@ -139,7 +150,7 @@ def _v4_indexer():
         raise RuntimeError("DeepSeek V4 PCP needs the gfx938 LightOp MQA provider")
     owner, scorer = selected
     logits = bind_constructor(bridge.prefill_logits, {"_PREFILL_SCORER": scorer})
-    bindings = {"rocm_fp8_mqa_logits": logits}
+    bindings = {"rocm_fp8_mqa_logits": logits, "rocm_fp8_paged_mqa_logits": _paged}
     native = bind_constructor(bridge._indexer, bindings)
     return owner, scorer, bind_constructor(bridge.indexer, {"_indexer": native})
 
