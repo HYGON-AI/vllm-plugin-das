@@ -2165,6 +2165,10 @@ def test_hcu_flash_attention_e5m2_keeps_compute_dtype_queries(
 
 
 def _split_pd_impl(monkeypatch: pytest.MonkeyPatch, flash_attn):
+    # Portable contracts use CPU tensors and must not query a CUDA runtime.
+    monkeypatch.setattr(
+        flash_attn.torch.cuda, "is_current_stream_capturing", lambda: False
+    )
     monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
     monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
@@ -3201,20 +3205,27 @@ def test_build_populates_prefill_can_use_direct_kv(
     assert metadata.prefill_can_use_direct_kv is expected_direct
 
 
+@pytest.mark.parametrize("num_decode_tokens", [0, 2])
+@pytest.mark.parametrize("shared_kv", [False, True])
 def test_split_pd_direct_kv_matches_paged_numerically(
     monkeypatch: pytest.MonkeyPatch,
+    num_decode_tokens: int,
+    shared_kv: bool,
 ) -> None:
-    """Verify mixed-batch _forward_split_pd with direct-KV produces the exact
-    same numerical output as the paged KV cache path."""
+    """Fresh prefills must use producer KV for shared-cache consumers."""
     flash_attn = _load_hcu_flash_attention_module(monkeypatch)
     monkeypatch.setattr(flash_attn, "_PREFILL_DIRECT_KV", True)
     impl = _split_pd_impl(monkeypatch, flash_attn)
     impl.kv_cache_dtype = "auto"
+    impl.kv_sharing_target_layer_name = "producer" if shared_kv else None
     headdim = 16
     nheads_q, nheads_kv, block_size = 4, 2, 4
     impl.scale = headdim ** -0.5
 
+    direct_calls: list[bool] = []
+
     def sdpa_oracle(**kwargs):
+        direct_calls.append(kwargs.get("block_table") is None)
         q = kwargs["q"].float()
         cu_q = kwargs["cu_seqlens_q"]
         scale = kwargs["softmax_scale"]
@@ -3261,42 +3272,61 @@ def test_split_pd_direct_kv_matches_paged_numerically(
     monkeypatch.setattr(flash_attn, "_select_flash_attn_varlen_func", lambda: sdpa_oracle)
 
     torch.manual_seed(42)
-    # 2 decode reqs (q_len=1, kv_len=6 and 5) + 1 fresh prefill req (q_len=5, kv_len=5)
-    kv_cache = torch.randn(16, 2, block_size, nheads_kv, headdim, dtype=torch.float32)
+    # Optional two single-token decodes followed by a fresh five-token prefill.
+    num_tokens = num_decode_tokens + 5
+    num_reqs = num_decode_tokens + 1
+    kv_cache = torch.randn(16, 2, block_size, nheads_kv, headdim)
     k_cache, v_cache = kv_cache.unbind(1)
-    query = torch.randn(7, nheads_q, headdim, dtype=torch.float32)
-    key = torch.randn(7, nheads_kv, headdim, dtype=torch.float32)
-    value = torch.randn(7, nheads_kv, headdim, dtype=torch.float32)
-    cu = torch.tensor([0, 1, 2, 7], dtype=torch.int32)
-    seqused = torch.tensor([6, 5, 5], dtype=torch.int32)
-    table = torch.tensor([[3, 1], [7, 2], [9, 4]], dtype=torch.int32)
-    # Scatter the fresh prefill tokens (indices 2..6) into blocks 9 and 4
-    k_cache[9] = key[2:6]
-    v_cache[9] = value[2:6]
-    k_cache[4, 0] = key[6]
-    v_cache[4, 0] = value[6]
-
-    k_descale = torch.ones((3, nheads_kv), dtype=torch.float32)
-    v_descale = torch.ones((3, nheads_kv), dtype=torch.float32)
-    meta_direct = SimpleNamespace(
-        num_reqs=3, num_actual_tokens=7, num_decode_tokens=2, num_decodes=2,
-        decode_query_len=1, prefill_max_query_len=5, max_query_len=5,
-        max_seq_len=6, sliding_window=None, causal=True,
-        prefill_can_use_direct_kv=True,
+    query = torch.randn(num_tokens, nheads_q, headdim)
+    key = torch.randn(num_tokens, nheads_kv, headdim)
+    value = torch.randn_like(key)
+    cu = torch.tensor(
+        list(range(num_decode_tokens + 1)) + [num_tokens], dtype=torch.int32,
     )
-    meta_paged = SimpleNamespace(**{**meta_direct.__dict__, "prefill_can_use_direct_kv": False})
+    seqused = torch.tensor(
+        ([6, 5] if num_decode_tokens else []) + [5], dtype=torch.int32,
+    )
+    table = torch.tensor(
+        ([[3, 1], [7, 2]] if num_decode_tokens else []) + [[9, 4]],
+        dtype=torch.int32,
+    )
+    # Cache the producer's fresh-prefill tensors, using two physical pages.
+    k_cache[9] = key[num_decode_tokens:num_decode_tokens + 4]
+    v_cache[9] = value[num_decode_tokens:num_decode_tokens + 4]
+    k_cache[4, 0] = key[-1]
+    v_cache[4, 0] = value[-1]
+    if shared_kv:
+        # Consumer inputs are non-None but unrelated to the authoritative cache.
+        key = torch.zeros_like(key)
+        value = torch.full_like(value, 17)
 
+    k_descale = torch.ones((num_reqs, nheads_kv))
+    v_descale = torch.ones_like(k_descale)
+    meta_direct = SimpleNamespace(
+        num_reqs=num_reqs, num_actual_tokens=num_tokens,
+        num_decode_tokens=num_decode_tokens, num_decodes=num_decode_tokens,
+        decode_query_len=1, prefill_max_query_len=5, max_query_len=5,
+        max_seq_len=6 if num_decode_tokens else 5,
+        sliding_window=None, causal=True, prefill_can_use_direct_kv=True,
+    )
+    meta_paged = SimpleNamespace(**{
+        **meta_direct.__dict__, "prefill_can_use_direct_kv": False,
+    })
     out_direct = torch.zeros_like(query)
     out_paged = torch.zeros_like(query)
     impl._forward_split_pd(
         query, k_cache, v_cache, out_direct, meta_direct, cu, seqused, table,
         None, k_descale, v_descale, key=key, value=value,
     )
+    candidate_calls = list(direct_calls)
     impl._forward_split_pd(
         query, k_cache, v_cache, out_paged, meta_paged, cu, seqused, table,
         None, k_descale, v_descale, key=key, value=value,
     )
     torch.testing.assert_close(out_direct, out_paged, atol=1e-5, rtol=1e-5)
+    assert candidate_calls == (
+        ([False] if num_decode_tokens else []) + [not shared_kv]
+    )
 
 
 def test_split_pd_mixed_batch_uses_direct_kv_when_no_prefix_cache(
@@ -3378,13 +3408,16 @@ def test_split_pd_pure_prefill_direct_kv_and_fallback(
 
 @pytest.mark.parametrize("case", [
     "cached", "quantized", "missing_key", "missing_value", "dtype",
-    "capture", "cross_attention",
+    "capture", "cross_attention", "shared_kv",
 ])
 def test_prefill_direct_kv_guard_falls_back_to_paged(monkeypatch, case):
     module = _load_hcu_flash_attention_module(monkeypatch)
     monkeypatch.setattr(module, "_PREFILL_DIRECT_KV", True)
-    monkeypatch.setattr(module.torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
     impl = _split_pd_impl(monkeypatch, module)
+    monkeypatch.setattr(
+        module.torch.cuda, "is_current_stream_capturing",
+        lambda: case == "capture",
+    )
     metadata, query, output, cu, lengths, table, ks, vs = _split_pd_inputs(7, 4)
     metadata.num_reqs = 3
     metadata.prefill_can_use_direct_kv = case != "cached"
@@ -3399,6 +3432,8 @@ def test_prefill_direct_kv_guard_falls_back_to_paged(monkeypatch, case):
         key = key.double()
     elif case == "cross_attention":
         impl.attn_type = module.AttentionType.ENCODER_DECODER
+    elif case == "shared_kv":
+        impl.kv_sharing_target_layer_name = "producer"
     calls = []
     monkeypatch.setattr(module, "_select_flash_attn_varlen_func", lambda: lambda **kw: calls.append(kw))
     impl._forward_split_pd(query, object(), object(), output, metadata, cu,
