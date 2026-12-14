@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in gfx936 text and expert fusions."""
+"""Opt-in gfx936 text, expert and vision fusions."""
 
 from __future__ import annotations
 
@@ -39,9 +39,10 @@ def _install_marlin_bridge(module):
 def _install_model_fusions(module: ModuleType) -> None:
     from .gdn import install as install_gdn
     from .moe.reduction import install as install_moe_reduction
+    from .vision import install as install_vision
     from .model import install
 
-    install(module, (install_gdn, install_moe_reduction))
+    install(module, (install_gdn, install_moe_reduction, install_vision))
 
 
 def _register_callbacks() -> None:

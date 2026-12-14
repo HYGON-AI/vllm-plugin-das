@@ -1,0 +1,142 @@
+{
+  "configs": {
+    "gelu": {
+      "": {
+        "1344": {
+          "fma": false,
+          "rows": 1,
+          "table": true,
+          "warps": 4
+        },
+        "band:12": {
+          "fma": false,
+          "rows": 1,
+          "table": true,
+          "warps": 4
+        },
+        "band:13": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        },
+        "band:14": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        },
+        "band:15": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        },
+        "band:16": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        },
+        "band:17": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        },
+        "band:18": {
+          "fma": false,
+          "rows": 2,
+          "table": true,
+          "warps": 4
+        }
+      }
+    },
+    "norm_add": {
+      "": {
+        "1344": {
+          "fma": true,
+          "moments": true,
+          "rows": 1,
+          "warps": 4
+        },
+        "5184": {
+          "hip_quant": 0,
+          "precise_var": false,
+          "rows": 1
+        },
+        "5376": {
+          "fma": true,
+          "moments": true,
+          "rows": 2,
+          "warps": 2
+        }
+      }
+    },
+    "rope": {
+      "": {
+        "1344": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "2496": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 2
+        },
+        "band:12": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "band:13": {
+          "block": 2048,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 8
+        },
+        "band:14": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "band:15": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "band:16": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "band:17": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        },
+        "band:18": {
+          "block": 1024,
+          "fma": true,
+          "rounded_product": false,
+          "warps": 4
+        }
+      }
+    }
+  },
+  "source_sha256": {
+    "vllm.model_executor.layers.activation": "19741975850777e49e2d6335c688d27abe806a883947bc273912fa363b6edabf",
+    "vllm.model_executor.models.qwen2_5_vl": "2b0f6d3d92a1cef3abdbf3f349b3c7adaa1b18dafd9bd94b700ba8ef72337573",
+    "vllm.model_executor.models.qwen3_5": "3abeac36180df7bd1bd96b1a7c698a8f212d92c063026420cbdd16d1980e90e6",
+    "vllm.model_executor.models.qwen3_vl": "f5f45b9002b4a2cda4e0058da02e271841c6d2e619768d26140d144d85c4ef97",
+    "vllm_hcu.model_executor.layers.quantization.int8_runtime": "81722a6f04bcf69ca7727031a2d3d39f85fc1ff74b9d38f8319cad31a5f4558f"
+  }
+}
