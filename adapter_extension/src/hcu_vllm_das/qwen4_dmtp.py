@@ -322,6 +322,33 @@ def _build_qwen4_dmtp_draft_classes():
             v_cache = v_cache.view(torch.float8_e5m2)
         return k_cache, v_cache
 
+    _RING_BLOCK_SIZE = 256
+
+    class _SelfManagedKVImpl:
+        def __init__(self, fp8_mod, k_cache: torch.Tensor, v_cache: torch.Tensor):
+            self._fp8_mod = fp8_mod
+            self._k_cache = k_cache
+            self._v_cache = v_cache
+
+        def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+            if slot_mapping is None:
+                return
+            self._fp8_mod.store_kv_fp8_e5m2(
+                key, value, self._k_cache, self._v_cache, slot_mapping, kv_layout="NHD"
+            )
+
+    class _SelfManagedAttnStub:
+        def __init__(
+            self,
+            layer_name: str,
+            fp8_mod,
+            k_cache: torch.Tensor,
+            v_cache: torch.Tensor,
+        ):
+            self.layer_name = layer_name
+            self.kv_cache = (k_cache, v_cache)
+            self.impl = _SelfManagedKVImpl(fp8_mod, k_cache, v_cache)
+
     class Qwen4DMTPAttention(nn.Module):
         def __init__(
             self,
@@ -341,6 +368,7 @@ def _build_qwen4_dmtp_draft_classes():
             cache_config: CacheConfig | None,
             quant_config: QuantizationConfig | None,
             q_len: int = 8,
+            max_num_seqs: int = 64,
             prefix: str,
         ) -> None:
             super().__init__()
@@ -423,49 +451,93 @@ def _build_qwen4_dmtp_draft_classes():
                     draft_cache_config.cache_dtype = os.environ.get(
                         "VLLM_HCU_QWEN4_DMTP_KV_DTYPE", "auto"
                     )
-            # When using our custom HIP fp8_e5m2 kernel, window_size=2048 is
-            # enforced directly inside the kernel via self.sliding_window.
-            # On Prefill nodes (VLLM_HCU_DMTP_FULL_ATTN_SPEC=1, default),
-            # registering FullAttentionSpec (per_layer_sliding_window=None)
-            # merges all 5 draft layers into 1 FullAttentionManager group and
-            # preserves fine-grained prefix cache matching (--prefix-match-unit 32
-            # -> 85%+ hit on 60K).
-            # On Decode nodes (VLLM_HCU_DMTP_FULL_ATTN_SPEC=0), keeping
-            # per_layer_sliding_window=2048 avoids allocating full-context KV
-            # blocks for the 5 draft layers, reclaiming ~490K tokens/card of
-            # KV cache capacity for long-context concurrency (250K / 60K).
-            use_full_attn_spec = (
+            full_layer_ring_win = int(
+                os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "2048")
+            )
+            effective_ring_win = (
+                sliding_window
+                if sliding_window is not None
+                else (full_layer_ring_win if full_layer_ring_win > 0 else None)
+            )
+            self._use_self_managed_kv = (
                 self._use_fp8_e5m2_attn
-                and os.environ.get("VLLM_HCU_DMTP_FULL_ATTN_SPEC", "1") != "0"
+                and self._fp8_attn_mod is not None
+                and effective_ring_win is not None
+                and os.environ.get("VLLM_HCU_DMTP_SELF_MANAGED_KV", "1") != "0"
             )
-            attn_kv_sliding_window = (
-                None if use_full_attn_spec else sliding_window
+            if self._use_self_managed_kv and self.sliding_window is None:
+                self.sliding_window = effective_ring_win
+            self._ring_block_size = _RING_BLOCK_SIZE
+            self._ring_blocks_per_req = (
+                ((int(effective_ring_win) + _RING_BLOCK_SIZE - 1) // _RING_BLOCK_SIZE)
+                + 2
+                if effective_ring_win is not None
+                else 10
             )
-            self.attn = Attention(
-                self.num_heads,
-                self.head_dim,
-                self.scaling,
-                num_kv_heads=self.num_kv_heads,
-                cache_config=draft_cache_config,
-                quant_config=quant_config,
-                per_layer_sliding_window=attn_kv_sliding_window,
-                prefix=f"{prefix}.attn",
-            )
-            if self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
-                _fp8_m = self._fp8_attn_mod
-                _hd = self.head_dim
+            self._self_k_cache: torch.Tensor | None = None
+            self._self_v_cache: torch.Tensor | None = None
+            self._bound_ring_bt: torch.Tensor | None = None
+            self._bound_seq_lens: torch.Tensor | None = None
+            self._bound_query_sm: torch.Tensor | None = None
 
-                def _fp8_e5m2_do_kv_cache_update(
-                    layer, key, value, kv_cache, slot_mapping
-                ):
-                    if kv_cache is None or kv_cache.numel() == 0:
-                        return
-                    kc, vc = _unpack_kv_cache_fp8_e5m2(kv_cache, _hd)
-                    _fp8_m.store_kv_fp8_e5m2(
-                        key, value, kc, vc, slot_mapping, kv_layout="NHD"
-                    )
+            if self._use_self_managed_kv:
+                # Keep all 5 DFlash2 sliding-window layers completely outside
+                # vLLM's hybrid KV cache pool! Each request slot gets a tiny
+                # fixed ring of 10 x 256 = 2560 fp8_e5m2 slots (~0.82 GiB total
+                # across all 5 layers for 64 seqs), reclaiming ~4-5 GiB of
+                # shared KV pool for Target + Native MTP AND preserving
+                # fine-grained prefix caching (--prefix-match-unit 32) on P.
+                dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+                num_ring_blocks = 1 + int(max_num_seqs) * self._ring_blocks_per_req
+                self._self_k_cache = torch.zeros(
+                    (num_ring_blocks, self._ring_block_size, self.num_kv_heads, self.head_dim),
+                    dtype=torch.float8_e5m2,
+                    device=dev,
+                )
+                self._self_v_cache = torch.zeros(
+                    (num_ring_blocks, self._ring_block_size, self.num_kv_heads, self.head_dim),
+                    dtype=torch.float8_e5m2,
+                    device=dev,
+                )
+                self.attn = _SelfManagedAttnStub(
+                    f"{prefix}.attn",
+                    self._fp8_attn_mod,
+                    self._self_k_cache,
+                    self._self_v_cache,
+                )
+            else:
+                use_full_attn_spec = (
+                    self._use_fp8_e5m2_attn
+                    and os.environ.get("VLLM_HCU_DMTP_FULL_ATTN_SPEC", "1") != "0"
+                )
+                attn_kv_sliding_window = (
+                    None if use_full_attn_spec else sliding_window
+                )
+                self.attn = Attention(
+                    self.num_heads,
+                    self.head_dim,
+                    self.scaling,
+                    num_kv_heads=self.num_kv_heads,
+                    cache_config=draft_cache_config,
+                    quant_config=quant_config,
+                    per_layer_sliding_window=attn_kv_sliding_window,
+                    prefix=f"{prefix}.attn",
+                )
+                if self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
+                    _fp8_m = self._fp8_attn_mod
+                    _hd = self.head_dim
 
-                self.attn.impl.do_kv_cache_update = _fp8_e5m2_do_kv_cache_update
+                    def _fp8_e5m2_do_kv_cache_update(
+                        layer, key, value, kv_cache, slot_mapping
+                    ):
+                        if kv_cache is None or kv_cache.numel() == 0:
+                            return
+                        kc, vc = _unpack_kv_cache_fp8_e5m2(kv_cache, _hd)
+                        _fp8_m.store_kv_fp8_e5m2(
+                            key, value, kc, vc, slot_mapping, kv_layout="NHD"
+                        )
+
+                    self.attn.impl.do_kv_cache_update = _fp8_e5m2_do_kv_cache_update
             norm_cls = GemmaRMSNorm if zero_centered_qk_norm else RMSNorm
             self.q_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
             self.k_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
@@ -485,7 +557,49 @@ def _build_qwen4_dmtp_draft_classes():
                 k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
             ).view(k_shape)
             q, k = self.rotary_emb(positions, q, k)
-            if self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
+            if self._use_self_managed_kv and self._fp8_attn_mod is not None:
+                if (
+                    self._bound_ring_bt is None
+                    or self._bound_seq_lens is None
+                    or self._bound_query_sm is None
+                    or self._self_k_cache is None
+                    or self._self_v_cache is None
+                ):
+                    attn_output = torch.zeros_like(q)
+                else:
+                    q_3d = q.view(-1, self.num_heads, self.head_dim)
+                    k_3d = k.view(-1, self.num_kv_heads, self.head_dim)
+                    v_3d = v.view(-1, self.num_kv_heads, self.head_dim)
+                    n_tok = q_3d.shape[0]
+                    n_req = n_tok // self._q_len
+                    self._fp8_attn_mod.store_kv_fp8_e5m2(
+                        k_3d,
+                        v_3d,
+                        self._self_k_cache,
+                        self._self_v_cache,
+                        self._bound_query_sm[:n_tok],
+                        kv_layout="NHD",
+                    )
+                    ws = _get_dmtp_fp8_ws(self._fp8_attn_mod, q.device)
+                    win = (
+                        int(self.sliding_window)
+                        if self.sliding_window is not None
+                        else -1
+                    )
+                    attn_out_3d = self._fp8_attn_mod.dmtp_paged_attn_fp8_e5m2(
+                        q_3d,
+                        self._self_k_cache,
+                        self._self_v_cache,
+                        self._bound_ring_bt[:n_req],
+                        self._bound_seq_lens[:n_req],
+                        q_len=self._q_len,
+                        window_size=win,
+                        softmax_scale=self.scaling,
+                        kv_layout="NHD",
+                        workspace=ws,
+                    )
+                    attn_output = attn_out_3d.view(q_shape)
+            elif self._use_fp8_e5m2_attn and self._fp8_attn_mod is not None:
                 fc = get_forward_context()
                 am = fc.attn_metadata
                 if am is None:
@@ -630,6 +744,7 @@ def _build_qwen4_dmtp_draft_classes():
                 cache_config=cache_config,
                 quant_config=quant_config,
                 q_len=1 + speculative_config.num_speculative_tokens,
+                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
                 prefix=maybe_prefix(prefix, "self_attn"),
             )
             self.mlp = Qwen3MLP(
@@ -859,6 +974,20 @@ def _build_qwen4_dmtp_draft_classes():
                 scale=float(dc.get("output_multiplier", 1.0)),
                 soft_cap=softcap if softcap > 0 else None,
             )
+
+        def get_draft_kv_cache_layer_names(self) -> list[str]:
+            return [
+                layer.self_attn.attn.layer_name
+                for layer in self.model.layers
+                if not getattr(layer.self_attn, "_use_self_managed_kv", False)
+            ]
+
+        def get_draft_attn_causal(self) -> list[bool]:
+            return [
+                layer.self_attn.causal
+                for layer in self.model.layers
+                if not getattr(layer.self_attn, "_use_self_managed_kv", False)
+            ]
 
         def compute_candidates(
             self, hidden_states: torch.Tensor
@@ -1101,9 +1230,21 @@ def _patch_dflash2_model_and_speculator() -> None:
                     device=self.device,
                 )
 
-            # 1) Load DFlash2 draft model & record ONLY its 5 attention layers
+            # 1) Load DFlash2 draft model & record ONLY its vLLM-managed attention layers
             super().load_model(target_model)
             dflash_layers = set(self.draft_attn_layer_names)
+            self._self_managed_layers = [
+                layer.self_attn
+                for layer in self.model.model.layers
+                if getattr(layer.self_attn, "_use_self_managed_kv", False)
+            ]
+            self._has_self_managed_kv = len(self._self_managed_layers) > 0
+            self._all_self_managed_kv = (
+                self._has_self_managed_kv
+                and len(self._self_managed_layers) == len(self.model.model.layers)
+            )
+            if self._all_self_managed_kv:
+                dflash_layers = set()
 
             # 2) Load Native MTP 1-layer draft model & record ONLY its 1 QSA layer
             self.mtp_helper.load_model(target_model)
@@ -1113,9 +1254,10 @@ def _patch_dflash2_model_and_speculator() -> None:
             self.draft_attn_layer_names = dflash_layers
             logger.info(
                 "Qwen4 DMTP Stage 1 (Native MTP: %d attn layers) + "
-                "Stage 2 (DFlash2: %d attn layers) loaded.",
+                "Stage 2 (DFlash2: %d vLLM-KV layers, %d self-managed ring KV layers) loaded.",
                 len(self.mtp_helper.draft_attn_layer_names),
                 len(self.draft_attn_layer_names),
+                len(self._self_managed_layers),
             )
 
         def set_attn(
@@ -1126,13 +1268,83 @@ def _patch_dflash2_model_and_speculator() -> None:
             target_input_buffers,
             target_attn_groups,
         ) -> None:
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-            )
+            from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+            if not self._all_self_managed_kv:
+                super().set_attn(
+                    model_state,
+                    kv_cache_config,
+                    block_tables,
+                    target_input_buffers,
+                    target_attn_groups,
+                )
+            else:
+                self.model_state = model_state
+                self.kv_cache_config = kv_cache_config
+                self.block_tables = block_tables
+                self.target_input_buffers = target_input_buffers
+                self.target_attn_groups = target_attn_groups
+                self.attn_groups = [[] for _ in kv_cache_config.kv_cache_groups]
+                self.supports_decode_metadata_update = True
+                self.draft_kv_cache_group_ids = []
+                self.draft_kv_cache_group_id = -1
+                self._layer_group_idx = None
+                self._group_causal = False
+                self._context_slot_mappings = torch.full(
+                    (1, self.max_num_tokens),
+                    PAD_SLOT_ID,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+
+            if self._has_self_managed_kv:
+                first_attn = self._self_managed_layers[0]
+                bs = first_attn._ring_block_size
+                bpr = first_attn._ring_blocks_per_req
+                self._ring_block_size = bs
+                self._ring_blocks_per_req = bpr
+                max_ring_blocks = (self.max_model_len + bs - 1) // bs + 2
+                s_idx = torch.arange(
+                    self.max_num_reqs, dtype=torch.int32, device=self.device
+                ).unsqueeze(1)
+                b_idx = torch.arange(
+                    max_ring_blocks, dtype=torch.int32, device=self.device
+                ).unsqueeze(0)
+                # Block 0 is reserved as null block; state s owns [1 + s*bpr .. s*bpr + bpr].
+                self._ring_bt_by_state = (1 + s_idx * bpr + (b_idx % bpr)).contiguous()
+                self._active_ring_bt = self._ring_bt_by_state.clone()
+                self._ring_context_sm = torch.full(
+                    (self.max_num_tokens,),
+                    PAD_SLOT_ID,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                self._ring_query_sm = torch.full(
+                    (self.max_num_tokens,),
+                    PAD_SLOT_ID,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                for sa in self._self_managed_layers:
+                    sa._bound_ring_bt = self._active_ring_bt
+                    sa._bound_seq_lens = self.input_buffers.seq_lens
+                    sa._bound_query_sm = self._ring_query_sm
+                logger.info(
+                    "Qwen4 DMTP self-managed ring KV bound: %d layers, block_size=%d, "
+                    "blocks/req=%d, max_reqs=%d (total %.2f GiB outside vLLM KV pool).",
+                    len(self._self_managed_layers),
+                    bs,
+                    bpr,
+                    self.max_num_reqs,
+                    len(self._self_managed_layers)
+                    * 2
+                    * (1 + self.max_num_reqs * bpr)
+                    * bs
+                    * first_attn.num_kv_heads
+                    * first_attn.head_dim
+                    / (1024**3),
+                )
+
             self.mtp_helper.set_attn(
                 model_state,
                 kv_cache_config,
@@ -1142,12 +1354,106 @@ def _patch_dflash2_model_and_speculator() -> None:
             )
 
         def init_cudagraph_manager(self, cudagraph_mode) -> None:
-            super().init_cudagraph_manager(cudagraph_mode)
+            if self._all_self_managed_kv:
+                from vllm.config.compilation import CUDAGraphMode
+                from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import (
+                    DFlashCudaGraphManager,
+                )
+
+                cg_mode = (
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+                    else CUDAGraphMode.NONE
+                )
+                self.query_cudagraph_manager = DFlashCudaGraphManager(
+                    self.vllm_config,
+                    self.device,
+                    cg_mode,
+                    decode_query_len=self.num_query_per_req,
+                )
+            else:
+                super().init_cudagraph_manager(cudagraph_mode)
             self.mtp_helper.init_cudagraph_manager(cudagraph_mode)
 
         def capture(self) -> None:
             self.mtp_helper.capture()
+            if self._has_self_managed_kv:
+                from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+                self._ring_context_sm.fill_(PAD_SLOT_ID)
+                self._ring_query_sm.fill_(PAD_SLOT_ID)
+                self._active_ring_bt.copy_(self._ring_bt_by_state)
             super().capture()
+
+        def _precompute_context_kv(
+            self, start: int, end: int, dummy_run: bool = False
+        ) -> None:
+            if not self._has_self_managed_kv:
+                super()._precompute_context_kv(start, end, dummy_run)
+                return
+            if dummy_run:
+                context_slots = None
+            else:
+                context_slots = []
+                vllm_idx = 0
+                for layer in self.model.model.layers:
+                    if getattr(layer.self_attn, "_use_self_managed_kv", False):
+                        context_slots.append(self._ring_context_sm[start:end])
+                    else:
+                        gidx = (
+                            self._layer_group_idx[vllm_idx]
+                            if self._layer_group_idx is not None
+                            else 0
+                        )
+                        context_slots.append(self._context_slot_mappings[gidx][start:end])
+                        vllm_idx += 1
+            self.model.precompute_and_store_context_kv(
+                self.hidden_states[start:end],
+                self.context_positions[start:end],
+                context_slots,
+            )
+
+        def _prepare_graph_replay(
+            self,
+            input_batch,
+            num_graph_reqs: int,
+            last_hidden_states,
+            aux_hidden_states,
+            num_rejected,
+            dummy_run: bool,
+        ) -> None:
+            if self._has_self_managed_kv:
+                from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+                num_reqs = input_batch.num_reqs
+                num_target_tokens = input_batch.num_tokens
+                num_context = self._num_graph_context_tokens(num_graph_reqs)
+                num_query_tokens = num_reqs * self.num_query_per_req
+                num_query_padded = num_graph_reqs * self.num_query_per_req
+                if dummy_run:
+                    self._ring_context_sm[:num_context].fill_(PAD_SLOT_ID)
+                    self._ring_query_sm[:num_query_padded].fill_(PAD_SLOT_ID)
+                else:
+                    if num_target_tokens < num_context:
+                        self._ring_context_sm[num_target_tokens:num_context].fill_(
+                            PAD_SLOT_ID
+                        )
+                    if num_query_tokens < num_query_padded:
+                        self._ring_query_sm[num_query_tokens:num_query_padded].fill_(
+                            PAD_SLOT_ID
+                        )
+                if num_reqs < num_graph_reqs:
+                    self.input_buffers.seq_lens[num_reqs:num_graph_reqs].fill_(
+                        self.num_query_per_req
+                    )
+            super()._prepare_graph_replay(
+                input_batch,
+                num_graph_reqs,
+                last_hidden_states,
+                aux_hidden_states,
+                num_rejected,
+                dummy_run,
+            )
 
         def propose(
             self,
@@ -1204,7 +1510,152 @@ def _patch_dflash2_model_and_speculator() -> None:
             if num_reqs > 0:
                 self._stage1_t1_buf[:num_reqs].copy_(mtp_draft[:num_reqs, 0])
 
+            # Prepare self-managed ring KV slots for the 4 sliding-window layers
+            if self._has_self_managed_kv and not (dummy_run and skip_attn_for_dummy_run):
+                from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+                if num_reqs > 0 and not dummy_run:
+                    safe_idx = input_batch.idx_mapping[:num_reqs].clamp(
+                        0, self.max_num_reqs - 1
+                    )
+                    torch.index_select(
+                        self._ring_bt_by_state,
+                        0,
+                        safe_idx,
+                        out=self._active_ring_bt[:num_reqs],
+                    )
+                dflash_spec.prepare_dflash_inputs(
+                    self.input_buffers,
+                    self._ring_query_sm,
+                    self.context_positions,
+                    self._ring_context_sm,
+                    self.sample_indices,
+                    self.sample_pos,
+                    self.sample_idx_mapping,
+                    self.temperature,
+                    self.seeds,
+                    input_batch,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    temperature,
+                    seeds,
+                    self._active_ring_bt,
+                    self._ring_block_size,
+                    self.block_tables.cp_rank,
+                    self.dcp_size,
+                    self.block_tables.cp_interleave,
+                    self.parallel_drafting_token_id,
+                    self.num_query_per_req,
+                    self.num_speculative_steps,
+                    self.max_num_reqs,
+                    self.max_num_tokens,
+                    self.max_model_len,
+                    self.sample_from_anchor,
+                    num_reqs,
+                )
+                if dummy_run:
+                    self._ring_query_sm[: num_reqs * self.num_query_per_req].fill_(
+                        PAD_SLOT_ID
+                    )
+                    self._ring_context_sm[: input_batch.num_tokens].fill_(PAD_SLOT_ID)
+
             # Stage 2: DFlash2 conditioned on [A, T1 + cond(h_MTP), MASK x 6]
+            if self._all_self_managed_kv:
+                from vllm.config.compilation import CUDAGraphMode
+                from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+
+                num_target_tokens = input_batch.num_tokens
+                num_query_tokens = num_reqs * self.num_query_per_req
+                max_seq_len = (
+                    input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
+                )
+                self.draft_max_seq_len = min(
+                    max_seq_len + self.num_query_per_req, self.max_model_len
+                )
+                if dummy_run and skip_attn_for_dummy_run:
+                    self._store_hidden_states(
+                        num_target_tokens, last_hidden_states, aux_hidden_states
+                    )
+                    self.prepare_context_anchor(
+                        num_reqs, input_batch.query_start_loc, num_rejected
+                    )
+                    self.model.precompute_and_store_context_kv(
+                        self.hidden_states[:num_target_tokens],
+                        self.context_positions[:num_target_tokens],
+                    )
+                    self._prepare_eplb_forward(num_query_tokens)
+                    self._generate_draft(
+                        num_reqs,
+                        num_query_tokens,
+                        attn_metadata=None,
+                        slot_mappings=None,
+                        num_tokens_across_dp=None,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                    )
+                    return self.draft_tokens[:num_reqs]
+
+                if num_speculative_tokens == 0:
+                    self._store_hidden_states(
+                        num_target_tokens, last_hidden_states, aux_hidden_states
+                    )
+                    self._precompute_context_kv(0, num_target_tokens, dummy_run)
+                    return self.draft_tokens[:num_reqs]
+
+                batch_sync, num_batch_tokens = (
+                    self._build_uniform_batch_dp_sync(
+                        dp_sync_state, num_reqs, self.num_query_per_req
+                    )
+                    if dp_sync_state is not None
+                    else (None, num_query_tokens)
+                )
+                batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+                    self.query_cudagraph_manager,
+                    num_reqs,
+                    num_batch_tokens,
+                    uniform_token_count=self.num_query_per_req,
+                    dp_size=self.dp_size,
+                    dp_rank=self.dp_rank,
+                    need_eager=is_profile,
+                    dp_sync_state=batch_sync,
+                )
+                num_tokens_padded = batch_desc.num_tokens
+                num_tokens_across_dp = (
+                    batch_sync.num_tokens_across_dp if batch_sync is not None else None
+                )
+                if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                    assert batch_desc.num_reqs is not None
+                    self._prepare_graph_replay(
+                        input_batch,
+                        batch_desc.num_reqs,
+                        last_hidden_states,
+                        aux_hidden_states,
+                        num_rejected,
+                        dummy_run,
+                    )
+                    self._prepare_eplb_forward(num_query_tokens)
+                    assert self.query_cudagraph_manager is not None
+                    self.query_cudagraph_manager.run_fullgraph(batch_desc)
+                else:
+                    self._store_hidden_states(
+                        num_target_tokens, last_hidden_states, aux_hidden_states
+                    )
+                    self.prepare_context_anchor(
+                        num_reqs, input_batch.query_start_loc, num_rejected
+                    )
+                    self._precompute_context_kv(0, num_target_tokens, dummy_run)
+                    self._prepare_eplb_forward(num_query_tokens)
+                    self._generate_draft(
+                        num_reqs,
+                        num_tokens_padded,
+                        {},
+                        None,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        cudagraph_runtime_mode=batch_desc.cg_mode,
+                    )
+                return self.draft_tokens[:num_reqs]
+
             return super().propose(
                 input_batch,
                 attn_metadata,
