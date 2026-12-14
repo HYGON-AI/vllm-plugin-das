@@ -398,33 +398,59 @@ def test_uncommitted_offer_expiry_is_final(monkeypatch):
     asyncio.run(run())
 
 
-def test_release_only_lost_reply_never_pins_destination_memory(monkeypatch):
+@pytest.mark.parametrize('mixed', [False, True], ids=['release-only', 'mixed'])
+@pytest.mark.parametrize('fault', ['open_send', 'open_reply', 'commit_send', 'commit_reply'])
+def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
     async def run():
         worker = bare_worker()
         pull = m.core.PullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
+        pulls = {'release': pull}
+        if mixed:
+            pulls['data'] = m.core.PullReqMeta('data', 'x', [[2]], 'p', '', pull_tasks_count=1)
         worker._encoder = msgspec.msgpack.Encoder()
-        layouts = []
+        worker._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+        operations, commits, layouts = [], [], []
 
-        def metadata(_, *, include_layout):
+        def metadata(batch, *, include_layout):
             layouts.append(include_layout)
-            return []
+            return {req: meta.transfer_id for req, meta in batch.items()}
 
-        async def send(*args, **kwargs):
-            pass
+        async def send(sock, op, engine, ticket='', data=b''):
+            operations.append(op)
+            if op == 'commit':
+                commits.append(msgspec.msgpack.decode(data))
+            if len(layouts) == 1 and fault == op + '_send':
+                raise zmq.Again()
 
         async def reply(sock, ticket=None):
-            if ticket:
+            if len(layouts) == 1 and fault == operations[-1] + '_reply':
                 raise zmq.Again()
-            return m.fence.Reply('issued', 'ticket')
+            if operations[-1] == 'cancel':
+                return m.fence.Reply('closed', ticket)
+            if ticket is None:
+                return m.fence.Reply('issued', f'ticket-{len(layouts)}')
+            result = m.core.MooncakeXferResponse(m.core.MooncakeXferResponseStatus.FINISH, ok_reqs=['release'])
+            return m.fence.Reply('result', ticket, worker._encoder.encode(result))
 
         worker._build_pull_metadata = metadata
         monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
         monkeypatch.setattr(m.fence, 'send', send)
         monkeypatch.setattr(m.fence, 'reply', reply)
-        await asyncio.wait_for(m.fence.receive(worker, 'addr', {'release': pull}), 1)
-        assert layouts == [False] and pull.pull_tasks_count == 0
-        assert not worker.finished_recving_reqs and worker._failed_recv_reqs.empty()
-        assert not worker._grant_recoveries
+        await asyncio.wait_for(m.fence.receive(worker, 'addr', pulls.copy()), 1)
+        if fault.startswith('open'):
+            assert operations == ['open', 'open', 'commit']
+            assert layouts == [mixed, False] and commits == [{'release': 't'}]
+            assert not pull.failed
+        else:
+            # Once COMMIT starts, even a send error cannot prove non-delivery.
+            assert operations == ['open', 'commit'] + (['cancel'] if mixed else [])
+            assert layouts == [mixed] and len(commits) == 1
+        assert pull.pull_tasks_count == 0
+        if mixed:
+            assert pulls['data'].pull_tasks_count == 0 and pulls['data'].failed
+            assert worker._failed_recv_reqs.get_nowait() == 'data'
+        assert worker.finished_recving_reqs == ({'data'} if mixed else set())
+        assert worker._failed_recv_reqs.empty() and not worker._grant_recoveries
         worker._registration.close()
 
     asyncio.run(run())
@@ -655,6 +681,7 @@ def test_cleanup_offer_cannot_submit_payload(cpu_sender):
     'intent_capacity', 'mixed_intent_capacity', 'unregister_before_offer',
     'unregister_before_commit', 'payload_unregister_before_offer',
     'retry_open_deadline', 'retry_commit_deadline', 'producer_reregisters_before_commit',
+    'lost_first_open', 'lost_first_open_mixed',
 ])
 def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, monkeypatch, scenario):
     async def run():
@@ -687,6 +714,9 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             monkeypatch.setattr(m.fence, 'MAX_GRANTS', 1)
         if retry_deadline:
             monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.25)
+        lost_open = scenario.startswith('lost_first_open')
+        if lost_open:
+            monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 1)
         if full:
             monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
             assert producer._remember_early_release('busy')
@@ -703,6 +733,9 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                 identity, raw = await router.recv_multipart()
                 command = msgspec.msgpack.decode(raw, type=m.fence.Command)
                 commands.append(command)
+                if lost_open and len(commands) == 1:
+                    assert command.operation == 'open'
+                    continue  # Drop the handshake without raising a socket error on D.
                 should_pause = (
                     (command.operation == 'open' and
                      ((full and len(commands) == 3 and scenario != 'retry_commit_deadline')
@@ -727,10 +760,24 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
         pull = m.core.PullReqMeta('release', tid, [], 'p', '', pull_tasks_count=1)
         server = asyncio.create_task(serve())
         pulls = {} if payload_only else {'release': pull}
-        if mixed or payload_only or producer_reregisters:
+        if mixed or payload_only or producer_reregisters or scenario == 'lost_first_open_mixed':
             pulls['data'] = m.core.PullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
         receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls.copy()))
         try:
+            if lost_open:
+                await asyncio.wait_for(receive, 2)
+                assert [cmd.operation for cmd in commands] == ['open', 'open', 'commit']
+                assert producer._xfer_meta_decoder.decode(commands[-1].data).req_blocks == {'release': (tid, [])}
+                if 'data' in pulls:
+                    assert consumer._failed_recv_reqs.get_nowait() == 'data'
+                    assert pulls['data'].pull_tasks_count == 0
+                assert tid in producer._early_seeded_releases
+                assert not pull.failed and pull.pull_tasks_count == 0
+                await record_sender_pages(producer, **{tid: []})
+                await record_sender_pages(producer, **{tid: [[1]]})
+                assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
+                assert tid not in producer.reqs_need_send
+                return
             if producer_reregisters:
                 await blocked.wait()
                 producer._registration.close()

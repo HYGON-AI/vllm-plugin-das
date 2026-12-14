@@ -182,7 +182,11 @@ async def receive(worker, addr, pull_metas):
     registration = getattr(first, 'hcu_registration', worker._registration)
     del first
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+    budget = envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+    deadline = loop.time() + budget
+    # The default socket timeout outlasts the entire cleanup budget. Leave
+    # room for a fresh handshake if the initial OPEN is silently lost.
+    first_open_deadline = deadline - budget / 2
 
     async with asyncio.TaskGroup() as tasks:
         def defer_cleanup(releases):
@@ -192,7 +196,7 @@ async def receive(worker, addr, pull_metas):
             while pulls:
                 if delay:
                     if loop.time() + delay >= deadline:
-                        worker._handle_failed_recv(pulls, list(pulls), 'Mooncake cleanup backpressure timeout')
+                        worker._handle_failed_recv(pulls, list(pulls), 'Mooncake cleanup retry timeout')
                         return
                     try:
                         await asyncio.sleep(delay)
@@ -203,7 +207,8 @@ async def receive(worker, addr, pull_metas):
                     # Retry batches contain only release notifications. Their
                     # socket I/O shares the backoff budget, independent of KV writes.
                     async with asyncio.timeout_at(deadline if delay else None):
-                        pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup)
+                        pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup,
+                                                    open_deadline=None if delay else first_open_deadline)
                 except TimeoutError:
                     # _receive_once already settled the notifications on cancellation.
                     return
@@ -212,7 +217,7 @@ async def receive(worker, addr, pull_metas):
         await attempts(pull_metas)
 
 
-async def _receive_once(worker, addr, engine, registration, remaining, defer_cleanup):
+async def _receive_once(worker, addr, engine, registration, remaining, defer_cleanup, *, open_deadline=None):
     write_ids = {req for req, pull in remaining.items() if pull.local_block_ids}
     remaining_writes = len(write_ids)
 
@@ -245,15 +250,20 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
     has_pages = bool(remaining_writes)
     held = False
     exposed = False
+    awaiting_offer = False
     ticket = None
     try:
         # OPEN sends only a digest. Do not hold a reference during this
         # handshake, or for cleanup-only traffic at any stage.
         raw = worker._encoder.encode(worker._build_pull_metadata(remaining, include_layout=has_pages))
+        awaiting_offer = True
         with dealer(worker, addr) as sock:
-            await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
-                       data=hashlib.sha256(raw).digest())
-            offer = await reply(sock)
+            # Do not shorten the timeout for data-only pulls or for COMMIT.
+            async with asyncio.timeout_at(open_deadline if len(remaining) > remaining_writes else None):
+                await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
+                           data=hashlib.sha256(raw).digest())
+                offer = await reply(sock)
+            awaiting_offer = False
             if offer.state == 'refused':
                 settle_writes('Owner refused Mooncake destination grant')
                 return remaining
@@ -324,6 +334,12 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
                 settle(req, 'Mooncake receive cancelled')
         raise
     except Exception as exc:
+        if awaiting_offer:
+            # P has at most a digest, never the transfer IDs. Only retry
+            # releases. A failed COMMIT send is already ambiguous, even for
+            # cleanup-only grants where no destination pages were exposed.
+            settle_writes(str(exc) or 'Mooncake OPEN failed')
+            return remaining
         exposed = exposed and bool(remaining_writes)
         if exposed:
             core.logger.warning('Holding destination pages while closing Mooncake grant %s: %s', ticket, exc)
