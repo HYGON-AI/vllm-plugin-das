@@ -270,3 +270,7 @@ documentation-only acceptance update.
 For rollback, revert this feature before a fresh process starts, retaining the
 existing prepared provider; no command changes are needed. Never switch a
 loaded layer's physical layout in place. Core and Adapter have no code delta.
+
+### Repeated postprocessing guard
+
+Reject process_weights_after_loading when _slimquant_ready is already true, before clearing readiness or entering either preparation path. A real checkpoint reload retains the existing loader behavior: first local write invalidates ready and clears all shard ledgers; incomplete generations remain rejected. The new CPU control-flow regression executes the production function body with an explicit non-native shuffle fixture and checks unchanged weight identity/content, ready state, shard ledgers and prepared owner after a rejected second call. It is not native shuffle numerical or HCU model qualification. Original 162/164 (028), 159/164 (033 before), 160/164 (033 after) and three output-limit cases remain unchanged; this defensive fix does not explain those score differences. No new eight-card/Graph/model run was performed.

@@ -283,6 +283,11 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer):
         lifecycle.check_health()
+        # Ready weights already use the selected execution layout. A real
+        # checkpoint reload clears ready and its shard ledger in the loader.
+        # Reject before resetting state or shuffling transformed bytes again.
+        if layer._slimquant_ready:
+            raise ValueError("packed SlimQuant generation is already processed; reload checkpoint weights first")
         layer._slimquant_ready = False
         experts, _, _ = layer._slimquant_geometry
         for name, seen in layer._slimquant_loaded.items():
