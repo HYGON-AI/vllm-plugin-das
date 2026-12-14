@@ -52,18 +52,22 @@ class Fp4Query(tuple):
         return None, None, None
 
 
-_ZERO_STARTS_CACHE: dict[torch.device, torch.Tensor] = {}
+_ZERO_STARTS_CACHE: dict[torch.device, list[torch.Tensor]] = {}
 
 
 def _zero_starts(n: int, device: torch.device) -> torch.Tensor:
-    """Return a read-only zero int32 [n] slice without launching FillFunctor<int>."""
-    buf = _ZERO_STARTS_CACHE.get(device)
-    if buf is None or buf.shape[0] < n:
-        if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
-            return torch.zeros((n,), dtype=torch.int32, device=device)
-        cap = max(n, 4096)
-        buf = torch.zeros((cap,), dtype=torch.int32, device=device)
-        _ZERO_STARTS_CACHE[device] = buf
+    """Return a read-only int32 slice with a stable address for Graph replay."""
+    pools = _ZERO_STARTS_CACHE.get(device)
+    if pools and pools[-1].numel() >= n:
+        return pools[-1][:n]
+    if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
+        return torch.zeros((n,), dtype=torch.int32, device=device)
+    # A captured selector keeps only a device address. Retain every earlier
+    # allocation when growing, even after its last Python view disappears.
+    # Doubling bounds total retained storage to less than 2x the largest pool.
+    capacity = max(n, 2 * pools[-1].numel() if pools else 4096)
+    buf = torch.zeros((capacity,), dtype=torch.int32, device=device)
+    _ZERO_STARTS_CACHE.setdefault(device, []).append(buf)
     return buf[:n]
 
 

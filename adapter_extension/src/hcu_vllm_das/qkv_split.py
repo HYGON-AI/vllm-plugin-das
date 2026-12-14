@@ -83,7 +83,7 @@ def supported(q, kv, cache, slots, positions, cos_sin):
             or q.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16
             or cache.dtype != torch.uint8 or cos_sin.dtype != torch.float32
             or slots.dtype != torch.int64 or positions.dtype != torch.int64
-            or not all(t.is_cuda and t.device == q.device for t in tensors)
+            or not all(t.is_cuda and t.device == q.device and not t.is_neg() for t in tensors)
             or not all(t.is_contiguous() for t in (q, kv, slots, positions, cos_sin))):
         return False
     return getattr(torch.cuda.get_device_properties(q.device), 'gcnArchName', '').split(':')[0] == 'gfx938'
@@ -221,6 +221,8 @@ def qualify_qkv_split(device):
                             _declined_devices.add(device)
                             _LOG.warning('HCU Q/KV split preflight differs from the installed fused op')
                             return False
+        except torch.cuda.OutOfMemoryError:
+            raise
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError, TritonError) as error:
             _declined_devices.add(device)
             _LOG.warning('HCU Q/KV split preflight unavailable: %s', error)

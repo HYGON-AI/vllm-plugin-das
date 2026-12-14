@@ -101,3 +101,17 @@ including changed-output replay and eager growth after capture. These checks
 do not measure whole-model memory or TPOT.
 
 Round-four relevant portable checks pass 186 cases without skips. All three gfx938 cases pass, covering cold/hit/growing zero-start capture and replay, the 32768-row profile and native Q/KV byte parity. Mixed-batch release is verified with tensor, view and StorageWeakRef checks; no model-level memory or TPOT measurement is claimed.
+
+## Graph input lifetime and Q/KV preflight
+
+A captured FP4 selector can retain a warm zero-start address after its Python
+view is gone. Eager growth keeps earlier allocations alive and at least doubles
+capacity. In a serial worker their total storage stays below twice the
+largest pool. A cold or growing request during capture still records its own
+zero fill without changing the shared pool. Two warmed graphs with no live
+Python views retain their original storage after another eager growth and
+replay correctly on gfx938.
+
+The Q/KV split declines unresolved negative views before any write. An
+out-of-memory error during qualification propagates to the caller without
+disabling the device. The native Inf-scale and cache-byte checks still pass.

@@ -38,7 +38,10 @@ def test_zero_starts_cpu_cache_miss_hit_and_growth_never_query_cuda(monkeypatch)
         assert tensor.device == device and torch.count_nonzero(tensor) == 0
     assert first.data_ptr() == hit.data_ptr()
     assert grown.data_ptr() == grown_hit.data_ptr() != first.data_ptr()
-    assert fp4_indexer_lightop._ZERO_STARTS_CACHE[device].shape == (4097,)
+    pools = fp4_indexer_lightop._ZERO_STARTS_CACHE[device]
+    assert [buf.numel() for buf in pools] == [4096, 8192]
+    assert pools[0].data_ptr() == first.data_ptr()
+    assert pools[1].data_ptr() == grown.data_ptr()
 
 
 def test_f001_fp4_query_never_caches_stale_bf16_across_piecewise_batches(monkeypatch):

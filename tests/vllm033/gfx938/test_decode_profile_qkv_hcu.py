@@ -34,13 +34,13 @@ def test_zero_starts_cache_preserves_real_capture_allocation_and_replay(monkeypa
     cold_graph, cold, cold_result = capture(2)
     assert cache == {} and cold.shape == (2,)
     warm = fp4_indexer_lightop._zero_starts(2, device)
-    pool = cache[device]
+    pool, = cache[device]
     assert pool.shape == (4096,)
     hit_graph, hit, hit_result = capture(1)
     assert hit.data_ptr() == warm.data_ptr() == pool.data_ptr()
     growth_graph, grown, growth_result = capture(4097)
     assert grown.shape == (4097,) and grown.data_ptr() != pool.data_ptr()
-    assert cache[device] is pool
+    assert len(cache[device]) == 1 and cache[device][0] is pool
     for graph, starts, result in ((cold_graph, cold, cold_result),
                                   (hit_graph, hit, hit_result),
                                   (growth_graph, grown, growth_result)):
@@ -52,8 +52,39 @@ def test_zero_starts_cache_preserves_real_capture_allocation_and_replay(monkeypa
             torch.cuda.synchronize()
             assert result.dtype == torch.int32 and torch.count_nonzero(result) == 0
     eager_growth = fp4_indexer_lightop._zero_starts(4097, device)
-    assert cache[device].shape == (4097,)
+    assert [buf.numel() for buf in cache[device]] == [4096, 8192]
+    assert cache[device][0] is pool
+    assert eager_growth.shape == (4097,)
     assert eager_growth.data_ptr() != pool.data_ptr()
+
+
+@torch.inference_mode()
+def test_zero_starts_graph_input_survives_eager_growth_without_python_views(monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    _require_gfx938()
+    device = torch.device('cuda', torch.cuda.current_device())
+    monkeypatch.setattr(fp4_indexer_lightop, '_ZERO_STARTS_CACHE', {})
+
+    def capture(rows):
+        warm = fp4_indexer_lightop._zero_starts(rows, device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            starts = fp4_indexer_lightop._zero_starts(rows, device)
+            result = starts.clone()
+        assert warm.data_ptr() == starts.data_ptr()
+        # execute() hands a temporary slice to the selector. Do not let the
+        # test itself keep a view or the backing tensor alive after capture.
+        return graph, result, StorageWeakRef(starts.untyped_storage())
+
+    graphs = [capture(4), capture(4097)]
+    fp4_indexer_lightop._zero_starts(8193, device)
+    for graph, result, storage in graphs:
+        assert not storage.expired(), 'Graph input storage expired after eager growth'
+        for _ in range(2):
+            result.fill_(7)
+            graph.replay()
+            assert torch.count_nonzero(result) == 0
 
 
 @torch.inference_mode()
@@ -124,6 +155,13 @@ def test_f003_qkv_split_inf_scale_255_parity_vs_core_on_hcu():
     core_cache = core_backing
     split_cache = split_backing.view(pages, block_size, 584)
 
+    args = [q, kv, split_cache, slots, positions, cos_sin]
+    assert qkv_split.supported(*args)
+    for i, tensor in enumerate(args):
+        negative = args.copy()
+        negative[i] = torch._neg_view(tensor)
+        assert not qkv_split.supported(*negative)
+
     fused = qkv_split._native_op()
     q_core = fused(q, kv, core_cache, slots, positions, cos_sin, 64, 1e-6, block_size, False, False, True, False)
     q_split = qkv_split.split_qkv(q, kv, split_cache, slots, positions, cos_sin)
@@ -138,3 +176,20 @@ def test_f003_qkv_split_inf_scale_255_parity_vs_core_on_hcu():
     # Neighboring finite dims in the Inf group flush cleanly to +-0.0 (inv_scale == 0.0f).
     assert (split_backing[0, 0 * 576 + 11].item() & 0x7F) == 0
     assert (split_backing[0, 1 * 576 + 12].item() & 0x7F) == 0
+
+
+def test_qkv_preflight_propagates_oom_without_declining_device(monkeypatch):
+    _require_gfx938()
+    device = torch.device('cuda', torch.cuda.current_device())
+
+    def out_of_memory():
+        raise torch.cuda.OutOfMemoryError('Q/KV preflight')
+
+    monkeypatch.setattr(qkv_split, '_NATIVE_BUILD_MATCHES', False)
+    monkeypatch.setattr(qkv_split, '_qualified_devices', set())
+    monkeypatch.setattr(qkv_split, '_declined_devices', set())
+    monkeypatch.setattr(qkv_split, '_native_op', out_of_memory)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match='Q/KV preflight'):
+        qkv_split.qualify_qkv_split(device)
+    assert device not in qkv_split._declined_devices
+    assert device not in qkv_split._qualified_devices
