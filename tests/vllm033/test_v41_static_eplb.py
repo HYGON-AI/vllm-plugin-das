@@ -54,6 +54,29 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
     assert not session.prepare(64) and int(counter) == 0
 
 
+def test_markerless_periodic_calibration_skips_marker_broadcast(monkeypatch):
+    import vllm.forward_context
+    from hcu_vllm_das.static_eplb_record import RecordSession
+
+    context = NS(attn_metadata=None)
+    monkeypatch.setattr(vllm.forward_context, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "broadcast",
+                        lambda *a, **kw: pytest.fail("unexpected marker broadcast"))
+    session = RecordSession(model=None, cfg=None, options=NS(record_step_interval=2),
+                            load=None, unpadded=[torch.tensor(0)], num_logical=2,
+                            num_groups=1, model_key="model")
+    writes = []
+    monkeypatch.setattr(session, "flush", lambda: writes.append(session.steps))
+    assert not session.prepare(8)  # Exclude profiling without attention metadata.
+    context.attn_metadata = {}
+    for rows in (0, 3, 1, 0):
+        assert session.prepare(rows)
+        assert session.unpadded[0].item() == rows
+        session.step()
+    assert writes == [1, 2]
+
+
 def _run_terminal_flush_race(rank, directory, marker_created):
     from datetime import timedelta
     from pathlib import Path
@@ -143,10 +166,61 @@ def _check_publication_retry(rank, directory, session, terminal, failure):
     assert session.writes == int(rank == 0)
 
 
+def _check_marker_failure(rank, session, marker, code):
+    from pathlib import Path
+    from unittest.mock import patch
+
+    # Inject at stat() so this also works in root containers.
+    original_stat = Path.stat
+
+    def fail_marker(path, *args, **kwargs):
+        if path in (session.start_file, session.flush_file):
+            assert rank == 0, "only the EP leader may inspect markers"
+        if path == marker:
+            raise OSError(code, "injected marker failure", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    with patch.object(Path, "stat", fail_marker):
+        with pytest.raises(RuntimeError, match="marker read failed on EP rank 0") as error:
+            session.prepare(1)
+    if rank == 0:
+        assert error.value.__cause__.errno == code
+    assert not session._flush_requested and not session._finalized
+
+
+def _check_periodic_marker_retry(rank, directory, session):
+    import errno
+    import torch.distributed as dist
+
+    def sample(rows):
+        assert session.prepare(rows)
+        session.load[0, rank] += session.unpadded[0]
+        session.step()
+
+    sample(1)
+    output = directory / "map.json"
+    previous = output.read_bytes()
+    for code in (errno.EIO, errno.EACCES):
+        _check_marker_failure(rank, session, session.start_file, code)
+        assert session.steps == 1 and session.writes == int(rank == 0)
+        assert session.load.sum().item() == 1
+        assert output.read_bytes() == previous
+    if rank == 0:
+        session.start_file.unlink()
+    dist.barrier()
+    assert not session.prepare(1)
+    assert session.steps == 1
+    if rank == 0:
+        session.start_file.touch()
+    # Rank 0 must join the second publication despite receiving no rows.
+    sample(rank)
+    assert session.steps == 1 + rank
+    assert session.writes == (2 if rank == 0 else 0)
+
+
 def _run_calibration_retry(rank, directory, mode, failure):
     import errno
     from datetime import timedelta
-    from pathlib import Path
     from unittest.mock import patch
 
     import torch.distributed as dist
@@ -176,6 +250,9 @@ def _run_calibration_retry(rank, directory, mode, failure):
         with patch("vllm.distributed.get_ep_group", return_value=group), \
                 patch("vllm.distributed.get_node_count", return_value=1), \
                 patch("vllm.forward_context.get_forward_context", return_value=NS(attn_metadata={})):
+            if not terminal and failure == "marker":
+                _check_periodic_marker_retry(rank, directory, session)
+                return
             if not terminal:
                 _check_publication_retry(rank, directory, session, terminal, failure)
                 return
@@ -197,24 +274,11 @@ def _run_calibration_retry(rank, directory, mode, failure):
                 session.step()
             dist.barrier()
             if failure == "marker":
-                # Inject errors at stat() so this also runs in root containers.
                 # Rank 0 has no local rows but must still decide for both ranks.
-                original_stat = Path.stat
                 for marker, code in ((finish, errno.EACCES), (start, errno.EIO)):
-                    def fail_marker(path, *args, **kwargs):
-                        if path in (start, finish):
-                            assert rank == 0, "only the EP leader may inspect markers"
-                        if path == marker:
-                            raise OSError(code, "injected marker failure", str(path))
-                        return original_stat(path, *args, **kwargs)
-
-                    with patch.object(Path, "stat", fail_marker):
-                        with pytest.raises(RuntimeError, match="marker read failed on EP rank 0") as error:
-                            session.prepare(rank)
+                    _check_marker_failure(rank, session, marker, code)
                     if rank == 0:
-                        assert error.value.__cause__.errno == code
                         assert (directory / "map.json").read_text() == "previous map"
-                    assert not session._flush_requested and not session._finalized
                     assert session.steps == rank and session.writes == 0
                     assert session.load.tolist() == [[0, rank]]
                 # A normal forward after recovery must resume accumulation.
@@ -238,7 +302,7 @@ def _run_calibration_retry(rank, directory, mode, failure):
 @pytest.mark.parametrize("mode,failure", [
     ("terminal", "empty"), ("terminal", "marker"),
     ("terminal", "summary"), ("terminal", "map"),
-    ("periodic", "summary"), ("periodic", "map"),
+    ("periodic", "summary"), ("periodic", "map"), ("periodic", "marker"),
 ])
 def test_calibration_failure_can_retry_on_every_rank(tmp_path, mode, failure):
     import json
@@ -257,7 +321,10 @@ def test_calibration_failure_can_retry_on_every_rank(tmp_path, mode, failure):
         output.write_text("previous map")
     torch.multiprocessing.spawn(_run_calibration_retry, args=(tmp_path, mode, failure), nprocs=2)
     summary = json.loads((tmp_path / "map.json.load.json").read_text())
-    if mode == "periodic":
+    if mode == "periodic" and failure == "marker":
+        assert summary["ep_rank0_steps"] == 1
+        assert summary["logical_expert_load"] == [[1, 2]]
+    elif mode == "periodic":
         assert summary["ep_rank0_steps"] == 2
         assert summary["logical_expert_load"] == [[2, 2]]
     else:

@@ -222,6 +222,8 @@ class RecordSession:
         self.flush_file = Path(record_flush_file) if record_flush_file is not None else None
         self._flush_requested = False
         self._finalized = False
+        self._empty_rank = False
+        self._periodic_steps = 0
         self.steps = 0
         self.writes = 0
         self.last_sha256 = None
@@ -230,15 +232,16 @@ class RecordSession:
     def _read_markers(self, has_attention: bool) -> _MarkerAction:
         if not has_attention:
             return _MarkerAction.SKIP
-        if _marker_present(self.flush_file):
+        if self.flush_file is not None and _marker_present(self.flush_file):
             return _MarkerAction.FLUSH
         if self.start_file is not None and not _marker_present(self.start_file):
             return _MarkerAction.SKIP
         return _MarkerAction.RECORD
 
-    def _terminal_action(self, has_attention: bool) -> _MarkerAction:
+    def _marker_action(self, has_attention: bool) -> _MarkerAction:
         """Share one marker decision with the whole EP group, including empty ranks."""
-        if not torch.distributed.is_initialized():
+        if ((self.start_file is None and self.flush_file is None)
+                or not torch.distributed.is_initialized()):
             return self._read_markers(has_attention)
 
         from vllm.distributed import get_ep_group
@@ -269,7 +272,7 @@ class RecordSession:
         vLLM lifecycle refreshes this from ``EplbState.prepare_forward``, which
         a plugin-owned placement never reaches, so it is filled here instead.
         Padding rows and memory-profile forwards are excluded. Return whether
-        this forward can advance the calibration interval.
+        this rank must call step() after the forward, even with no local rows.
         """
         from vllm.forward_context import get_forward_context
 
@@ -279,22 +282,17 @@ class RecordSession:
             target.zero_()
             return False
         has_attention = context.attn_metadata is not None
-        if self.flush_file is not None:
-            action = self._terminal_action(has_attention)
-            self._flush_requested = action == _MarkerAction.FLUSH
-            if action != _MarkerAction.RECORD:
-                target.zero_()
-                return self._flush_requested
-        # Core profiles MoE with non-padding dummy tokens before KV caches and
-        # attention metadata exist. Those rows must never enter the counters.
-        # Startup can also run dummy forwards with attention metadata. Offline
-        # callers can start recording after the service is ready, before sending
-        # their first request, so every EP rank sees the gate before it forwards.
-        if (not has_attention or num_rows == 0
-                or (self.flush_file is None and self.start_file is not None
-                    and not self.start_file.is_file())):
+        action = self._marker_action(has_attention)
+        self._flush_requested = action == _MarkerAction.FLUSH
+        if action != _MarkerAction.RECORD:
             target.zero_()
-            return False
+            return self._flush_requested
+        # An empty rank contributes no local samples but must reach periodic
+        # reductions on the same forward as peers that received tokens.
+        self._empty_rank = not has_attention or num_rows == 0
+        if self._empty_rank:
+            target.zero_()
+            return self.flush_file is None
         if getattr(context, 'ubatch_slices', None):
             raise ValueError(
                 'static EPLB calibration does not support DBO/ubatching: '
@@ -314,10 +312,14 @@ class RecordSession:
             self.flush(terminal=True)
             self._finalized = True
             return
-        self.steps += 1
-        if self.flush_file is not None or self.steps % self.options.record_step_interval:
+        if not self._empty_rank:
+            self.steps += 1
+        if self.flush_file is not None:
             return
-        self.flush()
+        # ep_rank0_steps reports local sampling, not the group's cadence.
+        self._periodic_steps += 1
+        if self._periodic_steps % self.options.record_step_interval == 0:
+            self.flush()
 
     def flush(self, *, terminal: bool = False) -> str | None:
         """Sum load across EP ranks and rewrite the proposal from rank 0."""

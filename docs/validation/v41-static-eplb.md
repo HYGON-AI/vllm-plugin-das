@@ -104,8 +104,8 @@ for example when recording a single request:
 1. Use a new run directory or remove the old start marker before launching the
    calibration service. The marker must be absent while every rank starts up.
 2. After `/v1/models` reports the model ready, create the marker at the
-   configured path, for example with `touch /shared/run/record.start`. All EP
-   ranks must see that file before you send the first calibration request.
+   configured path, for example with `touch /shared/run/record.start`. EP
+   rank 0 must see that file before you send the first calibration request.
 3. Send the calibration requests and keep the marker in place until the
    service stops. Verify that the proposal was written, then start a fresh
    service with the resulting file as `expert_map_path`. Omit the recording
@@ -115,10 +115,17 @@ For marker-triggered finalization, configure `record_flush_file` in place of
 `record_step_interval`. When reusing a run directory, clear both markers
 before startup. Create the finish marker after the calibration traffic has
 completed so the next forward with attention metadata can publish the map.
-In this mode EP rank 0 checks both markers and broadcasts one decision per
-forward. If a marker check fails, all ranks report the failure before routing
-tokens. Check the original filesystem error on rank 0. If the executor is
-still active, restore access and retry with the accumulated load intact.
+
+In either mode, when a marker is configured, only EP rank 0 checks the
+marker files. It broadcasts one decision per forward over the CPU group.
+A missing start marker pauses recording. A failed check stops the forward
+on all ranks before routing tokens. Check the original filesystem error on
+rank 0. If the executor is still active, restore access and retry with the
+accumulated load intact. Without markers, this broadcast is skipped.
+
+The periodic interval counts recording forwards across the group. Ranks
+with zero local rows participate in the same reductions without advancing
+their local sample counts.
 
 For both periodic and marker-triggered calibration, EP rank 0 broadcasts
 the result of each nonempty publication over the CPU group. If writing the
