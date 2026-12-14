@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Additional identity and descriptor fields for the HCU IPC pair."""
+import glob
+import json
+import os
+import socket
+import struct
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from vllm.config import ModelConfig
+from vllm.config.utils import normalize_value
+from vllm.model_executor.model_loader.weight_cache import protocol as native
+from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+from vllm.model_executor.model_loader.weight_utils import filter_duplicate_safetensors_files
+from vllm.utils.hashing import safe_hash
+
+from .host_weights import HostWeightHandle, get_host_weight_handle
+
+
+# Native 0.33 ignores unknown fields on its release command.
+# A replacement native daemon must reject the command itself, even on the
+# same socket. Keep get_memory native for Core's draft accounting.
+GET_STATE = "hcu_get_state_v2"
+RELEASE = "hcu_release_v1"
+
+
+class UnsupportedWeightCacheModeError(native.UnsupportedQuantForIPCError):
+    """Permanent error. The native loader must never release a shared host table."""
+
+
+def hash_ple_config(model_config: ModelConfig) -> str | None:
+    """Identify the effective Qwen4Exp PLE table and row layout."""
+    text_config = model_config.hf_text_config
+    if not getattr(text_config, "ple_layer_ids", None):
+        return None
+    fields = (
+        "ple_layer_ids",
+        "ple_embed_dim",
+        "ple_embedding_dtype",
+        "ple_conv_kernel_size",
+        "ngram_size",
+        "heads_per_ngram",
+        "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by",
+        "vocab_size",
+        "eos_token_id",
+    )
+    layout = {name: getattr(text_config, name, None) for name in fields}
+    layout["seed"] = getattr(text_config, "seed", 1234)
+    layout["split_ngram_parts"] = getattr(text_config, "split_ngram_parts", 512)
+    payload = json.dumps(normalize_value(layout), sort_keys=True)
+    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
+
+
+def _checkpoint_file_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _safetensors_shard_identity(path: str) -> tuple[tuple[int, ...], bytes]:
+    """Read the identity and header of the same opened checkpoint shard."""
+    with open(path, "rb") as f:
+        identity = _checkpoint_file_identity(os.fstat(f.fileno()))
+        size_bytes = f.read(8)
+        (header_len,) = struct.unpack("<Q", size_bytes)
+        if header_len > identity[2] - len(size_bytes):
+            raise CacheConfigMismatchError(f"Invalid safetensors header in {path}")
+        header = f.read(header_len)
+        if (
+            len(header) != header_len
+            or identity != _checkpoint_file_identity(os.fstat(f.fileno()))
+            or identity != _checkpoint_file_identity(os.stat(path))
+        ):
+            raise CacheConfigMismatchError(f"Checkpoint shard changed: {path}")
+        return identity, size_bytes + header
+
+
+def hash_checkpoint(model: str) -> str | None:
+    """Identify local safetensors shards without reading their weight payloads.
+
+    File identity and change metadata invalidate the key on replacement or
+    modification even when the safetensors headers stay the same. Returns
+    None when local safetensors files cannot be located.
+    """
+    if not os.path.isdir(model):
+        return None
+    files = glob.glob(os.path.join(model, "*.safetensors"))
+    index_path = os.path.join(model, SAFE_WEIGHTS_INDEX_NAME)
+    index_identity = None
+    if os.path.isfile(index_path):
+        index_identity = _checkpoint_file_identity(os.stat(index_path))
+        files = filter_duplicate_safetensors_files(
+            files, model, SAFE_WEIGHTS_INDEX_NAME
+        )
+    if not files:
+        return None
+    hasher = safe_hash(b"checkpoint-file-identity-v1", usedforsecurity=False)
+    for path in sorted(files, key=os.path.basename):
+        identity, header = _safetensors_shard_identity(path)
+        hasher.update(json.dumps((os.path.basename(path), identity)).encode())
+        hasher.update(header)
+    if index_identity is not None:
+        if index_identity != _checkpoint_file_identity(os.stat(index_path)):
+            raise CacheConfigMismatchError(f"Checkpoint index changed: {index_path}")
+        hasher.update(json.dumps(index_identity).encode())
+    return hasher.hexdigest()
+
+
+@dataclass(frozen=True)
+class WeightCacheKey(native.WeightCacheKey):
+    engram_config_hash: str | None = None
+    ple_config_hash: str | None = None
+
+    @classmethod
+    def extend(cls, key, model_config, engram_config):
+        fields = vars(key).copy()
+        fields["checkpoint"] = hash_checkpoint(model_config.model) or model_config.model
+        return cls(
+            **fields,
+            engram_config_hash=engram_config.compute_hash() if engram_config else None,
+            ple_config_hash=hash_ple_config(model_config),
+        )
+
+    @classmethod
+    def from_model_config(cls, model_config, *args, engram_config=None, **kwargs):
+        key = native.WeightCacheKey.from_model_config(model_config, *args, **kwargs)
+        return cls.extend(key, model_config, engram_config)
+
+
+@dataclass
+class TensorEntry(native.TensorEntry):
+    host_weight: HostWeightHandle | None = None
+
+    @classmethod
+    def from_tensor(cls, tensor, kind):
+        if tensor.device.type == "cpu":
+            handle = get_host_weight_handle(tensor)
+            if handle is not None:
+                return cls(kind=kind, host_weight=handle)
+        return super().from_tensor(tensor, kind)
+
+    def rebuild(self, device_index):
+        if self.host_weight is not None:
+            return self.host_weight.rebuild()
+        return super().rebuild(device_index)
+
+
+class WeightCacheState(NamedTuple):
+    """Client-side decode of a daemon's get_state response payload."""
+
+    entries: dict[str, TensorEntry]
+    """Model tensors, exported as CUDA IPC handles or shipped by value."""
+    aliases: dict[str, str]
+    """Duplicate (tied) weight names aliased to their canonical entry."""
+    attrs: dict[str, bool]
+    """Python-side flags set by load_weights, e.g. EAGLE ownership flags."""
+    daemon_generation: str | None = None
+    """Identity binding subsequent control requests to the exporting daemon."""
+    watch_socket: socket.socket | None = None
+    """Local duplicate of the original state connection, never serialized."""

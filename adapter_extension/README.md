@@ -671,6 +671,14 @@ defaults. The legacy format does not infer quantized PLE tables. Verify loader
 numerics, changed-input Graph and model accuracy
 for the selected Core/provider/checkpoint combination before deployment.
 
+## Qwen4Exp sparse attention with FP8 KV
+
+For AMD Qwen4Exp QSA, the HCU provider accepts explicit `fp8_e4m3` on
+gfx938 and `fp8_e5m2` on gfx936. The E4M3 path uses the native vLLM cache
+writer and the installed FlashAttention paged FP8 reader with E4M3
+descaling. The selector and the side caches retain BF16. The E4M3 route
+requires the same vendor sparse reader and selector ABI as the E5M2 route.
+
 ## HCU FlashAttention varlen backend
 
 The supported path is BF16/FP16 dense MHA/GQA with head size 64, 128, 192, or

@@ -1,0 +1,13 @@
+# Qwen3.6-27B-Channel-INT8-w8a8 on nmz20
+
+Accepted on BW1100 gfx938 card 3, HIP ordinal 3, PCI 0000:05:00.0. The mounted checkpoint has 15 shards. Its root config declares compressed-tensors INT8 with static symmetric channel weights and dynamic symmetric token activation. Safetensors headers contain 496 INT8 and 1,184 BF16 target entries, and 8 INT8 and 15 BF16 MTP entries. Core resolved `Qwen3_5ForConditionalGeneration` and `Qwen3_5MTP`.
+
+The TP1 service used HND FLASH_ATTN (LBHNC storage), E4M3 KV, MTP3, 16,384 batched tokens, 64 sequences and the resolved 262,144-token context. Core selected Mamba align and the v0.33 shared-prefix checkpoint option with a 64-token match unit. [Pinned Cookbook](https://github.com/HYGON-AI/inference-cookbook-das/blob/33b85621bbf70854e5d27b6965b3bf648d41f67c/docs/model-deployment/vllm/qwen3.6.md#L728-L748)
+
+- The existing dense `qwen3-channel-int8-ipc` route selected Core's Triton INT8 linear kernel. API PIDs 491325 and 505851 each mapped 1,364 target and 24 draft tensors with `zero_copy` and `fallback=false`. Target and draft daemon PIDs 490424 and 490425 both had start tick 70611922. Their filesystem and listening socket inodes matched across both engine lifecycles.
+- Both engines returned arithmetic and separated reasoning, and both served FULL and PIECEWISE Graph requests. On restart, a real image request identified a red square and a real tool request emitted `get_weather` with Shanghai. The feature probes accepted 208 of 294 proposed MTP tokens. Exact-token owner, junction, sibling and cold-control hits were 0/4672/4672/0 with a 1,600-token physical page.
+- HumanEval/0–15 scored **16/16**, above the **14/16** gate. All 16 original streaming responses finished with `stop` and the isolated canonical control scored 16/16. The evidence retains the request payloads, SSE and individual grades. The extraction audit found no same-line fence that needed rescoring.
+- Both engines exited zero. They emitted nanobind reference-count warnings during shutdown. The owned producer exited 241 on SIGTERM. Card 3 returned to 2 MiB with no KFD PID, and the case socket directory and its companion lock files were removed.
+- Image `sha256:6129f18f77c865a1237ee23cc2ce93b896184a469ce962d9333c52eb0a53a6e0` used Core `48fe50c9abad444a504bd22c8e361cee44e247f8` through the verified Python overlay, editable Adapter `6815fcdc11505675dc94263438df58a2eb07df8c` and editable Plugin `a9c29e00830c7cd8e3559636b44fd922eee03a24`. This run reused the existing serving code.
+
+Raw evidence is under `task_dir/nmz20-vllm033-2gpu/qwen36-27b-channel-int8.J6fZv2`. The adjacent SHA-256 manifest binds the launch, package identities, checkpoint metadata, requests, responses, grades, daemon identities and cleanup.

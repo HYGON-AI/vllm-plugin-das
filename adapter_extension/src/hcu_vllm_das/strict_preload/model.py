@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Model-local storage for strict IPC. No changes to the Core model files."""
+import threading
+
+import torch
+
+from .host_weights import allocate_host_weight, is_exporting_host_weights
+
+
+def _belongs_to(module, name):
+    return any(cls.__name__ == name and cls.__module__.startswith("vllm.")
+               for cls in type(module).__mro__)
+
+
+def private_buffers(module):
+    if _belongs_to(module, "Qwen4ExpQSAAttention"):
+        return ("topk_indices_buffer",)
+    return getattr(module, "_ipc_cache_excluded_buffers", ())
+
+
+def restore_private_state(model, device):
+    for module in model.modules():
+        if _belongs_to(module, "Qwen4ExpModel"):
+            scratch = getattr(module, "_mtp_hidden_buffer", None)
+            if scratch is not None and scratch.is_meta:
+                module._mtp_hidden_buffer = torch.empty_like(scratch, device=device)
+        if _belongs_to(module, "Qwen3VLForConditionalGeneration"):
+            buffers = getattr(module, "deepstack_input_embeds", None)
+            if buffers and any(buf.is_meta for buf in buffers):
+                module.deepstack_input_embeds = [
+                    torch.zeros_like(buf, device=device) if buf.is_meta else buf
+                    for buf in buffers
+                ]
+        if _PLE is not None and isinstance(module, _PLE):
+            module.restore_host_views()
+
+
+_PLE = None
+_lock = threading.RLock()
+
+
+def check_ple_owner():
+    if _PLE is not None:
+        from vllm.models.qwen4_exp.amd import ple_layer
+
+        if ple_layer.Qwen4ExpPLEPinnedHostEmbedding is not _PLE:
+            raise RuntimeError("PLE consumer changed owner")
+
+
+def prepare_ple(config, model_config):
+    """Only load the AMD implementation for a Qwen PLE CPU-offload recipe."""
+    if not (getattr(config.engram_config, "cpu_offload", False)
+            and getattr(model_config.hf_text_config, "ple_layer_ids", None)):
+        return
+    global _PLE
+    from hcu_adapter.infra import registry
+    from vllm.models.qwen4_exp.amd import ple_layer
+    from vllm.models.qwen4_exp.common import ngram_embedding as embedding
+
+    with _lock:
+        if _PLE is not None:
+            check_ple_owner()
+            return
+        original = embedding.Qwen4ExpPLEPinnedHostEmbedding
+        replacement = _pinned_embedding(embedding)
+        # This is the sole consumer constructing the pinned layer. Retain
+        # the original public class so external isinstance checks still work.
+        registry.replace(ple_layer, "Qwen4ExpPLEPinnedHostEmbedding", replacement,
+                         namespace="hcu_preload", expected=original)
+        _PLE = replacement
+
+
+def _pinned_embedding(embedding):
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor as uva
+
+    class PinnedEmbedding(embedding.Qwen4ExpPLEPinnedHostEmbedding):
+        def __init__(self, *args, **kwargs):
+            method = kwargs["embedding_method"]
+            runtime = get_current_vllm_config_or_none()
+            self._host_weight_producer = is_exporting_host_weights()
+            self._host_weight_consumer = (
+                runtime is not None and runtime.load_config.load_format == "ipc_cache"
+                and torch.get_default_device().type == "meta"
+            )
+            if not (self._host_weight_producer or self._host_weight_consumer):
+                super().__init__(*args, **kwargs)
+                return
+            if type(method) is not embedding.Qwen4ExpPLEPerRowEmbeddingMethod:
+                from ..quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
+
+                if type(method) is not Qwen4Bf16PleMethod:
+                    from .protocol import UnsupportedWeightCacheModeError
+
+                    raise UnsupportedWeightCacheModeError("Unsupported IPC PLE storage method")
+            if not embedding.is_uva_available():
+                raise RuntimeError("Engram CPU offload requires UVA support")
+            embedding.Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
+            self.quant_method.supports_pre_processed_weights = True
+            self._uva_weight = None if self._host_weight_consumer else uva(self.weight)
+            self._prefetch_stream = None
+            self._prefetch_buffer = None
+            self._prefetch_alloc_lock = threading.Lock()
+            self._prefetch_rows = kwargs.get("max_total_tokens", 0) * self.etp_data_parallel_size
+            self._num_ngram_heads = kwargs.get("num_ngram_heads", 1)
+            self._output_dim = self._num_ngram_heads * self.embedding_dim
+
+        def allocate_embedding_weight(self, num_embeddings, embedding_dim, dtype):
+            shape = (num_embeddings, embedding_dim)
+            if self._host_weight_consumer:
+                return torch.empty(shape, dtype=dtype, device="meta")
+            if self._host_weight_producer:
+                return allocate_host_weight(shape, dtype)
+            return super().allocate_embedding_weight(num_embeddings, embedding_dim, dtype)
+
+        def restore_host_views(self):
+            if not self._host_weight_consumer:
+                return
+            if not self.weight.is_pinned():
+                raise RuntimeError("IPC PLE requires pinned host storage")
+            if type(self.quant_method) is embedding.Qwen4ExpPLEPerRowEmbeddingMethod:
+                if not self.weight_scale.is_pinned():
+                    raise RuntimeError("IPC PLE requires a pinned scale")
+                self._uva_weight = uva(self.weight)
+                self.quant_method._uva_weight_scale = uva(self.weight_scale)
+
+    return PinnedEmbedding

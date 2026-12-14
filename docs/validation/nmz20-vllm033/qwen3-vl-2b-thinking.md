@@ -1,0 +1,13 @@
+# Qwen3-VL-2B-Thinking BW1100 TP1, vLLM 0.33
+
+On nmz30 physical GPU 5 (gfx938, PCI 0000:bf:00.0), Qwen/Qwen3-VL-2B-Thinking BF16 passed the serial HumanEval/0–15 gate with 13/16, above 6/16; the isolated canonical control passed 16/16. This bounded sample does not establish general accuracy. Both raw and generic extraction scoring were 13/16: /1 and /10 exhausted the output cap and failed assertions; /2 failed with NameError.
+
+- Cookbook revision `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen3-vl-2b-thinking-ifb-bw1100-1x-vllm-0281`: TP1, BF16, explicit producer safetensors prefetch, HND requested, FLASH_ATTN, prefix caching, Qwen3 reasoning parser, max batched tokens 16384 and 64 sequences. Runtime selected LBHNC. FULL and PIECEWISE Graph captured and ran.
+- Container-readable `/public/opendas/DL_DATA/llm-models/qwen3/Qwen3-VL-2B-Thinking`: one 4,255,140,312-byte safetensors file, 625 BF16 tensors, no index; weight SHA-256 `d889ae8b5bffcfce115bc64e47601b1e90ce44b1d9f40ed78e620fd22417d888`. Original template, metadata, diff and recipe are retained. A run-local template closes an empty thinking block only for `enable_thinking=false`; both rendered modes were checked.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `5c82d5445421b6211c0175af24eeb15d654f4b16`, plus four unrelated pre-existing Skill edits. Runtime package, Core overlay, profile and actual process paths were recorded and verified.
+- Strict `ipc_cache`, `mode=zero_copy`, `fallback=false`: the producer sent 657 tensors plus 28 aliases; both consumers mapped 657 and served real requests. Producer PID, start identity and socket snapshots matched across engine-only restart. Both answered `42` with `stop`.
+- Prefix owner/repeat/sibling/cold API cached tokens were 0/1280/1280/0, matching Prometheus deltas. Red and blue images and videos returned their correct colors. A separate default-thinking probe produced 769 reasoning characters, final `42`, and `stop`.
+- HumanEval used frozen greedy requests, eight workers, real SSE, 16384 output tokens and `enable_thinking=false`; all outputs had no generated reasoning, 14 stopped and two reached the limit. Scoring was isolated with network disabled. Requests, text, finish reasons and per-task outcomes are retained.
+- At 2026-12-08 23:50:55 +0800, physical 4 and 5 were both 4 MiB and had no associated KFD PID. The owned daemon and engines exited and sockets were removed. Existing zlib unbundle and HIP discovery warnings remain in logs.
+
+Evidence and exact commands are under `task_dir/nmz30-vllm033-2gpu/qwen3-vl-2b-thinking.UHM1oV4a`. The adjacent SHA-256 manifest binds retained files. Fresh device and ownership checks are required for any new run.

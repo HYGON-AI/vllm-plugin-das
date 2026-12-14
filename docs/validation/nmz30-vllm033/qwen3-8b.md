@@ -1,0 +1,12 @@
+# Qwen3-8B vLLM 0.33 on BW1100
+
+Accepted on nmz30 GPU 3, BW1100 gfx938 (PCI `0000:86:00.0`). The [pinned vLLM 0.28.1 recipe](https://github.com/HYGON-AI/inference-cookbook-das/blob/33b85621bbf70854e5d27b6965b3bf648d41f67c/docs/model-deployment/vllm/qwen3.md#L1025) ran at TP1 with HND, FLASH_ATTN, E4M3 KV, prefix caching, Hermes tools, and Qwen3 reasoning. The v0.33 service resolved model length 40960 and kept 16384 batched tokens and 64 sequences.
+
+- Core `48fe50c9abad444a504bd22c8e361cee44e247f8` over the `6d95a597b81ebbdb8e5ac4eb561f7b9baf09ff51` wheel and native libraries. Adapter `6815fcdc11505675dc94263438df58a2eb07df8c` and Plugin `5157a97471c102d3d82a2450981e3de52ab7c635` were editable imports. Image `sha256:6129f18f77c865a1237ee23cc2ce93b896184a469ce962d9333c52eb0a53a6e0`.
+- Producer loaded `/public/opendas/DL_DATA/llm-models/qwen3/Qwen3-8B` once. Two engine PIDs each mapped 436 tensors in zero-copy mode with disk fallback disabled, served real requests, and exited zero. Producer birth times and its listening socket were identical before and after each engine exit.
+- FULL and PIECEWISE Graph both captured and appeared in real request runtime metrics. Prefix owner/repeat/sibling requests reported 0/1280/1280 cached tokens. Hermes returned `get_weather` with `city=Shanghai`.
+- The original 512-token thinking request returned the expected `length` finish reason. A supplemental request at a 4096-token limit in the same configuration returned `stop`, separate reasoning and final content, and an answer of 42. Requests reaching their output cap are preserved in the raw evidence and scored according to the dataset protocol.
+- GSM8K achieved **97/100** using the ordered 100-sample EvalScope protocol, above the 95% gate. The run used EvalScope 1.15.1, batch size 8, temperature 0, top_p 0.95 and max_tokens 4096. All 100 predictions and reviews are retained, including the three that reached the output cap.
+- The original API and engine processes exited with code 0 and the selected GPU returned to 4 MiB. The daemon stopped on operator SIGTERM (reported status 241). This serving profile has no MTP or separate draft.
+
+Raw artifacts are under `task_dir/nmz30-vllm033-2gpu/qwen3-8b` and the supplemental run identified by `qwen3-8b-feature-retest-path.txt`. The adjacent digest manifest ties the run configuration, IPC records, raw requests and evaluation output to this acceptance record.

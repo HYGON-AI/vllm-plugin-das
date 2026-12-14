@@ -1,0 +1,13 @@
+# Qwen3-14B BW1100 TP1, vLLM 0.33
+
+On nmz30 physical GPU 5 (gfx938, PCI 0000:bf:00.0), Qwen/Qwen3-14B passed the serial research gate: HumanEval/0–15 15/16 against the 14/16 gate, with isolated canonical 16/16. HumanEval/10 failed an assertion in both raw and normalized scoring. This limited sample does not establish general model accuracy.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen3-14b-ifb-bw1100-1x-vllm-0281`: BF16 TP1, HND, FLASH_ATTN, E4M3 KV, prefix caching, Hermes auto-tool choice, 16384 batched tokens and 64 sequences. The v0.33 Flash path resolved LBHNC. FULL and PIECEWISE Graph were captured and exercised. The Qwen3 reasoning parser separated the default-thinking probe from no-thinking quality.
+- Checkpoint `/public4/opendas/DL_DATA/llm-models/Qwen/Qwen3-14B`: eight BF16 safetensors shards, 29,536,665,640 bytes total; all 443 indexed tensor names match shard headers. No quantization or compression configuration was declared. Original template, tokenizer, index, configuration, recipe and weights were frozen; postflight hashes matched.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `786b48fd2ea13c95106d40825da644c42557aa42`, with four pre-existing uncommitted Skill edits preserved. Actual imports, runtime mappings, overlay and package hashes are in the evidence.
+- Strict `ipc_cache`, zero-copy, fallback disabled: producer sent 484 tensors and 39 aliases; both engine instances mapped 484 tensors and answered real requests. Producer PID, start time and socket snapshots matched across engine-only restart. The first and restarted identical arithmetic request answered 42; the changed request answered 4.
+- Prefix owner/repeat/sibling/cold cached tokens were 0/1280/1280/0, with identical Prometheus counter deltas. Hermes produced a `get_weather` tool call; a separate default-thinking request returned reasoning and final answer 42 with `stop`.
+- Frozen no-thinking HumanEval requests used greedy generation, eight workers, 16384 maximum output tokens and real SSE. All 16 responses ended `stop` and contained no generated reasoning or thinking tags. Both raw and generic normalized scoring were 15/16; retain the individual failure, requests and responses.
+- At 2026-12-09 06:49:13 +08, both physical cards 4 and 5 had 2 MiB used and no KFD PIDs. Owned processes and socket were cleaned up. Existing zlib unbundle, HIP discovery and nanobind warnings remain in logs and are not resolved by this result.
+
+Evidence and exact launch commands: `task_dir/nmz30-vllm033-2gpu/qwen3-14b.botVGq6V` under `/public/home/xiesl/inference/vllm_033_updater`. The adjacent SHA-256 manifest binds the retained scripts, inputs and outputs. No disk control was performed.

@@ -1,0 +1,13 @@
+# Gemma-4-31B-it BF16 BW1100 TP2, vLLM 0.33
+
+On nmz30 physical GPUs 4 and 5 (gfx938, PCI b8:00.0 and bf:00.0), hygon/gemma-4-31B-it passed the HumanEval/0–15 research gate of 14/16 with 16/16 raw and normalized; the isolated canonical control passed 16/16. This bounded sample does not establish general accuracy.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `gemma-4-31b-it-ifb-bw1100-2x-vllm-0281`: TP2 BF16, TRITON_ATTN, prefix, Gemma4 tool and reasoning parsers, 16384 batched tokens, 64 sequences and image limit 1, video limit 0. Default model length resolved to 262144; runtime used LBNHC and FULL/PIECEWISE Graph captured and executed.
+- Container checkpoint `/public/opendas/DL_DATA/llm-models/google/gemma-4-31B-it`: two shards, 62,546,338,248 bytes and 1,188 indexed tensors verified against shard headers. Architecture `Gemma4ForConditionalGeneration`; template, index, configuration, recipe and weight hashes retained.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `2c49db0c7cc1718e74ae94957e0625e10b62da30`. Core overlay and runtime package manifests checked before and after; actual import paths and process mappings retained. Four unrelated Plugin Skill edits remained untouched.
+- Strict IPC with disk fallback disabled: each producer rank sent 1,263 tensors plus 1,021 aliases; each consumer rank mapped 1,263 tensors in both engines. Producer PID, start times and socket snapshots matched across restart. Both engines answered 2+2 with 4 and finish reason `stop`.
+- Prefix owner/repeat/salted-cold API hits 0/3296/0 matched Prometheus counter deltas. Tool call supplied Shanghai, red and blue image requests passed; video was excluded by the recipe. Default template disabled thinking; an explicit thinking request returned separate reasoning and final 42.
+- Frozen HumanEval greedy requests used eight workers, real SSE, 16,384 output tokens and `enable_thinking=false`; all 16 had final content, no reasoning or thinking markers and finished `stop`. Raw requests, SSE and per-task isolated scores retained.
+- Both engines and supervisor exited 0; intentionally stopped producer exited 241. Owned sockets removed. At 2026-12-09 04:03:37 +08 physical 4 and 5 each used 2 MiB and had no associated KFD PID. Other KFD PIDs without reported device association were left untouched. Logs retain zlib unbundle and HIP discovery warnings.
+
+Evidence and commands: `task_dir/nmz30-vllm033-2gpu/gemma4-31b.9TXtshgY`. The adjacent SHA-256 manifest binds retained evidence. Fresh device and ownership checks are required for any new run.

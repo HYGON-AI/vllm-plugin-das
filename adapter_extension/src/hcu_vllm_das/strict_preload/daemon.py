@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HCU weight producer. Core retains placement, startup, locking and teardown."""
+import itertools
+import socket
+from collections.abc import Iterator
+from uuid import uuid4
+
+import torch
+from vllm.logger import init_logger
+from vllm.model_executor.model_loader.weight_cache import daemon as native
+from vllm.model_executor.model_loader.weight_cache.protocol import (
+    get_current_device_uuid, recv_msg, send_msg,
+)
+from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
+
+from .host_weights import export_host_weights, get_host_weight_handle
+from .model import prepare_ple, private_buffers
+from .protocol import GET_STATE, RELEASE, TensorEntry, WeightCacheKey, hash_checkpoint
+
+logger = init_logger(__name__)
+
+
+def _cacheable_buffers(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield buffers that are safe to share across engine processes."""
+    private = {
+        f"{prefix}.{name}" if prefix else name
+        for prefix, module in model.named_modules(remove_duplicate=False)
+        for name in private_buffers(module)
+    }
+    for name, buffer in model.named_buffers(remove_duplicate=False):
+        if name not in private:
+            yield name, buffer
+
+
+def export_entries(
+    model: torch.nn.Module,
+) -> tuple[dict[str, TensorEntry], dict[str, str]]:
+    """Export a model's tensors, preserving tied-parameter aliases.
+
+    ``named_parameters``/``named_buffers`` are iterated with
+    ``remove_duplicate=False`` so tied weights (e.g. ``lm_head.weight`` sharing
+    storage with ``embed_tokens.weight``) are not silently dropped. Each unique
+    tensor is exported once per call; every additional name that refers to the same
+    tensor object is recorded in the returned alias map so the client can
+    re-establish the shared identity instead of allocating uninitialized
+    memory for it.
+
+    CUDA reduction arguments must be exported separately for each consumer so
+    that PyTorch registers a reference for each IPC mapping's lifetime.
+
+    Returns:
+        A ``(entries, aliases)`` pair where ``entries`` maps a canonical name to
+        its ``TensorEntry`` and ``aliases`` maps each duplicate name to its
+        canonical name.
+
+    """
+    entries: dict[str, TensorEntry] = {}
+    aliases: dict[str, str] = {}
+    canonical_by_id: dict[int, str] = {}
+
+    def _add(name: str, tensor: torch.Tensor, kind: str) -> None:
+        canonical = canonical_by_id.get(id(tensor))
+        if canonical is not None:
+            aliases[name] = canonical
+            return
+        canonical_by_id[id(tensor)] = name
+        entries[name] = TensorEntry.from_tensor(tensor, kind)
+
+    for name, param in model.named_parameters(remove_duplicate=False):
+        _add(name, param, "param")
+    # named_buffers includes non-persistent buffers (e.g. rotary embedding
+    # caches) that state_dict would miss.
+    for name, buffer in _cacheable_buffers(model):
+        if name in entries or name in aliases:
+            continue
+        _add(name, buffer, "buffer")
+    return entries, aliases
+
+
+def exported_weight_bytes(model: torch.nn.Module | None) -> int:
+    """Bytes of the distinct CUDA storages an engine maps from this model.
+
+    This is the memory the engine would otherwise allocate for the weights
+    itself. ``memory_allocated()`` also counts daemon-only state the engine
+    never maps (communication buffers, warmup workspaces, tensors outside
+    parameters/buffers that the engine rebuilds itself), so reporting it
+    would shrink the engine's KV cache below that of a disk load.
+    """
+    if model is None:
+        return 0
+    storages: dict[int, int] = {}
+    for tensor in itertools.chain(
+        model.parameters(), (buffer for _, buffer in _cacheable_buffers(model))
+    ):
+        if tensor.is_cuda:
+            storage = tensor.untyped_storage()
+            storages[storage.data_ptr()] = storage.nbytes()
+    return sum(storages.values())
+
+
+class WeightCacheDaemon(native.WeightCacheDaemon):
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
+        self.generation = uuid4().hex
+        self._checkpoint_model = self.model_config.model
+        self.cache_key = WeightCacheKey.extend(
+            self.cache_key, self.model_config, vllm_config.engram_config
+        )
+
+    def get_model(self):
+        prepare_ple(self.vllm_config, self.model_config)
+        with export_host_weights():
+            model = super().get_model()
+        checkpoint = hash_checkpoint(self._checkpoint_model) or self._checkpoint_model
+        if checkpoint != self.cache_key.checkpoint:
+            raise RuntimeError("Checkpoint changed during preload; restart the daemon")
+        return model
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        request = recv_msg(conn)
+        cmd = request.get("cmd")
+        generation = request.get("daemon_generation")
+        if cmd == RELEASE and generation != self.generation:
+            send_msg(conn, {"status": "wrong_generation"})
+            return
+        if cmd == GET_STATE:
+            if generation is not None and generation != self.generation:
+                send_msg(conn, {"status": "wrong_generation"})
+                return
+            self._handle_get_state(conn, request)
+        elif cmd == "get_memory":
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "memory_bytes": exported_weight_bytes(self.model),
+                },
+            )
+        elif cmd == RELEASE:
+            self._prune_watchers()
+            if self._watchers:
+                send_msg(conn, {"status": "in_use"})
+                return
+            self._handle_release(conn)
+        else:
+            send_msg(conn, {"status": "error", "message": f"Unknown command {cmd!r}"})
+
+    def _handle_get_state(self, conn: socket.socket, request: dict) -> None:
+        client_key = request.get("cache_key")
+        if not isinstance(client_key, WeightCacheKey):
+            send_msg(conn, {"status": "error", "message": "Missing cache_key"})
+            return
+        mismatched = self.cache_key.mismatched_fields(client_key)
+        if (
+            request.get("is_reload", False)
+            and "rope_parameters_hash" in mismatched
+            and client_key.rope_parameters_hash == self.loaded_rope_parameters_hash
+        ):
+            mismatched.remove("rope_parameters_hash")
+        if mismatched:
+            logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
+            send_msg(conn, {"status": "mismatch", "fields": mismatched})
+            return
+        if self.model is None:
+            send_msg(conn, {"status": "error", "message": "Weights were released"})
+            return
+        mode = request.get("mode")
+        if mode not in ("copy", "zero_copy"):
+            send_msg(conn, {"status": "unsupported_mode", "message": "Invalid IPC mode"})
+            return
+        if mode == "copy" and any(
+            get_host_weight_handle(tensor) is not None
+            for tensor in itertools.chain(
+                self.model.parameters(),
+                (tensor for _, tensor in _cacheable_buffers(self.model)),
+            )
+        ):
+            send_msg(
+                conn,
+                {
+                    "status": "unsupported_mode",
+                    "message": "Pinned host weights require zero_copy IPC mode",
+                },
+            )
+            return
+        gpu_uuid = get_current_device_uuid()
+        entries, aliases = export_entries(self.model)
+        send_msg(
+            conn,
+            {
+                "status": "ok",
+                "entries": entries,
+                "aliases": aliases,
+                "attrs": export_model_attrs(self.model),
+                "gpu_uuid": gpu_uuid,
+                "daemon_generation": self.generation,
+            },
+        )
+        for tensor in entries.values():
+            if tensor.host_weight is not None:
+                tensor.host_weight.send(conn)
+        if mode == "zero_copy" and not request.get("is_reload"):
+            # serve_forever handles requests serially. Retain the original
+            # connection before accepting any release, including while the
+            # reader is still building. Failed sends never leave a watcher.
+            self._prune_watchers()
+            self._watchers.append(conn.dup())
+        logger.info_once(
+            "Weight cache %s daemon rank %d sent %d tensors (+%d aliases) to engine",
+            self.role,
+            self.global_rank,
+            len(entries),
+            len(aliases),
+        )

@@ -1,0 +1,13 @@
+# Qwen3.5-27B BF16 BW1100 TP1, vLLM 0.33
+
+On nmz30 physical GPU 5 (gfx938, PCI 0000:bf:00.0), Qwen/Qwen3.5-27B passed the serial no-thinking HumanEval/0–15 research gate 16/16 (threshold 14), with isolated canonical control 16/16. This bounded sample does not establish general accuracy.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen35-27b-ifb-bw1100-1x-vllm-0281`: TP1 BF16, E4M3 KV in producer and consumers, HND requested, FLASH_ATTN, MTP3, prefix match unit 64, Mamba align and shared prefix checkpoint, Qwen3 coder tool parser, Qwen3 reasoning parser, 16384 batched tokens and 64 sequences. Runtime chose LBHNC. FULL and PIECEWISE graphs captured and executed.
+- Container checkpoint `/public/opendas/DL_DATA/llm-models/qwen3.5/Qwen3.5-27B`: 11 shards, 55,563,022,432 bytes, 1,199 indexed tensors checked against every shard header. Recipe, template, index, metadata and weight SHA-256 are retained.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `a923c54d72ac939cedfeb5fad4481d18874e73b6`. Core overlay and runtime package checks passed before and after; actual module paths and native mappings were recorded. The actual site-packages `_C` libraries matched the overlay hashes. Four unrelated Plugin Skill edits were preserved.
+- Strict IPC zero-copy with disk fallback disabled: target daemon sent 1,060 tensors plus 15 aliases, draft sent 19 plus zero; each consumer mapped both sets and served requests. Producer process identity and socket snapshots matched through engine-only restart. MTP metrics recorded 168 draft and 134 accepted tokens.
+- Physical cache page 1,600 tokens: branch owner/junction/sibling/cold API hits 0/4,672/4,672/0, matching Prometheus deltas. Tool call, red/blue image and red/blue video passed. A separate default-thinking request returned reasoning and final 42.
+- HumanEval used frozen greedy requests, eight workers, real SSE, 16,384 output tokens, stock template with `enable_thinking=false`. All 16 finished `stop` without reasoning. Original and normalized extraction each scored 16/16 in isolated scoring. Raw requests, SSE, finish reasons and scores are retained.
+- After cleanup, physical 4 and 5 each used 3 MiB and had no associated KFD PID; owned engines, producer and sockets were released. Logs retain zlib unbundle, HIP discovery, and FP32-to-BF16 weight conversion warnings.
+
+Evidence and exact commands: `task_dir/nmz30-vllm033-2gpu/qwen35-27b.s62hiypm`. The adjacent SHA-256 manifest binds the retained evidence. Fresh device and ownership checks are required for any new run.

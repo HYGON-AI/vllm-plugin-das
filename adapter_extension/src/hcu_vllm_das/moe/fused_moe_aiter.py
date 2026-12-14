@@ -258,6 +258,7 @@ def apply_aiter_int8_moe(
     expert_map: object,
     output_dtype: object,
     asm_only: bool = False,
+    required_vendor_solution: str | None = None,
     allow_ep_global_profile: bool = False,
     output: object | None = None,
 ) -> object:
@@ -282,6 +283,9 @@ def apply_aiter_int8_moe(
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
     problem = (m, e, n1, n2, k, top_k)
+    if asm_only and required_vendor_solution is not None:
+        raise ValueError("AITER ASM and an explicit vendor solution are mutually exclusive")
+    solution_request = "asm" if asm_only else required_vendor_solution
     api = _load_aiter_api()
     found, selected = api.get_config(
         m,
@@ -295,7 +299,7 @@ def apply_aiter_int8_moe(
         api.quant_type_w8a8,
         activation=activation_name,
         use_shuffle=0,
-        **({"spec_sol_type": "asm"} if asm_only else {}),
+        **({"spec_sol_type": solution_request} if solution_request else {}),
     )
     # Actual local lookup remains authoritative. Reuse a global routing
     # profile only for the exact installed-stage qualification, never label it
@@ -397,6 +401,17 @@ def apply_aiter_int8_moe(
                and global_num_experts == 192
                and problem[1:] == (24, 3072, 4096, 4096, 8))
     unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
+    if required_vendor_solution is not None and (
+        not found or unsupported_layout or unsupported_expert_map
+        or unsupported_provider or solution != required_vendor_solution
+        or not isinstance(getattr(selected, "config", None), dict)
+        or not selected.config
+        or getattr(selected, "quant_type", None) != api.quant_type_w8a8
+        or getattr(selected, "dtype", None) not in (None, hidden_states.dtype)
+    ):
+        raise RuntimeError(
+            f"AITER {required_vendor_solution} has no compatible raw W8A8 config for {problem}"
+        )
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
         reason = (
             "config-miss"
@@ -420,7 +435,8 @@ def apply_aiter_int8_moe(
             quant_config=quant_config,
         )
 
-    _record_once(logging.INFO, "selected", problem, solution, selected)
+    event = "selected-vendor-required" if required_vendor_solution else "selected"
+    _record_once(logging.INFO, event, problem, solution, selected)
     return api.aiter_moe(
         hidden_states=hidden_states,
         w1=w1,

@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Keep the native role, fallback, metadata and loading rules for ipc_cache."""
+import socket
+import threading
+
+import torch
+from vllm.config import CacheConfig, KernelConfig, ModelConfig, ParallelConfig
+from vllm.config import get_current_vllm_config
+from vllm.distributed import (
+    get_dp_group, get_pp_group, get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.logger import init_logger
+from vllm.model_executor.model_loader.weight_cache import ipc_loader as native
+from vllm.model_executor.model_loader.weight_cache.protocol import (
+    CacheConfigMismatchError, WeightCacheUnavailableError, recv_msg, send_msg,
+)
+
+from .model import prepare_ple, restore_private_state
+from .protocol import (
+    GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
+    WeightCacheKey, WeightCacheState, hash_checkpoint,
+)
+
+logger = init_logger(__name__)
+
+
+class IpcModelLoader(native.IpcModelLoader):
+    _generation = None
+    _config = None
+    _watch_socket = None
+    _reload_entries = None
+
+    def load_model(self, vllm_config, model_config, prefix=""):
+        self._config = vllm_config
+        self._generation = None
+        try:
+            return super().load_model(vllm_config, model_config, prefix)
+        finally:
+            self._config = None
+            self._generation = None
+
+    def _build_model(self, vllm_config, model_config, prefix, state):
+        self._generation = state.daemon_generation
+        self._watch_socket = state.watch_socket
+        try:
+            prepare_ple(vllm_config, model_config)
+            model = super()._build_model(vllm_config, model_config, prefix, state)
+            if self.mode == "zero_copy":
+                model._hcu_ipc_generation = self._generation
+            return model
+        finally:
+            if self._watch_socket is not None:
+                self._watch_socket.close()
+                self._watch_socket = None
+            # Failure before _apply_entries can retain the traceback and all
+            # of its unconsumed PLE descriptors until much later.
+            for entry in state.entries.values():
+                if entry.host_weight is not None:
+                    entry.host_weight.close()
+
+    def load_weights(self, model, model_config):
+        # A reload may use a fresh loader. Never copy a replacement daemon's
+        # tensors into the old daemon's shared allocation.
+        if self._cache_key is not None:
+            # Core caches the pre-construction config, but the backing files
+            # can be replaced between load_model and an in-place reload.
+            current = hash_checkpoint(model_config.model) or model_config.model
+            if current != self._cache_key.checkpoint:
+                raise CacheConfigMismatchError("Checkpoint changed before IPC reload")
+        self._generation = getattr(model, "_hcu_ipc_generation", None)
+        try:
+            return super().load_weights(model, model_config)
+        finally:
+            self._generation = None
+            if self._reload_entries is not None:
+                for entry in self._reload_entries.values():
+                    if entry.host_weight is not None:
+                        entry.host_weight.close()
+                self._reload_entries = None
+
+    def _apply_entries(self, model, state, device_index):
+        super()._apply_entries(model, state, device_index)
+        if self._config is not None:
+            device = self.load_config.device or self._config.device_config.device
+            restore_private_state(model, torch.device(torch.device(device).type, device_index))
+
+    def _fetch_entries(
+        self,
+        model_config: ModelConfig,
+        cache_config: CacheConfig,
+        parallel_config: ParallelConfig,
+        kernel_config: KernelConfig,
+        *,
+        is_reload: bool = False,
+    ) -> WeightCacheState:
+        dp_group = get_dp_group()
+        pp_group = get_pp_group()
+        cache_key = WeightCacheKey.from_model_config(
+            model_config,
+            cache_config=cache_config,
+            tp_size=get_tensor_model_parallel_world_size(),
+            tp_rank=get_tensor_model_parallel_rank(),
+            pp_size=pp_group.world_size,
+            pp_rank=pp_group.rank_in_group,
+            dp_size=dp_group.world_size,
+            dp_rank=dp_group.rank_in_group,
+            is_draft=self.is_draft,
+            enable_expert_parallel=parallel_config.enable_expert_parallel,
+            expert_placement_strategy=parallel_config.expert_placement_strategy,
+            kernel_config=kernel_config,
+            engram_config=(self._config or get_current_vllm_config()).engram_config,
+        )
+        # Recorded before model construction so that a later standalone
+        # load_weights reload keys on the same pre-construction values the
+        # daemon fingerprinted, unaffected by any cache_config mutation
+        # during model construction.
+        self._cache_key = cache_key
+        return self._state_for_key(cache_key, is_reload=is_reload)
+
+    def _request_state(
+        self, cache_key: WeightCacheKey, *, is_reload: bool = False
+    ) -> WeightCacheState:
+        with self._connect(self.state_timeout_s) as conn:
+            send_msg(
+                conn,
+                {
+                    "cmd": GET_STATE,
+                    "daemon_generation": self._generation if is_reload else None,
+                    "cache_key": cache_key,
+                    "is_reload": is_reload,
+                    "mode": self.mode,
+                },
+            )
+            response = recv_msg(conn)
+            status = response.get("status")
+            if status == "wrong_generation":
+                raise CacheConfigMismatchError("IPC reload changed daemon generation")
+            if status == "error" and str(response.get("message")).startswith("Unknown command "):
+                raise CacheConfigMismatchError("Daemon does not support strict IPC")
+            if status == "mismatch":
+                raise CacheConfigMismatchError(
+                    f"WeightCacheKey mismatch on fields: {response.get('fields')}"
+                )
+            if status == "unsupported_mode":
+                raise UnsupportedWeightCacheModeError(response["message"])
+            if status != "ok":
+                raise WeightCacheUnavailableError(
+                    f"Weight cache daemon error: {response.get('message')}"
+                )
+            generation = response.get("daemon_generation")
+            if not isinstance(generation, str) or not generation:
+                raise CacheConfigMismatchError(
+                    "Weight cache daemon did not identify the exported generation"
+                )
+            if is_reload and self._generation is not None and generation != self._generation:
+                raise CacheConfigMismatchError("IPC reload changed daemon generation")
+            self._check_gpu_uuid(response.get("gpu_uuid"))
+            entries = response["entries"]
+            if self.mode == "copy" and any(
+                entry.host_weight is not None for entry in entries.values()
+            ):
+                raise UnsupportedWeightCacheModeError(
+                    "Pinned host weights require zero_copy IPC mode"
+                )
+            try:
+                for tensor in entries.values():
+                    if tensor.host_weight is not None:
+                        tensor.host_weight.receive(conn)
+                watch = conn.dup() if self.mode == "zero_copy" and not is_reload else None
+            except BaseException:
+                for tensor in entries.values():
+                    if tensor.host_weight is not None:
+                        tensor.host_weight.close()
+                raise
+        if is_reload:
+            self._reload_entries = entries
+        return WeightCacheState(
+            entries=entries,
+            aliases=response.get("aliases", {}),
+            attrs=response.get("attrs", {}),
+            daemon_generation=generation,
+            watch_socket=watch,
+        )
+
+    def _send_release(self) -> None:
+        daemon_generation = self._generation
+        if daemon_generation is None:
+            return
+        try:
+            with self._connect(self.connect_timeout_s) as conn:
+                send_msg(
+                    conn, {"cmd": RELEASE, "daemon_generation": daemon_generation}
+                )
+                response = recv_msg(conn)
+                if response.get("status") != "ok":
+                    logger.warning("Weight cache daemon did not release the cache")
+        except (WeightCacheUnavailableError, ConnectionError, OSError):
+            logger.warning("Failed to ask the weight cache daemon to release")
+
+    def _watch_daemon(self) -> threading.Thread | None:
+        """Observe exactly the producer that exported this engine's weights."""
+        conn = self._watch_socket
+        if conn is None:
+            raise CacheConfigMismatchError("Missing zero-copy owner connection")
+        try:
+            conn.settimeout(None)
+            thread = threading.Thread(
+                target=self._wait_for_daemon_exit,
+                args=(conn, self._resolve_socket_path()),
+                daemon=True,
+                name="WeightCacheDaemonWatch",
+            )
+            thread.start()
+        except Exception as error:
+            # Already mapped. Losing the watch must not cause a disk fallback.
+            conn.close()
+            self.daemon_lost.set()
+            logger.warning("Cache owner no longer watchable: %s", error)
+            return None
+        finally:
+            self._watch_socket = None
+        return thread
