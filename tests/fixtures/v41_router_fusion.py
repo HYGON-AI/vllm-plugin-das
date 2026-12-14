@@ -1,9 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared owned decoder/router fixture for portable policy and HCU numerics."""
+from collections import Counter
+from contextlib import contextmanager
+from functools import wraps
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
+
+
+def _assert_topk_binding(routing, router, provider):
+    assert getattr(provider, 'TOPK_384_K6_CONTRACT_VERSION', None) == 2, \
+        'Top-6 numerical coverage requires the v2 provider contract'
+    binding = getattr(router, '_hcu_topk_384_k6_binding', None)
+    assert binding is not None, 'Top-6 provider was not bound by the owned constructor'
+    original, bound_provider = binding
+    assert bound_provider is provider, 'Top-6 bound an unexpected provider'
+    assert original.__self__ is router
+    assert original.__func__ is routing.core.FusedTopKBiasRouter._compute_routing
+    assert router._compute_routing.__func__ is routing.binding._compute_routing
+
+
+class _TopKDispatchTrace:
+    """Count dispatch leaves while preserving their actual calls and results."""
+
+    def __init__(self, routing, provider, monkeypatch, *, native=None):
+        self.calls = []
+
+        def track(label, function):
+            @wraps(function)
+            def call(*args, **kwargs):
+                self.calls.append(label)
+                return function(*args, **kwargs)
+            return call
+
+        monkeypatch.setattr(routing.core, 'fused_topk_bias', track(
+            'native', routing.core.fused_topk_bias if native is None else native))
+        for name, label in (('supported_topk_384_k6', 'supported'),
+                            ('fused_topk_bias_384_k6', 'fused')):
+            monkeypatch.setattr(provider, name, track(label, getattr(provider, name)))
+
+    @contextmanager
+    def expect(self, *, native=0, fused=0, supported=None):
+        start = len(self.calls)
+        yield
+        calls = Counter(self.calls[start:])
+        assert calls['native'] == native and calls['fused'] == fused, \
+            f'Top-6 dispatch mismatch: expected native={native}, fused={fused}; got {calls}'
+        if supported is not None:
+            assert calls['supported'] == supported, calls
+        if fused:
+            # The real provider may also validate internally before launching.
+            assert calls['supported'] >= 1, calls
 
 
 @pytest.fixture

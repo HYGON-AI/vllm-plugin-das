@@ -5,7 +5,9 @@ from importlib import import_module
 import pytest
 import torch
 
-from tests.fixtures.v41_router_fusion import _owned_host_layer, routing
+from tests.fixtures.v41_router_fusion import (
+    _assert_topk_binding, _owned_host_layer, _TopKDispatchTrace, routing,
+)
 
 
 @pytest.mark.parametrize("module,function,expected", [('hcu_vllm_das.moe.router_stagger', 'bind_router', False)])
@@ -33,6 +35,53 @@ def test_owned_host_constructor_installs_live_projection_and_top6(routing, monke
     assert options['scoring_func'] == 'sqrtsoftplus'
     assert options['routed_scaling_factor'] == 2.5
     assert options['renormalize'] is False
+
+
+@torch.inference_mode()
+def test_dispatch_coverage_counts_preserve_the_routing_leaves(routing, monkeypatch):
+    provider = routing.binding.optional_adapter_module('fused_topk')
+    layer, _, _ = _owned_host_layer(routing, monkeypatch)
+    _assert_topk_binding(routing, layer.ffn.experts.router, provider)
+    trace = _TopKDispatchTrace(routing, provider, monkeypatch)
+    hidden, logits = torch.zeros(2, 4), torch.zeros(2, 384)
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+    with trace.expect(native=1, supported=0):
+        native_w, _ = routing.router.select_experts(hidden, logits, torch.int32)
+    assert torch.equal(native_w, torch.zeros(2, 6))
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+    with trace.expect(fused=1):
+        fused_w, _ = routing.router.select_experts(hidden, logits, torch.int32)
+    assert torch.equal(fused_w, torch.ones(2, 6))
+    assert [name for name, _ in routing.calls] == ['native', 'supported', 'fused']
+
+
+@pytest.mark.parametrize('defect', ['old_contract', 'unbound', 'unsupported'])
+@torch.inference_mode()
+def test_numerical_coverage_rejects_native_only_controls(routing, monkeypatch, defect):
+    provider = routing.binding.optional_adapter_module('fused_topk')
+    if defect == 'old_contract':
+        provider.TOPK_384_K6_CONTRACT_VERSION = 1
+        assert not routing.binding.bind_topk_router(routing.moe)
+        with pytest.raises(AssertionError, match='v2 provider contract'):
+            _assert_topk_binding(routing, routing.router, provider)
+    elif defect == 'unbound':
+        with pytest.raises(AssertionError, match='not bound'):
+            _assert_topk_binding(routing, routing.router, provider)
+    else:
+        assert routing.binding.bind_topk_router(routing.moe)
+        monkeypatch.setattr(provider, 'supported_topk_384_k6', lambda *a, **k: False)
+        trace = _TopKDispatchTrace(routing, provider, monkeypatch)
+        hidden, logits = torch.zeros(2, 4), torch.zeros(2, 384)
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+        with trace.expect(native=1, supported=0):
+            expected_w, expected_ids = routing.router.select_experts(hidden, logits, torch.int32)
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+        with pytest.raises(AssertionError, match='Top-6 dispatch mismatch'):
+            with trace.expect(fused=1):
+                weights, ids = routing.router.select_experts(hidden, logits, torch.int32)
+        # Output parity alone would falsely qualify this native-only execution.
+        assert torch.equal(weights, expected_w) and torch.equal(ids, expected_ids)
+        assert [name for name, _ in routing.calls] == ['native', 'native']
 
 
 @pytest.mark.parametrize('reason', ['hash', 'shape', 'sigmoid', 'feature_off', 'master_off', 'shared_slots'])

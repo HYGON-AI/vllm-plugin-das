@@ -81,3 +81,34 @@ share test-only decoder construction/ownership fixtures from
 The follow-up validation passes 43 portable routing/runtime cases without skips,
 121 stdlib CI checks, and the moved gfx938 native/Graph case. The portable
 JUnit now passes the unchanged strict result gate.
+
+## Explicit native/fused execution coverage (2026-12-14)
+
+The earlier device parity result at `b9531c969b70e65d266b375d84df41e1a45b674a`
+did not establish fusion execution: an old provider or an always-false
+qualification function could make OFF, ON and capture all use native routing.
+The strengthened test requires the installed v2 contract, the owned router's
+binding to that exact provider object, and the saved original Core method.
+Test-only counters wrap and call the actual native, qualification and fusion
+leaves, preserving their results. OFF must call native once and never fusion;
+ON, stream warmup and capture must each call fusion once and never native.
+BF16 and FP16 logits separately exercise real provider rejection and exact
+native fallback parity. The first replay and three changed-input replays
+compare IDs and weights; replay does not require Python dispatch to run again.
+
+Portable tests exercise the same binding assertions and counters with the
+existing CPU leaf doubles. Missing binding and v1 contracts must fail the
+coverage assertions. An always-false qualifier produces identical OFF/ON
+outputs but must fail the fusion-call assertion, preserving a direct negative
+control for the original false-green result. Device selection remains gfx938
+only, and the strict skipped/xfail result rejection is unchanged. These checks
+do not establish multi-rank model accuracy or serving performance.
+
+The strengthened portable policy plus the existing sqrtsoftplus/runtime routing
+contracts pass 56 cases without skips; their JUnit passes the unchanged strict
+result gate. The 21 CI selection/result-gate regressions also pass, including
+gfx938-only selection and skipped/xfail rejection. Logs and JUnit are under
+`run/dsv4.1/033/community_review_round4_20261214/validation/router-round4-*`.
+These CPU results do not qualify the strengthened device test.
+
+Round-four gfx938 validation passes the strengthened real-provider/native and Graph test. Independent device processes with a v1 provider, unconditional refusal or capture-only refusal each fail at the expected coverage assertion. CPU portable checks pass 56 cases with no skips.

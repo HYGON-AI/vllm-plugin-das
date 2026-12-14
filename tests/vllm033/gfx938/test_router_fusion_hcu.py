@@ -3,7 +3,9 @@
 import pytest
 import torch
 
-from tests.fixtures.v41_router_fusion import _owned_host_layer, routing
+from tests.fixtures.v41_router_fusion import (
+    _assert_topk_binding, _owned_host_layer, _TopKDispatchTrace, routing,
+)
 
 pytestmark = pytest.mark.hcu
 
@@ -15,12 +17,17 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
         pytest.skip('requires gfx938 and installed native router')
     from hcu_adapter.kernels import fused_topk_bias_384_triton as provider
 
+    assert provider.TOPK_384_K6_CONTRACT_VERSION == 2, \
+        'Top-6 numerical coverage requires the installed v2 provider'
     monkeypatch.setattr(routing.binding, 'optional_adapter_module',
                         lambda name: provider if 'fused_topk' in name else None)
-    # Restore the real native routing leaf used for the rollback comparison.
-    monkeypatch.setattr(routing.core, 'fused_topk_bias', routing.native_fused)
     layer, _, _ = _owned_host_layer(routing, monkeypatch)
     router = layer.ffn.experts.router
+    _assert_topk_binding(routing, router, provider)
+    # Replace the fixture's CPU native double with a counted real native leaf.
+    # The provider wrappers also delegate to the installed implementations.
+    trace = _TopKDispatchTrace(routing, provider, monkeypatch,
+                              native=routing.native_fused)
     router.renormalize = True
     router.e_score_correction_bias = torch.zeros(384, device='cuda')
     router.e_score_correction_bias[:6] = 1.
@@ -29,24 +36,45 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
     logits[:, 5] = -14.
     hidden = torch.zeros(2, 4, device='cuda')
 
-    def select():
-        return router.select_experts(hidden, logits, torch.int32)
+    def select(gating_output=logits):
+        return router.select_experts(hidden, gating_output, torch.int32)
 
     monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
-    expected_w, expected_ids = select()
+    with trace.expect(native=1, supported=0):
+        expected_w, expected_ids = select()
     monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
-    weights, ids = select()
+    with trace.expect(fused=1):
+        weights, ids = select()
     assert torch.equal(ids, expected_ids)
     torch.testing.assert_close(weights, expected_w, atol=1e-5, rtol=1e-5)
 
+    # Real provider refusals must reach the saved native leaf. These contrasts
+    # keep the dispatch assertions sensitive to admission as well as numerics.
+    for dtype in (torch.bfloat16, torch.float16):
+        rejected_logits = logits.to(dtype)
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+        with trace.expect(native=1, supported=0):
+            rejected_w, rejected_ids = select(rejected_logits)
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+        with trace.expect(native=1, supported=1):
+            fallback_w, fallback_ids = select(rejected_logits)
+        assert torch.equal(fallback_ids, rejected_ids)
+        torch.testing.assert_close(fallback_w, rejected_w, atol=0, rtol=0)
+
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        select()
+    with trace.expect(fused=1):
+        with torch.cuda.stream(stream):
+            select()
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        captured_w, captured_ids = select()
+    with trace.expect(fused=1):
+        with torch.cuda.graph(graph, stream=stream):
+            captured_w, captured_ids = select()
+    # Replay executes captured kernels and does not re-enter Python dispatch.
+    graph.replay()
+    assert torch.equal(captured_ids, expected_ids)
+    torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
     for offset in (0, 100, 378):
         logits.fill_(-24.)
         logits[:, offset:offset + 6] = -14.
@@ -54,7 +82,8 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
         router.e_score_correction_bias[offset:offset + 6] = 1.
         graph.replay()
         monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
-        expected_w, expected_ids = select()
+        with trace.expect(native=1, supported=0):
+            expected_w, expected_ids = select()
         monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
         assert torch.equal(captured_ids, expected_ids)
         torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
