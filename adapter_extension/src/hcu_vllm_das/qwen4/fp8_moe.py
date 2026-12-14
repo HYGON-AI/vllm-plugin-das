@@ -234,7 +234,15 @@ def local_config(config):
             or isinstance(config.quant_config, Qwen4ChannelConfig)):
         return config
     source = config.quant_config
-    if not isinstance(source, CompressedTensorsConfig) or not _is_hcu_gfx938():
+    if not isinstance(source, CompressedTensorsConfig):
+        return config
+    from .w4a8_policy import packed_channel
+
+    if any(packed_channel(s, source.quant_format) for s in source.target_scheme_map.values()):
+        from .w4a8_moe import packed_config
+
+        return packed_config(config, source)
+    if not _is_hcu_gfx938():
         return config
     if not any(_is_channel_fp8_scheme(s, source.quant_format)
                for s in source.target_scheme_map.values()):
