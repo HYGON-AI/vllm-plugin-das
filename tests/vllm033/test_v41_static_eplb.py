@@ -31,7 +31,6 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
     monkeypatch.setattr(vllm.forward_context, 'get_forward_context',
                         lambda: NS(attn_metadata=object()))
     start, finish = tmp_path / 'start', tmp_path / 'flush'
-    start.touch()
     counter = torch.zeros((), dtype=torch.int32)
     session = RecordSession(
         model=None, cfg=None, options=NS(record_start_file=str(start),
@@ -40,6 +39,8 @@ def test_terminal_calibration_flush_excludes_the_finalizing_request(monkeypatch,
     )
     calls = []
     monkeypatch.setattr(session, 'flush', lambda *, terminal: calls.append((session.steps, terminal)))
+    assert not session.prepare(64) and int(counter) == 0
+    start.touch()
     assert session.prepare(64) and int(counter) == 64
     session.step()
     assert session.steps == 1 and not calls
@@ -71,19 +72,21 @@ def _run_terminal_flush_race(rank, directory, marker_created):
             load=None, unpadded=[torch.zeros((), dtype=torch.int32)],
             num_logical=384, num_groups=1, model_key="model",
         )
-        original_is_file = Path.is_file
+        original_stat = Path.stat
 
-        def observe_marker(path):
-            exists = original_is_file(path)
-            if rank == 0 and path == finish and not exists:
-                finish.touch()
-                marker_created.set()
-            return exists
+        def observe_marker(path, *args, **kwargs):
+            try:
+                return original_stat(path, *args, **kwargs)
+            except FileNotFoundError:
+                if rank == 0 and path == finish:
+                    finish.touch()
+                    marker_created.set()
+                raise
 
         with patch("vllm.distributed.get_ep_group", return_value=group), \
                 patch("vllm.forward_context.get_forward_context",
                       return_value=NS(attn_metadata=object())), \
-                patch.object(Path, "is_file", observe_marker):
+                patch.object(Path, "stat", observe_marker):
             if rank == 1:
                 assert marker_created.wait(30)
             rows = 64 if rank == 0 else 0
@@ -108,7 +111,9 @@ def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
 
 
 def _run_terminal_flush_retry(rank, directory, failure):
+    import errno
     from datetime import timedelta
+    from pathlib import Path
     from unittest.mock import patch
 
     import torch.distributed as dist
@@ -151,6 +156,32 @@ def _run_terminal_flush_retry(rank, directory, failure):
                 session.load[0, 1] += session.unpadded[0]
                 session.step()
             dist.barrier()
+            if failure == "marker":
+                # Inject errors at stat() so this also runs in root containers.
+                # Rank 0 has no local rows but must still decide for both ranks.
+                original_stat = Path.stat
+                for marker, code in ((finish, errno.EACCES), (start, errno.EIO)):
+                    def fail_marker(path, *args, **kwargs):
+                        if path in (start, finish):
+                            assert rank == 0, "only the EP leader may inspect markers"
+                        if path == marker:
+                            raise OSError(code, "injected marker failure", str(path))
+                        return original_stat(path, *args, **kwargs)
+
+                    with patch.object(Path, "stat", fail_marker):
+                        with pytest.raises(RuntimeError, match="marker read failed on EP rank 0") as error:
+                            session.prepare(rank)
+                    if rank == 0:
+                        assert error.value.__cause__.errno == code
+                        assert (directory / "map.json").read_text() == "previous map"
+                    assert not session._flush_requested and not session._finalized
+                    assert session.steps == rank and session.writes == 0
+                    assert session.load.tolist() == [[0, rank]]
+                # A normal forward after recovery must resume accumulation.
+                if session.prepare(rank):
+                    session.load[0, 1] += session.unpadded[0]
+                    session.step()
+                dist.barrier()
             if rank == 0:
                 finish.touch()
             if failure == "summary":
@@ -176,7 +207,7 @@ def _run_terminal_flush_retry(rank, directory, failure):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("failure", ["empty", "summary"])
+@pytest.mark.parametrize("failure", ["empty", "summary", "marker"])
 def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure):
     import json
     from hashlib import sha256
@@ -185,13 +216,14 @@ def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure)
         (tmp_path / "finish").touch()
     else:
         (tmp_path / "start").touch()
+    if failure == "summary":
         (tmp_path / "map.json.load.json").mkdir()
     output = tmp_path / "map.json"
     output.write_text("previous map")
     torch.multiprocessing.spawn(_run_terminal_flush_retry, args=(tmp_path, failure), nprocs=2)
     summary = json.loads((tmp_path / "map.json.load.json").read_text())
     assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
-    assert summary["logical_expert_load"] == [[0, 1]]
+    assert summary["logical_expert_load"] == [[0, 2 if failure == "marker" else 1]]
     assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
 
 

@@ -17,8 +17,10 @@ import hashlib
 import json
 import math
 import os
+import stat
 import tempfile
 from collections import Counter
+from enum import IntEnum
 from pathlib import Path
 
 import torch
@@ -181,6 +183,22 @@ def summarize_load(load, rows, *, num_ranks):
     }
 
 
+class _MarkerAction(IntEnum):
+    SKIP = 0
+    RECORD = 1
+    FLUSH = 2
+    READ_FAILED = 3
+
+
+def _marker_present(path: Path) -> bool:
+    # Path.is_file() suppresses all OSErrors on Python 3.14. Only a missing
+    # marker is expected while waiting for the operator to create it.
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 class RecordSession:
     """Accumulating load counters and the periodic proposal writer.
 
@@ -209,21 +227,39 @@ class RecordSession:
         self.last_sha256 = None
         self._logger = logger
 
-    def _terminal_flush_due(self, has_attention: bool) -> bool:
-        """Choose one forward for the whole EP group, including empty ranks."""
+    def _read_markers(self, has_attention: bool) -> _MarkerAction:
+        if not has_attention:
+            return _MarkerAction.SKIP
+        if _marker_present(self.flush_file):
+            return _MarkerAction.FLUSH
+        if self.start_file is not None and not _marker_present(self.start_file):
+            return _MarkerAction.SKIP
+        return _MarkerAction.RECORD
+
+    def _terminal_action(self, has_attention: bool) -> _MarkerAction:
+        """Share one marker decision with the whole EP group, including empty ranks."""
         if not torch.distributed.is_initialized():
-            return has_attention and self.flush_file.is_file()
+            return self._read_markers(has_attention)
 
         from vllm.distributed import get_ep_group
 
         group = get_ep_group()
-        # Only the leader samples the marker. It can appear while peers are
-        # entering prepare(), so local filesystem decisions cannot be combined
-        # with a conditional collective in step().
-        requested = group.rank_in_group == 0 and has_attention and self.flush_file.is_file()
-        flag = torch.tensor([int(requested)], dtype=torch.int32, device='cpu')
+        # Both markers can change or become unreadable during prepare().
+        # The leader must enter the same broadcast even if stat() fails.
+        action = _MarkerAction.SKIP
+        error = None
+        if group.rank_in_group == 0:
+            try:
+                action = self._read_markers(has_attention)
+            except OSError as exc:
+                action = _MarkerAction.READ_FAILED
+                error = exc
+        flag = torch.tensor([int(action)], dtype=torch.int32, device='cpu')
         torch.distributed.broadcast(flag, src=group.ranks[0], group=group.cpu_group)
-        return bool(flag.item())
+        action = _MarkerAction(flag.item())
+        if action == _MarkerAction.READ_FAILED:
+            raise RuntimeError('Static EPLB calibration marker read failed on EP rank 0') from error
+        return action
 
     def prepare(self, num_rows: int) -> bool:
         """Publish this forward's real token count before the routers run.
@@ -242,17 +278,21 @@ class RecordSession:
         if self._finalized:
             target.zero_()
             return False
-        if self.flush_file is not None and self._terminal_flush_due(context.attn_metadata is not None):
-            target.zero_()
-            self._flush_requested = True
-            return True
+        has_attention = context.attn_metadata is not None
+        if self.flush_file is not None:
+            action = self._terminal_action(has_attention)
+            self._flush_requested = action == _MarkerAction.FLUSH
+            if action != _MarkerAction.RECORD:
+                target.zero_()
+                return self._flush_requested
         # Core profiles MoE with non-padding dummy tokens before KV caches and
         # attention metadata exist. Those rows must never enter the counters.
         # Startup can also run dummy forwards with attention metadata. Offline
         # callers can start recording after the service is ready, before sending
         # their first request, so every EP rank sees the gate before it forwards.
-        if (context.attn_metadata is None or num_rows == 0
-                or (self.start_file is not None and not self.start_file.is_file())):
+        if (not has_attention or num_rows == 0
+                or (self.flush_file is None and self.start_file is not None
+                    and not self.start_file.is_file())):
             target.zero_()
             return False
         if getattr(context, 'ubatch_slices', None):

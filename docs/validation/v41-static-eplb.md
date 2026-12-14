@@ -115,6 +115,10 @@ For marker-triggered finalization, configure `record_flush_file` in place of
 `record_step_interval`. When reusing a run directory, clear both markers
 before startup. Create the finish marker after the calibration traffic has
 completed so the next forward with attention metadata can publish the map.
+In this mode EP rank 0 checks both markers and broadcasts one decision per
+forward. If a marker check fails, all ranks report the failure before routing
+tokens. Check the original filesystem error on rank 0. If the executor is
+still active, restore access and retry with the accumulated load intact.
 All EP ranks finalize after the writer confirms publication. If publishing
 fails and the executor remains active, correct the output path and trigger
 another forward to retry with the accumulated load.
