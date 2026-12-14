@@ -129,12 +129,20 @@ _PROJECTED_DRAFT_WORKSPACE = """\
         with use_workspace_lane(self._draft_workspace_lane):
             if project_pcp_context is not None:
                 assert self.pcp_manager is not None and aux_hidden_states
-                local_context = project_pcp_context(aux_hidden_states)
-                spec_hidden_states = self.pcp_manager.restore_hidden_states(
-                    local_context.contiguous()
+                local_context = project_pcp_context(aux_hidden_states).contiguous()
+                bounded_context = getattr(
+                    self.pcp_manager.restore_for_sampling, "_hcu_bounded_draft_context", None
                 )
-                # DFlash receives already-projected context on its K=0 path.
-                aux_hidden_states = None
+                aux_hidden_states = (
+                    bounded_context(local_context, input_batch.num_tokens)
+                    if bounded_context is not None else None
+                )
+                # On K=0 the bounded store consumes the projected auxiliary
+                # rows directly. Otherwise DFlash needs the full context.
+                spec_hidden_states = (
+                    local_context if aux_hidden_states is not None
+                    else self.pcp_manager.restore_hidden_states(local_context)
+                )
             draft_tokens = self.speculator.propose(
 """
 

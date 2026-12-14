@@ -10,6 +10,7 @@ import logging
 import pickle
 import sys
 import textwrap
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace as NS
 
 import pytest
@@ -216,6 +217,75 @@ def test_build_compact_restore_matches_full_gather_across_8_ranks():
         fn = prefill_sample_rpc._build_compact_restore(make_pcp_mod(rank))
         actual = fn(NS(_hidden_restore_idx=perm), per_rank[rank], logits_indices)
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "case", ["bounded", "no_pool", "no_store", "disabled", "short", "dtype", "width", "rows"]
+)
+def test_compact_draft_uses_only_compatible_bounded_workspace(monkeypatch, case):
+    from hcu_vllm_das import dspark_graph
+
+    # Padded local rows, non-monotonic global order and spare draft capacity.
+    order = torch.tensor([6, 0, 4, 2, 3])
+    local = torch.arange(8, dtype=torch.bfloat16).view(2, 4).T
+    gathered = torch.cat((local, local + 20))
+    expected = gathered[order]
+    calls = []
+
+    def restore(projected):
+        assert projected.is_contiguous() and torch.equal(projected, local)
+        calls.append("full")
+        return expected
+
+    def restore_into(projected, indices, output):
+        assert indices is order and output.data_ptr() == buffer.data_ptr()
+        assert projected.is_contiguous() and torch.equal(projected, local)
+        calls.append("reuse")
+        torch.index_select(gathered, 0, indices, out=output)
+
+    class Speculator:
+        _hcu_context_tile_rows = 0 if case == "disabled" else 2
+
+        def load_draft_model(self, *args):
+            pytest.fail("unexpected model load")
+
+        def _store_hidden_states(self, num_tokens, last, aux, num_graph_tokens=0):
+            assert aux is None and last is expected
+            calls.append("native")
+
+        def propose(self, batch, last, aux):
+            self._store_hidden_states(batch.num_tokens, last, aux)
+
+    if case != "no_store":
+        dspark_graph._patch_draft_context_workspace(Speculator)
+    monkeypatch.setattr(dspark_graph, "_restore_pcp_rows", restore_into)
+    spec = Speculator()
+    buffer = spec.hidden_states = torch.full(
+        (4 if case == "short" else 6, 3 if case == "width" else 2), -1,
+        dtype=torch.float32 if case == "dtype" else local.dtype,
+    )
+    manager = NS(_hidden_restore_idx=order, restore_hidden_states=restore,
+                 restore_for_sampling=lambda *args: pytest.fail("full sampling restore"))
+    runner = NS(pcp_manager=manager, speculator=spec, _draft_workspace_lane=1)
+    if case != "no_pool":
+        dspark_graph.project_draft_context_before_pcp_gather(runner)
+
+    # Execute the exact draft handoff inserted into Core's sample_tokens.
+    block = prefill_sample_rpc._PROJECTED_DRAFT_WORKSPACE + (
+        "                input_batch, spec_hidden_states, aux_hidden_states)\n"
+    )
+    exec(textwrap.dedent(block), {
+        "self": runner, "use_workspace_lane": nullcontext,
+        "input_batch": NS(num_tokens=4 if case == "rows" else len(order)),
+        "project_pcp_context": lambda aux: aux[0], "aux_hidden_states": [local],
+    })
+    if case == "bounded":
+        assert calls == ["reuse"]
+        assert torch.equal(buffer[:len(order)], expected)
+        assert torch.all(buffer[len(order):] == -1)
+    else:
+        assert calls == ["full", "native"]
+        assert torch.all(buffer == -1)
 
 
 def test_audited_source_accepts_match_and_rejects_mismatches():
