@@ -233,12 +233,59 @@ class InstalledPairTests(PairFixture, unittest.TestCase):
         return site, report, owners
 
     def inspect(self, report, owners):
-        with patch.object(metadata, 'distributions', return_value=list(owners.values())), \
-             patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \
-             patch.object(C, 'architectures', return_value=['gfx936','gfx938']) as arch:
-            result = C.inspect_image(report)
-        self.assertEqual(arch.call_count, len(C.GPU_LIBRARIES) + 1)
-        return result
+        # Match the image inspector's -I -S process boundary. Adapter startup
+        # or another pytest test may already have imported Torch in the parent;
+        # its module table is not evidence of an import by this inspection.
+        # Keep the production no-Torch guard intact in the fresh interpreter.
+        script = '''import importlib.util, json, sys
+from importlib import metadata
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('candidate', sys.argv[1])
+candidate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(candidate)
+owners = {d.metadata['Name'].replace('_', '-'): d
+          for d in metadata.distributions(path=[sys.argv[2]])}
+expected = json.load(sys.stdin)
+with patch.object(metadata, 'distributions', return_value=list(owners.values())), \\
+     patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \\
+     patch.object(candidate, 'architectures', return_value=['gfx936', 'gfx938']) as arch:
+    try:
+        result = {'report': candidate.inspect_image(expected)}
+    except candidate.CandidateError as error:
+        result = {'error': str(error)}
+    result['architecture_calls'] = arch.call_count
+assert 'torch' not in sys.modules
+print(json.dumps(result))
+'''
+        site = next(iter(owners.values())).locate_file('')
+        child = subprocess.run(
+            [sys.executable, '-I', '-S', '-B', '-c', script,
+             str(Path(C.__file__).resolve()), str(site)],
+            input=json.dumps(report), capture_output=True, text=True, check=True,
+        )
+        result = json.loads(child.stdout)
+        if 'error' in result:
+            raise C.CandidateError(result['error'])
+        self.assertEqual(result['architecture_calls'], len(C.GPU_LIBRARIES) + 1)
+        return result['report']
+
+    def test_pair_inspection_is_independent_of_parent_torch_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            parent_torch = object()
+            with patch.dict(sys.modules, {'torch': parent_torch}):
+                self.assertTrue(self.inspect(report, owners)['prepared_payload_verified'])
+                self.assertIs(sys.modules['torch'], parent_torch)
+
+    def test_direct_inspection_still_refuses_a_process_with_torch_loaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            with patch.dict(sys.modules, {'torch': object()}), \
+                 patch.object(metadata, 'distributions', return_value=list(owners.values())), \
+                 patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \
+                 patch.object(C, 'architectures', return_value=['gfx936', 'gfx938']), \
+                 self.assertRaisesRegex(C.CandidateError, 'unexpectedly imported Torch'):
+                C.inspect_image(report)
 
     def rewrite_record(self, site, distribution):
         record, = site.glob(distribution.replace('-','_') + '-*.dist-info/RECORD')
