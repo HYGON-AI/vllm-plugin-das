@@ -110,7 +110,40 @@ def test_two_ep_ranks_finalize_on_same_forward(tmp_path):
     mp.spawn(_run_terminal_flush_race, args=(tmp_path, marker_created), nprocs=2)
 
 
-def _run_terminal_flush_retry(rank, directory, failure):
+def _check_publication_retry(rank, directory, session, terminal, failure):
+    import torch.distributed as dist
+
+    def publish():
+        # A terminal forward must not contribute tokens. Periodic retries
+        # publish the cumulative load including the next sampled forward.
+        assert session.prepare(1)
+        session.load[0, rank] += session.unpadded[0]
+        session.step()
+
+    if rank == 0:
+        with pytest.raises(IsADirectoryError) as error:
+            publish()
+        output = directory / "map.json"
+        summary = directory / "map.json.load.json"
+        blocked = summary if failure == "summary" else output
+        assert error.value.filename2 == str(blocked)
+        if failure == "summary":
+            assert output.read_text() == "previous map"
+        else:
+            assert summary.is_file()  # The map failed after the summary was written.
+        blocked.rmdir()
+    else:
+        with pytest.raises(RuntimeError, match="publication failed on EP rank 0"):
+            publish()
+    assert not session._finalized
+    assert session.writes == 0 and session.last_sha256 is None
+    dist.barrier()
+    publish()
+    assert session._finalized == terminal
+    assert session.writes == int(rank == 0)
+
+
+def _run_calibration_retry(rank, directory, mode, failure):
     import errno
     from datetime import timedelta
     from pathlib import Path
@@ -127,10 +160,14 @@ def _run_terminal_flush_retry(rank, directory, failure):
                    device_group=dist.group.WORLD)
         cfg = NS(model_config=NS(model="test", hf_config=NS(), quantization="hcu_dsv41_channel_fp8"),
                  kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
-        cfg.additional_config = {"hcu_static_eplb": {
-            "record_start_file": str(start), "record_flush_file": str(finish),
-            "expert_map_record_path": str(directory / "map.json"),
-        }}
+        terminal = mode == "terminal"
+        settings = {"record_start_file": str(start),
+                    "expert_map_record_path": str(directory / "map.json")}
+        if terminal:
+            settings["record_flush_file"] = str(finish)
+        else:
+            settings["record_step_interval"] = 1
+        cfg.additional_config = {"hcu_static_eplb": settings}
         options = runtime.read_options(cfg)
         session = RecordSession(model=None, cfg=cfg, options=options,
                                 load=torch.zeros((1, 2), dtype=torch.int32),
@@ -139,6 +176,9 @@ def _run_terminal_flush_retry(rank, directory, failure):
         with patch("vllm.distributed.get_ep_group", return_value=group), \
                 patch("vllm.distributed.get_node_count", return_value=1), \
                 patch("vllm.forward_context.get_forward_context", return_value=NS(attn_metadata={})):
+            if not terminal:
+                _check_publication_retry(rank, directory, session, terminal, failure)
+                return
             if failure == "empty":
                 assert session.prepare(1)
                 with pytest.raises(ValueError, match="no routed tokens across the EP group"):
@@ -184,31 +224,23 @@ def _run_terminal_flush_retry(rank, directory, failure):
                 dist.barrier()
             if rank == 0:
                 finish.touch()
-            if failure == "summary":
+            if failure in ("summary", "map"):
+                _check_publication_retry(rank, directory, session, terminal, failure)
+            else:
                 assert session.prepare(0)
-                if rank == 0:
-                    with pytest.raises(IsADirectoryError):
-                        session.step()
-                    assert (directory / "map.json").read_text() == "previous map"
-                    (directory / "map.json.load.json").rmdir()
-                else:
-                    with pytest.raises(RuntimeError, match="publication failed on EP rank 0"):
-                        session.step()
-                assert not session._finalized
-                assert session.writes == 0 and session.last_sha256 is None
-                # The marker stays in place. Both ranks must re-enter the
-                # broadcast and publish the same counters on the next forward.
-                dist.barrier()
-            assert session.prepare(0)
-            session.step()
+                session.step()
             assert not session.prepare(1)
             assert session.writes == int(rank == 0)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("failure", ["empty", "summary", "marker"])
-def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure):
+@pytest.mark.parametrize("mode,failure", [
+    ("terminal", "empty"), ("terminal", "marker"),
+    ("terminal", "summary"), ("terminal", "map"),
+    ("periodic", "summary"), ("periodic", "map"),
+])
+def test_calibration_failure_can_retry_on_every_rank(tmp_path, mode, failure):
     import json
     from hashlib import sha256
 
@@ -219,11 +251,18 @@ def test_terminal_calibration_failure_can_retry_on_every_rank(tmp_path, failure)
     if failure == "summary":
         (tmp_path / "map.json.load.json").mkdir()
     output = tmp_path / "map.json"
-    output.write_text("previous map")
-    torch.multiprocessing.spawn(_run_terminal_flush_retry, args=(tmp_path, failure), nprocs=2)
+    if failure == "map":
+        output.mkdir()
+    else:
+        output.write_text("previous map")
+    torch.multiprocessing.spawn(_run_calibration_retry, args=(tmp_path, mode, failure), nprocs=2)
     summary = json.loads((tmp_path / "map.json.load.json").read_text())
-    assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
-    assert summary["logical_expert_load"] == [[0, 2 if failure == "marker" else 1]]
+    if mode == "periodic":
+        assert summary["ep_rank0_steps"] == 2
+        assert summary["logical_expert_load"] == [[2, 2]]
+    else:
+        assert summary["ep_rank0_steps"] == 0  # Only EP rank 1 sampled this forward.
+        assert summary["logical_expert_load"] == [[0, 2 if failure == "marker" else 1]]
     assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
 
 

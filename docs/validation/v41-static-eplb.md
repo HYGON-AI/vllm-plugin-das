@@ -119,9 +119,14 @@ In this mode EP rank 0 checks both markers and broadcasts one decision per
 forward. If a marker check fails, all ranks report the failure before routing
 tokens. Check the original filesystem error on rank 0. If the executor is
 still active, restore access and retry with the accumulated load intact.
-All EP ranks finalize after the writer confirms publication. If publishing
-fails and the executor remains active, correct the output path and trigger
-another forward to retry with the accumulated load.
+
+For both periodic and marker-triggered calibration, EP rank 0 broadcasts
+the result of each nonempty publication over the CPU group. If writing the
+summary or map fails, all ranks report failure. Rank 0 retains the original
+filesystem error. If the executor remains active, correct the output path.
+Periodic calibration retries at the next interval with cumulative counts.
+For marker-triggered calibration, leave the finish marker in place and
+trigger another forward. All ranks finalize only after a successful write.
 
 V41 FP8 MegaMoE and standard HY4 also write `<expert_map_record_path>.load.json`.
 Give each marker its own path, distinct from both outputs. In the summary,

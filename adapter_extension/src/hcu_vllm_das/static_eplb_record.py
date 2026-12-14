@@ -353,9 +353,9 @@ class RecordSession:
                 digest = self._publish(total, num_ranks=device_group.size())
             except Exception as exc:
                 error = exc
-        if terminal and distributed:
-            # Every rank must learn the result of publication before step()
-            # can stop participating in the marker broadcast.
+        if distributed:
+            # Periodic writers can fail just like terminal writers. No peer
+            # may advance to the next forward before it knows the outcome.
             published = torch.tensor([int(digest is not None)], dtype=torch.int32, device='cpu')
             torch.distributed.broadcast(published, src=group.ranks[0], group=group.cpu_group)
             if not published.item() and error is None:
