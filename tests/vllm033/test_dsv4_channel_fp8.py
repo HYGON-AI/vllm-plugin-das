@@ -29,12 +29,18 @@ def test_activation_rejects_foreign_release_before_publication(monkeypatch, vers
 @pytest.mark.parametrize("version", ["0.33.0", "0.33.1", "0.33.0rc1", "0.33.0.dev1", "0.33.0+dtk2610"])
 def test_activation_accepts_epoch_zero_release_line(monkeypatch, version):
     from hcu_vllm_das import dsv4_activation
+    from hcu_vllm_das.adapter_api import adapter_module
 
     calls = []
+    monkeypatch.setattr(dsv4_activation, '_lifecycle',
+                        adapter_module('runtime_lifecycle').ProcessLocalLifecycle(
+                            runtime_action='dsv4-channel-fp8', error_type=RuntimeError))
     monkeypatch.setattr(dsv4_activation, "_publication", object())
     monkeypatch.setattr(dsv4_activation, "check_health", lambda: calls.append("health"))
     dsv4_activation.activate(SimpleNamespace(vllm_version=version))
-    assert calls == ["health"]
+    assert calls == ["health", "health"]
+    dsv4_activation.activate(SimpleNamespace(vllm_version=version))
+    assert calls == ["health", "health", "health"]
 
 
 def schema():

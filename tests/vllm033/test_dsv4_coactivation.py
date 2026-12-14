@@ -5,6 +5,7 @@ integration run. A merged package needs no peer path. Native execution is not
 claimed by these publication and dispatch checks.
 """
 import importlib
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace as S
@@ -53,7 +54,8 @@ def publication(monkeypatch):
         monkeypatch.setattr(module, "_publication", None)
         monkeypatch.setattr(module, "_runner_registration", None)
         monkeypatch.setattr(module, "_lifecycle", adapter_module("runtime_lifecycle").ProcessLocalLifecycle(
-            runtime_action=short, error_type=RuntimeError,
+            runtime_action="dsv4-slimquant" if short == "mixed" else "dsv4-channel-fp8",
+            error_type=RuntimeError,
         ))
         envs.environment_variables.pop(module._FACTOR, None)
     return S(modules=modules, shared=shared, graph=graph, runners=runners,
@@ -76,6 +78,74 @@ def activate_order(state, order):
     assert state.activate(state.context, points) == reports
     assert all(state.registry.models[name] is entry for name, entry in entries.items())
     assert state.shared.require_publication()[1] is token
+
+
+def fork_probe(callback):
+    import signal
+
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        signal.alarm(30)
+        try:
+            result = {'ok': callback()}
+        except BaseException as error:
+            result = {'error': f'{type(error).__name__}: {error}'}
+        os.write(writer, json.dumps(result).encode())
+        os.close(writer)
+        os._exit(0)
+    os.close(writer)
+    data = bytearray()
+    while chunk := os.read(reader, 65536):
+        data.extend(chunk)
+    os.close(reader)
+    _, status = os.waitpid(child, 0)
+    assert status == 0
+    result = json.loads(data)
+    assert 'error' not in result, result
+    return result['ok']
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
+@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
+def test_inherited_active_runner_fails_closed_and_latches_in_child(publication, order):
+    activate_order(publication, order)
+    entries, token = publication.shared.require_publication()
+
+    def child_activation():
+        failures = []
+        for name in order:
+            module = publication.modules[name]
+            with pytest.raises(RuntimeError, match='inherited across fork; use spawn') as error:
+                module.activate(publication.context)
+            failures.append(str(error.value))
+            with pytest.raises(RuntimeError, match='inherited across fork; use spawn'):
+                module._lifecycle.require_runtime_healthy()
+            with pytest.raises(RuntimeError, match='inherited across fork; use spawn'):
+                module.activate(publication.context)
+        return failures
+
+    assert len(fork_probe(child_activation)) == len(order)
+    for name in order:
+        publication.modules[name].check_health()
+    assert publication.shared.require_publication()[1] is token
+    assert all(publication.registry.models[name] is entry for name, entry in entries.items())
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
+@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
+def test_child_can_activate_before_parent_publishes_any_runner(publication, order):
+    if any(name not in publication.modules for name in order):
+        pytest.skip('peer source not installed')
+
+    def child_activation():
+        activate_order(publication, order)
+        return len(publication.runners._factories)
+
+    assert fork_probe(child_activation) == 1
+    assert not publication.runners._factories
+    assert publication.shared._publication is None
 
 
 def quant_config(name):

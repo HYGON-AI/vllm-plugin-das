@@ -80,12 +80,11 @@ def activate(context):
         raise RuntimeError("V4 Channel-FP8 compatibility requires epoch-zero vLLM 0.33") from error
     if version.epoch != 0 or version.release[:2] != (0, 33):
         raise RuntimeError("V4 Channel-FP8 compatibility requires epoch-zero vLLM 0.33")
-    if _publication is not None:
-        check_health()
-        return
-
     def publish():
         global _publication, _runner_registration
+        if _publication is not None:
+            check_health()
+            return
         from hcu_adapter.bridges.vllm_all2all import register_all2all_backend
         from hcu_adapter.features.dsa.deepseek_v4_indexer import publish_compile_factor
         from .dsv4_config import publish_backend_choice
