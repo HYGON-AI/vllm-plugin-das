@@ -194,8 +194,7 @@ def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
 
 
-@pytest.mark.parametrize("mode", ["no-eplb", "calibrate", "deploy"])
-def test_pcp_dspark_rejects_ep_weight_filter(monkeypatch, mode):
+def _fp8_dspark_config(monkeypatch, mode):
     from test_pcp_dspark import config as dspark_config
 
     monkeypatch.setenv("HCU_VLLM_PCP_IMPL", "native")
@@ -215,6 +214,12 @@ def test_pcp_dspark_rejects_ep_weight_filter(monkeypatch, mode):
         key = "expert_map_record_path" if mode == "calibrate" else "expert_map_path"
         cfg.additional_config["hcu_static_eplb"] = {key: "/tmp/proposal.json"}
     cfg.parallel_config.enable_ep_weight_filter = False
+    return cfg, moe
+
+
+@pytest.mark.parametrize("mode", ["no-eplb", "calibrate", "deploy"])
+def test_pcp_dspark_rejects_ep_weight_filter(monkeypatch, mode):
+    cfg, moe = _fp8_dspark_config(monkeypatch, mode)
     validate_config(cfg, moe, supports_dspark=True, supports_static_eplb=True)
     cfg.parallel_config.enable_ep_weight_filter = True
     with pytest.raises(ValueError, match="--enable-ep-weight-filter"):
@@ -224,12 +229,38 @@ def test_pcp_dspark_rejects_ep_weight_filter(monkeypatch, mode):
         validate_config(cfg, moe, supports_static_eplb=True)
 
 
+@pytest.mark.parametrize("mode", ["no-eplb", "calibrate", "deploy"])
+@pytest.mark.parametrize("dspark", [False, True], ids=["no-draft", "safe-draft"])
+@pytest.mark.parametrize("target", [
+    "sharded_state", "runai_streamer_sharded", "tensorizer", "safetensors",
+])
+def test_fp8_megamoe_checks_target_loader_independently(monkeypatch, mode, dspark, target):
+    from vllm.config.load import LoadConfig
+    from hcu_vllm_das.moe import dsv41_megamoe as module
+
+    cfg, moe = _fp8_dspark_config(monkeypatch, mode)
+    cfg.load_config = LoadConfig(load_format=target)
+    if dspark:
+        cfg.speculative_config.draft_load_config = LoadConfig(load_format="safetensors")
+    else:
+        cfg.speculative_config = None
+    cfg.parallel_config.worker_cls = "auto"
+    moe.max_num_tokens = 32768
+    monkeypatch.setattr(module, "get_current_vllm_config", lambda: cfg)
+    if target == "safetensors":
+        module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    else:
+        with pytest.raises(ValueError, match=f"--load-format {target}"):
+            module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+
+
 @pytest.mark.parametrize("target,draft,blocked", [
     ("safetensors", "sharded_state", "sharded_state"),
     ("safetensors", "runai_streamer_sharded", "runai_streamer_sharded"),
     ("auto", "tensorizer", "tensorizer"),
     ("sharded_state", None, "sharded_state"),
     ("runai_streamer_sharded", None, "runai_streamer_sharded"),
+    ("tensorizer", None, "tensorizer"),
     ("auto", None, None),
     ("safetensors", "runai_streamer", None),
 ])
@@ -243,7 +274,8 @@ def test_fp8_megamoe_checks_effective_dspark_loader(target, draft, blocked):
         draft_load_config=LoadConfig(load_format=draft) if draft else None,
     )
     if blocked:
-        with pytest.raises(ValueError, match=f"DSpark.*{blocked}"):
+        owner = "DSpark" if draft else "target"
+        with pytest.raises(ValueError, match=f"{owner}.*{blocked}"):
             validate_config(cfg, moe, supports_dspark=True)
     else:
         validate_config(cfg, moe, supports_dspark=True)

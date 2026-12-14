@@ -22,6 +22,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynami
 from vllm.platforms import current_platform
 
 from ..dsv41.profile_worker import profile_token_capacity
+from ..pcp_weight_loading import pcp_load_error
 
 
 def validate_config(config, moe, *, supports_swa_bounded_replay=False,
@@ -34,6 +35,11 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
         raise ValueError(f"V41 MegaMoE requires TP1/DP1/PP1/PCP{pcp_size}/EP{pcp_size}")
     if not config.model_config.enforce_eager or p.enable_dbo:
         raise ValueError("V41 MegaMoE currently requires eager execution without DBO")
+    # A draft override can hide the target loader. Validate the target even
+    # without speculative decoding or a static expert placement.
+    error = pcp_load_error(getattr(config, "load_config", None), "V41 PCP MegaMoE target")
+    if error:
+        raise ValueError(error)
     spec = config.speculative_config
     if spec is not None:
         if (not supports_dspark or getattr(spec, "method", None) != "dspark"

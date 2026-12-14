@@ -7,6 +7,7 @@ import copy
 from .dspark_capacity import token_capacity
 from .dsv41.profile_worker import HT_FIXED_CAPACITY_KEY, HT_SENDER_INT8_KEY
 from .layer_split_config import KEY as LAYER_SPLIT_KEY
+from .pcp_weight_loading import pcp_load_error
 
 _KEY = '_hcu_dsv41_pcp_dspark_draft'
 
@@ -23,15 +24,9 @@ def validate_draft_loading(cfg, load_config):
             'PCP DSpark cannot use --enable-ep-weight-filter: the draft expert '
             'partition can differ from the checkpoint filter. Disable EP weight filtering.')
 
-    load_format = load_config.load_format
-    if load_format in ('sharded_state', 'runai_streamer_sharded'):
-        raise ValueError(
-            f'PCP DSpark cannot load draft weights with {load_format}: TP/PP shard '
-            'names do not distinguish PCP ranks. Use safetensors for the draft.')
-    if load_format == 'tensorizer':
-        raise ValueError(
-            'PCP DSpark cannot load draft weights with tensorizer: required layer '
-            'post-load hooks are bypassed. Use safetensors for the draft.')
+    error = pcp_load_error(load_config, 'PCP DSpark draft', option='draft_load_config.load_format')
+    if error:
+        raise ValueError(error)
 
 
 def draft_config(cfg):

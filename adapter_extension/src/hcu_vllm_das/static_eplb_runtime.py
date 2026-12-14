@@ -32,6 +32,7 @@ import torch
 
 from .static_eplb import StaticEplbPlan, load_static_eplb_plan
 from .static_eplb_dispatch import REPLICA_ORDER_BUILDERS
+from .pcp_weight_loading import pcp_load_error
 from .hy4_static_scope import applies as is_hy4_static, owns_layer as owns_hy4_layer
 
 _CONFIG_KEY = 'hcu_static_eplb'
@@ -168,19 +169,10 @@ def validate_config(cfg) -> bool:
     # can distribute checkpoint weights to the mapped physical slots.
     if not options.recording and getattr(p, 'enable_ep_weight_filter', False):
         errors.append('static EPLB deployment cannot use --enable-ep-weight-filter')
-    load_format = getattr(getattr(cfg, 'load_config', None), 'load_format', None)
-    if load_format == 'tensorizer':
-        # Core's logical-weight branch skips layer post-load hooks. Its
-        # native snapshot branch also skips model post-load and weight fan-out.
-        errors.append('static EPLB deployment and calibration cannot use --load-format '
-                      'tensorizer: required weight post-processing hooks are bypassed; '
-                      'use --load-format safetensors')
-    if load_format in ('sharded_state', 'runai_streamer_sharded'):
-        # ShardedStateLoader keys files by TP/PP, so PCP ranks can load
-        # identical expert slots even during identity-layout calibration.
-        errors.append('static EPLB deployment and calibration cannot use --load-format '
-                      f'{load_format}: pre-sharded weights lack PCP rank selection and '
-                      'bypass logical-to-physical expert placement; use --load-format safetensors')
+    load_error = pcp_load_error(getattr(cfg, 'load_config', None),
+                                'static EPLB deployment and calibration')
+    if load_error:
+        errors.append(load_error)
     if p.all2all_backend != 'deepep_high_throughput':
         errors.append('static EPLB is validated only with deepep_high_throughput')
     # MegaMoE consumes Core's physical expert IDs. Keep each enabled model

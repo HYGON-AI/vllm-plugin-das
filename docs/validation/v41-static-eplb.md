@@ -67,10 +67,11 @@ calibration or without static EPLB. The checkpoint filter can partition
 384 experts while the draft uses only 128. The draft keeps its own expert
 partition even though its attention runs with PCP1.
 
-Check `draft_load_config` in `--speculative-config` if you override the
-target loader. PCP DSpark rejects `sharded_state`, `runai_streamer_sharded`
-and `tensorizer` for the draft, whether inherited or explicitly selected.
-For a standard safetensors checkpoint, leave the draft override unset.
+PCP MegaMoE checks the target's `--load-format` even when static EPLB and
+DSpark are disabled. It rejects `sharded_state`, `runai_streamer_sharded`
+and `tensorizer`. DSpark checks its own effective loader independently.
+Setting `draft_load_config` in `--speculative-config` only changes the draft
+loader. For a standard safetensors checkpoint, leave the draft override unset.
 
 Use a logical checkpoint with `--load-format safetensors` for both calibration
 and deployment. Static EPLB rejects `sharded_state` and `runai_streamer_sharded`
