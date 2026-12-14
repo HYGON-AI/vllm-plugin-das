@@ -111,3 +111,53 @@ with10 existing skips. Core/Adapter remain source overlays with recorded
 installed native binaries; a fully installed-stack model run remains unqualified.
 Evidence for the final source is under
 `run/migration-20261210_200218/final-v5-20261210_211808/`.
+
+## PR #657 review fixes (2026-12-14)
+
+The follow-up to `74625a9c` addresses the two P2 findings and the P3 numerical
+coverage finding. No additional P1 defect was established in this review.
+
+- Move the gfx938-only native suite to
+  `tests/vllm033/gfx938/test_deepseek_v3_channel_fp8_hcu.py`. The real CI selector
+  now includes it in `device-gfx938`, not `device`/gfx936 or `portable`. A stdlib
+  regression checks both device selections; the genuine-device assertion and
+  strict no-skip hardware gate remain unchanged.
+- Reject absent or null weight/input-activation schemes with the existing
+  actionable channel-FP8 configuration error, before constructing the provider.
+  W8A16 remains unsupported by this scoped leaf; it no longer raises an incidental
+  `AttributeError` or `KeyError`. Regressions cover both fields and a real
+  weight-only checkpoint parsed through Core's compressed-tensors configuration.
+- Use deterministic positive FP32 scales varying across both experts and output
+  channels for both projections. Frozen pre-pack scale copies must match both
+  the original and prepared tensors exactly. Four negative controls deliberately
+  broadcast an expert or channel scale for either projection and must fail the
+  unchanged numerical gate.
+
+The first nonuniform-scale run exposed two out-of-tolerance elements among
+7,340,032 outputs at 1024 tokens. Keep that failing log. The old FP32 reference
+dequantized inputs before GEMM; ASM instead consumes FP8 codes and separate
+scales. The independent Torch reference now performs FP32 code-domain GEMMs,
+then applies token/channel scales at the GEMM boundary. A probe using the same
+seeded inputs records two mismatches with the old order and zero with the
+code-domain reference. This is a reference-arithmetic correction, not a change
+to the production kernel, backend, dtype, scale values or error thresholds.
+Broadcast negative controls preserve RNG state, retaining the original seeded
+native/Graph cases. Pointwise rtol/atol remain 0.02 and relative L2 remains below
+0.02; Graph replay still requires exact equality with eager output.
+
+Follow-up validation:
+
+- CPU scoped dispatch, official parsing, retained-storage reload, shared FP8 API
+  and SlimQuant lifecycle regressions: **123 passed, 10 HCU cases deselected**.
+- CI device classification, mixed-tier selection and release selection:
+  **28 passed**. The actual `--list` outputs are retained separately.
+- nmz10 gfx938 physical GPU7, strict `-m hcu --strict-markers` native suite:
+  **16 passed, zero skips**, covering four broadcast negative controls, nine
+  token sizes from 1 to 8192, and three changed-input/routing Graph cases.
+  Only GPU7 was exposed; the other workload on GPU0 was not stopped or reused.
+
+Evidence is under the dedicated project's
+`run/pr657-review-fixes-20261214/`, including the initial failures and the
+reference-order probe. This follow-up does not rerun the TP8 model, HumanEval,
+maximum-context boundary or fully installed-stack CI. The historical final
+153/164 score and all earlier qualification boundaries remain unchanged.

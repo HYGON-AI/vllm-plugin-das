@@ -10,6 +10,14 @@ spec.loader.exec_module(runner)
 
 
 class HardwareClassificationTests(unittest.TestCase):
+    def test_deepseek_channel_fp8_runs_only_on_gfx938(self):
+        name = 'tests/vllm033/gfx938/test_deepseek_v3_channel_fp8_hcu.py'
+        self.assertIn(name, runner.test_files('device-gfx938'))
+        self.assertNotIn(name, runner.test_files('device'))
+        self.assertNotIn(name, runner.test_files('portable'))
+        self.assertNotIn('tests/vllm033/test_deepseek_v3_channel_fp8_hcu.py',
+                         runner.test_files('device'))
+
     def test_workspace_and_masked_experts_are_native_contracts(self):
         for name in ('test_hy4_prefill_workspace_gpu.py', 'test_minimax31_ll_gpu.py'):
             with self.subTest(name=name):

@@ -121,6 +121,37 @@ def test_incompatible_fp8_scheme_is_not_admitted(deployment):
     assert calls == []
 
 
+@pytest.mark.parametrize('component', ['weights', 'input_activations'])
+@pytest.mark.parametrize('missing', [False, True])
+def test_incomplete_fp8_scheme_is_rejected_before_provider(deployment, component, missing):
+    context, config, layer, calls, sentinel = deployment
+    config.target_scheme_map = deepcopy(config.target_scheme_map)
+    scheme = config.target_scheme_map['Linear']
+    if missing:
+        scheme.pop(component)
+    else:
+        scheme[component] = None
+    with pytest.raises(ValueError, match='channel-FP8 weights and dynamic token-FP8 input'):
+        config.get_quant_method(layer, 'model.layers.3.mlp.experts')
+    assert calls == []
+
+
+def test_weight_only_checkpoint_is_rejected_after_official_ct_parsing(deployment):
+    context, config, layer, calls, sentinel = deployment
+    config = SlimQuantMarlinConfig.from_config({
+        'format': 'float-quantized', 'quant_method': 'compressed-tensors',
+        'config_groups': {'group_0': {
+            'targets': ['Linear'],
+            'weights': {'num_bits': 8, 'type': 'float', 'strategy': 'channel',
+                        'symmetric': True, 'dynamic': False},
+        }},
+    })
+    assert config.target_scheme_map['Linear']['input_activations'] is None
+    with pytest.raises(ValueError, match='channel-FP8 weights and dynamic token-FP8 input'):
+        config.get_quant_method(layer, 'model.layers.3.mlp.experts')
+    assert calls == []
+
+
 def test_compile_factor_is_source_bound_and_changed_owner_is_fatal(monkeypatch):
     envs = SimpleNamespace(environment_variables={})
     monkeypatch.setattr(policy, 'import_module', lambda name: envs)

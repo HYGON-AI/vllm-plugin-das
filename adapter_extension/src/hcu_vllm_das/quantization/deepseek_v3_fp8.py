@@ -79,9 +79,10 @@ def get_quant_method(config, layer, prefix):
     if schemes[0] is None or any(scheme != schemes[0] for scheme in schemes[1:]):
         raise ValueError("DeepSeek AITER requires identical non-ignored expert schemes")
     scheme = schemes[0]
-    weight, activation = scheme["weights"], scheme["input_activations"]
+    weight, activation = scheme.get("weights"), scheme.get("input_activations")
     if not (
-        scheme["format"] == "float-quantized" and scheme.get("output_activations") is None
+        weight is not None and activation is not None
+        and scheme["format"] == "float-quantized" and scheme.get("output_activations") is None
         and weight.type == activation.type == "float"
         and weight.num_bits == activation.num_bits == 8
         and weight.strategy == "channel" and activation.strategy == "token"
