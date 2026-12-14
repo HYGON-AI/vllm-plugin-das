@@ -93,8 +93,12 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         try:
             if self._backend == "deepep_auto":
                 parallel = self.moe.moe_parallel_config
+                speculative = self._config.speculative_config
+                speculative_tokens = (
+                    speculative.num_speculative_tokens if speculative is not None else 0
+                )
                 capacity = self._config.scheduler_config.max_num_seqs * (
-                    1 + self._config.speculative_config.num_speculative_tokens)
+                    1 + speculative_tokens)
                 ht_moe = replace(self.moe, moe_parallel_config=replace(
                     parallel, all2all_backend="deepep_high_throughput"))
                 ll_moe = replace(self.moe, moe_parallel_config=replace(
