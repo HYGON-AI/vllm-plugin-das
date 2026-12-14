@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,7 +15,9 @@ import torch
 @pytest.fixture(scope="module")
 def paged():
     path = Path(__file__).resolve().parents[2] / "vllm_hcu/model_executor/layers/step5_paged_kv.py"
-    spec = importlib.util.spec_from_file_location("step5_paged_kv_tested", path)
+    spec = importlib.util.spec_from_file_location(
+        "vllm_hcu.model_executor.layers.step5_paged_kv_tested", path
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -42,6 +46,44 @@ def test_paged_write_and_flat_read_preserve_heads_blocks_and_padding(paged, head
     assert (cache[0].float() == 0).all()
     for block in range(blocks):
         assert (raw[block * stride + heads * page * 2 * dim:(block + 1) * stride].float() == 0).all()
+
+
+@pytest.mark.parametrize("master,child,optimized", [
+    ("0", "1", False), ("false", "1", False), ("1", "0", False), ("1", "1", True),
+])
+def test_group_major_copy_obeys_custom_op_master(
+    paged, monkeypatch, master, child, optimized,
+):
+    # CPU storage with the CUDA dispatch predicate enabled. No HIP or Triton
+    # provider is needed to exercise both paths of the actual bridge.
+    class SimulatedDeviceTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("HCU_STEP5_EP8_SPARSE_GROUP_MAJOR", child)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(paged, "_FLAT_BUFFERS", {})
+    logger = ModuleType("vllm.logger")
+    logger.init_logger = Mock()
+    monkeypatch.setitem(sys.modules, logger.__name__, logger)
+    provider = ModuleType(f"{paged.__package__}.ep8_sparse_group_major")
+    provider.copy = Mock(return_value=object())
+    monkeypatch.setitem(sys.modules, provider.__name__, provider if optimized else None)
+    cache = torch.zeros((2, 4, 8, 384), dtype=torch.uint8).as_subclass(SimulatedDeviceTensor)
+    md = SimpleNamespace(num_prefills=1, num_decodes=0, seq_lens_cpu=torch.tensor([8]),
+                         block_table_np=[[1]])
+    key = torch.ones((1, 4, 192), dtype=torch.bfloat16)
+    result = paged.write_paged_kv_and_get_flat(cache, key, -key, torch.tensor([11]), metadata=md)
+    if optimized:
+        provider.copy.assert_called_once()
+        assert result is provider.copy.return_value
+    else:
+        k, v = result
+        assert torch.equal(k[11].float(), key[0].float())
+        assert torch.equal(v[11].float(), -key[0].float())
 
 
 def test_only_referenced_physical_pages_are_materialized(paged):

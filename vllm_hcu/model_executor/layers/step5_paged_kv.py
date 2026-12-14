@@ -15,6 +15,8 @@ from typing import Any
 
 import torch
 
+from vllm_hcu.platforms import envs as henvs
+
 _FLAT_BUFFERS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -93,11 +95,13 @@ def write_paged_kv_and_get_flat(
     flat_k, flat_v = _FLAT_BUFFERS[workspace_key]
     used = _read_blocks(metadata, blocks, page, base.device)
     if (
-        os.environ.get("HCU_STEP5_EP8_SPARSE_GROUP_MAJOR") == "1"
-        and base.is_cuda and base.dtype == torch.float8_e4m3fn
+        base.is_cuda and base.dtype == torch.float8_e4m3fn
         and heads == 4 and dim == 192
         and getattr(metadata, "num_prefills", 0) > 0
         and getattr(metadata, "num_decodes", 0) == 0
+        and henvs.optional_custom_op_enabled(
+            os.environ.get("HCU_STEP5_EP8_SPARSE_GROUP_MAJOR") == "1"
+        )
     ):
         from vllm.logger import init_logger
         from .ep8_sparse_group_major import copy

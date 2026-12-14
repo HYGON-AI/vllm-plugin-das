@@ -4,7 +4,9 @@ Select the backend explicitly with `--moe-backend deep_gemm_mega_moe`. Channel-F
 experts then use `deepgemm.mega` through `deepgemm_megamoe.py`. The adapter does
 not inspect the model name and does not pass private kernel/layout arguments.
 Other CLI backends retain their existing method selection. The existing
-standalone INT4 adapter remains separate because it has a different public API.
+standalone adapter continues to handle INT4 and supported DeepSeek-V4/DSpark
+PCP deployments. For example, Channel-FP8 with PCP8/DP1/TP1/EP8 in eager mode
+uses the standalone normal path. Its topology and quantization checks still apply.
 
 This is an optional **single-node D-instance** path in PR #504. Existing P/D,
 EP16 Decode and WASP128 Prefill launch profiles retain their current backends
@@ -59,8 +61,9 @@ The framework adapter itself does not make additional sizes supported.
 
 Weights must be symmetric per-channel E4M3FN with dynamic per-token FP8
 activations. Inputs must be BF16. EP is required; physical expert IDs must be
-contiguous on each rank. Bias, LoRA, PCP, sequence parallelism, EPLB, routing
-weights on the input and deferred routed-output reduction are rejected.
+contiguous on each rank. The public adapter delegates PCP selection to the
+standalone selector. It rejects bias, LoRA, sequence parallelism, EPLB,
+routing weights on the input and deferred routed-output reduction.
 Shared experts remain with the ordinary runner and its separate TP reduction.
 
 For TP replicas, the adapter partitions the current input rows into consecutive

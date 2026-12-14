@@ -29,6 +29,10 @@ def select_method(layer, quant_config, moe):
         "compressed-tensors", "slimquant_compressed_tensors_marlin",
     ):
         return None
+    # PCP uses the standalone adapter's rank-local inputs and normal mode.
+    # Let that selector validate the model, topology and quantization once.
+    if moe.pcp_size > 1:
+        return None
     from compressed_tensors.quantization import QuantizationStrategy
     from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
     if should_ignore_layer(layer.layer_name, ignore=quant_config.ignore,
@@ -50,8 +54,8 @@ def select_method(layer, quant_config, moe):
     parallel = config.parallel_config
     if not parallel.enable_expert_parallel or parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("deepgemm.mega requires EP and currently rejects EPLB/DBO")
-    if moe.has_bias or moe.is_lora_enabled or moe.pcp_size > 1 or moe.is_sequence_parallel:
-        raise ValueError("deepgemm.mega does not support bias, LoRA, PCP or sequence parallelism")
+    if moe.has_bias or moe.is_lora_enabled or moe.is_sequence_parallel:
+        raise ValueError("deepgemm.mega does not support bias, LoRA or sequence parallelism")
     if moe.in_dtype != torch.bfloat16 or moe.skip_final_all_reduce:
         raise ValueError("deepgemm.mega requires BF16 inputs and finalized routed output")
     if getattr(layer, "apply_router_weight_on_input", False):

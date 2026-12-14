@@ -23,8 +23,11 @@ python -m pip install --no-deps --force-reinstall dist/vllm_hcu-*.whl
 cp scripts/step5_dualnode/config.env.example scripts/step5_dualnode/config.env
 ```
 
-Fill the two node addresses, interfaces, model/tokenizer paths, asset root and
-local cache directory. Use the same wheel and asset contents on both nodes.
+Replace the documentation addresses in `NODE_IPS` with the head and peer IPs
+in that order. Set `IFACE`, `IB_HCA` (comma-separated RDMA device:port pairs),
+both GPU orders, model/tokenizer paths, asset root and local cache directory.
+Check the Decode-specific DeepEP device-to-HCA mapping in `decode.env` against
+each node's logical device order. Use the same wheel and assets on both nodes.
 Both Prefill profiles use AITER `hipb_mm` with hipBLASLt's default algorithm
 selection for FP8 dense GEMM. Install matching DTK hipBLASLt and device
 libraries on both nodes.
