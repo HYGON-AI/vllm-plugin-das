@@ -240,6 +240,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if self.rejection_sample_method == "synthetic":
             if family != "hy_v4" or parallel.prefill_context_parallel_size != 1:
                 raise ValueError("Unsupported DFly synthetic mode: requires standard HY4 DP16 decode")
+            # Core's mean length includes the one non-draft output token.
             self.synthetic_acceptance_rates = self._resolve_synthetic_acceptance_rates(
                 n, self.synthetic_acceptance_rates, self.synthetic_acceptance_length)
             self.synthetic_acceptance_length = None

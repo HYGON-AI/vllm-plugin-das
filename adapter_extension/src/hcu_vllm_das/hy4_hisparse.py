@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Explicit eager HiSparse activation for native sparse HY4."""
+from hcu_adapter.extensions import ExtensionSpec
+
+
+def activate(context):
+    if (
+        "hy4-hisparse" not in context.requested_capabilities
+        and "das_hcu_hy4_hisparse" not in context.requested_extensions
+    ):
+        return
+    from .models.hy_v4_flash import hisparse_config_compat, hisparse_planner_compat
+    from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
+
+    ensure_hisparse_ops()
+    hisparse_planner_compat.install_compat()
+    hisparse_config_compat.install_compat()
+
+
+def check_health():
+    from .models.hy_v4_flash import hisparse_config_compat, hisparse_planner_compat
+
+    if hisparse_planner_compat._state is None:
+        return
+    hisparse_planner_compat.check_health()
+    hisparse_config_compat.check_health()
+
+
+def extension_spec():
+    return ExtensionSpec(
+        name="das-hcu-hy4-hisparse",
+        api_version=1,
+        priority=104,
+        capabilities=frozenset({"hy4-hisparse"}),
+        activate=activate,
+        check_health=check_health,
+    )
