@@ -71,6 +71,7 @@ def require_published():
             if any(getattr(module, name) is not function
                    for module, name, function in _published.bindings):
                 _fatal()
+            import_module('hcu_vllm_das.minimax_precision').check_health()
             if (sys.modules.get(_CHIP_INFO) is not _published.chip_info
                     or _published.chip_info.get_gfx() != _published.architecture):
                 _fatal()
@@ -137,9 +138,14 @@ def _prepare_identity(native, moe, architecture):
                import_module('hcu_vllm_das.moe.int8_asm'),
                import_module('hcu_vllm_das.moe.int8_routes'),
                import_module('hcu_vllm_das.moe.int8_identity'),
+               import_module('hcu_vllm_das.moe.minimax_int8_boltops'),
+               import_module('hcu_vllm_das.minimax_precision'),
                import_module(__name__)]
     modules += [jit.get_module(name) for name in ('module_cpp_api', 'module_moe_asm')]
     files = {module.__name__: module.__file__ for module in modules}
+    from .moe.minimax_int8_boltops import identity_files
+
+    files.update(identity_files())
     asm_dir = _getenv(b'AITER_ASM_DIR')
     if (not asm_dir or not os.path.isabs(asm_dir) or not asm_dir.endswith(b'/')
             or asm_dir != os.fsencode(jit.get_asm_dir())):
@@ -213,6 +219,7 @@ def activate(context):
             # A public registration may mutate before raising. From this point
             # every failure is process-fatal, including optional discovery.
             committing = True
+            import_module('hcu_vllm_das.minimax_precision').install()
             backend = registry.register_int8_moe_backend('aiter', HcuAiterInt8Experts, convert_weights)
             envs.environment_variables[FACTOR] = compile_factor
             _published = _Publication(os.getpid(), backend, identity, bindings, detection.architecture, chip_info, asm_dir)

@@ -1,0 +1,350 @@
+"""CPU contracts for the model-scoped complete BoltOps fallback."""
+
+from dataclasses import replace
+import inspect
+from types import CellType, CodeType, FunctionType, ModuleType, SimpleNamespace
+import sys
+
+import pytest
+import torch
+
+from test_aiter_int8_public import config
+from hcu_vllm_das.moe import fused_moe_aiter as dispatch
+from hcu_vllm_das.moe import int8_experts
+from hcu_vllm_das.moe import minimax_int8_boltops as owner
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+
+def target_config():
+    parallel = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=8)
+    return config(num_experts=256, num_logical_experts=256, num_local_experts=32,
+                  hidden_dim=3072, intermediate_size=1536, experts_per_token=8,
+                  moe_parallel_config=parallel)
+
+
+def quant_config():
+    return SimpleNamespace(use_int8_w8a8=True, per_act_token_quant=True,
+                           w1_scale=None, w2_scale=None, w1_bias=None, w2_bias=None,
+                           w1_zp=None, w2_zp=None, a1_scale=None, a2_scale=None)
+
+
+@pytest.mark.parametrize('architecture,accepted', [('gfx936', True), ('gfx938', False),
+                                                 ('gfx950', False)])
+def test_geometry_has_a_separate_hardware_gate(architecture, accepted):
+    assert owner.target_geometry(target_config(), architecture) is accepted
+
+
+@pytest.mark.parametrize('field,value', [('num_experts', 512), ('num_local_experts', 128),
+    ('hidden_dim', 2048), ('intermediate_size_per_partition', 512),
+    ('experts_per_token', 4), ('in_dtype', torch.float16)])
+def test_other_expert_geometries_keep_core(field, value):
+    configuration = target_config()
+    setattr(configuration, field, value)
+    assert not owner.target_geometry(configuration, 'gfx936')
+
+
+@pytest.mark.parametrize('field,value', [('use_ep', False), ('ep_size', 2), ('tp_size', 2),
+    ('dp_size', 2), ('pcp_size', 2), ('sp_size', 2), ('enable_eplb', True)])
+def test_other_topologies_keep_core(field, value):
+    configuration = target_config()
+    setattr(configuration.moe_parallel_config, field, value)
+    assert not owner.target_geometry(configuration, 'gfx936')
+
+
+def test_model_identity_and_public_rollback():
+    assert owner.enabled_for_model(SimpleNamespace(model_type='minimax_m2'))
+    assert not owner.enabled_for_model(SimpleNamespace(model_type='qwen3_moe'))
+    assert not owner.enabled_for_model(None)
+    assert not owner.enabled_for_model(SimpleNamespace(model_type='minimax_m2',
+                                                       minimax_int8_boltops_fallback=False))
+    with pytest.raises(ValueError, match='boolean'):
+        owner.enabled_for_model(SimpleNamespace(model_type='minimax_m2',
+                                                minimax_int8_boltops_fallback='false'))
+
+
+@pytest.mark.parametrize('placement', ['linear', 'round_robin'])
+def test_real_constructor_prepares_only_the_target_model(monkeypatch, placement):
+    from vllm import config as core_config
+    from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
+
+    prepared = object()
+    seen = []
+    monkeypatch.setattr(int8_experts, '_require_active', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda *args: 'gfx936')
+    monkeypatch.setattr(owner, 'prepare', lambda: seen.append('prepare') or prepared)
+    for model_type in ('qwen3_moe', 'minimax_m2'):
+        monkeypatch.setattr(core_config, 'get_current_vllm_config', lambda: SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+            parallel_config=SimpleNamespace(expert_placement_strategy=placement)))
+        quantization = int8_w8a8_moe_quant_config(
+            w1_scale=torch.empty((32, 3072, 1), device='meta'),
+            w2_scale=torch.empty((32, 3072, 1), device='meta'),
+            a1_scale=None, a2_scale=None, per_act_token_quant=True)
+        experts = int8_experts.HcuAiterInt8Experts(target_config(), quantization)
+        assert experts._triton_fallback is (
+            prepared if model_type == 'minimax_m2' and placement == 'linear' else None)
+        output = torch.empty((1, 3072), dtype=torch.bfloat16, device='meta')
+
+        def dispatch_leaf(**arguments):
+            assert arguments['fallback_impl'] is experts._triton_fallback
+            assert arguments['asm_only'] is True
+            assert arguments['allow_ep_global_profile'] is False
+            return output
+
+        monkeypatch.setattr(dispatch, 'apply_aiter_int8_moe', dispatch_leaf)
+        experts.apply(output, output, torch.empty((32, 3072, 3072), dtype=torch.int8,
+                      device='meta'), torch.empty((32, 3072, 1536), dtype=torch.int8,
+                      device='meta'), torch.empty((1, 8), device='meta'),
+                      torch.empty((1, 8), dtype=torch.int32, device='meta'),
+                      experts.moe_config.activation, 256,
+                      torch.empty((256,), dtype=torch.int32, device='meta'),
+                      None, None, None, None, None, False)
+    assert seen == (['prepare'] if placement == 'linear' else [])
+
+
+@pytest.mark.parametrize('ep_size,experts_count,hidden_dim,intermediate_size,asm_only', (
+    (2, 256, 2048, 512, True),
+    (8, 256, 3072, 1536, True),
+    (8, 256, 4096, 2048, False),
+    (8, 192, 4096, 1536, False),
+))
+def test_ep_profiles_preserve_dispatch_policy(monkeypatch, ep_size, experts_count,
+                                             hidden_dim, intermediate_size, asm_only):
+    from vllm import config as core_config
+    from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
+
+    monkeypatch.setattr(int8_experts, '_require_active', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda *args: 'gfx936')
+    monkeypatch.setattr(owner, 'enabled_for_model', lambda hf_config: False)
+    monkeypatch.setattr(core_config, 'get_current_vllm_config', lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=None)))
+    parallel = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True,
+                       ep_size=ep_size)
+    local_experts = experts_count // ep_size
+    configuration = config(
+        num_experts=experts_count, num_logical_experts=experts_count,
+        num_local_experts=local_experts, hidden_dim=hidden_dim,
+        intermediate_size=intermediate_size, experts_per_token=8,
+        moe_parallel_config=parallel,
+    )
+    quantization = int8_w8a8_moe_quant_config(
+        w1_scale=torch.empty((local_experts, 2 * intermediate_size, 1), device='meta'),
+        w2_scale=torch.empty((local_experts, hidden_dim, 1), device='meta'),
+        a1_scale=None, a2_scale=None, per_act_token_quant=True,
+    )
+    experts = int8_experts.HcuAiterInt8Experts(configuration, quantization)
+    output = torch.empty((1, hidden_dim), dtype=torch.bfloat16, device='meta')
+
+    def dispatch_leaf(**arguments):
+        assert arguments['asm_only'] is asm_only
+        assert arguments['allow_ep_global_profile'] is (ep_size == 2)
+        assert arguments['fallback_impl'] is None
+        return output
+
+    monkeypatch.setattr(dispatch, 'apply_aiter_int8_moe', dispatch_leaf)
+    experts.apply(
+        output, output,
+        torch.empty((local_experts, 2 * intermediate_size, hidden_dim),
+                    dtype=torch.int8, device='meta'),
+        torch.empty((local_experts, hidden_dim, intermediate_size),
+                    dtype=torch.int8, device='meta'),
+        torch.empty((1, 8), device='meta'),
+        torch.empty((1, 8), dtype=torch.int32, device='meta'),
+        configuration.activation, experts_count,
+        torch.empty((experts_count,), dtype=torch.int32, device='meta'),
+        None, None, None, None, None, False,
+    )
+
+
+@pytest.mark.parametrize('reason', [None, 'controlled-prelaunch-rejection'])
+def test_asm_boundary_retains_fallback_without_leaking_private_arguments(monkeypatch, reason):
+    from hcu_vllm_das.moe import int8_asm
+
+    result = torch.ones((1, 8), dtype=torch.bfloat16)
+    received = []
+
+    def fallback(**arguments):
+        assert arguments['expert_map'] is mapping
+        received.append('fallback')
+        return result
+
+    def native(**arguments):
+        assert 'fallback_impl' not in arguments
+        assert arguments['expert_map'] is mapping
+        received.append('native')
+        return result
+
+    module = SimpleNamespace(MoeQuantType=SimpleNamespace(W8A8='int8'),
+        get_aiter_moe_config=None, aiter_moe=lambda **kwargs: pytest.fail('unexpected vendor'))
+    original_import = dispatch.import_module
+    monkeypatch.setattr(dispatch, 'import_module', lambda name: module
+        if name in ('aiter', 'aiter.moe') else original_import(name))
+    monkeypatch.setattr(int8_asm, 'unsupported_reason', lambda *args: reason)
+    monkeypatch.setattr(int8_asm, 'execute', native)
+    mapping = torch.tensor([-1, 0, 1, -1], dtype=torch.int32)
+    arguments = dict(hidden_states=result, w1=torch.ones((2, 8, 8), dtype=torch.int8),
+        w2=torch.ones((2, 8, 4), dtype=torch.int8), topk_weights=torch.ones((1, 2)),
+        topk_ids=torch.ones((1, 2), dtype=torch.int32),
+        moe_config=SimpleNamespace(solution_type='asm', config={}),
+        expert_map=mapping, global_num_experts=4, activation='silu',
+        w1_scale=None, w2_scale=None, w1_zp=None, w2_zp=None, a1_scale=None, a2_scale=None,
+        output=result, fallback_impl=fallback)
+    assert dispatch._load_aiter_api().aiter_moe(**arguments) is result
+    assert received == (['native'] if reason is None else ['fallback'])
+
+
+def test_config_miss_preserves_canonical_arguments_and_does_not_load_core(monkeypatch):
+    received = {}
+    result = torch.ones((2, 8), dtype=torch.bfloat16)
+    mapping = torch.tensor([-1, 0, 1, -1], dtype=torch.int32)
+
+    def fallback(**arguments):
+        received.update(arguments)
+        return result
+
+    monkeypatch.setattr(dispatch, '_load_triton_fallback', lambda: pytest.fail('Core selected'))
+    monkeypatch.setattr(dispatch, '_load_aiter_api', lambda: SimpleNamespace(
+        quant_type_w8a8='int8', get_config=lambda *args, **kwargs: (
+            False, SimpleNamespace(solution_type=None, config=None)),
+        aiter_moe=lambda **kwargs: pytest.fail('native selected on config miss')))
+    hidden = torch.zeros((2, 8), dtype=torch.bfloat16)
+    weight_up = torch.ones((2, 8, 8), dtype=torch.int8)
+    weight_down = torch.ones((2, 8, 4), dtype=torch.int8)
+    output = dispatch.apply_aiter_int8_moe(
+        hidden_states=hidden, w1=weight_up, w2=weight_down,
+        topk_weights=torch.ones((2, 2)), topk_ids=torch.ones((2, 2), dtype=torch.int32),
+        moe_config=SimpleNamespace(num_experts=4), quant_config=quant_config(),
+        activation='silu', expert_map=mapping, output_dtype=torch.bfloat16,
+        asm_only=True, fallback_impl=fallback)
+    assert output is result
+    assert received['hidden_states'] is hidden and received['expert_map'] is mapping
+    assert received['w1'] is weight_up and received['w2'] is weight_down
+    assert received['use_int8_w8a8'] and received['per_channel_quant']
+    assert received['global_num_experts'] == 4 and received['block_shape'] is None
+    assert not received['apply_router_weight_on_input'] and not received['use_fp8_w8a8']
+
+
+def test_provider_failure_propagates_without_core_retry(monkeypatch):
+    monkeypatch.setattr(dispatch, '_load_triton_fallback', lambda: pytest.fail('Core retry'))
+
+    def broken(**arguments):
+        raise RuntimeError('vendor failure')
+
+    with pytest.raises(RuntimeError, match='vendor failure'):
+        dispatch._triton_fallback(hidden_states=None, w1=None, w2=None,
+            topk_weights=None, topk_ids=None, activation='silu', global_num_experts=256,
+            expert_map=None, quant_config=quant_config(), implementation=broken)
+
+
+def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
+    parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                  for name in sorted(owner._ARGUMENTS)]
+
+    def function(**arguments):
+        return arguments
+
+    function.__signature__ = inspect.Signature(parameters)
+    owner.validate_abi(function)
+    for tail in ('unknown_optional', 'output_dtype'):
+        function.__signature__ = inspect.Signature(parameters + [
+            inspect.Parameter(tail, inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+        with pytest.raises(RuntimeError, match='unsupported'):
+            owner.validate_abi(function)
+    del function.__signature__
+    with pytest.raises(RuntimeError, match='unsupported ABI'):
+        owner.validate_abi(function)
+
+
+def test_missing_provider_is_not_silently_replaced(monkeypatch):
+    def unavailable(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(owner, 'import_module', unavailable)
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        owner.prepare()
+
+
+def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kwargs(monkeypatch):
+    def guard_factory(torch):
+        def decorator():
+            device = 'cpu'
+            input_is_tensor = True
+            loadName = 'fused_experts_impl'
+            return_non_tensor = False
+
+            def wrapper_custom(*args, **kwargs):
+                result = (getattr(torch.ops.boltops, loadName)(*args, **kwargs)
+                          if input_is_tensor else torch.empty(1, device=device))
+                return result[1] if return_non_tensor else result
+
+            return wrapper_custom
+
+        return decorator
+
+    torch_guard = ModuleType('boltops.utility.torch_guard')
+    torch_guard.torch_compile_guard = guard_factory
+    original_import = owner.import_module
+    monkeypatch.setattr(owner, 'import_module', lambda name: torch_guard
+        if name == 'boltops.utility.torch_guard' else original_import(name))
+
+    def nested_codes(code):
+        for constant in code.co_consts:
+            if isinstance(constant, CodeType):
+                yield constant
+                yield from nested_codes(constant)
+
+    code, = [item for item in nested_codes(torch_guard.torch_compile_guard.__code__)
+             if item.co_name == 'wrapper_custom']
+    values = dict(device='cpu', input_is_tensor=True, loadName='fused_experts_impl',
+                  return_non_tensor=False, torch=torch)
+    function = FunctionType(code, torch_guard.__dict__, closure=tuple(
+        CellType(values[name]) for name in code.co_freevars))
+    schema = SimpleNamespace(name='boltops::fused_experts_impl', arguments=[
+        SimpleNamespace(name=name, kwarg_only=False, default_value=None,
+                        has_default_value=lambda: False) for name in sorted(owner._ARGUMENTS)])
+    monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(
+        fused_experts_impl=SimpleNamespace(default=SimpleNamespace(_schema=schema))))
+    owner.validate_abi(function)
+    schema.arguments.append(SimpleNamespace(name='unknown', kwarg_only=False,
+                            default_value=None, has_default_value=lambda: True))
+    with pytest.raises(RuntimeError, match='unsupported ABI'):
+        owner.validate_abi(function)
+    foreign = FunctionType(code, dict(torch_guard.__dict__), closure=function.__closure__)
+    with pytest.raises(RuntimeError, match='unsupported ABI wrapper'):
+        owner.validate_abi(foreign)
+
+
+def test_prepared_owner_refuses_replacement_and_fork(monkeypatch):
+    module = SimpleNamespace(fused_experts_impl=lambda **kwargs: kwargs)
+    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    prepared = owner.PreparedFallback(module, module.fused_experts_impl, owner.os.getpid())
+    assert prepared(value=3) == {'value': 3}
+    module.fused_experts_impl = lambda **kwargs: None
+    with pytest.raises(RuntimeError, match='owner changed'):
+        prepared(value=3)
+    monkeypatch.setattr(module, 'fused_experts_impl', prepared.function)
+    monkeypatch.setattr(owner.os, 'getpid', lambda: prepared.pid + 1)
+    with pytest.raises(RuntimeError, match='owner changed'):
+        prepared(value=3)
+
+
+def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, tmp_path):
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    for filename in ('__init__.py', 'kernel.py', 'library.so', 'tuning.json',
+                     'sorting.cu', 'sorting.h', 'ignored.pyc'):
+        (root / filename).write_bytes(b'fixture')
+    monkeypatch.setattr(owner, 'find_spec', lambda name: SimpleNamespace(
+        submodule_search_locations=[str(root)]))
+    files = owner.identity_files()
+    assert set(files) == {'boltops/__init__.py', 'boltops/kernel.py',
+                          'boltops/library.so', 'boltops/tuning.json',
+                          'boltops/sorting.cu', 'boltops/sorting.h'}
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    frozen = FrozenFiles.capture(files)
+    (root / 'kernel.py').write_text('changed')
+    with pytest.raises(RuntimeError, match='files changed'):
+        frozen.validate()
+    monkeypatch.setattr(owner, 'find_spec', lambda name: None)
+    assert owner.identity_files() == {}

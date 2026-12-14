@@ -554,6 +554,23 @@ qualification is not full-model accuracy or performance acceptance.
 
 ## AITER INT8 backend
 
+MiniMax M2.5 Channel-INT8 on gfx936 with linear EP8 can retain the v0.28
+complete BoltOps fallback on a vendor configuration miss. This scoped candidate
+keeps Core loading/routing and does not change the public AITER or
+attention backend, KV precision, prefix caching or Graph configuration. Other
+models/topologies keep the existing Core fallback. See the
+[migration scope and validation boundaries](../skills/upgrading-vllm-hcu-upstream-first/references/minimax-m25-boltops.md).
+The historical complete candidate scores 150/164 HumanEval versus the fresh v0.28 baseline's
+152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat
+comparison also fails. Keep this candidate unqualified for release.
+The December 14 repair isolates batch-shape-dependent BF16 TP all-reduce
+rounding and promotes only qualified attention/MoE reductions to FP32 through
+public OOT layers, retaining BF16 outputs. It does not disable prefix caching,
+Graph or E5M2 KV. The original-command prefix/concurrency/context gates now pass,
+but fresh HumanEval scores148/164 (90.2439%), below the previous150/164 and
+baseline152/164. Keep this repaired candidate unqualified for accuracy/release;
+see the migration record for separate historical and post-repair evidence.
+
 MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton
 fallback boundaries: [validation record](../docs/validation/vllm033-minimax-m25-int8-tp8.md).
 
@@ -609,7 +626,8 @@ quant config, prepare/finalize and reductions. Preprocessed weights retain the
 official method's default refusal.
 
 Plugin composes native ASM GEMMs with Core quantization/activation semantics.
-A shape/config miss uses the official whole-call Triton fallback, including its
+A shape/config miss outside the scoped MiniMax BoltOps route uses the official
+whole-call Triton fallback, including its
 own quantization and scratch allocation. Native launch failures propagate.
 The extension publishes a content fingerprint for normal/AOT compile factors,
 binding its source, loaded native modules, ASM objects and channel config before
