@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the explicitly selected V4 Flash extension."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+from hcu_vllm_das import dsv4_prefill as port
+
+
+def config(backend="deep_gemm_mega_moe"):
+    hf = NS(model_type="deepseek_v4", num_hidden_layers=43, n_routed_experts=256,
+            num_experts_per_tok=6, hidden_size=4096, moe_intermediate_size=2048,
+            index_topk=512, head_dim=512, index_head_dim=128, num_attention_heads=64)
+    return NS(
+        parallel_config=NS(prefill_context_parallel_size=8, tensor_parallel_size=1,
+                           pipeline_parallel_size=1, data_parallel_size=1,
+                           decode_context_parallel_size=1, enable_expert_parallel=True,
+                           enable_eplb=False, enable_dbo=False, all2all_backend="deepep_high_throughput"),
+        model_config=NS(hf_config=hf, enforce_eager=True, quantization="compressed-tensors"),
+        kernel_config=NS(moe_backend=backend), use_v2_model_runner=True,
+        cache_config=NS(enable_prefix_caching=False, swa_bounded_replay=False,
+                        cache_dtype="fp8", block_size=256),
+        speculative_config=None, kv_transfer_config=None, lora_config=None,
+    )
+
+
+@pytest.mark.parametrize("backend", ["deep_gemm", "deep_gemm_mega_moe"])
+def test_scope(backend):
+    cfg = config(backend)
+    port.validate(cfg)
+    cfg.model_config.hf_config.model_type = "deepseek_v41"
+    assert not port.is_v4(cfg)
+    with pytest.raises(ValueError):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("owner,key,value", [
+    ("parallel_config", "prefill_context_parallel_size", 4),
+    ("parallel_config", "enable_eplb", True),
+    ("model_config", "enforce_eager", False),
+    ("kernel_config", "moe_backend", "auto"),
+    ("cache_config", "enable_prefix_caching", True),
+    ("cache_config", "cache_dtype", "auto"),
+    ("model_config", "quantization", "fp8"),
+])
+def test_unreviewed_config(owner, key, value):
+    cfg = config()
+    setattr(getattr(cfg, owner), key, value)
+    with pytest.raises(ValueError):
+        port.validate(cfg)
+
+
+def test_no_shape_inference_from_name():
+    cfg = config()
+    cfg.model_config.hf_config.n_routed_experts = 384
+    with pytest.raises(ValueError):
+        port.validate(cfg)
+
+
+def test_publication(monkeypatch):
+    class Registry:
+        models = {port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH)}
+
+        @classmethod
+        def register_model(cls, name, path):
+            mod, symbol = path.split(":")
+            cls.models[name] = NS(module_name=mod, class_name=symbol)
+
+    monkeypatch.setattr(port, "_registry", lambda: Registry)
+    monkeypatch.setattr(port, "_entry", None)
+    context = NS(requested_extensions=set(), requested_capabilities=set())
+    with pytest.raises(RuntimeError):
+        port.activate(context)
+    context.requested_extensions.add(port.ENTRY)
+    port.activate(context)
+    port.activate(context)
+    port.check_health()
+    Registry.models[port.ARCH] = object()
+    with pytest.raises(RuntimeError):
+        port.check_health()
+
+
+def test_flash_methods_do_not_inherit_v41_replay_or_draft_support():
+    from hcu_vllm_das.models.dsv4_prefill import V4DeepGemm, V4MegaMoE
+
+    for method in (V4DeepGemm, V4MegaMoE):
+        assert method.supports_static_eplb
+        assert not method.supports_swa_bounded_replay
+        assert not method.supports_dspark
+
+
+def test_v4_placement_and_mega_geometry(monkeypatch):
+    from hcu_vllm_das.moe.dsv41_megamoe import validate_config
+    from test_dsv41_megamoe_cpu import mega_config
+
+    cfg = config()
+    cfg.parallel_config.enable_elastic_ep = False
+    cfg.parallel_config.expert_placement_strategy = "linear"
+    plan = dict(expert_map_path="unused", static_dispatch_policy="locality_fair",
+                num_redundant_experts=16)
+    cfg.additional_config = {"hcu_static_eplb": plan}
+    monkeypatch.setattr(port, "check_health", lambda: None)
+    _, moe = mega_config()
+    moe.num_experts, moe.num_logical_experts = 272, 256
+    moe.hidden_dim, moe.intermediate_size_per_partition = 4096, 2048
+    validate_config(cfg, moe, supports_static_eplb=True, v4_flash=True)
+    with pytest.raises(ValueError):
+        validate_config(cfg, moe, supports_static_eplb=True)
+    moe.num_experts = 256
+    with pytest.raises(ValueError):
+        validate_config(cfg, moe, supports_static_eplb=True, v4_flash=True)
+    plan["num_redundant_experts"] = 0
+    with pytest.raises(ValueError):
+        validate_config(cfg, moe, supports_static_eplb=True, v4_flash=True)
+
+
+def test_local_slots_and_global_compressor_order(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_attention as attention
+
+    class Base:
+        def build(self, prefix, cm):
+            return cm
+
+    class Builder(attention._LocalSlots, Base):
+        pass
+
+    monkeypatch.setattr(attention, "get_pcp_group", lambda: NS(world_size=2, rank_in_group=1))
+    slots = torch.tensor([0, 1, 6, -1, 2, 3, 4, 5])
+    cm = NS(slot_mapping=slots, replace=lambda **kwargs: NS(**kwargs))
+    assert Builder().build(0, cm).slot_mapping.tolist() == [2, 3, 4, 5]
+    assert cm.slot_mapping is slots
+    positions = torch.arange(7)
+    data = torch.stack((slots, slots + 10), -1)
+    meta = {"_v4_restore": (lambda x: x[[0, 1, 4, 5, 6, 7, 2]], positions)}
+    monkeypatch.setattr(attention, "get_forward_context", lambda: NS(attn_metadata=meta))
+    scores, pos, _ = attention._global_scores(None, (data, None, None))
+    torch.testing.assert_close(scores, torch.stack((positions, positions + 10), -1))
+    assert pos is positions
+
+
+def test_constructor_isolation():
+    from hcu_vllm_das.models import dsv4_prefill as owned
+    from vllm.models.deepseek_v4.amd import model as native
+
+    assert owned.V4MoE.forward is native.DeepseekV4MoE.forward
+    assert owned.V4Backbone.load_weights is native.DeepseekV4Model.load_weights
+    assert native.DeepseekV4DecoderLayer.__init__.__globals__["DeepseekV4MoE"] is native.DeepseekV4MoE
+    assert owned.V4Decoder.__init__.__globals__["DeepseekV4MoE"] is owned.V4MoE
+
+
+def test_profile_worker_retains_load_seam(monkeypatch):
+    from hcu_adapter.bridges.vllm_model_load import _fp8_pcp_worker_inherits_load_seam
+    from hcu_vllm_das.dsv41.profile_worker import WORKER, profile_token_capacity
+
+    cfg = config()
+    cfg.parallel_config.worker_cls = WORKER
+    cfg.scheduler_config = NS(max_num_batched_tokens=32768, max_num_seqs=64)
+    monkeypatch.setattr(port, "check_health", lambda: None)
+    assert _fp8_pcp_worker_inherits_load_seam(WORKER)
+    assert not _fp8_pcp_worker_inherits_load_seam("unverified.V4Worker")
+    assert profile_token_capacity(cfg, 8, 32768) == 4224
+    cfg.parallel_config.worker_cls = "auto"
+    assert profile_token_capacity(cfg, 8, 32768) == 32768
+
+
+def test_v4_bf16_gate_keeps_return_contract():
+    import torch
+    from hcu_vllm_das.models.dsv4_prefill import V4Gate
+
+    x = torch.tensor([[1.5, 0.125], [-0.25, 1.75]], dtype=torch.bfloat16)
+    w = torch.tensor([[0.375, 0.25], [0.2, -0.1]], dtype=torch.bfloat16)
+    gate = NS(weight=w, allow_cublas_router_gemm=True, _return=lambda t: (t, None))
+    logits, bias = V4Gate.forward(gate, x)
+    assert bias is None and logits.dtype == torch.float32
+    torch.testing.assert_close(logits, (x.float() @ w.float().T).bfloat16().float(),
+                               rtol=0, atol=0)
+
+
+def test_pcp_compressor_instance_scope():
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    hooks = []
+    layer = NS(state_cache=NS(), register_forward_pre_hook=hooks.append)
+    attn._bind_global_compressor(layer)
+    assert layer.state_cache.get_attn_backend().supports_pcp()
+    assert not attn.CompressorBackend.supports_pcp()
+    assert hooks == [attn._global_scores]
+
+
+def test_swa_selects_mixed_warmup_metadata():
+    from hcu_vllm_das.models import dsv4_attention as attn
+    builder = attn.V4Attention.swa_backend_cls.get_builder_cls()
+    assert issubclass(builder, attn.rocm.DeepseekV4ROCMAiterSparseSWAMetadataBuilder)
+
+
+def test_replicated_writes_keep_local_queries(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    pos = torch.tensor([0, 1, 2, 16, 17])
+    batch = NS(num_tokens=5, num_reqs=2, positions=pos, idx_mapping=torch.arange(2),
+               query_start_loc=torch.tensor([0, 3, 5]), seq_lens=torch.tensor([3, 18]))
+    slots = torch.arange(15).view(3, 5)
+    blocks = [torch.zeros(2, 1, dtype=torch.int32) for _ in range(3)]
+    state = object.__new__(attn.V4State)
+    state.runner = NS(pcp_manager=NS(global_batch=batch, restore_hidden_states=lambda x: x),
+                      block_tables=NS(gather_block_tables=lambda *_: blocks,
+                                      compute_slot_mappings=lambda *_: slots))
+    comp = object.__new__(attn.CompressorMetadata)
+    swa = object.__new__(attn.DeepseekSparseSWAMetadata)
+    local = torch.tensor([1])
+    swa.slot_mapping = local
+    index = NS(slot_mapping=local, block_table=local)
+    metadata = dict(comp=comp, swa=swa, index=index)
+    monkeypatch.setattr(attn.DefaultModelState, 'prepare_attn', lambda *a, **kw: metadata)
+    monkeypatch.setattr(attn, 'get_compressed_slot_mapping',
+                        lambda n, slot, start, lens, table, size, ratio: slot // ratio)
+    groups = [[NS(layer_names=[name], kv_cache_spec=NS(tokens_per_state=4, num_states=64))]
+              for name in metadata]
+    result = state.prepare_attn(NS(pcp=True), None, None, None, groups, None)
+    assert comp.token_to_req_indices.tolist() == [0, 0, 0, 1, 1]
+    assert comp.block_table is blocks[0] and comp.num_decode_tokens == 0
+    assert torch.equal(comp.slot_mapping, slots[0])
+    assert torch.equal(swa.cache_slot_mapping, slots[1]) and swa.slot_mapping is local
+    assert torch.equal(index.slot_mapping, slots[2] // 4) and index.block_table is local
+    assert torch.equal(result['_v4_restore'][1], pos)
+
+
+def test_idle_pcp_rank_skips_empty_attention_only():
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import V4Attention
+
+    assert V4Attention._forward_decode(None, q=torch.empty(0, 64, 512)) == 0
+
+
+@pytest.mark.parametrize("rows,columns", [(256, 1024), (4096, 8192), (2304, 12800), (4096, 24576)])
+def test_v4_mqa_window_scores(rows, columns):
+    import torch
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    from hcu_vllm_das.models import dsv4_attention as attention
+    from hcu_adapter.bridges.vllm_dsv41 import indexer as bridge
+
+    owner, scorer, indexer = attention._v4_indexer()
+    scores = indexer.__globals__["_indexer"].__globals__["rocm_fp8_mqa_logits"]
+    assert scores is not bridge.prefill_logits and owner.fp8_mqa_logits is scorer
+    rng = torch.Generator(device="cuda").manual_seed(20261213)
+    q = torch.randn(rows, 64, 128, device="cuda", generator=rng).to(torch.float8_e4m3fn)
+    k = torch.randn(columns, 128, device="cuda", generator=rng).to(q.dtype)
+    w = torch.randn(rows, 64, device="cuda", generator=rng) / 128
+    scales = torch.rand(columns, 1, device="cuda", generator=rng)
+    half = columns // 2
+    starts = (torch.arange(rows, device="cuda", dtype=torch.int32) // (rows // 2)) * half
+    ends = starts + half
+    logits = scores(q, (k, scales), w, starts, ends)
+    assert logits.shape == (rows, columns) and logits.dtype == torch.float32
+    top = torch.full((rows, 512), -1, device="cuda", dtype=torch.int32)
+    torch.ops._C.top_k_per_row_prefill(logits, starts, ends, top, rows, *logits.stride(), 512)
+    # Only the specified key interval is defined. Top-k returns relative indices.
+    for i, start in ((0, 0), (rows - 1, half)):
+        region = slice(start, start + half)
+        ref = (torch.relu(q[i].float() @ k[region].float().T) * w[i, :, None]).sum(0)
+        ref *= scales[region, 0]
+        torch.testing.assert_close(logits[i, region], ref, atol=2e-5, rtol=1e-5)
+        torch.testing.assert_close(logits[i, region][top[i].long()].sort().values,
+                                   ref.topk(512).values.flip(0), atol=2e-5, rtol=1e-5)
+
+
+def test_flash_ht_does_not_replace_native_permutation():
+    from hcu_vllm_das.moe import dsv41_deepgemm as ht
+    from vllm.model_executor.layers.fused_moe import deep_gemm_utils as core
+
+    native = ht.ChannelDeepGemmExperts.permute
+    flash = ht.V4ChannelDeepGemmExperts.permute
+    assert native.__globals__["ep_scatter"] is core.ep_scatter
+    assert flash.__globals__["ep_scatter"] is ht._scatter_flash
+    assert native.__code__ is flash.__code__ is core.deepgemm_moe_permute.__code__
+
+
+def test_v4_ht_physical_scatter_activation_and_gather():
+    import torch
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    from hcu_vllm_das.moe.dsv41_deepgemm import V4ChannelDeepGemmExperts as Flash
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.modular_kernel import ExpertTokensMetadata
+
+    # Full physical rank 1, including its last slot and a non-local dummy ID.
+    rows, hidden = 513, 4096
+    experts = torch.full((272,), -1, dtype=torch.int32, device="cuda")
+    experts[34:68] = torch.arange(34, device="cuda", dtype=torch.int32)
+    topk = torch.tensor([[34, 67, 0, 0, 0, 0]], device="cuda").repeat(rows, 1)
+    counts = ExpertTokensMetadata.make_from_list([rows] + [0] * 32 + [rows], "cuda")
+    rng = torch.Generator(device="cuda").manual_seed(20261213)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16, generator=rng)
+    from hcu_vllm_das.moe.channel_fp8_prepare import V4FlashHTPrepareAndFinalize
+    prepare = NS(_do_dispatch=lambda **kw: kw)
+    config = NS(quant_dtype=torch.float8_e4m3fn, per_act_token_quant=True,
+                per_out_ch_quant=True, block_shape=None, a1_scale=None, is_scale_swizzled=False)
+    dispatch = V4FlashHTPrepareAndFinalize.prepare_async(
+        prepare, x, torch.ones_like(topk, dtype=torch.float32), topk, 272, experts, False, config)
+    assert dispatch["defer_input_quant"] and dispatch["rank_topk_ids"] is topk
+    q, scales = Flash.quantize_input(dispatch["tokens"], dispatch["token_scales"])
+    expected, ref_scale = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
+    assert torch.equal(q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scales, ref_scale)
+    perm, scale, ids, inverse, alignment = Flash.permute(
+        q, scales, topk, 34, experts, counts, block_size=hidden)
+    assert alignment == 256 and perm.shape == (1536, hidden)
+    assert torch.all((inverse[:, :2] >= 0) & (inverse[:, :2] < 1536))
+    for slot, expert in enumerate((0, 33)):
+        index = inverse[:, slot].long()
+        assert torch.all(ids[index] == expert)
+        assert torch.equal(perm.view(torch.uint8)[index], q.view(torch.uint8))
+        assert torch.equal(scale[index], scales)
+    weights = torch.tensor([[0.25, 0.75, 0., 0., 0., 0.]], device="cuda").repeat(rows, 1)
+    tmp = torch.zeros_like(perm, dtype=x.dtype)
+    tmp[inverse[:, 0].long()] = x
+    tmp[inverse[:, 1].long()] = x * 2
+    out = torch.empty_like(x)
+    Flash.reduce(tmp, topk, weights, inverse, experts, out)
+    torch.testing.assert_close(out, x * 1.75, atol=0, rtol=0)
+    tmp[:, 0], tmp[:, hidden // 2] = 16, -20
+    dest = torch.empty((1536, 2048), dtype=q.dtype, device="cuda")
+    owner = NS(quant_config=NS(gemm1_clamp_limit=10.0))
+    quant, act_scale = Flash.quantize_activation(owner, tmp, ids, None, dest)
+    assert quant.data_ptr() == dest.data_ptr()
+    valid = inverse[:, :2].long().flatten()
+    torch.testing.assert_close((quant.float() * act_scale)[valid, 0],
+                               torch.full_like(act_scale[valid, 0], -100), atol=0.1, rtol=0)
+
+
+def test_flash_ht_uses_core_shared_stream(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.runner import shared_experts
+    from hcu_vllm_das.models.dsv4_prefill import V4DeepGemm
+    from hcu_vllm_das.moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts, SharedExpertsOrder,
+    )
+
+    monkeypatch.setattr(shared_experts, "current_platform", NS(is_cuda_alike=lambda: True))
+    monkeypatch.setattr(shared_experts, "envs", NS(VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD=8))
+    method = NS(moe_kernel=NS(can_overlap_shared_experts=True))
+    assert HcuDSV41DeepGemmMethod.mk_can_overlap_shared_experts.fget(method)
+    shared = NS(_disable_shared_experts_overlap=False, _stream=object(),
+                _mk_can_overlap_shared_experts=lambda: V4DeepGemm.mk_can_overlap_shared_experts.fget(method))
+    order = SharedExperts._determine_shared_experts_order
+    hidden = NS(shape=(8, 4096))
+    assert order(shared, hidden) == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+    assert order(shared, NS(shape=(9, 4096))) == SharedExpertsOrder.NO_OVERLAP
+    shared._stream = None
+    assert order(shared, hidden) == SharedExpertsOrder.NO_OVERLAP
+
+
+@pytest.mark.parametrize("k", [4096, 2048])
+def test_v4_ht_packed_gemm(k):
+    import torch
+    if not torch.cuda.is_available() or not torch.version.hip or not getattr(
+            torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    from hcu_vllm_das.moe.dsv41_deepgemm import V4ChannelDeepGemmExperts
+
+    pack, gemm = V4ChannelDeepGemmExperts.kernels()
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    x = torch.randint(-2, 3, (512, k), generator=rng, device="cuda", dtype=torch.int8)
+    w = torch.randint(-2, 3, (2, 4096, k), generator=rng, device="cuda", dtype=torch.int8)
+    sx = torch.ones((512, 1), device="cuda")
+    sw = torch.ones((2, 4096), device="cuda")
+    sx[::2] = 0.25
+    sw[:, ::2] = 0.5
+    ids = torch.arange(2, device="cuda", dtype=torch.int32).repeat_interleave(256)
+    out = torch.empty((512, 4096), device="cuda", dtype=torch.bfloat16)
+    gemm((x.to(torch.float8_e4m3fn), sx), (pack(w.to(torch.float8_e4m3fn)), sw), out, ids)
+    expected = torch.bmm(x.float().view(2, 256, k), w.float().transpose(1, 2))
+    expected = (expected * sw[:, None, :]).view(512, -1) * sx
+    torch.testing.assert_close(out, expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_v4_ht_quant_contract():
+    import torch
+    from hcu_vllm_das.models.dsv4_prefill import V4DeepGemm, V4MegaMoE
+    from hcu_vllm_das.moe.channel_fp8_prepare import _check_quant_config
+
+    layer = NS(w13_weight_scale=torch.ones(1), w2_weight_scale=torch.ones(1), swiglu_limit=10.0)
+    config = V4DeepGemm.get_fused_moe_quant_config(V4DeepGemm, layer)
+    _check_quant_config(config)
+    assert V4MegaMoE.get_fused_moe_quant_config(V4MegaMoE, layer).is_scale_swizzled
+
+
+def test_v4_ht_config_is_local(monkeypatch):
+    import sys
+    from hcu_vllm_das.moe.channel_fp8_prepare import V4FlashHTPrepareAndFinalize
+
+    class Config:
+        def __init__(self, sms, chunk, *args):
+            self.params = (sms, chunk)
+
+        def get_nvl_buffer_size_hint(self, row_bytes, ranks):
+            return row_bytes * ranks
+
+    provider = NS(Buffer=NS(num_sms=24), Config=Config)
+    monkeypatch.setitem(sys.modules, "deep_ep", provider)
+    buf = NS(num_nvl_bytes=65536)
+    ht = V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)
+    assert ht._get_dispatch_config().params == (48, 6)
+    assert ht._get_combine_config().params == (48, 4)
+    assert provider.Buffer.num_sms == 24
+    buf.num_nvl_bytes -= 1
+    assert V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)._ht_configs is None
+    buf.num_nvl_bytes += 1
+    provider.Buffer.num_sms = 36
+    assert V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)._ht_configs is None
+
+
+@pytest.mark.parametrize("rows,expected", [
+    (1, 32), (511, 32), (512, 32), (513, 16), (1024, 16), (1025, 8), (4096, 8),
+])
+def test_flash_mhc_prefill_policy(rows, expected):
+    from hcu_vllm_das.models.dsv4_prefill import _SplitProjection
+    from types import SimpleNamespace
+
+    residual = SimpleNamespace(shape=(rows, 4, 4096))
+    def op(*args, n_splits, **kwargs):
+        return n_splits
+
+    auto = _SplitProjection(op, "auto")
+    assert auto(residual=residual) == auto(None, residual) == expected
+    mega = _SplitProjection(op, "auto", mega_moe=True)
+    assert mega(residual=residual) == mega(None, residual) == (1 if rows < 512 else 16 if rows == 512 else expected)
+    assert _SplitProjection(op, 1)(None, residual) == 1
+    assert _SplitProjection(op, 16, mega_moe=True)(None, residual) == 16
+
+
+@pytest.mark.parametrize("chunks", [1, 3, 4, 5, 36, 37])
+def test_v4_zeroing_chunk_coverage(chunks):
+    from vllm.v1.worker.utils import KVBlockZeroer
+    from hcu_vllm_das.dsv41.worker import _tune_v4_zeroing
+
+    zeroer = object.__new__(KVBlockZeroer)
+    arrays = (object(), object(), object())
+    zeroer._meta = (*arrays, chunks, 1024, 32)
+    _tune_v4_zeroing(zeroer)
+    assert zeroer._meta[:3] == arrays and zeroer._meta[-1] == 32
+    count, width = zeroer._meta[3:5]
+    assert width == (4096 if chunks >= 4 else 1024)
+    assert (count - 1) * width < chunks * 1024 <= count * width
+
+
+def test_v4_zeroing_masks_mixed_pages():
+    import torch
+    from vllm.v1.worker.utils import KVBlockZeroer
+    from hcu_vllm_das.dsv41.worker import _tune_v4_zeroing
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    zeroer = object.__new__(KVBlockZeroer)
+    zeroer.device = torch.device("cuda")
+    tensors = [torch.full((5, 6400), 7, device="cuda", dtype=torch.int32) for _ in range(3)]
+    lengths = [1023, 4096, 5121]
+    zeroer._meta = (
+        torch.tensor([x.data_ptr() for x in tensors], device="cuda", dtype=torch.uint64),
+        torch.full((3,), 6400, device="cuda", dtype=torch.int64),
+        torch.tensor(lengths, device="cuda", dtype=torch.int64), 6, 1024, 3,
+    )
+    _tune_v4_zeroing(zeroer)
+    zeroer.zero_block_ids([1, 4])
+    for x, length in zip(tensors, lengths):
+        ref = torch.full_like(x, 7)
+        ref[[1, 4], :length] = 0
+        assert torch.equal(x, ref)

@@ -26,7 +26,7 @@ from ..pcp_weight_loading import pcp_load_error
 
 
 def validate_config(config, moe, *, supports_swa_bounded_replay=False,
-                    supports_static_eplb=False, supports_dspark=False, pcp_size=8):
+                    supports_static_eplb=False, supports_dspark=False, pcp_size=8, v4_flash=False):
     p = config.parallel_config
     if (p.tensor_parallel_size != 1 or p.data_parallel_size != 1
             or p.pipeline_parallel_size != 1 or p.prefill_context_parallel_size != pcp_size
@@ -55,7 +55,8 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
         raise ValueError("V41 PCP MegaMoE token pool does not support SWA bounded replay")
     from .. import static_eplb_runtime
 
-    physical_experts = 384
+    logical_experts = 256 if v4_flash else 384
+    physical_experts = logical_experts
     options = static_eplb_runtime.read_options(config)
     if options is not None:
         if not supports_static_eplb:
@@ -63,7 +64,7 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
         static_eplb_runtime.validate_config(config)
         if not options.recording:
             physical_experts += options.num_redundant_experts
-    if (p.enable_eplb or moe.num_logical_experts != 384
+    if (p.enable_eplb or moe.num_logical_experts != logical_experts
             or moe.num_experts != physical_experts):
         raise ValueError("V41 PCP expert counts require an admitted static EPLB layout, "
                          "otherwise redundant experts and runtime EPLB are unsupported")
@@ -73,8 +74,9 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
             or moe.has_bias or moe.is_lora_enabled or not moe.is_act_and_mul
             or moe.activation.value != "silu"):
         raise ValueError("V41 MegaMoE requires BF16 gated SiLU without SP/bias/LoRA")
-    if (moe.experts_per_token, moe.hidden_dim, moe.intermediate_size_per_partition) != (6, 5120, 2304):
-        raise ValueError("V41 MegaMoE requires the vendor-compiled target shape (6, 5120, 2304)")
+    shape = (6, 4096, 2048) if v4_flash else (6, 5120, 2304)
+    if (moe.experts_per_token, moe.hidden_dim, moe.intermediate_size_per_partition) != shape:
+        raise ValueError(f"MegaMoE requires the vendor-compiled target shape {shape}")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         raise ValueError("V41 MegaMoE does not support parameterized SwiGLU")
     offload = getattr(config, "offload_config", None)
@@ -161,7 +163,7 @@ def _layer_buffer(ep, mega, device, moe, capacity, mode="fp8"):
 _PREFLIGHT_KEYS = set()
 
 
-def preflight_staging(mega, device):
+def preflight_staging(mega, device, hidden=5120):
     """Reject non-executing vendor binaries before packing model weights.
 
     Host checks are confined to this startup probe; the forward path has no
@@ -169,10 +171,10 @@ def preflight_staging(mega, device):
     """
     import os
     from types import SimpleNamespace
-    key = (os.getpid(), str(device), mega.mega_moe_preprocess)
+    key = (os.getpid(), str(device), mega.mega_moe_preprocess, hidden)
     if key in _PREFLIGHT_KEYS:
         return
-    rows, hidden, topk = 2, 5120, 6
+    rows, topk = 2, 6
     x = torch.ones((rows, hidden), dtype=torch.bfloat16, device=device)
     # BF16 values on FP8 midpoints distinguish rounded division from the
     # provider's FP32 multiply-by-reciprocal scale (3.0625 -> 0x3be00001).
@@ -340,6 +342,7 @@ class MegaKernel(mk.FusedMoEKernel):
 
 class DSV41MegaMoEMethodMixin:
     pcp_size = 8
+    v4_flash = False
     supports_swa_bounded_replay = False
     supports_static_eplb = False
     supports_dspark = False
@@ -350,7 +353,8 @@ class DSV41MegaMoEMethodMixin:
         validate_config(config, moe,
                         supports_swa_bounded_replay=self.supports_swa_bounded_replay,
                         supports_static_eplb=self.supports_static_eplb,
-                        supports_dspark=self.supports_dspark, pcp_size=self.pcp_size)
+                        supports_dspark=self.supports_dspark, pcp_size=self.pcp_size,
+                        v4_flash=self.v4_flash)
         self.buffer_capacity = self._buffer_capacity(config, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self._prefix = prefix
@@ -389,6 +393,7 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
     supports_swa_bounded_replay = True
     supports_static_eplb = True
     supports_dspark = True
+    is_scale_swizzled = True
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
         super().__init__(weight_quant, input_quant, moe, prefix)
@@ -401,7 +406,8 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
         return FusedMoEQuantConfig.make(
             torch.float8_e4m3fn, w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale, per_act_token_quant=True,
-            per_out_ch_quant=True, gemm1_clamp_limit=layer.swiglu_limit)
+            per_out_ch_quant=True, is_scale_swizzled=self.is_scale_swizzled,
+            gemm1_clamp_limit=layer.swiglu_limit)
 
     @torch.inference_mode()
     def _process_weights(self, layer):
@@ -409,7 +415,7 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
             self._failure = "MegaMoE packed weights cannot be postprocessed twice; restart for reload"
             raise RuntimeError(self._failure)
         mega = provider()
-        preflight_staging(mega, layer.w13_weight.device)
+        preflight_staging(mega, layer.w13_weight.device, self.moe.hidden_dim)
         if layer.apply_router_weight_on_input or layer.expert_map_manager.num_fused_shared_experts:
             raise ValueError("MegaMoE requires separate shared experts and output routing weights")
         w1, w2 = layer.w13_weight, layer.w2_weight
@@ -443,9 +449,9 @@ class HcuDSV41MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW8A8Fp8MoE
             if ep.rank_in_group == 0:
                 from vllm.logger import init_logger
                 init_logger(f"vllm.{__name__}").info_once(
-                    "HCU V41 MegaMoE ready: provider=%s physical=%d "
+                    "HCU %s MegaMoE ready: provider=%s physical=%d "
                     "local=%d topk=%d capacity=%d",
-                    mega.__file__, self.moe.num_experts,
+                    'V4' if self.v4_flash else 'V41', mega.__file__, self.moe.num_experts,
                     self.moe.num_local_experts, self.moe.experts_per_token,
                     buffer.num_max_tokens_per_rank)
 
