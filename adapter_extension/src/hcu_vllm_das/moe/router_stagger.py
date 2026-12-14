@@ -12,6 +12,11 @@ def _topk_enabled():
     return fp8_fusions_enabled() and _flag('HCU_VLLM_TOPK_384_K6', default=True)
 
 
+def _topk_contract(module):
+    # Older Adapter wheels normalize the pre-bias score and can change weights.
+    return getattr(module, 'TOPK_384_K6_CONTRACT_VERSION', 0) == 2
+
+
 def _eligible_topk(router, method):
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
 
@@ -27,7 +32,8 @@ def _compute_routing(router, hidden_states, router_logits, indices_type, *, inpu
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import _get_padding_mask
 
     original, module = router._hcu_topk_384_k6_binding
-    if (_topk_enabled() and _eligible_topk(router, original.__func__)
+    if (_topk_enabled() and _topk_contract(module)
+            and _eligible_topk(router, original.__func__)
             and router_logits.ndim == 2 and hidden_states.ndim >= 1
             and hidden_states.shape[0] == router_logits.shape[0]
             and (router.bias_vl is None or input_ids is not None)):
@@ -61,7 +67,7 @@ def bind_topk_router(moe):
     if not _eligible_topk(router, getattr(original, '__func__', None)):
         return False
     module = optional_adapter_module('hcu_adapter.kernels.fused_topk_bias_384_triton')
-    if module is None:
+    if module is None or not _topk_contract(module):
         return False
     router._hcu_topk_384_k6_binding = (original, module)
     router._compute_routing = MethodType(_compute_routing, router)

@@ -25,6 +25,7 @@ def routing(monkeypatch):
     monkeypatch.delenv('VLLM_MOE_ROUTING_SIMULATION_STRATEGY', raising=False)
     calls = []
     mask = [None]
+    native_fused = core.fused_topk_bias
     monkeypatch.setattr(core, '_get_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
     def native(**kwargs):
         calls.append(('native', kwargs))
@@ -42,18 +43,19 @@ def routing(monkeypatch):
     def fused(logits, bias, **kwargs):
         calls.append(('fused', kwargs))
         return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).expand(logits.shape[0], -1)
-    provider = NS(supported_topk_384_k6=supported, fused_topk_bias_384_k6=fused)
+    provider = NS(supported_topk_384_k6=supported, fused_topk_bias_384_k6=fused,
+                  TOPK_384_K6_CONTRACT_VERSION=2)
     monkeypatch.setattr(binding, 'optional_adapter_module', lambda name: provider if 'fused_topk' in name else None)
     router = core.FusedTopKBiasRouter(
         6, 384, torch.zeros(384), scoring_func='sqrtsoftplus',
         renormalize=False, routed_scaling_factor=2.5,
     )
     return NS(binding=binding, core=core, router=router, calls=calls, mask=mask,
+              native_fused=native_fused,
               moe=NS(experts=NS(router=router)))
 
 
-@torch.inference_mode()
-def test_owned_host_constructor_installs_live_projection_and_top6(routing, monkeypatch):
+def _owned_host_layer(routing, monkeypatch):
     from hcu_vllm_das.models import v41_pcp as model
 
     cfg = NS(parallel_config=NS(tensor_parallel_size=1,
@@ -82,8 +84,14 @@ def test_owned_host_constructor_installs_live_projection_and_top6(routing, monke
     }
     for name, value in leaves.items():
         monkeypatch.setitem(namespace, name, value)
-    original = routing.core.FusedTopKBiasRouter._compute_routing
     layer = model.HcuV41HostDecoderLayer(vllm_config=cfg, prefix='layers.0')
+    return layer, gate, cfg
+
+
+@torch.inference_mode()
+def test_owned_host_constructor_installs_live_projection_and_top6(routing, monkeypatch):
+    original = routing.core.FusedTopKBiasRouter._compute_routing
+    layer, gate, cfg = _owned_host_layer(routing, monkeypatch)
     assert layer.ffn is routing.moe
     assert getattr(gate, '_hcu_stagger_router_binding', None) is not None
     assert getattr(routing.router, '_hcu_topk_384_k6_binding', None) is not None
@@ -130,6 +138,80 @@ def test_missing_adapter_keeps_router_unmodified(routing, monkeypatch):
     monkeypatch.setattr(routing.binding, 'optional_adapter_module', lambda name: None)
     assert not routing.binding.bind_topk_router(routing.moe)
     assert routing.router._compute_routing == original
+
+
+@pytest.mark.parametrize('contract', [None, 1])
+def test_old_provider_cannot_install_default_enabled_top6(routing, monkeypatch, contract):
+    provider = routing.binding.optional_adapter_module('fused_topk')
+    if contract is None:
+        del provider.TOPK_384_K6_CONTRACT_VERSION
+    else:
+        provider.TOPK_384_K6_CONTRACT_VERSION = contract
+    monkeypatch.delenv('HCU_VLLM_TOPK_384_K6')
+    original = routing.router._compute_routing
+    assert not routing.binding.bind_topk_router(routing.moe)
+    assert routing.router._compute_routing == original
+    routing.router.select_experts(torch.zeros(1, 4), torch.zeros(1, 384), torch.int32)
+    assert [name for name, _ in routing.calls] == ['native']
+
+
+def test_bound_provider_losing_contract_uses_saved_native(routing):
+    assert routing.binding.bind_topk_router(routing.moe)
+    routing.router._hcu_topk_384_k6_binding[1].TOPK_384_K6_CONTRACT_VERSION = 1
+    routing.router.select_experts(torch.zeros(1, 4), torch.zeros(1, 384), torch.int32)
+    assert [name for name, _ in routing.calls] == ['native']
+
+
+@torch.inference_mode()
+def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatch):
+    if (not torch.cuda.is_available() or torch.version.hip is None
+            or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx938'):
+        pytest.skip('requires gfx938 and installed native router')
+    from hcu_adapter.kernels import fused_topk_bias_384_triton as provider
+
+    monkeypatch.setattr(routing.binding, 'optional_adapter_module',
+                        lambda name: provider if 'fused_topk' in name else None)
+    # Restore the real native routing leaf used for the rollback comparison.
+    monkeypatch.setattr(routing.core, 'fused_topk_bias', routing.native_fused)
+    layer, _, _ = _owned_host_layer(routing, monkeypatch)
+    router = layer.ffn.experts.router
+    router.renormalize = True
+    router.e_score_correction_bias = torch.zeros(384, device='cuda')
+    router.e_score_correction_bias[:6] = 1.
+    logits = torch.full((2, 384), -24., device='cuda')
+    logits[:, :5] = -16.
+    logits[:, 5] = -14.
+    hidden = torch.zeros(2, 4, device='cuda')
+
+    def select():
+        return router.select_experts(hidden, logits, torch.int32)
+
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+    expected_w, expected_ids = select()
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+    weights, ids = select()
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(weights, expected_w, atol=1e-5, rtol=1e-5)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        select()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured_w, captured_ids = select()
+    for offset in (0, 100, 378):
+        logits.fill_(-24.)
+        logits[:, offset:offset + 6] = -14.
+        router.e_score_correction_bias.zero_()
+        router.e_score_correction_bias[offset:offset + 6] = 1.
+        graph.replay()
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+        expected_w, expected_ids = select()
+        monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+        assert torch.equal(captured_ids, expected_ids)
+        torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize('length', [0, 1, 2, 4])

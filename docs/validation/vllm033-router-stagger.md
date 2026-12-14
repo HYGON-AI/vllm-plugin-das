@@ -52,3 +52,19 @@ The existing `run_v41_dp_engram_host_cpu.sh` acceptance replay also runs with
 the master switch unset. Its parallel-config double declares tensor parallelism
 and follows the mocked TP group, so the real owned constructor reaches the
 router hook without weakening production admission or disabling custom ops.
+
+## Correction-bias provider compatibility (2026-12-14)
+
+Top-6 binding and dispatch require the Adapter's
+`TOPK_384_K6_CONTRACT_VERSION == 2`, which preserves Core's FP32 score-plus-bias
+then subtract-bias normalization semantics. Missing/older contracts retain the
+saved native router even when the default sub-switch is enabled; projection
+binding remains independent. Runtime rollback and short-mask validation remain
+unchanged.
+
+The packaged Host decoder constructor test now uses the real Adapter and the
+installed native routing leaf for the nonzero-bias counterexample. On gfx938,
+feature OFF versus ON matches expert IDs and weights within atol=rtol=1e-5;
+changing logits and bias in HIP Graph replay also matches native. CPU policy
+regressions include missing/old contracts and runtime contract loss. These
+operator/constructor checks do not establish multi-rank model accuracy or TPOT.
