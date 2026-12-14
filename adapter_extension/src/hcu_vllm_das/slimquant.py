@@ -84,6 +84,8 @@ class SlimQuantInt8Experts(CompressedTensorsW8A8Int8MoEMethod):
 class SlimQuantConfig(CompressedTensorsConfig):
     """Distinct format; official CT quantization and MoE kernel selection remain owners."""
 
+    expert_format = ("pack-int4-nibble", 4, "per_channel")
+
     def __init__(self, config):
         if config.get("activation_scheme", "dynamic") != "dynamic":
             raise ValueError("SlimQuant requires dynamic per-token activations")
@@ -120,9 +122,9 @@ class SlimQuantConfig(CompressedTensorsConfig):
             experts.get("format"),
             experts.get("weight_bits"),
             experts.get("scope"),
-        ) != ("pack-int4-nibble", 4, "per_channel"):
+        ) != self.expert_format:
             raise ValueError(
-                "SlimQuant requires declared per-channel packed INT4 experts"
+                f"SlimQuant requires declared expert format {self.expert_format!r}"
             )
         self.expert_modules = list(experts.get("modules") or [])
         if (
@@ -257,6 +259,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
                 self._matches(name, self.expert_modules) for name in projections
             ):
                 raise ValueError(f"Undeclared SlimQuant expert group {prefix!r}")
+            if self.expert_format[1] == 8:
+                # Raw INT8 checkpoint weights and scales already use CT units.
+                # Retain Core loading and the plugin's registered INT8 backend.
+                return CompressedTensorsW8A8Int8MoEMethod(
+                    self.weight_quant, self.input_quant, layer.moe_config
+                )
             if getattr(layer.moe_config, "moe_backend", None) == "aiter":
                 from .slimquant_packed_aiter import SlimQuantPackedAiterExperts
 
@@ -272,3 +280,20 @@ class SlimQuantConfig(CompressedTensorsConfig):
             ):
                 return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)
+
+
+class SlimQuantW8A8Config(SlimQuantConfig):
+    """Raw per-channel INT8 experts plus the existing INT8 dense/PLE policy."""
+
+    expert_format = ("int8-per-channel", 8, "per_channel")
+
+    def __init__(self, config):
+        if config.get("quant_method") != self.get_name():
+            raise ValueError("SlimQuant W8A8 requires quant_method=slimquant_w8a8")
+        if "mixed_precision" not in config:
+            raise ValueError("SlimQuant W8A8 requires explicit mixed_precision")
+        super().__init__(config)
+
+    @classmethod
+    def get_name(cls):
+        return "slimquant_w8a8"
