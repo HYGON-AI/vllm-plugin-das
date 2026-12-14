@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in gfx936 text attention and GDN fusions."""
+"""Opt-in gfx936 text and expert fusions."""
 
 from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from types import ModuleType
 
 
@@ -27,11 +28,20 @@ def _install_flash_geometry(module: ModuleType) -> None:
     install_hcu_metadata(module)
 
 
+def _install_marlin_bridge(module):
+    from .moe.dispatch import install
+
+    policy = Path(__file__).resolve().parent / "policy" / "moe.json"
+    install(module, policy, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
+            os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER"))
+
+
 def _install_model_fusions(module: ModuleType) -> None:
     from .gdn import install as install_gdn
+    from .moe.reduction import install as install_moe_reduction
     from .model import install
 
-    install(module, (install_gdn,))
+    install(module, (install_gdn, install_moe_reduction))
 
 
 def _register_callbacks() -> None:
@@ -43,6 +53,7 @@ def _register_callbacks() -> None:
     callbacks = (
         ("flash_attn.flash_attn_interface", _install_flash_interface),
         ("vllm_hcu.v1.attention.backends.flash_attn", _install_flash_geometry),
+        ("aiter.fused_moe_c", _install_marlin_bridge),
         ("vllm.model_executor.models.qwen3_5", _install_model_fusions),
     )
     with IMPORT_COORDINATOR.registration_batch():
