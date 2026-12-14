@@ -71,6 +71,11 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx938",
+    target="tests/accuracy/test_gpt_oss_attention_sinks.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx938",
     target=(
         "tests/gemma4_test/test_flash_attention.py"
         "::test_gemma4_native_packed_prefill_matches_fp32"

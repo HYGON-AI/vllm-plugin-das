@@ -227,6 +227,8 @@ _CORE_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("core_fix", "patch_deepseek_v4_inverse_rope")),
     _CallbackSpec(_adapter("core_fix", "patch_deepseek_v4_pcp")),
     _CallbackSpec(_adapter("core_fix", "patch_gpt_oss_mlp_block")),
+    _CallbackSpec(_adapter("core_fix", "patch_gpt_oss_channel_scales")),
+    _CallbackSpec(_adapter("core_fix", "patch_compressed_tensors_moe_targets")),
     _CallbackSpec(_adapter("core_fix", "patch_kimi_k25_vision_conv")),
     _CallbackSpec(_adapter("core_fix", "patch_glm5next_channel_fp8")),
     _CallbackSpec(_adapter("core_fix", "patch_glm53_kda_cp")),

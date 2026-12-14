@@ -40,6 +40,13 @@ def _patched_split(monkeypatch: pytest.MonkeyPatch):
         return (1, 0, 1, 0)
 
     class DeepseekV32IndexerMetadataBuilder:
+        def _prepare_decode_tensors(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        ):
+            return (seq_lens, block_table, decode_lens)
+
         def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
             return SimpleNamespace()
 
@@ -97,6 +104,13 @@ def test_metadata_scope_controls_pcp_width_during_indexer_build(
         return (1, 0, 1, 0)
 
     class DeepseekV32IndexerMetadataBuilder:
+        def _prepare_decode_tensors(
+            self, seq_lens, block_table, decode_lens, decode_lens_cpu,
+            query_start_loc, num_decodes, num_decode_tokens, use_native,
+            next_n, max_decode_len,
+        ):
+            return (seq_lens, block_table, decode_lens)
+
         def __init__(self) -> None:
             self.pcp_world_size = 2
 
@@ -140,3 +154,22 @@ def test_metadata_scope_controls_pcp_width_during_indexer_build(
         draft_result = builder.build(0, common)
     assert observed_world_sizes == [1, 1, 2, 1]
     assert draft_result.pcp_world_size == 1
+
+
+@pytest.mark.parametrize("ratio", [1, 4, 8])
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("width", [1, 2])
+def test_compressed_decode_padding_preserves_request_lengths(monkeypatch, ratio, native, width):
+    _patched_split(monkeypatch)
+    target = sys.modules[TARGET_MODULE]
+    builder = target.DeepseekV32IndexerMetadataBuilder()
+    builder.compress_ratio = ratio
+    lengths = [65, 66, 0, 0]
+    blocks, lens = object(), object()
+    result = builder._prepare_decode_tensors(
+        lengths, blocks, lens, None, None, 2, 4, native, 3, width,
+    )
+    expected = lengths[:2] if ratio > 1 and not native and width == 1 else lengths
+    assert result[0] == expected
+    assert result[1] is blocks
+    assert result[2] is lens

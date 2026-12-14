@@ -96,6 +96,19 @@ def _is_mamba_group_spec(spec: KVCacheSpec) -> bool:
     return kinds.pop()
 
 
+def _uses_kernel_block_ids(spec: KVCacheSpec) -> bool:
+    """Attention expands logical pages; recurrent and K-pool state does not."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        kinds = {_uses_kernel_block_ids(s) for s in spec.kv_cache_specs.values()}
+        if len(kinds) != 1:
+            raise ValueError(
+                "Mooncake KV cache group mixes kernel-block and state-page IDs: "
+                f"{sorted(spec.kv_cache_specs)}."
+            )
+        return kinds.pop()
+    return isinstance(spec, AttentionSpec) and not isinstance(spec, KpoolTailSpec)
+
+
 def _uses_qwen4_exp_qsa(model_config) -> bool:
     # Mirrors Qwen4Exp's own switch; VLLM_HCU_DISABLE_QSA=1 builds dense layers.
     if os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1":
@@ -1975,9 +1988,9 @@ class MooncakeConnectorWorker:
     ) -> list[list[int]]:
         # For example, if a 544-token logical block is served by 32-token
         # FA kernel blocks, FA block id k expands to [17k, ..., 17k + 16],
-        # while the matching Mamba/GDN state block remains k. Only attention
-        # groups need logical block ids expanded to kernel block ids; Mamba/GDN
-        # state block ids stay in the logical/page-id space.
+        # while matching Mamba/GDN and K-pool tail state blocks remain k.
+        # KpoolTailSpec is an AttentionSpec but stores one tail-state page,
+        # not a sequence of physical MLA kernel blocks.
         if self._physical_blocks_per_logical_kv_block == 1:
             return block_ids
 
@@ -1991,7 +2004,7 @@ class MooncakeConnectorWorker:
                 self._physical_blocks_per_logical_kv_block,
                 block_arange,
             ).tolist()
-            if not _is_mamba_group_spec(group_specs[i].kv_cache_spec)
+            if _uses_kernel_block_ids(group_specs[i].kv_cache_spec)
             else group
             for i, group in enumerate(block_ids)
         ]

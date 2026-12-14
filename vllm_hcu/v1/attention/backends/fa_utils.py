@@ -579,6 +579,14 @@ def run_paged_attention(
     vendor: Callable[..., Any], kwargs: dict[str, Any]
 ) -> Any:
     """Adapt decode and MTP calls to the contiguous vendor PA ABI."""
+    if (
+        kwargs.get("s_aux") is not None
+        and kwargs.get("max_seqlen_q", 0) > 1
+        and _uses_direct_paged_attention(kwargs)
+    ):
+        if kwargs.get("return_softmax_lse", False):
+            return _run_gathered_paged_attention_with_lse(vendor, kwargs)
+        return _run_stride_aware_paged_attention(kwargs)
     key_cache = kwargs.get("k")
     if kwargs.get("block_table") is not None and isinstance(key_cache, torch.Tensor):
         kv_heads = key_cache.shape[1 if kwargs.get("layout") == "bhsd" else 2]
