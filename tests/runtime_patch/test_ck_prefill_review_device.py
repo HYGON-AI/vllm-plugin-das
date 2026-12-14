@@ -1,0 +1,89 @@
+"""Opt-in, model-free gfx936 CK/native output and final-state qualification.
+
+The operator owns the physical-card lock. This test never selects another card
+and reports no throughput; CPU policy tests cover unavailable optional packages.
+"""
+import os
+from types import SimpleNamespace
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get('VLLM_HCU_RUN_REVIEW_DEVICE_TESTS') != '1',
+    reason='explicit physical-card owner authorization required')
+
+
+@pytest.mark.parametrize('lengths,snapshot,grouped', [
+    ((8192,), False, False),
+    ((32769,), True, False),
+    ((8192, 32769), True, True),
+    ((8192, 0), True, False),
+])
+def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, grouped):
+    import inspect
+    import torch
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as core
+    from vllm_hcu.patch.worker.op_opt import _ck_gdn_prefill as ck
+    from vllm_hcu.patch.worker.op_opt import _gdn_backend as backend
+
+    assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx936'
+    native = inspect.unwrap(core.ChunkGatedDeltaRule.forward_native)
+    assert native.__code__.co_filename.endswith('qwen_gdn_linear_attn.py')
+    assert ck._load_ck_kernels() is not None, 'positive CK path must be installed'
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_PREFILL', '1')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', str(int(snapshot)))
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUPED', str(int(grouped)))
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUP_TOKENS', '65536')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_AUDIT', '0')
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    calls = []
+
+    class Rule:
+        def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
+                           cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+                           use_qk_l2norm_in_kernel=True, core_attn_out=None):
+            calls.append('original')
+            return native(None, q, k, v, g, beta, initial_state, output_final_state,
+                          cu_seqlens, chunk_indices, chunk_offsets,
+                          use_qk_l2norm_in_kernel, core_attn_out)
+
+    assert ck.install(SimpleNamespace(ChunkGatedDeltaRule=Rule))
+    torch.manual_seed(67920261218)
+    total = sum(lengths)
+    q, k = [F.normalize(torch.randn(1, total, 16, 128, device='cuda'), dim=-1)
+            .to(torch.bfloat16).contiguous() for _ in range(2)]
+    v = torch.randn(1, total, 32, 128, device='cuda', dtype=torch.bfloat16)
+    g = -torch.rand(1, total, 32, device='cuda', dtype=torch.float32) * .2
+    beta = torch.sigmoid(torch.randn_like(g))
+    state = torch.randn(len(lengths), 32, 128, 128, device='cuda') * .02
+    before = state.clone()
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    cu = torch.tensor(bounds, dtype=torch.int32, device='cuda')
+    if snapshot:
+        setattr(cu, ck._HOST_BOUNDS, tuple(bounds))
+    with torch.inference_mode():
+        expected = native(None, q, k, v, g, beta, state, True,
+                          cu_seqlens=cu, use_qk_l2norm_in_kernel=False)
+        actual = Rule().forward_native(q, k, v, g, beta, state, True,
+                                      cu_seqlens=cu, use_qk_l2norm_in_kernel=False)
+        torch.cuda.synchronize()
+    assert torch.equal(state, before), 'input cached state must stay unchanged'
+    assert calls == (['original'] if 0 in lengths else []), 'actual route mismatch'
+    for field, result, reference in zip(('output', 'state'), actual, expected):
+        assert result.shape == reference.shape and result.dtype == reference.dtype
+        assert torch.isfinite(result).all() and torch.isfinite(reference).all()
+        delta = (result.float() - reference.float()).abs()
+        rms = (delta.square().mean() / reference.float().square().mean().clamp_min(1e-12)).sqrt()
+        assert rms <= .02, (field, float(rms))
+        if 0 in lengths:
+            assert torch.equal(result, reference), 'padding must retain exact original results'
+        elif field == 'output':
+            torch.testing.assert_close(result, reference, atol=.002, rtol=.03)
+        else:
+            assert delta.max() <= .002 + .03 * reference.abs().max()
+    if lengths[-1] == 0:
+        assert torch.equal(actual[1][-1], before[-1]), 'padded cached state changed'
