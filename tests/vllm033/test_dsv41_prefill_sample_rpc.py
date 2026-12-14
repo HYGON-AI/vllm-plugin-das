@@ -114,7 +114,26 @@ def test_pack_long_prompt_for_rpc_packs_and_roundtrips_distinct_lists():
     assert packed.scheduled_new_reqs[5] is req_overflow
 
 
+def test_rpc_packing_keeps_custom_reducer_in_mixed_batch():
+    class WireRequest(NS):
+        def __reduce_ex__(self, protocol):
+            return NS, (), {**vars(self), "restored_by_scheduler": True}
+
+    prompt = list(range(8192))
+    wire = WireRequest(**vars(_make_req(prompt)))
+    plain = _make_req(prompt)
+    out = NS(scheduled_new_reqs=[plain, wire])
+    packed = prefill_sample_rpc._pack_long_prompt_for_rpc(_make_rpc_cfg(), out)
+
+    assert packed.scheduled_new_reqs[0] is not plain
+    assert packed.scheduled_new_reqs[1] is wire
+    restored = pickle.loads(pickle.dumps(packed, protocol=pickle.HIGHEST_PROTOCOL))
+    assert restored.scheduled_new_reqs[1].restored_by_scheduler
+    assert restored.scheduled_new_reqs[1].prompt_token_ids == prompt
+
+
 def test_rpc_packing_preserves_scheduler_shared_prefix():
+    pytest.importorskip("vllm", reason="requires Core's NewRequestData")
     from hcu_vllm_das.dsv41.prefill_tokens import compact_prefill_tokens
     from vllm.v1.core.sched.output import NewRequestData
 

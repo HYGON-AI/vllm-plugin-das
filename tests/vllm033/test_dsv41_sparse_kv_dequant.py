@@ -6,50 +6,75 @@ import runpy
 import sys
 import types
 import weakref
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
 
 import pytest
 import torch
 
+from hcu_vllm_das import dsv41
 
-def _import_sparse_kv_dequant():
-    """Import sparse_kv_dequant even on minimal CPU envs lacking vllm/psutil."""
-    try:
-        import vllm.triton_utils  # noqa: F401
-    except Exception:
-        vllm_pkg = sys.modules.setdefault('vllm', types.ModuleType('vllm'))
-        triton_utils = types.ModuleType('vllm.triton_utils')
-        triton_utils.tl = types.SimpleNamespace(constexpr=int)
-        triton_utils.triton = types.SimpleNamespace(
-            jit=lambda fn: fn,
-            cdiv=lambda a, b: (a + b - 1) // b,
-        )
-        vllm_pkg.triton_utils = triton_utils
-        sys.modules['vllm.triton_utils'] = triton_utils
-
-    from hcu_vllm_das.dsv41 import sparse_kv_dequant
-    return sparse_kv_dequant
+_DEQUANT = "hcu_vllm_das.dsv41.sparse_kv_dequant"
 
 
-sparse_kv_dequant = _import_sparse_kv_dequant()
+def _load_sparse_kv_dequant():
+    """Execute a private copy so a stub-decorated kernel never enters the package."""
+    spec = PathFinder.find_spec(_DEQUANT, dsv41.__path__)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    triton_utils = types.ModuleType("vllm.triton_utils")
+    triton_utils.tl = types.SimpleNamespace(constexpr=int)
+    triton_utils.triton = types.SimpleNamespace(
+        jit=lambda fn: fn,
+        cdiv=lambda a, b: (a + b - 1) // b,
+    )
+    # The kernel uses a from-import. No need to create or mutate a vllm parent.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "vllm.triton_utils", triton_utils)
+        spec.loader.exec_module(module)
+    return module
 
 
-_ORIG_LOAD_OPS = sparse_kv_dequant._load_ops
-_ORIG_SUPPORTED_SPARSE_DEVICE = sparse_kv_dequant._supported_sparse_device
+@pytest.fixture
+def sparse_kv_dequant(monkeypatch):
+    module = _load_sparse_kv_dequant()
+    monkeypatch.delenv(module.SPARSE_ENV, raising=False)
+    monkeypatch.delenv(module.PAGED_ENV, raising=False)
+    monkeypatch.delenv(module.PAD_SMALL_Q_ENV, raising=False)
+    return module
 
 
-@pytest.fixture(autouse=True)
-def _reset_caches(monkeypatch):
-    _ORIG_LOAD_OPS.cache_clear()
-    _ORIG_SUPPORTED_SPARSE_DEVICE.cache_clear()
-    monkeypatch.delenv(sparse_kv_dequant.SPARSE_ENV, raising=False)
-    monkeypatch.delenv(sparse_kv_dequant.PAGED_ENV, raising=False)
-    monkeypatch.delenv(sparse_kv_dequant.PAD_SMALL_Q_ENV, raising=False)
-    yield
-    _ORIG_LOAD_OPS.cache_clear()
-    _ORIG_SUPPORTED_SPARSE_DEVICE.cache_clear()
+def test_cpu_import_leaves_missing_modules_absent(monkeypatch):
+    names = ("vllm", "vllm.triton_utils", _DEQUANT)
+    for name in names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.delattr(dsv41, "sparse_kv_dequant", raising=False)
+
+    _load_sparse_kv_dequant()
+
+    for name in names:
+        assert name not in sys.modules
+    assert not hasattr(dsv41, "sparse_kv_dequant")
 
 
-def _setup_sparse_mocks(monkeypatch, *, total_rows: int, recorded_calls: list):
+def test_cpu_import_preserves_preloaded_modules(monkeypatch):
+    parent = types.ModuleType("vllm")
+    triton_utils = types.ModuleType("vllm.triton_utils")
+    parent.triton_utils = triton_utils
+    original = types.ModuleType(_DEQUANT)
+    for module in (parent, triton_utils, original):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(dsv41, "sparse_kv_dequant", original, raising=False)
+
+    assert _load_sparse_kv_dequant() is not original
+
+    for module in (parent, triton_utils, original):
+        assert sys.modules[module.__name__] is module
+    assert parent.triton_utils is triton_utils
+    assert dsv41.sparse_kv_dequant is original
+
+
+def _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows: int, recorded_calls: list):
     cache_2d = torch.zeros((4, 584 * 64), dtype=torch.uint8)
 
     def fake_sparse_op(
@@ -112,10 +137,10 @@ def _make_dummy_inputs(total_rows: int):
     ],
 )
 def test_pad_small_q_enabled_by_default(
-    monkeypatch, num_queries, width, topk, total_rows, expected_q_pad
+    monkeypatch, sparse_kv_dequant, num_queries, width, topk, total_rows, expected_q_pad
 ):
     recorded = []
-    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows, recorded)
     out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
 
     combined_indices = torch.arange(num_queries * width, dtype=torch.int32).view(
@@ -170,11 +195,11 @@ def test_pad_small_q_enabled_by_default(
     assert torch.equal(combined_lens, orig_lens)
 
 
-def test_pad_small_q_disabled_rejects_small_q(monkeypatch):
+def test_pad_small_q_disabled_rejects_small_q(monkeypatch, sparse_kv_dequant):
     monkeypatch.setenv(sparse_kv_dequant.PAD_SMALL_Q_ENV, '0')
     recorded = []
     total_rows = 98304
-    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows, recorded)
     out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
 
     combined_indices = torch.zeros((4, 2560), dtype=torch.int32)
@@ -197,10 +222,10 @@ def test_pad_small_q_disabled_rejects_small_q(monkeypatch):
     assert recorded == []
 
 
-def test_regular_path_does_not_copy_or_pad(monkeypatch):
+def test_regular_path_does_not_copy_or_pad(monkeypatch, sparse_kv_dequant):
     recorded = []
     total_rows = 8192
-    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=recorded)
+    _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows, recorded)
     out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
 
     combined_indices = torch.arange(4 * 2560, dtype=torch.int32).view(4, 2560)
@@ -236,10 +261,14 @@ def test_regular_path_does_not_copy_or_pad(monkeypatch):
         ("paged", "full_ids"),
     ],
 )
-def test_temporary_oom_falls_back_to_existing_gather(monkeypatch, backend, failure):
+def test_temporary_oom_falls_back_to_existing_gather(
+    monkeypatch, sparse_kv_dequant, backend, failure
+):
+    # Both gather callers import functions from this module by its qualified name.
+    monkeypatch.setitem(sys.modules, sparse_kv_dequant.__name__, sparse_kv_dequant)
     total_rows = 8
     calls = []
-    _setup_sparse_mocks(monkeypatch, total_rows=total_rows, recorded_calls=calls)
+    _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows, calls)
     out, cache, seq_lens, block_table = _make_dummy_inputs(total_rows)
     indices = torch.tensor([[1, 2]], dtype=torch.int32)
     lengths = torch.tensor([2], dtype=torch.int32)
@@ -353,7 +382,7 @@ def _install_fake_lightop(
     return sparse_wrapper, paged_wrapper
 
 
-def test_load_ops_returns_none_when_native_symbols_missing(monkeypatch):
+def test_load_ops_returns_none_when_native_symbols_missing(monkeypatch, sparse_kv_dequant):
     sparse_wrapper, paged_wrapper = _install_fake_lightop(
         monkeypatch,
         workspace_native=types.SimpleNamespace(),  # Missing sparse native symbol
@@ -384,7 +413,7 @@ def test_load_ops_returns_none_when_native_symbols_missing(monkeypatch):
     assert sparse_kv_dequant.paged_dequant_enabled() is False
 
 
-def test_load_ops_handles_native_loader_exception(monkeypatch):
+def test_load_ops_handles_native_loader_exception(monkeypatch, sparse_kv_dequant):
     _, paged_wrapper = _install_fake_lightop(
         monkeypatch,
         workspace_native=None,
@@ -401,7 +430,7 @@ def test_load_ops_handles_native_loader_exception(monkeypatch):
     assert sparse_kv_dequant.paged_dequant_enabled() is True
 
 
-def test_load_ops_returns_both_when_native_symbols_present(monkeypatch):
+def test_load_ops_returns_both_when_native_symbols_present(monkeypatch, sparse_kv_dequant):
     sparse_wrapper, paged_wrapper = _install_fake_lightop(
         monkeypatch,
         workspace_native=types.SimpleNamespace(
