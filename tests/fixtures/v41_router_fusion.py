@@ -10,8 +10,8 @@ import torch
 
 
 def _assert_topk_binding(routing, router, provider):
-    assert getattr(provider, 'TOPK_384_K6_CONTRACT_VERSION', None) == 2, \
-        'Top-6 numerical coverage requires the v2 provider contract'
+    assert getattr(provider, 'TOPK_384_K6_CONTRACT_VERSION', None) == 3, \
+        'Top-6 numerical coverage requires the v3 provider contract'
     binding = getattr(router, '_hcu_topk_384_k6_binding', None)
     assert binding is not None, 'Top-6 provider was not bound by the owned constructor'
     original, bound_provider = binding
@@ -65,6 +65,7 @@ def routing(monkeypatch):
     calls = []
     mask = [None]
     native_fused = core.fused_topk_bias
+    adapter_lookup = binding.optional_adapter_module
     monkeypatch.setattr(core, '_get_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
     def native(**kwargs):
         calls.append(('native', kwargs))
@@ -83,18 +84,18 @@ def routing(monkeypatch):
         calls.append(('fused', kwargs))
         return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).expand(logits.shape[0], -1)
     provider = NS(supported_topk_384_k6=supported, fused_topk_bias_384_k6=fused,
-                  TOPK_384_K6_CONTRACT_VERSION=2)
+                  TOPK_384_K6_CONTRACT_VERSION=3)
     monkeypatch.setattr(binding, 'optional_adapter_module', lambda name: provider if 'fused_topk' in name else None)
     router = core.FusedTopKBiasRouter(
         6, 384, torch.zeros(384), scoring_func='sqrtsoftplus',
         renormalize=False, routed_scaling_factor=2.5,
     )
     return NS(binding=binding, core=core, router=router, calls=calls, mask=mask,
-              native_fused=native_fused,
+              native_fused=native_fused, adapter_lookup=adapter_lookup,
               moe=NS(experts=NS(router=router)))
 
 
-def _owned_host_layer(routing, monkeypatch):
+def _owned_host_layer(routing, monkeypatch, *, use_installed=False):
     from hcu_vllm_das.models import v41_pcp as model
 
     cfg = NS(parallel_config=NS(tensor_parallel_size=1,
@@ -103,12 +104,16 @@ def _owned_host_layer(routing, monkeypatch):
             hc_mult=1, hc_sinkhorn_iters=1, hc_eps=1e-6)))
     gate = NS(weight=torch.ones(1), forward=lambda x: x, _return=lambda x: (x, None))
     routing.moe.gate = gate
-    projection = NS(supported=lambda x, w: True, project=lambda x, w: x + 7)
-    top6 = routing.binding.optional_adapter_module('fused_topk')
-    monkeypatch.setattr(routing.binding, 'optional_adapter_module',
-        lambda name: top6 if 'fused_topk' in name else projection)
-    monkeypatch.setattr(routing.binding, '_eligible', lambda gate: True)
-    monkeypatch.setattr(routing.binding, '_eligible_bound', lambda gate: True)
+    if use_installed:
+        # Exercise the production import path and provider name on HCU.
+        monkeypatch.setattr(routing.binding, 'optional_adapter_module', routing.adapter_lookup)
+    else:
+        projection = NS(supported=lambda x, w: True, project=lambda x, w: x + 7)
+        top6 = routing.binding.optional_adapter_module('fused_topk')
+        monkeypatch.setattr(routing.binding, 'optional_adapter_module',
+            lambda name: top6 if 'fused_topk' in name else projection)
+        monkeypatch.setattr(routing.binding, '_eligible', lambda gate: True)
+        monkeypatch.setattr(routing.binding, '_eligible_bound', lambda gate: True)
     # Execute the reviewed Core constructor, doubling only allocation/device
     # leaves in its private namespace. Do not replace the constructor/binder.
     namespace = model._HOST_DECODER_INIT.__globals__
@@ -125,5 +130,3 @@ def _owned_host_layer(routing, monkeypatch):
         monkeypatch.setitem(namespace, name, value)
     layer = model.HcuV41HostDecoderLayer(vllm_config=cfg, prefix='layers.0')
     return layer, gate, cfg
-
-

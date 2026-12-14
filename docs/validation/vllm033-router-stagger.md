@@ -56,8 +56,8 @@ router hook without weakening production admission or disabling custom ops.
 ## Correction-bias provider compatibility (2026-12-14)
 
 Top-6 binding and dispatch require the Adapter's
-`TOPK_384_K6_CONTRACT_VERSION == 2`, which preserves Core's FP32 score-plus-bias
-then subtract-bias normalization semantics. Missing/older contracts retain the
+`TOPK_384_K6_CONTRACT_VERSION == 3`, which preserves Core's FP32 square root,
+score-plus-bias and subtract-bias normalization semantics. Missing/older contracts retain the
 saved native router even when the default sub-switch is enabled; projection
 binding remains independent. Runtime rollback and short-mask validation remain
 unchanged.
@@ -87,7 +87,7 @@ JUnit now passes the unchanged strict result gate.
 The earlier device parity result at `b9531c969b70e65d266b375d84df41e1a45b674a`
 did not establish fusion execution: an old provider or an always-false
 qualification function could make OFF, ON and capture all use native routing.
-The strengthened test requires the installed v2 contract, the owned router's
+The strengthened test requires the installed v3 contract, the owned router's
 binding to that exact provider object, and the saved original Core method.
 Test-only counters wrap and call the actual native, qualification and fusion
 leaves, preserving their results. OFF must call native once and never fusion;
@@ -112,3 +112,19 @@ gfx938-only selection and skipped/xfail rejection. Logs and JUnit are under
 These CPU results do not qualify the strengthened device test.
 
 Round-four gfx938 validation passes the strengthened real-provider/native and Graph test. Independent device processes with a v1 provider, unconditional refusal or capture-only refusal each fail at the expected coverage assertion. CPU portable checks pass 56 cases with no skips.
+
+## Version 3 admission and numerical checks
+
+Both constructor binding and execution check the provider version and the
+two callable entry points. Versions 1 and 2, missing entries, incompatible
+hidden-state shapes or devices and non-FP32 correction or vision bias go
+through the saved native method. This preserves Core validation errors.
+A v2 Plugin also falls back on a v3 Adapter until both packages are updated.
+
+The gfx938 Host decoder fixture now resolves the provider through the real
+module lookup. It checks a pair of adjacent logits at the sixth expert in
+eager execution and Graph replay with exact native ID and weight comparisons.
+The test also checks native fallback for unresolved negative logits. Three
+independent controls with a v2 provider, unconditional refusal or refusal
+only during capture fail the required coverage assertions. The portable
+policy and routing suite passes 69 cases without skips.

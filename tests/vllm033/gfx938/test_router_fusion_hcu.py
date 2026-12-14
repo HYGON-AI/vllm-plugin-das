@@ -17,11 +17,9 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
         pytest.skip('requires gfx938 and installed native router')
     from hcu_adapter.kernels import fused_topk_bias_384_triton as provider
 
-    assert provider.TOPK_384_K6_CONTRACT_VERSION == 2, \
-        'Top-6 numerical coverage requires the installed v2 provider'
-    monkeypatch.setattr(routing.binding, 'optional_adapter_module',
-                        lambda name: provider if 'fused_topk' in name else None)
-    layer, _, _ = _owned_host_layer(routing, monkeypatch)
+    assert provider.TOPK_384_K6_CONTRACT_VERSION == 3, \
+        'Top-6 numerical coverage requires the installed v3 provider'
+    layer, _, _ = _owned_host_layer(routing, monkeypatch, use_installed=True)
     router = layer.ffn.experts.router
     _assert_topk_binding(routing, router, provider)
     # Replace the fixture's CPU native double with a counted real native leaf.
@@ -50,8 +48,7 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
 
     # Real provider refusals must reach the saved native leaf. These contrasts
     # keep the dispatch assertions sensitive to admission as well as numerics.
-    for dtype in (torch.bfloat16, torch.float16):
-        rejected_logits = logits.to(dtype)
+    for rejected_logits in (logits.bfloat16(), logits.half(), torch._neg_view(logits)):
         monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
         with trace.expect(native=1, supported=0):
             rejected_w, rejected_ids = select(rejected_logits)
@@ -88,4 +85,21 @@ def test_packaged_host_decoder_bias_roundtrip_against_native(routing, monkeypatc
         assert torch.equal(captured_ids, expected_ids)
         torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
 
-
+    # Adjacent FP32 logits can round to the same sqrtsoftplus score on HIP.
+    # The v2 kernel chose expert 6 instead of 5 in the first row.
+    router.e_score_correction_bias.zero_()
+    logits.fill_(-24.)
+    logits[:, :5] = 6.
+    logits[:, 5:7] = torch.tensor(
+        [[-1.1223828792572021, -1.1223827600479126],
+         [-1.1223827600479126, -1.1223828792572021]], device=logits.device)
+    graph.replay()
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '0')
+    with trace.expect(native=1, supported=0):
+        expected_w, expected_ids = select()
+    monkeypatch.setenv('HCU_VLLM_TOPK_384_K6', '1')
+    with trace.expect(fused=1):
+        weights, ids = select()
+    for actual_w, actual_ids in ((weights, ids), (captured_w, captured_ids)):
+        assert torch.equal(actual_ids, expected_ids)
+        torch.testing.assert_close(actual_w, expected_w, atol=0, rtol=0)

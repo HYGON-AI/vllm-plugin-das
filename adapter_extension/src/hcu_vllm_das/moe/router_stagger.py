@@ -13,8 +13,10 @@ def _topk_enabled():
 
 
 def _topk_contract(module):
-    # Older Adapter wheels normalize the pre-bias score and can change weights.
-    return getattr(module, 'TOPK_384_K6_CONTRACT_VERSION', 0) == 2
+    # v1 loses bias rounding, and v2 can break native ties at the sixth ID.
+    return (getattr(module, 'TOPK_384_K6_CONTRACT_VERSION', 0) == 3
+            and callable(getattr(module, 'supported_topk_384_k6', None))
+            and callable(getattr(module, 'fused_topk_bias_384_k6', None)))
 
 
 def _eligible_topk(router, method):
@@ -34,9 +36,15 @@ def _compute_routing(router, hidden_states, router_logits, indices_type, *, inpu
     original, module = router._hcu_topk_384_k6_binding
     if (_topk_enabled() and _topk_contract(module)
             and _eligible_topk(router, original.__func__)
-            and router_logits.ndim == 2 and hidden_states.ndim >= 1
+            and router_logits.ndim == 2 and hidden_states.ndim == 2
+            and hidden_states.device == router_logits.device
             and hidden_states.shape[0] == router_logits.shape[0]
-            and (router.bias_vl is None or input_ids is not None)):
+            # Core's HIP ABI requires FP32 for both bias pointers, including
+            # vision bias when sentinel routing is disabled.
+            and (router.e_score_correction_bias is None
+                 or router.e_score_correction_bias.dtype == torch.float32)
+            and (router.bias_vl is None
+                 or (router.bias_vl.dtype == torch.float32 and input_ids is not None))):
         options = dict(
             scoring_func=router.scoring_func, topk=router.top_k,
             renormalize=router.renormalize,
