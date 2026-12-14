@@ -62,6 +62,16 @@ can distribute the weights, so the filter can discard weights needed by the
 new layout, including W4A8 packed weights. Deployment rejects this combination
 at startup.
 
+For PCP DSpark, keep `--enable-ep-weight-filter` disabled even during
+calibration or without static EPLB. The checkpoint filter can partition
+384 experts while the draft uses only 128. The draft keeps its own expert
+partition even though its attention runs with PCP1.
+
+Check `draft_load_config` in `--speculative-config` if you override the
+target loader. PCP DSpark rejects `sharded_state`, `runai_streamer_sharded`
+and `tensorizer` for the draft, whether inherited or explicitly selected.
+For a standard safetensors checkpoint, leave the draft override unset.
+
 Use a logical checkpoint with `--load-format safetensors` for both calibration
 and deployment. Static EPLB rejects `sharded_state` and `runai_streamer_sharded`
 in both modes. During calibration, vLLM 0.33 selects shards by TP and PP rank.

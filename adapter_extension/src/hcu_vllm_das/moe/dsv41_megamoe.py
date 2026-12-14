@@ -40,6 +40,10 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
                 or not getattr(getattr(spec, "draft_model_config", None), "enforce_eager", False)
                 or getattr(spec, "moe_backend", None) != "deep_gemm"):
             raise ValueError("V41 PCP MegaMoE speculative decoding requires eager DSpark with deep_gemm draft")
+        from vllm.model_executor.model_loader.utils import get_draft_load_config
+        from ..pcp_dspark_draft import validate_draft_loading
+
+        validate_draft_loading(config, get_draft_load_config(config))
     if (getattr(getattr(config, "cache_config", None), "swa_bounded_replay", False)
             and not supports_swa_bounded_replay):
         raise ValueError("V41 PCP MegaMoE token pool does not support SWA bounded replay")

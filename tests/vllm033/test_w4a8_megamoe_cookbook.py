@@ -23,7 +23,7 @@ def test_real_w4a8_constructor_bounds_tile_capacity(monkeypatch, replay, specula
 
     monkeypatch.setattr(fp4_workspace, "uses_bounded_workspace", lambda device: bounded)
     if speculative:
-        config.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
+        config.speculative_config = NS(method="dspark", moe_backend="deep_gemm", draft_load_config=None,
                                        draft_model_config=NS(enforce_eager=True))
     moe.max_num_tokens = 32768
     monkeypatch.setattr(common, "get_current_vllm_config", lambda: config)
