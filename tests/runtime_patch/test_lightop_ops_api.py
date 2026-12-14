@@ -458,6 +458,14 @@ def _load_gemma_forward(*, custom_ops_enabled: bool = True):
     ast.fix_missing_locations(module)
     namespace: dict[str, object] = {
         "torch": torch,
+        # These categorized-API contracts exercise plain normalization.
+        # Fusion/operand consumption has its own CPU and device contracts.
+        "gemma_norm_quant": SimpleNamespace(
+            BOUND_ONLY=True,
+            COMPILED_ENABLED=False,
+            hooks_allow=lambda _owner: True,
+            fusion_enabled=lambda **_kwargs: False,
+        ),
         "henvs": SimpleNamespace(
             VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM=True,
             optional_custom_op_enabled=lambda feature_enabled=True: bool(
