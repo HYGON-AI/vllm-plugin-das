@@ -30,7 +30,9 @@ from hcu_vllm_das import v41_indexer as scorer
 from hcu_vllm_das import v41_indexer_activation as activation
 
 from test_fp4_full_admission import config
-from test_fp4_full_chain import chain, make_attention  # noqa: F401 -- pytest fixture
+from test_fp4_full_chain import (  # noqa: F401 -- pytest fixtures
+    chain, make_attention, lazy_profile_query,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +142,7 @@ def test_staging_plan_sizes_the_pool_and_transient_scratch():
     assert plan['transient'] > 0
 
 
-def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
+def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch, lazy_profile_query):
     """The profile branch must reserve staging, not only the FP32 logits."""
     chain.cfg.model_config.hf_config.compress_ratios = [2, 0]
     layer = make_attention(chain).indexer.indexer_op
@@ -161,7 +163,8 @@ def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
                         lambda: True)
     monkeypatch.setattr(workspace, 'current_workspace_manager', lambda: Workspace())
 
-    output = reader.execute(layer, torch.zeros((4, 128)), None, None)
+    profile_query = lazy_profile_query.make(4)
+    output = reader.execute(layer, torch.zeros((4, 128)), profile_query, None)
 
     kinds = [entry[0] for entry in calls]
     assert 'persistent' in kinds, 'profile pass did not reserve the staging pool'
@@ -171,6 +174,9 @@ def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
     assert output is layer.topk_indices_buffer
     cache = NS(shape=(1, plan['page_records'], 68), device=torch.device('cpu'))
     assert reader._staging_target(cache, 1, 4).data_ptr() == pool.data_ptr()
+    assert len(lazy_profile_query.rotations) == 1
+    assert lazy_profile_query.rotations[0]() is None
+    assert profile_query._bf16 is None
     assert not torch.cuda.is_initialized()
 
 

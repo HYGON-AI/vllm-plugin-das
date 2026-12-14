@@ -9,6 +9,7 @@ local top-k and tensor address/stride operations are under test.
 from types import SimpleNamespace as NS
 from dataclasses import fields
 import importlib
+import weakref
 
 import pytest
 import torch
@@ -190,6 +191,28 @@ def query(rows=2):
     return reader.Fp4Query(torch.zeros((rows, 32, 64), dtype=torch.uint8),
                            torch.full((rows, 32), 0x7f7f7f7f, dtype=torch.int32),
                            torch.ones((rows, 32, 128), dtype=torch.bfloat16))
+
+
+@pytest.fixture
+def lazy_profile_query(monkeypatch):
+    """Real lazy query/rotation with weak ownership of the profiled output."""
+    rotations = []
+    original_rotate = reader.rotate_bf16
+
+    def rotate(*args):
+        result = original_rotate(*args)
+        rotations.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(reader, 'rotate_bf16', rotate)
+
+    def make(rows):
+        views = query(rows)
+        positions = torch.arange(rows, dtype=torch.int64)
+        rope = torch.cat((torch.ones(rows, 32), torch.zeros(rows, 32)), dim=1)
+        return reader.Fp4Query(*views, lazy_bf16=(views.bf16, positions, rope))
+
+    return NS(make=make, rotations=rotations)
 
 
 def bind_cache(cache):

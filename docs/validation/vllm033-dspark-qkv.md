@@ -57,3 +57,16 @@ gfx938 allocator test with 32768 query rows verifies that the profiling peak
 covers the full rotation peak and that the transient allocation is released.
 This addresses startup KV-budget undercounting; it does not establish complete
 model memory/accuracy or vendor-private scratch qualification.
+
+The three existing startup-profile fixtures now supply real lazy `Fp4Query`
+views instead of `None`. They exercise the CPU rotation and check that its
+output is released without caching, while retaining frozen-capacity,
+ratio-specific staging-pool reuse and scratch-lifetime assertions. The 32768-row
+allocator and native Inf Q/KV regressions live in
+`tests/vllm033/gfx938/test_decode_profile_qkv_hcu.py`, marked `hcu` and selected
+only by `device-gfx938`. CPU profile and query-lifetime cases remain portable;
+the strict result gate continues to reject skipped tests.
+
+The follow-up validation passes 183 related portable cases without skips and
+both moved gfx938 cases, including native Q/KV Inf-scale byte parity. All
+four affected portable/device JUnit reports pass the unchanged strict gate.
