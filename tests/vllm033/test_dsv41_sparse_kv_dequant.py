@@ -2,7 +2,6 @@
 """CPU unit tests for DSV4.1 sparse KV dequantization small-Q padding and op loading."""
 from __future__ import annotations
 
-import runpy
 import sys
 import types
 import weakref
@@ -42,6 +41,19 @@ def sparse_kv_dequant(monkeypatch):
     monkeypatch.delenv(module.PAGED_ENV, raising=False)
     monkeypatch.delenv(module.PAD_SMALL_Q_ENV, raising=False)
     return module
+
+
+def _load_workspace(monkeypatch, sparse_kv_dequant, rocm):
+    spec = PathFinder.find_spec("hcu_vllm_das.dsv41.prefill_workspace", dsv41.__path__)
+    assert spec is not None and spec.loader is not None
+    workspace = module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, _DEQUANT, sparse_kv_dequant)
+        patch.setitem(sys.modules, "vllm.models.deepseek_v41.amd", types.SimpleNamespace(rocm=rocm))
+        patch.setitem(sys.modules, "vllm.forward_context",
+                      types.SimpleNamespace(get_forward_context=lambda: None))
+        spec.loader.exec_module(workspace)
+    return workspace
 
 
 def test_cpu_import_leaves_missing_modules_absent(monkeypatch):
@@ -264,8 +276,6 @@ def test_regular_path_does_not_copy_or_pad(monkeypatch, sparse_kv_dequant):
 def test_temporary_oom_falls_back_to_existing_gather(
     monkeypatch, sparse_kv_dequant, backend, failure
 ):
-    # Both gather callers import functions from this module by its qualified name.
-    monkeypatch.setitem(sys.modules, sparse_kv_dequant.__name__, sparse_kv_dequant)
     total_rows = 8
     calls = []
     _setup_sparse_mocks(monkeypatch, sparse_kv_dequant, total_rows, calls)
@@ -290,9 +300,6 @@ def test_temporary_oom_falls_back_to_existing_gather(
         out_arg.fill_(3)
 
     fake_rocm = types.SimpleNamespace(dequantize_and_gather_k_cache=existing_gather)
-    monkeypatch.setitem(
-        sys.modules, "vllm.models.deepseek_v41.amd", types.SimpleNamespace(rocm=fake_rocm)
-    )
     monkeypatch.setattr(
         sparse_kv_dequant, "_build_full_ids",
         allocation("full_ids", sparse_kv_dequant._build_full_ids),
@@ -301,6 +308,10 @@ def test_temporary_oom_falls_back_to_existing_gather(
         from hcu_vllm_das import adapter_api
         from hcu_vllm_das.dsv41 import kv_gather
 
+        monkeypatch.setitem(sys.modules, _DEQUANT, sparse_kv_dequant)
+        monkeypatch.setitem(
+            sys.modules, "vllm.models.deepseek_v41.amd", types.SimpleNamespace(rocm=fake_rocm)
+        )
         monkeypatch.setattr(sparse_kv_dequant, "paged_min_rows", lambda: 1)
         monkeypatch.setattr(
             sparse_kv_dequant, "_load_ops", lambda: (None, lambda *args: calls.append(args)),
@@ -312,14 +323,7 @@ def test_temporary_oom_falls_back_to_existing_gather(
             out, cache, seq_lens, None, block_table, 64, 0, False, total_rows,
         )
     else:
-        monkeypatch.setitem(
-            sys.modules, "vllm.forward_context",
-            types.SimpleNamespace(get_forward_context=lambda: None),
-        )
-        prefill = runpy.run_module(
-            "hcu_vllm_das.dsv41.prefill_workspace",
-            run_name="hcu_vllm_das.dsv41._oom_test_prefill_workspace",
-        )
+        prefill = _load_workspace(monkeypatch, sparse_kv_dequant, fake_rocm)
         monkeypatch.setattr(sparse_kv_dequant, "sparse_min_rows", lambda: 1)
         monkeypatch.setattr(torch, "empty", allocation("padded_indices", torch.empty))
         monkeypatch.setattr(torch, "zeros", allocation("padded_lens", torch.zeros))
@@ -330,15 +334,115 @@ def test_temporary_oom_falls_back_to_existing_gather(
                 raise torch.OutOfMemoryError("injected native workspace OOM")
 
             monkeypatch.setattr(sparse_kv_dequant, "_load_ops", lambda: (fail_sparse_op, None))
-        source = types.SimpleNamespace(used=prefill["_BUDGET"], buffers={})
+        source = types.SimpleNamespace(used=prefill._BUDGET, buffers={})
         state = types.SimpleNamespace(
             source=source, buffer=None, pending_swa=None,
             pending_compressed=(out, cache, seq_lens, block_table, 64, total_rows, "key"),
         )
-        prefill["_flush_prepared_pending"](state, indices, lengths, 2)
+        prefill._flush_prepared_pending(state, indices, lengths, 2)
 
     assert calls == []
     assert torch.all(out == 3)
+
+
+@pytest.mark.parametrize(
+    ("queries", "prior_bytes", "kv_space", "expected_calls"),
+    [
+        (4096, 0, True, ["sparse"]),
+        (6543, 0, True, ["sparse"]),  # Last 641-int32 row that fits in 16 MiB.
+        (6544, 0, True, ["dense"]),
+        (8192, 0, True, ["dense"]),
+        (4096, 16 * 1024**2 - 4096 * 641 * 4, True, ["sparse"]),  # Exact fit.
+        (4096, 6 * 1024**2, True, ["dense"]),  # Earlier chunks consumed the budget.
+        (4096, 0, False, ["sparse", "sparse"]),
+        (8192, 0, False, ["sparse", "sparse"]),
+    ],
+)
+def test_two_layers_share_kv_across_selector_budget(
+    monkeypatch, sparse_kv_dequant, queries, prior_bytes, kv_space, expected_calls
+):
+    calls, selectors, swa_writes = [], [], []
+    topk, window, ratio = 512, 128, 2
+    rows = 82176  # 80.25 MiB of BF16 KV. Touch only the two sentinel rows.
+    out = torch.empty((1, rows, 512), dtype=torch.bfloat16)
+    table = torch.tensor([[1]], dtype=torch.int32)
+    cache = torch.empty(1)
+    seq = torch.tensor([rows - window], dtype=torch.int32)
+    counts = torch.tensor([window], dtype=torch.int32)
+    starts = torch.tensor([0, queries], dtype=torch.int32)
+    topk_ids = torch.empty((queries, topk), dtype=torch.int32)
+
+    def combine(*args):
+        indices = torch.empty((queries, topk + window), dtype=torch.int32)
+        lengths = torch.empty(queries, dtype=torch.int32)
+        selectors.extend((weakref.ref(indices), weakref.ref(lengths)))
+        return indices, lengths
+
+    def sparse(target, *args):
+        calls.append("sparse")
+        target[0, 0, 0] = 7
+        return True
+
+    def gather(target, cache, seq, gather_lens, *args):
+        if gather_lens is None:
+            calls.append("dense")
+            target[0, 0, 0] = 7
+        else:
+            swa_writes.append(target.data_ptr())
+            target[0, -1, 0] = len(swa_writes)
+
+    rocm = types.SimpleNamespace(dequantize_and_gather_k_cache=gather)
+    ws = _load_workspace(monkeypatch, sparse_kv_dequant, rocm)
+    ws.can_defer_sparse_dequant = lambda *args: True
+    ws.try_sparse_dequant_compressed = sparse
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.deepseek_v41.common.ops.cache_utils",
+        types.SimpleNamespace(combine_topk_swa_indices=combine),
+    )
+    if not kv_space:
+        ws._BUDGET = 0
+    source = ws._Source("kv", cache, None)
+    batch = ws._SelectorBatch(None, "index", None, topk_ids, None, 0)
+    batch.bytes = prior_bytes
+    selector_bytes = queries * (topk + window + 1) * 4
+    fits = selector_bytes <= 16 * 1024**2 - prior_bytes
+
+    def read_layer():
+        state = ws._ChunkReads(source, (rows,), ratio)
+        state.chunks = [(0, 1, rows - window, rows)]
+        scope = ws._scope.set(state)
+        token = ws._selector_context().set(batch)
+        try:
+            ws._gather(out, cache, seq, None, table, 64, 0, False, rows - window)
+            ws._gather(out, cache, seq, counts, table, 64, rows - window)
+            indices, lengths = ws._prepared_combine_selectors(
+                topk_ids, starts, seq, counts, window, ratio, topk, rows, rows - window
+            )
+            assert indices.shape == (queries, topk + window) and lengths.shape == (queries,)
+            return state.buffer if state.buffer is not None else out
+        finally:
+            ws._selector_context().reset(token)
+            ws._scope.reset(scope)
+
+    for layer in (1, 2):
+        target = read_layer()
+        assert target[0, 0, 0] == 7 and target[0, -1, 0] == layer
+        assert swa_writes == [target.data_ptr()] * layer
+        assert len(source.buffers) == int(kv_space)
+        assert source.used == (out.nbytes if kv_space else 0)
+        assert len(batch.chunks) == int(fits)
+        assert batch.bytes == prior_bytes + (selector_bytes if fits else 0)
+        assert sum(ref() is not None for ref in selectors) == (2 if fits else 0)
+    assert calls == expected_calls
+    assert len(selectors) == (2 if fits else 4)
+    batch.chunks.clear()
+    assert all(ref() is None for ref in selectors)
+
+    if fits and kv_space:
+        # A fresh index source may publish different rows at the same offsets.
+        batch = ws._SelectorBatch(None, "next_index", None, topk_ids, None, 2)
+        read_layer()
+        assert calls == ["sparse", "sparse"]
 
 
 def _install_fake_lightop(

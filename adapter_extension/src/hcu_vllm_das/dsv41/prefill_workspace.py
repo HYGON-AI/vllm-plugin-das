@@ -116,7 +116,7 @@ def _gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
                     offset, use_fnuz, max_gather_len)
 
 
-def _flush_prepared_pending(state, combined_indices, combined_lens, topk):
+def _flush_prepared_pending(state, combined_indices, combined_lens, topk, selector_id=None):
     pending = state.pending_compressed
     if pending is None:
         return
@@ -126,44 +126,36 @@ def _flush_prepared_pending(state, combined_indices, combined_lens, topk):
     out, k_cache, seq_lens, block_table, block_size, max_gather_len, dense_key = pending
     original = rocm.dequantize_and_gather_k_cache
     source = state.source
-    has_selector = _selector_context().get() is not None
-    sparse_key = (
-        ('sparse', dense_key, combined_indices.data_ptr(), combined_lens.data_ptr())
-        if has_selector else None
-    )
+    sparse_key = ('sparse', dense_key, selector_id) if selector_id is not None else None
     entry = source.buffers.get(sparse_key) if sparse_key is not None else None
     if entry is not None:
         state.buffer = entry[0]
     else:
-        if sparse_key is not None:
+        has_batch = _selector_context().get() is not None
+        if has_batch:
             buf, size = _alloc_source_buffer(source, out)
-            target = buf if buf is not None else out
         else:
             buf, size = None, 0
-            target = out
-        used_sparse = try_sparse_dequant_compressed(
+        target = buf if buf is not None else out
+        # A temporary selector will be rebuilt next layer. Only a fully
+        # populated buffer can be reused without the exact selector. If the
+        # buffer cannot fit, keep the sparse operation on Core's workspace.
+        prefer_dense = buf is not None and sparse_key is None
+        used_sparse = not prefer_dense and try_sparse_dequant_compressed(
             target, k_cache, seq_lens, block_table, block_size, max_gather_len,
             combined_indices, combined_lens, topk,
         )
-        if used_sparse:
-            if buf is not None and sparse_key is not None:
-                source.buffers[sparse_key] = (buf, block_table, combined_indices, combined_lens)
-                source.used += size
-                state.buffer = buf
-            else:
-                state.buffer = None
-        else:
-            if sparse_key is None:
+        if not used_sparse:
+            if not has_batch:
                 buf, size = _alloc_source_buffer(source, out)
                 target = buf if buf is not None else out
             original(target, k_cache, seq_lens, None, block_table, block_size,
                      0, False, max_gather_len)
-            if buf is not None:
-                source.buffers[dense_key] = (buf, block_table)
-                source.used += size
-                state.buffer = buf
-            else:
-                state.buffer = None
+        if buf is not None:
+            key = sparse_key if used_sparse else dense_key
+            source.buffers[key] = (buf, block_table)
+            source.used += size
+        state.buffer = buf
     if swa is not None:
         swa_out, swa_cache, swa_seq, swa_gather, swa_table, swa_bs, swa_off, swa_fnuz, swa_max = swa
         swa_target = state.buffer if state.buffer is not None else swa_out
@@ -173,21 +165,14 @@ def _flush_prepared_pending(state, combined_indices, combined_lens, topk):
 
 def _prepared_combine_selectors(topk_indices, query_start_loc, seq_lens, gather_lens,
                                 window_size, compress_ratio, topk, M, N):
-    if _selector_context().get() is not None:
-        indices, lengths = _combine_selectors(
-            topk_indices, query_start_loc, seq_lens, gather_lens,
-            window_size, compress_ratio, topk, M, N,
-        )
-    else:
-        from vllm.models.deepseek_v41.common.ops.cache_utils import combine_topk_swa_indices
-        indices, lengths = combine_topk_swa_indices(
-            topk_indices, query_start_loc, seq_lens, gather_lens,
-            window_size, compress_ratio, topk, M, N,
-        )
+    selectors, selector_id = _select_chunk(
+        topk_indices, query_start_loc, seq_lens, gather_lens,
+        window_size, compress_ratio, topk, M, N,
+    )
     state = _scope.get()
     if state is not None and state.pending_compressed is not None:
-        _flush_prepared_pending(state, indices, lengths, topk)
-    return indices, lengths
+        _flush_prepared_pending(state, *selectors, topk, selector_id)
+    return selectors
 
 
 def _sparse_gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
@@ -212,17 +197,10 @@ def _sparse_gather(out, k_cache, seq_lens, gather_lens, block_table, block_size,
 
 def _sparse_combine(topk_indices, query_start_loc, seq_lens, gather_lens,
                     window_size, compress_ratio, topk, M, N):
-    if _selector_context().get() is not None:
-        indices, lengths = _combine_selectors(
-            topk_indices, query_start_loc, seq_lens, gather_lens,
-            window_size, compress_ratio, topk, M, N,
-        )
-    else:
-        from vllm.models.deepseek_v41.common.ops.cache_utils import combine_topk_swa_indices
-        indices, lengths = combine_topk_swa_indices(
-            topk_indices, query_start_loc, seq_lens, gather_lens,
-            window_size, compress_ratio, topk, M, N,
-        )
+    indices, lengths = _combine_selectors(
+        topk_indices, query_start_loc, seq_lens, gather_lens,
+        window_size, compress_ratio, topk, M, N,
+    )
     pending = _sparse_scope.get()
     if pending is not None and pending.compressed is not None:
         comp = pending.compressed
@@ -305,9 +283,23 @@ def _reused_prefill_selectors():
 
 def _combine_selectors(topk_indices, query_start_loc, seq_lens, gather_lens,
                        window_size, compress_ratio, topk, M, N):
+    selectors, _ = _select_chunk(
+        topk_indices, query_start_loc, seq_lens, gather_lens,
+        window_size, compress_ratio, topk, M, N,
+    )
+    return selectors
+
+
+def _select_chunk(topk_indices, query_start_loc, seq_lens, gather_lens,
+                  window_size, compress_ratio, topk, M, N):
+    """Return Core's selector pair and a reuse identity only for cached chunks."""
     from vllm.models.deepseek_v41.common.ops.cache_utils import combine_topk_swa_indices
 
     batch = _selector_context().get()
+    if batch is None:
+        return combine_topk_swa_indices(
+            topk_indices, query_start_loc, seq_lens, gather_lens,
+            window_size, compress_ratio, topk, M, N), None
     # The admitted Core reader slices all four inputs from the same metadata
     # and the shared indexer's published buffer. Offsets identify each chunk.
     key = (query_start_loc.storage_offset(), seq_lens.storage_offset(),
@@ -319,11 +311,14 @@ def _combine_selectors(topk_indices, query_start_loc, seq_lens, gather_lens,
     indices, lengths = combine_topk_swa_indices(
         topk_indices, query_start_loc, seq_lens, gather_lens,
         window_size, compress_ratio, topk, M, N)
-    size = (indices.numel() + lengths.numel()) * indices.element_size()
+    size = indices.nbytes + lengths.nbytes
     if indices.numel() and size <= batch.budget - batch.bytes:
-        batch.chunks[key] = (indices, lengths)
+        # Only the batch owns these tensors. A unique token prevents address
+        # reuse across index sources without pinning selectors in the KV cache.
+        batch.chunks[key] = ((indices, lengths), object())
         batch.bytes += size
-    return indices, lengths
+        return batch.chunks[key]
+    return (indices, lengths), None
 
 
 @cache
