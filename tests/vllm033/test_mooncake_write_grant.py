@@ -265,8 +265,12 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('owns_memory', [False, True], ids=['ack-only', 'registered'])
-def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory):
+@pytest.mark.parametrize('owns_memory,unregister_fails', [
+    pytest.param(False, False, id='ack-only'),
+    pytest.param(True, False, id='registered'),
+    pytest.param(True, True, id='unregister-failed'),
+])
+def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails):
     async def run():
         w = cpu_sender
         w.seen_base_addresses = [123] if owns_memory else []
@@ -291,14 +295,29 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory):
                 await job
             return frames.pop()
 
-        before = await message('open')
+        stale = [await message('open')]
+        if unregister_fails:
+            prior = w._registration
+            w.engine.batch_unregister_memory.side_effect = [1, 0]
+            with pytest.raises(RuntimeError, match='unregistration failed'):
+                w.unregister_kv_caches()
+            assert not w._kv_unregistered
+            stale.append(await message('open'))
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match='unregistration failed'):
+                    w.restore_kv_caches()
+                assert w._registration is prior and not prior.acquire()
+            w.engine.batch_register_memory.assert_not_called()
+            blocked = await message('open')
+            assert (await message('commit', blocked.ticket)).state == 'closed'
+
         w.unregister_kv_caches()
         w.unregister_kv_caches()
         assert w._kv_unregistered is owns_memory
-        asleep = await message('open')
+        stale.append(await message('open'))
         w.restore_kv_caches()
         assert not w._kv_unregistered
-        for offer in (before, asleep):
+        for offer in stale:
             assert offer.state == 'issued'
             assert (await message('commit', offer.ticket)).state == 'closed'
 
@@ -315,7 +334,7 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory):
         assert response.ok_reqs == ['d'] and not response.err_reqs
         assert w.finished_sending_reqs == {'p-x'} and not w._grants.live
         assert w.engine.batch_register_memory.call_count == int(owns_memory)
-        assert w.engine.batch_unregister_memory.call_count == int(owns_memory)
+        assert w.engine.batch_unregister_memory.call_count == int(owns_memory) + int(unregister_fails)
 
     asyncio.run(run())
 
@@ -345,6 +364,24 @@ def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
     assert not w._kv_unregistered and not prior.acquire()
     assert w._registration.acquire()
     w._registration.release()
+
+
+def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender):
+    w = cpu_sender
+    w.seen_base_addresses, w._kv_data_lens = [123], [4096]
+    w._kv_unregistered = False
+    w.engine = Mock()
+    w.engine.batch_unregister_memory.side_effect = [OSError('transport lost'), 0]
+    with pytest.raises(OSError, match='transport lost'):
+        w.unregister_kv_caches()
+    with pytest.raises(RuntimeError, match='unregistration failed'):
+        w.restore_kv_caches()
+    w.shutdown()
+    w.unregister_kv_caches()
+    with pytest.raises(RuntimeError, match='without a valid KV cache registration'):
+        w.restore_kv_caches()
+    w.engine.batch_register_memory.assert_not_called()
+    assert not w._registration.acquire()
 
 
 def test_uncommitted_offer_expiry_is_final(monkeypatch):

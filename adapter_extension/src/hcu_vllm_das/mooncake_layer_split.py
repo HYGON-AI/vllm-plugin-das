@@ -16,6 +16,7 @@ import threading
 import time
 from collections import Counter as Counter  # Re-exported for standalone Mooncake tooling.
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from types import SimpleNamespace
 
 import httpx
@@ -322,6 +323,13 @@ def validate_peers(data, manifest):
     return first['engine_id'], [row['addr'] for row in sorted(rows, key=lambda row: row['pcp_rank'])]
 
 
+class _GrantState(Enum):
+    ACTIVE = auto()
+    UNREGISTER_UNCONFIRMED = auto()
+    SUSPENDED = auto()
+    CLOSED = auto()
+
+
 class OwnerWorker(core.MooncakeConnectorWorker):
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
@@ -343,7 +351,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._grants = fence.Grants()
         self._grant_recoveries = set()
         self._registration = fence.Registration()
-        self._grants_suspended = False
+        self._grant_state = _GrantState.ACTIVE
         # Core's bootstrap election sees TP=0 on every PCP worker. Point a
         # private config copy at our explicitly elected rank-0 bootstrap.
         private = copy.copy(vllm_config)
@@ -366,7 +374,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
     def shutdown(self):
         if registration := getattr(self, '_registration', None):
             registration.close()
-            self._grants_suspended = False
+            self._grant_state = _GrantState.CLOSED
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -386,22 +394,34 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def unregister_kv_caches(self):
         self._registration.close()
+        # Core leaves _kv_unregistered false on a batch failure. A subsequent
+        # no-op restore cannot prove that every address is still registered.
+        # Teardown after shutdown or failed setup must not become resumable.
+        if self._grant_state is not _GrantState.CLOSED:
+            self._grant_state = _GrantState.UNREGISTER_UNCONFIRMED
         self.close_l3_store()
         super().unregister_kv_caches()
         # Core skips ranks without local regions. D still needs their ACKs,
         # so grant suspension cannot be inferred from _kv_unregistered.
-        self._grants_suspended = True
+        if self._grant_state is _GrantState.UNREGISTER_UNCONFIRMED:
+            self._grant_state = _GrantState.SUSPENDED
 
     def restore_kv_caches(self):
+        if self._grant_state is _GrantState.UNREGISTER_UNCONFIRMED:
+            raise RuntimeError(
+                'Mooncake KV unregistration failed or is incomplete; '
+                'retry unregister_kv_caches() successfully before restoring write grants')
+        if self._grant_state is _GrantState.CLOSED:
+            raise RuntimeError('Cannot restore Mooncake write grants without a valid KV cache registration')
         super().restore_kv_caches()
-        if self._grants_suspended:
+        if self._grant_state is _GrantState.SUSPENDED:
             # Leave pre-sleep and mid-sleep tickets bound to the closed generation.
             self._registration = fence.Registration()
-            self._grants_suspended = False
+            self._grant_state = _GrantState.ACTIVE
 
     def register_kv_caches(self, kv_caches):
         self._registration.close()
-        self._grants_suspended = False
+        self._grant_state = _GrantState.CLOSED
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
         if getattr(self, '_l3_layout', None) is not None:
             self._l3_regions = all_regions
@@ -436,6 +456,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 tuple(i for i in range(len(self.kv_cache_config.transfer_groups))
                       if i not in self._draft_groups))
         self._registration = fence.Registration()
+        self._grant_state = _GrantState.ACTIVE
         if self.is_kv_consumer:
             return
         ready = threading.Event()
