@@ -12,6 +12,16 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from hcu_vllm_das.adapter_api import adapter_module
 from hcu_vllm_das.moe import aiter_fp8 as native
 from hcu_vllm_das.quantization import deepseek_v3_fp8_policy as policy
+from hcu_vllm_das.qwen4.fp8_moe import _offloads_expert_weights
+
+
+def require_resident_experts():
+    context = get_current_vllm_config_or_none()
+    offload = getattr(context, 'offload_config', None)
+    if offload is not None and _offloads_expert_weights(offload):
+        raise ValueError(
+            'DeepSeek channel-FP8 AITER requires resident expert weights; '
+            'CPU offload selectors that include experts are not supported')
 
 
 def is_hcu_gfx938():
@@ -91,6 +101,7 @@ def get_quant_method(config, layer, prefix):
         and weight.block_structure is None and activation.block_structure is None
     ):
         raise ValueError("DeepSeek AITER requires channel-FP8 weights and dynamic token-FP8 input")
+    require_resident_experts()
     return DeepseekV3ChannelMethod(weight, activation, layer.moe_config)
 
 
@@ -137,6 +148,7 @@ class DeepseekV3ChannelExperts(AiterFp8ChannelExperts):
 class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe):
         validate_moe(moe)
+        require_resident_experts()
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self.weight_block_size = None
@@ -147,6 +159,7 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
 
     def process_weights_after_loading(self, layer):
         policy.check_health()
+        require_resident_experts()
         if not is_hcu_gfx938():
             raise ValueError("DeepSeek channel-FP8 AITER requires genuine gfx938 HCU")
         if (

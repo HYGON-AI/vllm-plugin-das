@@ -12,6 +12,8 @@ from hcu_vllm_das.slimquant import SlimQuantMarlinConfig
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+METHOD = owner.DeepseekV3ChannelMethod
+
 
 @pytest.fixture
 def deployment(monkeypatch):
@@ -104,11 +106,55 @@ def test_unqualified_parallel_modes_fail_before_provider(deployment, name, value
     assert calls == []
 
 
+@pytest.mark.parametrize('backend,active', [
+    ('auto', False), ('auto', True), ('prefetch', True), ('uva', False), ('uva', True),
+])
+@pytest.mark.parametrize('selectors,offloaded', [
+    (set(), True), ({'w13_weight'}, True), ({'w2_weight_scale'}, True),
+    ({'experts'}, True), ({'gate_proj', 'w2_weight'}, True),
+    ({'gate_proj', 'up_proj', 'down_proj'}, False),
+])
+def test_expert_offload_is_rejected_before_method_or_binding(
+    deployment, monkeypatch, backend, selectors, offloaded, active,
+):
+    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffloadConfig
+
+    context, config, layer, calls, sentinel = deployment
+    prefetch_active = int(active and backend != 'uva')
+    offload = OffloadConfig(
+        offload_backend=backend,
+        prefetch=PrefetchOffloadConfig(offload_group_size=prefetch_active,
+                                      offload_params=selectors),
+        uva=UVAOffloadConfig(cpu_offload_gb=float(active and backend == 'uva'),
+                             cpu_offload_params=selectors))
+    context.offload_config = offload
+    if active and offloaded:
+        with pytest.raises(ValueError, match='requires resident expert weights'):
+            config.get_quant_method(layer, 'model.layers.3.mlp.experts')
+        monkeypatch.setattr(owner.CompressedTensorsMoEMethod, '__init__',
+                            lambda *args: pytest.fail('offload reached prepared method construction'))
+        with pytest.raises(ValueError, match='requires resident expert weights'):
+            METHOD(None, None, layer.moe_config)
+        assert calls == []
+    else:
+        assert config.get_quant_method(layer, 'model.layers.3.mlp.experts') is sentinel
+        assert len(calls) == 1
+
+
 def test_partially_ignored_experts_are_not_silently_quantized(deployment):
     context, config, layer, calls, sentinel = deployment
     config.ignore = ['model.layers.3.mlp.experts.0.gate_proj']
     with pytest.raises(ValueError, match='identical non-ignored'):
         config.get_quant_method(layer, 'model.layers.3.mlp.experts')
+    assert calls == []
+
+
+def test_other_family_does_not_run_the_expert_offload_guard(deployment, monkeypatch):
+    context, config, layer, calls, sentinel = deployment
+    context.model_config.hf_config.model_type = 'qwen3_moe'
+    monkeypatch.setattr(owner, 'require_resident_experts',
+                        lambda: pytest.fail('non-target model reached the offload guard'))
+    assert owner.get_quant_method(config, layer, 'model.layers.3.mlp.experts') is None
     assert calls == []
 
 
