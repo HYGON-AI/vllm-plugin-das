@@ -187,10 +187,6 @@ def build_auto_kernel(method, layer):
     capacity = config.scheduler_config.max_num_seqs * (
         1 + (speculative.num_speculative_tokens if speculative is not None else 0)
     )
-    capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
-    if (graph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and capture_sizes and max(capture_sizes) > capacity):
-        raise ValueError("DeepEP auto Graph buckets exceed the decode LL capacity")
     ht_moe = replace(moe, moe_parallel_config=replace(
         parallel, all2all_backend="deepep_high_throughput",
     ))

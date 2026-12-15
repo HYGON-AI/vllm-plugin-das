@@ -130,6 +130,8 @@ def route(monkeypatch):
                      init_logger=lambda _: NS(info_once=Mock(), warning_once=Mock()),
                      version=lambda _: mod._CORE_WHEEL,
                      DeepseekV32IndexerMetadata=DecodeMeta, hashlib=hashlib, inspect=inspect)
+    helper = _SRC / 'quantization/v41_int8_quant.py'
+    exec(compile(helper.read_text(), str(helper), 'exec'), vars(mod))
     exec(compile(tree, str(_SRC / 'int8_wq_b.py'), 'exec'), vars(mod))
     monkeypatch.setattr(mod, '_reviewed_source', Mock(return_value=True))
     monkeypatch.setattr(mod, '_registered_ops', Mock(return_value=True))

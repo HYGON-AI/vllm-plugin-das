@@ -47,3 +47,14 @@ differences and unchanged vendor-Triton strict numerical row remain open.
 See the [original review](vllm033-review.md) and [ASM math follow-up](vllm033-int8-math.md).
 The current fixes and passing operator checks do not waive those gates or mark
 the full upgrade as last-good.
+
+## TRA-109 review synchronization (2026-12-11)
+
+INT8 Markov fusion declines an active SGLang roundf embedding quantizer because
+its rounding differs from the qualified provider. WO-B admission checks the
+actual consumer, preserves hooks, and validates that the bound method and
+weight owner still match. Replaced consumers retain their native path.
+
+Source: `12380783db85be89cc640d52ffa257e9ffc01752`. Packaged INT8 routing and
+WO-B CPU regressions: 38 passed. These checks do not requalify device arithmetic,
+Graph replay or model/serving performance.

@@ -18,7 +18,8 @@ def _nn_names(model):
     if not callable(getattr(model, "named_parameters", None)):
         return []
     return [name for name, parameter in model.named_parameters(remove_duplicate=False)
-            if getattr(parameter, "_hcu_qwen2_nn_layout", False)]
+            if (getattr(parameter, "_hcu_qwen2_nn_layout", False)
+                or getattr(parameter, "_hcu_glm4_nn_layout", False))]
 
 
 def _logical_state(tensors, names, loader):

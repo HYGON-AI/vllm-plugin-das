@@ -88,8 +88,11 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         if self._failed or self.moe_kernel is None or self._packed.state!='ready':
             raise RuntimeError('CT W4A8 weights/kernel are not ready')
         if x.shape[0]>self._capacity: raise ValueError('CT W4A8 input exceeds checked token capacity')
-        return self.moe_kernel.apply(hidden_states=x,w1=layer.w13_weight_packed,w2=layer.w2_weight_packed,
+        kwargs = dict(hidden_states=x,w1=layer.w13_weight_packed,w2=layer.w2_weight_packed,
             topk_weights=topk_weights,topk_ids=topk_ids,activation=layer.activation,
             global_num_experts=layer.global_num_experts,expert_map=layer.expert_map,
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,shared_experts_input=shared_experts_input)
+        from hcu_vllm_das.moe.ct_w4a8_overlap import apply_ll_overlap
+
+        return apply_ll_overlap(self.moe_kernel, kwargs)

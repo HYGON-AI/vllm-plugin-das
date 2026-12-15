@@ -74,16 +74,22 @@ def test_concrete_mode_required():
         ), 512)
 
 
-def test_core_keeps_large_piecewise_buckets_out_of_full_decode_capacity():
+@pytest.mark.parametrize('mode,requests,query_len,largest', [
+    (CUDAGraphMode.FULL_AND_PIECEWISE, 64, 6, 512),
+    (CUDAGraphMode.FULL_DECODE_ONLY, 32, 1, 64),
+    (CUDAGraphMode.FULL_DECODE_ONLY, 32, 8, 512),
+])
+def test_core_filters_full_decode_candidates(mode, requests, query_len, largest):
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
+    capacity = requests * query_len
     manager = CudaGraphManager.__new__(CudaGraphManager)
     manager.compilation_config = SimpleNamespace(
-        cudagraph_capture_sizes=[6, 384, 512], max_cudagraph_capture_size=512,
+        cudagraph_capture_sizes=[query_len, capacity, largest], max_cudagraph_capture_size=largest,
     )
-    manager.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-    manager.max_num_reqs = 64
-    manager.decode_query_len = 6
+    manager.cudagraph_mode = mode
+    manager.max_num_reqs = requests
+    manager.decode_query_len = query_len
     manager.varlen_decode = False
     manager.lora_capture_cases = [0]
     manager.ubatch_runner = None
@@ -94,17 +100,18 @@ def test_core_keeps_large_piecewise_buckets_out_of_full_decode_capacity():
     manager._candidates = {}
     manager._init_candidates()
     full = manager._capture_descs[CUDAGraphMode.FULL]
-    piecewise = manager._capture_descs[CUDAGraphMode.PIECEWISE]
-    assert max(descriptor.num_tokens for descriptor in full) == 384
-    assert max(descriptor.num_tokens for descriptor in piecewise) == 512
+    assert max(descriptor.num_tokens for descriptor in full) == capacity
+    if mode == CUDAGraphMode.FULL_AND_PIECEWISE:
+        piecewise = manager._capture_descs[CUDAGraphMode.PIECEWISE]
+        assert max(descriptor.num_tokens for descriptor in piecewise) == largest
     for descriptor in full:
         context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL,
                                   batch_descriptor=BatchDescriptor(descriptor.num_tokens, uniform=True))
-        assert candidate.use_low_latency(context, 384, token_rows=descriptor.num_tokens)
+        assert candidate.use_low_latency(context, capacity, token_rows=descriptor.num_tokens)
     assert not candidate.use_low_latency(SimpleNamespace(
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
-        batch_descriptor=BatchDescriptor(512, uniform=False),
-    ), 384, token_rows=512)
+        batch_descriptor=BatchDescriptor(largest, uniform=False),
+    ), capacity, token_rows=largest)
 
 
 def test_v2_full_capture_accepts_real_context_without_uniform_legacy_descriptor():
@@ -347,7 +354,8 @@ def test_auto_rejects_cleanup_abi_without_dispatch_topk():
 
 
 @pytest.mark.parametrize("tokens", [None, 5, 7])
-def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens):
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
+def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens, mode):
     pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
     pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     import torch
@@ -376,12 +384,12 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
         use_v2_model_runner=True, parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False,
         ), compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-            cudagraph_capture_sizes=[512],
+            cudagraph_mode=mode,
+            cudagraph_capture_sizes=[1, 32, 64 * (1 + (tokens or 0))],
         ), offload_config=SimpleNamespace(
             uva=SimpleNamespace(cpu_offload_gb=0),
             prefetch=SimpleNamespace(offload_group_size=0),
-        ), scheduler_config=SimpleNamespace(max_num_seqs=64),
+        ), scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=8192),
         speculative_config=None if tokens is None else SimpleNamespace(num_speculative_tokens=tokens),
     )
     layer = SimpleNamespace(
@@ -404,7 +412,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     monkeypatch.setattr(candidate, "ChannelFP8AutoKernel", lambda *args, **kwargs: args)
     monkeypatch.setattr(modular_kernel, "FusedMoEKernel", lambda prepare, expert: expert)
     candidate.build_auto_kernel(method, layer)
-    assert method.moe_kernel[4] == 64 * (1 + (tokens or 0))
+    assert method.moe_kernel[4] == 32 * (1 + (tokens or 0))
     for expert in method.moe_kernel[:2]:
         quant = expert.quant_config
         _check_quant_config(quant)
