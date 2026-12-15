@@ -944,3 +944,41 @@ def test_markov_fusion_follows_stream_route_before_draft_writes(monkeypatch, rou
     else:
         assert calls == ([{'scales_first': True}] if route else [{}])
         assert spec.draft_tokens[:, 0].tolist() == [3, 3, -1]
+
+
+@pytest.mark.parametrize('route', [None, False, True])
+def test_markov_native_loop_projects_once_on_cold_and_warm_streams(monkeypatch, route):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+    from hcu_vllm_das import dspark_greedy_admission as admission
+
+    calls = []
+    fused_calls = []
+    base = torch.zeros((6, 129280), dtype=torch.bfloat16)
+    base[:, 3] = 1
+
+    def project(hidden):
+        calls.append(tuple(hidden.shape))
+        return base
+
+    def fused(*args, out, **kwargs):
+        fused_calls.append(kwargs)
+        out.fill_(3)
+
+    monkeypatch.setattr(admission, 'supported', lambda *args: True)
+    monkeypatch.setattr(admission, 'markov_scales_first', lambda rows, device: route)
+    monkeypatch.setattr(admission, '_int8_markov_kernel', lambda: NS(fused_int8_markov_greedy=fused))
+    head = NS(markov_w1=NS(weight=torch.empty(1)),
+              markov_w2=NS(weight=torch.empty(1, 1), weight_scale=torch.ones(1)))
+    model = NS(model=NS(markov_head=head), _hcu_markov_int8_fused=True,
+               compute_draft_logits=project, markov_embed=lambda ids: ids,
+               markov_bias=lambda ids: torch.zeros((len(ids), 1), dtype=torch.bfloat16))
+    model.sample_sequential = lambda *args: admission.sample_sequential(model, *args)
+    indices = torch.arange(6)
+    spec = NS(model=model, _draft_topk=None, num_speculative_steps=3, draft_tokens=torch.full((3, 3), -1),
+              sample_indices=indices, sample_idx_mapping=indices // 3, sample_pos=indices % 3,
+              input_buffers=NS(input_ids=torch.arange(2)), _anchor_idx=torch.arange(2),
+              use_confidence_head=False, _sample_logits=lambda logits, *_: logits.argmax(-1))
+    DSparkSpeculator._sample_sequential(spec, 2, torch.zeros((6, 5120), dtype=torch.bfloat16))
+    assert calls == [(6, 5120)]
+    assert len(fused_calls) == int(route is not None)
+    assert spec.draft_tokens[:2].eq(3).all() and spec.draft_tokens[2].eq(-1).all()

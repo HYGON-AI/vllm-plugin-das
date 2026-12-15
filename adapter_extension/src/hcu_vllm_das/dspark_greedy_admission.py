@@ -321,6 +321,10 @@ def sample_sequential(model, spec, num_reqs, head_hidden):
         return False
     int8_enabled = bool(getattr(model, '_hcu_markov_int8_fused', False))
     provider = native_scaled_mm() if int8_enabled else None
+    # On a cold stream let the native loop gather and project exactly once.
+    # The route is checked again after the callback, before any draft writes.
+    if int8_enabled and (provider is None or markov_scales_first(num_reqs, head_hidden.device) is None):
+        return False
     n = num_reqs * spec.num_speculative_steps
     sample_hidden = head_hidden[spec.sample_indices[:n]]
     base = model.compute_draft_logits(sample_hidden)
@@ -329,7 +333,7 @@ def sample_sequential(model, spec, num_reqs, head_hidden):
             or not base.is_contiguous() or base.is_neg()):
         return False
     # A model callback can rebind the provider while computing base logits.
-    if int8_enabled and (provider is None or native_scaled_mm() is not provider):
+    if int8_enabled and native_scaled_mm() is not provider:
         return False
     if not _write_draft_tokens(model, spec, num_reqs, base):
         return False
