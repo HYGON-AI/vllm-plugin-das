@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Additional identity and descriptor fields for the HCU IPC pair."""
-import glob
 import json
 import os
 import socket
@@ -11,14 +10,11 @@ from typing import NamedTuple
 
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
-from vllm.config import ModelConfig
+from vllm.config import LoadConfig, ModelConfig
 from vllm.config.utils import normalize_value
 from vllm.model_executor.model_loader.weight_cache import protocol as native
 from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
-from vllm.model_executor.model_loader.weight_utils import (
-    filter_duplicate_safetensors_files,
-    filter_files_not_needed_for_inference,
-)
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.utils.hashing import safe_hash
 
 from .host_weights import HostWeightHandle, get_host_weight_handle
@@ -28,7 +24,8 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
 # An older producer would silently ignore the client's component layout.
-GET_STATE = "hcu_get_state_v3"
+GET_SOURCE = "hcu_get_source_v1"
+GET_STATE = "hcu_get_state_v4"
 RELEASE = "hcu_release_v1"
 
 
@@ -82,32 +79,38 @@ def _safetensors_shard_identity(path: str) -> tuple[tuple[int, ...], bytes]:
         return identity, size_bytes + header
 
 
-def hash_checkpoint(model: str) -> str | None:
-    """Fingerprint local shards in DefaultModelLoader auto selection order."""
-    if not os.path.isdir(model):
-        return None
-    for pattern in ("consolidated*.safetensors", "*.safetensors", "*.bin", "*.pt"):
-        files = glob.glob(os.path.join(glob.escape(model), pattern))
-        if files:
-            break
-    else:
+def _index_identity(path):
+    try:
+        return _checkpoint_file_identity(os.stat(path))
+    except FileNotFoundError:
         return None
 
-    safetensors = pattern.endswith(".safetensors")
-    index_identity = None
-    if safetensors:
-        index_name = (
-            "consolidated.safetensors.index.json"
-            if pattern.startswith("consolidated") else SAFE_WEIGHTS_INDEX_NAME
+
+def hash_checkpoint(model: str, load_format: str = "auto", revision=None) -> str | None:
+    """Fingerprint exactly the local shards selected by Core 0.33."""
+    if load_format not in (
+        "auto", "hf", "pt", "mistral", "safetensors", "fastsafetensors", "instanttensor",
+    ):
+        raise CacheConfigMismatchError(f"Unsupported strict IPC disk format: {load_format}")
+    if not os.path.isdir(model):
+        return None
+
+    # The Core repo listing can be cached. Repeating its format rules using
+    # a fresh glob can select different files when a directory is updated.
+    indices = {
+        name: _index_identity(os.path.join(model, name))
+        for name in (SAFE_WEIGHTS_INDEX_NAME, "consolidated.safetensors.index.json")
+    }
+    loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+    try:
+        _, files, safetensors, index_name = loader._prepare_weights(
+            model_name_or_path=model, subfolder=None, revision=revision,
+            fall_back_to_pt=True, allow_patterns_overrides=None,
         )
-        index_path = os.path.join(model, index_name)
-        if os.path.isfile(index_path):
-            index_identity = _checkpoint_file_identity(os.stat(index_path))
-            files = filter_duplicate_safetensors_files(files, model, index_name)
-    else:
-        files = filter_files_not_needed_for_inference(files)
-    if not files:
-        raise CacheConfigMismatchError(f"No usable checkpoint shards in {model}")
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise CacheConfigMismatchError(
+            f"No {load_format} checkpoint could be resolved in {model}: {exc}"
+        ) from exc
     hasher = safe_hash(b"checkpoint-file-identity-v1", usedforsecurity=False)
     for path in sorted(files, key=os.path.basename):
         if safetensors:
@@ -117,10 +120,13 @@ def hash_checkpoint(model: str) -> str | None:
             identity, header = _checkpoint_file_identity(os.stat(path)), b""
         hasher.update(json.dumps((os.path.basename(path), identity)).encode())
         hasher.update(header)
-    if index_identity is not None:
-        if index_identity != _checkpoint_file_identity(os.stat(index_path)):
+    if safetensors:
+        index_path = os.path.join(model, index_name)
+        index_identity = indices[index_name]
+        if index_identity != _index_identity(index_path):
             raise CacheConfigMismatchError(f"Checkpoint index changed: {index_path}")
-        hasher.update(json.dumps(index_identity).encode())
+        if index_identity is not None:
+            hasher.update(json.dumps(index_identity).encode())
     return hasher.hexdigest()
 
 
@@ -135,7 +141,17 @@ def multimodal_layout(model_config: ModelConfig) -> tuple | None:
         modality for modality in mm.limit_per_prompt
         if mm.get_limit_per_prompt(modality) == 0
     ))
-    return (mm.language_model_only, mm.mm_encoder_only, mm.mm_encoder_tp_mode, disabled)
+    normalize = bool(mm.mm_device_do_normalize)
+    norm = None
+    if normalize and not mm.language_model_only:
+        # Use the same processor precedence and flag folding as build_mm_input_norm.
+        # Both identity and affine layouts can occur with normalization enabled.
+        from vllm.model_executor.layers.fusion.mm_input_norm import _load_norm_params
+
+        params = _load_norm_params(model_config)
+        norm = (tuple(params.image_mean), tuple(params.image_std), params.rescale_factor)
+    return (mm.language_model_only, mm.mm_encoder_only, mm.mm_encoder_tp_mode,
+            disabled, normalize, norm)
 
 
 @dataclass(frozen=True)
@@ -143,9 +159,13 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
+    skip_pp_tower: bool = False
+    load_format: str = "auto"
 
     @classmethod
-    def extend(cls, key, model_config, engram_config):
+    def extend(
+        cls, key, model_config, engram_config, *, load_format="auto", use_v2_model_runner=False
+    ):
         fields = vars(key).copy()
         # Mirror get_quant_config in vLLM 0.33 weight_utils. Core already
         # hashes the top-level scheme, but omits both CT fallback locations.
@@ -160,18 +180,29 @@ class WeightCacheKey(native.WeightCacheKey):
                     quant_config=quant,
                     runtime_quant_config=model_config.quantization_config,
                 )
-        fields["checkpoint"] = hash_checkpoint(model_config.model) or model_config.model
+        fields["checkpoint"] = (
+            hash_checkpoint(model_config.model, load_format, key.revision) or model_config.model
+        )
+        layout = multimodal_layout(model_config)
         return cls(
             **fields,
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
-            multimodal_layout=multimodal_layout(model_config),
+            multimodal_layout=layout,
+            skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),
+            load_format=load_format,
         )
 
     @classmethod
-    def from_model_config(cls, model_config, *args, engram_config=None, **kwargs):
+    def from_model_config(
+        cls, model_config, *args, engram_config=None, load_format="auto",
+        use_v2_model_runner=False, **kwargs,
+    ):
         key = native.WeightCacheKey.from_model_config(model_config, *args, **kwargs)
-        return cls.extend(key, model_config, engram_config)
+        return cls.extend(
+            key, model_config, engram_config, load_format=load_format,
+            use_v2_model_runner=use_v2_model_runner,
+        )
 
 
 @dataclass

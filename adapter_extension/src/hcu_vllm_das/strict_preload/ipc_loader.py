@@ -6,7 +6,7 @@ import threading
 
 import torch
 from vllm.config import CacheConfig, KernelConfig, ModelConfig, ParallelConfig
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group, get_pp_group, get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -19,7 +19,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 
 from .model import prepare_ple, restore_private_state
 from .protocol import (
-    GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
+    GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout,
 )
 
@@ -66,11 +66,18 @@ class IpcModelLoader(native.IpcModelLoader):
         if self._cache_key is not None:
             # Core caches the pre-construction config, but the backing files
             # can be replaced between load_model and an in-place reload.
-            current = hash_checkpoint(model_config.model) or model_config.model
+            current = (
+                hash_checkpoint(model_config.model, self._cache_key.load_format, self._cache_key.revision)
+                or model_config.model
+            )
             if current != self._cache_key.checkpoint:
                 raise CacheConfigMismatchError("Checkpoint changed before IPC reload")
             if multimodal_layout(model_config) != self._cache_key.multimodal_layout:
                 raise CacheConfigMismatchError("Multimodal layout changed before IPC reload")
+            if self._cache_key.multimodal_layout and self._cache_key.pp_rank > 0:
+                runtime = self._config or get_current_vllm_config_or_none()
+                if runtime and runtime.use_v2_model_runner != self._cache_key.skip_pp_tower:
+                    raise CacheConfigMismatchError("PP tower layout changed before IPC reload")
         self._generation = getattr(model, "_hcu_ipc_generation", None)
         try:
             return super().load_weights(model, model_config)
@@ -88,6 +95,16 @@ class IpcModelLoader(native.IpcModelLoader):
             device = self.load_config.device or self._config.device_config.device
             restore_private_state(model, torch.device(torch.device(device).type, device_index))
 
+    def _source_format(self) -> str:
+        """Discover the producer's disk selection before hashing local files."""
+        with self._connect(self.state_timeout_s) as conn:
+            send_msg(conn, {"cmd": GET_SOURCE})
+            response = recv_msg(conn)
+        disk_format = response.get("format")
+        if response.get("status") != "ok" or not isinstance(disk_format, str):
+            raise CacheConfigMismatchError("Daemon does not support strict IPC disk selection")
+        return disk_format
+
     def _fetch_entries(
         self,
         model_config: ModelConfig,
@@ -99,6 +116,10 @@ class IpcModelLoader(native.IpcModelLoader):
     ) -> WeightCacheState:
         dp_group = get_dp_group()
         pp_group = get_pp_group()
+        runtime = self._config or get_current_vllm_config()
+        disk_format = (
+            self._source_format() if self.fallback else self._with_startup_wait(self._source_format)
+        )
         cache_key = WeightCacheKey.from_model_config(
             model_config,
             cache_config=cache_config,
@@ -112,14 +133,17 @@ class IpcModelLoader(native.IpcModelLoader):
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             expert_placement_strategy=parallel_config.expert_placement_strategy,
             kernel_config=kernel_config,
-            engram_config=(self._config or get_current_vllm_config()).engram_config,
+            load_format=disk_format,
+            engram_config=runtime.engram_config,
+            use_v2_model_runner=runtime.use_v2_model_runner,
         )
         # Recorded before model construction so that a later standalone
         # load_weights reload keys on the same pre-construction values the
         # daemon fingerprinted, unaffected by any cache_config mutation
         # during model construction.
+        state = self._state_for_key(cache_key, is_reload=is_reload)
         self._cache_key = cache_key
-        return self._state_for_key(cache_key, is_reload=is_reload)
+        return state
 
     def _request_state(
         self, cache_key: WeightCacheKey, *, is_reload: bool = False

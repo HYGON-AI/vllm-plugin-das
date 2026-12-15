@@ -31,13 +31,21 @@ Check the installed entry point, exact Core paths, both TP ranks, MTP draft,
 same-producer restart, real images, prefix reuse and model quality on HCU.
 Historical results from Core feacfee768 belong to the earlier implementation.
 
-The cache key checks language-only and encoder-only construction, disabled
-modalities and encoder sharding before exporting tensors. Local auto loading
-tracks the selected safetensors, .bin or .pt shards. Restart both processes
-together because older producers cannot validate the new key fields.
+The cache key checks model components, disabled modalities, encoder sharding
+and device image normalization, including processor-derived constants.
+On non-first pipeline stages the key also tracks whether Runner V2 omits
+the vision tower. The loader rejects missing normalization buffers.
 
-The strict pair uses hcu_get_state_v3 and hcu_release_v1. Keep the native
-get_memory endpoint for draft accounting. A zero-copy reader retains its
+The strict pair uses `hcu_get_source_v1`, `hcu_get_state_v4` and
+`hcu_release_v1`. Restart producer and consumer together on upgrade.
+On initial lookup the consumer asks for the producer's disk format, then
+fingerprints its own local shards. A cached reload uses that same format.
+Use auto, hf, mistral, pt or the safetensors variants. Other loaders that
+cannot be fingerprinted by this protocol are rejected. Both native and
+strict IPC reject the gfx936 EP8 legacy SlimQuant MOE_C layout before
+loading weights. Ordinary disk serving can still use that layout.
+
+Keep the native get_memory endpoint for draft accounting. A zero-copy reader retains its
 original state socket from export through engine shutdown, including model
 construction. A release with live readers is refused. If the daemon exits,
 the reader reports its loss even if the socket path has already been reused.

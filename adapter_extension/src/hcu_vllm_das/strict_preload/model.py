@@ -19,7 +19,13 @@ def private_buffers(module):
 
 
 def restore_private_state(model, device):
+    from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+
     for module in model.modules():
+        # Core materializes remaining meta buffers with empty_like. Never
+        # let that substitute uninitialized values for processor constants.
+        if isinstance(module, FusedMMInputNorm) and (module.weight.is_meta or module.bias.is_meta):
+            raise RuntimeError("Missing mapped image normalization buffers")
         if _belongs_to(module, "Qwen4ExpModel"):
             scratch = getattr(module, "_mtp_hidden_buffer", None)
             if scratch is not None and scratch.is_meta:

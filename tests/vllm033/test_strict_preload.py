@@ -451,12 +451,11 @@ def test_reload_rechecks_checkpoint_before_request(tmp_path):
     from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
-    from hcu_vllm_das.strict_preload.protocol import hash_checkpoint
 
     path = tmp_path / "model.safetensors"
     save_file({"a": torch.ones(2)}, path)
     loader = IpcModelLoader(LoadConfig(load_format="ipc_cache"))
-    loader._cache_key = SimpleNamespace(checkpoint=hash_checkpoint(str(tmp_path)))
+    loader._cache_key = _test_key(tmp_path)
     save_file({"a": torch.ones(3)}, path)
     with pytest.raises(CacheConfigMismatchError, match="Checkpoint changed"):
         loader.load_weights(torch.nn.Module(), SimpleNamespace(model=str(tmp_path)))
@@ -569,8 +568,8 @@ def test_mm_layout_checked_before_export(monkeypatch, options):
     from vllm.config.multimodal import MultiModalConfig
     from hcu_vllm_das.strict_preload import daemon
 
-    full = _test_key(mm=MultiModalConfig())
-    partial = _test_key(mm=MultiModalConfig(**options))
+    full = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False))
+    partial = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False, **options))
     server = object.__new__(daemon.WeightCacheDaemon)
     server.model = torch.nn.Module()
     server.generation, server.role, server.global_rank = "test", "target", 0
@@ -585,7 +584,7 @@ def test_mm_layout_checked_before_export(monkeypatch, options):
             assert replies[-1]["status"] == "mismatch"
             assert not exports
     server.cache_key = partial
-    same = _test_key(mm=MultiModalConfig(**options))
+    same = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False, **options))
     server._handle_get_state(None, dict(cache_key=same, mode="copy"))
     assert replies[-1]["status"] == "ok"
     assert exports == [server.model]
@@ -602,7 +601,7 @@ def test_mm_layout_rechecked_for_cached_reload():
 
     loader = IpcModelLoader(LoadConfig(load_format="ipc_cache"))
     loader._cache_key = _test_key(mm=MultiModalConfig(language_model_only=True))
-    config = NS(model="checkpoint", multimodal_config=MultiModalConfig())
+    config = NS(model="checkpoint", multimodal_config=MultiModalConfig(mm_device_do_normalize=False))
     with pytest.raises(CacheConfigMismatchError, match="Multimodal layout"):
         loader.load_weights(torch.nn.Module(), config)
 
@@ -696,3 +695,57 @@ def test_legacy_moec_rejected_after_postprocess(monkeypatch):
     with pytest.raises(UnsupportedQuantForIPCError):
         server.model = server.get_model()
     assert server.model is None
+
+
+@pytest.mark.parametrize("binary", ["model.bin", "optimizer.bin"])
+def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from vllm.config import CacheConfig, KernelConfig, LoadConfig
+    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from hcu_vllm_das.strict_preload import daemon, ipc_loader
+    from hcu_vllm_das.strict_preload.protocol import WeightCacheKey
+
+    cfg = NS(model=str(tmp_path), hf_config=NS(), hf_text_config=NS(), dtype=torch.bfloat16,
+             revision=None, quantization=None, quantization_config=None)
+    for filename in ("model.pt", binary):
+        torch.save({"w": torch.ones(3)}, tmp_path / filename)
+    cache, kernel = CacheConfig(), KernelConfig()
+    owner = object.__new__(daemon.WeightCacheDaemon)
+    owner.cache_key = WeightCacheKey.from_model_config(
+        cfg, 1, 0, cache_config=cache, kernel_config=kernel, load_format="pt"
+    )
+    owner.generation, owner.role, owner.global_rank = "generation", "target", 0
+    owner.model = torch.nn.Module()
+    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: None)
+    exports = []
+    monkeypatch.setattr(daemon, "export_entries", lambda m: (exports.append(m) or {}, {}))
+    group = NS(world_size=1, rank_in_group=0)
+    for fn in ("get_dp_group", "get_pp_group"):
+        monkeypatch.setattr(ipc_loader, fn, lambda: group)
+    monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_rank", lambda: 0)
+    parallel = NS(enable_expert_parallel=False, expert_placement_strategy="linear")
+    loader = ipc_loader.IpcModelLoader(LoadConfig(
+        load_format="ipc_cache", model_loader_extra_config={"mode": "copy", "fallback": False}
+    ))
+    loader._config = NS(engram_config=None, use_v2_model_runner=False)
+    connect, threads = _serve_one(owner._handle_connection)
+    monkeypatch.setattr(loader, "_connect", connect)
+    state = loader._fetch_entries(cfg, cache, parallel, kernel)
+    assert state.daemon_generation == owner.generation
+    assert len(threads) == 2 and exports == [owner.model]
+    assert loader._cache_key == owner.cache_key
+    torch.save({"w": torch.zeros(3)}, tmp_path / "next")
+    (tmp_path / "next").replace(tmp_path / "model.pt")
+    with pytest.raises(CacheConfigMismatchError, match="Checkpoint changed"):
+        loader.load_weights(owner.model, cfg)
+    assert len(threads) == 2
+    for reload in (False, True):
+        with pytest.raises(CacheConfigMismatchError, match="checkpoint"):
+            loader._fetch_entries(cfg, cache, parallel, kernel, is_reload=reload)
+    assert exports == [owner.model]
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()

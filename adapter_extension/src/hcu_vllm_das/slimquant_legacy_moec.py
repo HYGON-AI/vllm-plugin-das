@@ -100,10 +100,23 @@ class LegacyMoeC:
         )
 
 
+def uses_legacy_moec(moe, layer):
+    """Decide before Core checks IPC support, without shuffling any weights."""
+    if not qualified_geometry(moe, layer):
+        return False
+    weight = layer.w13_weight
+    if weight.is_cuda:
+        device = weight.device
+    elif weight.is_meta and torch.cuda.is_available():
+        # The IPC consumer constructs a meta skeleton on the worker's rank.
+        device = torch.device("cuda")
+    else:
+        return False
+    architecture = torch.cuda.get_device_properties(device).gcnArchName
+    return architecture.split(":")[0] == "gfx936" and qualified_host()
+
+
 def prepare_legacy_moec(moe, layer):
-    if not qualified_geometry(moe, layer) or not layer.w13_weight.is_cuda:
-        return None
-    architecture = torch.cuda.get_device_properties(layer.w13_weight.device).gcnArchName
-    if architecture.split(":")[0] != "gfx936" or not qualified_host():
+    if not uses_legacy_moec(moe, layer):
         return None
     return LegacyMoeC(layer)

@@ -16,7 +16,9 @@ from vllm.model_executor.model_loader.weight_cache.utils import export_model_att
 
 from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
-from .protocol import GET_STATE, RELEASE, TensorEntry, WeightCacheKey, hash_checkpoint
+from .protocol import (
+    GET_SOURCE, GET_STATE, RELEASE, TensorEntry, WeightCacheKey, hash_checkpoint, multimodal_layout,
+)
 
 logger = init_logger(__name__)
 
@@ -105,7 +107,9 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         self.generation = uuid4().hex
         self._checkpoint_model = self.model_config.model
         self.cache_key = WeightCacheKey.extend(
-            self.cache_key, self.model_config, vllm_config.engram_config
+            self.cache_key, self.model_config, vllm_config.engram_config,
+            load_format=vllm_config.load_config.load_format,
+            use_v2_model_runner=vllm_config.use_v2_model_runner,
         )
 
     def get_model(self):
@@ -115,7 +119,12 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         # Core checks before loading. A post-load backend choice such as
         # gfx936 EP8 legacy MOE_C can revoke IPC support before publication.
         check_ipc_quant_support(model)
-        checkpoint = hash_checkpoint(self._checkpoint_model) or self._checkpoint_model
+        if multimodal_layout(self.model_config) != self.cache_key.multimodal_layout:
+            raise RuntimeError("Multimodal layout changed during preload")
+        checkpoint = (
+            hash_checkpoint(self._checkpoint_model, self.cache_key.load_format, self.cache_key.revision)
+            or self._checkpoint_model
+        )
         if checkpoint != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
         return model
@@ -126,6 +135,11 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         generation = request.get("daemon_generation")
         if cmd == RELEASE and generation != self.generation:
             send_msg(conn, {"status": "wrong_generation"})
+            return
+        if cmd == GET_SOURCE:
+            # The engine only knows its own load format (ipc_cache). Never
+            # supply a trusted fingerprint or a producer-local file path.
+            send_msg(conn, {"status": "ok", "format": self.cache_key.load_format})
             return
         if cmd == GET_STATE:
             if generation is not None and generation != self.generation:

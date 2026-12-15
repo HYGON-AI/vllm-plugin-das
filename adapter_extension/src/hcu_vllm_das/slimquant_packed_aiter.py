@@ -20,7 +20,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
-from .slimquant_legacy_moec import prepare_legacy_moec
+from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
 
 logger = init_logger("vllm.hcu_vllm_das.slimquant_packed_aiter")
 
@@ -199,8 +199,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             expert_map = layer.expert_map
             if expert_map is None or expert_map.shape != (self.moe.num_experts,):
                 raise ValueError("Packed SlimQuant EP requires Core's expert map")
-            global_to_local = expert_map.tolist()
-            if (
+            # The IPC skeleton has no checkpoint shards to route. Its map
+            # is supplied by the producer, so never read a meta tensor here.
+            global_to_local = None if expert_map.is_meta else expert_map.tolist()
+            if global_to_local is not None and (
                 any(index < -1 for index in global_to_local)
                 or sorted(index for index in global_to_local if index >= 0)
                 != list(range(num_experts))
@@ -244,6 +246,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 _dtype=dtype,
             ):
                 lifecycle.check_health()
+                if self._use_ep and global_to_local is None:
+                    raise ValueError("Cannot load checkpoint shards with a meta expert map")
                 if not 0 <= expert_id < global_experts:
                     raise ValueError("Packed SlimQuant expert ID outside the model")
                 local_id = (
@@ -295,6 +299,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             attrs["weight_loader"] = load
             set_weight_attrs(parameter, attrs)
             layer.register_parameter(name, parameter)
+
+        # Native and strict IPC both run Core's admission check immediately
+        # after construction. Legacy MOE_C has no transferable PreparedMoe.
+        self.supports_pre_processed_weights = not uses_legacy_moec(self.moe, layer)
 
     def process_weights_after_loading(self, layer):
         lifecycle.check_health()
