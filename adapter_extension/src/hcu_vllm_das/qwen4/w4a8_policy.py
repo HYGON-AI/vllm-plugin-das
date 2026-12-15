@@ -41,7 +41,14 @@ def install_draft_config():
         ):
             from .w4a8_moe import packed_config
 
-            return packed_config(draft, source)
+            selected = packed_config(draft, source)
+            # Core remaps ignored_layers / exclude_modules, but CT uses
+            # "ignore". Remap only our private copy, once per draft.
+            if selected is not draft and getattr(source, "ignore", None):
+                selected.quant_config.ignore = mtp._remap_ignored_layers(
+                    source.ignore, mtp_start_layer_idx
+                )
+            return selected
         return draft
 
     make_draft._hcu_w4a8 = True
