@@ -65,21 +65,29 @@ class QsaHostCache:
         self.mapped = torch.full((requests, capacity), -1, device=device, dtype=torch.int32)
         self.stats = torch.zeros(2, device=device, dtype=torch.int64)
         self.reported = False
+        self.layer_name = None
         self.snapshot = torch.empty(2, device="cpu", dtype=torch.int64, pin_memory=True)
         self.pending = None
+
+    def begin_serving(self, layer_name):
+        self.layer_name = layer_name
+        self.stats.zero_()
+        self.mapped.fill_(-1)
 
     def report_once(self):
         # A prefill following decode can observe graph-replayed device counters.
         # Avoid a host synchronization for each layer in a mixed batch.
-        if self.reported or torch.cuda.is_current_stream_capturing():
+        if self.layer_name is None or self.reported or torch.cuda.is_current_stream_capturing():
             return
         if self.pending is not None:
             if not self.pending.query():
                 return
             misses, selected = self.snapshot.tolist()
             if misses:
-                logger.info("Qwen4 HiSparse decode gathered %d host rows for %d selections",
-                            misses, selected)
+                logger.info(
+                    "Qwen4 HiSparse decode gathered %d host rows for %d selections on %s",
+                    misses, selected, self.layer_name,
+                )
                 self.reported = True
                 return
         self.snapshot.copy_(self.stats, non_blocking=True)
