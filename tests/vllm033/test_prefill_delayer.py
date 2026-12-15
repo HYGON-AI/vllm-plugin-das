@@ -741,6 +741,13 @@ def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode):
     proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, str(out)))
     proc.start()
     proc.join(timeout=120)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5)
+        pytest.fail(f"spawn child timed out after 120s for mode={mode}")
     assert proc.exitcode == 0, f"spawn child failed for mode={mode}"
     res = json.loads(out.read_text())
     assert res["installed_after_init"] is False
