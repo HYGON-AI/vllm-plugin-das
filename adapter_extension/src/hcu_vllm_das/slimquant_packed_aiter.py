@@ -23,6 +23,8 @@ from . import slimquant_activation as lifecycle
 
 logger = logging.getLogger(__name__)
 
+_PACKED_LAYOUTS = (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw"))
+
 
 @cache
 def _aiter_version():
@@ -325,7 +327,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             backend="auto",
         )
         contract = (prepared.decision.family, prepared.layout)
-        if contract not in (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw")):
+        if contract not in _PACKED_LAYOUTS or prepared.decision.layout != prepared.layout:
             raise RuntimeError(f"unsupported packed SlimQuant AITER layout: {contract}")
         # Rebind storage after preparation. The uint8 representation keeps the
         # logical int4 contract. Retain the PreparedMoe tensor owners, so there
@@ -350,6 +352,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             torch.tensor(list(json.dumps(meta).encode()), dtype=torch.uint8, device="cpu"),
             persistent=False,
         )
+        # Keep the v1 buffer names. AITER owns the prepared scales: raw
+        # retains the input scales, while Marlin has already divided by 16.
         layer.register_buffer("_slimquant_marlin_scale1", prepared.w1_scale, persistent=False)
         layer.register_buffer("_slimquant_marlin_scale2", prepared.w2_scale, persistent=False)
         layer._slimquant_ready = True
@@ -373,12 +377,20 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         p1, p2 = layer.w13_weight, layer.w2_weight
         s1, s2 = layer._slimquant_marlin_scale1, layer._slimquant_marlin_scale2
         decision = meta["decision"]
+        layout = decision["layout"]
+        experts, hidden, width = layer._slimquant_geometry
         if (
             meta["version"] != 1
             or meta["aiter"] != _aiter_version()
             or tuple(meta["geometry"]) != layer._slimquant_geometry
-            or decision["layout"] != "marlin"
-            or decision["family"] != "moe_c"
+            or (decision["family"], layout) not in _PACKED_LAYOUTS
+            or p1.device != p2.device
+            or s1.shape != (experts, 2 * width, 1)
+            or s2.shape != (experts, hidden, 1)
+            or (layout == "raw" and (
+                p1.shape != (experts, 2 * width, hidden // 2)
+                or p2.shape != (experts, hidden, width // 2)
+            ))
             or meta["shapes"] != [list(p1.shape), list(p2.shape)]
             or any(t.dtype != torch.uint8 or not t.is_cuda for t in (p1, p2))
             or any(t.dtype != torch.float32 or t.device != p1.device for t in (s1, s2))
@@ -386,7 +398,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise RuntimeError("Incompatible packed SlimQuant IPC layout")
         decision["feasible"] = frozenset(decision["feasible"])
         prepared = PreparedMoe(
-            layout="marlin",
+            layout=layout,
             w1_scale=s1,
             w2_scale=s2,
             signature=PrepareSignature(**meta["signature"]),
@@ -405,7 +417,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             dtype=self.moe.in_dtype,
         )
         self._prepared = (p1, p2, prepared)
-        logger.debug("Restored SlimQuant AITER moe_c Marlin weights from IPC")
+        logger.debug("Restored SlimQuant AITER %s weights from IPC", layout)
 
     def apply(
         self,

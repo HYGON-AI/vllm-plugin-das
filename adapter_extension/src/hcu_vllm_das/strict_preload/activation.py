@@ -13,12 +13,11 @@ def check_health():
     _lifecycle.require_runtime_healthy()
     if _publication is None:
         raise RuntimeError("Strict preload is inactive")
-    registry, loader, factory, bridge, moe = _publication
+    registry, loader, factory, bridge = _publication
     try:
         if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not loader:
             raise RuntimeError("ipc_cache changed owner")
         bridge.check_provider(factory)
-        moe.check_ipc_method()
         from .model import check_ple_owner
 
         check_ple_owner()
@@ -35,7 +34,7 @@ def activate(context):
 
     _lifecycle.require_runtime_healthy()
     _require_vllm_033_release_line(context.vllm_version)
-    from hcu_adapter.bridges import vllm_moe_aiter as moe, vllm_preload as bridge
+    from hcu_adapter.bridges import vllm_preload as bridge
     from vllm.model_executor import model_loader as registry
     from vllm.model_executor.model_loader.weight_cache import ipc_loader, protocol
 
@@ -47,7 +46,6 @@ def activate(context):
             raise RuntimeError("Foreign ipc_cache loader")
         if "daemon_generation" in protocol.WeightCacheState._fields:
             raise RuntimeError("HCU strict preload requires the stock 0.33 IPC protocol")
-        moe.check_ipc_slot()
 
     def publish():
         global _publication
@@ -58,11 +56,10 @@ def activate(context):
             raise RuntimeError("ipc_cache changed during activation")
         try:
             bridge.register_provider(WeightCacheDaemon)
-            moe.install_ipc_method()
             # Core's draft routing and external-memory accounting use this
             # exact format, so the explicitly selected pair retains its name.
             registry.register_model_loader("ipc_cache")(IpcModelLoader)
-            _publication = registry, IpcModelLoader, WeightCacheDaemon, bridge, moe
+            _publication = registry, IpcModelLoader, WeightCacheDaemon, bridge
             check_health()
         except BaseException as error:
             raise ExtensionCommitError("Strict preload publication failed") from error

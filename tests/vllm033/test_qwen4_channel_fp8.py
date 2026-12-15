@@ -256,3 +256,83 @@ def test_core_constructs_plugin_expert_kernel(channel_fp8):
         )
     assert type(kernel.fused_experts) is experts
     assert experts.apply is provider.Qwen4AiterExpertsMixin.apply
+
+
+@pytest.mark.parametrize("family", ["qwen3", "qwen4"])
+def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
+    from compressed_tensors.quantization import QuantizationArgs
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as ct,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW8A8Fp8,
+    )
+    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonFP8ScaledMMLinearKernel,
+    )
+    from hcu_vllm_das.quantization.qwen3_channel_fp8 import Qwen3ChannelFp8Config
+
+    cls = Qwen3ChannelFp8Config if family == "qwen3" else provider.Qwen4ChannelFp8Config
+    config = object.__new__(cls)
+    config.transform_config = None
+    config.packed_modules_mapping = {}
+    scheme_dict = {
+        "format": "float-quantized",
+        "weights": QuantizationArgs(num_bits=8, type="float", strategy="channel"),
+        "input_activations": QuantizationArgs(
+            num_bits=8, type="float", strategy="token", dynamic=True
+        ),
+    }
+    monkeypatch.setattr(config, "get_scheme_dict", lambda *args: scheme_dict)
+    monkeypatch.setattr(ct, "get_linear_transform_schemes", lambda *args: ({}, {}))
+    prefix = "model.layers.0.self_attn.qkv_proj"
+    calls = []
+
+    def make_layer():
+        layer = object.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(layer)
+        scheme = object.__new__(CompressedTensorsW8A8Fp8)
+        scheme.strategy = scheme_dict["weights"].strategy
+        scheme.is_static_input_scheme = False
+        kernel = object.__new__(TritonFP8ScaledMMLinearKernel)
+        kernel.config = SimpleNamespace(weight_shape=(12, 8))
+        kernel.fp8_dtype = torch.float8_e4m3fn
+        kernel.process_weights_after_loading = lambda layer: calls.append(layer)
+        scheme.fp8_linear = kernel
+        monkeypatch.setattr(config, "get_scheme", lambda **kw: scheme)
+        layer.quant_method = config.get_quant_method(layer, prefix)
+        check_ipc_quant_support(layer)
+        return layer
+
+    producer = make_layer()
+    producer.weight = torch.nn.Parameter(
+        torch.zeros(12, 8, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    producer.weight_scale = torch.nn.Parameter(torch.ones(12, 1), requires_grad=False)
+    producer.quant_method.process_weights_after_loading(producer)
+    assert producer.weight.shape == (8, 12)
+    consumer = make_layer()
+    consumer.weight = producer.weight
+    consumer.weight_scale = producer.weight_scale
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+        assert consumer.weight is producer.weight
+        assert consumer.weight_scale is producer.weight_scale
+        assert consumer.processed_weight_dims == (0, 1)
+        assert consumer.input_scale is None
+        assert calls == [producer]
+        consumer.weight = torch.nn.Parameter(producer.weight.contiguous(), requires_grad=False)
+        with pytest.raises(ValueError, match="linear tensor layout"):
+            consumer.quant_method.process_weights_after_loading(consumer)
+
+    scheme_dict["input_activations"].dynamic = False
+    if family == "qwen3":
+        with pytest.raises(ValueError, match="dynamic token"):
+            config.get_quant_method(consumer, prefix)
+    else:
+        method = config.get_quant_method(consumer, prefix)
+        assert type(method) is ct.CompressedTensorsLinearMethod
+        assert not method.supports_pre_processed_weights

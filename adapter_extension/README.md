@@ -9,6 +9,12 @@ activation dependencies are independent of the optional RMS provider.
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
+Ordinary Qwen Channel FP8/INT8 and BF16 AITER EP4 serving requires no
+manual extension selection. Reinstall the wheel to refresh its entry points.
+Use the checkpoint's matching `--quantization` and `--moe-backend` options.
+Only the [paired strict IPC protocol](../docs/strict-preload-v033.md)
+requires a separate opt-in for these models.
+
 Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.

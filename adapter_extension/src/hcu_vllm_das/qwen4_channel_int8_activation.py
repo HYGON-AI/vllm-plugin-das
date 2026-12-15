@@ -36,9 +36,7 @@ def check_health():
 
 
 def activate(context):
-    if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
-        raise RuntimeError("Qwen4 channel INT8 requires an explicit extension request")
-
+    # Register the name before CLI parsing. The config owns checkpoint admission.
     def publish():
         global _publication
         from .extension import _require_vllm_033_release_line

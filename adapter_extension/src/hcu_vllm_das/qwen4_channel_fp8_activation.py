@@ -38,12 +38,7 @@ def check_health():
 
 
 def activate(context):
-    if (
-        ENTRY not in context.requested_extensions
-        and CAPABILITY not in context.requested_capabilities
-    ):
-        raise RuntimeError("Qwen4 channel FP8 requires an explicit extension request")
-
+    # Register the name before CLI parsing. The config owns checkpoint admission.
     def publish():
         global _publication
         from packaging.version import Version
@@ -51,7 +46,7 @@ def activate(context):
         from vllm.model_executor.layers import quantization as registry
 
         from .moe import aiter_fp8
-        from .quantization import qwen4_channel_fp8
+        from .quantization import channel_fp8_linear, qwen4_channel_fp8
 
         api_version = Version(context.vllm_version or "0")
         if api_version.epoch or api_version.release[:2] != (0, 33):
@@ -61,7 +56,7 @@ def activate(context):
             raise RuntimeError("Qwen4 channel FP8 found an existing registry owner")
 
         digest = sha256()
-        for module in (qwen4_channel_fp8, aiter_fp8):
+        for module in (qwen4_channel_fp8, channel_fp8_linear, aiter_fp8):
             digest.update(Path(module.__file__).read_bytes())
         policy = (
             f"{QUANTIZATION}:{version('aiter')}:{version('boltops')}:{digest.hexdigest()}"

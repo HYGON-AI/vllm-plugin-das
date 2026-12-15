@@ -3,16 +3,24 @@
 Use stock OpenDAS Core 6d95a597 with the paired Adapter and Plugin. Install
 both packages in the same environment and refresh Plugin metadata after
 changing adapter_extension/pyproject.toml. Keep Core overlays off PYTHONPATH.
-For both vllm preload and vllm serve append hcu-strict-preload to the existing
-HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES comma-separated list. Retain model
-capabilities, draft settings and topology. Use --load-format ipc_cache and
+
+Ordinary `vllm serve` needs no Adapter capability or extension settings.
+The plugin registers channel quantization names during discovery. Core selects
+the requested quantization after checking the checkpoint. The AITER EP4
+method is gated by backend, hardware, expert geometry and parallel topology.
+Neither registration replaces the native IPC loader.
+
+Only for the private strict IPC protocol, explicitly select the
+`das_hcu_strict_preload` extension on both `vllm preload` and `vllm serve`
+(`HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS=das_hcu_strict_preload`).
+Keep draft settings and topology consistent. Use --load-format ipc_cache and
 --model-loader-extra-config '{"mode":"zero_copy","fallback":false}' on serve,
 including the existing socket_dir where applicable.
 
 The explicit selection retains the ipc_cache name for Core draft routing
 and external weight accounting. Consumer and producer must be upgraded
 together. Restart the owned producer on a fresh socket before changing
-versions. Omit this capability in fresh processes for the native loader.
+versions. Omit this extension in fresh processes for the native loader.
 The generation and host FD protocol is private to the pair. File metadata,
 effective PLE layout and Engram configuration are part of the identity.
 The QSA index buffer, MTP scratch and DeepStack buffers belong to each engine.

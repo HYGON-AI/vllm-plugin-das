@@ -2,45 +2,15 @@
 """Restore Qwen3, Qwen3-VL and Qwen3.5 CT channel-FP8 weights with Core Triton."""
 
 import torch
-from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
-
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonFP8ScaledMMLinearKernel,
-)
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsKVCacheMethod,
-    CompressedTensorsLinearMethod,
-)
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
-    CompressedTensorsW8A8Fp8,
 )
 from vllm.model_executor.utils import is_weights_pre_processed
 
 from ..qwen3_channel_fp8_activation import QUANTIZATION
-
-
-def _is_channel_fp8(scheme):
-    if scheme is None or scheme.get("format") != "float-quantized":
-        return False
-    weight, activation = scheme.get("weights"), scheme.get("input_activations")
-    return (
-        weight is not None
-        and activation is not None
-        and scheme.get("output_activations") is None
-        and weight.type == activation.type == QuantizationType.FLOAT
-        and weight.num_bits == activation.num_bits == 8
-        and weight.strategy == QuantizationStrategy.CHANNEL
-        and activation.strategy == QuantizationStrategy.TOKEN
-        and weight.symmetric
-        and activation.symmetric
-        and not weight.dynamic
-        and activation.dynamic is True
-        and weight.block_structure is None
-        and activation.block_structure is None
-    )
+from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
 
 
 class Qwen3ChannelFp8Config(CompressedTensorsConfig):
@@ -95,7 +65,7 @@ class Qwen3ChannelFp8Config(CompressedTensorsConfig):
                 layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
             )
             scheme = self.get_scheme_dict(layer, f"{prefix}.0.{projections[0]}")
-            if not _is_channel_fp8(scheme) or any(
+            if not is_channel_fp8(scheme) or any(
                 self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}") != scheme
                 for expert in range(layer.moe_config.num_logical_experts)
                 for projection in projections
@@ -110,42 +80,7 @@ class Qwen3ChannelFp8Config(CompressedTensorsConfig):
             if self.kv_cache_scheme is not None:
                 raise ValueError("Qwen3 channel FP8 IPC requires the uncalibrated KV cache scheme")
             return Qwen3ChannelFp8KVCacheMethod(self)
-        if type(method) is not CompressedTensorsLinearMethod:
-            return method
-        if (
-            type(layer.scheme) is not CompressedTensorsW8A8Fp8
-            or not _is_channel_fp8(self.get_scheme_dict(layer, prefix))
-        ):
-            raise ValueError("Qwen3 channel FP8 IPC requires channel weights and dynamic token quantization")
-        return Qwen3ChannelFp8LinearMethod(self)
-
-
-@register_weight_loader_v2_supported_method
-class Qwen3ChannelFp8LinearMethod(CompressedTensorsLinearMethod):
-    supports_pre_processed_weights = True
-
-    def process_weights_after_loading(self, layer):
-        kernel = layer.scheme.fp8_linear
-        if type(kernel) is not TritonFP8ScaledMMLinearKernel:
-            raise ValueError("Qwen3 channel FP8 IPC requires the Core Triton scaled-MM layout")
-
-        if not is_weights_pre_processed():
-            super().process_weights_after_loading(layer)
-        # The producer already transposed the checkpoint's [N, K] weights.
-        # The consumer's create_weights call rebuilt the same Triton kernel.
-        # Restore the non-tensor attributes without replacing either tensor.
-        n, k = kernel.config.weight_shape
-        if (
-            layer.weight.shape != (k, n)
-            or layer.weight.dtype != kernel.fp8_dtype
-            or layer.weight.stride() != (1, k)
-            or layer.weight_scale.shape != (n, 1)
-            or layer.weight_scale.dtype != torch.float32
-            or not layer.weight_scale.is_contiguous()
-        ):
-            raise ValueError("Invalid mapped Qwen3 channel FP8 linear tensor layout")
-        layer.processed_weight_dims = (0, 1)
-        layer.input_scale = None
+        return channel_fp8_linear(self, layer, prefix, method, require_channel=True)
 
 
 class Qwen3ChannelFp8KVCacheMethod(CompressedTensorsKVCacheMethod):

@@ -117,6 +117,19 @@ class WeightCacheKey(native.WeightCacheKey):
     @classmethod
     def extend(cls, key, model_config, engram_config):
         fields = vars(key).copy()
+        # Mirror get_quant_config in vLLM 0.33 weight_utils. Core already
+        # hashes the top-level scheme, but omits both CT fallback locations.
+        hf = model_config.hf_config
+        if getattr(hf, "quantization_config", None) is None:
+            text = getattr(hf, "text_config", None)
+            quant = getattr(text, "quantization_config", None)
+            if quant is None:
+                quant = getattr(hf, "compression_config", None)
+            if quant is not None:
+                fields["quant_config_hash"] = native._hash_quant_config(
+                    quant_config=quant,
+                    runtime_quant_config=model_config.quantization_config,
+                )
         fields["checkpoint"] = hash_checkpoint(model_config.model) or model_config.model
         return cls(
             **fields,

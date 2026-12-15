@@ -271,6 +271,7 @@ def test_publication_is_explicit_and_detects_owner_drift():
     subprocess.run([sys.executable, "-c", """
 from types import SimpleNamespace
 from hcu_vllm_das.strict_preload import activation as a
+from hcu_vllm_das import ep4_activation
 from hcu_adapter.bridges import vllm_preload as bridge
 from vllm.model_executor import model_loader
 from vllm.model_executor.model_loader.weight_cache import daemon
@@ -281,6 +282,13 @@ from vllm.config import LoadConfig
 context = SimpleNamespace(requested_extensions=(), requested_capabilities=(),
                           vllm_version="0.33.0")
 original = daemon._run_daemon
+native_loader = model_loader._LOAD_FORMAT_TO_MODEL_LOADER["ipc_cache"]
+ep4_activation.activate(context)
+ep4_activation.activate(context)
+ep4_activation.check_health()
+assert type(cached.__new__(cached)) is not cached
+assert model_loader._LOAD_FORMAT_TO_MODEL_LOADER["ipc_cache"] is native_loader
+assert daemon._run_daemon is original
 try:
     a.activate(context)
 except RuntimeError as error:
@@ -404,8 +412,9 @@ def test_release_cannot_evict_a_watched_model():
 
 def test_partial_publication_stays_fatal_on_retry(monkeypatch):
     from types import SimpleNamespace
-    from hcu_adapter.bridges import vllm_preload, vllm_moe_aiter
+    from hcu_adapter.bridges import vllm_preload
     from hcu_vllm_das.strict_preload import activation as owner
+    from vllm.model_executor import model_loader
 
     ctx = SimpleNamespace(requested_extensions=(owner.ENTRY,), requested_capabilities=(),
                           vllm_version="0.33.0")
@@ -414,15 +423,10 @@ def test_partial_publication_stays_fatal_on_retry(monkeypatch):
         runtime_action=owner.ENTRY, error_type=owner.ExtensionCommitError))
     monkeypatch.setattr(vllm_preload, "register_provider", calls.append)
 
-    def reject():
-        raise RuntimeError("foreign OOT")
+    def reject(*args):
+        raise RuntimeError("failed loader publication")
 
-    with monkeypatch.context() as preflight:
-        preflight.setattr(vllm_moe_aiter, "check_ipc_slot", reject)
-        with pytest.raises(RuntimeError, match="foreign OOT"):
-            owner.activate(ctx)
-    assert not calls
-    monkeypatch.setattr(vllm_moe_aiter, "install_ipc_method", reject)
+    monkeypatch.setattr(model_loader, "register_model_loader", reject)
     for _ in range(2):
         with pytest.raises(owner.ExtensionCommitError):
             owner.activate(ctx)
@@ -492,3 +496,50 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
         loader.load_weights(torch.nn.Module(), SimpleNamespace(model="checkpoint"))
     assert len(seen) == 2 and all(handle._fd is None for handle in seen)
     assert loader._reload_entries is None
+
+
+def test_ep4_rejects_foreign_owner_before_publication(monkeypatch):
+    from types import SimpleNamespace
+    from hcu_adapter.bridges import vllm_moe_aiter
+    from hcu_vllm_das import ep4_activation as owner
+
+    calls = []
+    def reject():
+        raise RuntimeError("foreign OOT")
+
+    monkeypatch.setattr(vllm_moe_aiter, "check_ipc_slot", reject)
+    monkeypatch.setattr(vllm_moe_aiter, "install_ipc_method", lambda: calls.append(True))
+    with pytest.raises(RuntimeError, match="foreign OOT"):
+        owner.activate(SimpleNamespace(vllm_version="0.33.0"))
+    assert not calls
+
+
+@pytest.mark.parametrize("source", ["top", "text", "compression"])
+def test_effective_quantization_cache_key(source):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from vllm.config import CacheConfig
+    from hcu_vllm_das.strict_preload.protocol import WeightCacheKey
+
+    schemes = {name: {"ignore": [name]} for name in ("top", "text", "compression")}
+    text = NS(quantization_config=schemes["text"] if source != "compression" else None)
+    hf = NS(quantization_config=schemes["top"] if source == "top" else None,
+            text_config=text, compression_config=schemes["compression"])
+    config = NS(model="checkpoint", hf_config=hf, hf_text_config=text,
+                quantization="compressed-tensors", quantization_config=None,
+                dtype=torch.bfloat16, revision=None)
+
+    def key():
+        return WeightCacheKey.from_model_config(config, 1, 0, cache_config=CacheConfig())
+
+    producer = key()
+    for name, value in schemes.items():
+        if name != source:
+            value["ignore"].append("inactive")
+    assert key() == producer
+    schemes[source]["ignore"].append("qkv_proj")
+    assert producer.mismatched_fields(key()) == ["quant_config_hash"]
+    altered = key()
+    config.quantization_config = {"runtime": True}
+    assert altered.mismatched_fields(key()) == ["quant_config_hash"]

@@ -2,7 +2,6 @@
 """Raw channel-FP8 AITER experts for Qwen4 Flash Next TP2 on gfx938."""
 
 import torch
-from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -45,6 +44,7 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from ..adapter_api import adapter_module
 from ..moe import aiter_fp8
 from ..qwen4_channel_fp8_activation import QUANTIZATION
+from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
 
 logger = init_logger(__name__)
 EXPERTS = 512
@@ -134,24 +134,6 @@ def _validate_layer(layer):
         raise ValueError("Unsupported Qwen4 Flash Next AITER routing or SwiGLU constants")
 
 
-def _is_channel_fp8(scheme):
-    weight = scheme.get("weights")
-    activation = scheme.get("input_activations")
-    return (
-        weight is not None
-        and activation is not None
-        and scheme.get("format") == "float-quantized"
-        and scheme.get("output_activations") is None
-        and weight.type == activation.type == QuantizationType.FLOAT
-        and weight.num_bits == activation.num_bits == 8
-        and weight.strategy == QuantizationStrategy.CHANNEL
-        and activation.strategy == QuantizationStrategy.TOKEN
-        and weight.symmetric and activation.symmetric
-        and not weight.dynamic and activation.dynamic is True
-        and weight.block_structure is None and activation.block_structure is None
-    )
-
-
 class Qwen4ChannelFp8Config(CompressedTensorsConfig):
     @classmethod
     def get_name(cls):
@@ -196,7 +178,8 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
-            return super().get_quant_method(layer, prefix)
+            method = super().get_quant_method(layer, prefix)
+            return channel_fp8_linear(self, layer, prefix, method, require_channel=False)
 
         self._add_fused_moe_to_target_scheme_map()
         projections = (
@@ -214,7 +197,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
             raise ValueError("Qwen4 channel FP8 AITER operator is disabled")
         if first is None and "mtp" in prefix.split("."):
             return Qwen4MtpBf16Method(layer.moe_config)
-        if first is None or not _is_channel_fp8(first):
+        if first is None or not is_channel_fp8(first):
             raise ValueError(
                 "Qwen4 channel FP8 requires symmetric channel weights and dynamic token FP8 inputs"
             )
