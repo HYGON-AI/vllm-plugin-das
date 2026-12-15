@@ -5,6 +5,12 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
+[the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
+Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
+Do not pass normalized x16 scales into the legacy native ABI or remove AITER's
+generic W4A8/EP router guards. Keep unmatched hosts on the existing prepared API.
+
 For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 [clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
