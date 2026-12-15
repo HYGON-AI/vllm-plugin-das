@@ -14,6 +14,11 @@ from hcu_vllm_das import environment as env
 from hcu_vllm_das import prefill_dp_activation as activation
 
 
+@pytest.fixture(autouse=True)
+def clear_normal_mnvl(monkeypatch):
+    monkeypatch.delenv("DEEP_EP_NORMAL_MNVL", raising=False)
+
+
 def test_deepep_num_sms_env_parsing_and_validation(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS", raising=False)
@@ -348,14 +353,14 @@ def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
     assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
 
 
-@pytest.mark.parametrize("initial_mib", [1024, 2048])
-def test_ep8_sm48_preserves_intranode_nvl_capacity(monkeypatch, initial_mib):
+def _nvl_only_manager(monkeypatch, initial_mib, *, ranks, hidden_size, sms, hint):
     from vllm.distributed.device_communicators import all2all
 
     class Config:
         def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
-            assert (hidden_bytes, num_ranks, Buffer.num_sms) == (16384, 8, 48)
-            return 768 << 20
+            assert (hidden_bytes, num_ranks) == (hidden_size * 2, ranks)
+            assert Buffer.num_sms == sms
+            return hint
 
     class Buffer:
         num_sms = 24
@@ -368,28 +373,59 @@ def test_ep8_sm48_preserves_intranode_nvl_capacity(monkeypatch, initial_mib):
         get_combine_config = staticmethod(lambda ranks: Config())
 
     class Manager:
-        world_size = 8
-        hidden_bytes = 8192 * 2
+        world_size = ranks
+        hidden_bytes = hidden_size * 2
         top_k = 8
         num_sms = 20
-        internode = False
+        internode = ranks > 8
         cpu_group = object()
         _make_all2all_kwargs = all2all.DeepEPHTAll2AllManager._make_all2all_kwargs
         set_num_sms = all2all.DeepEPHTAll2AllManager.set_num_sms
 
     monkeypatch.setattr(all2all.envs, "VLLM_DEEPEP_BUFFER_SIZE_MB", initial_mib)
+    monkeypatch.setattr(
+        all2all.envs, "VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE", False
+    )
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS", raising=False)
     monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(Buffer=Buffer))
     module = ModuleType(deepep_ht_sm.TARGET_MODULE)
     module.DeepEPHTAll2AllManager = Manager
-    baseline = Manager()._make_all2all_kwargs()
+    manager = Manager()
+    baseline = manager._make_all2all_kwargs()
     assert baseline["num_nvl_bytes"] == initial_mib << 20
-    assert baseline["num_rdma_bytes"] == 0
     assert deepep_ht_sm.apply_to_module(module)
-    monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", "48")
-    assert Manager()._make_all2all_kwargs() == baseline
+    monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", str(sms))
+    return manager, Buffer, baseline
+
+
+@pytest.mark.parametrize("initial_mib", [1024, 2048])
+def test_ep8_sm48_preserves_intranode_nvl_capacity(monkeypatch, initial_mib):
+    manager, Buffer, baseline = _nvl_only_manager(
+        monkeypatch, initial_mib, ranks=8, hidden_size=8192, sms=48, hint=768 << 20
+    )
+    assert baseline["num_rdma_bytes"] == 0
+    assert manager._make_all2all_kwargs() == baseline
     assert Buffer.num_sms == 48
+
+
+@pytest.mark.parametrize("initial_mib", [1024, 3072])
+def test_ep16_sm84_mnvl_non_block_bf16_capacity(monkeypatch, initial_mib):
+    monkeypatch.setenv("DEEP_EP_NORMAL_MNVL", "1")
+    manager, Buffer, baseline = _nvl_only_manager(
+        monkeypatch, initial_mib, ranks=16, hidden_size=3072, sms=84, hint=2_819_960_320
+    )
+    assert baseline["num_rdma_bytes"] == initial_mib << 20
+    if initial_mib == 1024:
+        with pytest.raises(
+            ValueError, match=r"dispatch num_nvl_bytes.*hint=2819960320.*sms=84"
+        ):
+            manager._make_all2all_kwargs()
+        assert manager.num_sms == 20
+        assert Buffer.num_sms == 24
+    else:
+        assert manager._make_all2all_kwargs() == baseline
+        assert manager.num_sms == Buffer.num_sms == 84
 
 
 @pytest.mark.parametrize("key", ["num_nvl_bytes", "num_rdma_bytes"])
