@@ -169,6 +169,60 @@ def test_error_drains_receive_joins_and_resets_context(scheduling, failure):
     assert overlap.active_forward() is None
 
 
+@pytest.mark.parametrize('failure', [
+    'record', 'wait', 'wait+sync', 'routed+wait', 'shared+record+recv+sync', 'ready',
+])
+def test_dispatch_event_failure_drains_only_launched_work(scheduling, monkeypatch, failure):
+    s = scheduling
+    branch = s.shared._hcu_ct_dispatch_branch
+    errors = failure.split('+')
+
+    def step(name):
+        s.calls.append(name)
+        if name in errors:
+            raise RuntimeError(name)
+
+    class Stream(str):
+        def synchronize(self):
+            step('sync')
+
+    def compute(x):
+        step('shared')
+        return x * 3
+
+    def apply(**kwargs):
+        overlap.active_forward().receive_after_shared_launch(lambda: step('recv'))
+        step('routed')
+
+    kernel = NS(apply=apply, prepare_finalize=s.prepare)
+    monkeypatch.setattr(branch, 'stream', Stream('aux'))
+    monkeypatch.setattr(s.shared, '_layer', compute)
+    with monkeypatch.context() as mp:
+        mp.setattr(branch.ready, 'wait', lambda _: step('ready'))
+        mp.setattr(branch.done, 'record', lambda _: step('record'))
+        mp.setattr(branch.done, 'wait', lambda _: step('wait'))
+        with pytest.raises(RuntimeError) as caught:
+            overlap.apply_ll_overlap(kernel, s.kwargs)
+    assert caught.value.args == (errors[0],)
+    assert s.calls.count('recv') == 1
+    assert s.calls.count('sync') == int('ready' not in errors)
+    if 'record' in errors:
+        assert 'wait' not in s.calls
+    if 'ready' not in errors:
+        assert s.calls.index('recv') < s.calls.index('sync')
+    for other in errors[1:]:
+        assert any(other in note for note in caught.value.__notes__)
+    assert s.shared._output == [None] and overlap.active_forward() is None
+
+    # The same branch can launch and join the next forward.
+    errors.clear()
+    s.calls.clear()
+    overlap.apply_ll_overlap(kernel, s.kwargs)
+    assert s.calls.count('recv') == 1 and s.calls[-1] == ('done', 'wait', 'main')
+    assert 'sync' not in s.calls
+    assert torch.equal(s.shared._output[0], s.kwargs['hidden_states'] * 3)
+
+
 def test_nested_scope_refuses_reentry_without_losing_outer(scheduling):
     s = scheduling
     outer = overlap.LLForward(s.prepare, s.main, None)

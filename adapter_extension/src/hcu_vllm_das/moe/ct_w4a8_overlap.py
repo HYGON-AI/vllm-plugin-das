@@ -73,6 +73,28 @@ def apply_ll_overlap(kernel, kwargs):
     return output
 
 
+@contextmanager
+def _on_exit(cleanup):
+    """Run cleanup exactly once while preserving the first failure."""
+    try:
+        yield
+    except BaseException as error:
+        try:
+            cleanup()
+        except Exception as cleanup_error:
+            error.add_note(f"Shared expert cleanup failed: {cleanup_error}")
+        raise
+    else:
+        cleanup()
+
+
+def _drain_stream(stream, error):
+    try:
+        stream.synchronize()
+    except Exception as cleanup_error:
+        error.add_note(f"Shared expert synchronization failed: {cleanup_error}")
+
+
 class LLForward:
     """Launch shared compute before dispatch recv; join before publishing output."""
 
@@ -82,6 +104,7 @@ class LLForward:
         self.shared = shared
         self.shared_output = None
         self._shared_pending = False
+        self._done_recorded = False
 
     @contextmanager
     def scope(self):
@@ -89,32 +112,43 @@ class LLForward:
             raise RuntimeError("DSV4.1 LL overlap requires a non-reentrant forward")
         token = _active.set(self)
         try:
-            yield
+            with _on_exit(self._join_shared):
+                yield
         finally:
-            try:
-                if self._shared_pending:
-                    self.shared[0].join(self.main)
-            finally:
-                _active.reset(token)
+            _active.reset(token)
+
+    def _join_shared(self):
+        if not self._shared_pending:
+            return
+        branch = self.shared[0]
+        if not self._done_recorded:
+            # The event may still describe a previous forward. Drain only
+            # after the native receive hook has had a chance to run.
+            branch.stream.synchronize()
+            return
+        try:
+            branch.join(self.main)
+        except BaseException as error:
+            _drain_stream(branch.stream, error)
+            raise
+
+    def _record_done(self):
+        self.shared[0].finish()
+        self._done_recorded = True
 
     def launch_shared(self):
         branch, compute = self.shared
         branch.fork(self.main)
         with torch.cuda.stream(branch.stream):
             branch.ready.wait(branch.stream)
-            try:
+            self._shared_pending = True
+            with _on_exit(self._record_done):
                 self.shared_output = compute()
-            finally:
-                branch.finish()
-                self._shared_pending = True
 
     def receive_after_shared_launch(self, hook):
-        # Drain the receive hook even if shared compute raises, matching the
-        # outstanding native communication operation before unwinding scope.
-        try:
+        # Even a partial MLP launch must drain the outstanding LL receive.
+        with _on_exit(hook):
             self.launch_shared()
-        finally:
-            hook()
 
 
 def bind_shared_overlap(model):
@@ -182,14 +216,6 @@ def _bind_aux_cleanup(runner, shared):
     idle = object()
     pending = ContextVar("hcu_ct_aux_output", default=idle)
 
-    def drain_stream(error):
-        # A failed launch may have queued reads without recording its ready
-        # event. Only the exceptional path needs to drain the stream itself.
-        try:
-            shared._stream.synchronize()
-        except Exception as cleanup_error:
-            error.add_note(f"Shared expert synchronization failed: {cleanup_error}")
-
     @wraps(launch)
     def maybe_launch(*args, **kwargs):
         idx = shared._output_idx
@@ -201,7 +227,7 @@ def _bind_aux_cleanup(runner, shared):
         except BaseException as error:
             # Either the MLP or recording its completion event can fail.
             try:
-                drain_stream(error)
+                _drain_stream(shared._stream, error)
             finally:
                 shared._output[idx] = None
             raise
@@ -224,7 +250,7 @@ def _bind_aux_cleanup(runner, shared):
                         shared.wait()
                     except Exception as cleanup_error:
                         error.add_note(f"Shared expert wait failed: {cleanup_error}")
-                        drain_stream(error)
+                        _drain_stream(shared._stream, error)
                     finally:
                         shared._output[idx] = None
             raise
