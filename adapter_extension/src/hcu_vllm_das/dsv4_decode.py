@@ -26,6 +26,25 @@ def use_auto(cfg):
     return True
 
 
+def _validate_offload(cfg):
+    offload = getattr(cfg, "offload_config", None)
+    if offload is None or offload.offload_backend not in ("auto", "prefetch"):
+        return
+    prefetch = offload.prefetch
+    group = prefetch.offload_group_size
+    if not group or group - prefetch.offload_num_in_group >= cfg.model_config.hf_config.num_hidden_layers:
+        return
+
+    # Core make_layers passes each decoder layer without an outer prefix.
+    # Match whole name segments like PrefetchOffloader.wrap_modules. Static
+    # buffers would rebind these parameters after Channel-FP8 records storage.
+    params = prefetch.offload_params
+    for weight in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        name = f"ffn.experts.routed_experts.{weight}"
+        if not params or any(f".{part}." in f".{name}." for part in params):
+            raise ValueError(f"V4 decode cannot prefetch packed expert parameter {name}")
+
+
 def validate(cfg):
     p = cfg.parallel_config
     spec = cfg.speculative_config
@@ -40,6 +59,7 @@ def validate(cfg):
                 p.prefill_context_parallel_size, p.decode_context_parallel_size) != (8, 1, 1, 1, 1)):
         raise ValueError("Expected V4 DSpark MRV2 TP1 DP8 EP8 with DeepEP LL")
     use_auto(cfg)
+    _validate_offload(cfg)
     cache = cfg.cache_config
     if (cache.enable_prefix_caching or cache.swa_bounded_replay or cache.block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")):

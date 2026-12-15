@@ -491,3 +491,38 @@ def test_decode_wo_a_graph(rows):
             ref = dec.rocm.DeepseekV4ROCMAiterMLAAttention._o_proj(layer, x, None)
             torch.testing.assert_close(out, ref, atol=0, rtol=0)
             assert out.is_contiguous()
+
+
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("params", [
+    set(), {"w13_weight"}, {"w2_weight"}, {"w13_weight_scale"}, {"w2_weight_scale"},
+    {"ffn.experts"}, {"routed_experts.w2_weight"}, {"attn", "experts"},
+])
+def test_decode_rejects_prefetch_of_packed_experts(auto, params):
+    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+
+    cfg = decode_config()
+    if auto:
+        cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+        cfg.scheduler_config = NS(max_num_seqs=64)
+    cfg.offload_config = OffloadConfig(
+        offload_backend="auto" if auto else "prefetch",
+        prefetch=PrefetchOffloadConfig(offload_group_size=2, offload_params=params))
+    with pytest.raises(ValueError, match="cannot prefetch packed expert"):
+        port.validate(cfg)
+
+
+def test_decode_prefetch_preserves_unrelated_parameters():
+    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+
+    cfg = decode_config()
+    cfg.offload_config = OffloadConfig()
+    port.validate(cfg)
+    cfg.offload_config = OffloadConfig(prefetch=PrefetchOffloadConfig(
+        offload_group_size=2, offload_params={"attn", "shared_experts", "weight"}))
+    port.validate(cfg)
+    cfg.offload_config = OffloadConfig(prefetch=PrefetchOffloadConfig(offload_group_size=64))
+    port.validate(cfg)
+    cfg.offload_config.offload_backend = "uva"
+    cfg.offload_config.prefetch.offload_group_size = 2
+    port.validate(cfg)
