@@ -14,14 +14,20 @@ def is_v4(cfg):
     return getattr(hf, "model_type", None) == "deepseek_v4"
 
 
+def is_flash(cfg):
+    if not is_v4(cfg):
+        return False
+    hf = cfg.model_config.hf_config
+    fields = ("num_hidden_layers", "hidden_size", "moe_intermediate_size",
+              "n_routed_experts", "num_experts_per_tok", "num_attention_heads",
+              "head_dim", "index_head_dim", "index_topk")
+    return tuple(getattr(hf, field, None) for field in fields) == (
+        43, 4096, 2048, 256, 6, 64, 512, 128, 512)
+
+
 def validate(cfg):
     p, m, cache = cfg.parallel_config, cfg.model_config, cfg.cache_config
-    hf = m.hf_config
-    if not is_v4(cfg) or (
-        hf.num_hidden_layers, hf.hidden_size, hf.moe_intermediate_size,
-        hf.n_routed_experts, hf.num_experts_per_tok, hf.num_attention_heads,
-        hf.head_dim, hf.index_head_dim, hf.index_topk
-    ) != (43, 4096, 2048, 256, 6, 64, 512, 128, 512):
+    if not is_flash(cfg):
         raise ValueError("Expected DeepSeek V4 Flash with 256 routed experts")
     if (p.prefill_context_parallel_size, p.tensor_parallel_size, p.pipeline_parallel_size,
             p.data_parallel_size, p.decode_context_parallel_size) != (8, 1, 1, 1, 1) or (
@@ -56,6 +62,9 @@ def activate(context):
     global _entry
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("DeepSeek V4 prefill requires an explicit extension request")
+    if ("das_hcu_dsv4_decode" in context.requested_extensions
+            or "dsv4-decode" in context.requested_capabilities):
+        raise ValueError("V4 prefill and decode require separate processes")
     if _entry is not None:
         return check_health()
     registry = _registry()

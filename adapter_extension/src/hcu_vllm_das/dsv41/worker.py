@@ -39,9 +39,12 @@ def _tune_v4_zeroing(zeroer):
     """Use wider stores per Core program without changing pages or masks."""
     from vllm.v1.worker.utils import KVBlockZeroer
 
-    if type(zeroer) is not KVBlockZeroer or zeroer._meta is None:
+    if type(zeroer) is not KVBlockZeroer:
         return
-    addresses, strides, sizes, chunks, width, segments = zeroer._meta
+    meta = getattr(zeroer, "_meta", None)
+    if not isinstance(meta, tuple) or len(meta) != 6:
+        return
+    addresses, strides, sizes, chunks, width, segments = meta
     if width != 1024 or chunks < 4:
         return
     # ceil(ceil(max_page/1024)/4) covers the same range. Core masks

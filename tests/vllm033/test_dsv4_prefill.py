@@ -114,6 +114,18 @@ def test_v4_placement_and_mega_geometry(monkeypatch):
         validate_config(cfg, moe, supports_static_eplb=True, v4_flash=True)
 
 
+def test_unknown_zeroer_layout_is_untouched():
+    from hcu_vllm_das.dsv41.worker import _tune_v4_zeroing
+    from vllm.v1.worker.utils import KVBlockZeroer
+
+    zeroer = object.__new__(KVBlockZeroer)
+    _tune_v4_zeroing(zeroer)
+    for meta in (None, (1, 2), (1, 2, 3, 4, 1024, 6, 7)):
+        zeroer._meta = meta
+        _tune_v4_zeroing(zeroer)
+        assert zeroer._meta is meta
+
+
 def test_local_slots_and_global_compressor_order(monkeypatch):
     import torch
     from hcu_vllm_das.models import dsv4_attention as attention

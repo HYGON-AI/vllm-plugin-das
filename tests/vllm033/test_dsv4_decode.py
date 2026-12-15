@@ -25,6 +25,8 @@ def decode_config():
     ("speculative_config", "num_speculative_tokens", 3),
     ("kernel_config", "moe_backend", "deep_gemm_mega_moe"),
     ("cache_config", "enable_prefix_caching", True),
+    ("cache_config", "swa_bounded_replay", True),
+    ("model_config", "quantization", "fp8"),
 ])
 def test_decode_scope(owner, key, value):
     cfg = decode_config()
@@ -32,6 +34,33 @@ def test_decode_scope(owner, key, value):
     setattr(getattr(cfg, owner), key, value)
     with pytest.raises(ValueError):
         port.validate(cfg)
+
+
+@pytest.mark.parametrize("field", ["num_attention_heads", "head_dim", "index_head_dim", "index_topk"])
+@pytest.mark.parametrize("value", [None, 1])
+def test_unsupported_attention_geometry(field, value):
+    cfg = decode_config()
+    hf = cfg.model_config.hf_config
+    if value is None:
+        delattr(hf, field)
+    else:
+        setattr(hf, field, value)
+    with pytest.raises(ValueError, match="Flash"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("capabilities", [False, True])
+def test_conflicting_roles_rejected_before_publication(monkeypatch, capabilities):
+    pre = port.dsv4_prefill
+    context = NS(requested_extensions=set(), requested_capabilities=set())
+    if capabilities:
+        context.requested_capabilities.update((port.CAPABILITY, pre.CAPABILITY))
+    else:
+        context.requested_extensions.update((port.ENTRY, pre.ENTRY))
+    for role in (pre, port):
+        monkeypatch.setattr(role, "_registry", lambda: pytest.fail("registry accessed"))
+        with pytest.raises(ValueError, match="separate processes"):
+            role.activate(context)
 
 
 def test_registration(monkeypatch):

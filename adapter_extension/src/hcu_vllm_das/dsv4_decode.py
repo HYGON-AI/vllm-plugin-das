@@ -2,7 +2,8 @@
 """Opt-in V4 Flash DSpark model entries for standalone DP8 decode."""
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
-from .dsv4_prefill import ARCH, _key, _registry, is_v4
+from . import dsv4_prefill
+from .dsv4_prefill import ARCH, _key, _registry, is_flash
 
 ENTRY = "das_hcu_dsv4_decode"
 CAPABILITY = "dsv4-decode"
@@ -17,10 +18,8 @@ _entries = {}
 def validate(cfg):
     p = cfg.parallel_config
     spec = cfg.speculative_config
-    hf = cfg.model_config.hf_config
-    if (not is_v4(cfg) or (hf.num_hidden_layers, hf.hidden_size, hf.n_routed_experts,
-            hf.num_experts_per_tok, hf.moe_intermediate_size, hf.index_topk,
-            getattr(hf, "dspark_block_size", None)) != (43, 4096, 256, 6, 2048, 512, 5)):
+    if (not is_flash(cfg) or cfg.model_config.quantization != "compressed-tensors"
+            or getattr(cfg.model_config.hf_config, "dspark_block_size", None) != 5):
         raise ValueError("Expected DeepSeek V4 Flash DSpark 5")
     if (not cfg.use_v2_model_runner or spec is None or spec.method != "dspark"
             or spec.num_speculative_tokens != 5 or cfg.lora_config
@@ -30,9 +29,9 @@ def validate(cfg):
                 p.prefill_context_parallel_size, p.decode_context_parallel_size) != (8, 1, 1, 1, 1)):
         raise ValueError("Expected V4 DSpark MRV2 TP1 DP8 EP8 with DeepEP LL")
     cache = cfg.cache_config
-    if (cache.enable_prefix_caching or cache.block_size != 256
+    if (cache.enable_prefix_caching or cache.swa_bounded_replay or cache.block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")):
-        raise ValueError("V4 DSpark requires FP8 KV, block 256, no prefix cache")
+        raise ValueError("V4 DSpark requires FP8 KV, block 256, no prefix cache or SWA replay")
 
 
 def check_health():
@@ -46,6 +45,9 @@ def check_health():
 def activate(context):
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
+    if (dsv4_prefill.ENTRY in context.requested_extensions
+            or dsv4_prefill.CAPABILITY in context.requested_capabilities):
+        raise ValueError("V4 prefill and decode require separate processes")
     if _entries:
         return check_health()
     registry = _registry()

@@ -10,13 +10,16 @@ from tokenizers.decoders import ByteLevel, DecodeStream
 _OWNER = '_hcu_bytelevel_tail_constructor'
 
 
-def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens):
+def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens, *, dsv4_decode=False):
     if (not prompt_token_ids or len(prompt_token_ids) <= 32
             or type(tokenizer.decoder) is not ByteLevel):
         return prompt_token_ids
     # Search adjacent UTF-8 boundaries with work independent of prompt length.
     # An earlier replacement character can mask a clean, shorter suffix.
-    for size in (32, 33, 34, 35, 64, 65, 66, 67, 4, 5, 6, 7, 3, 2, 1):
+    sizes = (32, 33, 34, 35, 64, 65, 66, 67, 4, 5, 6, 7)
+    if dsv4_decode:
+        sizes += (3, 2, 1)
+    for size in sizes:
         if size >= len(prompt_token_ids):
             continue
         tail = prompt_token_ids[-size:]
@@ -29,7 +32,7 @@ def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens):
     return prompt_token_ids
 
 
-def install(module):
+def install(module, *, dsv4_decode=False):
     """Install once at frontend construction, without replacing DecodeStream."""
     cls = module.FastIncrementalDetokenizer
     original = cls.__init__
@@ -50,7 +53,8 @@ def install(module):
                 or DecodeStream.__module__ != 'tokenizers.decoders'):
             return
         ids = request.prompt_token_ids
-        tail = choose_prompt_tail(self.tokenizer, ids, self.skip_special_tokens)
+        tail = choose_prompt_tail(self.tokenizer, ids, self.skip_special_tokens,
+                                  dsv4_decode=dsv4_decode)
         if tail is not ids:
             self.stream = DecodeStream(
                 ids=tail, skip_special_tokens=self.skip_special_tokens)
