@@ -11,7 +11,7 @@ from vllm.models.deepseek_v41.amd import rocm
 
 from ..adapter_api import optional_adapter_module
 from ..dsa_prefill_pages import active_prefill_pages
-from .v41_int8_consumer import native_channel_int8_consumer
+from .v41_int8_consumer import native_channel_int8_consumer, original_method
 
 _WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
 _WO_B_FORWARD = RowParallelLinear.forward
@@ -23,10 +23,8 @@ def _can_bypass_wo_b(self, wo_b, x) -> bool:
             or getattr(wo_b, '_forward_hooks', None)
             or getattr(wo_b, '_forward_pre_hooks', None)):
         return False
-    if (rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a is not _WO_B_CONSUMER
-            or getattr(getattr(self, '_wo_b_after_wo_a', None), '__func__', None) is not _WO_B_CONSUMER):
-        return False
-    if (getattr(getattr(wo_b, 'forward', None), '__func__', None) is not _WO_B_FORWARD
+    if (not original_method(self, '_wo_b_after_wo_a', _WO_B_CONSUMER)
+            or not original_method(wo_b, 'forward', _WO_B_FORWARD)
             or getattr(wo_b, 'bias', None) is not None
             or getattr(wo_b, 'return_bias', False)
             or getattr(wo_b, 'skip_bias_add', False)

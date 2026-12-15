@@ -9,10 +9,13 @@ import torch
 
 from hcu_adapter.operator_contracts import supports_operator_contract
 
-from .quantization.v41_int8_consumer import native_channel_int8_consumer
+from .quantization.v41_int8_consumer import (
+    bound_method_matches, native_channel_int8_consumer, original_method,
+)
 
 
 _LOG = logging.getLogger('vllm.' + __name__)
+_EMBEDDING_FORWARD = torch.nn.Embedding.forward
 
 
 @lru_cache(maxsize=1)
@@ -45,7 +48,7 @@ def _has_sglang_vocab_head_provider(w2_mod) -> bool:
             or getattr(apply_fn, '_hcu_sglang_hip_vocab_head', False)):
         return True
     cls_apply = getattr(type(quant_method), 'apply', None)
-    return cls_apply is not None and getattr(apply_fn, '__func__', None) is not cls_apply
+    return cls_apply is not None and not bound_method_matches(quant_method, 'apply', cls_apply)
 
 
 def _is_int8_markov_w2(head):
@@ -96,7 +99,10 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     w2 = getattr(getattr(head, 'markov_w2', None), 'weight', None)
     if not isinstance(w2, torch.Tensor):
         return False
-    if (embedding.max_norm is not None or embedding._forward_hooks
+    if (not original_method(embedding, 'forward', _EMBEDDING_FORWARD)
+            or torch.nn.modules.module._global_forward_hooks
+            or torch.nn.modules.module._global_forward_pre_hooks
+            or embedding.max_norm is not None or embedding._forward_hooks
             or embedding._forward_pre_hooks
             or w1.shape != (129280, 256)
             or w1.dtype != torch.bfloat16
@@ -134,9 +140,10 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             != (os.getpid(), native_spec._sample_sequential, steps)):
         return False
     for name in ('markov_embed', 'markov_bias', 'map_draft_to_target'):
-        if getattr(getattr(model, name), '__func__', None) is not getattr(native_model, name):
+        if not original_method(model, name, getattr(native_model, name)):
             return False
-    if getattr(spec._sample_logits, '__func__', None) is not native_spec._sample_logits:
+    # The preflight probe explicitly binds the native sampler to itself.
+    if not bound_method_matches(spec, '_sample_logits', native_spec._sample_logits):
         return False
     props = torch.cuda.get_device_properties(w1.device)
     return props.gcnArchName.split(':')[0] == 'gfx938' and props.multi_processor_count == 64

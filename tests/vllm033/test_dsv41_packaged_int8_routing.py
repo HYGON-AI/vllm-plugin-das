@@ -270,6 +270,25 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     assert admission.supported(model, spec, 2, hidden)
     assert admission.qualify_markov(model, spec)
 
+    for target, name in (
+        (model, 'markov_embed'), (model, 'markov_bias'),
+        (model, 'map_draft_to_target'), (spec, '_sample_logits'),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(target.__dict__, name, getattr(type(target)(), name))
+            assert not admission.supported(model, spec, 2, hidden)
+            assert not admission.sample_sequential(model, spec, 2, hidden)
+
+    with monkeypatch.context() as mp:
+        mp.setitem(emb.__dict__, 'forward', torch.nn.Embedding(4, 4).forward)
+        assert not admission.supported(model, spec, 2, hidden)
+    from types import MethodType
+    probe = NS(**vars(spec))
+    probe._sample_logits = MethodType(NativeSpec._sample_logits, probe)
+    assert admission.supported(model, probe, 2, hidden, require_qualification=False)
+    probe._sample_logits = spec._sample_logits
+    assert not admission.supported(model, probe, 2, hidden, require_qualification=False)
+
     # 1. Explicit env var rejects INT8 Markov fusion.
     monkeypatch.setenv(routes._SGLANG_WOA_ENV, '1')
     assert admission.supported(model, spec, 2, hidden) is False
@@ -401,9 +420,32 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
     # 5. Patched instance _wo_b_after_wo_a -> must fall back and execute custom consumer.
     events.clear()
     with monkeypatch.context() as mp:
-        mp.setattr(owner, '_wo_b_after_wo_a', lambda z: events.append('custom_consumer') or 'custom')
+        mp.setitem(owner.__dict__, '_wo_b_after_wo_a', lambda z: events.append('custom_consumer') or 'custom')
         assert grouped._int8_o_proj(owner, x, None) == 'custom'
         assert events == ['grouped', 'custom_consumer']
+
+    # The native function can be bound to an attention or layer with different weights.
+    other = object.__new__(type(owner))
+    torch.nn.Module.__init__(other)
+    other._wo_b_scale = None
+    other.wo_b = RowParallelLinear.__new__(RowParallelLinear)
+    torch.nn.Module.__init__(other.wo_b)
+    other.wo_b.bias = None
+    other.wo_b.return_bias = other.wo_b.skip_bias_add = False
+    other.wo_b.input_is_parallel = True
+    other.wo_b.tp_size = 1
+    other.wo_b.tp_rank = 0
+    other.wo_b.reduce_results = False
+    other.wo_b.quant_method = NS(apply=lambda *a, **kw: events.append('other_layer') or 'other')
+    for target, name, source in (
+        (owner, '_wo_b_after_wo_a', other),
+        (wo_b, 'forward', other.wo_b),
+    ):
+        events.clear()
+        with monkeypatch.context() as mp:
+            mp.setitem(target.__dict__, name, getattr(source, name))
+            assert grouped._int8_o_proj(owner, x, None) == 'other'
+            assert events == ['grouped', 'other_layer']
 
     # 6. Patched class DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a -> must fall back.
     events.clear()
@@ -465,7 +507,7 @@ def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
     other = cls.__new__(cls)
 
     def route(x):
-        if consumer._original_method(owner, 'apply_weights', original):
+        if consumer.original_method(owner, 'apply_weights', original):
             return x + 1
         return x + 2
 

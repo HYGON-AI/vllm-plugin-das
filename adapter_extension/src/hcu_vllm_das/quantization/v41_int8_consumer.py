@@ -17,14 +17,16 @@ _SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
 _KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
 
 
-def _original_method(owner, name, expected) -> bool:
-    # Track instance overrides separately for compiled methods rebound to a
-    # different object but still referencing the same Python function.
-    if name in owner.__dict__:
-        return False
+def bound_method_matches(owner, name, expected) -> bool:
     method = getattr(owner, name, None)
     return (isinstance(method, MethodType) and method.__self__ is owner
             and method.__func__ is expected)
+
+
+def original_method(owner, name, expected) -> bool:
+    # Track instance overrides separately for compiled methods rebound to a
+    # different object but still referencing the same Python function.
+    return name not in owner.__dict__ and bound_method_matches(owner, name, expected)
 
 
 def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
@@ -40,14 +42,14 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
     scheme = getattr(layer, 'scheme', None)
     kernel = getattr(scheme, 'kernel', None)
     return (
-        _original_method(method, 'apply', expected)
+        original_method(method, 'apply', expected)
         and type(scheme) is CompressedTensorsW8A8Int8
-        and _original_method(scheme, 'apply_weights', _SCHEME_APPLY)
+        and original_method(scheme, 'apply_weights', _SCHEME_APPLY)
         and getattr(scheme, 'strategy', None) == 'channel'
         and not getattr(scheme, 'is_static_input_scheme', True)
         and getattr(scheme, 'input_symmetric', False)
         and type(kernel) is TritonInt8ScaledMMLinearKernel
-        and _original_method(kernel, 'apply_weights', _KERNEL_APPLY)
+        and original_method(kernel, 'apply_weights', _KERNEL_APPLY)
         and getattr(layer, 'input_scale', None) is None
         and getattr(layer, 'input_zero_point', None) is None
         and getattr(layer, 'azp_adj', None) is None
