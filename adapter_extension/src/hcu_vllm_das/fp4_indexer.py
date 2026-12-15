@@ -11,6 +11,7 @@ from types import FunctionType
 
 import torch
 validate_config = _adapter_module('fp4_indexer').validate_config
+_op_disabled = _adapter_module('kill_switch').op_disabled
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41 import attention as common
@@ -241,14 +242,20 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
     @staticmethod
     def _compressor_kv_score_mm(hidden_states, weight):
         from .adapter_api import optional_adapter_module
-        from .environment import compressor_gemm_enabled
+        from .environment import fp8_fusions_enabled
 
-        # Keep Core's accumulation order by default. Older Adapter builds
-        # switched partitions with the batch size and could change Top-K.
-        if compressor_gemm_enabled():
+        # Earlier providers changed reduction order at M=65/129. Only the
+        # fixed-partition API is eligible. Never hide launch or OOM errors.
+        mod = None
+        if fp8_fusions_enabled() and not _op_disabled('vllm_compressor_gemm'):
             mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
-            if getattr(mod, 'SPLIT_K', None) == 8 and mod.supported(hidden_states, weight):
-                return mod.bf16_to_fp32_mm(hidden_states, weight)
+        supported = getattr(mod, 'supported', None)
+        project = getattr(mod, 'bf16_to_fp32_mm', None)
+        if (getattr(mod, 'SPLIT_K', None) == 8 and callable(supported)
+                and callable(project) and supported(hidden_states, weight) is True):
+            result = project(hidden_states, weight)
+            if result is not None and result is not NotImplemented:
+                return result
         return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
 
     def _run_parallel_input_projections(self, hidden_states):

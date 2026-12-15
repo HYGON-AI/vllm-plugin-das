@@ -3,7 +3,6 @@
 """Owned decoder attention RMS and native CT input-quantization handoff."""
 import logging
 import math
-import os
 from functools import cache
 
 import torch
@@ -16,10 +15,11 @@ from vllm.config import CompilationMode, get_current_vllm_config
 from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
 
-from .environment import rms_norm_enabled
+from .environment import fp8_fusions_enabled, rms_norm_enabled
 from .rms_norm import HcuRMSNorm
 
 _LOG = logging.getLogger(__name__)
+_op_disabled = adapter_module('kill_switch').op_disabled
 
 
 class PairedAttentionRMSNorm(HcuRMSNorm):
@@ -66,7 +66,7 @@ def _load_fused():
 
 
 def _load_mhc_stage2(device):
-    if os.getenv('HCU_MHC_STAGE2_LIGHTOP', '1') == '0':
+    if _op_disabled('vllm_mhc_stage2'):
         return None
     try:
         from hcu_adapter.kernels.mhc_boundary_triton import stage2_lightop_available
@@ -121,7 +121,8 @@ def install_owned_decoder(decoder):
     if fused is None:
         return False
     decoder.attn_norm = PairedAttentionRMSNorm(original, fused)
-    if (os.getenv('HCU_MHC_FUSE_SEAM_NORM', '1') != '0'
+    if (fp8_fusions_enabled() and not _op_disabled('vllm_mhc')
+            and not _op_disabled('vllm_mhc_seam_norm')
             and _eligible_rms_norm(getattr(decoder, 'ffn_norm', None), original.weight.device)
             and _load_mhc_stage2(original.weight.device) is not None):
         decoder.fuse_seam_norm = True

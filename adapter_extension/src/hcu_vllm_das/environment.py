@@ -12,8 +12,6 @@ WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
-_COMPRESSOR_GEMM_SWITCH = "HCU_DSV41_COMPRESSOR_GEMM"
-_COMPRESSOR_GEMM_COMPILE_FACTOR = "VLLM_HCU_DAS_COMPRESSOR_GEMM_ENABLED"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
@@ -60,13 +58,6 @@ def fp8_fusions_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
-def compressor_gemm_enabled() -> bool:
-    """Opt into fixed Split-K only when the master switch permits it."""
-    return _flag(_MASTER_SWITCH, default=True) and _flag(
-        _COMPRESSOR_GEMM_SWITCH, default=False
-    )
-
-
 def dsv41_profile_worker_enabled() -> bool:
     """Use rank-local PCP memory profiling by default; allow explicit rollback.
 
@@ -106,7 +97,7 @@ def owns_prefill_compile_factor(vllm_envs: object) -> bool:
 
 
 def register_compile_factors(vllm_envs: object) -> None:
-    """Include effective RMS, FP8 and compressor policies in normal and AOT cache keys.
+    """Include effective RMS and FP8 policy in normal and AOT cache keys.
 
     vLLM 0.33 hashes the getters in its environment registry for both caches.
     Derived getters keep equivalent switch spellings/combinations identical;
@@ -121,7 +112,6 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
-        _COMPRESSOR_GEMM_COMPILE_FACTOR: compressor_gemm_enabled,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
@@ -132,8 +122,7 @@ def register_compile_factors(vllm_envs: object) -> None:
 
 
 __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
-           "rms_norm_enabled", "fp8_fusions_enabled", "compressor_gemm_enabled",
-           "register_compile_factors"]
+           "rms_norm_enabled", "fp8_fusions_enabled", "register_compile_factors"]
 
 
 def prefill_ep_idle_enabled() -> bool:

@@ -56,7 +56,6 @@ import vllm.envs as envs
 from vllm.compilation.caching import aot_compile_hash_factors
 register_compile_factors(envs)
 config = SimpleNamespace(compute_hash=lambda: 'unchanged-model-config')
-os.environ.pop('HCU_DSV41_COMPRESSOR_GEMM', None)
 hashes = {{}}
 for master, child in [('0','0'), ('0','1'), ('1','0'), ('1','1'), ('true','yes'), ('no','off'), (' 0 ','0'), (' yes ','off')]:
     os.environ['VLLM_HCU_USE_CUSTOM_OPS'] = master
@@ -72,17 +71,6 @@ assert hashes[(' yes ','off')] == hashes[('1','0')]
 assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
-factor = 'VLLM_HCU_DAS_COMPRESSOR_GEMM_ENABLED'
-assert envs.compile_factors()[factor] is False
-os.environ['HCU_DSV41_COMPRESSOR_GEMM'] = '1'
-assert envs.compile_factors()[factor] is True
-enabled = aot_compile_hash_factors(config)
-assert enabled != hashes[('1','0')]
-os.environ['HCU_DSV41_COMPRESSOR_GEMM'] = ' YES '
-assert enabled == aot_compile_hash_factors(config)
-os.environ['VLLM_HCU_USE_CUSTOM_OPS'] = 'off'
-assert envs.compile_factors()[factor] is False
-assert aot_compile_hash_factors(config) == hashes[('0','0')]
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
@@ -109,8 +97,7 @@ def test_normal_compile_factor_tracks_fusion_policy(monkeypatch, value, expected
 
 
 @pytest.mark.parametrize("factor", ["VLLM_HCU_DAS_RMS_NORM_ENABLED",
-                                  "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED",
-                                  "VLLM_HCU_DAS_COMPRESSOR_GEMM_ENABLED"])
+                                  "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"])
 def test_compile_factor_conflict_does_not_publish_partial_state(factor):
     other = lambda: False
     registry = {factor: other}

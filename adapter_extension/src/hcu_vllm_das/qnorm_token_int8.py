@@ -9,13 +9,15 @@ indexer layers).
 """
 import torch
 
-from .adapter_api import optional_adapter_module
-from .environment import _flag, fp8_fusions_enabled
+from .adapter_api import adapter_module, optional_adapter_module
+from .environment import fp8_fusions_enabled
+
+_op_disabled = adapter_module('kill_switch').op_disabled
 
 
 def configure(attention, config):
     """Bind eligible gfx938 W8A8/W4A8 INT8 Fp4Attention layers."""
-    if not fp8_fusions_enabled() or not _flag('HCU_DSV41_QKV_NORM_INT8', default=True):
+    if not fp8_fusions_enabled() or _op_disabled('vllm_qkv_norm_int8'):
         return None
     parallel = config.parallel_config
     if (parallel.tensor_parallel_size != 1
@@ -45,7 +47,7 @@ def try_split(attention, x):
     module = getattr(attention, '_hcu_qnorm_token_int8', None)
     if module is None:
         return None
-    if not fp8_fusions_enabled() or not _flag('HCU_DSV41_QKV_NORM_INT8', default=True):
+    if not fp8_fusions_enabled() or _op_disabled('vllm_qkv_norm_int8'):
         return None
     if (not isinstance(x, torch.Tensor) or x.ndim != 2
             or not 1 <= x.shape[0] <= 256

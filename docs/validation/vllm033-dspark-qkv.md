@@ -118,16 +118,21 @@ disabling the device. The native Inf-scale and cache-byte checks still pass.
 
 ## Compressor projection policy and boundary checks
 
-Ordinary input projection and the CSA2 compressor chain use native
-`torch.mm(..., out_dtype=torch.float32)` by default. Set
-`HCU_DSV41_COMPRESSOR_GEMM=1` before starting workers to opt into the
-gfx938 Split-K implementation in [Adapter #340](https://github.com/HYGON-AI/adapter-das/pull/340).
-Set it to `0` or unset it to restore only the native compressor projection.
-The two Q/KV switches are independent. A disabled `VLLM_HCU_USE_CUSTOM_OPS`,
-a missing or older provider without fixed `SPLIT_K = 8`, batch-invariant mode
-or an unsupported shape keeps the native path. The effective policy participates
-in the normal and AOT cache keys. Restart workers and recapture graphs after
-changing it.
+Ordinary input projection and the CSA2 compressor chain use the fixed
+eight-partition implementation from [Adapter #340](https://github.com/HYGON-AI/adapter-das/pull/340)
+by default on eligible gfx938 inputs. Missing or incomplete providers, older
+versions without fixed `SPLIT_K = 8`, batch-invariant mode and unsupported
+inputs use `torch.mm(..., out_dtype=torch.float32)`. An explicit decline or
+empty result also falls back. OOM and launch errors propagate.
+
+No new environment variable is required. The existing master switch
+`VLLM_HCU_USE_CUSTOM_OPS=0` disables the projection. To isolate its effect
+while keeping Q/KV fusions enabled, use the existing
+`HCU_DISABLE_OPS=vllm_compressor_gemm`. The same comma-separated list accepts
+`vllm_qkv_rope` and `vllm_qkv_norm_int8` independently. The existing FP4
+compile factor includes the projection policy and fingerprints installed
+optional provider files. Restart workers and recapture graphs after changing
+the policy.
 
 The gfx938 check used the DeepSeek-V4.1-Flash Channel INT4 W4A8 checkpoint.
 It compared the same leading rows at M=64/65 for N=1024 (CR2, layers 2, 8
@@ -144,10 +149,10 @@ Each of the 32 groups used 64 fixed queries over 1024 entries.
 | Previous Split-K across the boundary | 7.15e-7 | 251 | 3 | 96 | 5 |
 | Fixed Split-K across the boundary | 0 | 0 | 0 | 0 | 0 |
 | Fixed Split-K vs native on either side | 1.73e-6 | 403 | 11 | 249 | 7 |
-| Default or explicit off vs native on either side | 0 | 0 | 0 | 0 | 0 |
+| Compressor disabled or master off vs native on either side | 0 | 0 | 0 | 0 | 0 |
 
 Each comparison covers 2048 queries. Seven queries each replaced one index
 with fixed Split-K versus native. The counts for either side are reported
 separately from the cross-boundary comparison. Each policy ran 64 projections.
-All 64 opt-in calls reached the Triton provider. Default and explicit off
-made zero calls to it. The check does not measure generation accuracy or TPOT.
+All 64 default calls reached the Triton provider. Disabling the compressor
+alone or switching off the master made zero calls to it. The check does not measure generation accuracy or TPOT.

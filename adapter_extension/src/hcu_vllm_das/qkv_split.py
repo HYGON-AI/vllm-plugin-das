@@ -18,18 +18,19 @@ from vllm.triton_utils import tl, triton
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 
 from hcu_adapter.operator_contracts import supports_operator_contract
-from .environment import _flag
+from .adapter_api import adapter_module
+from .environment import fp8_fusions_enabled
 
 
 _LOG = logging.getLogger('vllm.' + __name__)
 _qualified_devices = set()
 _declined_devices = set()
 _NATIVE_QKV = DeepseekV4Attention._fused_qnorm_rope_kv_insert
-_FUSED_ROPE_SWITCH = 'HCU_QKV_FUSED_ROPE'
+_op_disabled = adapter_module('kill_switch').op_disabled
 
 
 def _fused_rope_enabled():
-    return _flag(_FUSED_ROPE_SWITCH, default=True)
+    return fp8_fusions_enabled() and not _op_disabled('vllm_qkv_rope')
 
 
 def _clear_preflight():

@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import ModuleType, SimpleNamespace
 import sys
 
+import pytest
 import torch
 
 from hcu_vllm_das import fp4_indexer_lightop, qkv_split
@@ -223,7 +224,7 @@ def test_profile_observes_full_deferred_rotation_with_workspace_live(monkeypatch
     assert allocations[-1]() is None and rotations[0][1]() is None
 
 
-def test_compressor_projection_switch_controls_both_chains(monkeypatch):
+def test_compressor_default_and_fallback_cover_both_chains(monkeypatch):
     from hcu_vllm_das import adapter_api, fp4_indexer
     try:
         from vllm.utils import multi_stream_utils as streams
@@ -289,20 +290,31 @@ def test_compressor_projection_switch_controls_both_chains(monkeypatch):
         assert torch.equal(scores, compressor.scores)
 
     monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
-    monkeypatch.delenv('HCU_DSV41_COMPRESSOR_GEMM', raising=False)
-    check('native')
-    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', ' on ')
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
     check('lookup', 'split')
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_qkv_rope')
+    check('lookup', 'split')
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_qkv_rope, VLLM_COMPRESSOR_GEMM')
+    check('native')
+    monkeypatch.delenv('HCU_DISABLE_OPS')
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
     check('native')
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
-    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', '0')
-    check('native')
-    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', '1')
-    module.supported = lambda *_: False
-    check('lookup', 'native')
+    for unsupported in (False, None, NotImplemented):
+        module.supported = lambda *_: unsupported
+        check('lookup', 'native')
     module.supported = lambda *_: True
-    del module.SPLIT_K  # Earlier Adapter versions vary Split-K with M.
-    check('lookup', 'native')
-    module = None
-    check('lookup', 'native')
+    for result in (None, NotImplemented):
+        module.bf16_to_fp32_mm = lambda *_: result
+        check('lookup', 'native')
+
+    def oom(*args):
+        raise torch.cuda.OutOfMemoryError('compressor')
+
+    module.bf16_to_fp32_mm = oom
+    with pytest.raises(torch.cuda.OutOfMemoryError, match='compressor'):
+        attention._compressor_kv_score_mm(x, w)
+    for module in (None, SimpleNamespace(SPLIT_K=8, supported=lambda *_: True),
+                   SimpleNamespace(SPLIT_K=8, bf16_to_fp32_mm=split),
+                   SimpleNamespace(supported=lambda *_: True, bf16_to_fp32_mm=split)):
+        check('lookup', 'native')
