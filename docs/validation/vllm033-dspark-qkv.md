@@ -115,3 +115,39 @@ replay correctly on gfx938.
 The Q/KV split declines unresolved negative views before any write. An
 out-of-memory error during qualification propagates to the caller without
 disabling the device. The native Inf-scale and cache-byte checks still pass.
+
+## Compressor projection policy and boundary checks
+
+Ordinary input projection and the CSA2 compressor chain use native
+`torch.mm(..., out_dtype=torch.float32)` by default. Set
+`HCU_DSV41_COMPRESSOR_GEMM=1` before starting workers to opt into the
+gfx938 Split-K implementation in [Adapter #340](https://github.com/HYGON-AI/adapter-das/pull/340).
+Set it to `0` or unset it to restore only the native compressor projection.
+The two Q/KV switches are independent. A disabled `VLLM_HCU_USE_CUSTOM_OPS`,
+a missing or older provider without fixed `SPLIT_K = 8`, batch-invariant mode
+or an unsupported shape keeps the native path. The effective policy participates
+in the normal and AOT cache keys. Restart workers and recapture graphs after
+changing it.
+
+The gfx938 check used the DeepSeek-V4.1-Flash Channel INT4 W4A8 checkpoint.
+It compared the same leading rows at M=64/65 for N=1024 (CR2, layers 2, 8
+and 14) and M=128/129 for N=512 (CR1, layer 20), always with K=5120.
+Inputs were normalized checkpoint embedding rows starting at token IDs
+4096, 8192, 16384, 32768, 49152, 65536, 90112 and 110592. They are proxies
+for layer activations. Prior CR2 state and the remaining history stayed
+fixed. The check ran Core compression and normalization at epsilon 1e-20,
+the FP4 index cache writer, LightOp paged logits and Top-512 selection.
+Each of the 32 groups used 64 fixed queries over 1024 entries.
+
+| Comparison on shared rows | Max FP32 projection difference | Changed BF16 latent elements | Changed cache bytes | Queries with changed index order or contents | Queries with changed Top-512 membership |
+|---|---:|---:|---:|---:|---:|
+| Previous Split-K across the boundary | 7.15e-7 | 251 | 3 | 96 | 5 |
+| Fixed Split-K across the boundary | 0 | 0 | 0 | 0 | 0 |
+| Fixed Split-K vs native on either side | 1.73e-6 | 403 | 11 | 249 | 7 |
+| Default or explicit off vs native on either side | 0 | 0 | 0 | 0 | 0 |
+
+Each comparison covers 2048 queries. Seven queries each replaced one index
+with fixed Split-K versus native. The counts for either side are reported
+separately from the cross-boundary comparison. Each policy ran 64 projections.
+All 64 opt-in calls reached the Triton provider. Default and explicit off
+made zero calls to it. The check does not measure generation accuracy or TPOT.

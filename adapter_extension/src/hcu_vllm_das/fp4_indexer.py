@@ -241,9 +241,14 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
     @staticmethod
     def _compressor_kv_score_mm(hidden_states, weight):
         from .adapter_api import optional_adapter_module
-        mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
-        if mod is not None and mod.supported(hidden_states, weight):
-            return mod.bf16_to_fp32_mm(hidden_states, weight)
+        from .environment import compressor_gemm_enabled
+
+        # Keep Core's accumulation order by default. Older Adapter builds
+        # switched partitions with the batch size and could change Top-K.
+        if compressor_gemm_enabled():
+            mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
+            if getattr(mod, 'SPLIT_K', None) == 8 and mod.supported(hidden_states, weight):
+                return mod.bf16_to_fp32_mm(hidden_states, weight)
         return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
 
     def _run_parallel_input_projections(self, hidden_states):

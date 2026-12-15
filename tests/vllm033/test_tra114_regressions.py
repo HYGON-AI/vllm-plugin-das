@@ -221,3 +221,88 @@ def test_profile_observes_full_deferred_rotation_with_workspace_live(monkeypatch
     assert len(rotations) == 1 and rotations[0][0] == (4, 32, 128)
     assert query._bf16 is None
     assert allocations[-1]() is None and rotations[0][1]() is None
+
+
+def test_compressor_projection_switch_controls_both_chains(monkeypatch):
+    from hcu_vllm_das import adapter_api, fp4_indexer
+    try:
+        from vllm.utils import multi_stream_utils as streams
+    except ImportError:
+        from vllm.utils import torch_utils as streams
+
+    attention = fp4_indexer.Fp4Attention
+    x = torch.tensor([[2., 3.]], dtype=torch.bfloat16)
+    w = torch.tensor([[1., 0.], [0., 1.], [1., 1.]], dtype=x.dtype)
+    calls = []
+
+    def native(a, b, *, out_dtype):
+        assert a is x and torch.equal(b, w.T) and out_dtype == torch.float32
+        calls.append('native')
+        return torch.tensor([[2., 3., 5.]])
+
+    def split(a, b):
+        assert a is x and b is w
+        calls.append('split')
+        return torch.tensor([[2., 3., 5.]])
+
+    def serial(main, aux, *args, **kwargs):
+        return main(), [fn() for fn in aux]
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(weight=w)
+
+        def __call__(self, scores, positions):
+            self.scores = scores
+            return scores
+
+        def insert_cache(self, latent, positions, rope):
+            assert latent is self.scores
+
+    compressor = Compressor()
+    layer = SimpleNamespace(
+        compressor=compressor, aux_stream_list=[None, None], ln_events=[None] * 3,
+        indexer=SimpleNamespace(weights_proj=lambda h: (h, None),
+                                _produce_k=lambda *args: None,
+                                forward_q=lambda *args: (None, None, None)),
+        rotary_emb=None, indexer_rotary_emb=None, n_local_heads=1, head_dim=2,
+        _compressor_kv_score_mm=attention._compressor_kv_score_mm,
+        _fused_wqa_wkv_gemm=lambda h: h, _split_qkv_and_norm=lambda h: (h, None, h),
+        _wq_b_proj=lambda h, scale: h, _fused_qnorm_rope_kv_insert=lambda *args: None,
+    )
+    monkeypatch.setattr(streams, 'execute_in_parallel', serial)
+    monkeypatch.setattr(fp4_indexer, 'get_forward_context', lambda: SimpleNamespace(attn_metadata={}))
+    monkeypatch.setattr(torch, 'mm', native)
+    module = SimpleNamespace(SPLIT_K=8, supported=lambda *_: True, bf16_to_fp32_mm=split)
+
+    def lookup(name):
+        assert name == 'hcu_adapter.kernels.compressor_gemm_triton'
+        calls.append('lookup')
+        return module
+
+    monkeypatch.setattr(adapter_api, 'optional_adapter_module', lookup)
+
+    def check(*expected):
+        calls.clear()
+        _, scores, _ = attention._run_parallel_input_projections(layer, x)
+        attention._forward_csa2_full(layer, x, None)
+        assert calls == list(expected) * 2
+        assert torch.equal(scores, compressor.scores)
+
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    monkeypatch.delenv('HCU_DSV41_COMPRESSOR_GEMM', raising=False)
+    check('native')
+    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', ' on ')
+    check('lookup', 'split')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    check('native')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', '0')
+    check('native')
+    monkeypatch.setenv('HCU_DSV41_COMPRESSOR_GEMM', '1')
+    module.supported = lambda *_: False
+    check('lookup', 'native')
+    module.supported = lambda *_: True
+    del module.SPLIT_K  # Earlier Adapter versions vary Split-K with M.
+    check('lookup', 'native')
+    module = None
+    check('lookup', 'native')
