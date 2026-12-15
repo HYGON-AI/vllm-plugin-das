@@ -56,6 +56,17 @@ def native_decode_dspark(config) -> bool:
     if parallel is None:
         parallel = getattr(config, "parallel_config", None)
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    backend = getattr(parallel, "all2all_backend", None)
+    if backend == "deepep_auto":
+        from .dsv4_registration import is_channel_quantization
+
+        backend_owned = (
+            getattr(hf, "model_type", None) == "deepseek_v4"
+            and is_channel_quantization(getattr(config, "quant_config", None))
+            and getattr(parallel, "data_parallel_size", None) == 8
+        )
+    else:
+        backend_owned = backend == "deepep_low_latency"
     return bool(
         spec is not None
         and getattr(spec, "method", None) == "dspark"
@@ -71,7 +82,7 @@ def native_decode_dspark(config) -> bool:
         and type(getattr(parallel, "data_parallel_size", None)) is int
         and parallel.data_parallel_size > 1
         and bool(getattr(parallel, "enable_expert_parallel", False))
-        and getattr(parallel, "all2all_backend", None) == "deepep_low_latency"
+        and backend_owned
     )
 
 
@@ -491,6 +502,23 @@ def project_draft_context_before_pcp_gather(runner) -> None:
         combined = speculator.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
         return hidden, _ProjectedContext(combined, indices), batch
 
+    def bounded_draft_context(projected, num_tokens):
+        # Compact sampling skips restore_with_projection. Defer the projected
+        # rows to the same bounded store, only while both hooks are active.
+        speculator = runner.speculator
+        indices = manager._hidden_restore_idx
+        store = getattr(speculator, "_store_hidden_states", None)
+        if (not getattr(store, _WORKSPACE_MARKER, False)
+                or not getattr(speculator, "_hcu_context_tile_rows", 0)
+                or indices is None or indices.numel() != num_tokens):
+            return None
+        workspace = speculator.hidden_states
+        if (num_tokens > workspace.shape[0] or projected.shape[1:] != workspace.shape[1:]
+                or projected.dtype != workspace.dtype or projected.device != workspace.device):
+            return None
+        return _ProjectedContext(projected, indices)
+
+    restore_with_projection._hcu_bounded_draft_context = bounded_draft_context
     manager.restore_for_sampling = restore_with_projection
 
 
@@ -550,6 +578,7 @@ def _patch_draft_context_workspace(cls) -> None:
         model.precompute_and_store_context_kv = precompute
         return model
 
+    setattr(store, _WORKSPACE_MARKER, True)
     cls._store_hidden_states = store
     cls.load_draft_model = load
     setattr(cls, _WORKSPACE_MARKER, True)

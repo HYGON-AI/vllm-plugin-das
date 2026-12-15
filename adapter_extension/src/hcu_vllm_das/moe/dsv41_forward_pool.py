@@ -92,7 +92,8 @@ def _runtime_batch_geometry(scheduler_output):
 
 def configure_forward_pool(context):
     cfg = context.vllm_config
-    if (cfg.model_config.quantization != "hcu_dsv41_ct_w4a8"
+    quantization = cfg.model_config.quantization
+    if (quantization not in ("hcu_dsv41_ct_w4a8", "hcu_dsv41_channel_fp8")
             or cfg.kernel_config.moe_backend != "deep_gemm_mega_moe"):
         return
     import torch
@@ -107,14 +108,24 @@ def configure_forward_pool(context):
         raise RuntimeError("DSV4.1 cached HIP segments require the native PyTorch allocator")
     from ..fp4_workspace import uses_bounded_workspace
 
-    if getattr(getattr(cfg, "parallel_config", None), "prefill_context_parallel_size", 1) > 1:
+    w4a8 = quantization == "hcu_dsv41_ct_w4a8"
+    pcp_size = getattr(getattr(cfg, "parallel_config", None), "prefill_context_parallel_size", 1)
+    if w4a8 and pcp_size > 1:
         from ..dsv41.prefill_tokens import configure_prompt_staging
         configure_prompt_staging(runner)
 
     device = getattr(runner, "device", None)
-    bounded = device is not None and uses_bounded_workspace(device)
+    bounded = w4a8 and device is not None and uses_bounded_workspace(device)
     execute = runner.execute_model
     profile = runner.profile_run
+    workspace_reserved = False
+
+    def reserve_workspace():
+        nonlocal workspace_reserved
+        if not workspace_reserved:
+            _reserve_attention_workspace(runner)
+            workspace_reserved = True
+
     pool = None
     if not bounded:
         allocator = torch.cuda.memory.CUDAPluggableAllocator(
@@ -128,6 +139,8 @@ def configure_forward_pool(context):
 
     @wraps(execute)
     def execute_in_pool(*args, **kwargs):
+        # An explicit KV budget can skip profile_run.
+        reserve_workspace()
         with torch.cuda.use_mem_pool(pool):
             return execute(*args, **kwargs)
 
@@ -139,6 +152,7 @@ def configure_forward_pool(context):
     @wraps(execute)
     def execute_in_native_pool(scheduler_output, *args, **kwargs):
         nonlocal last_batch_end, next_memory_check
+        reserve_workspace()
         # Core takes dummy_run after intermediate_tensors; callers can pass
         # it positionally or by keyword during post-allocation warmup.
         dummy_run = args[1] if len(args) > 1 else kwargs.get("dummy_run", False)
@@ -177,7 +191,7 @@ def configure_forward_pool(context):
     @wraps(profile)
     def profile_and_release(*args, **kwargs):
         nonlocal pool, profiling
-        _reserve_attention_workspace(runner)
+        reserve_workspace()
         speculator = getattr(runner, "speculator", None)
         tile_rows = getattr(speculator, "_hcu_context_tile_rows", 0)
         if bounded and tile_rows:

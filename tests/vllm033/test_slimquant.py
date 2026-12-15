@@ -9,6 +9,32 @@ import os
 import pytest
 
 
+@pytest.mark.parametrize('user_quant', [None, 'compressed-tensors', 'fp8', 'slimquant_w4a8'])
+def test_marlin_compatibility_does_not_override_other_quantization(user_quant):
+    from hcu_vllm_das.slimquant import SlimQuantMarlinConfig
+
+    assert SlimQuantMarlinConfig.override_quantization_method(
+        {'quant_method': 'compressed-tensors'}, user_quant,
+    ) is None
+
+
+def test_marlin_compatibility_keeps_official_ct_implementation():
+    from hcu_vllm_das.slimquant import SlimQuantMarlinConfig
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    assert SlimQuantMarlinConfig.get_name() == 'slimquant_marlin'
+    assert SlimQuantMarlinConfig.override_quantization_method(
+        {'quant_method': 'compressed-tensors'}, 'slimquant_marlin', hf_config=object(),
+    ) == 'slimquant_marlin'
+    assert SlimQuantMarlinConfig.override_quantization_method(
+        {'quant_method': 'fp8'}, 'slimquant_marlin',
+    ) is None
+    assert SlimQuantMarlinConfig.from_config.__func__ is CompressedTensorsConfig.from_config.__func__
+    assert SlimQuantMarlinConfig.get_scheme is CompressedTensorsConfig.get_scheme
+
+
 def checkpoint_config(legacy=False):
     if legacy:
         return {"quant_method": "slimquant_w4a8", "activation_scheme": "dynamic"}
