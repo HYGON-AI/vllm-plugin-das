@@ -116,6 +116,13 @@ For marker-triggered finalization, configure `record_flush_file` in place of
 before startup. Create the finish marker after the calibration traffic has
 completed so the next forward with attention metadata can publish the map.
 
+During calibration setup, only EP rank 0 expands paths and checks the map,
+optional load summary and markers for aliases and hard links. Relative paths
+and `~` use the writer's working directory and home. The writer broadcasts
+the validation result once over the EP CPU group before installing routing.
+If validation fails, all ranks stop setup. Check the original error on rank 0.
+Other ranks do not need access to the calibration directory.
+
 In either mode, when a marker is configured, only EP rank 0 checks the
 marker files. It broadcasts one decision per forward over the CPU group.
 A missing start marker pauses recording. A failed check stops the forward
@@ -123,9 +130,9 @@ on all ranks before routing tokens. Check the original filesystem error on
 rank 0. If the executor is still active, restore access and retry with the
 accumulated load intact. Without markers, this broadcast is skipped.
 
-The periodic interval counts recording forwards across the group. Ranks
-with zero local rows participate in the same reductions without advancing
-their local sample counts.
+The periodic interval counts recording forwards across the group. A rank
+that receives no input rows still joins the reductions. Its local step
+counter stays unchanged.
 
 For both periodic and marker-triggered calibration, EP rank 0 broadcasts
 the result of each nonempty publication over the CPU group. If writing the
@@ -138,9 +145,11 @@ trigger another forward. All ranks finalize only after a successful write.
 V41 FP8 MegaMoE and standard HY4 also write `<expert_map_record_path>.load.json`.
 Give each marker its own path, distinct from both outputs. In the summary,
 `logical_expert_load` sums routed tokens across the EP group. The field
-`ep_rank0_steps` (previously `steps`) counts calibration forwards that
-advanced the writer's local step counter. It can be zero when only other
-ranks contributed tokens. The finalizing forward is excluded.
+`ep_rank0_steps` (previously `steps`) counts recording forwards with attention
+metadata and at least one input row on rank 0 before filtering padding.
+A padding-only forward counts as one local step and adds no expert load.
+The count can be zero if only other ranks received rows. The finalizing
+forward is excluded.
 The summary is written before replacing the deployable map. Its `map_sha256`
 identifies the map it describes.
 

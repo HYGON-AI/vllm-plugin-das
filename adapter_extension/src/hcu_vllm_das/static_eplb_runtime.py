@@ -23,7 +23,7 @@ routing to the initial placement.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 from types import MethodType
@@ -71,17 +71,40 @@ def _optional_path(payload, name):
         return None
     if not isinstance(value, str) or not value.strip():
         raise StaticEplbError(f'{_CONFIG_KEY}.{name} must be a nonempty string')
-    return str(Path(value).expanduser().absolute())
+    if '\x00' in value:
+        raise StaticEplbError(f'{_CONFIG_KEY}.{name} contains a null byte')
+    return value
 
 
-def _check_calibration_paths(*paths: str | Path | None) -> None:
+def _absolute_path(value: str | None) -> str | None:
+    return str(Path(value).expanduser().absolute()) if value is not None else None
+
+
+def _calibration_paths(cfg, options):
+    from .static_eplb_record import load_summary_path
+
+    output = Path(options.expert_map_record_path)
+    paths = (output, load_summary_path(cfg, output),
+             options.record_start_file, options.record_flush_file)
+    return [Path(path) for path in paths if path is not None]
+
+
+def _check_distinct(paths):
+    if len(set(paths)) != len(paths):
+        raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {paths}')
+
+
+def _check_calibration_paths(cfg, options):
+    options = replace(options,
+                      expert_map_record_path=_absolute_path(options.expert_map_record_path),
+                      record_start_file=_absolute_path(options.record_start_file),
+                      record_flush_file=_absolute_path(options.record_flush_file))
+    paths = _calibration_paths(cfg, options)
     # Resolve aliases for comparison only. Atomic map writes replace the
     # configured directory entry, including when that entry is a symlink.
-    targets = [Path(path).resolve() for path in paths if path is not None]
-    if len(set(targets)) != len(targets):
-        raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {targets}')
+    _check_distinct([path.resolve() for path in paths])
     inodes = set()
-    for target in targets:
+    for target in paths:
         try:
             stat = target.stat()
         except FileNotFoundError:
@@ -90,6 +113,30 @@ def _check_calibration_paths(*paths: str | Path | None) -> None:
         if inode in inodes:
             raise StaticEplbError(f'{_CONFIG_KEY} requires distinct calibration paths: {target}')
         inodes.add(inode)
+    return options
+
+
+def _prepare_calibration_paths(cfg, options):
+    """Validate once before publishing routing. Only the EP writer needs filesystem access."""
+    if not torch.distributed.is_initialized():
+        return _check_calibration_paths(cfg, options)
+
+    from vllm.distributed import get_ep_group
+
+    group = get_ep_group()
+    error = None
+    if group.rank_in_group == 0:
+        try:
+            options = _check_calibration_paths(cfg, options)
+        except Exception as exc:
+            error = exc
+    valid = torch.tensor([int(error is None)], dtype=torch.int32, device='cpu')
+    torch.distributed.broadcast(valid, src=group.ranks[0], group=group.cpu_group)
+    if error is not None:
+        raise error
+    if not valid.item():
+        raise StaticEplbError('Static EPLB calibration path validation failed on EP rank 0')
+    return options
 
 
 def read_options(cfg):
@@ -105,7 +152,7 @@ def read_options(cfg):
     unknown = sorted(set(payload) - set(_FIELDS))
     if unknown:
         raise StaticEplbError(f'unknown {_CONFIG_KEY} fields: {", ".join(unknown)}')
-    path = _optional_path(payload, 'expert_map_path')
+    path = _absolute_path(_optional_path(payload, 'expert_map_path'))
     record_path = _optional_path(payload, 'expert_map_record_path')
     start_file = _optional_path(payload, 'record_start_file')
     flush_file = _optional_path(payload, 'record_flush_file')
@@ -121,11 +168,6 @@ def read_options(cfg):
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_flush_file requires distinct calibration paths '
             'and replaces record_step_interval')
-    if record_path is not None:
-        from .static_eplb_record import load_summary_path
-
-        summary_path = load_summary_path(cfg, Path(record_path))
-        _check_calibration_paths(record_path, summary_path, start_file, flush_file)
     redundant = payload.get('num_redundant_experts', 0)
     if type(redundant) is not int or redundant < 0:
         raise StaticEplbError(
@@ -139,8 +181,13 @@ def read_options(cfg):
     if type(interval) is not int or interval < 1:
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_step_interval must be an integer >= 1')
-    return StaticEplbOptions(path, record_path, redundant, policy, interval, start_file,
-                             flush_file)
+    options = StaticEplbOptions(path, record_path, redundant, policy, interval, start_file,
+                                flush_file)
+    if options.recording:
+        # Called during per-layer construction, before the EP group is guaranteed
+        # to exist. Compare only lexical paths here, without looking up users or files.
+        _check_distinct(_calibration_paths(cfg, options))
+    return options
 
 
 def enabled(cfg) -> bool:
@@ -508,6 +555,7 @@ def _install_recording(moe_model, cfg, options):
     from vllm.logger import init_logger
     from .static_eplb_record import RecordSession
 
+    options = _prepare_calibration_paths(cfg, options)
     device = _real_device(moe_model)
     num_layers = moe_model.num_moe_layers
     num_logical = moe_model.num_logical_experts

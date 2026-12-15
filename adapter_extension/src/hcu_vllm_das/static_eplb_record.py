@@ -271,7 +271,7 @@ class RecordSession:
         ``num_unpadded_tokens``; left at zero it records nothing at all. The
         vLLM lifecycle refreshes this from ``EplbState.prepare_forward``, which
         a plugin-owned placement never reaches, so it is filled here instead.
-        Padding rows and memory-profile forwards are excluded. Return whether
+        Padding rows and memory-profile forwards add no expert load. Return whether
         this rank must call step() after the forward, even with no local rows.
         """
         from vllm.forward_context import get_forward_context
@@ -287,8 +287,9 @@ class RecordSession:
         if action != _MarkerAction.RECORD:
             target.zero_()
             return self._flush_requested
-        # An empty rank contributes no local samples but must reach periodic
-        # reductions on the same forward as peers that received tokens.
+        # Count local forwards before masking padding. A padding-only batch
+        # advances steps with zero routed tokens, avoiding a device sync.
+        # Even ranks with no input rows must join periodic reductions.
         self._empty_rank = not has_attention or num_rows == 0
         if self._empty_rank:
             target.zero_()
@@ -316,7 +317,7 @@ class RecordSession:
             self.steps += 1
         if self.flush_file is not None:
             return
-        # ep_rank0_steps reports local sampling, not the group's cadence.
+        # The periodic cadence includes ranks with no local input rows.
         self._periodic_steps += 1
         if self._periodic_steps % self.options.record_step_interval == 0:
             self.flush()

@@ -72,7 +72,7 @@ def test_calibration_flush_writes_observed_load_beside_map(tmp_path, monkeypatch
     marker.hardlink_to(sidecar)
     paths['record_flush_file'] = str(marker)
     with pytest.raises(runtime.StaticEplbError, match='distinct calibration paths'):
-        runtime.read_options(cfg)
+        runtime._prepare_calibration_paths(cfg, runtime.read_options(cfg))
     del paths['record_flush_file']
     paths['record_start_file'] = '~/maps/./map.json.load.json'
     with pytest.raises(runtime.StaticEplbError, match='distinct calibration paths'):

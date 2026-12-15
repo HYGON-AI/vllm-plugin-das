@@ -333,6 +333,99 @@ def test_calibration_failure_can_retry_on_every_rank(tmp_path, mode, failure):
     assert summary["map_sha256"] == sha256(output.read_bytes()).hexdigest()
 
 
+def _run_calibration_startup(rank, directory):
+    import errno
+    from datetime import timedelta
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from replay_v41_static_eplb import LOGICAL, ModelDouble, cfg
+
+    dist.init_process_group("gloo", init_method=(directory / "store").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD,
+                   device_group=dist.group.WORLD)
+        original_stat = Path.stat
+        output = directory / "map.json"
+        summary = directory / "map.json.load.json"
+        start, finish = directory / "start", directory / "finish"
+        checked = set()
+
+        def guarded_stat(path, *args, **kwargs):
+            if path in (output, summary, start, finish):
+                checked.add(path)
+                if rank != 0 or path == failed_path:
+                    raise PermissionError(errno.EACCES, "no calibration access", str(path))
+            return original_stat(path, *args, **kwargs)
+
+        for markers in ({}, {"record_start_file": "~/start"},
+                        {"record_start_file": "~/start", "record_flush_file": "~/finish"}):
+            config = cfg(expert_map_record_path="~/map.json", **markers)
+            config.model_config.quantization = "hcu_dsv41_channel_fp8"
+            config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+            model = ModelDouble(NS(layer_map=lambda _: tuple(range(LOGICAL))))
+            model.num_physical_experts = LOGICAL
+            model.num_redundant_experts = 0
+            checked.clear()
+            failed_path = start if markers else summary
+            with (patch.dict("os.environ", HOME=str(directory)),
+                  patch("vllm.distributed.get_ep_group", return_value=group),
+                  patch("vllm.model_executor.models.interfaces.get_mixture_of_experts_model",
+                        return_value=model),
+                  patch.object(runtime, "resolve_model_key", return_value="model"),
+                  patch.object(Path, "stat", guarded_stat),
+                  patch.object(dist, "broadcast", wraps=dist.broadcast) as broadcast):
+                # Parsing can run repeatedly before all ranks have joined EP.
+                with patch.object(Path, "expanduser", side_effect=AssertionError):
+                    assert runtime.enabled(config)
+                    assert runtime.read_options(config).recording
+                assert not checked and not broadcast.called
+                error = PermissionError if rank == 0 else runtime.StaticEplbError
+                message = "no calibration access" if rank == 0 else "failed on EP rank 0"
+                with pytest.raises(error, match=message):
+                    runtime.install_routing(model, config)
+                assert runtime.record_session(model) is None
+                assert model.layers[0].eplb_state.expert_load_view is None
+                assert broadcast.call_count == 1
+
+                # Only the writer regains access. Installing twice must not
+                # check the paths again or enter another collective.
+                failed_path = None
+                checked.clear()
+                session = runtime.install_routing(model, config)
+                expected = {output, summary} | {directory / name[2:] for name in markers.values()}
+                assert checked == (expected if rank == 0 else set())
+                if rank == 0:
+                    assert session.options.expert_map_record_path == str(output)
+                    assert session.start_file == (start if markers else None)
+                checked.clear()
+                assert runtime.install_routing(model, config) is session
+                assert not checked and broadcast.call_count == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_only_ep_writer_checks_calibration_paths_and_all_ranks_can_retry(tmp_path):
+    torch.multiprocessing.spawn(_run_calibration_startup, args=(tmp_path,), nprocs=2)
+
+
+def test_padding_only_forward_counts_local_step_without_routed_tokens(tmp_path, monkeypatch):
+    import vllm.forward_context
+    from replay_v41_static_eplb import recording_session
+
+    _, session = recording_session(str(tmp_path / "map.json"))
+    context = NS(attn_metadata={}, is_padding=torch.ones(1, dtype=torch.bool))
+    monkeypatch.setattr(vllm.forward_context, "get_forward_context", lambda: context)
+    session.unpadded[0].fill_(1)
+    assert session.prepare(1)
+    assert session.unpadded[0].item() == 0
+    session.step()
+    assert session.steps == 1
+    assert session.load.count_nonzero().item() == 0
+
+
 @pytest.mark.parametrize("first,second", [
     ("expert_map_record_path", "record_start_file"),
     ("expert_map_record_path", "record_flush_file"),
@@ -356,8 +449,9 @@ def test_calibration_paths_reject_aliases(tmp_path, monkeypatch, first, second, 
     else:
         paths[second] = {"dot": f"{tmp_path}/./marker", "parent": "subdir/../marker", "relative": "marker",
                          "home": "~/marker"}[alias]
+    config = NS(additional_config={"hcu_static_eplb": paths})
     with pytest.raises(runtime.StaticEplbError, match="distinct calibration paths"):
-        runtime.read_options(NS(additional_config={"hcu_static_eplb": paths}))
+        runtime._prepare_calibration_paths(config, runtime.read_options(config))
 
 
 def test_periodic_calibration_rejects_map_as_start_marker(tmp_path):
