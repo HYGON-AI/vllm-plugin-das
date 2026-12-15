@@ -73,6 +73,18 @@ class Qwen4PackedMethod(HYV4FlashAiterW4A8Method):
 
 
 class Qwen4PackedConfig(fp8_moe.Qwen4ChannelConfig):
+    _mtp_start_layer_idx = None
+
+    def get_scheme_dict(self, layer, layer_name=None):
+        # Match both CT targets and ignores in checkpoint coordinates.
+        # Rewriting regex patterns would break alternations and ranges.
+        start = self._mtp_start_layer_idx
+        if start is not None and layer_name and layer_name.startswith("mtp.layers."):
+            index, sep, suffix = layer_name.removeprefix("mtp.layers.").partition(".")
+            if index.isdecimal() and int(index) >= start:
+                layer_name = f"mtp.layers.{int(index) - start}{sep}{suffix}"
+        return super().get_scheme_dict(layer, layer_name)
+
     def _expert_method(self, layer, prefix, schemes):
         if not any(packed_channel(s, self.quant_format) for s in schemes):
             return super()._expert_method(layer, prefix, schemes)
@@ -85,11 +97,13 @@ class Qwen4PackedConfig(fp8_moe.Qwen4ChannelConfig):
         return Qwen4PackedMethod(layer.moe_config)
 
 
-def packed_config(config, source):
+def packed_config(config, source, *, mtp_start_layer_idx=None):
     if (type(source) is not CompressedTensorsConfig
             or current_platform.device_name != "hcu"
             or config.kernel_config.moe_backend != "aiter"):
         return config
-    return fp8_moe._copy_config(
+    result = fp8_moe._copy_config(
         config, source, Qwen4PackedConfig, channel_fp8=fp8_moe._is_hcu_gfx938(),
     )
+    result.quant_config._mtp_start_layer_idx = mtp_start_layer_idx
+    return result
