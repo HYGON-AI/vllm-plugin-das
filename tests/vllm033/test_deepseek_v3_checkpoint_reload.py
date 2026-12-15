@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+from vllm.model_executor.model_loader.reload import inplace, utils
 
 from hcu_vllm_das.moe import aiter_fp8 as native
 from hcu_vllm_das.quantization import deepseek_v3_fp8 as owner
@@ -37,6 +37,9 @@ def test_shared_config_is_bounded_and_device_specific(monkeypatch):
 
 
 def test_repacking_preserves_core_retained_parameters(monkeypatch):
+    if not hasattr(utils, 'validate_model_weight_update'):
+        pytest.skip('Core lacks weight update preflight')
+    owner.require_update_preflight()
     names = ('w13_weight', 'w2_weight', 'w13_weight_scale', 'w2_weight_scale')
     layer = torch.nn.Module()
     for index, name in enumerate(names):
@@ -80,10 +83,18 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
         original = {name: getattr(layer, name) for name in names}
         pointers = [tensor.data_ptr() for tensor in original.values()]
         versions = [tensor._version for tensor in original.values()]
+        snapshots = {name: tensor.clone() for name, tensor in original.items()}
+        updates = iter((name, tensor + 1) for name, tensor in original.items())
         with pytest.raises(RuntimeError, match='checkpoint reload'):
-            validate_model_weight_update(layer, operation='kernel_reload')
+            inplace.reload_weights(SimpleNamespace(), layer, updates, None, is_checkpoint_format=False)
+        assert next(updates)[0] == names[0]
+        for name, tensor in original.items():
+            assert getattr(layer, name) is tensor
+            assert torch.equal(tensor, snapshots[name])
+        assert pointers == [tensor.data_ptr() for tensor in original.values()]
         assert versions == [tensor._version for tensor in original.values()]
-        validate_model_weight_update(layer, operation='checkpoint_reload')
+        method.prepared.validate_bindings(tuple(original.values()))
+        utils.validate_model_weight_update(layer, operation='checkpoint_reload')
         info = get_layerwise_info(layer)
         info.kernel_tensors = (original, {})
         info.kernel_non_persistent_buffers = set()

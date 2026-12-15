@@ -141,6 +141,16 @@ def test_expert_offload_is_rejected_before_method_or_binding(
         assert len(calls) == 1
 
 
+@pytest.mark.parametrize('missing', ['utils', 'inplace'])
+def test_legacy_core_rejected_before_method_construction(deployment, monkeypatch, missing):
+    from vllm.model_executor.model_loader.reload import inplace, utils
+
+    monkeypatch.delattr({'utils': utils, 'inplace': inplace}[missing],
+                        'validate_model_weight_update', raising=False)
+    with pytest.raises(RuntimeError, match='weight update preflight'):
+        METHOD(None, None, deployment[2].moe_config)
+
+
 def test_partially_ignored_experts_are_not_silently_quantized(deployment):
     context, config, layer, calls, sentinel = deployment
     config.ignore = ['model.layers.3.mlp.experts.0.gate_proj']

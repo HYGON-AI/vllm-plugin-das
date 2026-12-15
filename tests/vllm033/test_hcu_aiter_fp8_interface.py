@@ -112,6 +112,11 @@ def test_other_models_keep_existing_known_asm_execution_tile_contract(vendor):
     assert first == api._layout_key(problem, config)
     config.config['PADDED_K'] = 128
     assert first != api._layout_key(problem, config)
+    padded = api._layout_key(problem, config)
+    config.config['BLOCK_SIZE_M'] = 128
+    assert padded == api._layout_key(problem, config)
+    config.config['SOL_ID2'] += 1
+    assert padded != api._layout_key(problem, config)
 
 
 @pytest.mark.parametrize("shuffle", [False, True])

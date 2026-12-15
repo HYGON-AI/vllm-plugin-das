@@ -7,6 +7,13 @@ The original TP8 command requests
 including `quantization=slimquant_marlin` in the draft config. Retain these
 settings and default Graph execution through final validation.
 
+## Required Core capability
+
+Use OpenDAS Core with `validate_model_weight_update` wired into `reload_weights`
+before any parameter mutation (validated baseline `3e7a4fe`). Upstream `4ba787ec`
+alone lacks this capability and is rejected at expert construction. Use checkpoint
+reload for repacking; kernel-format updates are rejected before copying weights.
+
 ## Official-first ownership
 
 The observed checkpoint declares a compressed-tensors `compression_config`:

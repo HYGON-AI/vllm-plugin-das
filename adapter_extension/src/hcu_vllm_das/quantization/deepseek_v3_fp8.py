@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 
 from hcu_vllm_das.adapter_api import adapter_module
 from hcu_vllm_das.moe import aiter_fp8 as native
+from hcu_vllm_das.moe.packed_reload import require_update_preflight
 from hcu_vllm_das.quantization import deepseek_v3_fp8_policy as policy
 from hcu_vllm_das.qwen4.fp8_moe import _offloads_expert_weights
 
@@ -153,6 +154,7 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe):
         validate_moe(moe)
         require_resident_experts()
+        require_update_preflight()
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self.weight_block_size = None

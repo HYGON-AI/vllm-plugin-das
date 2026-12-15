@@ -80,9 +80,12 @@ def _layout_key(problem, config):
             <= {"SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M", "PADDED_K"}
         ):
             packing = ("asm-fp8-b8-stage12-v1", config.config.get("PADDED_K"))
-        elif (config.solution_type == "asm"
-              and set(config.config) <= {"SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M"}):
-            packing = (config.config.get("SOL_ID1"), config.config.get("SOL_ID2"))
+        elif (config.solution_type == "asm" and set(config.config) <= {
+            "SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M", "PADDED_K", "ORIGINAL_K", "USE_SHUFFLE",
+        }):
+            packing = tuple(sorted(
+                (key, repr(value)) for key, value in config.config.items() if key != "BLOCK_SIZE_M"
+            ))
         elif (config.solution_type == "moe_c"
               and config.quant_type == "fp8_w8a8"
               and set(config.config) <= {"MODE", "BLOCK_SIZE_M", "PADDED_K"}):
