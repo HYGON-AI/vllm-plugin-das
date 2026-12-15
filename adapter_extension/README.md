@@ -358,6 +358,18 @@ quantization and GEMM are doubled in that replay. DSpark draft scale aliases,
 actual checkpoint loading, distributed execution and GPU correctness remain
 unverified. See [target loading and empty-row validation](../docs/validation/dsv41-channel-fp8-loading.md).
 
+Local Channel-FP8 checkpoints can also serialize WO-A, lm_head and DSpark
+Markov-head weights in FP8. The Plugin detects their `weight_scale_inv` entries
+in `model.safetensors.index.json` and binds only those projections. Channel-FP8
+admission selects the shared target model owner independently of the PCP, Host
+and FP4 switches; no extra switch is needed for these serialized projections.
+Vocabulary projections reuse Core's TP partition, vocabulary padding and
+distributed logits gather. Non-final pipeline ranks retain Core's placeholder
+head and skip its remapped weights and scales through the native loader.
+Projections without serialized scale entries retain their existing methods.
+Projection binding does not require TP8, PCP8 or a fixed input/output length;
+the selected attention and MoE providers retain their own topology contracts.
+
 ## PCP Channel-FP8 providers
 
 `das_hcu_v41_pcp` remains the sole owner of the V4.1 target model registration;

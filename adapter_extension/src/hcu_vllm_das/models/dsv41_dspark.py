@@ -83,6 +83,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
 
             bind_dspark_qkv(self.model)
         self._hcu_int8_markov = False
+        fp8_markov = False
         if quant_kind == "ct_w4a8":
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
 
@@ -93,10 +94,23 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             )
             if self._hcu_int8_markov and getattr(self.config, "dspark_draft_topk", None):
                 raise ValueError("DSV4.1 INT8 Markov Head requires full-vocabulary drafting")
+        elif quant_kind == "channel_fp8":
+            from ..quantization.v41_fp8_projections import (
+                bind_vocab_head, bind_wo_a, projection_keys,
+            )
+
+            keys = projection_keys(constructor_config)
+            bind_wo_a(self.model.layers, keys, "mtp")
+            stage = len(self.model.layers) - 1
+            fp8_markov = bind_vocab_head(
+                self.model.markov_head.markov_w2, keys, f"mtp.{stage}.markov_head.head"
+            )
+            if fp8_markov and getattr(self.config, "dspark_draft_topk", None):
+                raise ValueError("DSV4.1 FP8 Markov head requires full-vocabulary drafting")
         if native_ll:
             from hcu_vllm_das.dspark_ll import install_model_entry_reset
             install_model_entry_reset(self, vllm_config, 128)
-        self._hcu_markov_pointwise = native_ll and not self._hcu_int8_markov
+        self._hcu_markov_pointwise = native_ll and not (self._hcu_int8_markov or fp8_markov)
 
     def _is_unused_draft_weight(self, name: str) -> bool:
         return self._remap_dspark_name(name) is None

@@ -49,6 +49,7 @@ def test_compile_factor_distinguishes_the_two_rope_policies(
     monkeypatch.setattr(activation, "pcp_enabled", lambda: True)
     monkeypatch.setattr(activation, "host_enabled", lambda: False)
     monkeypatch.setattr(activation, "fp4_selected", lambda: False)
+    monkeypatch.setattr(activation, "channel_fp8_enabled", lambda: False)
     monkeypatch.setattr(activation, "_profile_policy", lambda: True)
 
     stock = (True, False, True)
