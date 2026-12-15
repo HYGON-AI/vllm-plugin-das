@@ -3,6 +3,7 @@
 
 import logging
 import weakref
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -16,7 +17,9 @@ _WIDTH = 1024
 
 
 def geometry(config, dtype, options):
-    if not isinstance(options, dict) or set(options) != {"device_buffer_size"}:
+    if not isinstance(options, dict) or set(options) not in (
+        {"device_buffer_size"}, {"device_buffer_size", "resident_size", "offload_layers"},
+    ):
         raise ValueError("hcu_qwen4_hisparse requires device_buffer_size")
     parallel = config.parallel_config
     if (dtype != "fp8_e5m2" or parallel.tensor_parallel_size != 1
@@ -40,14 +43,31 @@ def geometry(config, dtype, options):
     return config.scheduler_config.max_num_seqs, capacity, drafts + 1
 
 
+def select_layer(options, config, layer_id):
+    if "offload_layers" not in options:
+        return True
+    size = options["resident_size"]
+    if type(size) is not int or size < _PAGE or size % _PAGE:
+        raise ValueError("resident_size must be a positive multiple of 64")
+    selected = options["offload_layers"]
+    types = config.layer_types
+    if (not isinstance(selected, list) or not selected
+            or any(type(i) is not int or not 0 <= i < len(types)
+                   or types[i] != "indexed_attention" for i in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("offload_layers must name distinct QSA target layers")
+    return layer_id in selected
+
+
 class QsaHostCache:
     """Resident prefill pages and a physical-slot keyed decode LRU.
 
-    Core owns the hybrid layout for mixed batches and prefix reuse. Its page
-    numbers also index a pinned store. Pure decode reads only the hot pool.
+    Core owns block numbering and whole-page prefix reuse. In resident mode
+    the pinned store owns the packed rows. The GPU tensor has disjoint LRU
+    and prefill regions, both addressable by the same physical FP8 reader.
     """
 
-    def __init__(self, requests, capacity, rows_per_request, device):
+    def __init__(self, requests, capacity, rows_per_request, device, resident_size=0):
         from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
 
         ensure_hisparse_ops()
@@ -56,7 +76,10 @@ class QsaHostCache:
         self.max_rows = requests * rows_per_request
         self.host = None
         pages = requests * (capacity // _PAGE)
-        self.hot = torch.empty((pages + 1, _PAGE, _WIDTH), device=device, dtype=torch.uint8)
+        self.resident_size = resident_size
+        self.start = pages + 1
+        total = self.start + requests * (resident_size // _PAGE)
+        self.hot = torch.empty((total, _PAGE, _WIDTH), device=device, dtype=torch.uint8)
         view = SimpleNamespace(attention_cache=self.hot, block_size=_PAGE)
         self.reader = QsaPhysicalReader(view, self.max_rows, 2, "fp8_e5m2")
         self.table = torch.arange(1, pages + 1, device=device, dtype=torch.int32).view(requests, -1)
@@ -93,6 +116,49 @@ class QsaHostCache:
         self.snapshot.copy_(self.stats, non_blocking=True)
         self.pending = torch.cuda.current_stream().record_event()
 
+    def offload_spec(self, spec):
+        # Core still schedules one manager block per logical page. Keep a
+        # single state for the allocator and never scatter KV into that view.
+        if spec.tokens_per_state != 1 or spec.page_size_padded is not None:
+            raise ValueError("Expected an unpadded token-wise QSA cache")
+        self.logical_page = spec.block_size
+        return replace(spec, tokens_per_state=spec.block_size)
+
+    def mapped_views(self):
+        return self.alias[:-1].view(-1, self.page, 2, 512).chunk(2, -1)
+
+    def prefill(self, metadata):
+        from .qwen4_stage import stage_rows
+
+        table = metadata.block_table
+        nr = table.shape[0]
+        width = (metadata.max_seq_len + self.page - 1) // self.page
+        # The vendor accepts mapped E5M2 views. Never truncate a longer
+        # sequence to the resident window, including during graph warmup.
+        if width <= 0 or width > self.columns or width > table.shape[1]:
+            return *self.mapped_views(), table
+        ids = table[:, :width].long()
+        valid = self.col[:width] * self.page < metadata.seq_lens[:nr, None]
+        valid &= (ids >= 0) & (ids < self.version.numel() - 1)
+        keys = self.version[ids.clamp(0, self.version.numel() - 1)]
+        tags = self.tags[:nr, :width]
+        changed = (keys != tags) & valid
+        stage_rows(self.alias, self.stage, ids, changed, self.page, self.columns)
+        tags.copy_(torch.where(valid, keys, tags))
+        return *self.stage.view(-1, self.page, 2, 512).chunk(2, -1), self.remap[:nr]
+
+    def resident_table(self, table):
+        # Manager blocks may straddle a 64-row hot page. Both endpoints
+        # must still map to the same versions used by the prefill copy.
+        nr = table.shape[0]
+        width = min(self.columns, table.shape[1])
+        ids = table[:, :width].long()
+        match = self.tags[:nr, :width] == self.version[ids.clamp(0, self.version.numel() - 1)]
+        match &= (ids >= 0) & (ids < self.version.numel() - 1)
+        size = width * self.page // _PAGE
+        valid = match[:, self.first[:size]] & match[:, self.last[:size]]
+        return torch.where(valid, self.resident[:nr, :size], 0).contiguous()
+
     def bind(self, cache):
         from hcu_adapter.infra.mapped_host_dtk import (
             _engram_registered_device_ptr, _wrap_mapped_host_as_cuda_tensor,
@@ -117,7 +183,28 @@ class QsaHostCache:
             self.pending = None
             self.reported = False
         self.bound_cache = weakref.ref(cache)
+        if hasattr(self, "logical_page"):
+            if page != 1:
+                raise RuntimeError(f"Unexpected QSA host descriptor {cache.shape}")
+            page = self.logical_page
         self.page = page
+        if self.resident_size:
+            self.columns = self.resident_size // page
+            if not self.columns or self.resident_size % page or page < _PAGE:
+                raise ValueError("resident_size must align to the final QSA page")
+            device = cache.device
+            nr = self.state.numel()
+            self.stage = self.hot[self.start:].view(-1, _WIDTH)
+            self.tags = torch.full((nr, self.columns), -1, dtype=torch.int64, device=device)
+            self.version = torch.arange(blocks + 1, dtype=torch.int64, device=device)
+            self.col = torch.arange(self.columns, device=device)
+            self.remap = torch.arange(nr * self.columns, dtype=torch.int32,
+                                      device=device).view(nr, -1)
+            self.resident = torch.arange(self.start, self.hot.shape[0], dtype=torch.int32,
+                                         device=device).view(nr, -1)
+            offsets = torch.arange(self.resident_size // _PAGE, device=device) * _PAGE
+            self.first = offsets // page
+            self.last = (offsets + _PAGE - 1) // page
         self.host = torch.empty((blocks * page + 1, _WIDTH), device="cpu",
                                 dtype=torch.uint8, pin_memory=True)
         alias, self.holder = _wrap_mapped_host_as_cuda_tensor(
@@ -126,16 +213,28 @@ class QsaHostCache:
         )
         self.alias = alias.view(torch.uint8)
         self.dirty = torch.zeros(self.host.shape[0], device=cache.device, dtype=torch.bool)
-        logger.info("Qwen4 HiSparse bound %d pinned rows, %d hot rows per request",
-                    self.host.shape[0] - 1, self.capacity)
+        logger.info(
+            "Qwen4 HiSparse bound %d pinned rows, %d hot and %d resident rows per request",
+            self.host.shape[0] - 1, self.capacity, self.resident_size,
+        )
 
     def publish(self, cache, slots):
         self.bind(cache)
-        self.valid = slots >= 0
         safe = slots.clamp_min(0)
         packed = cache[safe // self.page, :, safe % self.page, :]
-        indices = torch.where(self.valid, slots, self.host.shape[0] - 1)
+        indices = torch.where(slots >= 0, slots, self.host.shape[0] - 1)
         self.alias.index_copy_(0, indices, packed.reshape(-1, _WIDTH))
+        self.invalidate(slots)
+
+    def invalidate(self, slots):
+        self.valid = slots >= 0
+        indices = torch.where(self.valid, slots, self.host.shape[0] - 1)
+        if self.resident_size:
+            # version % len(version) is the physical block. Advances on
+            # speculative replacements and on reuse by a different request.
+            # The final entry receives padded writes only.
+            pages = (indices // self.page).long()
+            self.version.index_add_(0, pages, torch.full_like(pages, self.version.numel()))
         # New writes can replace speculative rows and recycled prefix pages.
         # Invalidate matching physical slots across *all* request states.
         self.dirty.index_fill_(0, indices, True)
@@ -153,11 +252,12 @@ class QsaHostCache:
         )
         counts, copies = torch.empty_like(ids), torch.empty_like(ids)
         ops = torch.ops._C_cache_ops
+        resident = self.resident_table(table) if self.resident_size else None
         ops.hisparse_resolve_residency(
             self.host, self.hot, self.table, logical, slots, self.mapped, self.lru,
             self.state, self.capacity, self.rows_per_request * _TOPK, None, None,
             physical, _PAGE, ids, table, self.page, None, counts, src, dst, copies,
-            None, 0, 0,
+            resident, _PAGE if resident is not None else 0, 0,
         )
         ops.hisparse_gather_compact(self.host, self.hot, src, dst, copies)
         self.stats[0].add_(copies.sum())

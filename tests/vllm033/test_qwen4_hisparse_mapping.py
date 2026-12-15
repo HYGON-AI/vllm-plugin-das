@@ -81,3 +81,23 @@ def test_hisparse_config_is_local_and_requires_whole_page_reuse():
     cfg.parallel_config.tensor_parallel_size = 2
     with pytest.raises(ValueError, match="TP1"):
         geometry(cfg, "fp8_e5m2", options)
+
+
+def test_host_offload_keeps_unselected_and_draft_layers_on_device():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry, select_layer
+
+    cfg = SimpleNamespace(layer_types=["linear_attention", "indexed_attention",
+                                       "indexed_attention"])
+    opts = {"device_buffer_size": 8256, "offload_layers": [1], "resident_size": 17920}
+    assert geometry(_config(), "fp8_e5m2", opts) == (64, 8256, 4)
+    assert select_layer(opts, cfg, 1)
+    assert not select_layer(opts, cfg, 2)
+    assert not select_layer(opts, cfg, 3)
+    for layers in ([], [0], [-1], [3], [1, 1], [True], "1"):
+        with pytest.raises(ValueError, match="offload_layers"):
+            select_layer(dict(opts, offload_layers=layers), cfg, 1)
+    for size in (0, -64, True, 17):
+        with pytest.raises(ValueError, match="resident_size"):
+            select_layer(dict(opts, resident_size=size), cfg, 1)
+    with pytest.raises(ValueError):
+        geometry(_config(), "fp8_e5m2", {"device_buffer_size": 8256, "resident_size": 64})

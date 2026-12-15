@@ -103,6 +103,7 @@ def install():
         return
 
     init_attention = attention.__init__
+    cache_spec = getattr(attention, "get_kv_cache_spec", None)
     select_tokens = QSAIndexer._select
     update_cache = impl.do_kv_cache_update
     run_attention = impl.forward_qsa
@@ -114,9 +115,11 @@ def install():
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
         options = (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
         if options is not None:
-            from .qwen4_host_cache import QsaHostCache, geometry
+            from .qwen4_host_cache import QsaHostCache, geometry, select_layer
 
             shape = geometry(vllm_config, kv_cache_dtype, options)
+            if not select_layer(options, config, layer_id):
+                options = None
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
         if fp8_arch is not None:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -153,7 +156,9 @@ def install():
                         or self.indexer.token_topk != 2048 or self.indexer.compress_ratio != 4):
                     raise ValueError("Qwen4 HCU HiSparse requires 2 KV heads, D256 and 2048x4 QSA")
                 current = torch.device("cuda", torch.cuda.current_device())
-                self.impl._hcu_hisparse = QsaHostCache(*shape, current)
+                self.impl._hcu_hisparse = QsaHostCache(
+                    *shape, current, resident_size=options.get("resident_size", 0),
+                )
         elif (
             cache is not None
             and cache.cache_dtype in ("auto", "bfloat16")
@@ -162,6 +167,14 @@ def install():
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
+
+    @wraps(cache_spec)
+    def get_spec(self, vllm_config):
+        spec = cache_spec(self, vllm_config)
+        host = getattr(self.impl, "_hcu_hisparse", None)
+        if host is None or not host.resident_size:
+            return spec
+        return host.offload_spec(spec)
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
@@ -191,15 +204,22 @@ def install():
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping)
         if slot_mapping.numel():
-            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            host = getattr(self, "_hcu_hisparse", None)
+            if host is not None and host.resident_size:
+                host.bind(kv_cache)
+                key_cache, value_cache = host.mapped_views()
+            else:
+                key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             reshape_and_cache_e5m2(
                 key, value, key_cache, value_cache, slot_mapping,
                 layer._k_scale, layer._v_scale,
             )
 
-            host = getattr(self, "_hcu_hisparse", None)
             if host is not None:
-                host.publish(kv_cache, slot_mapping)
+                if host.resident_size:
+                    host.invalidate(slot_mapping)
+                else:
+                    host.publish(kv_cache, slot_mapping)
 
     @wraps(run_attention)
     def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
@@ -229,8 +249,11 @@ def install():
                     output[:n], layer._k_scale, layer._v_scale,
                 )
                 return output
+            read_table = attn_metadata.block_table
             if host is not None:
                 host.report_once()
+                if host.resident_size:
+                    key_cache, value_cache, read_table = host.prefill(attn_metadata)
             max_seq_len = attn_metadata.max_seq_len
             if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
                 # The native selector packs valid tokens, including the causal
@@ -286,7 +309,7 @@ def install():
             if start:
                 vendor(
                     attention_query[:start], key_cache, value_cache,
-                    logical_indices[:start], attn_metadata.block_table,
+                    logical_indices[:start], read_table,
                     token_to_req[:start], out=attention_output[:start],
                     k_scale=layer._k_scale, v_scale=layer._v_scale,
                     kv_cache_dtype=self.kv_cache_dtype,
@@ -303,7 +326,7 @@ def install():
                 attention_output = torch.empty_like(attention_query)
             vendor(
                 attention_query, key_cache, value_cache, logical_indices,
-                attn_metadata.block_table, token_to_req[start:n], out=attention_output,
+                read_table, token_to_req[start:n], out=attention_output,
                 k_scale=layer._k_scale, v_scale=layer._v_scale,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
@@ -334,6 +357,8 @@ def install():
     )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
+    if cache_spec is not None:
+        attention.get_kv_cache_spec = get_spec
     QSAIndexer._select = select
     impl.do_kv_cache_update = update
     impl.forward_qsa = attend

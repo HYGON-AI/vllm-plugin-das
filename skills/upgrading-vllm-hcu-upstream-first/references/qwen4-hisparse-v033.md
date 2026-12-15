@@ -15,10 +15,26 @@ the reader alone does not demonstrate that the service swapped any rows.
   `2051 * (1 + num_speculative_tokens)` up to a multiple of 64. MTP3
   needs at least 8256 rows. At 64 sequences each QSA layer requires about
   516 MiB of hot storage, plus LRU metadata and a page reserved for padding.
-* Keep the original hybrid allocation for mixed batches and prefill. Host
-  pages mirror the packed main KV. Pure decode resolves misses from pinned
-  memory. Expect extra host memory and additional hot-pool VRAM. This mode
-  does not increase the scheduler's context capacity.
+* With only `device_buffer_size`, the original mode mirrors all target
+  and MTP QSA layers in pinned memory. It preserves full GPU pages for
+  prefill and adds hot pools. It cannot expand scheduler capacity.
+* To offload selected target layers, add both `offload_layers` and
+  `resident_size`. Use distinct zero-based `indexed_attention` layer IDs
+  from the target config. All remaining layers, including MTP, stay on
+  their ordinary GPU path. Keep the same logical manager block size.
+  Each offloaded layer uses one allocator state per block. Its packed
+  E5M2 rows live in pinned memory, indexed by Core physical slot.
+* Choose a resident window per request that aligns with both the final
+  manager page and 64-row hot pages. For 1120-token manager blocks, 17920
+  rows cover 16384 input and 1024 output tokens. At 64 concurrent sequences
+  this costs 1120 MiB per selected layer in addition to its 516 MiB LRU.
+  Account for host capacity separately. Read the actual KV capacity and
+  high-water mark after startup rather than adding these costs to peak VRAM.
+* Resident pages double as the prefill workspace. Decode reuses a 64-row
+  page only if both endpoints still map to the same source generations.
+  This matters at the 1120-token boundary. A longer mixed or prefill batch
+  can read mapped host memory directly. Measure this separately before
+  deploying a longer context, since it can be bandwidth limited.
 * Leave the option absent for ordinary GPU-only QSA. Keep Core's DSA
   connector disabled for this route. Review partial prefix copies, KV
   transfers and alternate parallel layouts separately before using them.
@@ -42,7 +58,7 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}' \
   --max-num-batched-tokens 8192 --max-num-seqs 64 --safetensors-load-strategy eager \
   --engram-config '{"cpu_offload":true}' \
-  --additional-config '{"hcu_qwen4_hisparse":{"device_buffer_size":8256}}'
+  --additional-config '{"hcu_qwen4_hisparse":{"device_buffer_size":8256,"resident_size":17920,"offload_layers":[39]}}'
 ```
 
 ## Verify before reporting
@@ -52,7 +68,9 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
    overwrites, padding, cache hits and direct FP8 numerical comparison.
 2. Confirm V2 and FULL_AND_PIECEWISE. Run a decode batch, then a second
    prefill. Check the per-layer log for nonzero host rows gathered. Check
-   the target and MTP paths with the same model and cache dtype.
+   only the selected layer names for this receipt. For the original
+   mirror mode, check both target and MTP paths. Compare a cold lookup,
+   resident hit, overwrite, request reorder and a prefill past the window.
 3. Remove only the extra option for the reference. Warm up each service.
    Replay the same 64 distinct 16384-token inputs per round, force 1024
    output tokens with EOS ignored, and compare three rounds. Report

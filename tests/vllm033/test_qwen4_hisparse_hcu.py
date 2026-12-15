@@ -171,3 +171,86 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
     assert hot.mapped.eq(-1).all()
     assert hot.stats.eq(0).all()
     assert hot.host.shape[0] == 7 * 1120 + 1
+
+
+@torch.inference_mode()
+def test_qwen4_host_descriptor_prefill_overwrite_and_graph():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 1120
+    host = QsaHostCache(2, 8256, 4, device, resident_size=2 * page)
+    spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256,
+                             dtype=torch.uint8)
+    reduced = host.offload_spec(spec)
+    assert reduced.block_size == spec.block_size
+    assert reduced.page_size_bytes == spec.page_size_bytes // page
+    descriptor = torch.full((6, 2, 1, 512), 17, device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    meta = SimpleNamespace(
+        max_seq_len=page + 1,
+        block_table=torch.tensor([[5, 3, 0], [1, 0, 0]], device=device, dtype=torch.int32),
+        seq_lens=torch.tensor([page + 1, 1], device=device, dtype=torch.int32),
+    )
+    slots = torch.tensor([5 * page + page - 1, 3 * page, page, -1], device=device)
+    key = torch.randn((4, 2, 256), device=device, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    scale = torch.tensor(1., device=device)
+    baseline = torch.zeros((6, page, 2, 512), device=device, dtype=torch.uint8)
+
+    def run():
+        reshape_and_cache_e5m2(key, value, *host.mapped_views(), slots, scale, scale)
+        host.invalidate(slots)
+        host.prefill(meta)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for _ in range(2):
+        key.normal_()
+        value.normal_()
+        graph.replay()
+        reshape_and_cache_e5m2(key, value, *baseline.chunk(2, -1), slots, scale, scale)
+        torch.cuda.synchronize()
+        expected = baseline.view(-1, 1024)[slots[:3]]
+        resident_rows = torch.tensor([page - 1, page, 2 * page], device=device)
+        assert torch.equal(host.stage[resident_rows], expected)
+        assert torch.equal(host.host[slots[:3].cpu()], expected.cpu())
+        assert descriptor.eq(17).all()
+        pages = host.resident_table(meta.block_table)
+        # Hot page 17 spans logical rows 1088-1151 across two 1120-token blocks.
+        assert pages[0, 17].item() > 0
+        assert pages[1, 0].item() > 0
+        host.invalidate(slots[1:2])
+        pages = host.resident_table(meta.block_table)
+        assert pages[0, 16].item() > 0 and pages[0, 17].item() == 0
+        assert host.resident_table(meta.block_table.flip(0))[0, 0].item() == 0
+        meta.block_table[1, 0] = 2
+        slots[2] = 2 * page
+
+    logical = torch.full((2, 2051), -1, device=device, dtype=torch.int32)
+    logical[0, 0] = page - 1
+    logical[1, 0] = 0
+    ids = torch.arange(2, device=device, dtype=torch.int32)
+    query = torch.zeros((2, 16, 256), device=device, dtype=torch.bfloat16)
+    out = torch.empty_like(query)
+    # Refresh both sides of page 17 before invalidating only request 1.
+    host.prefill(meta)
+    host.invalidate(torch.tensor([2 * page + 1, 2 * page + 2], device=device))
+    host.decode(query, logical, ids, meta.block_table, out, scale, scale)
+    assert host.stats[0].item() == 1
+    values = expected[[0, 2]].view(torch.float8_e5m2).reshape(2, 2, 512)
+    reference = values[:, :, 256:].bfloat16().repeat_interleave(8, 1)
+    torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+    # Beyond the window use the mapped source and the original block table.
+    meta.max_seq_len = 2 * page + 1
+    k, v, table = host.prefill(meta)
+    assert k.data_ptr() == host.alias.data_ptr()
+    assert v.shape == (6, page, 2, 256)
+    assert table is meta.block_table
