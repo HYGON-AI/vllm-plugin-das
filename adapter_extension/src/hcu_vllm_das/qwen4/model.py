@@ -18,6 +18,10 @@ if current_platform.is_rocm():
     ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
     install_ple_precision(ple_layer.Qwen4ExpPLELayer)
 
+    from .w4a8_policy import install_draft_config
+
+    install_draft_config()
+
 from vllm.models.qwen4_exp import (
     Qwen4ExpForCausalLM as CoreQwen4ExpForCausalLM,
 )
