@@ -30,7 +30,9 @@ from hcu_vllm_das import v41_indexer as scorer
 from hcu_vllm_das import v41_indexer_activation as activation
 
 from test_fp4_full_admission import config
-from test_fp4_full_chain import chain, make_attention  # noqa: F401 -- pytest fixture
+from test_fp4_full_chain import (  # noqa: F401 -- pytest fixtures
+    chain, make_attention, lazy_profile_query,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +142,7 @@ def test_staging_plan_sizes_the_pool_and_transient_scratch():
     assert plan['transient'] > 0
 
 
-def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
+def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch, lazy_profile_query):
     """The profile branch must reserve staging, not only the FP32 logits."""
     chain.cfg.model_config.hf_config.compress_ratios = [2, 0]
     layer = make_attention(chain).indexer.indexer_op
@@ -161,7 +163,8 @@ def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
                         lambda: True)
     monkeypatch.setattr(workspace, 'current_workspace_manager', lambda: Workspace())
 
-    output = reader.execute(layer, torch.zeros((4, 128)), None, None)
+    profile_query = lazy_profile_query.make(4)
+    output = reader.execute(layer, torch.zeros((4, 128)), profile_query, None)
 
     kinds = [entry[0] for entry in calls]
     assert 'persistent' in kinds, 'profile pass did not reserve the staging pool'
@@ -171,6 +174,9 @@ def test_profile_pass_reserves_the_staging_pool(chain, monkeypatch):
     assert output is layer.topk_indices_buffer
     cache = NS(shape=(1, plan['page_records'], 68), device=torch.device('cpu'))
     assert reader._staging_target(cache, 1, 4).data_ptr() == pool.data_ptr()
+    assert len(lazy_profile_query.rotations) == 1
+    assert lazy_profile_query.rotations[0]() is None
+    assert profile_query._bf16 is None
     assert not torch.cuda.is_initialized()
 
 
@@ -239,6 +245,42 @@ def test_digest_covers_the_adapter_triton_implementation():
 
     paths = [Path(p).resolve() for p in activation._digest_paths()]
     assert Path(triton.__file__).resolve() in paths
+
+
+def test_projection_digest_supports_older_adapter_wheels(tmp_path, monkeypatch):
+    from hcu_adapter import kernels
+
+    # Model an older wheel with only mandatory sources, then add and
+    # update one optional provider at a time without importing its kernels.
+    root = Path(kernels.__file__).resolve().parent
+    names = ('compressor_gemm_triton.py', 'qkv_norm_token_fp8_triton.py')
+    for path in activation._digest_paths():
+        if path.parent == root and path.name not in names:
+            (tmp_path / path.name).write_bytes(path.read_bytes())
+    monkeypatch.setattr(kernels, '__file__', str(tmp_path / '__init__.py'))
+    absent = activation._compute_digest()
+    for name in names:
+        source = tmp_path / name
+        source.write_text('# optional provider')
+        added = activation._compute_digest()
+        source.write_text('# updated provider')
+        assert len({absent, added, activation._compute_digest()}) == 3
+        source.unlink()
+        assert activation._compute_digest() == absent
+
+
+def test_existing_fp4_cache_factor_tracks_independent_rollbacks(monkeypatch):
+    monkeypatch.setattr(activation, '_state', dict(fp4=True, digest='fixed'))
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    default = activation.policy_factor()
+    assert default[-2:] == (True, True)
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_compressor_gemm')
+    native = activation.policy_factor()
+    assert native[:-2] == default[:-2] and native[-2:] == (False, True)
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'VLLM_COMPRESSOR_GEMM, unrelated')
+    assert activation.policy_factor() == native
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_qkv_norm_int8')
+    assert activation.policy_factor()[-2:] == (True, False)
 
 
 def _healthy_state():

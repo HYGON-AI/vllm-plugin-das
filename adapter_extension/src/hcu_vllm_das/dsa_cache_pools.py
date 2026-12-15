@@ -37,6 +37,7 @@ class IndependentKVCacheConfig(KVCacheConfig):
     wire_offset: int = 0
     wire_bytes: int = 0
     layer_pool: dict[str, int] = field(default_factory=dict)
+    compressor_slot_floor: int | None = None
 
     @property
     def needs_kv_cache_zeroing(self):
@@ -139,6 +140,15 @@ def _pool_demands(config, groups):
     return demands
 
 
+def _is_compressor_pool(group):
+    return all(isinstance(spec, CircularBufferSpec) for _, spec in _specs(group))
+
+
+def _active_sequence_limit(config):
+    scheduler = config.scheduler_config
+    return getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+
+
 def _pool_minimums(config, groups):
     scheduler = config.scheduler_config
     peers = config.parallel_config.prefill_context_parallel_size
@@ -147,12 +157,12 @@ def _pool_minimums(config, groups):
     speculation = getattr(config, 'speculative_config', None)
     lookahead = (config.num_lookahead_tokens
                  if w4a8_pcp8 and getattr(speculation, 'method', None) == 'dspark' else 0)
-    active_limit = getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+    active_limit = _active_sequence_limit(config)
     compressor_slots = active_limit if w4a8_pcp8 else min(MIN_COMPRESSOR_SLOTS, active_limit)
     minimums = []
     for group in groups:
         spec = next(iter(_specs(group)))[1]
-        if all(isinstance(layer_spec, CircularBufferSpec) for _, layer_spec in _specs(group)):
+        if _is_compressor_pool(group):
             # W4A8 PCP8 can fill the scheduler with short requests even when
             # the byte budget fits only a few maximum-context bundles.
             minimum = compressor_slots
@@ -192,6 +202,12 @@ class _PoolSizing:
         return tuple(max(bundles * demand, floor) + 1
                      for demand, floor in zip(self.demands, self.minimums))
 
+    def with_compressor_slot_floor(self, groups, slots):
+        return replace(self, minimums=tuple(
+            max(floor, slots) if _is_compressor_pool(group) else floor
+            for group, floor in zip(groups, self.minimums, strict=True)
+        ))
+
     def layout(self, bundles):
         counts = self.counts(bundles)
         wire_offset = sum(n * cost for n, cost in zip(counts, self.costs))
@@ -230,9 +246,11 @@ def unit_cost(config, groups):
     return cdiv(sizing.layout(1).total_bytes, sizing.units)
 
 
-def materialize(config, groups, num_blocks, rank):
+def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
     sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups))
+    if compressor_slot_floor is not None:
+        sizing = sizing.with_compressor_slot_floor(groups, compressor_slot_floor)
     bundles = num_blocks // sizing.units
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
@@ -257,7 +275,7 @@ def materialize(config, groups, num_blocks, rank):
         kv_cache_groups=groups, prefix_cache_retention_interval=config.cache_config.prefix_cache_retention_interval,
         pool_blocks=counts, pool_pitches=costs, pool_demands=demands,
         pool_offsets=tuple(starts), wire_offset=wire_offset, wire_bytes=wire_bytes,
-        layer_pool=layer_pool)
+        layer_pool=layer_pool, compressor_slot_floor=compressor_slot_floor)
 
 
 def separate_draft_groups(groups, draft_names, *, mark_eagle=False):
@@ -297,8 +315,11 @@ class IndependentDSACacheBuilder(DefaultKVCacheConfigBuilder):
     def _get_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
         return unit_cost(vllm_config, kv_cache_groups)
 
-    def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks):
-        return materialize(vllm_config, kv_cache_groups, num_blocks, rank=0)
+    def get_kv_cache_config_from_groups(
+        self, vllm_config, kv_cache_groups, num_blocks, *, compressor_slot_floor=None
+    ):
+        return materialize(vllm_config, kv_cache_groups, num_blocks, rank=0,
+                           compressor_slot_floor=compressor_slot_floor)
 
 
 def select_scheduler(config):
@@ -314,7 +335,8 @@ def select_scheduler(config):
 
 def localize(config, cache_config, rank):
     from .dsa_cache_layer_split import register_transport_regions
-    local = materialize(config, cache_config.kv_cache_groups, cache_config.num_blocks, rank)
+    local = materialize(config, cache_config.kv_cache_groups, cache_config.num_blocks, rank,
+                        compressor_slot_floor=cache_config.compressor_slot_floor)
     if (local.pool_blocks, local.pool_offsets) != (cache_config.pool_blocks, cache_config.pool_offsets):
         raise ValueError('Worker independent-pool geometry differs from engine plan')
     register_transport_regions({n: (local.wire_offset, local.wire_bytes,
