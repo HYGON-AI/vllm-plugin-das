@@ -25,19 +25,20 @@ from ..environment import WO_A_TOKEN_MAJOR_SWITCH, _flag
 from ..hy4_constructor import bind_constructor
 from ..quantization.channel_fp8_moe import create_channel_fp8_moe_method
 from .dsv4_attention import _Indexer, _forward_mqa, _prefill
-from .dsv4_prefill import CompressedTensorsConfig, RoutedExperts, V4Gate, _SplitProjection
+from .dsv4_prefill import (
+    CompressedTensorsConfig, RoutedExperts, V4Gate, _expert_quant_args, _SplitProjection,
+)
 
 
 def _method(self, layer, prefix):
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
-    scheme = self.target_scheme_map["Linear"]
+    w, a = _expert_quant_args(self, layer, prefix)
     method = create_channel_fp8_moe_method
     if scope.use_auto(get_current_vllm_config()):
         from ..moe.dsv4_auto import V4AutoMethod
         method = V4AutoMethod
-    return method(
-        scheme["weights"], scheme["input_activations"], layer.moe_config, prefix)
+    return method(w, a, layer.moe_config, prefix)
 
 
 def _config(cfg):

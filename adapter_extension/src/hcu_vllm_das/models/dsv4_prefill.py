@@ -41,14 +41,31 @@ class V4DeepGemm(_FlashShape, HcuDSV41DeepGemmMethod):
         return False
 
 
+def _expert_quant_args(config, layer, prefix):
+    # Follow Core's CompressedTensorsMoEMethod projection matching. Both
+    # target expansion and format resolution mutate the scheme map.
+    local = copy(config)
+    local.target_scheme_map = {k: v.copy() for k, v in config.target_scheme_map.items()}
+    local._add_fused_moe_to_target_scheme_map()
+    projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
+                   layer.ckpt_down_proj_name)
+    schemes = [local.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in projections]
+    scheme = schemes[0]
+    if scheme is None or any(other != scheme for other in schemes[1:]):
+        raise ValueError(f"{prefix} requires one Channel-FP8 scheme for all expert projections")
+    w, a = scheme.get("weights"), scheme.get("input_activations")
+    if (not local._is_fp8_w8a8(w, a) or scheme.get("format") != "float-quantized"
+            or w.num_bits != 8 or w.strategy != "channel" or w.block_structure or w.actorder
+            or a.num_bits != 8 or a.strategy != "token" or not a.dynamic or not a.symmetric
+            or scheme.get("output_activations")):
+        raise ValueError(f"{prefix} requires Channel-FP8 weights and dynamic token FP8 inputs")
+    return w, a
+
+
 def _method(self, layer, prefix):
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
-    scheme = self.target_scheme_map["Linear"]
-    w, a = scheme["weights"], scheme["input_activations"]
-    if (w.num_bits, w.type, w.strategy, w.dynamic, a.num_bits, a.type,
-            a.strategy, a.dynamic) != (8, "float", "channel", False, 8, "float", "token", True):
-        raise ValueError("Expected channel FP8 weights and dynamic token FP8 inputs")
+    w, a = _expert_quant_args(self, layer, prefix)
     backend = get_current_vllm_config().kernel_config.moe_backend
     provider = V4MegaMoE if backend == "deep_gemm_mega_moe" else V4DeepGemm
     return provider(w, a, layer.moe_config, prefix)

@@ -561,3 +561,45 @@ def test_v4_zeroing_masks_mixed_pages():
         ref = torch.full_like(x, 7)
         ref[[1, 4], :length] = 0
         assert torch.equal(x, ref)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("rule", ["uniform", "partial", "ignored", "override", "custom"])
+def test_expert_checkpoint_schemes(monkeypatch, role, rule):
+    from hcu_vllm_das.models import dsv4_decode, dsv4_prefill
+
+    prefix = "model.layers.5.ffn.experts"
+    target = f"{prefix}.0.down_proj"
+    ignore = []
+    if rule == "partial":
+        ignore = [target]
+    elif rule == "ignored":
+        ignore = [r"re:.*ffn\.experts\..*"]
+    fp8 = dict(num_bits=8, type="float", symmetric=True)
+    group = dict(targets=["Linear"], weights=dict(fp8, strategy="channel", dynamic=False),
+                 input_activations=dict(fp8, strategy="token", dynamic=True))
+    quant = dsv4_prefill.CompressedTensorsConfig.from_config(dict(
+        config_groups={"base": group}, format="float-quantized", ignore=ignore))
+    layer = object.__new__(dsv4_prefill.RoutedExperts)
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.moe_config = object()
+    if rule == "override":
+        quant.target_scheme_map[target] = dict(quant.target_scheme_map["Linear"],
+                                               input_activations=None)
+    elif rule == "custom":
+        layer.ckpt_down_proj_name = "w2"
+        quant.ignore = [f"{prefix}.0.w2"]
+    module = dsv4_prefill if role == "prefill" else dsv4_decode
+    monkeypatch.setattr(module, "get_current_vllm_config", lambda: config("deep_gemm"))
+    factory = "V4DeepGemm" if role == "prefill" else "create_channel_fp8_moe_method"
+    monkeypatch.setattr(module, factory, lambda *args: args)
+    if rule == "uniform":
+        w, a, moe, name = module._method(quant, layer, prefix)
+        assert w.strategy == "channel" and a.strategy == "token"
+        assert moe is layer.moe_config and name == prefix
+    else:
+        with pytest.raises(ValueError, match="Channel-FP8"):
+            module._method(quant, layer, prefix)
+    assert "RoutedExperts" not in quant.target_scheme_map
