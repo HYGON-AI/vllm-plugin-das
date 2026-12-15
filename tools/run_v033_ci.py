@@ -63,6 +63,8 @@ def test_files(tier):
     if tier == 'device-gfx938':
         directory = directory / 'gfx938'
     candidates = sorted(directory.glob('test_*.py'))
+    if tier == 'device':
+        candidates.extend(sorted((directory / 'gfx936').glob('test_*.py')))
     if tier == 'device-gfx938':
         # These installed INT8 and attention contracts admit both HCU
         # targets. Retain gfx938's own DeepGEMM suite as well.

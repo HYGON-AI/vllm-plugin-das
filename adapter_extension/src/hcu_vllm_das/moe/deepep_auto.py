@@ -202,8 +202,11 @@ def build_auto_kernel(method, layer):
         raise RuntimeError("DeepEP auto HT and LL must share one native buffer")
     raw = (layer.w13_weight, layer.w2_weight,
            layer.w13_weight_scale, layer.w2_weight_scale)
+    # Native Marlin packers may reorder input storage in place and return views.
+    # Freeze LL's pristine copy before either packer can mutate the HT inputs.
+    ll_raw = tuple(tensor.clone() for tensor in raw)
     ll_packed = runtime.pack_channel_weights(
-        *raw, layout="masked", max_tokens=capacity,
+        *ll_raw, layout="masked", max_tokens=capacity,
         num_dispatchers=ll_prepare.num_dispatchers(),
     )
     ht_packed = runtime.pack_channel_weights(*raw, layout="contiguous")
