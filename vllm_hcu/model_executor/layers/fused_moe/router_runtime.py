@@ -139,6 +139,23 @@ def make_hcu_grouped_topk_router(base_class):
             )
             from lightop.moe import moe_fused_gate
 
+            # LightOp's fused gate drops the ``routed_scaling_factor``
+            # argument for the degenerate single-group configuration
+            # (``num_expert_group == 1``): rsf=1.0 and rsf=2.446 return
+            # bit-identical weights while ``num_expert_group > 1`` scales
+            # correctly.  Single-group models (e.g. Kimi-Linear with
+            # num_expert_group=1, topk_group=1, rsf=2.446) would otherwise
+            # run with routing weights scaled by 1/rsf, which silently
+            # degrades accuracy without any error.  Ask the kernel for
+            # unscaled weights in that case and apply the scale exactly once
+            # below, matching the official GroupedTopKRouter contract
+            # (renormalize, then multiply by routed_scaling_factor).
+            single_group = self.num_expert_group == 1
+            kernel_scale = 1.0 if single_group else self.routed_scaling_factor
+            apply_scale_on_output = (
+                not single_group and self.routed_scaling_factor != 1.0
+            )
+
             topk_weights, topk_ids = moe_fused_gate(
                 router_logits,
                 self.e_score_correction_bias,
@@ -146,13 +163,16 @@ def make_hcu_grouped_topk_router(base_class):
                 self.topk_group,
                 self.top_k,
                 0,
-                self.routed_scaling_factor,
+                kernel_scale,
                 # FusedMoE passes 1.0 to the router when MoERunner owns
                 # output scaling. Otherwise this is the effective router
                 # scale and LightOp must apply it to the routing weights.
-                self.routed_scaling_factor != 1.0,
+                apply_scale_on_output,
                 **gate_kwargs,
             )
+            if single_group and self.routed_scaling_factor != 1.0:
+                # LightOp did not apply the scale for num_expert_group == 1.
+                topk_weights = topk_weights * self.routed_scaling_factor
             if indices_type is not None and topk_ids.dtype != indices_type:
                 topk_ids = topk_ids.to(indices_type)
             return topk_weights, topk_ids
