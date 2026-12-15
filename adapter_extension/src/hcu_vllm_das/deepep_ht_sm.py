@@ -33,6 +33,14 @@ class DeepEPHTSMCompatibilityError(RuntimeError):
     """Raised when vLLM's DeepEP HT seam changes unexpectedly."""
 
 
+def _uses_rdma(kwargs: dict) -> bool:
+    """Normal MNVL keeps Core's requested RDMA size but skips the RDMA buffer."""
+    return kwargs.get("num_rdma_bytes", 0) > 0 and (
+        kwargs.get("low_latency_mode", False)
+        or not _flag("DEEP_EP_NORMAL_MNVL", default=False)
+    )
+
+
 def apply_to_module(module: ModuleType) -> bool:
     if not isinstance(module, ModuleType) or module.__name__ != TARGET_MODULE:
         raise DeepEPHTSMCompatibilityError(
@@ -59,7 +67,8 @@ def apply_to_module(module: ModuleType) -> bool:
         if sms is not None:
             import deep_ep  # type: ignore[import-not-found]
 
-            if kwargs.get("num_rdma_bytes", 0) > 0:
+            uses_rdma = _uses_rdma(kwargs)
+            if uses_rdma:
                 kwargs["num_qps_per_rank"] = max(1, sms // 2)
             # Bind class-wide SM budget before deep_ep.Buffer(**kwargs) is
             # constructed so plain non-DBO HT kernels launch with grid == sms.
@@ -73,9 +82,9 @@ def apply_to_module(module: ModuleType) -> bool:
             self.num_sms = sms
             logger.info(
                 "HCU DeepEP HT bound Buffer.num_sms=%d "
-                "(internode=%s, qps=%s, nvl_bytes=%s, rdma_bytes=%s)",
+                "(uses_rdma=%s, qps=%s, nvl_bytes=%s, rdma_bytes=%s)",
                 sms,
-                bool(kwargs.get("num_rdma_bytes", 0)),
+                uses_rdma,
                 kwargs.get("num_qps_per_rank"),
                 kwargs.get("num_nvl_bytes"),
                 kwargs.get("num_rdma_bytes"),
@@ -292,13 +301,13 @@ def _ensure_buffer_capacity(
             exc,
         )
         return
-    internode = kwargs.get("num_rdma_bytes", 0) > 0
+    uses_rdma = _uses_rdma(kwargs)
     sizes = {}
-    kinds = ("nvl", "rdma") if internode else ("nvl",)
+    kinds = ("nvl", "rdma") if uses_rdma else ("nvl",)
     for kind in kinds:
         key = f"num_{kind}_bytes"
         current = int(kwargs.get(key, 0))
-        if internode and current >= (1 << 31) - 1:
+        if uses_rdma and current >= (1 << 31) - 1:
             raise ValueError(f"DeepEP HT {key}={current} must be below INT_MAX")
         target = current
         limit = max(current, _MAX_AUTO_BUFFER_BYTES)
@@ -309,7 +318,7 @@ def _ensure_buffer_capacity(
                 target = max(target, hint)
                 continue
             required = None
-            if internode and kind == "nvl":
+            if uses_rdma and kind == "nvl":
                 required = _internode_nvl_bytes(
                     config,
                     hint,
