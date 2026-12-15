@@ -29,6 +29,22 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## DeepSeek-R1-Distill-Qwen-32B
+
+The scoped dense extension retains Core's Qwen2 model, checkpoint/TP loaders
+and compiled SwiGLU/RMSNorm. It ports the legacy NN physical weight layout
+without modifying the serving command, attention backend or KV
+format. Other Qwen2 models keep the official construction path.
+
+For this admitted BF16 checkpoint, `VLLM_USE_NN` defaults on;
+`VLLM_USE_NN=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` disables this provider.
+Change policy in a new process. The original command does not enable the
+legacy HIP SwiGLU override, so no forced vendor activation is carried.
+Quantized weights, LoRA and batch-invariant mode are not admitted by this port.
+See the [migration and validation boundary](../skills/upgrading-vllm-hcu-upstream-first/references/distill-qwen-v033.md).
+Component evidence does not replace complete HumanEval or original-parameter
+model qualification.
+
 ## Qwen4-35B-A3B
 
 The Adapter loads the Qwen4 MoE compatibility extension at startup. The

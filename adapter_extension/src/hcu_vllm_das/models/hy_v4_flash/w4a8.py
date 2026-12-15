@@ -183,6 +183,9 @@ class HYV4FlashW4A8Config(CompressedTensorsConfig):
 class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
     """Actual Core modular apply contract; no internal MK/monolithic claim."""
 
+    def _admit_graph(self, config):
+        return validate_w4a8_execution(config)
+
     @property
     def skip_forward_padding(self):
         return True
@@ -243,7 +246,7 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
             )
         # Core only guarantees the current config during construction, not
         # when this opaque MoE method executes during Graph capture/replay.
-        self._graph_admitted = validate_w4a8_execution(get_current_vllm_config())
+        self._graph_admitted = self._admit_graph(get_current_vllm_config())
         self.hidden, self.intermediate = hidden_size, intermediate_size_per_partition
         attrs = dict(extra_weight_attrs, is_transposed=False, quant_method="channel")
         shapes = {

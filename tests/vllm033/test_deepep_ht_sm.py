@@ -205,7 +205,17 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
     assert quant_calls == [(torch.int8, True, None)]
     assert out_x.dtype == torch.int8
     assert out_scale.dtype == torch.float32
+    assert out_scale.shape == (4, 1)
+    assert torch.equal(out_x, x.to(torch.int8))
     assert meta == "meta" and ids == "ids" and weights == "w"
+
+    empty = x[:0]
+    out_x, out_scale, meta, ids, weights = FakePrepare()._receiver(
+        None, False, empty, "ids", 8, [0], "w", None, qc_per_token, False
+    )
+    assert out_x is empty and out_scale is None
+    assert meta == "meta" and ids == "ids" and weights == "w"
+    assert len(quant_calls) == 1
 
     # Non-per-token quant falls straight through unchanged.
     qc_per_tensor = SimpleNamespace(
@@ -216,7 +226,7 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
         is_scale_swizzled=False,
     )
     FakePrepare()._receiver(None, False, x, "ids", 8, [4], "w", None, qc_per_tensor, False)
-    assert orig_defer_flags == [True, False]
+    assert orig_defer_flags == [True, True, False]
     assert len(quant_calls) == 1
 
 
@@ -336,6 +346,66 @@ def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
         )
     )
     assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
+
+
+@pytest.mark.parametrize("initial_mib", [1024, 2048])
+def test_ep8_sm48_preserves_intranode_nvl_capacity(monkeypatch, initial_mib):
+    from vllm.distributed.device_communicators import all2all
+
+    class Config:
+        def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
+            assert (hidden_bytes, num_ranks, Buffer.num_sms) == (16384, 8, 48)
+            return 768 << 20
+
+    class Buffer:
+        num_sms = 24
+
+        @classmethod
+        def set_num_sms(cls, sms):
+            cls.num_sms = sms
+
+        get_dispatch_config = staticmethod(lambda ranks: Config())
+        get_combine_config = staticmethod(lambda ranks: Config())
+
+    class Manager:
+        world_size = 8
+        hidden_bytes = 8192 * 2
+        top_k = 8
+        num_sms = 20
+        internode = False
+        cpu_group = object()
+        _make_all2all_kwargs = all2all.DeepEPHTAll2AllManager._make_all2all_kwargs
+        set_num_sms = all2all.DeepEPHTAll2AllManager.set_num_sms
+
+    monkeypatch.setattr(all2all.envs, "VLLM_DEEPEP_BUFFER_SIZE_MB", initial_mib)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS", raising=False)
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(Buffer=Buffer))
+    module = ModuleType(deepep_ht_sm.TARGET_MODULE)
+    module.DeepEPHTAll2AllManager = Manager
+    baseline = Manager()._make_all2all_kwargs()
+    assert baseline["num_nvl_bytes"] == initial_mib << 20
+    assert baseline["num_rdma_bytes"] == 0
+    assert deepep_ht_sm.apply_to_module(module)
+    monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", "48")
+    assert Manager()._make_all2all_kwargs() == baseline
+    assert Buffer.num_sms == 48
+
+
+@pytest.mark.parametrize("key", ["num_nvl_bytes", "num_rdma_bytes"])
+def test_internode_rejects_oversized_configured_buffers(key):
+    config = _EP16Config(48, 128)
+    buffer = SimpleNamespace(
+        get_dispatch_config=lambda ranks: config,
+        get_combine_config=lambda ranks: config,
+    )
+    manager = SimpleNamespace(world_size=16, hidden_bytes=16384, top_k=8)
+    kwargs = {"num_nvl_bytes": 1024 << 20, "num_rdma_bytes": 256 << 20}
+    kwargs[key] = 2048 << 20
+    with pytest.raises(ValueError, match=rf"{key}=.*below INT_MAX"):
+        deepep_ht_sm._ensure_buffer_capacity(
+            manager, SimpleNamespace(Buffer=buffer), kwargs, 48
+        )
 
 
 class _EP16Config:

@@ -12,6 +12,7 @@ from dataclasses import replace
 
 INDEXER_REUSE_ENV = "VLLM_HCU_PREFILL_INDEXER_METADATA_REUSE"
 UVA_WRITE_ENV = "VLLM_HCU_PREFILL_UVA_TOKEN_IDS"
+COMPRESSOR_GEMM_ENV = "VLLM_HCU_PREFILL_COMPRESSOR_GEMM"
 
 
 def _rewrite_method(method, *edits):
@@ -194,6 +195,31 @@ _TYPED_UVA_WRITE_CONTENTS = """\
         del contents
 """
 
+_COMPRESSOR_KV_SCORE_OLD = """\
+        def compressor_kv_score() -> torch.Tensor:
+            return torch.mm(
+                hidden_states,
+                compressor.fused_wkv_wgate.weight.T,
+                out_dtype=torch.float32,
+            )
+"""
+_COMPRESSOR_KV_SCORE_NEW = """\
+        def compressor_kv_score() -> torch.Tensor:
+            from hcu_vllm_das.dsv41.compressor_gemm import compressor_kv_score_mm
+
+            return compressor_kv_score_mm(
+                hidden_states,
+                compressor.fused_wkv_wgate.weight,
+            )
+"""
+
+
+def _use_fast_compressor_gemm(run_parallel_input_projections):
+    return _rewrite_method(
+        run_parallel_input_projections,
+        (_COMPRESSOR_KV_SCORE_OLD, _COMPRESSOR_KV_SCORE_NEW),
+    )
+
 
 _UVA_STAGE_EDITS = {
     "stage_write": (
@@ -256,6 +282,21 @@ def install():
                 patches.append((StagedWriteTensor, name, method))
             patches.append((NewRequestData, "from_request", from_request))
             patches.append((GPUModelRunner, "add_requests", add_requests))
+    if os.getenv(COMPRESSOR_GEMM_ENV, "1") == "1":
+        from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+        # The ROCm override delegates to the base method. The audited GEMM
+        # closure belongs to this descriptor on the deployed vLLM wheel.
+        name = "_run_parallel_input_projections"
+        if _needs_install(((DeepseekV4Attention, name),)):
+            base_projection = vars(DeepseekV4Attention)[name]
+            patches.append((
+                DeepseekV4Attention, name, _use_fast_compressor_gemm(base_projection)
+            ))
     for owner, name, method in patches:
         setattr(owner, name, method)
         _installed_methods[owner, name] = method
+
+    from .prefill_sample_rpc import install as install_sample_rpc
+
+    install_sample_rpc()
