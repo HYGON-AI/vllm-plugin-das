@@ -242,7 +242,11 @@ class QsaHostCache:
         self.dirty.index_fill_(0, indices, False)
 
     def decode(self, query, logical, ids, table, out, k_scale, v_scale):
-        n = query.shape[0]
+        physical = self.resolve(query.shape[0], logical, ids, table)
+        self.reader.read(query, physical, out, k_scale, v_scale)
+
+    def resolve(self, n, logical, ids, table):
+        """Resolve only addresses so the caller can preserve its FP8 reader policy."""
         if (not 0 < n <= self.max_rows or logical.shape != (n, _TOPK)
                 or ids.shape != (n,) or self.valid.numel() < n):
             raise ValueError("Invalid Qwen4 HiSparse decode mapping or selection")
@@ -262,4 +266,4 @@ class QsaHostCache:
         ops.hisparse_gather_compact(self.host, self.hot, src, dst, copies)
         self.stats[0].add_(copies.sum())
         self.stats[1].add_(counts.sum())
-        self.reader.read(query, physical, out, k_scale, v_scale)
+        return physical

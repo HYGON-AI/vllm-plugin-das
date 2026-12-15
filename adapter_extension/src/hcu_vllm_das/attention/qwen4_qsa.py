@@ -242,15 +242,22 @@ def install():
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             logical_indices = layer.topk_indices_buffer[:n]
             host = getattr(self, "_hcu_hisparse", None)
+            read_table = attn_metadata.block_table
             if (host is not None and n <= host.max_rows
                     and 0 < attn_metadata.max_query_len <= host.rows_per_request):
-                host.decode(
-                    query[:n], logical_indices, token_to_req[:n], attn_metadata.block_table,
-                    output[:n], layer._k_scale, layer._v_scale,
-                )
-                return output
-            read_table = attn_metadata.block_table
-            if host is not None:
+                if not host.resident_size:
+                    host.decode(
+                        query[:n], logical_indices, token_to_req[:n], read_table,
+                        output[:n], layer._k_scale, layer._v_scale,
+                    )
+                    return output
+                # Preserve target G12 dispatch, group padding and clipping.
+                # Only the source addresses differ from device-only QSA.
+                logical_indices = host.resolve(n, logical_indices, token_to_req[:n], read_table)
+                key_cache, value_cache = host.reader.k, host.reader.v
+                read_table = host.reader.table
+                token_to_req = host.reader.requests[:n]
+            elif host is not None:
                 host.report_once()
                 if host.resident_size:
                     key_cache, value_cache, read_table = host.prefill(attn_metadata)

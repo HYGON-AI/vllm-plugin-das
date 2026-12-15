@@ -71,7 +71,11 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
    only the selected layer names for this receipt. For the original
    mirror mode, check both target and MTP paths. Compare a cold lookup,
    resident hit, overwrite, request reorder and a prefill past the window.
-3. Remove only the extra option for the reference. Warm up each service.
+3. Under target FULL capture, preserve device-only G12 head padding and
+   cropping for resident mode. Check a selected layer in the G12 warmup
+   log as well as host gather receipts. Compare both 64-row and 256-row
+   shapes. G8 and G12 can agree at one shape and differ at another.
+4. Remove only the extra option for the reference. Warm up each service.
    Replay the same 64 distinct 16384-token inputs per round, force 1024
    output tokens with EOS ignored, and compare three rounds. Report
    completed outputs per wall second, TTFT, TPOT, prefix hits, MTP
