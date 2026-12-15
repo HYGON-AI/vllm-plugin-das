@@ -21,6 +21,7 @@ Core MooncakeConnector without mutating Core files:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Coroutine
 from concurrent.futures import Future as CFuture
 from concurrent.futures import TimeoutError as CFutureTimeoutError
@@ -42,7 +43,7 @@ _WRAPPER = "_hcu_mooncake_pd_wrapper"
 
 _POLL_TIMEOUT_S = 0.05
 _POLL_STALL_LOG_INTERVAL_S = 10.0
-_ABANDONED_PRUNE_AT = 1024
+_ABANDONED_PRUNE_BATCH = 64
 _ABANDONED_MAX = 65536
 
 
@@ -98,7 +99,7 @@ def _ensure_worker_state(worker: Any) -> None:
     if not hasattr(worker, "_hcu_poll_stall_logged_at"):
         worker._hcu_poll_stall_logged_at = {}
     if not hasattr(worker, "_hcu_abandoned_pull_reqs"):
-        worker._hcu_abandoned_pull_reqs = {}
+        worker._hcu_abandoned_pull_reqs = OrderedDict()
     if not hasattr(worker, "_hcu_abandoned_retention_s"):
         worker._hcu_abandoned_retention_s = _abandoned_retention_seconds()
 
@@ -158,31 +159,25 @@ def _collect_poll(
 
 
 def note_finished_requests(worker: Any, finished_req_ids: Collection[str]) -> None:
-    """Record finished/aborted decode requests in a bounded retention map."""
+    """Keep completion times ordered so each poll only examines the oldest entries."""
     if getattr(worker, "is_kv_producer", False):
         return
     _ensure_worker_state(worker)
-    abandoned: dict[str, float] = worker._hcu_abandoned_pull_reqs
-    if finished_req_ids:
-        now = time.monotonic()
-        for req_id in finished_req_ids:
-            abandoned[req_id] = now
-    prune_at = getattr(worker, "_ABANDONED_PRUNE_AT", _ABANDONED_PRUNE_AT)
-    if len(abandoned) <= prune_at:
+    abandoned: OrderedDict[str, float] = worker._hcu_abandoned_pull_reqs
+    if not abandoned and not finished_req_ids:
         return
-    retention = getattr(
-        worker, "_hcu_abandoned_retention_s", _abandoned_retention_seconds()
-    )
-    cutoff = time.monotonic() - retention
-    for req_id, noted_at in list(abandoned.items()):
-        if noted_at < cutoff:
-            del abandoned[req_id]
+    now = time.monotonic()
+    cutoff = now - worker._hcu_abandoned_retention_s
+    for _ in range(_ABANDONED_PRUNE_BATCH):
+        if not abandoned or next(iter(abandoned.values())) >= cutoff:
+            break
+        abandoned.popitem(last=False)
     max_entries = getattr(worker, "_ABANDONED_MAX", _ABANDONED_MAX)
-    overflow = len(abandoned) - max_entries
-    if overflow > 0:
-        oldest = sorted(abandoned.items(), key=lambda kv: kv[1])
-        for req_id, _ in oldest[:overflow]:
-            del abandoned[req_id]
+    for req_id in finished_req_ids:
+        abandoned[req_id] = now
+        abandoned.move_to_end(req_id)
+        if len(abandoned) > max_entries:
+            abandoned.popitem(last=False)
 
 
 def apply_to_module(module: ModuleType) -> bool:
@@ -355,13 +350,17 @@ def apply_to_module(module: ModuleType) -> bool:
             return orig_worker_handle_failed(self, pull_metas, req_ids, reason)
         _ensure_worker_state(self)
         abandoned = self._hcu_abandoned_pull_reqs
+        cutoff = time.monotonic() - self._hcu_abandoned_retention_s
         live_err_reqs = []
         stale_err_reqs = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
             if pull_meta is None:
                 continue
-            if not any(pull_meta.local_block_ids) or pull_meta.d_req_id in abandoned:
+            noted_at = abandoned.get(pull_meta.d_req_id)
+            if not any(pull_meta.local_block_ids) or (
+                noted_at is not None and noted_at >= cutoff
+            ):
                 stale_err_reqs.append(req_id)
             else:
                 live_err_reqs.append(req_id)
