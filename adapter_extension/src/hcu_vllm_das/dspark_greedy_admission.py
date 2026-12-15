@@ -8,6 +8,8 @@ from types import MethodType, SimpleNamespace
 import torch
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
+from vllm.models.deepseek_v41.amd import dspark as native_model
+from vllm.v1.worker.gpu.spec_decode.dspark import speculator as native_spec
 
 from hcu_adapter.operator_contracts import supports_operator_contract
 
@@ -25,15 +27,34 @@ _GET_LOGITS = LogitsProcessor._get_logits
 _APPLY_HEAD = LogitsProcessor._apply_head
 
 
+# Snapshot what the native sampling loop calls. Looking the functions up again
+# on the class during admission would accept class-wide replacements.
+_MODEL = getattr(native_model, 'DSparkDeepseekV4ForCausalLM', None)
+_SPEC = getattr(native_spec, 'DSparkSpeculator', None)
+_MODEL_METHODS = tuple(
+    (name, getattr(_MODEL, name, None))
+    for name in ('markov_embed', 'markov_bias', 'map_draft_to_target')
+)
+_SAMPLE_SEQUENTIAL = getattr(_SPEC, '_sample_sequential', None)
+_SAMPLER_METHODS = (
+    ('_sample_sequential', _SAMPLE_SEQUENTIAL),
+    ('_sample_logits', getattr(_SPEC, '_sample_logits', None)),
+    ('_maybe_predict_acceptance', getattr(_SPEC, '_maybe_predict_acceptance', None)),
+)
+
+
 @lru_cache(maxsize=1)
 def _native_contract():
-    from vllm.models.deepseek_v41.amd import dspark as native_model
-    from vllm.v1.worker.gpu.spec_decode.dspark import speculator as native_spec
+    return (supports_operator_contract(native_model, 'dsv41_greedy_markov')
+            and supports_operator_contract(native_spec, 'dsv41_greedy_markov'))
 
-    valid = (supports_operator_contract(native_model, 'dsv41_greedy_markov')
-             and supports_operator_contract(native_spec, 'dsv41_greedy_markov'))
-    return (valid, getattr(native_model, "DSparkDeepseekV4ForCausalLM", None),
-            getattr(native_spec, "DSparkSpeculator", None))
+
+def _native_sampling_methods(model, spec):
+    # The preflight probe explicitly binds the saved methods to itself.
+    return (
+        all(original_method(model, name, fn) for name, fn in _MODEL_METHODS)
+        and all(bound_method_matches(spec, name, fn) for name, fn in _SAMPLER_METHODS)
+    )
 
 
 def _int8_markov_kernel():
@@ -127,6 +148,7 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     if (not original_method(embedding, 'forward', _EMBEDDING_FORWARD)
             or torch.nn.modules.module._global_forward_hooks
             or torch.nn.modules.module._global_forward_pre_hooks
+            or getattr(embedding, '_compiled_call_impl', None) is not None
             or embedding.max_norm is not None or embedding._forward_hooks
             or embedding._forward_pre_hooks
             or w1.shape != (129280, 256)
@@ -159,18 +181,11 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             or tokens.device != w1.device or tokens.is_neg()
             or (num_reqs > 1 and tokens.stride(0) < steps)):
         return False
-    valid, native_model, native_spec = _native_contract()
-    if native_model is None or native_spec is None:
+    if not _native_sampling_methods(model, spec):
         return False
-    if (require_qualification and not valid
+    if (require_qualification and not _native_contract()
             and getattr(model, '_hcu_markov_preflight', None)
-            != (os.getpid(), native_spec._sample_sequential, steps)):
-        return False
-    for name in ('markov_embed', 'markov_bias', 'map_draft_to_target'):
-        if not original_method(model, name, getattr(native_model, name)):
-            return False
-    # The preflight probe explicitly binds the native sampler to itself.
-    if not bound_method_matches(spec, '_sample_logits', native_spec._sample_logits):
+            != (os.getpid(), _SAMPLE_SEQUENTIAL, steps)):
         return False
     props = torch.cuda.get_device_properties(w1.device)
     return props.gcnArchName.split(':')[0] == 'gfx938' and props.multi_processor_count == 64
@@ -185,14 +200,15 @@ def _log_admission():
 @torch.inference_mode()
 def qualify_markov(model, spec):
     """Compare against the native sampling loop with the loaded draft weights."""
-    declared, _, native_spec = _native_contract()
+    if getattr(spec, 'model', None) is not model or not _native_sampling_methods(model, spec):
+        return False
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
     # A native model contract cannot vouch for a replaced INT8 consumer.
     if getattr(model, '_hcu_markov_int8_fused', False) and not _native_int8_markov(model, head):
         return False
-    if declared:
+    if _native_contract():
         return True
-    if native_spec is None or type(spec) is not native_spec:
+    if type(spec) is not _SPEC:
         return False
     if head is None or not (getattr(model, '_hcu_markov_pointwise', False)
                             or getattr(model, '_hcu_markov_int8_fused', False)):
@@ -228,8 +244,8 @@ def qualify_markov(model, spec):
                         129280, (requests,), device=device, dtype=dtype, generator=generator)),
                     _anchor_idx=torch.arange(requests, device=device),
                     draft_tokens=torch.full((requests + 1, steps), -1, device=device, dtype=torch.int64))
-                probe._sample_logits = MethodType(native_spec._sample_logits, probe)
-                probe._maybe_predict_acceptance = MethodType(native_spec._maybe_predict_acceptance, probe)
+                for name, fn in _SAMPLER_METHODS:
+                    setattr(probe, name, MethodType(fn, probe))
                 if not supported(model, probe, requests, hidden, require_qualification=False):
                     return False
                 base = torch.randn((n, 129280), device=device, dtype=torch.bfloat16,
@@ -239,7 +255,7 @@ def qualify_markov(model, spec):
                 probe.model = SimpleNamespace(
                     compute_draft_logits=lambda _: base, markov_embed=model.markov_embed,
                     markov_bias=model.markov_bias, map_draft_to_target=model.map_draft_to_target)
-                native_spec._sample_sequential(probe, requests, hidden)
+                probe._sample_sequential(requests, hidden)
                 expected = probe.draft_tokens.clone()
                 probe.draft_tokens.fill_(-1)
                 _write_draft_tokens(model, probe, requests, base)
@@ -249,7 +265,7 @@ def qualify_markov(model, spec):
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError, TritonError) as error:
             _LOG.warning('HCU greedy Markov preflight unavailable: %s', error)
             return False
-    model._hcu_markov_preflight = (os.getpid(), native_spec._sample_sequential, steps)
+    model._hcu_markov_preflight = (os.getpid(), _SAMPLE_SEQUENTIAL, steps)
     _LOG.info('HCU greedy Markov admitted after native sampling preflight')
     return True
 

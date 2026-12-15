@@ -155,24 +155,10 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
     from hcu_vllm_das import dspark_greedy_admission as admission
 
-    class NativeModel:
-        def markov_embed(self, x):
-            return x
+    from vllm.models.deepseek_v41.amd.dspark import DSparkDeepseekV4ForCausalLM as NativeModel
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator as NativeSpec
 
-        def markov_bias(self, x):
-            return x
-
-        def map_draft_to_target(self, x):
-            return x
-
-    class NativeSpec:
-        def _sample_logits(self, *args):
-            return None
-
-        def _sample_sequential(self, *args):
-            return None
-
-    monkeypatch.setattr(admission, '_native_contract', lambda: (True, NativeModel, NativeSpec))
+    monkeypatch.setattr(admission, '_native_contract', lambda: True)
     monkeypatch.setattr(
         admission, '_int8_markov_kernel',
         lambda: NS(fused_int8_markov_greedy=lambda *a, **kw: None),
@@ -219,7 +205,8 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         scheme=scheme, quant_method=method,
     )
 
-    model = NativeModel()
+    model = NativeModel.__new__(NativeModel)
+    torch.nn.Module.__init__(model)
     model._hcu_markov_pointwise = False
     model._hcu_markov_int8_fused = True
     model.model = NS(markov_head=head)
@@ -231,7 +218,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     processor.logits_as_input = False
     processor.org_vocab_size = 129280
     model.logits_processor = processor
-    spec = NativeSpec()
+    spec = NativeSpec.__new__(NativeSpec)
     spec.model = model
     spec.num_speculative_steps = 3
     spec.draft_tokens = make_cuda(torch.empty((4, 3), dtype=torch.int64))
@@ -346,18 +333,30 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     for target, name in (
         (model, 'markov_embed'), (model, 'markov_bias'),
         (model, 'map_draft_to_target'), (spec, '_sample_logits'),
+        (spec, '_maybe_predict_acceptance'), (spec, '_sample_sequential'),
     ):
+        # Even a previously qualified model can inherit a replacement from
+        # the native class. Neither qualification nor sampling may bypass it.
+        cls = type(target)
         with monkeypatch.context() as mp:
-            mp.setitem(target.__dict__, name, getattr(type(target)(), name))
+            mp.setattr(cls, name, lambda *args: None)
             assert not admission.supported(model, spec, 2, hidden)
-            assert not admission.sample_sequential(model, spec, 2, hidden)
+            assert_fallback()
+        with monkeypatch.context() as mp:
+            other = cls.__new__(cls)
+            mp.setitem(target.__dict__, name, getattr(other, name))
+            assert_fallback()
+        assert spec.draft_tokens.eq(-1).all()
+        assert admission.qualify_markov(model, spec)
+        assert admission.supported(model, spec, 2, hidden)
 
     with monkeypatch.context() as mp:
         mp.setitem(emb.__dict__, 'forward', torch.nn.Embedding(4, 4).forward)
         assert not admission.supported(model, spec, 2, hidden)
     from types import MethodType
     probe = NS(**vars(spec))
-    probe._sample_logits = MethodType(NativeSpec._sample_logits, probe)
+    for name in ('_sample_logits', '_maybe_predict_acceptance', '_sample_sequential'):
+        setattr(probe, name, MethodType(getattr(NativeSpec, name), probe))
     assert admission.supported(model, probe, 2, hidden, require_qualification=False)
     probe._sample_logits = spec._sample_logits
     assert not admission.supported(model, probe, 2, hidden, require_qualification=False)
