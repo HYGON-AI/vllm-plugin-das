@@ -18,7 +18,8 @@ from vllm.model_executor.model_loader.weight_cache.utils import export_model_att
 from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
 from .protocol import (
-    GET_SOURCE, GET_STATE, RELEASE, TensorEntry, WeightCacheKey, hash_checkpoint, multimodal_layout,
+    GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
+    hash_checkpoint, model_identity, multimodal_layout,
     secondary_identity, secondary_sources,
 )
 
@@ -110,9 +111,15 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         self._checkpoint_model = self.model_config.model
         self.cache_key = WeightCacheKey.extend(
             self.cache_key, self.model_config, vllm_config.engram_config,
-            load_format=vllm_config.load_config.load_format,
+            load_format=vllm_config.load_config.load_format, primary=None,
             use_v2_model_runner=vllm_config.use_v2_model_runner,
         )
+
+    def _checkpoint(self, primary):
+        return hash_checkpoint(
+            self._checkpoint_model, self.cache_key.load_format, self.cache_key.revision,
+            source=primary,
+        ) or self._checkpoint_model
 
     def _secondary_identity(self, model):
         return secondary_identity(
@@ -122,7 +129,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
 
     def _load_model(self):
         # Follow Core 0.33 get_model ordering. Only the constructed model
-        # declares its secondary sources, and we must snapshot before I/O.
+        # declares its file selection rules, and we must snapshot before I/O.
         config = self.vllm_config
         loader = native.get_model_loader(config.load_config)
         load_device = config.load_config.device
@@ -132,7 +139,11 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             with device:
                 model = loader.create_model(config, self.model_config)
             check_ipc_quant_support(model)
-            self.cache_key = replace(self.cache_key, secondary_weights=self._secondary_identity(model))
+            primary = PrimarySource.from_model(model)
+            self.cache_key = replace(
+                self.cache_key, primary=primary, checkpoint=self._checkpoint(primary),
+                secondary_weights=self._secondary_identity(model),
+            )
             loader.load_weights(model, self.model_config)
             native.process_weights_after_loading(model, self.model_config, device)
         return model.eval()
@@ -144,15 +155,14 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         # Core checks before loading. A post-load backend choice such as
         # gfx936 EP8 legacy MOE_C can revoke IPC support before publication.
         check_ipc_quant_support(model)
+        if model_identity(self.model_config, self.cache_key.is_draft) != self.cache_key.model_id:
+            raise RuntimeError("Model or revision changed during preload")
         if self._secondary_identity(model) != self.cache_key.secondary_weights:
             raise RuntimeError("Secondary weights changed during preload")
         if multimodal_layout(self.model_config) != self.cache_key.multimodal_layout:
             raise RuntimeError("Multimodal layout changed during preload")
-        checkpoint = (
-            hash_checkpoint(self._checkpoint_model, self.cache_key.load_format, self.cache_key.revision)
-            or self._checkpoint_model
-        )
-        if checkpoint != self.cache_key.checkpoint:
+        primary = PrimarySource.from_model(model)
+        if primary != self.cache_key.primary or self._checkpoint(primary) != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
         return model
 
@@ -168,6 +178,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             # supply a trusted fingerprint or a producer-local file path.
             send_msg(conn, {
                 "status": "ok", "format": self.cache_key.load_format,
+                "model_id": self.cache_key.model_id, "primary": self.cache_key.primary,
                 "sources": tuple(spec for spec, _ in self.cache_key.secondary_weights),
             })
             return

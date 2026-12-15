@@ -3,6 +3,7 @@
 """Keep the native role, fallback, metadata and loading rules for ipc_cache."""
 import socket
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
@@ -21,11 +22,28 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 from .model import prepare_ple, restore_private_state
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
-    secondary_identity, secondary_sources,
+    PrimarySource, model_identity, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout,
 )
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _model_registration(config):
+    """Undo only this construction attempt before Core retries from disk."""
+    compilation = getattr(config, "compilation_config", None)
+    layers = getattr(compilation, "static_forward_context", {})
+    moe = getattr(compilation, "static_all_moe_layers", [])
+    previous_layers, previous_moe = layers.copy(), moe.copy()
+    try:
+        yield
+    except BaseException:
+        # Preserve references held by the runner and previously loaded models.
+        layers.clear()
+        layers.update(previous_layers)
+        moe[:] = previous_moe
+        raise
 
 
 class IpcModelLoader(native.IpcModelLoader):
@@ -54,6 +72,9 @@ class IpcModelLoader(native.IpcModelLoader):
         self._generation = None
         try:
             return super().load_model(vllm_config, model_config, prefix)
+        except BaseException:
+            self._cache_key = None
+            raise
         finally:
             self._config = None
             self._disk_format = "auto"
@@ -64,11 +85,12 @@ class IpcModelLoader(native.IpcModelLoader):
         self._generation = state.daemon_generation
         self._watch_socket = state.watch_socket
         try:
-            prepare_ple(vllm_config, model_config)
-            model = super()._build_model(vllm_config, model_config, prefix, state)
-            if self.mode == "zero_copy":
-                model._hcu_ipc_generation = self._generation
-            return model
+            with _model_registration(vllm_config):
+                prepare_ple(vllm_config, model_config)
+                model = super()._build_model(vllm_config, model_config, prefix, state)
+                if self.mode == "zero_copy":
+                    model._hcu_ipc_generation = self._generation
+                return model
         except CacheConfigMismatchError:
             # Core releases a fetched copy for generic failures only.
             if self.fallback and self.mode == "copy":
@@ -91,13 +113,7 @@ class IpcModelLoader(native.IpcModelLoader):
         if self._cache_key is not None:
             # Core caches the pre-construction config, but the backing files
             # can be replaced between load_model and an in-place reload.
-            current = (
-                hash_checkpoint(model_config.model, self._cache_key.load_format, self._cache_key.revision)
-                or model_config.model
-            )
-            if current != self._cache_key.checkpoint:
-                raise CacheConfigMismatchError("Checkpoint changed before IPC reload")
-            self._check_secondary(model, model_config)
+            self._check_sources(model, model_config)
             if multimodal_layout(model_config) != self._cache_key.multimodal_layout:
                 raise CacheConfigMismatchError("Multimodal layout changed before IPC reload")
             if self._cache_key.multimodal_layout and self._cache_key.pp_rank > 0:
@@ -106,7 +122,9 @@ class IpcModelLoader(native.IpcModelLoader):
                     raise CacheConfigMismatchError("PP tower layout changed before IPC reload")
         else:
             # Core's fresh reload copies directly, bypassing _apply_entries.
-            self._reload_sources = secondary_sources(model, model_config.model)
+            self._reload_sources = (
+                PrimarySource.from_model(model), secondary_sources(model, model_config.model)
+            )
         self._generation = getattr(model, "_hcu_ipc_generation", None)
         try:
             return super().load_weights(model, model_config)
@@ -119,10 +137,20 @@ class IpcModelLoader(native.IpcModelLoader):
                         entry.host_weight.close()
                 self._reload_entries = None
 
-    def _check_secondary(self, model, model_config):
+    def _check_sources(self, model, model_config):
         key = self._cache_key
         if key is None:
             return
+        if model_identity(model_config, self.is_draft) != key.model_id:
+            raise CacheConfigMismatchError("Model or revision changed before IPC mapping or reload")
+        primary = PrimarySource.from_model(model)
+        if primary != key.primary:
+            raise CacheConfigMismatchError("Primary weight selection changed before IPC mapping")
+        current = hash_checkpoint(
+            model_config.model, key.load_format, key.revision, source=primary
+        ) or model_config.model
+        if current != key.checkpoint:
+            raise CacheConfigMismatchError("Checkpoint changed before IPC mapping or reload")
         actual = secondary_identity(
             model_config.model, key.load_format, secondary_sources(model, model_config.model)
         )
@@ -131,13 +159,13 @@ class IpcModelLoader(native.IpcModelLoader):
 
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None:
-            self._check_secondary(model, self._mapping_config)
+            self._check_sources(model, self._mapping_config)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
             restore_private_state(model, torch.device(torch.device(device).type, device_index))
 
-    def _source_selection(self):
+    def _source_selection(self, expected_model):
         """Discover the producer's disk selection before hashing local files."""
         with self._connect(self.state_timeout_s) as conn:
             send_msg(conn, {"cmd": GET_SOURCE})
@@ -146,7 +174,12 @@ class IpcModelLoader(native.IpcModelLoader):
         if (response.get("status") != "ok" or not isinstance(disk_format, str)
                 or disk_format not in DISK_FORMATS or not isinstance(response.get("sources"), tuple)):
             raise CacheConfigMismatchError("Daemon does not support strict IPC disk selection")
-        return disk_format, response["sources"]
+        if response.get("model_id") != expected_model:
+            raise CacheConfigMismatchError("IPC daemon belongs to a different model or revision")
+        primary = response.get("primary")
+        if not isinstance(primary, PrimarySource):
+            raise CacheConfigMismatchError("Missing primary weight selection")
+        return disk_format, primary, response["sources"]
 
     def _fetch_entries(
         self,
@@ -160,15 +193,21 @@ class IpcModelLoader(native.IpcModelLoader):
         dp_group = get_dp_group()
         pp_group = get_pp_group()
         runtime = self._config or get_current_vllm_config()
-        disk_format, sources = (
-            self._source_selection() if self.fallback
-            else self._with_startup_wait(self._source_selection)
-        )
+        expected_model = model_identity(model_config, self.is_draft)
+
+        def select():
+            return self._source_selection(expected_model)
+
+        disk_format, primary, sources = select() if self.fallback else self._with_startup_wait(select)
         # Keep the negotiated format even if fingerprinting or mapping fails.
         if not is_reload:
             self._disk_format = disk_format
-        elif self._reload_sources is not None and sources != self._reload_sources:
-            raise CacheConfigMismatchError("Secondary sources differ before IPC reload")
+        elif self._reload_sources is not None:
+            declared_primary, declared_secondary = self._reload_sources
+            if primary != declared_primary:
+                raise CacheConfigMismatchError("Primary source differs before IPC reload")
+            if sources != declared_secondary:
+                raise CacheConfigMismatchError("Secondary sources differ before IPC reload")
         cache_key = WeightCacheKey.from_model_config(
             model_config,
             cache_config=cache_config,
@@ -184,6 +223,7 @@ class IpcModelLoader(native.IpcModelLoader):
             kernel_config=kernel_config,
             load_format=disk_format,
             sources=sources,
+            primary=primary,
             engram_config=runtime.engram_config,
             use_v2_model_runner=runtime.use_v2_model_runner,
         )

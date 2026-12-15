@@ -36,12 +36,19 @@ and device image normalization, including processor-derived constants.
 On non-first pipeline stages the key also tracks whether Runner V2 omits
 the vision tower. The loader rejects missing normalization buffers.
 
-The strict pair uses `hcu_get_source_v2`, `hcu_get_state_v5` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v6` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
-The consumer fingerprints local files using the producer's disk format.
-A reload or disk fallback after negotiation preserves that format. With
-fallback enabled, an unreachable producer before negotiation leaves Core's
-default auto selection in effect.
+Before accepting the disk format, the consumer checks the checkpoint
+directory identity (or remote model ID), architecture, model type, revision
+and target/draft role. With fallback enabled, an unavailable or unrelated
+producer leaves Core's auto selection in effect. A matching producer's
+format survives a stale cache or failed mapping. Failed construction
+restores the previous Attention and MoE registrations before any disk retry.
+
+Primary files follow the model's own patterns and PT fallback policy.
+For Cosmos3 and Cosmos3 Edge this includes transformer/ and vision_encoder/
+shards. The fingerprint uses relative paths to distinguish same-named files
+in different directories.
 
 The key includes the ordered secondary sources declared by the model,
 including D3 readout weights and the Kimi-Audio Whisper subfolder. Each side

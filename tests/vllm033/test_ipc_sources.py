@@ -37,13 +37,13 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 1)
     threads = []
 
-    def start(fmt="auto", fallback=False):
+    def start(fmt="auto", fallback=False, mode="copy"):
         producer = NS(**vars(runtime))
         producer.load_config = LoadConfig(load_format=fmt)
         owner = daemon.WeightCacheDaemon(producer, 0, 0, "unused")
         owner.model = owner.get_model()
         client = ipc_loader.IpcModelLoader(LoadConfig(
-            load_format="ipc_cache", model_loader_extra_config={"mode": "copy", "fallback": fallback}
+            load_format="ipc_cache", model_loader_extra_config={"mode": mode, "fallback": fallback}
         ))
 
         runtime.load_config = client.load_config
@@ -190,4 +190,172 @@ def test_unsupported_source_fails_before_loading(pair, tmp_path, invalid):
         source.allow_patterns_overrides = ["subdir/*.safetensors"]
     pair.loader.load_weights = lambda *a: pytest.fail("unexpected disk load")
     with pytest.raises(CacheConfigMismatchError, match="[Ss]econdary"):
+        pair.start()
+
+
+@pytest.mark.parametrize("different", ["root", "architecture", "revision"])
+def test_foreign_daemon_cannot_choose_fallback(pair, tmp_path, monkeypatch, different):
+    pair.config.hf_config.architectures = ["LlamaForCausalLM"]
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.pt")
+    _, client = pair.start("pt", fallback=True)
+    if different == "root":
+        root = tmp_path / "other"
+        root.mkdir()
+        pair.config.model = str(root)
+    elif different == "revision":
+        pair.config.revision = "new"
+    else:
+        pair.config.hf_config = NS(architectures=["Qwen3ForCausalLM"])
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+
+    def disk_load(loader, model_config, **kw):
+        _, files, _, _ = loader._prepare_weights(model_config.model, None, None, True, None)
+        return files
+
+    if different == "root":
+        torch.save({"w": torch.ones(1)}, root / "model.bin")
+    monkeypatch.setattr(DefaultModelLoader, "load_model", disk_load)
+    assert client.load_model(pair.runtime, pair.config) == [pair.config.model + "/model.bin"]
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [True, False])
+def test_failed_mapping_rolls_back_registrations(pair, tmp_path, monkeypatch, mode, fallback):
+    publish = secondary(pair, tmp_path, "d3")
+    prior = object()
+    layers = {"existing": prior}
+    moe = ["existing"]
+    pair.runtime.compilation_config = NS(static_forward_context=layers, static_all_moe_layers=moe)
+    owner, client = pair.start(fallback=fallback, mode=mode)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    releases = []
+    monkeypatch.setattr(client, "_send_release", lambda: releases.append(client._generation))
+
+    from vllm.model_executor.layers.attention import attention
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        register_layer_for_moe_forward_op,
+    )
+
+    pair.config.is_mm_prefix_lm = False
+    monkeypatch.setattr(attention, "get_current_vllm_config", lambda: pair.runtime)
+    backend = NS(get_name=lambda: "TRITON_ATTN", supports_alibi_sqrt=lambda: False,
+                 get_impl_cls=lambda: lambda *a, **kw: NS(supports_quant_query_input=False))
+
+    def register(layer):
+        # Use Core's real Attention and MoE registration, without running kernels.
+        layer.attn = attention.Attention(1, 64, 0.125, prefix="attn", attn_backend=backend)
+        layer.layer_name = "experts"
+        register_layer_for_moe_forward_op(pair.runtime, layer)
+        return layer
+
+    def initialize(**kw):
+        with torch.device("cpu"):
+            publish()
+        return register(pair.layer)
+
+    disk = torch.nn.Module()
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", initialize)
+    monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: register(disk))
+    if fallback:
+        assert client.load_model(pair.runtime, pair.config) is disk
+        assert layers == {"existing": prior, "attn": disk.attn, "experts": disk}
+        assert moe == ["existing", "experts"]
+    else:
+        with pytest.raises(CacheConfigMismatchError, match="Secondary"):
+            client.load_model(pair.runtime, pair.config)
+        assert layers == {"existing": prior}
+        assert moe == ["existing"]
+    assert releases == ([owner.generation] if fallback and mode == "copy" else [])
+    assert client._cache_key is None
+    assert client._watch_socket is None
+
+
+@pytest.mark.parametrize("folder", ["transformer", "vision_encoder"])
+@pytest.mark.parametrize("decoy", [False, True])
+def test_primary_patterns_select_nested_weights(pair, tmp_path, folder, decoy):
+    pair.layer.allow_patterns_overrides = ["[tv]*er/*.safetensors"]
+    for sub in ("transformer", "vision_encoder"):
+        (tmp_path / sub).mkdir()
+        save_file({"w": torch.ones(1)}, tmp_path / sub / "model.safetensors")
+    if decoy:
+        save_file({"w": torch.ones(1)}, tmp_path / "model.safetensors")
+    owner, client = pair.start()
+    cfg = client._config = pair.runtime
+    args = (pair.config, cfg.cache_config, cfg.parallel_config, cfg.kernel_config)
+    if decoy:
+        save_file({"w": torch.zeros(1)}, tmp_path / "model.safetensors")
+    assert client._fetch_entries(*args).daemon_generation == owner.generation
+    save_file({"w": torch.zeros(1)}, tmp_path / "new")
+    (tmp_path / "new").replace(tmp_path / folder / "model.safetensors")
+    with pytest.raises(CacheConfigMismatchError, match="Checkpoint changed"):
+        client.load_weights(pair.layer, pair.config)
+    with pytest.raises(CacheConfigMismatchError, match="checkpoint"):
+        client._fetch_entries(*args)
+    fresh, _ = pair.start()
+    assert owner.cache_key.mismatched_fields(fresh.cache_key) == ["checkpoint"]
+
+
+def test_primary_selection_rechecked_before_publication(pair, tmp_path):
+    folder = tmp_path / "transformer"
+    folder.mkdir()
+    path = folder / "model.safetensors"
+    save_file({"w": torch.ones(1)}, path)
+    pair.layer.allow_patterns_overrides = ["[tv]*er/*.safetensors"]
+
+    def replace(*args):
+        save_file({"w": torch.zeros(1)}, tmp_path / "new")
+        (tmp_path / "new").replace(path)
+
+    pair.loader.load_weights = replace
+    with pytest.raises(RuntimeError, match="Checkpoint changed"):
+        pair.start()
+
+
+def test_primary_disables_implicit_pt(pair, tmp_path):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.pt")
+    pair.layer.fall_back_to_pt_during_load = False
+    with pytest.raises(CacheConfigMismatchError, match="No auto checkpoint"):
+        pair.start()
+    owner, _ = pair.start("pt")
+    assert not owner.cache_key.primary.fall_back_to_pt
+
+
+def test_primary_declaration_on_fresh_and_cached_reload(pair, tmp_path, monkeypatch):
+    save_file({"w": torch.ones(1)}, tmp_path / "model.safetensors")
+    _, client = pair.start()
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    for cached in (False, True):
+        pair.layer.allow_patterns_overrides = ["model.safetensors"]
+        with pytest.raises(CacheConfigMismatchError, match="Primary"):
+            client.load_weights(pair.layer, pair.config)
+        assert (client._cache_key is not None) == cached
+        pair.layer.allow_patterns_overrides = None
+        client.load_weights(pair.layer, pair.config)
+
+
+def test_revision_checked_even_with_cached_key(pair, tmp_path):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.pt")
+    _, client = pair.start("pt")
+    cfg = client._config = pair.runtime
+    client._fetch_entries(pair.config, cfg.cache_config, cfg.parallel_config, cfg.kernel_config)
+    pair.config.revision = "new"
+    with pytest.raises(CacheConfigMismatchError, match="revision"):
+        client.load_weights(pair.layer, pair.config)
+
+
+@pytest.mark.parametrize("rule", ["../*.pt", "/tmp/*.pt", "symlink", "iterator"])
+def test_primary_rejects_unsupported_patterns(pair, tmp_path, rule):
+    if rule == "symlink":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        torch.save({"w": torch.ones(1)}, outside / "model.pt")
+        root = tmp_path / "checkpoint"
+        root.mkdir()
+        (root / "transformer").symlink_to(outside, target_is_directory=True)
+        pair.config.model = str(root)
+        rule = "transformer/*.pt"
+    pair.layer.allow_patterns_overrides = iter(["*.pt"]) if rule == "iterator" else [rule]
+    with pytest.raises(CacheConfigMismatchError, match="primary|outside"):
         pair.start()
