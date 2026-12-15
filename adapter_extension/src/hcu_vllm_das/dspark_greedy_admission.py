@@ -14,17 +14,19 @@ from vllm.v1.worker.gpu.spec_decode.dspark import speculator as native_spec
 from hcu_adapter.operator_contracts import supports_operator_contract
 
 from .quantization.v41_int8_consumer import (
-    bound_method_matches, native_channel_int8_consumer, native_module_call, original_method,
+    bound_method_matches, native_channel_int8_consumer, native_module_call,
+    native_scaled_mm, original_method,
 )
+from .quantization.v41_int8_quant import declared_method
 
 
 _LOG = logging.getLogger('vllm.' + __name__)
-_EMBEDDING_FORWARD = torch.nn.Embedding.forward
-_HEAD_EMBED = DSparkMarkovHead.embed
-_HEAD_BIAS = DSparkMarkovHead.bias
-_PROCESSOR_FORWARD = LogitsProcessor.forward
-_GET_LOGITS = LogitsProcessor._get_logits
-_APPLY_HEAD = LogitsProcessor._apply_head
+_EMBEDDING_FORWARD = declared_method(torch.nn.Embedding, 'forward')
+_HEAD_EMBED = declared_method(DSparkMarkovHead, 'embed')
+_HEAD_BIAS = declared_method(DSparkMarkovHead, 'bias')
+_PROCESSOR_FORWARD = declared_method(LogitsProcessor, 'forward')
+_GET_LOGITS = declared_method(LogitsProcessor, '_get_logits')
+_APPLY_HEAD = declared_method(LogitsProcessor, '_apply_head')
 
 
 # Snapshot what the native sampling loop calls. Looking the functions up again
@@ -32,14 +34,14 @@ _APPLY_HEAD = LogitsProcessor._apply_head
 _MODEL = getattr(native_model, 'DSparkDeepseekV4ForCausalLM', None)
 _SPEC = getattr(native_spec, 'DSparkSpeculator', None)
 _MODEL_METHODS = tuple(
-    (name, getattr(_MODEL, name, None))
+    (name, declared_method(_MODEL, name))
     for name in ('markov_embed', 'markov_bias', 'map_draft_to_target')
 )
-_SAMPLE_SEQUENTIAL = getattr(_SPEC, '_sample_sequential', None)
+_SAMPLE_SEQUENTIAL = declared_method(_SPEC, '_sample_sequential')
 _SAMPLER_METHODS = (
     ('_sample_sequential', _SAMPLE_SEQUENTIAL),
-    ('_sample_logits', getattr(_SPEC, '_sample_logits', None)),
-    ('_maybe_predict_acceptance', getattr(_SPEC, '_maybe_predict_acceptance', None)),
+    ('_sample_logits', declared_method(_SPEC, '_sample_logits')),
+    ('_maybe_predict_acceptance', declared_method(_SPEC, '_maybe_predict_acceptance')),
 )
 
 
@@ -108,7 +110,7 @@ def _native_int8_markov(model, head):
 def _is_int8_markov_w2(head):
     w2_mod = getattr(head, 'markov_w2', None)
     if (w2_mod is None or _has_sglang_vocab_head_provider(w2_mod)
-            or not native_channel_int8_consumer(w2_mod)):
+            or not native_channel_int8_consumer(w2_mod) or native_scaled_mm() is None):
         return False
     w2 = getattr(w2_mod, 'weight', None)
     w2_scale = getattr(w2_mod, 'weight_scale', None)
@@ -125,6 +127,11 @@ def _is_int8_markov_w2(head):
         and getattr(w2_mod, 'bias', None) is None
         and getattr(w2_mod, 'tp_size', 0) == 1
     )
+
+
+def _preflight_key(model, steps):
+    provider = native_scaled_mm() if getattr(model, '_hcu_markov_int8_fused', False) else None
+    return os.getpid(), _SAMPLE_SEQUENTIAL, steps, provider
 
 
 def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
@@ -186,16 +193,18 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
         return False
     if (require_qualification and not _native_contract()
             and getattr(model, '_hcu_markov_preflight', None)
-            != (os.getpid(), _SAMPLE_SEQUENTIAL, steps)):
+            != _preflight_key(model, steps)):
         return False
     props = torch.cuda.get_device_properties(w1.device)
     return props.gcnArchName.split(':')[0] == 'gfx938' and props.multi_processor_count == 64
 
 
-@lru_cache(maxsize=1)
-def _log_admission():
-    logging.getLogger('vllm.' + __name__).info(
-        'HCU W4A8 exact greedy Markov pointwise admitted: V129280 R256; native bias projection retained')
+@lru_cache(maxsize=2)
+def _log_admission(int8_enabled):
+    if int8_enabled:
+        _LOG.info('HCU W4A8 INT8 greedy Markov admitted with fused bias projection (V129280 R256)')
+    else:
+        _LOG.info('HCU W4A8 BF16 greedy Markov admitted with native bias projection (V129280 R256)')
 
 
 @torch.inference_mode()
@@ -228,6 +237,7 @@ def qualify_markov(model, spec):
             steps = spec.num_speculative_steps
             if type(steps) is not int or not 1 <= steps <= 7:
                 return False
+            key = _preflight_key(model, steps)
             generator = torch.Generator(device=device).manual_seed(7851)
             for requests, dtype, magnitude in (
                     (1, torch.int32, 0.), (8, torch.int64, 1.),
@@ -268,7 +278,9 @@ def qualify_markov(model, spec):
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError, TritonError) as error:
             _LOG.warning('HCU greedy Markov preflight unavailable: %s', error)
             return False
-    model._hcu_markov_preflight = (os.getpid(), _SAMPLE_SEQUENTIAL, steps)
+    if key != _preflight_key(model, steps):
+        return False
+    model._hcu_markov_preflight = key
     _LOG.info('HCU greedy Markov admitted after native sampling preflight')
     return True
 
@@ -299,6 +311,8 @@ def _write_draft_tokens(model, spec, num_reqs, base):
 def sample_sequential(model, spec, num_reqs, head_hidden):
     if not supported(model, spec, num_reqs, head_hidden):
         return False
+    int8_enabled = bool(getattr(model, '_hcu_markov_int8_fused', False))
+    provider = native_scaled_mm() if int8_enabled else None
     n = num_reqs * spec.num_speculative_steps
     sample_hidden = head_hidden[spec.sample_indices[:n]]
     base = model.compute_draft_logits(sample_hidden)
@@ -306,6 +320,9 @@ def sample_sequential(model, spec, num_reqs, head_hidden):
     if (base.dtype != torch.bfloat16 or base.shape != (n, 129280)
             or not base.is_contiguous() or base.is_neg()):
         return False
+    # A model callback can rebind the provider while computing base logits.
+    if int8_enabled and (provider is None or native_scaled_mm() is not provider):
+        return False
     _write_draft_tokens(model, spec, num_reqs, base)
-    _log_admission()
+    _log_admission(int8_enabled)
     return True

@@ -14,9 +14,16 @@ from ..dsa_prefill_pages import active_prefill_pages
 from .v41_int8_consumer import (
     native_channel_int8_consumer, native_module_call, original_method,
 )
+from .v41_int8_quant import reviewed_function
 
-_WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
-_WO_B_FORWARD = RowParallelLinear.forward
+
+_WO_B_CONSUMER = reviewed_function(
+    rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a,
+    'adbefe2f49bd0900d4c87bc015f605399260bd769bcd76a5bd592d1a19ae5f61',
+)
+_WO_B_FORWARD = reviewed_function(
+    RowParallelLinear.forward, 'd90bdc0c707aa085d650177c867bcd21363d932c737bd89164a59301f35c24e0',
+)
 
 
 def _can_bypass_wo_b(self, wo_b, x) -> bool:

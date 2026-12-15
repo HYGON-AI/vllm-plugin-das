@@ -9,7 +9,8 @@ from importlib.metadata import PackageNotFoundError, version
 
 import torch
 from .adapter_api import adapter_module
-from .quantization.v41_int8_quant import QUANT_SOURCE, native_quant, source_matches
+from .quantization import v41_int8_quant as sources
+from .quantization.v41_int8_quant import native_quant, source_matches
 
 HcuDSV41Int8LinearMethod = adapter_module('dsv41_int8_linear').HcuDSV41Int8LinearMethod
 from vllm import _custom_ops as ops
@@ -55,12 +56,12 @@ def _reviewed_source():
         (indexer.forward, '9a7000f080675c697ee3ebd18e437122b7bdb8f4e5c3f87ae8576c147bd17a88'),
         (ColumnParallelLinear.forward, '308fabe081224a58eafc09a982aac11fb31ddc1d73ea5f5ef33085fca446a56c'),
         (ReplicatedLinear.forward, 'ca4826436841648b26a8b83c4026abadab32a29b86359261900dd936b13939d2'),
-        (CompressedTensorsLinearMethod.apply, 'f2267a9c76789466651134de4df7a8ec75fb0928c0b8780c82443c07f62abe73'),
-        (CompressedTensorsW8A8Int8.apply_weights, '7560e8139c47af3606304a13dd4aee4aaa5ec8f9a7a7f050d73e8001c575ec5f'),
-        (kernel.apply_weights, 'c825e9cc457413d572e4bcffafd50d3256026d36e3ab83208947e7337371b0eb'),
-        (kernel._get_layer_params, '748b270e83d959bdd74167e048c8df573806f6928930061aa08c06d1ab5489e1'),
-        (triton._int8_scaled_mm_func, '90fac41461e287ff9da855adc7408073d459bc729ac5f0a8dd3e99413592b940'),
-        (native_quant(ops), QUANT_SOURCE),
+        (CompressedTensorsLinearMethod.apply, sources.LINEAR_APPLY_SOURCE),
+        (CompressedTensorsW8A8Int8.apply_weights, sources.SCHEME_APPLY_SOURCE),
+        (kernel.apply_weights, sources.KERNEL_APPLY_SOURCE),
+        (kernel._get_layer_params, sources.KERNEL_PARAMS_SOURCE),
+        (triton._int8_scaled_mm_func, sources.INT8_IMPL_SOURCE),
+        (native_quant(ops), sources.QUANT_SOURCE),
     )
     for fn, digest in reviewed:
         if not source_matches(fn, digest):

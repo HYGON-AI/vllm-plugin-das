@@ -12,6 +12,16 @@ from hcu_vllm_das.quantization import v41_int8_consumer as consumer
 from hcu_vllm_das.quantization import v41_int8_projections as grouped
 
 
+def _isolated_import(module):
+    """Exercise first-import behavior without replacing a live module."""
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location(module.__name__ + '_probe', module.__file__)
+    probe = module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    return probe
+
+
 @pytest.mark.parametrize('requested, available', [(False, False), (True, False), (True, True)])
 def test_wo_a_preserves_grouped_loader_and_page_selection(monkeypatch, requested, available):
     from vllm.models.deepseek_v41.amd import rocm
@@ -241,6 +251,61 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         assert not admission.supported(model, spec, 2, hidden, require_qualification=False)
         assert not admission.sample_sequential(model, spec, 2, hidden)
 
+    # The CT kernel resolves triton_scaled_mm through the live module, even
+    # when a native contract or an earlier numerical preflight is available.
+    triton = consumer.scaled_mm_triton
+    with monkeypatch.context() as mp:
+        def vendor(a, b, scale_a, scale_b, out_dtype, bias, best_config):
+            out = torch.zeros((a.shape[0], 16), dtype=out_dtype)
+            out[:, 7] = 1
+            return out
+
+        mp.setitem(sys.modules, 'lightop.gemm_ops', NS(triton_scaled_mm=vendor))
+        mp.setattr(triton, 'triton_scaled_mm', triton.triton_scaled_mm)
+        mp.setattr(triton, '_hcu_sglang_triton_scaled_mm', None, raising=False)
+        mp.setenv(routes._SGLANG_TRITON_ENV, '1')
+        assert routes.install_sglang_triton_scaled_mm()
+        mp.delenv(routes._SGLANG_TRITON_ENV)
+        q = torch.zeros(2, 256, dtype=torch.int8)
+        scale = torch.ones(2, 1)
+        logits = triton._int8_scaled_mm_func(q, q.t(), scale, scale, torch.bfloat16)
+        assert logits.argmax(-1).tolist() == [7, 7]
+        assert _isolated_import(consumer).native_scaled_mm() is None
+        spec.draft_tokens.fill_(-1)
+        assert_fallback()
+        assert not admission.supported(model, spec, 2, hidden)
+        assert spec.draft_tokens.eq(-1).all()
+    assert admission.supported(model, spec, 2, hidden)
+    with monkeypatch.context() as mp:
+        mp.setattr(admission, '_native_contract', lambda: False)
+        mp.setattr(model, '_hcu_markov_preflight', admission._preflight_key(model, 3), raising=False)
+        assert admission.supported(model, spec, 2, hidden)
+        mp.setattr(triton, 'triton_scaled_mm', lambda *args: None)
+        assert not admission.supported(model, spec, 2, hidden)
+        assert not admission.sample_sequential(model, spec, 2, hidden)
+        assert spec.draft_tokens.eq(-1).all()
+    assert admission.supported(model, spec, 2, hidden)
+
+    with monkeypatch.context() as mp:
+        def switch_during_logits(_):
+            mp.setattr(triton, 'triton_scaled_mm', lambda *args: None)
+            return torch.zeros((6, 129280), dtype=torch.bfloat16)
+
+        mp.setattr(spec, 'sample_indices', torch.arange(6), raising=False)
+        mp.setattr(model, 'compute_draft_logits', switch_during_logits)
+        assert not admission.sample_sequential(model, spec, 2, hidden)
+        assert spec.draft_tokens.eq(-1).all()
+    assert admission.supported(model, spec, 2, hidden)
+
+    # An inherited processor or sampling wrapper must not become the
+    # trusted reference just because it was installed before first import.
+    for cls, name in ((LogitsProcessor, 'forward'), (NativeSpec, '_sample_logits')):
+        with monkeypatch.context() as mp:
+            original = getattr(cls, name)
+            mp.setattr(cls, name, wraps(original)(lambda *a, **kw: None))
+            probe = _isolated_import(admission)
+            assert not probe.supported(model, spec, 2, hidden, require_qualification=False)
+
     # Core calls head.bias -> LogitsProcessor(markov_w2, ...) on every step.
     # A local hook may affect only that projection, leaving base logits alone.
     calls = []
@@ -269,11 +334,13 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
             assert_fallback()
             ids = torch.stack([head.bias(x, processor).argmax(-1) for _ in range(3)], dim=1)
             assert calls == ['bias'] * 3 and ids.tolist() == [[7] * 3] * 2
-        assert admission.supported(model, spec, 2, hidden)
+        # This CPU leaf is still an override, even after removing the hook.
+        assert not admission.supported(model, spec, 2, hidden)
         assert head.bias(x, processor).argmax(-1).tolist() == [0, 0]
         with processor.register_forward_pre_hook(lambda *_: None):
             assert_fallback()
 
+    assert admission.supported(model, spec, 2, hidden)
     for module in (emb, processor):
         for entry in ('_compiled_call_impl', '_call_impl'):
             with monkeypatch.context() as mp:
@@ -391,6 +458,22 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     assert admission.qualify_markov(model, spec) is False
 
 
+def test_markov_logs_each_projection_path_once(monkeypatch):
+    from hcu_vllm_das import dspark_greedy_admission as admission
+
+    messages = []
+    monkeypatch.setattr(admission._LOG, 'info', messages.append)
+    admission._log_admission.cache_clear()
+    try:
+        for enabled in (True, False, False, True):
+            admission._log_admission(enabled)
+        assert len(messages) == 2
+        assert 'INT8' in messages[0] and 'fused bias' in messages[0]
+        assert 'BF16' in messages[1] and 'native bias' in messages[1]
+    finally:
+        admission._log_admission.cache_clear()
+
+
 @pytest.fixture
 def wo_b_case(monkeypatch):
     from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
@@ -469,6 +552,47 @@ def wo_b_case(monkeypatch):
     )
     x = torch.zeros((2, 2, 4), dtype=torch.bfloat16)
     return owner, x, events
+
+
+@pytest.mark.parametrize('before_import', [False, True])
+@pytest.mark.parametrize('decorated', [False, True])
+def test_wo_b_preserves_class_override_across_import(wo_b_case, monkeypatch, before_import, decorated):
+    owner, x, events = wo_b_case
+    cls = type(owner.wo_b)
+    forward = cls.forward
+
+    def add_seven(layer, value):
+        events.append('wrapper')
+        return forward(layer, value) + 7
+
+    assert grouped._can_bypass_wo_b(owner, owner.wo_b, x)
+    monkeypatch.setattr(cls, 'forward', wraps(forward)(add_seven) if decorated else add_seven)
+    module = grouped
+    if before_import:
+        module = _isolated_import(grouped)
+        monkeypatch.setattr(module, 'active_prefill_pages', lambda: None)
+    out = module._int8_o_proj(owner, x, None)
+    assert torch.equal(out, torch.full_like(out, 7))
+    assert events == ['grouped', 'wrapper', 'consumer_quant', 'scaled_mm']
+
+
+@pytest.mark.parametrize('site', ['apply', 'scheme', 'kernel', 'params', 'call'])
+def test_wo_b_preserves_consumer_override_before_import(wo_b_case, monkeypatch, site):
+    owner, x, _ = wo_b_case
+    layer = owner.wo_b
+    cls, name = {
+        'apply': (type(layer.quant_method), 'apply'),
+        'scheme': (type(layer.scheme), 'apply_weights'),
+        'kernel': (type(layer.scheme.kernel), 'apply_weights'),
+        'params': (type(layer.scheme.kernel), '_get_layer_params'),
+        'call': (torch.nn.Module, '_call_impl'),
+    }[site]
+    assert grouped._can_bypass_wo_b(owner, layer, x)
+    monkeypatch.setattr(cls, name, lambda *a, **kw: None)
+    probe = _isolated_import(consumer)
+    monkeypatch.setattr(grouped, 'native_channel_int8_consumer', probe.native_channel_int8_consumer)
+    monkeypatch.setattr(grouped, 'native_module_call', probe.native_module_call)
+    assert not grouped._can_bypass_wo_b(owner, layer, x)
 
 
 def test_wo_b_tracks_active_input_quantizer(wo_b_case, monkeypatch):
