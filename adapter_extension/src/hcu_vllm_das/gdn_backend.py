@@ -302,7 +302,7 @@ def make_aiter_gdn_resolver(
         try:
             module = importer(_AITER_MODULE)
         except ModuleNotFoundError as exc:
-            if exc.name is None or not _AITER_MODULE.startswith(exc.name):
+            if exc.name not in {"aiter", "aiter.ops", _AITER_MODULE}:
                 raise
             resolved = True
             return None
@@ -381,18 +381,38 @@ def make_boltops_gdn_resolver(
     return resolve
 
 
+def make_stage_resolvers(
+    op_names: Iterable[str],
+    *,
+    aiter_importer: Callable[[str], object] = importlib.import_module,
+    boltops_importer: Callable[[str], object] = importlib.import_module,
+) -> dict[str, dict[str, Resolver]]:
+    """Share each resolved export between dispatch, fallback and cache identity."""
+    resolvers = {}
+    for name in op_names:
+        providers = {}
+        if name in _AITER_CONTRACTS:
+            providers[AITER] = make_aiter_gdn_resolver(name, importer=aiter_importer)
+        if name in _BOLTOPS_CONTRACTS:
+            providers[BOLTOPS] = make_boltops_gdn_resolver(name, importer=boltops_importer)
+        resolvers[name] = providers
+    return resolvers
+
+
 def preflight_vendor_abis(
     op_names: Iterable[str],
     *,
     aiter_importer: Callable[[str], object] = importlib.import_module,
     boltops_importer: Callable[[str], object] = importlib.import_module,
-) -> None:
-    """Preflight all installed optional vendor GDN ABIs before publication."""
-    for name in op_names:
-        if name in _AITER_CONTRACTS:
-            make_aiter_gdn_resolver(name, importer=aiter_importer)()
-        if name in _BOLTOPS_CONTRACTS:
-            make_boltops_gdn_resolver(name, importer=boltops_importer)()
+) -> dict[str, dict[str, Resolver]]:
+    """Validate and freeze all installed vendor exports before publication."""
+    resolvers = make_stage_resolvers(
+        op_names, aiter_importer=aiter_importer, boltops_importer=boltops_importer
+    )
+    for providers in resolvers.values():
+        for resolve in providers.values():
+            resolve()
+    return resolvers
 
 
 _scoped_triton_prefill: ContextVar[bool | None] = ContextVar(
@@ -694,6 +714,7 @@ __all__ = [
     "make_aiter_gdn_resolver",
     "make_boltops_gdn_resolver",
     "make_provider_selector",
+    "make_stage_resolvers",
     "prefill_triton_override",
     "preflight_vendor_abis",
     "provider_source_fingerprint",

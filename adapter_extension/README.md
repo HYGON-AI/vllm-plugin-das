@@ -954,6 +954,13 @@ Explicit HCU Triton selection or master OFF retains Core's original fused-MTP
 eligibility. `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile
 factor that invalidates graphs using the previous model routes or fake layout.
 
+GDN prefill and decode use the same preflighted kernel exports for dispatch,
+input-specific fallback and compile-cache fingerprints. Missing optional
+providers allow fallback; import failures inside an installed provider propagate.
+Packed vendor decode accepts padding between state slots but requires dense
+`[HV, V, K]` dimensions within each slot and a contiguous output buffer.
+Unsupported layouts raise before either vendor can write to the state or output.
+
 The causal conv1d wrapper validates the Core ABI before publication, without
 importing the optional vendor. The first eligible GDN call resolves and validates
 the vendor once. A missing or incompatible vendor fails that call and remains

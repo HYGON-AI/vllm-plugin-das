@@ -132,6 +132,7 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
             ),
         ),
         gdn_prefill._CUSTOM_OP_MODULE: SimpleNamespace(
+            op_registry={"chunk_gated_delta_rule": FakeChunkGatedDeltaRule},
             op_registry_oot=op_registry_oot,
         ),
     }
@@ -439,6 +440,54 @@ def test_foreign_owner_refused_and_health_detects_drift() -> None:
     with pytest.raises(RuntimeError, match="no longer owned"):
         gdn_prefill.check_health()
     assert chunk2.chunk_fwd_o is replacement
+
+
+@pytest.mark.parametrize("owner", ["core_registry", "foreign_oot", "invalid_oot"])
+def test_prefill_owner_drift_rejected_before_publication(owner):
+    chunk, modules = _make_fake_core([])
+    custom_op = modules[gdn_prefill._CUSTOM_OP_MODULE]
+    qwen = modules[gdn_prefill._CHUNK_OP_MODULE]
+    if owner == "core_registry":
+        custom_op.op_registry.clear()
+    elif owner == "foreign_oot":
+        custom_op.op_registry_oot["ChunkGatedDeltaRule"] = type(
+            "Foreign", (), {"_hcu_gdn_prefill_owner": True}
+        )
+    else:
+        custom_op.op_registry_oot["ChunkGatedDeltaRule"] = SimpleNamespace(
+            _hcu_gdn_prefill_owner=True
+        )
+    registry = dict(custom_op.op_registry_oot)
+    resolver = qwen._resolve_gdn_prefill_backend
+    originals = vars(chunk).copy()
+    with pytest.raises(gdn_backend.GdnAbiError, match="foreign"):
+        gdn_prefill.install(
+            importer=modules.__getitem__, aiter_importer=lambda _: _make_fake_aiter([]),
+            boltops_importer=lambda _: _make_fake_boltops([]),
+        )
+    assert vars(chunk) == originals
+    assert custom_op.op_registry_oot == registry
+    assert qwen._resolve_gdn_prefill_backend is resolver
+
+
+@pytest.mark.parametrize("owner", ["core_registry", "core_alias", "oot_registry"])
+def test_prefill_health_detects_replaced_owner(owner):
+    _, modules = _make_fake_core([])
+    assert gdn_prefill.install(
+        importer=modules.__getitem__, aiter_importer=lambda _: _make_fake_aiter([]),
+        boltops_importer=lambda _: _make_fake_boltops([]),
+    )
+    custom_op = modules[gdn_prefill._CUSTOM_OP_MODULE]
+    if owner == "core_registry":
+        custom_op.op_registry.clear()
+    elif owner == "core_alias":
+        modules[gdn_prefill._CHUNK_OP_MODULE].ChunkGatedDeltaRule = object()
+    else:
+        custom_op.op_registry_oot.clear()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_prefill.check_health()
+    with pytest.raises(RuntimeError, match="no longer owned"):
+        gdn_prefill.install()
 
 
 def test_compile_factor_tracks_gdn_prefill_backend(

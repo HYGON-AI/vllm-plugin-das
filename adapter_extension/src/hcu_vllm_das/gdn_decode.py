@@ -32,9 +32,8 @@ from .gdn_backend import (
     GdnAbiError,
     TRITON,
     aiter_input_fallback,
-    make_aiter_gdn_resolver,
-    make_boltops_gdn_resolver,
     make_provider_selector,
+    make_stage_resolvers,
     preflight_vendor_abis,
     requested_backend,
     require_exact_signature,
@@ -150,10 +149,8 @@ def _aiter_recurrent_unsupported(arguments: dict[str, object]) -> str | None:
         or indices.dtype not in (torch.int32, torch.int64)
     ):
         return "non-1D or non-integer state indices"
-    if state.stride(-1) != 1 or state.stride(-2) != state.shape[-1]:
-        return "a non-contiguous recurrent state"
-    if not getattr(out, "is_cuda", False) or not out.is_contiguous():
-        return "a non-contiguous output buffer"
+    if not getattr(out, "is_cuda", False):
+        return "a non-CUDA output buffer"
     return None
 
 
@@ -212,10 +209,8 @@ def _validate_core_targets(
 
 def _build_wrappers(
     originals: dict[str, Callable],
-    *,
-    aiter_importer: Callable[[str], object],
-    boltops_importer: Callable[[str], object],
-) -> dict[str, Callable]:
+    resolvers_by_op: dict[str, dict[str, Callable]],
+) -> tuple[dict[str, Callable], tuple[Callable, ...]]:
     sigmoid_op = "fused_sigmoid_gating_delta_rule_update"
     recurrent_op = "fused_recurrent_gated_delta_rule_packed_decode"
     official_sigmoid = originals[sigmoid_op]
@@ -223,27 +218,13 @@ def _build_wrappers(
     sigmoid_sig = inspect.signature(official_sigmoid)
     recurrent_sig = inspect.signature(official_recurrent)
 
-    resolve_boltops_sigmoid = make_boltops_gdn_resolver(
-        sigmoid_op, importer=boltops_importer
-    )
-    resolve_boltops_recurrent = make_boltops_gdn_resolver(
-        recurrent_op, importer=boltops_importer
-    )
+    resolve_boltops_sigmoid = resolvers_by_op[sigmoid_op][BOLTOPS]
+    resolve_boltops_recurrent = resolvers_by_op[recurrent_op][BOLTOPS]
     select_sigmoid = make_provider_selector(
-        "decode",
-        sigmoid_op,
-        {
-            BOLTOPS: resolve_boltops_sigmoid,
-            AITER: make_aiter_gdn_resolver(sigmoid_op, importer=aiter_importer),
-        },
+        "decode", sigmoid_op, resolvers_by_op[sigmoid_op]
     )
     select_recurrent = make_provider_selector(
-        "decode",
-        recurrent_op,
-        {
-            BOLTOPS: resolve_boltops_recurrent,
-            AITER: make_aiter_gdn_resolver(recurrent_op, importer=aiter_importer),
-        },
+        "decode", recurrent_op, resolvers_by_op[recurrent_op]
     )
 
     @functools.wraps(official_sigmoid)
@@ -272,13 +253,23 @@ def _build_wrappers(
         bound = recurrent_sig.bind(*args, **kwargs)
         bound.apply_defaults()
         provider, kernel = select_recurrent()
+        mixed_qkv = bound.arguments["mixed_qkv"]
+        if provider != TRITON and getattr(mixed_qkv, "is_cuda", False):
+            state = bound.arguments["initial_state"]
+            if state.ndim != 4 or state.stride()[1:] != (
+                state.shape[2] * state.shape[3], state.shape[3], 1
+            ):
+                raise ValueError(
+                    "packed decode requires dense initial_state [HV, V, K] dimensions"
+                )
+            if not bound.arguments["out"].is_contiguous():
+                raise ValueError("packed decode requires a contiguous output buffer")
         if provider == AITER:
             reason = _aiter_recurrent_unsupported(bound.arguments)
             if reason is not None:
                 provider, kernel = aiter_input_fallback(
                     "decode", recurrent_op, reason, resolve_boltops_recurrent
                 )
-        mixed_qkv = bound.arguments["mixed_qkv"]
         if provider == BOLTOPS and getattr(mixed_qkv, "is_cuda", False):
             return kernel(*bound.args, **bound.kwargs, null_state_index=0)
         if provider == AITER:
@@ -288,45 +279,14 @@ def _build_wrappers(
             return kernel(*bound.args, **bound.kwargs)
         return official_recurrent(*bound.args, **bound.kwargs)
 
-    resolvers_by_op = _default_resolvers_by_op(
-        aiter_importer=aiter_importer, boltops_importer=boltops_importer
-    )
     selectors = (select_sigmoid, select_recurrent)
     return (
         {
             sigmoid_op: hcu_sigmoid_update,
             recurrent_op: hcu_recurrent_update,
         },
-        resolvers_by_op,
         selectors,
     )
-
-
-def _default_resolvers_by_op(
-    *,
-    aiter_importer: Callable[[str], object] = importlib.import_module,
-    boltops_importer: Callable[[str], object] = importlib.import_module,
-) -> dict[str, dict[str, Callable]]:
-    return {
-        "fused_sigmoid_gating_delta_rule_update": {
-            AITER: make_aiter_gdn_resolver(
-                "fused_sigmoid_gating_delta_rule_update", importer=aiter_importer
-            ),
-            BOLTOPS: make_boltops_gdn_resolver(
-                "fused_sigmoid_gating_delta_rule_update", importer=boltops_importer
-            ),
-        },
-        "fused_recurrent_gated_delta_rule_packed_decode": {
-            AITER: make_aiter_gdn_resolver(
-                "fused_recurrent_gated_delta_rule_packed_decode",
-                importer=aiter_importer,
-            ),
-            BOLTOPS: make_boltops_gdn_resolver(
-                "fused_recurrent_gated_delta_rule_packed_decode",
-                importer=boltops_importer,
-            ),
-        },
-    }
 
 
 def _prepare_decode_attention_oot(qwen, importer):
@@ -391,7 +351,7 @@ def compile_identity() -> str:
         frozen[requested] = identity
         return identity
     return resolve_stage_compile_identity(
-        "decode", _DECODE_OPS, _default_resolvers_by_op()
+        "decode", _DECODE_OPS, make_stage_resolvers(_DECODE_OPS)
     )
 
 
@@ -436,17 +396,13 @@ def install(
             vendor_aiter = importer if aiter_importer is None else aiter_importer
             vendor_boltops = importer if boltops_importer is None else boltops_importer
             originals = _validate_core_targets(qwen, importer)
-            preflight_vendor_abis(
+            resolvers_by_op = preflight_vendor_abis(
                 _DECODE_OPS,
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
             )
             custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
-            wrappers, resolvers_by_op, selectors = _build_wrappers(
-                originals,
-                aiter_importer=vendor_aiter,
-                boltops_importer=vendor_boltops,
-            )
+            wrappers, selectors = _build_wrappers(originals, resolvers_by_op)
             for selector in selectors:
                 selector()
             frozen_identities: dict[str, str] = {}

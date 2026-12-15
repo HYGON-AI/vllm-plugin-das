@@ -244,6 +244,32 @@ def test_aiter_input_mismatch_falls_back_to_boltops() -> None:
     assert calls[-1] == ("boltops_sigmoid", {"null_state_index": 0})
 
 
+@pytest.mark.parametrize("backend", ["hcu-aiter", "hcu-boltops"])
+def test_packed_decode_requires_dense_heads_but_allows_padded_slots(monkeypatch, backend):
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", backend)
+    calls = []
+    qwen, modules = _make_fake_core(calls)
+    assert gdn_decode.install(
+        importer=modules.__getitem__, aiter_importer=lambda _: _make_fake_aiter(calls),
+        boltops_importer=lambda _: _make_fake_boltops(calls),
+    )
+    packed = qwen.fused_recurrent_gated_delta_rule_packed_decode
+    inputs = _recurrent_tensors()
+    storage = torch.empty((4, 32, 128, 128), dtype=torch.float32)
+    inputs["initial_state"] = _FakeTensor(storage[:, ::2])
+    with pytest.raises(ValueError, match="dense initial_state"):
+        packed(**inputs)
+    inputs["initial_state"] = _FakeTensor(storage[:, :16])
+    output = inputs["out"]
+    inputs["out"] = _FakeTensor(torch.empty((2, 1, 16, 256))[:, :, :, ::2])
+    with pytest.raises(ValueError, match="contiguous output"):
+        packed(**inputs)
+    assert not calls
+    inputs["out"] = output
+    packed(**inputs)
+    assert calls[-1][0] == backend.removeprefix("hcu-") + "_recurrent"
+
+
 def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert environment.gdn_decode_backend() == "triton"

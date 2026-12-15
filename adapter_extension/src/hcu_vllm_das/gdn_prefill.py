@@ -32,9 +32,8 @@ from .gdn_backend import (
     GdnAbiError,
     TRITON,
     aiter_input_fallback,
-    make_aiter_gdn_resolver,
-    make_boltops_gdn_resolver,
     make_provider_selector,
+    make_stage_resolvers,
     prefill_triton_override,
     preflight_vendor_abis,
     record_prefill_config,
@@ -69,8 +68,8 @@ _installed: tuple[
     ModuleType | None,
     dict[str, Callable],
     dict[str, Callable],
-    tuple[ModuleType, type] | None,
-    tuple[ModuleType, Callable] | None,
+    tuple[ModuleType, type, type] | None,
+    tuple[ModuleType, Callable],
 ] | None = None
 _plan_state: tuple[dict[str, dict[str, Callable]], dict[str, str]] | None = None
 
@@ -226,25 +225,16 @@ def _validate_core_targets(
 def _build_wrappers(
     chunk: ModuleType,
     originals: dict[str, Callable],
-    *,
-    aiter_importer: Callable[[str], object],
-    boltops_importer: Callable[[str], object],
-) -> dict[str, Callable]:
+    resolvers_by_op: dict[str, dict[str, Callable]],
+) -> tuple[dict[str, Callable], tuple[Callable, ...]]:
     fla_chunk_size = chunk.FLA_CHUNK_SIZE
 
     orig_fwd_h = originals["chunk_gated_delta_rule_fwd_h"]
-    resolve_boltops_fwd_h = make_boltops_gdn_resolver(
-        "chunk_gated_delta_rule_fwd_h", importer=boltops_importer
-    )
+    fwd_h_resolvers = resolvers_by_op["chunk_gated_delta_rule_fwd_h"]
     select_fwd_h = make_provider_selector(
         "prefill",
         "chunk_gated_delta_rule_fwd_h",
-        {
-            BOLTOPS: resolve_boltops_fwd_h,
-            AITER: make_aiter_gdn_resolver(
-                "chunk_gated_delta_rule_fwd_h", importer=aiter_importer
-            ),
-        },
+        fwd_h_resolvers,
     )
 
     @functools.wraps(orig_fwd_h)
@@ -273,7 +263,7 @@ def _build_wrappers(
                     "prefill",
                     "chunk_gated_delta_rule_fwd_h",
                     reason,
-                    resolve_boltops_fwd_h,
+                    fwd_h_resolvers[BOLTOPS],
                 )
         if provider == AITER:
             if chunk_offsets is not None and chunk_offsets.dtype != torch.int64:
@@ -312,16 +302,11 @@ def _build_wrappers(
         )
 
     orig_chunk_o = originals["chunk_fwd_o"]
-    resolve_boltops_chunk_o = make_boltops_gdn_resolver(
-        "chunk_fwd_o", importer=boltops_importer
-    )
+    chunk_o_resolvers = resolvers_by_op["chunk_fwd_o"]
     select_chunk_o = make_provider_selector(
         "prefill",
         "chunk_fwd_o",
-        {
-            BOLTOPS: resolve_boltops_chunk_o,
-            AITER: make_aiter_gdn_resolver("chunk_fwd_o", importer=aiter_importer),
-        },
+        chunk_o_resolvers,
     )
 
     @functools.wraps(orig_chunk_o)
@@ -342,7 +327,7 @@ def _build_wrappers(
             reason = _aiter_chunk_o_unsupported(q, v, h, g, chunk_size)
             if reason is not None:
                 provider, kernel = aiter_input_fallback(
-                    "prefill", "chunk_fwd_o", reason, resolve_boltops_chunk_o
+                    "prefill", "chunk_fwd_o", reason, chunk_o_resolvers[BOLTOPS]
                 )
         if provider not in (AITER, BOLTOPS) or not q.is_cuda:
             return orig_chunk_o(
@@ -374,11 +359,7 @@ def _build_wrappers(
     select_recompute = make_provider_selector(
         "prefill",
         "recompute_w_u_fwd",
-        {
-            BOLTOPS: make_boltops_gdn_resolver(
-                "recompute_w_u_fwd", importer=boltops_importer
-            ),
-        },
+        resolvers_by_op["recompute_w_u_fwd"],
         unavailable_reasons={
             AITER: (
                 "it has no standalone vLLM-compatible entry point; its "
@@ -412,9 +393,6 @@ def _build_wrappers(
             chunk_indices=chunk_indices,
         )
 
-    resolvers_by_op = _default_resolvers_by_op(
-        aiter_importer=aiter_importer, boltops_importer=boltops_importer
-    )
     selectors = (select_fwd_h, select_chunk_o, select_recompute)
     return (
         {
@@ -422,7 +400,6 @@ def _build_wrappers(
             "chunk_fwd_o": hcu_chunk_o,
             "recompute_w_u_fwd": hcu_recompute_w_u,
         },
-        resolvers_by_op,
         selectors,
     )
 
@@ -473,11 +450,18 @@ def _prepare_chunk_op_oot(
         raise GdnAbiError(
             f"{_CHUNK_OP_MODULE}.ChunkGatedDeltaRule.register_oot is unavailable"
         )
+    core_registry = getattr(custom_op_mod, "op_registry", None)
+    if (not isinstance(core_registry, dict)
+            or core_registry.get("chunk_gated_delta_rule") is not chunk_op_cls):
+        raise GdnAbiError("ChunkGatedDeltaRule has a foreign Core owner")
     registry_oot = getattr(custom_op_mod, "op_registry_oot", None)
     if not isinstance(registry_oot, dict):
         raise GdnAbiError(f"{_CUSTOM_OP_MODULE}.op_registry_oot is unavailable")
     existing = registry_oot.get("ChunkGatedDeltaRule")
-    if existing is not None and not getattr(existing, "_hcu_gdn_prefill_owner", False):
+    if existing is not None and (
+        not isinstance(existing, type) or not issubclass(existing, chunk_op_cls)
+        or not getattr(existing, "_hcu_gdn_prefill_owner", False)
+    ):
         raise GdnAbiError(
             "ChunkGatedDeltaRule OOT slot is already owned by a foreign class: "
             f"{existing!r}"
@@ -506,36 +490,6 @@ def _prepare_chunk_op_oot(
     return custom_op_mod, HcuChunkGatedDeltaRule, chunk_op_cls
 
 
-def _default_resolvers_by_op(
-    *,
-    aiter_importer: Callable[[str], object] = importlib.import_module,
-    boltops_importer: Callable[[str], object] = importlib.import_module,
-) -> dict[str, dict[str, Callable]]:
-    return {
-        "chunk_gated_delta_rule_fwd_h": {
-            AITER: make_aiter_gdn_resolver(
-                "chunk_gated_delta_rule_fwd_h", importer=aiter_importer
-            ),
-            BOLTOPS: make_boltops_gdn_resolver(
-                "chunk_gated_delta_rule_fwd_h", importer=boltops_importer
-            ),
-        },
-        "chunk_fwd_o": {
-            AITER: make_aiter_gdn_resolver(
-                "chunk_fwd_o", importer=aiter_importer
-            ),
-            BOLTOPS: make_boltops_gdn_resolver(
-                "chunk_fwd_o", importer=boltops_importer
-            ),
-        },
-        "recompute_w_u_fwd": {
-            BOLTOPS: make_boltops_gdn_resolver(
-                "recompute_w_u_fwd", importer=boltops_importer
-            ),
-        },
-    }
-
-
 def compile_identity() -> str:
     """Return the frozen per-op provider/source compile identity for prefill."""
     requested = requested_backend("prefill")
@@ -550,7 +504,7 @@ def compile_identity() -> str:
         frozen[requested] = identity
         return identity
     return resolve_stage_compile_identity(
-        "prefill", _PREFILL_OPS, _default_resolvers_by_op()
+        "prefill", _PREFILL_OPS, make_stage_resolvers(_PREFILL_OPS)
     )
 
 
@@ -600,7 +554,7 @@ def install(
             vendor_boltops = importer if boltops_importer is None else boltops_importer
             chunk = importer(_TARGET_MODULE)
             originals = _validate_core_targets(chunk, importer)
-            preflight_vendor_abis(
+            resolvers_by_op = preflight_vendor_abis(
                 _PREFILL_OPS,
                 aiter_importer=vendor_aiter,
                 boltops_importer=vendor_boltops,
@@ -608,12 +562,7 @@ def install(
             custom_op_mod, oot_cls, register_target = _prepare_chunk_op_oot(
                 qwen_mod, importer
             )
-            wrappers, resolvers_by_op, selectors = _build_wrappers(
-                chunk,
-                originals,
-                aiter_importer=vendor_aiter,
-                boltops_importer=vendor_boltops,
-            )
+            wrappers, selectors = _build_wrappers(chunk, originals, resolvers_by_op)
             # Freeze the active provider selection and compile identity now.
             for selector in selectors:
                 selector()
@@ -641,7 +590,7 @@ def install(
                 chunk,
                 originals,
                 wrappers,
-                (custom_op_mod, oot_cls),
+                (custom_op_mod, oot_cls, qwen_mod.ChunkGatedDeltaRule),
                 (qwen_mod, resolver_wrapper),
             )
             return True
@@ -654,21 +603,25 @@ def check_owned() -> bool:
     if _installed is None:
         return False
     chunk, _, wrappers, oot_state, resolver_state = _installed
+    qwen_mod, resolver_wrapper = resolver_state
+    if getattr(qwen_mod, "_resolve_gdn_prefill_backend", None) is not resolver_wrapper:
+        return False
     if chunk is not None and not all(
         getattr(chunk, name, None) is wrapper
         for name, wrapper in wrappers.items()
     ):
         return False
     if oot_state is not None:
-        custom_op_mod, oot_cls = oot_state
+        custom_op_mod, oot_cls, target = oot_state
+        core_registry = getattr(custom_op_mod, "op_registry", None)
+        if (getattr(qwen_mod, "ChunkGatedDeltaRule", None) is not target
+                or not isinstance(core_registry, dict)
+                or core_registry.get("chunk_gated_delta_rule") is not target):
+            return False
         registry_oot = getattr(custom_op_mod, "op_registry_oot", None)
         if not isinstance(registry_oot, dict) or (
             registry_oot.get("ChunkGatedDeltaRule") is not oot_cls
         ):
-            return False
-    if resolver_state is not None:
-        qwen_mod, resolver_wrapper = resolver_state
-        if getattr(qwen_mod, "_resolve_gdn_prefill_backend", None) is not resolver_wrapper:
             return False
     return True
 

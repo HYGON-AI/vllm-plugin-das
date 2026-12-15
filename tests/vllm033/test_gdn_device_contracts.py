@@ -36,6 +36,9 @@ def test_device_scope_restores_all_incoming_publications_and_state(
         [], registry=prefill_modules[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot)
     qwen = prefill_modules[gdn_prefill._CHUNK_OP_MODULE]
     vars(qwen).update(vars(decode_qwen))
+    decode_modules[gdn_decode._CUSTOM_OP_MODULE].op_registry.update(
+        prefill_modules[gdn_prefill._CUSTOM_OP_MODULE].op_registry
+    )
     qwen.GDN_AITER_TRITON_AVAILABLE = True
     modules = {**prefill_modules, **decode_modules, gdn_decode._TARGET_MODULE: qwen}
     aiter = prefill_contracts._make_fake_aiter([])
@@ -182,6 +185,55 @@ def test_suppressed_recursive_activation_cannot_publish_bindings(
         assert modules[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot == {}
     with pytest.raises(RuntimeError, match="recursive HCU GDN"):
         target.check_health()
+
+
+@pytest.mark.parametrize("stage", ["prefill", "decode"])
+def test_dispatch_and_cache_use_the_same_preflight_exports(stage):
+    target = gdn_prefill if stage == "prefill" else gdn_decode
+    contracts = prefill_contracts if stage == "prefill" else decode_contracts
+    calls = []
+    owner, modules = contracts._make_fake_core(calls)
+    aiter = contracts._make_fake_aiter(calls)
+    boltops = contracts._make_fake_boltops(calls)
+    imports = []
+
+    def importer(name):
+        imports.append(name)
+        if name == gdn_backend._AITER_MODULE:
+            return aiter if imports.count(name) <= 2 else SimpleNamespace()
+        return boltops
+
+    assert target.install(importer=modules.__getitem__, aiter_importer=importer,
+                          boltops_importer=importer)
+    identity = target.compile_identity()
+    assert identity.count("=hcu-aiter:") == 2
+    assert imports.count(gdn_backend._AITER_MODULE) == 2
+    snapshot = list(imports)
+    if stage == "prefill":
+        tensor = contracts._FakeCudaTensor((1, 64, 16, 128))
+        owner.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)
+        short = contracts._FakeCudaTensor((1, 64, 16, 64))
+        owner.chunk_gated_delta_rule_fwd_h(short, short, short)
+    else:
+        owner.fused_sigmoid_gating_delta_rule_update(**contracts._sigmoid_tensors())
+        owner.fused_sigmoid_gating_delta_rule_update(
+            **contracts._sigmoid_tensors(head_k_dim=48)
+        )
+    assert [name.split("_")[0] for name, _ in calls] == ["aiter", "boltops"]
+    assert target.compile_identity() == identity
+    assert imports == snapshot
+
+
+@pytest.mark.parametrize(
+    "missing", ["ait", "aiter.op", "aiter.ops.fl", "aiter.ops.fla.native"]
+)
+def test_missing_aiter_dependency_is_not_an_absent_provider(missing):
+    def importer(name):
+        raise ModuleNotFoundError(name=missing)
+
+    with pytest.raises(ModuleNotFoundError) as error:
+        gdn_backend.make_aiter_gdn_resolver("chunk_fwd_o", importer)()
+    assert error.value.name == missing
 
 
 @pytest.mark.parametrize("kind", ["coroutine", "generator", "async_generator"])
