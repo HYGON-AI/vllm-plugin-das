@@ -564,7 +564,10 @@ def test_v4_zeroing_masks_mixed_pages():
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-@pytest.mark.parametrize("rule", ["uniform", "partial", "ignored", "override", "custom"])
+@pytest.mark.parametrize("rule", [
+    "uniform", "partial", "ignored", "override", "custom", "nonzero_w2",
+    "last_gate", "nonzero_up", "last_w3", "regex_w1", "redundant",
+])
 def test_expert_checkpoint_schemes(monkeypatch, role, rule):
     from hcu_vllm_das.models import dsv4_decode, dsv4_prefill
 
@@ -584,18 +587,30 @@ def test_expert_checkpoint_schemes(monkeypatch, role, rule):
     layer.ckpt_gate_proj_name = "gate_proj"
     layer.ckpt_up_proj_name = "up_proj"
     layer.ckpt_down_proj_name = "down_proj"
-    layer.moe_config = object()
+    layer.moe_config = NS(num_logical_experts=256, num_experts=272, num_local_experts=34)
     if rule == "override":
         quant.target_scheme_map[target] = dict(quant.target_scheme_map["Linear"],
                                                input_activations=None)
     elif rule == "custom":
         layer.ckpt_down_proj_name = "w2"
         quant.ignore = [f"{prefix}.0.w2"]
+    elif rule == "nonzero_w2":
+        quant.ignore = [f"{prefix}.7.w2"]
+    elif rule == "last_gate":
+        quant.ignore = [f"{prefix}.255.gate_proj"]
+    elif rule in ("nonzero_up", "last_w3"):
+        suffix = "42.up_proj" if rule == "nonzero_up" else "255.w3"
+        quant.target_scheme_map[f"{prefix}.{suffix}"] = dict(
+            quant.target_scheme_map["Linear"], input_activations=None)
+    elif rule == "regex_w1":
+        quant.ignore = [r"re:.*ffn\.experts\.19\.w1$"]
+    elif rule == "redundant":
+        quant.ignore = [f"{prefix}.256.down_proj", f"{prefix}.271.w2"]
     module = dsv4_prefill if role == "prefill" else dsv4_decode
     monkeypatch.setattr(module, "get_current_vllm_config", lambda: config("deep_gemm"))
     factory = "V4DeepGemm" if role == "prefill" else "create_channel_fp8_moe_method"
     monkeypatch.setattr(module, factory, lambda *args: args)
-    if rule == "uniform":
+    if rule in ("uniform", "redundant"):
         w, a, moe, name = module._method(quant, layer, prefix)
         assert w.strategy == "channel" and a.strategy == "token"
         assert moe is layer.moe_config and name == prefix

@@ -47,12 +47,24 @@ def _expert_quant_args(config, layer, prefix):
     local = copy(config)
     local.target_scheme_map = {k: v.copy() for k, v in config.target_scheme_map.items()}
     local._add_fused_moe_to_target_scheme_map()
-    projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
-                   layer.ckpt_down_proj_name)
-    schemes = [local.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in projections]
-    scheme = schemes[0]
-    if scheme is None or any(other != scheme for other in schemes[1:]):
-        raise ValueError(f"{prefix} requires one Channel-FP8 scheme for all expert projections")
+    # Core's V4 and DSpark loaders use w1/w3/w2 even when the fused
+    # layer advertises gate/up/down_proj. Check rules under both names.
+    projections = dict.fromkeys((
+        layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
+        "w1", "w3", "w2",
+    ))
+    # The checkpoint has logical experts only, independent of EP rank and
+    # the extra physical slots reserved by static EPLB.
+    scheme = None
+    for expert in range(layer.moe_config.num_logical_experts):
+        for projection in projections:
+            name = f"{prefix}.{expert}.{projection}"
+            current = local.get_scheme_dict(layer, name)
+            if current is None or (scheme is not None and current != scheme):
+                raise ValueError(f"{name} does not share the fused Channel-FP8 scheme")
+            scheme = current
+    if scheme is None:
+        raise ValueError(f"{prefix} requires at least one logical Channel-FP8 expert")
     w, a = scheme.get("weights"), scheme.get("input_activations")
     if (not local._is_fp8_w8a8(w, a) or scheme.get("format") != "float-quantized"
             or w.num_bits != 8 or w.strategy != "channel" or w.block_structure or w.actorder
