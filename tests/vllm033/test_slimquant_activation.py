@@ -10,6 +10,8 @@ import pytest
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
 from hcu_vllm_das import slimquant_activation as activation
 
+METHODS = (activation.METHOD, activation.W8_METHOD, 'slimquant_marlin')
+
 
 @pytest.fixture
 def registry(monkeypatch):
@@ -17,6 +19,7 @@ def registry(monkeypatch):
     configs = {
         activation.METHOD: type('W4A8Config', (), {}),
         activation.W8_METHOD: type('W8A8Config', (), {}),
+        'slimquant_marlin': type('MarlinConfig', (), {}),
     }
 
     def get(name):
@@ -39,12 +42,16 @@ def registry(monkeypatch):
                              register_quantization_config=register)
 
     def load(name):
+        if name == 'hcu_vllm_das.quantization.deepseek_v3_fp8_policy':
+            return SimpleNamespace(prepare=lambda: None, publish=lambda: None,
+                                   check_health=lambda: None)
         if name == 'vllm.models.qwen4_exp.common.ngram_embedding':
             pytest.fail("format registration must not probe PLE")
         if name == 'hcu_vllm_das.slimquant':
             return SimpleNamespace(
                 SlimQuantConfig=configs[activation.METHOD],
                 SlimQuantW8A8Config=configs[activation.W8_METHOD],
+                SlimQuantMarlinConfig=configs['slimquant_marlin'],
             )
         assert name == 'vllm.model_executor.layers.quantization'
         return public
@@ -62,7 +69,7 @@ def context(required=True):
                             {activation.CAPABILITY} if required else ())
 
 
-@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+@pytest.mark.parametrize('method', METHODS)
 def test_foreign_owner_is_never_replaced(registry, method):
     state, _ = registry
     owner = object()
@@ -82,7 +89,7 @@ def test_concurrent_publication_is_idempotent(registry):
     assert activation.extension_spec().check_health is activation.check_health
 
 
-@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+@pytest.mark.parametrize('method', METHODS)
 def test_write_then_failure_permanently_refuses_reactivation(registry, method):
     state, configs = registry
     state['commit_failure'] = method
@@ -96,7 +103,7 @@ def test_write_then_failure_permanently_refuses_reactivation(registry, method):
     assert state['owners'] == {name: configs[name] for name in published}
 
 
-@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+@pytest.mark.parametrize('method', METHODS)
 def test_owner_drift_is_reported_without_republication(registry, method):
     state, configs = registry
     activation.activate(context())
@@ -138,7 +145,9 @@ def test_adapter_discovery_registers_format_without_explicit_request_or_ple(regi
     spec = activation.extension_spec()
     spec.activate(context(False))
     assert state['owners'] == configs and state['calls'] == list(configs)
-    assert spec.capabilities == {activation.CAPABILITY, 'hcu-slimquant-w8a8'}
+    assert spec.capabilities == {
+        activation.CAPABILITY, 'hcu-slimquant-w8a8', 'hcu-slimquant-marlin',
+    }
     spec.check_health()
 
 
