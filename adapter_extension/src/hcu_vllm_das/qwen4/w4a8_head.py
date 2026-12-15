@@ -41,10 +41,19 @@ class _GroupedHead(UnquantizedEmbeddingMethod):
 
 
 def configure_head(model, config):
-    from .w4a8_moe import Qwen4PackedConfig
+    from .w4a8_moe import Qwen4PackedConfig, Qwen4PackedMethod
 
     if not isinstance(config.quant_config, Qwen4PackedConfig):
         return
+    # A W4A8 rule can apply only to MTP or be ignored. Inspect Core's
+    # constructed target runners once, outside the logits hot path.
+    runners = getattr(model, "moe_layers", None)
+    if not runners:
+        return
+    for runner in runners:
+        experts = getattr(runner, "routed_experts", None)
+        if not isinstance(getattr(experts, "quant_method", None), Qwen4PackedMethod):
+            return
     head = getattr(model, "lm_head", None)
     if (
         config.parallel_config.tensor_parallel_size == 1
