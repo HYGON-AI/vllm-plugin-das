@@ -21,6 +21,7 @@ from test_pcp_dspark import config
 
 def native_draft_config(*, target_fixed_ht=False):
     cfg = config()
+    cfg.load_config = NS(load_format="safetensors")
     cfg.additional_config[HT_FIXED_CAPACITY_KEY] = target_fixed_ht
     cfg.parallel_config = ParallelConfig(
         tensor_parallel_size=1, data_parallel_size=1, prefill_context_parallel_size=8,
@@ -65,6 +66,45 @@ def test_real_native_draft_attention_and_moe_have_distinct_pcp_widths():
     assert 'hcu_static_eplb' not in local.additional_config
     assert 'hcu_static_eplb' in cfg.additional_config
     assert actual.ep_size == actual.pcp_size == 8
+
+
+@pytest.mark.parametrize("owner", ["target", "draft"])
+def test_pcp_draft_rejects_ep_filter_after_attention_width_reset(owner):
+    cfg = native_draft_config()
+    parallel = cfg.speculative_config.target_parallel_config if owner == "target" else cfg.parallel_config
+    parallel.enable_ep_weight_filter = True
+    with pytest.raises(ValueError, match="--enable-ep-weight-filter"):
+        draft_config(cfg)
+
+
+@pytest.mark.parametrize("load_format", ["sharded_state", "runai_streamer_sharded", "tensorizer"])
+def test_pcp_draft_rechecks_resolved_loader_before_native_init(load_format):
+    cfg = native_draft_config()
+    cfg.load_config = NS(load_format=load_format)
+    with patch.object(DSparkDeepseekV4ForCausalLM, "__init__",
+                      side_effect=AssertionError("unsafe draft reached native initialization")) as native_init:
+        with pytest.raises(ValueError, match=f"DSpark.*{load_format}"):
+            HcuDSparkDeepseekV41ForCausalLM(vllm_config=cfg)
+        native_init.assert_not_called()
+
+
+def test_fp8_pcp_draft_uses_its_ht_provider(monkeypatch):
+    from hcu_vllm_das.moe import dsv41_deepgemm
+    from hcu_vllm_das.quantization import channel_fp8_moe
+
+    native = native_draft_config()
+    native.speculative_config.moe_backend = "deep_gemm"
+    local = draft_config(native)
+    parallel = NS(tp_size=1, dp_size=1, use_deepep_ht_kernels=True,
+                  use_deepep_ll_kernels=False)
+    moe = NS(moe_backend="deep_gemm", pcp_size=8, ep_size=8, moe_parallel_config=parallel)
+    monkeypatch.setattr(channel_fp8_moe, "HcuDSV41ChannelFP8MoEMethod",
+                        lambda *args: "draft")
+    monkeypatch.setattr(dsv41_deepgemm, "HcuDSV41DeepGemmMethod",
+                        lambda *args: "target")
+    for config, expected in ((native, "target"), (local, "draft")):
+        with set_current_vllm_config(config):
+            assert channel_fp8_moe.create_channel_fp8_moe_method(None, None, moe) == expected
 
 
 @pytest.mark.parametrize("target_fixed_ht", [False, True])
