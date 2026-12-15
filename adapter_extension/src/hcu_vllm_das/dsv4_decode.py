@@ -28,21 +28,35 @@ def use_auto(cfg):
 
 def _validate_offload(cfg):
     offload = getattr(cfg, "offload_config", None)
-    if offload is None or offload.offload_backend not in ("auto", "prefetch"):
-        return
-    prefetch = offload.prefetch
-    group = prefetch.offload_group_size
-    if not group or group - prefetch.offload_num_in_group >= cfg.model_config.hf_config.num_hidden_layers:
+    if offload is None:
         return
 
-    # Core make_layers passes each decoder layer without an outer prefix.
-    # Match whole name segments like PrefetchOffloader.wrap_modules. Static
-    # buffers would rebind these parameters after Channel-FP8 records storage.
-    params = prefetch.offload_params
+    # Match Core's create_offloader priority. Only the effective backend
+    # participates, even when both sets of options are populated.
+    backend = offload.offload_backend
+    if backend == "auto":
+        backend = "prefetch" if offload.prefetch.offload_group_size else "uva"
+    if backend == "prefetch":
+        prefetch = offload.prefetch
+        group = prefetch.offload_group_size
+        first_layer = group - prefetch.offload_num_in_group
+        if not group or first_layer >= cfg.model_config.hf_config.num_hidden_layers:
+            return
+        params = prefetch.offload_params
+        action = "prefetch"
+    elif backend == "uva" and offload.uva.cpu_offload_gb > 0:
+        # UVAOffloader can fall back to functional_call, replacing the
+        # storage recorded by Channel-FP8 after packing.
+        params = offload.uva.cpu_offload_params
+        action = "offload"
+    else:
+        return
+
+    # Both Core offloaders match whole segments on decoder-local names.
     for weight in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
         name = f"ffn.experts.routed_experts.{weight}"
         if not params or any(f".{part}." in f".{name}." for part in params):
-            raise ValueError(f"V4 decode cannot prefetch packed expert parameter {name}")
+            raise ValueError(f"V4 decode cannot {action} packed expert parameter {name} ({backend})")
 
 
 def validate(cfg):

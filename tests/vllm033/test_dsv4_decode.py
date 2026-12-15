@@ -493,22 +493,32 @@ def test_decode_wo_a_graph(rows):
             assert out.is_contiguous()
 
 
-@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("backend,prefetch", [
+    ("auto", False), ("uva", False), ("auto", True), ("prefetch", True),
+])
+@pytest.mark.parametrize("ifb", [False, True])
 @pytest.mark.parametrize("params", [
     set(), {"w13_weight"}, {"w2_weight"}, {"w13_weight_scale"}, {"w2_weight_scale"},
     {"ffn.experts"}, {"routed_experts.w2_weight"}, {"attn", "experts"},
 ])
-def test_decode_rejects_prefetch_of_packed_experts(auto, params):
-    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+def test_decode_rejects_offload_of_packed_experts(monkeypatch, backend, prefetch, ifb, params):
+    from vllm import envs
+    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffloadConfig
 
     cfg = decode_config()
-    if auto:
+    if ifb:
         cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
         cfg.scheduler_config = NS(max_num_seqs=64)
-    cfg.offload_config = OffloadConfig(
-        offload_backend="auto" if auto else "prefetch",
-        prefetch=PrefetchOffloadConfig(offload_group_size=2, offload_params=params))
-    with pytest.raises(ValueError, match="cannot prefetch packed expert"):
+    if prefetch:
+        cfg.offload_config = OffloadConfig(
+            offload_backend=backend,
+            prefetch=PrefetchOffloadConfig(offload_group_size=2, offload_params=params))
+    else:
+        monkeypatch.setattr(envs, "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", True)
+        cfg.offload_config = OffloadConfig(
+            offload_backend=backend,
+            uva=UVAOffloadConfig(cpu_offload_gb=1, cpu_offload_params=params))
+    with pytest.raises(ValueError, match="packed expert parameter"):
         port.validate(cfg)
 
 
@@ -526,6 +536,40 @@ def test_decode_prefetch_preserves_unrelated_parameters():
     cfg.offload_config.offload_backend = "uva"
     cfg.offload_config.prefetch.offload_group_size = 2
     port.validate(cfg)
+
+
+@pytest.mark.parametrize("backend", ["auto", "uva"])
+def test_decode_cpu_offload_preserves_unrelated_parameters(backend):
+    from vllm.config.offload import OffloadConfig, UVAOffloadConfig
+
+    cfg = decode_config()
+    cfg.offload_config = OffloadConfig(offload_backend=backend)
+    port.validate(cfg)
+    cfg.offload_config.uva = UVAOffloadConfig(
+        cpu_offload_gb=1, cpu_offload_params={"attn", "shared_experts", "weight", "w2"})
+    port.validate(cfg)
+
+
+def test_decode_validates_only_effective_offload_backend():
+    from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffloadConfig
+
+    cfg = decode_config()
+    cfg.offload_config = OffloadConfig(prefetch=PrefetchOffloadConfig(
+        offload_group_size=2, offload_params={"attn"}))
+    cfg.offload_config.uva = UVAOffloadConfig(cpu_offload_gb=1, cpu_offload_params={"experts"})
+    # Core prefers a configured prefetch group in auto, even if both budgets are set.
+    port.validate(cfg)
+    cfg.offload_config.offload_backend = "prefetch"
+    port.validate(cfg)
+    cfg.offload_config.offload_backend = "uva"
+    with pytest.raises(ValueError, match="cannot offload packed expert"):
+        port.validate(cfg)
+    cfg.offload_config.uva.cpu_offload_params = {"attn"}
+    cfg.offload_config.prefetch.offload_params = {"experts"}
+    port.validate(cfg)
+    cfg.offload_config.offload_backend = "auto"
+    with pytest.raises(ValueError, match="cannot prefetch packed expert"):
+        port.validate(cfg)
 
 
 @pytest.mark.parametrize("role", [port.dsv4_prefill, port])
