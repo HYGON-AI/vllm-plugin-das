@@ -3,35 +3,18 @@
 from types import MethodType
 
 import torch
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
-)
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
-)
-from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
-    CompressedTensorsW8A8Int8,
 )
 from vllm.models.deepseek_v41.amd import rocm
 
 from ..adapter_api import optional_adapter_module
 from ..dsa_prefill_pages import active_prefill_pages
+from .v41_int8_consumer import native_channel_int8_consumer
 
 _WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
 _WO_B_FORWARD = RowParallelLinear.forward
-_WO_B_SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
-_WO_B_KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
-
-
-def _has_original_apply_weights(owner, expected) -> bool:
-    # Keep instance overrides on the native path, even when a replacement
-    # binds the original function to another scheme or kernel.
-    if 'apply_weights' in owner.__dict__:
-        return False
-    method = getattr(owner, 'apply_weights', None)
-    return (isinstance(method, MethodType) and method.__self__ is owner
-            and method.__func__ is expected)
 
 
 def _can_bypass_wo_b(self, wo_b, x) -> bool:
@@ -49,24 +32,7 @@ def _can_bypass_wo_b(self, wo_b, x) -> bool:
             or getattr(wo_b, 'skip_bias_add', False)
             or not (getattr(wo_b, 'input_is_parallel', True) or getattr(wo_b, 'tp_size', 1) == 1)
             or (getattr(wo_b, 'tp_size', 1) != 1 and getattr(wo_b, 'reduce_results', False))
-            or getattr(wo_b, 'input_scale', None) is not None
-            or getattr(wo_b, 'azp_adj', None) is not None):
-        return False
-    quant_method = getattr(wo_b, 'quant_method', None)
-    if (not isinstance(quant_method, CompressedTensorsLinearMethod)
-            or type(quant_method).__name__ not in ('CompressedTensorsLinearMethod', 'HcuDSV41Int8LinearMethod')
-            or getattr(getattr(quant_method, 'apply', None), '__func__', None)
-            is not getattr(type(quant_method), 'apply', None)):
-        return False
-    scheme = getattr(wo_b, 'scheme', None)
-    kernel = getattr(scheme, 'kernel', None)
-    if (type(scheme) is not CompressedTensorsW8A8Int8
-            or not _has_original_apply_weights(scheme, _WO_B_SCHEME_APPLY)
-            or getattr(scheme, 'strategy', None) != 'channel'
-            or getattr(scheme, 'is_static_input_scheme', True)
-            or not getattr(scheme, 'input_symmetric', False)
-            or type(kernel) is not TritonInt8ScaledMMLinearKernel
-            or not _has_original_apply_weights(kernel, _WO_B_KERNEL_APPLY)):
+            or not native_channel_int8_consumer(wo_b, allow_hcu_linear=True)):
         return False
     w_b = getattr(wo_b, 'weight', None)
     ws_b = getattr(wo_b, 'weight_scale', None)

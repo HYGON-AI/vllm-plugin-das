@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Admission for INT8 consumers whose native execution would be bypassed."""
+from types import MethodType
+
+from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+    TritonInt8ScaledMMLinearKernel,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsLinearMethod,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+    CompressedTensorsW8A8Int8,
+)
+
+_LINEAR_APPLY = CompressedTensorsLinearMethod.apply
+_SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
+_KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
+
+
+def _original_method(owner, name, expected) -> bool:
+    # Track instance overrides separately for compiled methods rebound to a
+    # different object but still referencing the same Python function.
+    if name in owner.__dict__:
+        return False
+    method = getattr(owner, name, None)
+    return (isinstance(method, MethodType) and method.__self__ is owner
+            and method.__func__ is expected)
+
+
+def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
+    method = getattr(layer, 'quant_method', None)
+    if type(method) is CompressedTensorsLinearMethod:
+        expected = _LINEAR_APPLY
+    elif (allow_hcu_linear and isinstance(method, CompressedTensorsLinearMethod)
+          and type(method).__name__ == 'HcuDSV41Int8LinearMethod'):
+        expected = getattr(type(method), '_hcu_wq_b_int8_apply_v1', None)
+    else:
+        return False
+
+    scheme = getattr(layer, 'scheme', None)
+    kernel = getattr(scheme, 'kernel', None)
+    return (
+        _original_method(method, 'apply', expected)
+        and type(scheme) is CompressedTensorsW8A8Int8
+        and _original_method(scheme, 'apply_weights', _SCHEME_APPLY)
+        and getattr(scheme, 'strategy', None) == 'channel'
+        and not getattr(scheme, 'is_static_input_scheme', True)
+        and getattr(scheme, 'input_symmetric', False)
+        and type(kernel) is TritonInt8ScaledMMLinearKernel
+        and _original_method(kernel, 'apply_weights', _KERNEL_APPLY)
+        and getattr(layer, 'input_scale', None) is None
+        and getattr(layer, 'input_zero_point', None) is None
+        and getattr(layer, 'azp_adj', None) is None
+    )

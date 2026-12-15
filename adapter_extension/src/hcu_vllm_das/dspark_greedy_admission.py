@@ -9,6 +9,8 @@ import torch
 
 from hcu_adapter.operator_contracts import supports_operator_contract
 
+from .quantization.v41_int8_consumer import native_channel_int8_consumer
+
 
 _LOG = logging.getLogger('vllm.' + __name__)
 
@@ -47,12 +49,12 @@ def _has_sglang_vocab_head_provider(w2_mod) -> bool:
 
 
 def _is_int8_markov_w2(head):
-    w2_mod = head.markov_w2
-    if _has_sglang_vocab_head_provider(w2_mod):
+    w2_mod = getattr(head, 'markov_w2', None)
+    if (w2_mod is None or _has_sglang_vocab_head_provider(w2_mod)
+            or not native_channel_int8_consumer(w2_mod)):
         return False
     w2 = getattr(w2_mod, 'weight', None)
     w2_scale = getattr(w2_mod, 'weight_scale', None)
-    scheme = getattr(w2_mod, 'scheme', None)
     return (
         isinstance(w2, torch.Tensor)
         and w2.dtype == torch.int8
@@ -65,10 +67,6 @@ def _is_int8_markov_w2(head):
         and w2_scale.device == w2.device
         and getattr(w2_mod, 'bias', None) is None
         and getattr(w2_mod, 'tp_size', 0) == 1
-        and scheme is not None
-        and getattr(scheme, 'strategy', None) == 'channel'
-        and not getattr(scheme, 'is_static_input_scheme', True)
-        and getattr(scheme, 'input_symmetric', False)
     )
 
 
@@ -94,7 +92,10 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     if head is None or type(head.markov_w1) is not torch.nn.Embedding:
         return False
     embedding = head.markov_w1
-    w1, w2 = embedding.weight, head.markov_w2.weight
+    w1 = embedding.weight
+    w2 = getattr(getattr(head, 'markov_w2', None), 'weight', None)
+    if not isinstance(w2, torch.Tensor):
+        return False
     if (embedding.max_norm is not None or embedding._forward_hooks
             or embedding._forward_pre_hooks
             or w1.shape != (129280, 256)
@@ -152,9 +153,8 @@ def qualify_markov(model, spec):
     """Compare against the native sampling loop with the loaded draft weights."""
     declared, _, native_spec = _native_contract()
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
-    if (getattr(model, '_hcu_markov_int8_fused', False)
-            and head is not None
-            and _has_sglang_vocab_head_provider(getattr(head, 'markov_w2', None))):
+    # A native model contract cannot vouch for a replaced INT8 consumer.
+    if getattr(model, '_hcu_markov_int8_fused', False) and not _is_int8_markov_w2(head):
         return False
     if declared:
         return True

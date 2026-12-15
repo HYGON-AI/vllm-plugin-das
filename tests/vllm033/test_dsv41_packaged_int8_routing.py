@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from hcu_vllm_das import w4a8_projections as routes
+from hcu_vllm_das.quantization import v41_int8_consumer as consumer
 from hcu_vllm_das.quantization import v41_int8_projections as grouped
 
 
@@ -146,7 +147,7 @@ def test_ct_scaled_mm_dtype_gate_still_excludes_fp8(monkeypatch):
 
 
 @torch.inference_mode()
-def test_int8_markov_admission_rejects_when_sglang_roundf_provider_bound(monkeypatch):
+def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsLinearMethod,
     )
@@ -168,13 +169,6 @@ def test_int8_markov_admission_rejects_when_sglang_roundf_provider_bound(monkeyp
 
         def _sample_sequential(self, *args):
             return None
-
-    class Method(CompressedTensorsLinearMethod):
-        def __init__(self):
-            pass
-
-        def apply(self, layer, x, bias=None):
-            return 'native'
 
     monkeypatch.setattr(admission, '_native_contract', lambda: (True, NativeModel, NativeSpec))
     monkeypatch.setattr(
@@ -201,7 +195,14 @@ def test_int8_markov_admission_rejects_when_sglang_roundf_provider_bound(monkeyp
     def make_cuda(tensor):
         return torch.Tensor._make_subclass(CudaTensor, tensor)
 
-    method = Method()
+    method = CompressedTensorsLinearMethod.__new__(CompressedTensorsLinearMethod)
+    scheme = consumer.CompressedTensorsW8A8Int8.__new__(consumer.CompressedTensorsW8A8Int8)
+    scheme.strategy = 'channel'
+    scheme.is_static_input_scheme = False
+    scheme.input_symmetric = True
+    kernel_cls = consumer.TritonInt8ScaledMMLinearKernel
+    kernel = kernel_cls.__new__(kernel_cls)
+    scheme.kernel = kernel
     w1 = make_cuda(torch.empty((129280, 256), dtype=torch.bfloat16))
     w2 = make_cuda(torch.empty((129280, 256), dtype=torch.int8).t())
     w2_s = make_cuda(torch.empty((129280, 1), dtype=torch.float32))
@@ -211,8 +212,7 @@ def test_int8_markov_admission_rejects_when_sglang_roundf_provider_bound(monkeyp
         markov_w1=emb,
         markov_w2=NS(
             weight=w2, weight_scale=w2_s, bias=None, tp_size=1,
-            scheme=NS(strategy='channel', is_static_input_scheme=False, input_symmetric=True),
-            quant_method=method,
+            scheme=scheme, quant_method=method,
         ),
     )
 
@@ -239,6 +239,36 @@ def test_int8_markov_admission_rejects_when_sglang_roundf_provider_bound(monkeyp
     monkeypatch.delenv(routes._SGLANG_WOA_ENV, raising=False)
     assert admission.supported(model, spec, 2, hidden) is True
     assert admission.qualify_markov(model, spec) is True
+
+    # A declared model contract may skip numerical preflight, never method checks.
+    def assert_fallback():
+        assert not admission.qualify_markov(model, spec)
+        assert not admission.supported(model, spec, 2, hidden, require_qualification=False)
+        assert not admission.sample_sequential(model, spec, 2, hidden)
+
+    for owner in (scheme, kernel):
+        with monkeypatch.context() as mp:
+            mp.setitem(owner.__dict__, 'apply_weights', lambda *a: None)
+            assert_fallback()
+        with monkeypatch.context() as mp:
+            mp.setattr(type(owner), 'apply_weights', lambda *a: None)
+            assert_fallback()
+        with monkeypatch.context() as mp:
+            other = type(owner).__new__(type(owner))
+            mp.setitem(owner.__dict__, 'apply_weights', other.apply_weights)
+            assert_fallback()
+    with monkeypatch.context() as mp:
+        mp.setattr(scheme, 'kernel', NS(apply_weights=lambda *a: None))
+        assert_fallback()
+    with monkeypatch.context() as mp:
+        mp.setattr(head.markov_w2, 'scheme', NS(
+            strategy='channel', is_static_input_scheme=False, input_symmetric=True, kernel=kernel))
+        assert_fallback()
+    with monkeypatch.context() as mp:
+        mp.setattr(CompressedTensorsLinearMethod, 'apply', lambda *a: None)
+        assert_fallback()
+    assert admission.supported(model, spec, 2, hidden)
+    assert admission.qualify_markov(model, spec)
 
     # 1. Explicit env var rejects INT8 Markov fusion.
     monkeypatch.setenv(routes._SGLANG_WOA_ENV, '1')
@@ -388,7 +418,7 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
     # 7. Patched quant_method.apply -> must fall back.
     events.clear()
     with monkeypatch.context() as mp:
-        mp.setattr(wo_b.quant_method, 'apply', lambda *a: events.append('custom_apply') or 'apply_custom')
+        mp.setitem(wo_b.quant_method.__dict__, 'apply', lambda *a: events.append('custom_apply') or 'apply_custom')
         assert grouped._int8_o_proj(owner, x, None) == 'apply_custom'
         assert events == ['grouped', 'custom_apply']
 
@@ -427,7 +457,7 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
 
 
 @pytest.mark.parametrize('cls', [
-    grouped.CompressedTensorsW8A8Int8, grouped.TritonInt8ScaledMMLinearKernel,
+    consumer.CompressedTensorsW8A8Int8, consumer.TritonInt8ScaledMMLinearKernel,
 ])
 def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
     original = cls.apply_weights
@@ -435,7 +465,7 @@ def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
     other = cls.__new__(cls)
 
     def route(x):
-        if grouped._has_original_apply_weights(owner, original):
+        if consumer._original_method(owner, 'apply_weights', original):
             return x + 1
         return x + 2
 
