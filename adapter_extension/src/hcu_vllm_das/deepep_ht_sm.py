@@ -61,13 +61,18 @@ def apply_to_module(module: ModuleType) -> bool:
         if sms is not None:
             import deep_ep  # type: ignore[import-not-found]
 
-            self.num_sms = sms
             if kwargs.get("num_rdma_bytes", 0) > 0:
                 kwargs["num_qps_per_rank"] = max(1, sms // 2)
             # Bind class-wide SM budget before deep_ep.Buffer(**kwargs) is
             # constructed so plain non-DBO HT kernels launch with grid == sms.
+            previous_sms = deep_ep.Buffer.num_sms
             deep_ep.Buffer.set_num_sms(sms)
-            _ensure_buffer_capacity(self, deep_ep, kwargs, sms)
+            try:
+                _ensure_buffer_capacity(self, deep_ep, kwargs, sms)
+            except Exception:
+                deep_ep.Buffer.set_num_sms(previous_sms)
+                raise
+            self.num_sms = sms
             logger.info(
                 "HCU DeepEP HT bound Buffer.num_sms=%d "
                 "(internode=%s, qps=%s, nvl_bytes=%s, rdma_bytes=%s)",
@@ -268,25 +273,27 @@ def _resolve_num_ranks(manager: object, kwargs: dict) -> int | None:
     return None
 
 
-def _resolve_hidden_bytes(manager: object) -> int | None:
+def _resolve_model_shape(manager: object) -> tuple[int | None, int | None]:
     explicit = getattr(manager, "hidden_bytes", None)
     if isinstance(explicit, int) and explicit > 0:
-        return explicit
+        return explicit, getattr(manager, "top_k", None)
     try:
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
         model_config = getattr(vllm_config, "model_config", None)
         if model_config is None:
-            return None
+            return None, None
         hidden_size = model_config.get_hidden_size()
         dtype = getattr(model_config, "dtype", None)
         itemsize = getattr(dtype, "itemsize", 2)
-        if isinstance(hidden_size, int) and hidden_size > 0:
-            return hidden_size * int(itemsize)
     except Exception:
-        return None
-    return None
+        return None, None
+    if not isinstance(hidden_size, int) or hidden_size <= 0:
+        return None, None
+    hidden_bytes = (hidden_size * int(itemsize) + 511) // 512 * 512
+    get_topk = getattr(model_config, "get_num_experts_per_tok", None)
+    return hidden_bytes, get_topk() if callable(get_topk) else None
 
 
 # DeepEP C++ Buffer constructor enforces num_nvl_bytes / num_rdma_bytes < INT_MAX
@@ -295,22 +302,35 @@ def _resolve_hidden_bytes(manager: object) -> int | None:
 _MAX_AUTO_BUFFER_BYTES = 2046 * 1024 * 1024
 
 
-def _cap_auto_buffer_bytes(
-    req_bytes: int, kind: str, sms: int, num_ranks: int, hidden_bytes: int
-) -> int:
-    if req_bytes > _MAX_AUTO_BUFFER_BYTES:
-        logger.warning(
-            "HCU DeepEP HT %s hint %d exceeds INT_MAX backend limit; clamping "
-            "auto-sized buffer to %d for sms=%d, ep=%d, hidden_bytes=%d",
-            kind,
-            req_bytes,
-            _MAX_AUTO_BUFFER_BYTES,
-            sms,
-            num_ranks,
-            hidden_bytes,
-        )
-        return _MAX_AUTO_BUFFER_BYTES
-    return req_bytes
+def _internode_nvl_bytes(
+    config,
+    hint: int,
+    sms: int,
+    num_ranks: int,
+    hidden_bytes: int,
+    topk: int | None,
+    *,
+    dispatch: bool,
+) -> int | None:
+    """Bound DeepEP-das internode get_nvl_clean_meta for BF16 dispatch/combine.
+
+    The Python Config may hide its receive chunk size. A 512-byte change in
+    payload preserves hint alignment, so the difference counts receive slots
+    without the hint's pessimistic top-k and scale reservations. Block-quantized
+    dispatch sends a smaller payload including scales; combine uses no indices.
+    """
+    if num_ranks <= 8 or num_ranks % 8 or hidden_bytes <= 512:
+        return None
+    if not isinstance(topk, int) or topk <= 0:
+        return None
+    lanes = (sms // 3) * 8
+    smaller_hint = config.get_nvl_buffer_size_hint(hidden_bytes - 512, num_ranks)
+    recv_tokens, remainder = divmod(hint - int(smaller_hint), 512 * lanes)
+    if remainder or recv_tokens <= 0:
+        return None
+    token_bytes = hidden_bytes + 8 + topk * (8 if dispatch else 4)
+    metadata_bytes = (2 * (num_ranks // 8) + 2) * 4
+    return lanes * (recv_tokens * token_bytes + metadata_bytes)
 
 
 def _ensure_buffer_capacity(
@@ -323,7 +343,7 @@ def _ensure_buffer_capacity(
     if not callable(get_dispatch) or not callable(get_combine):
         return
     num_ranks = _resolve_num_ranks(manager, kwargs)
-    hidden_bytes = _resolve_hidden_bytes(manager)
+    hidden_bytes, topk = _resolve_model_shape(manager)
     if num_ranks is None or hidden_bytes is None:
         return
     try:
@@ -337,43 +357,54 @@ def _ensure_buffer_capacity(
             exc,
         )
         return
-    req_nvl = max(
-        int(dispatch_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
-        int(combine_cfg.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)),
-    )
-    target_nvl = _cap_auto_buffer_bytes(
-        req_nvl, "num_nvl_bytes", sms, num_ranks, hidden_bytes
-    )
-    cur_nvl = int(kwargs.get("num_nvl_bytes", 0))
-    if target_nvl > cur_nvl:
-        logger.info(
-            "HCU DeepEP HT raised num_nvl_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
-            cur_nvl,
-            target_nvl,
-            sms,
-            num_ranks,
-            hidden_bytes,
-        )
-        kwargs["num_nvl_bytes"] = target_nvl
-    cur_rdma = int(kwargs.get("num_rdma_bytes", 0))
-    if cur_rdma > 0:
-        req_rdma = max(
-            int(dispatch_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
-            int(combine_cfg.get_rdma_buffer_size_hint(hidden_bytes, num_ranks)),
-        )
-        target_rdma = _cap_auto_buffer_bytes(
-            req_rdma, "num_rdma_bytes", sms, num_ranks, hidden_bytes
-        )
-        if target_rdma > cur_rdma:
+    internode = kwargs.get("num_rdma_bytes", 0) > 0
+    sizes = {}
+    kinds = ("nvl", "rdma") if internode else ("nvl",)
+    for kind in kinds:
+        key = f"num_{kind}_bytes"
+        current = int(kwargs.get(key, 0))
+        if current >= (1 << 31) - 1:
+            raise ValueError(f"DeepEP HT {key}={current} must be below INT_MAX")
+        target = current
+        limit = max(current, _MAX_AUTO_BUFFER_BYTES)
+        for phase, config in (("dispatch", dispatch_cfg), ("combine", combine_cfg)):
+            get_hint = getattr(config, f"get_{kind}_buffer_size_hint")
+            hint = int(get_hint(hidden_bytes, num_ranks))
+            if hint <= limit:
+                target = max(target, hint)
+                continue
+            required = None
+            if internode and kind == "nvl":
+                required = _internode_nvl_bytes(
+                    config,
+                    hint,
+                    sms,
+                    num_ranks,
+                    hidden_bytes,
+                    topk,
+                    dispatch=phase == "dispatch",
+                )
+            if required is None or required > limit:
+                raise ValueError(
+                    f"DeepEP HT {phase} {key} cannot fit safely below INT_MAX: "
+                    f"hint={hint}, required={required}, limit={limit}, sms={sms}, "
+                    f"ep={num_ranks}, hidden_bytes={hidden_bytes}. "
+                    "Reduce VLLM_HCU_DEEPEP_NUM_SMS."
+                )
+            if required > target:
+                target = limit
+        if target > current:
             logger.info(
-                "HCU DeepEP HT raised num_rdma_bytes %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
-                cur_rdma,
-                target_rdma,
+                "HCU DeepEP HT raised %s %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
+                key,
+                current,
+                target,
                 sms,
                 num_ranks,
                 hidden_bytes,
             )
-            kwargs["num_rdma_bytes"] = target_rdma
+            sizes[key] = target
+    kwargs.update(sizes)
 
 
 def _is_missing_deep_ep(exc: ModuleNotFoundError) -> bool:

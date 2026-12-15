@@ -112,6 +112,7 @@ def test_seed_output_state_primes_detokenizer_and_preserves_utf8_remainder():
 
 
 def test_proxy_eligibility_matrix(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
     base = {
         "model": "qwen38-next",
@@ -121,6 +122,11 @@ def test_proxy_eligibility_matrix(monkeypatch):
     }
     assert proxy_ft.eligible("/v1/completions", base) is True
     assert proxy_ft.eligible("/v1/completions", {**base, "prompt": [1, 2, 3]}) is True
+    for disabled in ("0", "false", "off", "no"):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", disabled)
+        assert not proxy_ft.eligible("/v1/completions", base)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert proxy_ft.eligible("/v1/completions", base)
 
     # Disabled via env
     monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "0")
@@ -707,16 +713,25 @@ def test_worker_empty_block_and_multipeer_stale_recv_errors():
         pull_tasks_count=2,
         failed=False,
     )
-    pull_metas = {"peer0": shared_meta, "peer1": shared_meta}
-    worker._handle_failed_recv(pull_metas, ["peer0"], "timeout")
+    first_peer = {"req-abandoned": shared_meta}
+    second_peer = first_peer.copy()
+    worker.process_pulling_result(
+        SimpleNamespace(err_reqs=["req-abandoned"], err_msg="timeout", ok_reqs=[]),
+        first_peer,
+    )
+    worker._handle_failed_recv(first_peer, list(first_peer), "FINISH")
+    assert not first_peer
     assert shared_meta.pull_tasks_count == 1
     assert "req-abandoned" not in worker.finished_recving_reqs
-    worker._handle_failed_recv(pull_metas, ["peer1"], "timeout")
+    worker.process_pulling_result(
+        SimpleNamespace(err_reqs=[], ok_reqs=["req-abandoned"]), second_peer
+    )
+    assert not second_peer
     assert shared_meta.pull_tasks_count == 0
     assert "req-abandoned" in worker.finished_recving_reqs
 
 
-def test_proxy_script_imports_first_token_bridge():
+def test_proxy_script_imports_first_token_bridge(monkeypatch):
     spec = importlib.util.spec_from_file_location("mooncake_proxy_hcu_c3", PROXY_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -725,6 +740,36 @@ def test_proxy_script_imports_first_token_bridge():
         spec.loader.exec_module(mod)
         assert mod.eligible is proxy_ft.eligible
         assert mod.stream_first_token is proxy_ft.stream_first_token
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+
+        async def run():
+            async def request_json():
+                return {"prompt": [1, 2], "stream": True, "max_tokens": 8}
+
+            async def decode_chunks():
+                yield b"data: ordinary decode\n\n"
+
+            prefill = _FakeClient(post_handler=lambda *_: _FakeResponse())
+            response = _FakeResponse()
+            response.aiter_bytes = decode_chunks
+            decode = _FakeClient(stream_handler=lambda *_: response)
+            state = mod.app.state
+            state.ready = asyncio.Event()
+            state.ready.set()
+            producer = {"client": prefill, "bootstrap_addr": "host", "dp_engine_id": {0: "p"}}
+            state.prefill_iterator = iter([(producer, 0)])
+            state.decode_iterator = iter([0])
+            state.decode_clients = [{"client": decode}]
+            request = SimpleNamespace(app=mod.app, json=request_json)
+            stream = await mod._handle_completions("/v1/completions", request)
+            assert [chunk async for chunk in stream.body_iterator] == [
+                b"data: ordinary decode\n\n"
+            ]
+            for _, body, _ in (prefill.posts[0], decode.streams[0]):
+                assert ft.FIRST_TOKEN_KEY not in body["kv_transfer_params"]
+
+        asyncio.run(run())
     finally:
         sys.modules.pop(spec.name, None)
 

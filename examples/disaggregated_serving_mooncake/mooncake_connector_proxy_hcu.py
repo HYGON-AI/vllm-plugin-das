@@ -88,20 +88,21 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
                 )
                 response.raise_for_status()
                 data = response.json()
-                if not data:
-                    raise RuntimeError(
-                        f"bootstrap {prefill_client['bootstrap_addr']} returned "
-                        "an empty dp_rank map"
-                    )
+                engines = {int(rank): entry["engine_id"] for rank, entry in data.items()}
+                if (
+                    not engines
+                    or set(engines) != set(range(len(data)))
+                    or not all(isinstance(value, str) and value.strip() for value in engines.values())
+                ):
+                    raise ValueError("invalid bootstrap DP engine map")
             except Exception as e:
                 print(f"Waiting for prefiller {prefill_client['url']}: {e!r}", flush=True)
                 await asyncio.sleep(1)
                 continue
             break
 
-        for dp_rank, dp_entry in data.items():
-            prefill_client["dp_engine_id"][int(dp_rank)] = dp_entry["engine_id"]
-        dp_size = len(data)
+        prefill_client["dp_engine_id"] = engines
+        dp_size = len(engines)
         prefill_client["dp_size"] = dp_size
         print(f"Inited prefiller {prefill_client['url']} with dp_size={dp_size}", flush=True)
 
@@ -156,7 +157,9 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    asyncio.create_task(get_prefiller_info(app.state.prefill_clients, app.state.ready))
+    bootstrap = asyncio.create_task(
+        get_prefiller_info(app.state.prefill_clients, app.state.ready)
+    )
 
     # Initialize round-robin iterators
     app.state.prefill_iterator = prefiller_cycle(app.state.prefill_clients)
@@ -167,14 +170,14 @@ async def lifespan(app: FastAPI):
         f"and {len(app.state.decode_clients)} decode clients."
     )
 
-    yield
-
-    # Shutdown: Close all clients
-    for client_info in app.state.prefill_clients:
-        await client_info["client"].aclose()
-
-    for client_info in app.state.decode_clients:
-        await client_info["client"].aclose()
+    try:
+        yield
+    finally:
+        bootstrap.cancel()
+        with suppress(asyncio.CancelledError):
+            await bootstrap
+        for client_info in app.state.prefill_clients + app.state.decode_clients:
+            await client_info["client"].aclose()
 
 
 # Update FastAPI app initialization to use lifespan
@@ -397,14 +400,15 @@ async def _stream_guarded_by_prefill(
     chunk_task: asyncio.Future | None = None
     try:
         while True:
-            if chunk_task is None:
-                chunk_task = asyncio.ensure_future(agen.__anext__())
-            waiters = {chunk_task}
             if not prefill_task.done():
-                waiters.add(prefill_task)
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-
-            if prefill_task.done() and not prefill_task.cancelled():
+                if chunk_task is None:
+                    chunk_task = asyncio.ensure_future(agen.__anext__())
+                await asyncio.wait(
+                    {chunk_task, prefill_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+            if prefill_task.done():
+                if prefill_task.cancelled():
+                    raise RuntimeError(f"prefill leg cancelled for request {request_id}")
                 prefill_exc = prefill_task.exception()
                 if prefill_exc is not None:
                     raise RuntimeError(
@@ -412,16 +416,14 @@ async def _stream_guarded_by_prefill(
                         f"{prefill_exc!r}"
                     ) from prefill_exc
 
-            if chunk_task.done():
-                try:
-                    chunk = chunk_task.result()
-                except StopAsyncIteration:
-                    return
-                finally:
-                    chunk_task = None
-                yield chunk
+            try:
+                chunk = await chunk_task if chunk_task is not None else await agen.__anext__()
+            except StopAsyncIteration:
+                return
+            chunk_task = None
+            yield chunk
     finally:
-        if chunk_task is not None and not chunk_task.done():
+        if chunk_task is not None:
             chunk_task.cancel()
             with suppress(BaseException):
                 await chunk_task

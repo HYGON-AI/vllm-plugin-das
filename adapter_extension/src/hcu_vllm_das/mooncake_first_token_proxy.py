@@ -13,6 +13,7 @@ import json
 import logging
 import os
 
+from .environment import _MASTER_SWITCH, _flag
 from .first_token import FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, seed_token
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,8 @@ _cleanup_tasks: set[asyncio.Task] = set()
 
 
 def eligible(endpoint, data):
+    if not _flag(_MASTER_SWITCH, default=True):
+        return False
     if os.environ.get("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1") != "1":
         return False
     prompt = data.get("prompt")

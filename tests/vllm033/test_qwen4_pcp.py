@@ -4,14 +4,18 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
-
-from hcu_vllm_das import deepep_ht_sm, qwen4_pcp, qwen4_pcp_config, qwen4_pcp_mtp, qwen4_pcp_pd
+from hcu_vllm_das import (
+    deepep_ht_sm,
+    qwen4_pcp,
+    qwen4_pcp_config,
+    qwen4_pcp_mtp,
+    qwen4_pcp_pd,
+)
 
 
 def _make_config(
@@ -168,7 +172,6 @@ def test_gdn_transfer_segments_reconstructs_full_page(
     head_v = 32
     head_dim = 128
     window = 4
-    total_conv_channels = 2 * key_channels + value_channels
 
     rng = torch.Generator().manual_seed(42)
     full_q = torch.randn((window, key_channels), generator=rng, dtype=torch.bfloat16)
@@ -519,8 +522,8 @@ def test_deepep_ht_empty_sender_fix():
     ],
 )
 def test_slimquant_packed_aiter_pcp_admission(pcp_size, backend, sp_size, supported):
-    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
     parallel = FusedMoEParallelConfig(
         tp_size=1,
@@ -554,8 +557,8 @@ def test_slimquant_packed_aiter_pcp_admission(pcp_size, backend, sp_size, suppor
 
 
 def test_gdn_head_linear_sharding_matches_full_linear(monkeypatch):
-    from vllm.distributed import parallel_state
     from hcu_vllm_das.qwen4_gdn_cp import Qwen4HeadMergedLinear, Qwen4HeadRowLinear
+    from vllm.distributed import parallel_state
 
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
@@ -639,28 +642,136 @@ def test_mooncake_pcp_bootstrap_server_registers_and_queries_json():
         resp = client.post("/register", json=payload.model_dump())
         assert resp.status_code == 200, resp.text
 
+    for overrides in (
+        {"dp_rank": 1, "pcp_size": 0},
+        {"dp_rank": 1, "tp_rank": -1},
+        {"dp_rank": 1, "addr": " "},
+        {"pcp_size": 4},
+        {"qwen4_gdn_head_sharded": False},
+    ):
+        resp = client.post("/register", json=payload.model_dump() | overrides)
+        assert resp.status_code == 400, resp.text
+
     query_resp = client.get("/query")
     assert query_resp.status_code == 200, query_resp.text
     data = query_resp.json()
+    assert set(data) == {"0"}
     assert data["0"]["pcp_size"] == 2
     assert data["0"]["qwen4_gdn_head_sharded"] is True
     assert set(data["0"]["worker_addr"].keys()) == {"0", "1"}
 
 
-def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(monkeypatch):
-    """receive_kv uses vLLM 0.33 transfer_topo.handshake_target_ranks and fans out across PCP."""
+@pytest.mark.parametrize(
+    "agents",
+    [
+        {},
+        {0: {0: "p0"}},
+        {0: {0: "p0"}, 2: {0: "p2"}},
+        {0: {}, 1: {}},
+        {0: {0: "p0"}, 1: {1: "p1"}},
+        {0: {0: "p0"}, 1: {0: " "}},
+    ],
+)
+def test_mooncake_pcp_rejects_incomplete_worker_topology(agents):
+    with pytest.raises(ValueError):
+        qwen4_pcp_pd._validate_bootstrap_worker_topology(agents, 2, True)
+
+
+@pytest.mark.parametrize("head_size,expected_rank", [(1, 1), (2, 2)])
+def test_mooncake_pcp_registration_rank(monkeypatch, head_size, expected_rank):
     import asyncio
+    import json
+    from functools import partial
+
+    import httpx
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 
     qwen4_pcp_pd.apply_mooncake_pcp()
-    scheduled = []
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.vllm_config = _make_config(pcp=2)
+    worker.engine_id = "prefill"
+    worker.hostname = "127.0.0.1"
+    worker.side_channel_port = 5000
+    worker.dp_rank = worker.pp_rank = worker.pcp_rank = 0
+    worker.tp_rank = 1
+    worker.pcp_size = 2
+    worker._qwen4_gdn_head_size = head_size
+    monkeypatch.setattr(
+        mooncake_connector, "get_mooncake_bootstrap_addr", lambda config: ("127.0.0.1", 8000)
+    )
+    posted = []
 
-    def fake_create_task(coro):
-        scheduled.append(coro)
-        coro.close()
-        return MagicMock()
+    def register(request):
+        posted.append(json.loads(request.content))
+        return httpx.Response(200)
 
-    monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(register))
+    )
+    asyncio.run(worker.register_worker_with_bootstrap())
+    assert len(posted) == 1
+    assert posted[0]["tp_rank"] == expected_rank
+    assert posted[0]["qwen4_gdn_head_sharded"] == (head_size > 1)
+
+
+def test_mooncake_pcp_bootstrap_publishes_only_complete_queries(monkeypatch):
+    import asyncio
+    from functools import partial
+
+    import httpx
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._remote_agents = {}
+    worker._tp_size = {}
+    worker._remote_pcp_info = {}
+    worker._remote_qwen4_head_sharded = {}
+    worker._pending_bootstrap_queries = {}
+    data = {
+        "0": {"engine_id": "regular", "worker_addr": {0: {0: "p0"}}},
+        "1": {
+            "engine_id": "sharded",
+            "worker_addr": {0: {0: "p1"}, 2: {0: "p2"}},
+            "pcp_size": 2,
+            "qwen4_gdn_head_sharded": True,
+        },
+    }
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=data))
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport)
+    )
+
+    async def query():
+        addr = "http://bootstrap"
+        event = asyncio.Event()
+        worker._pending_bootstrap_queries[addr] = event
+        await worker._connect_to_prefiller_bootstrap(addr)
+        assert event.is_set()
+        assert addr not in worker._pending_bootstrap_queries
+
+    asyncio.run(query())
+    assert not worker._remote_agents
+    assert not worker._tp_size
+    assert not worker._remote_pcp_info
+    assert not worker._remote_qwen4_head_sharded
+    data["1"]["worker_addr"] = {0: {0: "p1"}, 1: {0: "p2"}}
+    asyncio.run(query())
+    assert worker._tp_size == {"regular": 1, "sharded": 1}
+    assert worker._remote_pcp_info == {"regular": 1, "sharded": 2}
+    assert worker._remote_qwen4_head_sharded == {"regular": False, "sharded": True}
+    assert worker._remote_agents["sharded"] == data["1"]["worker_addr"]
+
+
+def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners():
+    """receive_kv uses vLLM 0.33 transfer_topo.handshake_target_ranks and fans out across PCP."""
+    import asyncio
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
     seen_addrs = []
 
     async def fake_recv(addr, pull_metas):
@@ -682,14 +793,20 @@ def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(monkeypatch):
     worker.receive_kv_from_single_worker = fake_recv
 
     pull_meta = SimpleNamespace(pull_tasks_count=0)
-    worker.receive_kv("eng-p", {"req-1": pull_meta})
-    assert pull_meta.pull_tasks_count == 2
-    assert len(scheduled) == 2
+
+    async def run():
+        worker.receive_kv("eng-p", {"req-1": pull_meta})
+        assert pull_meta.pull_tasks_count == 2
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert sorted(seen_addrs) == ["tcp://p:5000", "tcp://p:5001"]
 
 
 def test_mooncake_pcp_producer_need_send_counts_decoder_pcp_ranks():
     """P PCP=2 -> D PCP=2 (TP=1, PP=1): producer need_send must be 2, not 1."""
     import asyncio
+
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 
     qwen4_pcp_pd.apply_mooncake_pcp()

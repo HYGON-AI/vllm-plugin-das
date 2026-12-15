@@ -18,16 +18,16 @@ This module provides:
 
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
-import logging
 from math import prod
 from typing import Any
 
 import msgspec
 
-from .qwen4_pcp_config import is_qwen4_pcp, qwen4_gdn_head_size
+from .qwen4_pcp_config import qwen4_gdn_head_size
 
 logger = logging.getLogger(f"vllm.{__name__}")
 
@@ -173,8 +173,10 @@ def _validate_bootstrap_worker_topology(
     pcp_size: int,
     head_sharded: bool,
 ) -> None:
-    if pcp_size <= 1:
-        return
+    if type(pcp_size) is not int or pcp_size < 1 or type(head_sharded) is not bool:
+        raise ValueError("Invalid Mooncake PCP metadata")
+    if head_sharded and pcp_size == 1:
+        raise ValueError("Mooncake head sharding requires pcp_size > 1")
     if not worker_addr:
         raise ValueError("Mooncake bootstrap returned empty worker_addr for PCP engine")
     if head_sharded and len(worker_addr) % pcp_size != 0:
@@ -182,6 +184,17 @@ def _validate_bootstrap_worker_topology(
             "Mooncake PCP head-sharded bootstrap worker count "
             f"{len(worker_addr)} is not divisible by pcp_size={pcp_size}"
         )
+    if worker_addr.keys() != set(range(len(worker_addr))):
+        raise ValueError("Mooncake bootstrap requires contiguous worker ranks")
+    pp_ranks = set(range(len(worker_addr[0])))
+    if not pp_ranks or any(peers.keys() != pp_ranks for peers in worker_addr.values()):
+        raise ValueError("Mooncake bootstrap requires complete PP ranks")
+    if any(
+        not isinstance(addr, str) or not addr.strip()
+        for peers in worker_addr.values()
+        for addr in peers.values()
+    ):
+        raise ValueError("Mooncake bootstrap returned an invalid worker address")
 
 
 def _build_qwen4_head_transfer_regions(
@@ -296,6 +309,15 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     async def _register_worker(self, payload):
         from fastapi import HTTPException
 
+        if (
+            payload.pcp_size < 1
+            or (payload.qwen4_gdn_head_sharded and payload.pcp_size == 1)
+            or min(payload.dp_rank, payload.tp_rank, payload.pp_rank) < 0
+            or not payload.addr.strip()
+        ):
+            raise HTTPException(
+                status_code=400, detail="Invalid Mooncake worker metadata"
+            )
         if payload.dp_rank not in self.workers:
             self.workers[payload.dp_rank] = Qwen4PCPEngineEntry(
                 engine_id=payload.engine_id,
@@ -399,14 +421,13 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             from vllm.distributed import get_pcp_group
 
             self.pcp_rank = int(get_pcp_group().rank_in_group)
-        self.bootstrap_tp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
         self._qwen4_gdn_head_size = qwen4_gdn_head_size(vllm_config)
         self._qwen4_gdn_layouts: dict[str, GDNLayout] = {}
         self._remote_qwen4_head_sharded: dict[Any, bool] = {}
         self._remote_pcp_info: dict[Any, int] = {}
         self._skip_bootstrap_registration = (
             self.pcp_size > 1
-            and self.is_kv_producer
+            and not self.is_kv_consumer
             and self._qwen4_gdn_head_size == 1
             and self.pcp_rank != 0
         )
@@ -427,6 +448,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         ) <= 1:
             return await orig_register_bootstrap(self)
         import asyncio
+
         import httpx
 
         host, port = mc_mod.get_mooncake_bootstrap_addr(self.vllm_config)
@@ -435,7 +457,11 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         payload = Qwen4PCPRegisterWorkerPayload(
             engine_id=self.engine_id,
             dp_rank=self.dp_rank,
-            tp_rank=self.bootstrap_tp_rank,
+            tp_rank=(
+                self.tp_rank * self.pcp_size + self.pcp_rank
+                if self._qwen4_gdn_head_size > 1
+                else self.tp_rank
+            ),
             pp_rank=self.pp_rank,
             addr=worker_addr,
             pcp_size=self.pcp_size,
@@ -473,10 +499,9 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
 
     @wraps(orig_register_kv)
     def register_kv_caches(self, kv_caches):
-        orig_register_kv(self, kv_caches)
         self._qwen4_gdn_layouts = {}
         if not _is_qwen4_model_config(getattr(self, "model_config", None)):
-            return
+            return orig_register_kv(self, kv_caches)
         from vllm.v1.kv_cache_interface import MambaSpec
 
         for layer_name in kv_caches:
@@ -494,10 +519,12 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                     list(layer_spec.shapes[1]),
                     layer_spec.dtypes[1].itemsize,
                 )
+        return orig_register_kv(self, kv_caches)
 
     @wraps(orig_connect_bootstrap)
     async def connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         import asyncio
+
         import httpx
 
         url = remote_bootstrap_addr + "/query"
@@ -517,8 +544,15 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                         await asyncio.sleep(retry_delay)
                 response.raise_for_status()
                 data: dict = response.json()
-                for _, dp_entry in data.items():
+                entries = {}
+                for dp_entry in data.values():
                     remote_engine_id = dp_entry["engine_id"]
+                    if (
+                        not isinstance(remote_engine_id, str)
+                        or not remote_engine_id.strip()
+                        or remote_engine_id in entries
+                    ):
+                        raise ValueError("Invalid or duplicate Mooncake engine_id")
                     worker_addr = {
                         int(tp_rank): {
                             int(pp_rank): addr
@@ -526,25 +560,24 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                         }
                         for tp_rank, tp_entry in dp_entry["worker_addr"].items()
                     }
-                    remote_pcp_size = int(dp_entry.get("pcp_size", 1))
-                    remote_head_sharded = bool(
-                        dp_entry.get("qwen4_gdn_head_sharded", False)
-                    )
+                    remote_pcp_size = dp_entry.get("pcp_size", 1)
+                    remote_head_sharded = dp_entry.get("qwen4_gdn_head_sharded", False)
                     _validate_bootstrap_worker_topology(
                         worker_addr, remote_pcp_size, remote_head_sharded
                     )
-                    self._remote_agents[remote_engine_id] = worker_addr
-                    self._remote_qwen4_head_sharded[remote_engine_id] = (
-                        remote_head_sharded
+                    entries[remote_engine_id] = (
+                        worker_addr,
+                        remote_pcp_size,
+                        remote_head_sharded,
                     )
-                    self._remote_pcp_info[remote_engine_id] = remote_pcp_size
-                    num_virtual = len(worker_addr)
-                    self._tp_size[remote_engine_id] = (
-                        num_virtual // remote_pcp_size
-                        if remote_head_sharded and remote_pcp_size > 1
-                        else num_virtual
+                for engine_id, (agents, pcp_size, sharded) in entries.items():
+                    self._remote_qwen4_head_sharded[engine_id] = sharded
+                    self._remote_pcp_info[engine_id] = pcp_size
+                    self._tp_size[engine_id] = (
+                        len(agents) // pcp_size if sharded else len(agents)
                     )
-        except Exception as exc:
+                    self._remote_agents[engine_id] = agents
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.error(
                 "Failed to connect to bootstrap server %s (%s: %s)",
                 remote_bootstrap_addr,
@@ -559,10 +592,13 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
 
     @wraps(orig_receive_kv)
     def receive_kv(self, remote_engine_id, pull_metas):
-        remote_pcp_size = getattr(self, "_remote_pcp_info", {}).get(remote_engine_id, 1)
-        remote_head_sharded = getattr(
-            self, "_remote_qwen4_head_sharded", {}
-        ).get(remote_engine_id, False)
+        remote_pcp_size = self._remote_pcp_info.get(remote_engine_id)
+        remote_head_sharded = self._remote_qwen4_head_sharded.get(remote_engine_id)
+        if remote_pcp_size is None or remote_head_sharded is None:
+            self._handle_failed_recv(
+                pull_metas, list(pull_metas), "Missing Mooncake bootstrap metadata"
+            )
+            return
         if remote_pcp_size <= 1 or not remote_head_sharded:
             return orig_receive_kv(self, remote_engine_id, pull_metas)
         import asyncio
