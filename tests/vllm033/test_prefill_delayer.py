@@ -170,6 +170,7 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     )
     engine.scheduler = SimpleNamespace(
         kv_cache_manager=_manager(),
+        requests={"finished": object(), "running": object()},
         has_requests=lambda: False,
         schedule=Mock(),
         update_from_output=Mock(return_value={}),
@@ -201,15 +202,18 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     monkeypatch.setattr(pd, "_compile_schedule", lambda original: original)
     pd.install(engine, 100)
     controller = getattr(engine, pd._ATTR)
+    controller.unpaired_requests.update(engine.scheduler.requests)
 
     def complete():
         assert controller.finalized, "must agree before blocking on old GPU work"
+        del engine.scheduler.requests["finished"]
         return object()
 
     future = SimpleNamespace(result=complete)
     engine.batch_queue.append((future, object(), future))
     assert engine._has_global_unfinished_reqs(False)
     outputs, executed = engine.step_fn()
+    assert controller.unpaired_requests == {"running"}
     assert outputs == {} and not executed
     assert not engine.batch_queue
     engine.execute_dummy_batch()
@@ -587,13 +591,11 @@ def _paired_running_chunk_worker(rank, init_path, output_dir):
         controller.finalize(scheduled_tokens)
         controller.end()
 
-    controller.unpaired_requests.intersection_update({})
     with open(f"{output_dir}/running-chunk-{rank}.json", "w") as stream:
         json.dump(
             {
                 "admitted_at": admitted_at,
                 "timeouts": controller.counts["timeouts"],
-                "unpaired_after_finish": list(controller.unpaired_requests),
             },
             stream,
         )
@@ -613,7 +615,6 @@ def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tm
     assert rank0["admitted_at"][2][2] == ["req_long"]
     assert rank0["admitted_at"][3][2] == ["req_long"]
     assert rank0["timeouts"] == 1
-    assert rank0["unpaired_after_finish"] == []
 
 
 def test_running_chunk_exemption_recorded_on_timeout_and_preserved_across_all_ready():
@@ -723,6 +724,13 @@ def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode, backend):
     proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, backend, str(out)))
     proc.start()
     proc.join(timeout=120)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5)
+        pytest.fail(f"spawn child timed out after 120s for mode={mode}, backend={backend}")
     assert proc.exitcode == 0, f"spawn child failed for mode={mode}, backend={backend}"
     res = json.loads(out.read_text())
     assert res["installed_after_init"] is False
