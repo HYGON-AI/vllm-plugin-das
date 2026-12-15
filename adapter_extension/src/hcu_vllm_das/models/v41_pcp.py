@@ -156,7 +156,12 @@ _HOST_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
 
 
 class HcuV41HostDecoderLayer(native.DeepseekV4DecoderLayer):
-    __init__ = _HOST_DECODER_INIT
+    def __init__(self, *args, **kwargs):
+        _HOST_DECODER_INIT(self, *args, **kwargs)
+        cfg = args[0] if args else kwargs['vllm_config']
+        from ..moe.router_stagger import bind_router
+
+        bind_router(cfg, self.ffn)
 
 
 _HOST_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
