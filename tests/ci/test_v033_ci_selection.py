@@ -170,6 +170,8 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn(deepgemm, test_files('portable'))
         self.assertEqual(set(test_files('device')), {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm033').glob('*_hcu.py')
+        } | {
+            p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm033/gfx936').glob('*_hcu.py')
         } | {'tests/vllm033/test_slimquant.py',
              'tests/vllm033/test_minimax31_prefill_gpu.py',
              'tests/vllm033/test_minimax31_online_markov.py',
