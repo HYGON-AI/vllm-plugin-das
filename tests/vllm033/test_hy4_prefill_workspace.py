@@ -53,6 +53,8 @@ def test_two_pcp_segments_read_one_longest_context():
     builder, common, original = case()
     result = coalesce(builder, common, original)
     assert result is not original
+    assert result.hcu_workspace_dedup is True
+    assert not getattr(original, 'hcu_workspace_dedup', False)
     assert [int(c.chunk_tot_seqlen) for c in original.prefill.chunks] == [164189]
     chunk, = result.prefill.chunks
     assert chunk.chunk_tot_seqlen == 84835

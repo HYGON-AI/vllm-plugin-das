@@ -1,0 +1,406 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Qwen4 PLE loader overrides; execution kernels remain upstream."""
+
+from collections.abc import Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from math import isfinite
+
+import torch
+from torch import nn
+from transformers import Qwen4ExpTextConfig
+from vllm.config import get_current_vllm_config
+from vllm.distributed import get_etp_group, get_tp_group
+from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+)
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.parameter import PerTensorScaleParameter
+from vllm.models.qwen4_exp.amd.ple_layer import (
+    Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding,
+)
+from vllm.models.qwen4_exp.common.ngram_embedding import (
+    Qwen4ExpPLEDeviceEmbedding,
+    Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLENvFp4EmbeddingMethod,
+    Qwen4ExpPLEPinnedHostEmbedding,
+)
+from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
+from vllm.utils.math_utils import round_up
+
+logger = init_logger(__name__)
+
+_PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
+
+
+def _validate_checkpoint(model):
+    from .ple import validate_ple_checkpoint
+
+    validate_ple_checkpoint(model)
+    for layer in model.modules():
+        if isinstance(layer, HcuQwen4NGramEmbedding):
+            layer._complete_hash_buffer_reload()
+
+
+def ple_weight_update(model, action):
+    """Keep one checkpoint ledger across a trainer's start/update/finish RPCs."""
+    from .ple import begin_ple_checkpoint, end_ple_checkpoint, restore_pending_reload
+
+    if action == "start":
+        if getattr(model, "_hcu_ple_update_state", None) is not None:
+            raise RuntimeError("PLE weight update is already active")
+        begin_ple_checkpoint(model)
+        model._hcu_ple_update_state = {}
+    elif getattr(model, "_hcu_ple_update_state", None) is not None:
+        if action == "validate":
+            _validate_checkpoint(model)
+        else:
+            try:
+                if action == "abort":
+                    restore_pending_reload(model)
+            finally:
+                end_ple_checkpoint(model)
+                del model._hcu_ple_update_state
+
+
+@contextmanager
+def ple_checkpoint_loading(model=None):
+    """Keep checkpoint coverage and scale agreement across child-loader reentry."""
+    if _PLE_CHECKPOINT_LOAD.get() is not None:
+        yield
+        return
+    session = getattr(model, "_hcu_ple_update_state", None)
+    token = _PLE_CHECKPOINT_LOAD.set({} if session is None else session)
+    try:
+        if model is not None and session is None:
+            from .ple import begin_ple_checkpoint
+
+            begin_ple_checkpoint(model)
+        yield
+        if model is not None and session is None:
+            _validate_checkpoint(model)
+    except Exception:
+        if model is not None and session is None:
+            from .ple import restore_pending_reload
+
+            restore_pending_reload(model)
+        raise
+    finally:
+        if model is not None and session is None:
+            from .ple import end_ple_checkpoint
+
+            end_ple_checkpoint(model)
+        _PLE_CHECKPOINT_LOAD.reset(token)
+
+
+def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
+    """Global and split keys share one replicated scale for the whole table."""
+    if loaded_weight.numel() != 1:
+        raise ValueError("PLE global scale must contain one value")
+    scale = loaded_weight.to(dtype=parameter.dtype).item()
+    if not isfinite(scale) or scale <= 0:
+        raise ValueError("PLE global scale must be positive and finite")
+    if name in scalar_scales and scalar_scales[name] != scale:
+        raise ValueError("PLE scalar FP8 scales must agree across checkpoint shards")
+    scalar_scales[name] = scale
+    parameter.weight_loader(parameter, loaded_weight)
+
+
+class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
+    def __init__(
+        self,
+        config: Qwen4ExpTextConfig,
+        embedding_dim: int,
+        ple_dense_layer_id: int,
+        max_total_tokens: int,
+        prefix: str,
+        layer_name: str,
+        *,
+        data_parallel_rank: int = 0,
+        quant_config: QuantizationConfig | None = None,
+        params_dtype: torch.dtype | None = None,
+        use_sequence_parallel: bool = False,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.use_sequence_parallel = use_sequence_parallel
+        self.embedding_dim = embedding_dim
+        self.layer_name = layer_name
+        self.ngram_size = int(config.ngram_size)
+        self.heads_per_ngram = int(config.heads_per_ngram)
+        self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        if self.ngram_size < 2:
+            raise ValueError(f"ngram_size must be >= 2, got {self.ngram_size}")
+        if self.heads_per_ngram <= 0:
+            raise ValueError(f"heads_per_ngram must be > 0, got {self.heads_per_ngram}")
+        if embedding_dim % self.ngram_heads:
+            raise ValueError(
+                "ple_embed_dim must be divisible by total ngram heads: "
+                f"{embedding_dim} % {self.ngram_heads} != 0"
+            )
+        self.head_dim = embedding_dim // self.ngram_heads
+        self.eos_token_id = int(config.eos_token_id)
+        self.unigram_vocab_size = int(config.vocab_size)
+        self.split_ngram_parts = int(getattr(config, "split_ngram_parts", 512))
+        if self.split_ngram_parts <= 0:
+            raise ValueError("split_ngram_parts must be positive")
+
+        multipliers = self._make_layer_multipliers(
+            ngram_size=self.ngram_size,
+            unigram_vocab_size=self.unigram_vocab_size,
+            seed=int(getattr(config, "seed", 1234)),
+            ple_dense_layer_id=ple_dense_layer_id,
+        )
+        self.register_buffer(
+            "layer_multipliers",
+            torch.tensor(multipliers, dtype=torch.long),
+            persistent=True,
+        )
+
+        sizes, offsets, total_vocab_size = self._make_vocab_layout(
+            ngram_vocab_size_base=int(config.ngram_vocab_size_base),
+            ngram_heads=self.ngram_heads,
+            ple_dense_layer_id=ple_dense_layer_id,
+        )
+        self.register_buffer(
+            "ngram_heads_vocab_sizes",
+            torch.tensor(sizes, dtype=torch.long),
+            persistent=True,
+        )
+        self.register_buffer(
+            "ngram_heads_offsets",
+            torch.tensor(offsets, dtype=torch.long),
+            persistent=True,
+        )
+        divisor = int(config.make_ngram_vocab_size_divisible_by)
+        padded_vocab_size = round_up(total_vocab_size, divisor)
+        if params_dtype is None:
+            params_dtype = torch.get_default_dtype()
+        embedding_prefix = f"{prefix}.ngram_embedding"
+        embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+            quant_config,
+            embedding_prefix,
+            getattr(config, "ple_embedding_dtype", None),
+            split_ngram_parts=self.split_ngram_parts,
+        )
+        if isinstance(embedding_quant_method, Qwen4ExpPLENvFp4EmbeddingMethod):
+            raise NotImplementedError(
+                "NVFP4 Qwen4Exp PLE tables are not supported on ROCm yet; use a "
+                "checkpoint with a BF16 or FP8 PLE table."
+            )
+        engram_config = get_current_vllm_config().engram_config
+        embedding_cls = (
+            Qwen4ExpPLEPinnedHostEmbedding
+            if engram_config is not None and engram_config.cpu_offload
+            else Qwen4ExpPLEDeviceEmbedding
+        )
+        # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
+        self.use_reduce_scatter = (
+            self.use_sequence_parallel
+            and get_etp_group().world_size == get_tp_group().world_size
+        )
+        self.ngram_embedding = embedding_cls(
+            padded_vocab_size,
+            self.head_dim,
+            params_dtype=params_dtype,
+            padding_size=divisor,
+            prefix=embedding_prefix,
+            embedding_method=embedding_quant_method,
+            num_ngram_heads=self.ngram_heads,
+            max_total_tokens=max_total_tokens,
+            data_parallel_rank=data_parallel_rank,
+            reduce_results=not self.use_reduce_scatter,
+        )
+        logger.info(
+            "Initialized AMD PLE embedding %s: "
+            "quantization_config=%s, quantization_method=%s, "
+            "weight_dtype=%s, weight_device=%s, pinned=%s",
+            embedding_prefix,
+            type(quant_config).__name__,
+            type(embedding_quant_method).__name__,
+            self.ngram_embedding.weight.dtype,
+            self.ngram_embedding.weight.device,
+            self.ngram_embedding.weight.is_pinned(),
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return full embeddings or a token shard after combining vocabulary owners."""
+        input_ids = input_ids.reshape(-1)
+        ngram_ids = input_ids.new_empty(
+            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
+        )
+        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            ngram_ids,
+            self.layer_name,
+        )
+        embedding = self.ngram_embedding
+        if embedding.supports_prefetch:
+            output = ngram_ids.new_empty(
+                (ngram_ids.shape[0], self.embedding_dim),
+                dtype=embedding.embedding_method.lookup_dtype(embedding),
+            )
+            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
+                ngram_ids,
+                output,
+                self.layer_name,
+            )
+        else:
+            output = ngram_ids.new_empty(
+                (ngram_ids.shape[0], self.embedding_dim),
+                dtype=embedding.params_dtype,
+            )
+            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
+                ngram_ids,
+                output,
+                self.layer_name,
+            )
+        if not self.use_sequence_parallel:
+            return output
+        return self._sp_shard_embeddings(output)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        with ple_checkpoint_loading(self):
+            return self._load_weights(weights)
+
+    def _complete_hash_buffer_reload(self):
+        """Keep optional, omitted buffers out of uninitialized staging storage."""
+        info = get_layerwise_info(self)
+        if info.kernel_tensors is None or not info.loaded_weights:
+            return
+        retained = info.kernel_tensors[1]
+        supplied = {name for name, _ in info.loaded_weights}
+        for name in (
+            "layer_multipliers",
+            "ngram_heads_offsets",
+            "ngram_heads_vocab_sizes",
+        ):
+            if name not in supplied:
+                buffer = self.get_buffer(name)
+                buffer.weight_loader(buffer, retained[name])
+
+    def _load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load hash buffers and checkpoint-split embedding rows."""
+        persistent_buffers = {
+            "layer_multipliers": self.layer_multipliers,
+            "ngram_heads_offsets": self.ngram_heads_offsets,
+            "ngram_heads_vocab_sizes": self.ngram_heads_vocab_sizes,
+        }
+        loaded: set[str] = set()
+        regular_weights: list[tuple[str, torch.Tensor]] = []
+        scale_load = _PLE_CHECKPOINT_LOAD.get()
+        load_state = {} if scale_load is None else scale_load.setdefault(self, {})
+        scalar_scales = load_state.setdefault("scales", {})
+        supplied_buffers = load_state.setdefault("buffers", set())
+        shard_prefix = "ngram_embedding.shard_"
+        embedding = self.ngram_embedding
+        record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
+        if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
+            get_layerwise_info(embedding).restore_device = torch.device("cpu")
+
+        for name, loaded_weight in weights:
+            leaf_name = name.rsplit(".", 1)[-1]
+            if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
+                continue
+            if name in persistent_buffers:
+                if name in supplied_buffers:
+                    raise ValueError(f"Duplicate PLE checkpoint buffer: {name}")
+                supplied_buffers.add(name)
+                buffer = persistent_buffers[name]
+                if buffer.shape != loaded_weight.shape:
+                    raise ValueError(
+                        f"Shape mismatch for {name}: expected "
+                        f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
+                    )
+                weight_loader = getattr(buffer, "weight_loader", default_weight_loader)
+                weight_loader(buffer, loaded_weight)
+                loaded.add(name)
+                continue
+            if name.startswith(shard_prefix):
+                shard_text, separator, parameter_name = name[
+                    len(shard_prefix) :
+                ].partition(".")
+                if not separator or not shard_text.isdigit():
+                    regular_weights.append((name, loaded_weight))
+                    continue
+                shard_index = int(shard_text)
+                if shard_index >= self.split_ngram_parts:
+                    raise ValueError(
+                        f"PLE embedding shard index {shard_index} exceeds "
+                        f"split_ngram_parts={self.split_ngram_parts}"
+                    )
+                embedding = self.ngram_embedding
+                parameter = embedding.get_parameter(parameter_name)
+                if isinstance(parameter, PerTensorScaleParameter):
+                    _load_scalar_scale(
+                        parameter, loaded_weight, parameter_name, scalar_scales
+                    )
+                    loaded.add(f"ngram_embedding.{parameter_name}")
+                    continue
+                if getattr(parameter, "output_dim", None) != 0:
+                    raise ValueError(
+                        f"PLE shard parameter {parameter_name!r} must be row-sharded"
+                    )
+                shard_size = (
+                    embedding.org_vocab_size + self.split_ngram_parts - 1
+                ) // self.split_ngram_parts
+                checkpoint_start = shard_index * shard_size
+                expected_rows = max(
+                    0,
+                    min(shard_size, embedding.org_vocab_size - checkpoint_start),
+                )
+                expected_shape = (expected_rows, *parameter.shape[1:])
+                if tuple(loaded_weight.shape) != expected_shape:
+                    raise ValueError(
+                        f"Shape mismatch for PLE embedding shard {shard_index}: "
+                        f"expected {expected_shape}, got "
+                        f"{tuple(loaded_weight.shape)}"
+                    )
+                loaded.add(f"ngram_embedding.{parameter_name}")
+                if record_rows is not None:
+                    record_rows(
+                        embedding, parameter_name, checkpoint_start, expected_rows
+                    )
+                if (
+                    PLEVocabParallelEmbedding._compute_shard_overlap(
+                        embedding,
+                        checkpoint_start=checkpoint_start,
+                        checkpoint_rows=expected_rows,
+                    )
+                    is None
+                ):
+                    continue
+                parameter.weight_loader(
+                    parameter,
+                    loaded_weight,
+                    checkpoint_start=checkpoint_start,
+                )
+                continue
+            if name == "ngram_embedding.weight_scale" and isinstance(
+                embedding.weight_scale, PerTensorScaleParameter
+            ):
+                _load_scalar_scale(
+                    embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
+                )
+                loaded.add(name)
+                continue
+            if record_rows is not None and name in (
+                "ngram_embedding.weight",
+                "ngram_embedding.weight_scale",
+            ):
+                record_rows(embedding, name.removeprefix("ngram_embedding."))
+            regular_weights.append((name, loaded_weight))
+
+        if regular_weights:
+            loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
+        return loaded

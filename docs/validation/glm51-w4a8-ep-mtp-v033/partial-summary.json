@@ -1,0 +1,15 @@
+{
+  "scope": "partial cached predictions; original evaluation interrupted; no new inference",
+  "scorer": "EvalScope 1.15.1 HumanevalAdapter._postprocess + check_correctness; timeout=4",
+  "prediction_sha256": "8563f61fb1044803753b87b0314a8dcaefbb70d92d2403ec53eed0004518e41e",
+  "requested": 164,
+  "available": 160,
+  "correct": 155,
+  "accuracy_completed": 0.96875,
+  "missing": [
+    "HumanEval/130",
+    "HumanEval/132",
+    "HumanEval/137",
+    "HumanEval/145"
+  ]
+}

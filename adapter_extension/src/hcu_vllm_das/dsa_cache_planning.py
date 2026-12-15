@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Plan independent PCP pools before Core converts byte budgets to blocks."""
+import sys
+from dataclasses import replace
+from functools import wraps
+
+from vllm.logger import init_logger
+from vllm.v1.core import kv_cache_planning as planning
+
+from .dsa_cache_pools import IndependentDSACacheBuilder, _pool_demands, _sizing
+
+logger = init_logger(__name__)
+_native_plan = planning.get_kv_cache_configs
+
+
+def _fits_one(sizing, budget, override):
+    if override is not None:
+        return sizing.units <= override
+    return sizing.layout(1).total_bytes <= budget
+
+
+def _max_context(config, groups, sizing, budget, override):
+    model = config.model_config
+    original = model.max_model_len
+    low, high = 0, original
+    try:
+        while low < high:
+            mid = (low + high + 1) // 2
+            model.max_model_len = mid
+            candidate = replace(sizing, demands=_pool_demands(config, groups))
+            if _fits_one(candidate, budget, override):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+    finally:
+        model.max_model_len = original
+
+
+@wraps(_native_plan)
+def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups):
+    from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+    builder = get_kv_cache_config_builder(vllm_config)
+    if not global_kv_cache_groups or not isinstance(builder, IndependentDSACacheBuilder):
+        return _native_plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
+
+    # Layer Split requires PP=1. Every PCP rank has all groups, including
+    # receive slots for remote layers. Geometry uses the worst owner pitch.
+    names = {name for group in global_kv_cache_groups for name in group.layer_names}
+    if len(kv_cache_specs) != len(available_memory) or any(spec.keys() != names for spec in kv_cache_specs):
+        raise ValueError('Independent PCP cache workers must agree on their layer set')
+    budget = min(available_memory)
+    override = vllm_config.cache_config.num_gpu_blocks_override
+    groups = global_kv_cache_groups
+    model = vllm_config.model_config
+    sizing = _sizing(vllm_config, groups)
+    if not _fits_one(sizing, budget, override):
+        if model.original_max_model_len == -1:
+            length = _max_context(vllm_config, groups, sizing, budget, override)
+            if not length:
+                raise ValueError('Cannot auto-fit max_model_len: independent KV pools cannot hold one token')
+            logger.info('Auto-fit independent KV pools: reducing max_model_len from %d to %d',
+                        model.max_model_len, length)
+            model.max_model_len = length
+            sizing = replace(sizing, demands=_pool_demands(vllm_config, groups))
+        elif override is not None:
+            raise ValueError(f'Independent KV pools need at least {sizing.units} logical blocks, got {override}')
+        else:
+            planning._check_enough_kv_cache_memory(
+                budget, lambda: sizing.layout(1).total_bytes, model.max_model_len,
+                lambda available: _max_context(vllm_config, groups, sizing, available, None),
+            )
+
+    blocks = sizing.blocks_for_budget(budget) if override is None else override
+    plans = []
+    for _ in kv_cache_specs:
+        plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, blocks)
+        plan.kv_tp_replicas = planning.kv_cache_groups_tp_replicas(
+            groups, vllm_config.parallel_config.tensor_parallel_size,
+            vllm_config.parallel_config.decode_context_parallel_size,
+        )
+        plans.append(plan)
+    return plans
+
+
+def install_budget_planner():
+    # EngineCore imports the entry point by value. The platform selects the
+    # builder during get_global_kv_cache_groups, before the first budget plan.
+    engine = sys.modules.get('vllm.v1.engine.core')
+    for module in (planning, engine):
+        if module is not None and getattr(module, 'get_kv_cache_configs', None) is _native_plan:
+            module.get_kv_cache_configs = _plan
