@@ -937,7 +937,8 @@ def _build_qwen4_dmtp_draft_classes():
             input_embeds: torch.Tensor | None = None,
         ) -> torch.Tensor:
             if input_embeds is None:
-                input_embeds = self.embed_input_ids(input_ids) * self.input_embedding_scale
+                safe_input_ids = input_ids.clamp(0, self.config.vocab_size - 1)
+                input_embeds = self.embed_input_ids(safe_input_ids) * self.input_embedding_scale
             hidden_states = input_embeds.repeat(1, self.hc_count)
             block_output = None
             injection = None
@@ -1509,6 +1510,9 @@ def _patch_dflash2_model_and_speculator() -> None:
             )
             if num_reqs > 0:
                 self._stage1_t1_buf[:num_reqs].copy_(mtp_draft[:num_reqs, 0])
+                self._stage1_t1_buf[:num_reqs].clamp_(
+                    0, self.model.model.config.vocab_size - 1
+                )
 
             # Prepare self-managed ring KV slots for the 4 sliding-window layers
             if self._has_self_managed_kv and not (dummy_run and skip_attn_for_dummy_run):
@@ -1697,6 +1701,10 @@ def _patch_dflash2_model_and_speculator() -> None:
                 input_ids[self._mtp_slot : n_reqs * qpr : qpr].copy_(
                     self._stage1_t1_buf[:n_reqs]
                 )
+
+            # Guard against out-of-range / invalid token IDs (e.g. -1 during
+            # DP dummy_run or chunked prefill) before GPU embedding lookup.
+            input_ids.clamp_(0, self.model.model.config.vocab_size - 1)
 
             inputs_embeds = (
                 self.model.embed_input_ids(input_ids)
