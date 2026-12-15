@@ -63,7 +63,8 @@ def connector_lifecycle_methods():
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     methods = {"MooncakeConnector": ["bind_connector_metadata", "get_finished"],
                "MooncakeConnectorWorker": ["start_load_kv", "_start_load_kv", "record_send_reqs",
-                                          "get_finished", "process_pulling_result"]}
+                                          "fetch_finished_sending_reqs", "get_finished",
+                                          "process_pulling_result"]}
     body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
     for name, wanted in methods.items():
         node = classes[name]
@@ -164,15 +165,106 @@ def test_binding_without_step5_preserves_base_contract():
 
 
 def _send_worker(worker_type, monkeypatch):
+    monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "SendBlockMeta",
+                        lambda **kw: SimpleNamespace(**kw, expire_time=float("inf"), sending=0))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "envs",
                         SimpleNamespace(VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=60))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "time", __import__('time'))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "log_ttft_event",
                         lambda *args, **kwargs: None)
-    send = SimpleNamespace(p_req_id="done", local_block_ids=[], ready=asyncio.Event())
-    worker = SimpleNamespace(reqs_need_send={"x": send}, _pcp_dummy_sender=False)
+    send = SimpleNamespace(p_req_id="done", transfer_id="x", local_block_ids=[],
+                           ready=asyncio.Event(), expire_time=float("inf"), sending=0)
+    worker = SimpleNamespace(reqs_need_send={"x": send}, _pcp_dummy_sender=False,
+                             finished_sending_reqs=set(), _kv_send_error=None)
     worker.record_send_reqs = worker_type.record_send_reqs.__get__(worker)
     return worker, send
+
+
+@pytest.mark.parametrize("followup", ["cancel", "finish", "replace"])
+def test_mixed_send_registration_precedes_readiness(monkeypatch, followup):
+    import threading
+    _, worker_type = connector_lifecycle_methods()
+    worker, send = _send_worker(worker_type, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def synchronize():
+        started.set()
+        assert release.wait(5)
+
+    events = iter([SimpleNamespace(synchronize=synchronize), None])
+    worker._step5_aux = SimpleNamespace(prepare_pulls=lambda pulls: None,
+                                        prepare_send=lambda: next(events))
+    worker.is_kv_producer, worker.is_kv_consumer = True, False
+    worker.sender_loop = object()
+    tasks = []
+
+    def submit(coro, loop):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+    def start(reqs, cancelled=()):
+        worker_type.start_load_kv(worker, SimpleNamespace(
+            reqs_to_recv={}, reqs_to_send=reqs, reqs_not_processed=set(cancelled)))
+        return tasks[-1]
+
+    async def run():
+        first = start({"done": ("x", [[7]]), "new": ("y", [])})
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert not send.ready.is_set()
+            if followup == "finish":
+                await start({"new": ("y", [[9]])})
+            elif followup == "cancel":
+                await start({}, ["y"])
+            else:
+                await start({}, ["x"])
+                await start({"replacement": ("x", [])})
+        finally:
+            release.set()
+            await first
+        if followup == "replace":
+            assert not send.ready.is_set()
+            assert worker.reqs_need_send["x"].p_req_id == "replacement"
+            assert not worker.reqs_need_send["x"].ready.is_set()
+        else:
+            assert send.ready.is_set() and send.local_block_ids == [[7]]
+            if followup == "cancel":
+                assert "y" not in worker.reqs_need_send
+            else:
+                assert worker.reqs_need_send["y"].ready.is_set()
+                assert worker.reqs_need_send["y"].local_block_ids == [[9]]
+    asyncio.run(run())
+
+
+def test_failed_send_fence_reaches_worker_poll(monkeypatch):
+    _, worker_type = connector_lifecycle_methods()
+    worker, send = _send_worker(worker_type, monkeypatch)
+    worker.is_kv_producer, worker.is_kv_consumer = True, False
+    worker.sender_loop = object()
+    worker.fetch_finished_sending_reqs = worker_type.fetch_finished_sending_reqs.__get__(worker)
+
+    def fail():
+        raise RuntimeError("fence failed")
+
+    worker._step5_aux = SimpleNamespace(prepare_pulls=lambda pulls: None,
+                                        prepare_send=lambda: SimpleNamespace(synchronize=fail))
+    from concurrent.futures import Future
+    def submit(coro, loop):
+        future = Future()
+        try:
+            future.set_result(asyncio.run(coro))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+    worker_type.start_load_kv(worker, SimpleNamespace(
+        reqs_to_recv={}, reqs_to_send={"done": ("x", [[7]])}, reqs_not_processed=set()))
+    assert not send.ready.is_set()
+    with pytest.raises(RuntimeError, match="fence failed"):
+        worker_type.get_finished(worker)
 
 
 def test_completed_step5_send_is_published_before_forward_only_once(aux, monkeypatch):

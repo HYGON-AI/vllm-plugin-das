@@ -1606,6 +1606,7 @@ class MooncakeConnectorWorker:
         self.finished_sending_reqs: set[ReqId] = set()
         self.finished_recving_reqs: set[ReqId] = set()
         self._kv_load_error: str | None = None
+        self._kv_send_error: str | None = None
 
         self.xfer_stats = MooncakeKVConnectorStats()
 
@@ -1949,8 +1950,8 @@ class MooncakeConnectorWorker:
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                # An expired or cancelled transfer ID may have been reused.
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -2028,8 +2029,9 @@ class MooncakeConnectorWorker:
                     )
                 if (
                     send_meta.sent == send_meta.need_send
-                    and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
+                    and self.reqs_need_send.get(send_meta.transfer_id) is send_meta
                 ):
+                    del self.reqs_need_send[send_meta.transfer_id]
                     auxiliary = getattr(self, "_step5_aux", None)
                     if auxiliary is not None:
                         auxiliary.release(send_meta.transfer_id)
@@ -2569,6 +2571,8 @@ class MooncakeConnectorWorker:
         return finished_recving_reqs
 
     async def fetch_finished_sending_reqs(self) -> set[ReqId]:
+        if self._kv_send_error is not None:
+            raise RuntimeError(self._kv_send_error)
         finished_sending_reqs = self.finished_sending_reqs
         self.finished_sending_reqs = set()
 
@@ -2897,47 +2901,48 @@ class MooncakeConnectorWorker:
                 self.receive_kv(remote_engine_id, pull_metas)
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata, readiness=None):
-        if readiness is not None:
-            await asyncio.get_running_loop().run_in_executor(None, readiness.synchronize)
+        # The sender loop serializes metadata updates only until the first
+        # await. Establish all identities before a later batch can cancel or
+        # finish a request that was allocated alongside a completed request.
+        pending = []
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
-            if block_ids:
-                if self._pcp_dummy_sender:
-                    # Plain PCP replicates the gathered cache: only CP rank 0
-                    # transfers. Dummy CP ranks complete immediately so the
-                    # executor-side finished-sending aggregation does not wait
-                    # on them.
-                    self.reqs_need_send.pop(transfer_id, None)
-                    self.finished_sending_reqs.add(p_req_id)
-                    continue
-                # Already gone through request_finished()
-                send_meta = self.reqs_need_send[transfer_id]
-                send_meta.p_req_id = p_req_id
-                send_meta.local_block_ids = block_ids
-                send_meta.expire_time = (
-                    time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-                )
-                send_meta.ready.set()
-                log_ttft_event(
-                    "p_ready",
+            if block_ids and self._pcp_dummy_sender:
+                # Only CP rank zero transfers the replicated cache.
+                self.reqs_need_send.pop(transfer_id, None)
+                self.finished_sending_reqs.add(p_req_id)
+                continue
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is None:
+                send_meta = SendBlockMeta(
+                    p_req_id=p_req_id,
                     transfer_id=transfer_id,
-                    req_id=p_req_id,
+                    local_block_ids=[],
+                    ready=asyncio.Event(),
                 )
-            else:
-                # From update_state_after_alloc(),
-                # but not reach request_finished() yet
-                # This may be already created by send_kv_to_decode()
-                # when D is sending MooncakeXferMetadata.
-                if transfer_id not in self.reqs_need_send:
-                    self.reqs_need_send[transfer_id] = SendBlockMeta(
-                        p_req_id=p_req_id,
-                        transfer_id=transfer_id,
-                        local_block_ids=[],
-                        ready=asyncio.Event(),
-                    )
+                self.reqs_need_send[transfer_id] = send_meta
+            if block_ids:
+                pending.append((transfer_id, send_meta, p_req_id, block_ids))
         for transfer_id in metadata.reqs_not_processed:
             send_meta = self.reqs_need_send.pop(transfer_id, None)
             if send_meta is not None:
                 assert not send_meta.ready.is_set()
+
+        if pending and readiness is not None:
+            await asyncio.get_running_loop().run_in_executor(None, readiness.synchronize)
+        for transfer_id, send_meta, p_req_id, block_ids in pending:
+            # Cancellation or reuse while waiting must invalidate this publish.
+            if (
+                self.reqs_need_send.get(transfer_id) is not send_meta
+                or send_meta.ready.is_set()
+            ):
+                continue
+            send_meta.p_req_id = p_req_id
+            send_meta.local_block_ids = block_ids
+            send_meta.expire_time = (
+                time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            )
+            send_meta.ready.set()
+            log_ttft_event("p_ready", transfer_id=transfer_id, req_id=p_req_id)
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         auxiliary = getattr(self, "_step5_aux", None)
@@ -2962,9 +2967,17 @@ class MooncakeConnectorWorker:
                 if any(any(groups) for _, groups in metadata.reqs_to_send.values()):
                     send_readiness = auxiliary.prepare_send()
                 self._step5_send_metadata = metadata
-            asyncio.run_coroutine_threadsafe(
-                self.record_send_reqs(metadata, send_readiness), self.sender_loop
-            )
+
+            async def record_sends():
+                try:
+                    await self.record_send_reqs(metadata, send_readiness)
+                except Exception as exc:
+                    # The worker polls this loop through get_finished(). Keep
+                    # failures visible instead of losing the submission future.
+                    self._kv_send_error = f"Mooncake send metadata failed: {exc}"
+                    logger.exception("Mooncake send metadata failed")
+
+            asyncio.run_coroutine_threadsafe(record_sends(), self.sender_loop)
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
