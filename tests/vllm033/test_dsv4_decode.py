@@ -526,3 +526,53 @@ def test_decode_prefetch_preserves_unrelated_parameters():
     cfg.offload_config.offload_backend = "uva"
     cfg.offload_config.prefetch.offload_group_size = 2
     port.validate(cfg)
+
+
+@pytest.mark.parametrize("role", [port.dsv4_prefill, port])
+@pytest.mark.parametrize("provider", ["channel_fp8", "slimquant"])
+@pytest.mark.parametrize("by_capability", [False, True])
+def test_explicit_role_precedes_shared_v4_registration(monkeypatch, role, provider, by_capability):
+    from hcu_adapter.extensions import (
+        ExtensionContext, ExtensionSpec, ExtensionStatus, activate_extensions,
+    )
+
+    if not hasattr(ExtensionSpec, "optional_alternatives"):
+        pytest.skip("joint V4 publication requires Adapter optional alternatives")
+
+    class Registry:
+        models = {k: NS(module_name="vllm.models.deepseek_v4", class_name=native)
+                  for k, (native, _) in port._MODELS.items()}
+
+        @classmethod
+        def register_model(cls, name, path):
+            mod, symbol = path.split(":")
+            cls.models[name] = NS(module_name=mod, class_name=symbol)
+
+    def publish_shared(_):
+        for name, (native, _) in port._MODELS.items():
+            Registry.register_model(name, f"hcu_vllm_das.models.dsv4_dispatch:{native}")
+
+    pre = port.dsv4_prefill
+    monkeypatch.setattr(pre, "_entry", None)
+    monkeypatch.setattr(port, "_entries", {})
+    monkeypatch.setattr(role, "_registry", lambda: Registry)
+    monkeypatch.setattr(pre.profile_worker, "install", lambda platform: True)
+    generic = f"das_hcu_dsv4_{provider}"
+    capability = f"dsv4-{provider.replace('_', '-')}"
+    shared = ExtensionSpec(generic.replace("_", "-"), 1, 106, {capability}, publish_shared)
+    points = [NS(name=generic, load=lambda: lambda: shared),
+              NS(name=role.ENTRY, load=lambda: role.extension_spec)]
+    context = ExtensionContext(
+        "test", "0.33.0",
+        requested_extensions=() if by_capability else {role.ENTRY},
+        requested_capabilities={role.CAPABILITY} if by_capability else (),
+    )
+    reports = activate_extensions(context, points)
+    assert {r.entry_point_name: r.status for r in reports} == {
+        generic: ExtensionStatus.SKIPPED, role.ENTRY: ExtensionStatus.ACTIVE,
+    }
+    role.check_health()
+    expected = "HcuV4PrefillForCausalLM" if role is pre else "HcuV4DecodeForCausalLM"
+    assert Registry.models[port.ARCH].class_name == expected
+    draft = "DSparkDeepseekV4ForCausalLM" if role is pre else "HcuV4DraftForCausalLM"
+    assert Registry.models["DSparkDraftModel"].class_name == draft

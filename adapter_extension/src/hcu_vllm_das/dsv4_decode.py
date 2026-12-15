@@ -98,4 +98,4 @@ def activate(context):
 def extension_spec():
     return ExtensionSpec(name="das-hcu-dsv4-decode", api_version=1, priority=104,
                          capabilities=frozenset({CAPABILITY}), activate=activate,
-                         check_health=check_health)
+                         check_health=check_health, **dsv4_prefill._ROLE_OPTIONS)

@@ -10,6 +10,16 @@ CAPABILITY = "dsv4-prefill"
 _TARGET = ("hcu_vllm_das.models.dsv4_prefill", "HcuV4PrefillForCausalLM")
 _entry = None
 
+# The shared quantization providers publish the same Core model names.
+# Only an explicitly requested standalone role takes precedence. Older
+# API1 hosts still support standalone installs and reject foreign owners.
+_ROLE_OPTIONS = (
+    {"optional_alternatives": frozenset({
+        "das_hcu_dsv4_channel_fp8", "das_hcu_dsv4_slimquant",
+    })}
+    if hasattr(ExtensionSpec, "optional_alternatives") else {}
+)
+
 
 def is_v4(cfg):
     hf = getattr(getattr(cfg, "model_config", None), "hf_config", None)
@@ -95,4 +105,4 @@ def activate(context):
 def extension_spec():
     return ExtensionSpec(name="das-hcu-dsv4-prefill", api_version=1, priority=103,
                          capabilities=frozenset({CAPABILITY}), activate=activate,
-                         check_health=check_health)
+                         check_health=check_health, **_ROLE_OPTIONS)
