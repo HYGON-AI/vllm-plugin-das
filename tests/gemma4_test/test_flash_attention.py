@@ -200,10 +200,11 @@ def test_gemma4_fa_graph_mode(requested, split_attention, decode_len, expected):
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
-@pytest.mark.parametrize("query_len", [17, 32])
+@pytest.mark.parametrize("query_lengths", [(17,), (32,), (1, 17), (5, 17), (16, 17)])
 def test_gemma4_fa_passes_packed_views_and_writes_only_active_output(
-    monkeypatch, attention, layout, query_len
+    monkeypatch, attention, layout, query_lengths
 ):
+    query_len = sum(query_lengths)
     query = torch.empty(
         query_len + 2, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16, device="cpu"
     )
@@ -213,8 +214,9 @@ def test_gemma4_fa_passes_packed_views_and_writes_only_active_output(
     )
     if layout == "NHD":
         packed = packed.transpose(1, 2).contiguous().transpose(1, 2)
-    block_table = torch.tensor([[1, 0]], dtype=torch.int32, device="cpu")
-    metadata = _metadata([query_len], [41], block_table)
+    num_seqs = len(query_lengths)
+    block_table = torch.tensor([[1, 0]] * num_seqs, dtype=torch.int32, device="cpu")
+    metadata = _metadata(query_lengths, [41] * num_seqs, block_table)
     metadata.mm_prefix_range = {0: []}
 
     def write_output(q, k, v, *, out, **kwargs):
@@ -240,7 +242,7 @@ def test_gemma4_fa_passes_packed_views_and_writes_only_active_output(
     assert kwargs["block_table"] is metadata.block_table
     assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
     assert kwargs["seqused_k"] is metadata.seq_lens
-    assert kwargs["max_seqlen_q"] == query_len
+    assert kwargs["max_seqlen_q"] == max(query_lengths)
     assert kwargs["max_seqlen_k"] == 41
     assert kwargs["causal"] is True
     assert kwargs["window_size"] == (-1, -1)
@@ -251,28 +253,30 @@ def test_gemma4_fa_passes_packed_views_and_writes_only_active_output(
 
 
 @pytest.mark.parametrize(
-    ("query_length", "causal", "mm_prefix_range"),
+    ("query_lengths", "causal", "mm_prefix_range"),
     [
-        (1, True, None),
-        (5, True, None),
-        (16, True, None),
-        (17, False, None),
-        (17, True, {0: [(0, 3)]}),
+        ((1,), True, None),
+        ((5,), True, None),
+        ((16,), True, None),
+        ((1, 16), True, None),
+        ((17,), False, None),
+        ((17,), True, {0: [(0, 3)]}),
     ],
-    ids=["decode", "mtp", "threshold", "noncausal", "visible-mm-prefix"],
+    ids=["decode", "mtp", "threshold", "mixed-short", "noncausal", "visible-mm-prefix"],
 )
 def test_gemma4_fa_ineligible_calls_fall_back_to_triton(
-    monkeypatch, attention, query_length, causal, mm_prefix_range
+    monkeypatch, attention, query_lengths, causal, mm_prefix_range
 ):
     query = torch.empty(
-        query_length, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16, device="cpu"
+        sum(query_lengths), NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16, device="cpu"
     )
     output = torch.empty_like(query)
     packed = torch.empty(
         2, NUM_KV_HEADS, BLOCK_SIZE, 2 * HEAD_SIZE, dtype=query.dtype, device="cpu"
     )
-    block_table = torch.tensor([[1, 0]], dtype=torch.int32, device="cpu")
-    metadata = _metadata([query_length], [41], block_table)
+    num_seqs = len(query_lengths)
+    block_table = torch.tensor([[1, 0]] * num_seqs, dtype=torch.int32, device="cpu")
+    metadata = _metadata(query_lengths, [41] * num_seqs, block_table)
     metadata.causal = causal
     metadata.mm_prefix_range = mm_prefix_range
     triton = Mock(return_value=output)
@@ -289,10 +293,46 @@ def test_gemma4_fa_ineligible_calls_fall_back_to_triton(
     )
 
 
+def _triton_packed_attention(query, packed, metadata):
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    k, v = packed.transpose(1, 2).split(HEAD_SIZE, dim=-1)
+    output = torch.full_like(query, float("nan"))
+    unified_attention(
+        q=query,
+        k=k,
+        v=v,
+        out=output,
+        cu_seqlens_q=metadata.query_start_loc,
+        max_seqlen_q=metadata.max_query_len,
+        seqused_k=metadata.seq_lens,
+        max_seqlen_k=metadata.max_seq_len,
+        softmax_scale=1.0,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=metadata.block_table,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    return output
+
+
 @pytest.mark.hcu
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
-@pytest.mark.parametrize("kv_len", [519, 17_000])
-def test_gemma4_native_packed_prefill_matches_fp32(attention, layout, kv_len):
+@pytest.mark.parametrize(
+    ("query_lengths", "kv_lengths"),
+    [
+        pytest.param((17, 33), (41, 519), id="519"),
+        pytest.param((17, 33), (41, 17_000), id="17000"),
+        pytest.param((1, 17), (17_000, 17), id="decode-prefill"),
+        pytest.param((5, 17), (17_000, 17), id="mtp4-prefill"),
+    ],
+)
+def test_gemma4_native_packed_prefill_matches_fp32(
+    attention, layout, query_lengths, kv_lengths
+):
     if not torch.cuda.is_available():
         pytest.skip("requires a live DCU")
     arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
@@ -300,15 +340,13 @@ def test_gemma4_native_packed_prefill_matches_fp32(attention, layout, kv_len):
         pytest.skip("requires gfx936 or gfx938")
     device = torch.device("cuda:0")
     rng = torch.Generator(device=device).manual_seed(42)
-    query_lengths = [17, 33]
-    kv_lengths = [41, kv_len]
     page_counts = [math.ceil(n / BLOCK_SIZE) for n in kv_lengths]
     page_ids = torch.randperm(sum(page_counts), generator=rng, device=device)
     block_table = torch.full(
-        (2, max(page_counts)), -1, dtype=torch.int32, device=device
+        (len(page_counts), max(page_counts)), -1, dtype=torch.int32, device=device
     )
-    block_table[0, : page_counts[0]] = page_ids[: page_counts[0]]
-    block_table[1] = page_ids[page_counts[0] :]
+    for row, ids in enumerate(page_ids.split(page_counts)):
+        block_table[row, : ids.numel()] = ids
 
     packed = torch.randn(
         (sum(page_counts), NUM_KV_HEADS, BLOCK_SIZE, 2 * HEAD_SIZE),
@@ -326,9 +364,14 @@ def test_gemma4_native_packed_prefill_matches_fp32(attention, layout, kv_len):
     metadata = _metadata(query_lengths, kv_lengths, block_table)
     assert attention._can_use_fa(query, packed, metadata, output, None, None)
 
+    # A short decode shares the FA call when another request exceeds the cutoff.
+    flash = Mock(wraps=attention._flash_attention)
+    attention._flash_attention = flash
     attention.forward(None, query, None, None, packed, metadata, output)
+    flash.assert_called_once()
+    assert flash.call_args.kwargs["q"].shape[0] == sum(query_lengths)
+    triton = _triton_packed_attention(query, packed, metadata)
 
-    refs = []
     query_start = 0
     for row, (q_len, kv_len, pages) in enumerate(
         zip(query_lengths, kv_lengths, page_counts)
@@ -339,12 +382,26 @@ def test_gemma4_native_packed_prefill_matches_fp32(attention, layout, kv_len):
         k, v = cache[:kv_len].float().split(HEAD_SIZE, dim=-1)
         k = k.repeat_interleave(NUM_HEADS // NUM_KV_HEADS, dim=1)
         v = v.repeat_interleave(NUM_HEADS // NUM_KV_HEADS, dim=1)
-        q = query[query_start : query_start + q_len].float()
+        rows = slice(query_start, query_start + q_len)
+        q = query[rows].float()
         scores = torch.einsum("qhd,khd->hqk", q, k)
         causal = torch.ones(q_len, kv_len, dtype=torch.bool, device=device)
         causal = causal.tril(kv_len - q_len)
         scores.masked_fill_(~causal, float("-inf"))
-        refs.append(torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v))
+        ref = torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v)
+        fa_out = output[rows].float()
+        triton_out = triton[rows].float()
+        for label, actual, expected in (
+            ("FA vs FP32", fa_out, ref),
+            ("Triton vs FP32", triton_out, ref),
+            ("FA vs Triton", fa_out, triton_out),
+        ):
+            context = f"{label}, request {row}, Q={q_len}, KV={kv_len}"
+            torch.testing.assert_close(
+                actual,
+                expected,
+                atol=0.03,
+                rtol=0.03,
+                msg=lambda msg, context=context: f"{context}\n{msg}",
+            )
         query_start += q_len
-
-    torch.testing.assert_close(output.float(), torch.cat(refs), atol=0.03, rtol=0.03)
