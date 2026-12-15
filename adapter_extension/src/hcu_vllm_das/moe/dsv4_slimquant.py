@@ -1,6 +1,7 @@
 """V4 SlimQuant HIPC experts using Core routing and modular kernels."""
 
 from dataclasses import replace
+from math import prod
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -10,13 +11,33 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
 from ..quantization.dsv4_slimquant_weights import SlimQuantWeights
 from .ct_w4a8_runtime import (
-    HcuCTContiguousExperts, HcuCTMaskedExperts, get_ops, make_prepare, validate_ops,
+    HcuCTContiguousExperts, HcuCTMaskedExperts, contiguous_aligned_rows,
+    contiguous_workspace_shapes, get_ops, make_prepare, validate_ops,
 )
 from .deepep_auto import DeepEPAutoKernel
+from .packed_reload import require_update_preflight
+
+
+def _reserve_ht_workspace(moe):
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    manager = current_workspace_manager()
+    if manager.is_locked():
+        return
+    tokens = moe.max_num_tokens * moe.moe_parallel_config.dp_size
+    rows = contiguous_aligned_rows(
+        tokens, moe.experts_per_token, moe.num_local_experts, HcuCTContiguousExperts.ALIGNMENT,
+    )
+    scratch, intermediate, output = contiguous_workspace_shapes(
+        tokens, rows, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
+    )
+    shared = max(prod(scratch), prod(output))
+    manager.get_simultaneous(((shared,), moe.in_dtype), (intermediate, moe.in_dtype))
 
 
 class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
     def __init__(self, moe, config):
+        require_update_preflight()
         super().__init__(moe)
         from ..dspark_agrs import is_owned_draft
 
@@ -142,6 +163,8 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         weights = self._weights.bundle
         weights.validate(layer.w13_weight, layer.w2_weight,
                          layer.w13_weight_scale, layer.w2_weight_scale)
+        if self._backend == "deepep_auto":
+            _reserve_ht_workspace(self.moe)
         return self.moe_kernel.apply(
             hidden_states=x, w1=layer.w13_weight, w2=layer.w2_weight,
             topk_weights=topk_weights, topk_ids=topk_ids, activation=layer.activation,

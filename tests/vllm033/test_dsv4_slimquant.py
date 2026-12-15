@@ -123,21 +123,57 @@ def test_core_reload_metadata_does_not_retain_packed_layers():
     assert all(reference() is None for pair in refs for reference in pair)
 
 
+def test_legacy_core_rejected_before_provider_or_packing(monkeypatch):
+    from vllm.model_executor.model_loader.reload import inplace
+    from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
+
+    monkeypatch.delattr(inplace, 'validate_model_weight_update', raising=False)
+    with pytest.raises(RuntimeError, match='weight update preflight'):
+        HcuDSV4SlimQuantMoEMethod(None, None)
+
+
 @pytest.mark.parametrize('operation', ['checkpoint_reload', 'kernel_reload', 'weight_transfer'])
 def test_preflight_rejects_updates_before_parameter_replacement(operation):
-    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+    from vllm.model_executor.model_loader.reload import inplace, utils
     from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
+    from hcu_vllm_das.moe.packed_reload import require_update_preflight
+
+    if not hasattr(utils, 'validate_model_weight_update'):
+        pytest.skip('Core lacks weight update preflight')
+    require_update_preflight()
 
     layer, weights = layer_and_weights()
     layer.quant_method = object.__new__(HcuDSV4SlimQuantMoEMethod)
     layer.quant_method._weights = weights
     load_expert(layer, 0)
-    before = {name: (param, param.clone()) for name, param in layer.named_parameters()}
+    weights.pack(SimpleNamespace(pack=lambda tensor: tensor,
+                                view_n32=lambda tensor: tensor.view(
+                                    1, tensor.shape[2] // 32, tensor.shape[1] // 32, 4, 32, 8)))
+    method = layer.quant_method
+    method._failed = False
+    method._backend = 'allgather_reducescatter'
+    method.moe = SimpleNamespace(max_num_tokens=1)
+    method.moe_kernel = SimpleNamespace(apply=lambda **args: args['w1'].float().sum() + args['w2'].float().sum())
+    target = SimpleNamespace(**dict(layer.named_parameters()), activation=None, expert_map=None,
+                             global_num_experts=8, apply_router_weight_on_input=False)
+    expected = method.apply(target, torch.ones(1, 512), None, None, None, None)
+    before = {name: (param, param.clone(), param.data_ptr(), param._version)
+              for name, param in layer.named_parameters()}
+    updates = iter((name, torch.zeros_like(param)) for name, param in layer.named_parameters())
     with pytest.raises(RuntimeError, match=operation):
-        validate_model_weight_update(layer, operation=operation)
-    for name, (param, data) in before.items():
+        if operation == 'weight_transfer':
+            utils.validate_model_weight_update(layer, operation=operation)
+        else:
+            inplace.reload_weights(SimpleNamespace(), layer, updates, None,
+                                   is_checkpoint_format=operation == 'checkpoint_reload')
+    assert next(updates)[0] == next(iter(before))
+    for name, (param, data, pointer, version) in before.items():
         assert getattr(layer, name) is param and param.device == data.device
+        assert param.data_ptr() == pointer and param._version == version
         assert torch.equal(param, data)
+    weights.bundle.validate(layer.w13_weight, layer.w2_weight,
+                            layer.w13_weight_scale, layer.w2_weight_scale)
+    assert torch.equal(expected, method.apply(target, torch.ones(1, 512), None, None, None, None))
 
 
 def test_incomplete_checkpoint_cannot_pack():
