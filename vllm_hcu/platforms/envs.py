@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
+    VLLM_HCU_FLASH_ATTN_SPLIT_PD: bool = False
+    VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV: bool = False
     VLLM_HCU_USE_FLASHMLA: bool = False
     VLLM_USE_OPT_CAT: bool = False
     VLLM_HCU_USE_CAT_MLA: bool = True
@@ -351,6 +353,21 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # legacy paths.
     "VLLM_HCU_USE_FLASH_ATTN_VARLEN":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "True").lower() in
+             ("true", "1")),
+    # Split mixed prefill/decode batches inside the FlashAttention varlen
+    # backend so decode rows keep max_seqlen_q=1 (direct paged path) instead of
+    # being dragged into the prefill contiguous-KV copy path.
+    "VLLM_HCU_FLASH_ATTN_SPLIT_PD":
+    lambda: (os.environ.get("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "False").lower() in
+             ("true", "1")),
+    # When split-PD is active and every prefill row has no prefix-cache hit
+    # (seqused_k == query_len), pass contiguous step K/V directly with
+    # block_table=None to skip pagedkv_to_contiguouskv and its 512 MiB
+    # zero-fill. Defaults to False on purpose: _SPLIT_PD can also be turned on
+    # by the pre-existing VLLM_HCU_DISABLE_QSA=1, and those callers must not
+    # silently acquire the direct-KV path on upgrade.
+    "VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV":
+    lambda: (os.environ.get("VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV", "False").lower() in
              ("true", "1")),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
