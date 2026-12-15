@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU routing checks for optional packaged DSV4.1 INT8 projections."""
 import sys
+from functools import wraps
 from types import SimpleNamespace as NS
 
 import pytest
@@ -250,11 +251,19 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
             output[:, 7] = 1
         return output
 
+    from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+    with monkeypatch.context() as mp:
+        mp.setattr(scaled_mm_triton.ops, 'scaled_int8_quant', lambda *a, **kw: None)
+        assert_fallback()
+    assert admission.supported(model, spec, 2, hidden)
+
+    def quantize(out, x, scales, azp):
+        out.copy_(x)
+        scales.fill_(1)
+
     with monkeypatch.context() as mp:
         mp.setattr(torch.ops, 'vllm', NS(int8_scaled_mm_func=lambda *a: torch.zeros((2, 16))))
-        from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
-        mp.setattr(scaled_mm_triton.ops, 'scaled_int8_quant',
-                   lambda x, *a, **kw: (x.to(torch.int8), torch.ones((2, 1)), None))
+        mp.setattr(torch.ops._C, 'dynamic_scaled_int8_quant', quantize, raising=False)
         x = torch.zeros((2, 256), dtype=torch.bfloat16)
         with processor.register_forward_hook(force_seven):
             assert_fallback()
@@ -382,8 +391,8 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     assert admission.qualify_markov(model, spec) is False
 
 
-def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
-    from types import MethodType
+@pytest.fixture
+def wo_b_case(monkeypatch):
     from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
     from vllm.model_executor.layers.linear import RowParallelLinear
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -447,16 +456,98 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
         ),
     )
 
-    monkeypatch.setattr(
-        scaled_mm_triton.ops, 'scaled_int8_quant',
-        lambda inp, *a, **kw: (events.append('consumer_quant') or (inp.to(torch.int8), torch.ones((2, 1)), None)),
-    )
+    # Substitute the CPU test leaf without replacing the Python quantizer.
+    def quantize(out, x, scales, azp):
+        events.append('consumer_quant')
+        out.copy_(x)
+        scales.fill_(1)
+
+    monkeypatch.setattr(torch.ops._C, 'dynamic_scaled_int8_quant', quantize, raising=False)
     monkeypatch.setattr(
         torch.ops, 'vllm',
         NS(int8_scaled_mm_func=lambda *a: (events.append('scaled_mm') or torch.zeros((2, 16), dtype=torch.bfloat16))),
     )
     x = torch.zeros((2, 2, 4), dtype=torch.bfloat16)
+    return owner, x, events
 
+
+def test_wo_b_tracks_active_input_quantizer(wo_b_case, monkeypatch):
+    from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+
+    owner, x, events = wo_b_case
+    wo_b = owner.wo_b
+    # An unrelated @wraps decorator must not be mistaken for the adapter's
+    # registered LightOp wrapper, including after a graph has been compiled.
+    def quant_route(value):
+        if grouped._can_bypass_wo_b(owner, wo_b, value):
+            return value + 1
+        return value + 7
+
+    check = torch.compile(quant_route, backend='eager', fullgraph=True)
+    assert check(x)[0, 0, 0].item() == 1
+    ops = scaled_mm_triton.ops
+    native = ops.scaled_int8_quant
+
+    @wraps(native)
+    def rescaled(inp, *args, **kwargs):
+        events.append('rescaled')
+        return inp.to(torch.int8), torch.full((2, 1), 7.), None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ops, 'scaled_int8_quant', rescaled)
+        mp.setattr(torch.ops.vllm, 'int8_scaled_mm_func', lambda q, w, sa, *a: sa)
+        events.clear()
+        assert torch.all(grouped._int8_o_proj(owner, x, None) == 7)
+        assert events == ['grouped', 'rescaled']
+        assert check(x)[0, 0, 0].item() == 7
+    assert check(x)[0, 0, 0].item() == 1
+
+    from hcu_adapter.bridges import vllm_input_quant_int8_lightop as bridge
+    with monkeypatch.context() as mp:
+        wrapped = bridge._wrap(native)
+        mp.setattr(ops, 'scaled_int8_quant', wrapped)
+        mp.setattr(bridge, '_BINDING', (ops, wrapped, native))
+        assert grouped._can_bypass_wo_b(owner, wo_b, x)
+        assert check(x)[0, 0, 0].item() == 1
+        mp.setattr(ops, 'scaled_int8_quant', rescaled)
+        assert not grouped._can_bypass_wo_b(owner, wo_b, x)
+        assert check(x)[0, 0, 0].item() == 7
+
+
+def test_compiled_wo_b_tracks_hook_registration(wo_b_case):
+    owner, x, _ = wo_b_case
+    wo_b = owner.wo_b
+
+    def route(value):
+        if grouped._can_bypass_wo_b(owner, wo_b, value):
+            return value + 1
+        return value + 7
+
+    compiled_wo_b = torch.compile(route, backend='eager', fullgraph=True)
+    assert compiled_wo_b(x)[0, 0, 0].item() == 1
+    # Register hooks after tracing with empty dictionaries, then remove them.
+    for register in (wo_b.register_forward_pre_hook, wo_b.register_forward_hook,
+                     torch.nn.modules.module.register_module_forward_pre_hook,
+                     torch.nn.modules.module.register_module_forward_hook):
+        with register(lambda *args: None):
+            assert compiled_wo_b(x)[0, 0, 0].item() == 7
+        assert compiled_wo_b(x)[0, 0, 0].item() == 1
+
+
+def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(wo_b_case, monkeypatch):
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
+    from vllm.models.deepseek_v41.amd import rocm
+
+    owner, x, events = wo_b_case
+    wo_b = owner.wo_b
+    scheme_obj = wo_b.scheme
+    kernel_obj = scheme_obj.kernel
     # 1. Clean state -> bypasses directly to quantized WO-A + int8_scaled_mm_func.
     out = grouped._int8_o_proj(owner, x, None)
     assert out.shape == (2, 16)

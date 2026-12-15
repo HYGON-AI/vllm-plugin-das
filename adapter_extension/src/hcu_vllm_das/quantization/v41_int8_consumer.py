@@ -3,6 +3,7 @@
 from types import MethodType
 
 import torch
+from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
 from vllm.model_executor.kernels.linear.scaled_mm.triton import (
     TritonInt8ScaledMMLinearKernel,
 )
@@ -14,7 +15,13 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 )
 
 from ..adapter_api import adapter_module_name, optional_adapter_module
+from .v41_int8_quant import QUANT_SOURCE, native_quant, source_matches
 
+# Check the reviewed source once, before any tracing. Read the live Triton
+# binding on every admission, even when the model already passed preflight.
+_QUANT = native_quant(scaled_mm_triton.ops)
+if not source_matches(_QUANT, QUANT_SOURCE):
+    _QUANT = None
 _MODULE_CALL = torch.nn.Module.__call__
 _CALL_IMPL = torch.nn.Module._call_impl
 _HCU_LINEAR = getattr(optional_adapter_module(adapter_module_name('dsv41_int8_linear')),
@@ -46,9 +53,12 @@ def native_module_call(layer) -> bool:
         type(layer).__call__ is _MODULE_CALL
         and getattr(layer, '_compiled_call_impl', None) is None
         and original_method(layer, '_call_impl', _CALL_IMPL)
-        and not layer._forward_hooks and not layer._forward_pre_hooks
-        and not torch.nn.modules.module._global_forward_hooks
-        and not torch.nn.modules.module._global_forward_pre_hooks
+        # Dynamo may skip guards on empty hook attributes. Explicit lengths
+        # on the instance dictionaries track hooks registered after tracing.
+        and len(layer.__dict__['_forward_hooks']) == 0
+        and len(layer.__dict__['_forward_pre_hooks']) == 0
+        and len(torch.nn.modules.module._global_forward_hooks) == 0
+        and len(torch.nn.modules.module._global_forward_pre_hooks) == 0
     )
 
 
@@ -70,7 +80,8 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
     # mapping can select different values even when apply_weights is unchanged.
     names = getattr(kernel, 'layer_param_names', None)
     return (
-        original_method(method, 'apply', expected)
+        _QUANT is not None and native_quant(scaled_mm_triton.ops) is _QUANT
+        and original_method(method, 'apply', expected)
         and type(scheme) is CompressedTensorsW8A8Int8
         and original_method(scheme, 'apply_weights', _SCHEME_APPLY)
         and getattr(scheme, 'strategy', None) == 'channel'

@@ -3,13 +3,13 @@
 """Share the owned FP4 attention's post-RMSNorm INT8 WQ-B operand."""
 from __future__ import annotations
 
-import hashlib
 import inspect
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
 from .adapter_api import adapter_module
+from .quantization.v41_int8_quant import QUANT_SOURCE, native_quant, source_matches
 
 HcuDSV41Int8LinearMethod = adapter_module('dsv41_int8_linear').HcuDSV41Int8LinearMethod
 from vllm import _custom_ops as ops
@@ -32,26 +32,6 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 _K, _MAIN_N, _INDEX_N = 1280, 32768, 4096
 _CORE_WHEEL = '0.33.0+dtk2610.torch2130.2611101131.g7364da'
 _LOG = init_logger(__name__)
-
-
-def _source_matches(fn, digest):
-    if not inspect.isfunction(fn) or hasattr(fn, '__wrapped__'):
-        return False
-    try:
-        return hashlib.sha256(inspect.getsource(fn).encode()).hexdigest() == digest
-    except (OSError, TypeError):
-        return False
-
-
-def _native_quant():
-    quant = ops.scaled_int8_quant
-    if hasattr(quant, '__wrapped__'):
-        try:
-            from hcu_adapter.bridges.vllm_input_quant_int8_lightop import native_quant_binding
-        except ImportError:
-            return quant
-        return native_quant_binding(ops)
-    return quant
 
 
 def _reviewed_source():
@@ -80,11 +60,12 @@ def _reviewed_source():
         (kernel.apply_weights, 'c825e9cc457413d572e4bcffafd50d3256026d36e3ab83208947e7337371b0eb'),
         (kernel._get_layer_params, '748b270e83d959bdd74167e048c8df573806f6928930061aa08c06d1ab5489e1'),
         (triton._int8_scaled_mm_func, '90fac41461e287ff9da855adc7408073d459bc729ac5f0a8dd3e99413592b940'),
-        (_native_quant(), '195d8e863eb49e6ba2e59f6f822845a956a722f12a7a3b185c279a84d6b1f2ab'),
+        (native_quant(ops), QUANT_SOURCE),
     )
     for fn, digest in reviewed:
-        if not _source_matches(fn, digest):
-            _LOG.warning_once('INT8 WQ-B native source differs: %s', fn.__qualname__)
+        if not source_matches(fn, digest):
+            name = getattr(fn, '__qualname__', type(fn).__name__)
+            _LOG.warning_once('INT8 WQ-B native source differs: %s', name)
             return False
     return True
 
@@ -228,7 +209,7 @@ def share(cfg, device, attention, qr, qr_scale):
             or not _layer_matches(owner.wq_b, qr.device, indexer=True)):
         return qr, qr_scale
     with torch.profiler.record_function('hcu::dsv41_int8_wq_b_quant'):
-        payload, scale, azp = _native_quant()(qr.contiguous(), None, None, symmetric=True)
+        payload, scale, azp = native_quant(ops)(qr.contiguous(), None, None, symmetric=True)
     if azp is not None or not _valid_pair(payload, scale) or payload.shape != qr.shape:
         raise RuntimeError('INT8 WQ-B native dynamic quant returned an invalid operand')
     _LOG.info_once('INT8 WQ-B shared operand captured')
