@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark import speculator as native_spec
 from hcu_adapter.operator_contracts import supports_operator_contract
 
 from .quantization.v41_int8_consumer import (
-    bound_method_matches, native_channel_int8_consumer, original_method,
+    bound_method_matches, native_channel_int8_consumer, native_module_call, original_method,
 )
 
 
@@ -79,6 +79,15 @@ def _has_sglang_vocab_head_provider(w2_mod) -> bool:
     return cls_apply is not None and not bound_method_matches(quant_method, 'apply', cls_apply)
 
 
+def _native_embedding(embedding):
+    return (
+        type(embedding) is torch.nn.Embedding
+        and native_module_call(embedding)
+        and original_method(embedding, 'forward', _EMBEDDING_FORWARD)
+        and embedding.max_norm is None
+    )
+
+
 def _native_int8_markov(model, head):
     # The fused loop reads W1/W2 directly instead of calling head.embed and
     # head.bias. A processor hook can change only the Markov projection.
@@ -88,8 +97,7 @@ def _native_int8_markov(model, head):
         and original_method(head, 'embed', _HEAD_EMBED)
         and original_method(head, 'bias', _HEAD_BIAS)
         and type(processor) is LogitsProcessor
-        and not processor._forward_hooks and not processor._forward_pre_hooks
-        and getattr(processor, '_compiled_call_impl', None) is None
+        and native_module_call(processor)
         and original_method(processor, 'forward', _PROCESSOR_FORWARD)
         and original_method(processor, '_get_logits', _GET_LOGITS)
         and original_method(processor, '_apply_head', _APPLY_HEAD)
@@ -138,20 +146,13 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')):
         return False
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
-    if type(getattr(head, 'markov_w1', None)) is not torch.nn.Embedding:
+    if not _native_embedding(getattr(head, 'markov_w1', None)):
         return False
-    embedding = head.markov_w1
-    w1 = embedding.weight
+    w1 = head.markov_w1.weight
     w2 = getattr(getattr(head, 'markov_w2', None), 'weight', None)
     if not isinstance(w2, torch.Tensor):
         return False
-    if (not original_method(embedding, 'forward', _EMBEDDING_FORWARD)
-            or torch.nn.modules.module._global_forward_hooks
-            or torch.nn.modules.module._global_forward_pre_hooks
-            or getattr(embedding, '_compiled_call_impl', None) is not None
-            or embedding.max_norm is not None or embedding._forward_hooks
-            or embedding._forward_pre_hooks
-            or w1.shape != (129280, 256)
+    if (w1.shape != (129280, 256)
             or w1.dtype != torch.bfloat16
             or not (w1.is_cuda and w1.is_contiguous()) or w1.is_neg()
             or w2.device != w1.device or hidden.device != w1.device
@@ -203,6 +204,8 @@ def qualify_markov(model, spec):
     if getattr(spec, 'model', None) is not model or not _native_sampling_methods(model, spec):
         return False
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
+    if not _native_embedding(getattr(head, 'markov_w1', None)):
+        return False
     # A native model contract cannot vouch for a replaced INT8 consumer.
     if getattr(model, '_hcu_markov_int8_fused', False) and not _native_int8_markov(model, head):
         return False

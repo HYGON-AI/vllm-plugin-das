@@ -11,17 +11,16 @@ from vllm.models.deepseek_v41.amd import rocm
 
 from ..adapter_api import optional_adapter_module
 from ..dsa_prefill_pages import active_prefill_pages
-from .v41_int8_consumer import native_channel_int8_consumer, original_method
+from .v41_int8_consumer import (
+    native_channel_int8_consumer, native_module_call, original_method,
+)
 
 _WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
 _WO_B_FORWARD = RowParallelLinear.forward
 
 
 def _can_bypass_wo_b(self, wo_b, x) -> bool:
-    if (torch.nn.modules.module._global_forward_hooks
-            or torch.nn.modules.module._global_forward_pre_hooks
-            or getattr(wo_b, '_forward_hooks', None)
-            or getattr(wo_b, '_forward_pre_hooks', None)):
+    if not native_module_call(wo_b):
         return False
     if (not original_method(self, '_wo_b_after_wo_a', _WO_B_CONSUMER)
             or not original_method(wo_b, 'forward', _WO_B_FORWARD)

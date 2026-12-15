@@ -265,6 +265,15 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         with processor.register_forward_pre_hook(lambda *_: None):
             assert_fallback()
 
+    for module in (emb, processor):
+        for entry in ('_compiled_call_impl', '_call_impl'):
+            with monkeypatch.context() as mp:
+                mp.setitem(module.__dict__, entry, lambda *a: None)
+                assert_fallback()
+        with monkeypatch.context() as mp:
+            mp.setattr(type(module), '__call__', lambda *a: None)
+            assert_fallback()
+
     for owner, name in (
         (head, 'embed'), (head, 'bias'), (processor, 'forward'),
         (processor, '_get_logits'), (processor, '_apply_head'),
@@ -596,6 +605,49 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
                    lambda *a, **kw: events.append('custom_kernel') or 'kernel_custom')
         assert grouped._int8_o_proj(owner, x, None) == 'kernel_custom'
         assert events == ['grouped', 'custom_kernel']
+
+    def route_wo_b(value):
+        if grouped._can_bypass_wo_b(owner, wo_b, value):
+            return value + 1
+        return value + 7
+
+    compiled_wo_b = torch.compile(route_wo_b, backend='eager', fullgraph=True)
+    assert compiled_wo_b(x)[0, 0, 0].item() == 1
+
+    # PyTorch runs these entry points before forward. Replacing one must
+    # preserve its effective output even with a stock RowParallelLinear.forward.
+    for attr in ('_call_impl', '_compiled_call_impl'):
+        events.clear()
+        with monkeypatch.context() as mp:
+            mp.setitem(wo_b.__dict__, attr, lambda *args: events.append('wrapped') or 'wrapper')
+            assert compiled_wo_b(x)[0, 0, 0].item() == 7
+            assert grouped._int8_o_proj(owner, x, None) == 'wrapper'
+            assert events == ['grouped', 'wrapped']
+        assert compiled_wo_b(x)[0, 0, 0].item() == 1
+    events.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(RowParallelLinear, '__call__', lambda *args: events.append('wrapped') or 'wrapper')
+        assert grouped._int8_o_proj(owner, x, None) == 'wrapper'
+        assert events == ['grouped', 'wrapped']
+
+    # The shipped HCU method delegates its nonempty CT projection to the
+    # parent class. A replacement of that class method must not be hidden.
+    from hcu_vllm_das.adapter_api import adapter_module
+    hcu = adapter_module('dsv41_int8_linear').HcuDSV41Int8LinearMethod
+    with monkeypatch.context() as mp:
+        mp.setattr(wo_b, 'quant_method', hcu.__new__(hcu))
+        assert grouped._can_bypass_wo_b(owner, wo_b, x)
+        assert compiled_wo_b(x)[0, 0, 0].item() == 1
+        events.clear()
+        with monkeypatch.context() as method_patch:
+            method_patch.setattr(
+                CompressedTensorsLinearMethod, 'apply',
+                lambda *a, **kw: events.append('parent') or 'parent_output',
+            )
+            assert compiled_wo_b(x)[0, 0, 0].item() == 7
+            assert grouped._int8_o_proj(owner, x, None) == 'parent_output'
+            assert events == ['grouped', 'parent']
+        assert grouped._can_bypass_wo_b(owner, wo_b, x)
 
     # Restoring the native methods permits the original fast path again.
     events.clear()

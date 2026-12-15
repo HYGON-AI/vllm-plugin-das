@@ -2,6 +2,7 @@
 """Admission for INT8 consumers whose native execution would be bypassed."""
 from types import MethodType
 
+import torch
 from vllm.model_executor.kernels.linear.scaled_mm.triton import (
     TritonInt8ScaledMMLinearKernel,
 )
@@ -12,6 +13,13 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     CompressedTensorsW8A8Int8,
 )
 
+from ..adapter_api import adapter_module_name, optional_adapter_module
+
+_MODULE_CALL = torch.nn.Module.__call__
+_CALL_IMPL = torch.nn.Module._call_impl
+_HCU_LINEAR = getattr(optional_adapter_module(adapter_module_name('dsv41_int8_linear')),
+                      'HcuDSV41Int8LinearMethod', None)
+_HCU_APPLY = getattr(_HCU_LINEAR, '_hcu_wq_b_int8_apply_v1', None)
 _LINEAR_APPLY = CompressedTensorsLinearMethod.apply
 _SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
 _KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
@@ -31,13 +39,28 @@ def original_method(owner, name, expected) -> bool:
     return name not in owner.__dict__ and bound_method_matches(owner, name, expected)
 
 
+def native_module_call(layer) -> bool:
+    # nn.Module can run a compiled wrapper or an overridden call entry point
+    # even when forward is unchanged and no hooks have been registered.
+    return (
+        type(layer).__call__ is _MODULE_CALL
+        and getattr(layer, '_compiled_call_impl', None) is None
+        and original_method(layer, '_call_impl', _CALL_IMPL)
+        and not layer._forward_hooks and not layer._forward_pre_hooks
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+    )
+
+
 def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
     method = getattr(layer, 'quant_method', None)
     if type(method) is CompressedTensorsLinearMethod:
         expected = _LINEAR_APPLY
-    elif (allow_hcu_linear and isinstance(method, CompressedTensorsLinearMethod)
-          and type(method).__name__ == 'HcuDSV41Int8LinearMethod'):
-        expected = getattr(type(method), '_hcu_wq_b_int8_apply_v1', None)
+    elif allow_hcu_linear and type(method) is _HCU_LINEAR:
+        # The HCU implementation delegates ordinary nonempty inputs to CT.
+        if CompressedTensorsLinearMethod.apply is not _LINEAR_APPLY:
+            return False
+        expected = _HCU_APPLY
     else:
         return False
 
