@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real HIP resolver, pinned host gather and Qwen4 physical FP8 attention."""
 
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -254,3 +256,34 @@ def test_qwen4_host_descriptor_prefill_overwrite_and_graph():
     assert k.data_ptr() == host.alias.data_ptr()
     assert v.shape == (6, page, 2, 256)
     assert table is meta.block_table
+
+
+@torch.inference_mode()
+def test_decode_receipt_needs_only_one_followup_prefill(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    host = cache.QsaHostCache(1, 2112, 1, torch.device("cuda", torch.cuda.current_device()))
+    profiling = torch.empty((2, 2, 1120, 512), dtype=torch.uint8, device="cuda")
+    host.bind(profiling)
+    host.begin_serving("qsa.39")
+    serving = torch.empty_like(profiling)
+    del profiling
+    host.bind(serving)  # Rebinding resets counters but preserves the serving layer.
+    logged = Event()
+    log = Mock(side_effect=lambda *args: logged.set())
+    monkeypatch.setattr(cache.logger, "info", log)
+    host.report_once()  # Initial prefill, no misses yet.
+    torch.cuda.synchronize()
+    log.assert_not_called()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        host.stats[0].add_(3)
+        host.stats[1].add_(7)
+        host.report_once()  # Never schedule D2H during capture.
+    graph.replay()
+    host.report_once()
+    assert logged.wait(timeout=5), "no receipt after the last prefill"
+    assert log.call_args.args[1:] == (3, 7, "qsa.39")
+    host.report_once()
+    log.assert_called_once()

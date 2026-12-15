@@ -66,14 +66,15 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
 1. Run `tests/vllm033/test_qwen4_hisparse_mapping.py` and, on gfx936,
    `tests/vllm033/test_qwen4_hisparse_hcu.py`. Include graph replay,
    overwrites, padding, cache hits and direct FP8 numerical comparison.
-2. Confirm V2 and FULL_AND_PIECEWISE. Run a decode batch, then a second
-   prefill. Check the per-layer log for nonzero host rows gathered. Check
-   only the selected layer names for this receipt. For the original
-   mirror mode, check both target and MTP paths. Compare a cold lookup,
+2. Confirm V2 and FULL_AND_PIECEWISE. Run a decode batch with cold host
+   rows, then one follow-up prefill. Wait for the asynchronous per-layer
+   receipt without sending another request. Verify nonzero host rows
+   for the selected layers only. In mirror mode, check both target and
+   MTP paths. Compare a cold lookup,
    resident hit, overwrite, request reorder and a prefill past the window.
 3. Under target FULL capture, preserve device-only G12 head padding and
-   cropping for resident mode. Check a selected layer in the G12 warmup
-   log as well as host gather receipts. Compare both 64-row and 256-row
+   cropping in both mirror and resident modes. Check the G12 warmup
+   log and host gather receipts for a selected layer. Compare both 64-row and 256-row
    shapes. G8 and G12 can agree at one shape and differ at another.
 4. Remove only the extra option for the reference. Warm up each service.
    Replay the same 64 distinct 16384-token inputs per round, force 1024

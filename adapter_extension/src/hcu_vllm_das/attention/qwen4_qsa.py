@@ -245,14 +245,8 @@ def install():
             read_table = attn_metadata.block_table
             if (host is not None and n <= host.max_rows
                     and 0 < attn_metadata.max_query_len <= host.rows_per_request):
-                if not host.resident_size:
-                    host.decode(
-                        query[:n], logical_indices, token_to_req[:n], read_table,
-                        output[:n], layer._k_scale, layer._v_scale,
-                    )
-                    return output
-                # Preserve target G12 dispatch, group padding and clipping.
-                # Only the source addresses differ from device-only QSA.
+                # Mirror and resident caches change the addresses only.
+                # Keep the same G12 dispatch, padding and crop as GPU-only QSA.
                 logical_indices = host.resolve(n, logical_indices, token_to_req[:n], read_table)
                 key_cache, value_cache = host.reader.k, host.reader.v
                 read_table = host.reader.table

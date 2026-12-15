@@ -3,6 +3,7 @@
 
 import logging
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -14,6 +15,32 @@ logger = logging.getLogger("vllm.hcu_qwen4_hisparse")
 _PAGE = 64
 _TOPK = 2051
 _WIDTH = 1024
+
+# One lazy worker serializes receipts across layers without stalling inference.
+_REPORTS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qsa-gather")
+
+
+class _GatherReceipt:
+    """Keep only the layer name and CPU counters alive while waiting for DMA."""
+
+    def __init__(self, layer_name):
+        self.layer_name = layer_name
+        self.reported = False
+
+    def finish(self, ready, snapshot):
+        try:
+            ready.synchronize()
+            if self.reported:
+                return
+            misses, selected = snapshot.tolist()
+            if misses:
+                self.reported = True
+                logger.info(
+                    "Qwen4 HiSparse decode gathered %d host rows for %d selections on %s",
+                    misses, selected, self.layer_name,
+                )
+        except Exception:
+            logger.exception("Failed to read Qwen4 HiSparse statistics for %s", self.layer_name)
 
 
 def geometry(config, dtype, options):
@@ -87,34 +114,23 @@ class QsaHostCache:
         self.lru = torch.arange(capacity, device=device, dtype=torch.int16).repeat(requests, 1)
         self.mapped = torch.full((requests, capacity), -1, device=device, dtype=torch.int32)
         self.stats = torch.zeros(2, device=device, dtype=torch.int64)
-        self.reported = False
-        self.layer_name = None
-        self.snapshot = torch.empty(2, device="cpu", dtype=torch.int64, pin_memory=True)
-        self.pending = None
+        self.receipt = None
 
     def begin_serving(self, layer_name):
-        self.layer_name = layer_name
+        self.receipt = _GatherReceipt(layer_name)
         self.stats.zero_()
         self.mapped.fill_(-1)
 
     def report_once(self):
-        # A prefill following decode can observe graph-replayed device counters.
-        # Avoid a host synchronization for each layer in a mixed batch.
-        if self.layer_name is None or self.reported or torch.cuda.is_current_stream_capturing():
+        receipt = self.receipt
+        if receipt is None or receipt.reported or torch.cuda.is_current_stream_capturing():
             return
-        if self.pending is not None:
-            if not self.pending.query():
-                return
-            misses, selected = self.snapshot.tolist()
-            if misses:
-                logger.info(
-                    "Qwen4 HiSparse decode gathered %d host rows for %d selections on %s",
-                    misses, selected, self.layer_name,
-                )
-                self.reported = True
-                return
-        self.snapshot.copy_(self.stats, non_blocking=True)
-        self.pending = torch.cuda.current_stream().record_event()
+        # Each prefill owns its snapshot. An earlier zero snapshot can still
+        # be in flight when the last prefill observes graph-replayed misses.
+        snapshot = torch.empty_like(self.stats, device="cpu", pin_memory=True)
+        snapshot.copy_(self.stats, non_blocking=True)
+        ready = torch.cuda.current_stream(self.stats.device).record_event()
+        _REPORTS.submit(receipt.finish, ready, snapshot)
 
     def offload_spec(self, spec):
         # Core still schedules one manager block per logical page. Keep a
@@ -180,8 +196,8 @@ class QsaHostCache:
             torch.cuda.current_stream().synchronize()
             self.mapped.fill_(-1)
             self.stats.zero_()
-            self.pending = None
-            self.reported = False
+            if self.receipt is not None:
+                self.receipt = _GatherReceipt(self.receipt.layer_name)
         self.bound_cache = weakref.ref(cache)
         if hasattr(self, "logical_page"):
             if page != 1:
