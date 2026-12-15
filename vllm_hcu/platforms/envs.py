@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
+    VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA: bool = False
     VLLM_HCU_USE_FLASHMLA: bool = False
     VLLM_USE_OPT_CAT: bool = False
     VLLM_HCU_USE_CAT_MLA: bool = True
@@ -351,6 +352,14 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # legacy paths.
     "VLLM_HCU_USE_FLASH_ATTN_VARLEN":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "True").lower() in
+             ("true", "1")),
+    # On gfx936 (BW100), allow block-contiguous LBNHC D256 B16 decode KV cache
+    # to use native HIP paged_attention instead of Triton unified_attention.
+    # Commit 7ca340c (#553) routed every strided D256 B16 cache to Triton for
+    # gfx938 compatibility, which regressed gfx936 decode. This restores the
+    # pre-#553 native path on gfx936 only.
+    "VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA":
+    lambda: (os.environ.get("VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA", "False").lower() in
              ("true", "1")),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
