@@ -240,22 +240,30 @@ def test_registration(monkeypatch):
         port.check_health()
 
 
-@pytest.mark.parametrize("stage", [0, 1, 2])
-@pytest.mark.parametrize("rule", ["ignore", "regex", "override", "uniform"])
-def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
-    import re
+def _draft_quant_config(monkeypatch, ignore):
     from hcu_vllm_das.models import dsv4_decode as dec
 
     cfg = decode_config()
     cfg.speculative_config.draft_model_config = NS(hf_config=NS(num_hidden_layers=43))
     monkeypatch.setattr(dec, "get_current_vllm_config", lambda: cfg)
     monkeypatch.setattr(port, "check_health", lambda: None)
-    monkeypatch.setattr(dec, "create_channel_fp8_moe_method", lambda *args: args)
     fp8 = dict(num_bits=8, type="float", symmetric=True)
     group = dict(targets=["Linear"], weights=dict(fp8, strategy="channel", dynamic=False),
                  input_activations=dict(fp8, strategy="token", dynamic=True))
-    quant = cfg.quant_config = dec.CompressedTensorsConfig.from_config(dict(
-        config_groups={"base": group}, format="float-quantized", ignore=[]))
+    cfg.quant_config = dec.CompressedTensorsConfig.from_config(dict(
+        config_groups={"base": group}, format="float-quantized", ignore=ignore))
+    return cfg
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2])
+@pytest.mark.parametrize("rule", ["ignore", "regex", "override", "uniform"])
+def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
+    import re
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    cfg = _draft_quant_config(monkeypatch, [])
+    quant = cfg.quant_config
+    monkeypatch.setattr(dec, "create_channel_fp8_moe_method", lambda *args: args)
     layer = object.__new__(dec.RoutedExperts)
     layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = "w1", "w3", "w2"
     layer.moe_config = NS(num_logical_experts=8)
@@ -276,6 +284,77 @@ def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
     else:
         with pytest.raises(ValueError, match=re.escape(raw)):
             draft.get_quant_method(layer, prefix)
+
+
+def _linear_quant_config(monkeypatch, ignore):
+    cfg = _draft_quant_config(monkeypatch, ignore)
+    # Exercise Core's matcher and method selection without initializing a GPU kernel.
+    monkeypatch.setattr(cfg.quant_config, "_check_scheme_supported", lambda *a: None)
+    monkeypatch.setattr(cfg.quant_config, "_get_scheme_from_parts",
+                        lambda **kw: NS(get_min_capability=lambda: 0, args=kw))
+    return cfg
+
+
+@pytest.mark.parametrize("rule,prefix", [
+    (["mtp.2.attn.wq_b"], "model.layers.45.attn.wq_b"),
+    ([r"re:^mtp\.[12]\.attn\.wq_b$"], "draft.model.layers.44.attn.wq_b"),
+    (["model.mtp.0.attn.wo_b"], "draft.model.layers.43.attn.wo_b"),
+    (["mtp.0.main_proj"], "draft.model.main_proj"),
+    (["mtp.1.ffn.shared_experts.w2"], "model.layers.44.ffn.shared_experts.down_proj"),
+    (["mtp.2.attn.wq_a", "mtp.2.attn.wkv"], "model.layers.45.attn.fused_wqa_wkv"),
+    (["mtp.0.ffn.shared_experts.w1", "mtp.0.ffn.shared_experts.w3"],
+     "model.layers.43.ffn.shared_experts.gate_up_proj"),
+    (["model.layers.45.attn.wq_b"], "model.layers.45.attn.wq_b"),
+    (["re:.*attn.wo_a.*"], "model.layers.45.attn.wo_a"),
+])
+def test_draft_linear_ignore(monkeypatch, rule, prefix):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    cfg = _linear_quant_config(monkeypatch, rule)
+    draft = dec._config(cfg, draft=True).quant_config
+    target = dec._config(cfg).quant_config
+
+    def ignored(config, name):
+        layer = object.__new__(ColumnParallelLinear)
+        return isinstance(config.get_quant_method(layer, name), UnquantizedLinearMethod)
+
+    assert ignored(draft, prefix)
+    assert not ignored(draft, "model.layers.43.attn.wq_b")
+    assert not ignored(target, "model.layers.2.attn.wq_b")
+    assert not ignored(target, "model.main_proj")
+    assert cfg.quant_config.ignore == rule
+    assert not cfg.quant_config.packed_modules_mapping
+
+
+@pytest.mark.parametrize("rule", ["ignore", "override"])
+def test_draft_linear_partial_rule(monkeypatch, rule):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    raw = "mtp.2.attn.wq_a"
+    cfg = _linear_quant_config(monkeypatch, [raw] if rule == "ignore" else [])
+    if rule == "override":
+        schemes = cfg.quant_config.target_scheme_map
+        schemes[raw] = dict(schemes["Linear"], input_activations=None)
+    draft = dec._config(cfg, draft=True).quant_config
+    with pytest.raises(ValueError, match="shards"):
+        draft.get_quant_method(object.__new__(MergedColumnParallelLinear),
+                               "model.layers.45.attn.fused_wqa_wkv")
+
+
+def test_draft_linear_override(monkeypatch):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    cfg = _linear_quant_config(monkeypatch, [])
+    schemes = cfg.quant_config.target_scheme_map
+    schemes["mtp.2.attn.wq_b"] = dict(schemes["Linear"], input_activations=None)
+    draft = dec._config(cfg, draft=True).quant_config
+    for stage in (0, 1, 2):
+        layer = object.__new__(ColumnParallelLinear)
+        draft.get_quant_method(layer, f"model.layers.{43 + stage}.attn.wq_b")
+        assert (layer.scheme.args["input_quant"] is None) == (stage == 2)
 
 
 def test_draft_and_target_use_private_decoder():

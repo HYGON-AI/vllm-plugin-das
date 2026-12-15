@@ -9,10 +9,13 @@ from hcu_adapter.bridges import vllm_flashmla_decode, vllm_mhc
 from hcu_adapter.kernels.mla_decode_io_triton import try_mask_copy
 from vllm.config import get_current_vllm_config, set_current_vllm_config
 from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
     scaled_mm_kernel,
     triton_scaled_mm,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+from vllm.model_executor.layers.quantization.utils.config_utils import find_matching_patterns
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
 from vllm.models.deepseek_v4.amd import dspark, rocm
 from vllm.models.deepseek_v4.amd import model as core
@@ -30,26 +33,58 @@ from .dsv4_prefill import (
 )
 
 
-def _draft_expert_prefix(prefix, config):
-    # Core numbers draft constructors after the target, but its loader
-    # consumes mtp.{stage} directly from the checkpoint.
+def _draft_checkpoint_prefix(prefix, config):
+    # DSpark uses the first stage for the context combiner. Decoder
+    # constructors are numbered after the target, unlike load_weights.
+    if prefix == "model.main_proj" or prefix.endswith(".model.main_proj"):
+        return "mtp.0.main_proj"
     _, marker, tail = prefix.rpartition("model.layers.")
     index, _, suffix = tail.partition(".")
-    if not marker or not index.isdecimal() or suffix != "ffn.experts":
-        raise ValueError(f"Unexpected DSpark expert prefix: {prefix}")
+    if not marker or not index.isdecimal() or not suffix:
+        raise ValueError(f"Unexpected DSpark layer prefix: {prefix}")
     stage = int(index) - config.num_hidden_layers
     if not 0 <= stage < (getattr(config, "n_mtp_layers", None) or 3):
         raise ValueError(f"Unexpected DSpark stage for {prefix}")
     return f"mtp.{stage}.{suffix}"
 
 
+def _draft_linear_prefix(quant, layer, prefix, checkpoint):
+    # Core may rename mtp.* to model.mtp.*. Preserve runtime rules and
+    # let Core perform regex and packed-projection matching in each namespace.
+    names = (prefix, checkpoint, f"model.{checkpoint}")
+    if checkpoint.endswith(".shared_experts.down_proj"):
+        raw = checkpoint.removesuffix("down_proj") + "w2"
+        names += (raw, f"model.{raw}")
+    packed = quant.packed_modules_mapping
+    for name in names:
+        if should_ignore_layer(name, quant.ignore, packed):
+            return name
+    for name in names:
+        matches = find_matching_patterns(name, quant.target_scheme_map, packed)
+        if not any(matches):
+            continue
+        if len(matches) > 1:
+            base, _, module = name.rpartition(".")
+            scheme = quant.get_scheme_dict(layer, name)
+            for shard in packed[module]:
+                if quant.get_scheme_dict(layer, f"{base}.{shard}") != scheme:
+                    raise ValueError(f"Different DSpark quantization schemes for shards of {name}")
+        return name
+    return prefix
+
+
 def _method(self, layer, prefix, *, draft=False):
+    checkpoint = None
+    if draft and isinstance(layer, (LinearBase, RoutedExperts)):
+        if isinstance(layer, RoutedExperts) and not prefix.endswith(".ffn.experts"):
+            raise ValueError(f"Unexpected DSpark expert prefix: {prefix}")
+        spec = get_current_vllm_config().speculative_config
+        checkpoint = _draft_checkpoint_prefix(prefix, spec.draft_model_config.hf_config)
+        if isinstance(layer, LinearBase):
+            prefix = _draft_linear_prefix(self, layer, prefix, checkpoint)
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
     cfg = get_current_vllm_config()
-    checkpoint = None
-    if draft:
-        checkpoint = _draft_expert_prefix(prefix, cfg.speculative_config.draft_model_config.hf_config)
     w, a = _expert_quant_args(self, layer, prefix, checkpoint=checkpoint)
     if scope.use_auto(cfg):
         from ..moe.dsv4_auto import V4AutoMethod
@@ -64,6 +99,15 @@ def _config(cfg, *, draft=False):
         raise ValueError("Expected a compressed-tensors DSpark checkpoint")
     local = copy(cfg)
     local.quant_config = copy(cfg.quant_config)
+    if draft:
+        # DSpark stacks the same projection pairs as the target in load_weights.
+        local.quant_config.packed_modules_mapping = {
+            **cfg.quant_config.packed_modules_mapping,
+            **core.DeepseekV4ForCausalLM.packed_modules_mapping,
+        }
+        local.quant_config.target_scheme_map = {
+            k: v.copy() for k, v in cfg.quant_config.target_scheme_map.items()
+        }
     local.quant_config.get_quant_method = MethodType(partial(_method, draft=draft), local.quant_config)
     return local
 
