@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 
 import torch
 
@@ -139,7 +140,8 @@ def bind_shared_overlap(model):
                 or hasattr(shared, "_hcu_ct_dispatch_branch")):
             continue
         if mode == "aux" and not (
-                callable(getattr(shared, "maybe_forward_async", None))
+                callable(getattr(runner, "_forward_impl", None))
+                and callable(getattr(shared, "maybe_forward_async", None))
                 and callable(getattr(shared, "wait", None))
                 and callable(getattr(shared, "_determine_shared_experts_order", None))):
             continue
@@ -150,7 +152,8 @@ def bind_shared_overlap(model):
                 or any(proj.tp_size != 1 for proj in (layer.gate_up_proj, layer.down_proj))):
             continue
         shared._hcu_ct_dispatch_branch = StreamBranch(shared._stream)
-        if callable(getattr(shared, "maybe_forward_async", None)):
+        if mode == "aux":
+            _bind_aux_cleanup(runner, shared)
             _bind_aux_order(shared, SharedExpertsOrder)
 
 
@@ -169,3 +172,44 @@ def _bind_aux_order(shared, order):
         return selected
 
     shared._determine_shared_experts_order = determine
+
+
+def _bind_aux_cleanup(runner, shared):
+    # Core launches before the gate and consumes the result after routing.
+    # Track only a successful launch within this instance's current forward.
+    forward = runner._forward_impl
+    launch = shared.maybe_forward_async
+    idle = object()
+    pending = ContextVar("hcu_ct_aux_output", default=idle)
+
+    @wraps(launch)
+    def maybe_launch(*args, **kwargs):
+        started = launch(*args, **kwargs)
+        if started and pending.get() is not idle:
+            idx = shared._output_idx
+            pending.set((idx, shared._output[idx]))
+        return started
+
+    @wraps(forward)
+    def run(*args, **kwargs):
+        token = pending.set(None)
+        try:
+            return forward(*args, **kwargs)
+        except BaseException as error:
+            launched = pending.get()
+            if launched is not None:
+                idx, output = launched
+                # Core may have consumed it before a later combine failed.
+                if output is not None and shared._output[idx] is output:
+                    try:
+                        shared.wait()
+                    except Exception as cleanup_error:
+                        error.add_note(f"Shared expert wait failed: {cleanup_error}")
+                    finally:
+                        shared._output[idx] = None
+            raise
+        finally:
+            pending.reset(token)
+
+    shared.maybe_forward_async = maybe_launch
+    runner._forward_impl = run

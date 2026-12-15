@@ -39,13 +39,14 @@ def test_invalid_mode_is_explicit(monkeypatch):
         overlap.shared_mode()
 
 
-def test_compile_factor_conflict_is_atomic():
+@pytest.mark.parametrize('name', ['HCU_DSV41_LL_SHARED_OVERLAP', 'VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE'])
+def test_compile_factor_conflict_is_atomic(name):
     getter = lambda: 'other-owner'
-    registry = {'VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE': getter}
+    registry = {name: getter}
     with pytest.raises(RuntimeError, match='another owner'):
         environment.register_compile_factors(NS(environment_variables=registry,
                                                 compile_factors=lambda: {}))
-    assert registry == {'VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE': getter}
+    assert registry == {name: getter}
 
 
 @pytest.fixture
@@ -251,7 +252,7 @@ def test_actual_aot_hash_distinguishes_effective_overlap_modes(monkeypatch):
         assert aot_compile_hash_factors(cfg) == disabled
 
 
-@pytest.mark.parametrize('guard', [None, 'ht', 'draft', 'dbo', 'no_stream', 'tp', 'reduce', 'sequence_parallel', 'no_launch', 'no_wait'])
+@pytest.mark.parametrize('guard', [None, 'ht', 'draft', 'dbo', 'no_stream', 'tp', 'reduce', 'sequence_parallel', 'no_runner', 'no_launch', 'no_wait'])
 def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, guard):
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
     from vllm.models.deepseek_v4.amd import model as native_model
@@ -267,7 +268,8 @@ def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, 
             self.gate_up_proj = NS(tp_size=1)
             self.down_proj = NS(tp_size=1, reduce_results=False)
     class Runner:
-        pass
+        def _forward_impl(self):
+            pass
     monkeypatch.setattr(moe_runner, 'MoERunner', Runner)
     monkeypatch.setattr(native_model, 'DeepseekV4MLP', Layer)
     monkeypatch.setattr(ct_w4a8_method, 'HcuCTW4A8MoEMethod', Method)
@@ -286,6 +288,8 @@ def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, 
         shared.enable_dbo = True
     elif guard == 'no_stream':
         shared._stream = None
+    elif guard == 'no_runner':
+        runner._forward_impl = None
     elif guard == 'no_launch':
         shared.maybe_forward_async = None
     elif guard == 'no_wait':
@@ -325,3 +329,120 @@ def test_default_aux_respects_core_token_threshold(scheduling, monkeypatch):
     assert determine(torch.empty(3, 1)) is s.order.MK_INTERNAL_OVERLAPPED
     monkeypatch.setenv('HCU_DSV41_LL_SHARED_OVERLAP', 'off')
     assert determine(torch.empty(2, 1)) is s.order.MK_INTERNAL_OVERLAPPED
+
+
+@pytest.mark.parametrize('mode, master, expected', [
+    ('off', None, 'off'), ('dispatch', None, 'dispatch'), (' AUX ', None, 'aux'),
+    (None, None, 'aux'), ('dispatch', '0', 'off'),
+])
+def test_ray_dp_preserves_driver_mode(monkeypatch, mode, master, expected):
+    import vllm.envs as envs
+    from vllm.ray import ray_env
+
+    key = 'HCU_DSV41_LL_SHARED_OVERLAP'
+    registry = dict(envs.environment_variables)
+    monkeypatch.setattr(envs, 'environment_variables', registry)
+    monkeypatch.setattr(ray_env, 'RAY_NON_CARRY_OVER_ENV_VARS', set())
+    monkeypatch.setattr(envs, 'VLLM_RAY_EXTRA_ENV_VARS_TO_COPY', '')
+    monkeypatch.setattr(envs, 'VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY', '')
+    environment.register_compile_factors(envs)
+    driver = {}
+    if mode is not None:
+        driver[key] = mode
+    if master is not None:
+        driver['VLLM_HCU_USE_CUSTOM_OPS'] = master
+    monkeypatch.setattr(environment.os, 'environ', driver)
+    assert overlap.shared_mode() == expected
+    selected = ray_env.get_env_vars_to_copy(destination='DPMoEEngineCoreActor')
+    assert key not in ray_env.get_env_vars_to_copy(exclude_vars={key})
+    actor = {name: driver[name] for name in selected if name in driver}
+    monkeypatch.setattr(environment.os, 'environ', actor)
+    assert overlap.shared_mode() == expected
+
+
+@pytest.mark.parametrize('fail_at', ['gate', 'router', 'expert', 'combine', 'occupied', 'no_launch', 'cleanup_error'])
+def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
+    from contextlib import nullcontext
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner, shared_experts
+    from vllm.models.deepseek_v4.amd import model as native_model
+    from hcu_vllm_das.quantization import ct_w4a8_method
+
+    monkeypatch.delenv('HCU_DSV41_LL_SHARED_OVERLAP', raising=False)
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
+    monkeypatch.setattr(shared_experts, 'current_stream', lambda: 'main')
+    monkeypatch.setattr(overlap, 'StreamBranch', lambda _: object())
+    calls = []
+
+    class Layer:
+        gate_up_proj = NS(tp_size=1)
+        down_proj = NS(tp_size=1, reduce_results=False)
+
+        def __call__(self, x):
+            calls.append('shared')
+            return 3 * x
+
+    class Method:
+        _backend = 'deepep_low_latency'
+        moe = NS(num_experts=384)
+        is_monolithic = False
+        topk_indices_dtype = torch.int64
+
+    monkeypatch.setattr(native_model, 'DeepseekV4MLP', Layer)
+    monkeypatch.setattr(ct_w4a8_method, 'HcuCTW4A8MoEMethod', Method)
+    shared = shared_experts.SharedExperts.__new__(shared_experts.SharedExperts)
+    torch.nn.Module.__init__(shared)
+    shared._layer = Layer()
+    shared.enable_dbo = False
+    shared._stream = 'aux'
+    shared._output = [None, None]
+    shared._input_ready_event = [NS(record=lambda _: None, wait=lambda _: None)]
+    def wait(_):
+        calls.append('wait')
+        if fail_at == 'cleanup_error':
+            raise RuntimeError('cleanup failed')
+
+    shared._output_ready_event = [NS(record=lambda _: None, wait=wait)]
+    order = shared_experts.SharedExpertsOrder
+    shared._determine_shared_experts_order = lambda _: (
+        order.NO_OVERLAP if fail_at == 'no_launch' else order.MK_INTERNAL_OVERLAPPED)
+
+    def step(name, result):
+        if fail_at == name or (fail_at in ('no_launch', 'cleanup_error') and name == 'gate'):
+            raise ValueError(name)
+        return result
+
+    runner = moe_runner.MoERunner.__new__(moe_runner.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = NS(
+        quant_method=Method(), _ensure_moe_quant_config_init=lambda: None,
+        forward_modular=lambda **kw: step('expert', kw['x']),
+    )
+    runner._shared_experts = shared
+    runner.gate = lambda x: step('gate', (x, None))
+    runner._fse_fuse_gate = False
+    runner.router = NS(select_experts=lambda **kw: step('router', (None, None)))
+    runner._sequence_parallel_context = nullcontext
+    runner._maybe_dispatch = lambda x, scores: (x, scores)
+    runner._maybe_combine = lambda a, b: step('combine', (a, b))
+    overlap.bind_shared_overlap(runner)
+    x = torch.ones(2, 4)
+    if fail_at == 'occupied':
+        shared._output[0] = x
+        with pytest.raises(AssertionError):
+            runner._forward_impl(x, x, x)
+        assert shared._output[0] is x and not calls
+        shared._output[0] = None
+    else:
+        error = 'gate' if fail_at in ('no_launch', 'cleanup_error') else fail_at
+        with pytest.raises(ValueError, match=error) as caught:
+            runner._forward_impl(x, x, x)
+        if fail_at == 'cleanup_error':
+            assert 'cleanup failed' in caught.value.__notes__[0]
+        assert shared._output[0] is None
+        assert calls == ([] if fail_at == 'no_launch' else ['shared', 'wait'])
+    calls.clear()
+    fail_at = None
+    result, routed = runner._forward_impl(x, x, x)
+    assert torch.equal(result, x * 3) and routed is x
+    assert calls == ['shared', 'wait'] and shared._output[0] is None
