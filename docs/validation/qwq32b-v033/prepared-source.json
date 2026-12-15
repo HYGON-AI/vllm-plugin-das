@@ -1,0 +1,7 @@
+{
+  "scope": "collected after historical runs; not retroactive runtime binding",
+  "sha256": {
+    "adapter_extension/src/hcu_vllm_das/qwq_dense.py": "72e3858c189fd3b8bcbdf8dbd1f7681baae97686347f4d883e9f54456012127c",
+    "adapter_extension/src/hcu_vllm_das/qwq_activation.py": "b6fde499a486d36200d992fd408e45fbd427842cc14fd9668eda68fe64b50d14"
+  }
+}

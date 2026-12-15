@@ -18,6 +18,17 @@ class HardwareClassificationTests(unittest.TestCase):
         self.assertNotIn('tests/vllm033/test_deepseek_v3_channel_fp8_hcu.py',
                          runner.test_files('device'))
 
+    def test_deepseek_v4_native_tests_stay_in_their_architecture_tier(self):
+        for architecture, tier in (('gfx936', 'device'), ('gfx938', 'device-gfx938')):
+            name = ('test_deepseek_v4_int8_bw1000_hcu.py' if architecture == 'gfx936'
+                    else 'test_deepseek_v4_int8_hcu.py')
+            path = f'tests/vllm033/{architecture}/{name}'
+            with self.subTest(architecture=architecture):
+                self.assertIn(path, runner.test_files(tier))
+                for other in ('portable', *runner.DEVICE_TIERS):
+                    if other != tier:
+                        self.assertNotIn(path, runner.test_files(other))
+
     def test_workspace_and_masked_experts_are_native_contracts(self):
         for name in ('test_hy4_prefill_workspace_gpu.py', 'test_minimax31_ll_gpu.py'):
             with self.subTest(name=name):

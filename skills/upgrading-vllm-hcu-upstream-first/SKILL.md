@@ -5,6 +5,12 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
+[the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
+Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
+Do not pass normalized x16 scales into the legacy native ABI or remove AITER's
+generic W4A8/EP router guards. Keep unmatched hosts on the existing prepared API.
+
 For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 [clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
@@ -15,11 +21,31 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
 Do not generalize the EP2 native plan or describe the AITER backend label as proof
 of native execution. Retain failed component evidence alongside model results.
+
+## DeepSeek-V4-Flash Channel INT8
+
+The BW1000 candidate adds genuine gfx936 admission to the same exact
+EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
+before native launch if that plan is unavailable; do not use an unclamped
+fallback. `tests/vllm033/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
+same six local EP cases and eighteen changing-route Graph replays as gfx938.
+The 2026-12-12 gfx936 original-command startup, main/MTP Graph and both actual
+64-client waves passed. Complete HumanEval scored161/164, with zero request
+errors and two30000-token truncations; its strict all-stop audit remains failed.
+The user accepted the measured accuracy for submission, not a clean audit.
+See [current commands, results and Core dependencies](references/deepseek-v4-flash-int8-qualification.md).
+
+For the DeepSeek-V4-Flash channel INT8 candidate, read
+[top6/clamp10 and scale-loading boundaries](references/deepseek-v4-flash-int8.md).
+CPU admission and scale-name checks do not qualify its sparse MLA, Graph or MTP
+execution. Keep its real-weight serving and full-evaluation gates separate.
 
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
@@ -28,6 +54,11 @@ of native execution. Retain failed component evidence alongside model results.
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## Choose an owner before carrying a patch
+
+For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
+Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
+port NN physical layout only, retaining official compiled SwiGLU. The old
+HIP SwiGLU override was inactive under the original command's custom-op policy.
 
 - Core owns models, algorithms, scheduling, cache allocation and official
   execution interfaces. Reuse its supported implementation and registries.
@@ -824,3 +855,9 @@ For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](referen
 
 Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
 The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.
+
+For GLM-4-32B-0414 BF16 Linear NN, read [scoped post-load layout and validation](references/glm4-linear-nn.md). Preserve Core logical parameter shapes/loaders, use the paired post-load seam, and keep fresh-process rollback and actual graph evidence distinct from performance qualification.
+Retain Core storage for individually UVA-marked weights, regardless of the
+offload configuration. For sharded export, preflight aliases before copying
+and bound logical CPU conversions to the current shard; test real Core reload
+and weak-reference copy lifetimes rather than only inspecting tensor shapes.

@@ -7,9 +7,12 @@ from functools import wraps
 from vllm.logger import init_logger
 from vllm.v1.core import kv_cache_planning as planning
 
-from .dsa_cache_pools import IndependentDSACacheBuilder, _pool_demands, _sizing
+from .dsa_cache_pools import (
+    IndependentDSACacheBuilder, _active_sequence_limit, _is_compressor_pool, _pool_demands,
+    _sizing,
+)
 
-logger = init_logger(__name__)
+logger = init_logger(f'vllm.{__name__}')
 _native_plan = planning.get_kv_cache_configs
 
 
@@ -35,6 +38,31 @@ def _max_context(config, groups, sizing, budget, override):
         return low
     finally:
         model.max_model_len = original
+
+
+def _grow_compressor_slots(config, groups, sizing, bundles, budget):
+    # Keep the largest affordable full-context bundle count fixed.
+    layout = sizing.layout(bundles)
+    active_limit = _active_sequence_limit(config)
+    current = min((pages - 1 for group, pages in zip(groups, layout.counts, strict=True)
+                   if _is_compressor_pool(group)), default=active_limit)
+    low, high = current, active_limit
+    while low < high:
+        middle = (low + high + 1) // 2
+        expanded = sizing.with_compressor_slot_floor(groups, middle).layout(bundles)
+        if expanded.total_bytes <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    if low == current:
+        return None
+    expanded = sizing.with_compressor_slot_floor(groups, low).layout(bundles)
+    logger.info(
+        'Independent DSA KV pool plan: %d full-context bundles, %d compressor '
+        'slots, %d extra bytes for compressor state within a %d-byte budget',
+        bundles, low, expanded.total_bytes - layout.total_bytes, budget,
+    )
+    return low
 
 
 @wraps(_native_plan)
@@ -73,9 +101,14 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
             )
 
     blocks = sizing.blocks_for_budget(budget) if override is None else override
+    compressor_slot_floor = None
+    if override is None:
+        compressor_slot_floor = _grow_compressor_slots(
+            vllm_config, groups, sizing, blocks // sizing.units, budget)
     plans = []
     for _ in kv_cache_specs:
-        plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, blocks)
+        plan = builder.get_kv_cache_config_from_groups(
+            vllm_config, groups, blocks, compressor_slot_floor=compressor_slot_floor)
         plan.kv_tp_replicas = planning.kv_cache_groups_tp_replicas(
             groups, vllm_config.parallel_config.tensor_parallel_size,
             vllm_config.parallel_config.decode_context_parallel_size,

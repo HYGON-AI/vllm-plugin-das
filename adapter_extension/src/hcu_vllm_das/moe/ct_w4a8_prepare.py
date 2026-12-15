@@ -15,6 +15,8 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
+from .ct_w4a8_overlap import active_forward
+
 
 _fixed_ht_batch_capacity: ContextVar[int | None] = ContextVar(
     "w4a8_fixed_ht_batch_capacity", default=None,
@@ -270,4 +272,10 @@ class HcuCTLLPrepareAndFinalize(DeepEPLLPrepareAndFinalize):
         if counts.dtype != torch.int32 or tuple(counts.shape) != (expected_e,) or counts.device != q.device:
             raise RuntimeError('HCU LL expert counts have incompatible layout')
         self.handles[dbo_current_ubatch_id()] = handle
+        forward = active_forward()
+        if forward is not None and forward.prepare is self:
+            def receive_after_shared_launch():
+                forward.receive_after_shared_launch(hook)
+            return receive_after_shared_launch, lambda: (
+                q, scale, mk.ExpertTokensMetadata(counts, None), None, None)
         return hook, lambda: (q, scale, mk.ExpertTokensMetadata(counts, None), None, None)

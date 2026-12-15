@@ -12,6 +12,7 @@ WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
+_SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
@@ -19,6 +20,12 @@ _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
 _PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
+_MAMBA_PREFILL_CHECKPOINT_SWITCH = "VLLM_HCU_MAMBA_PREFILL_CHECKPOINT"
+_GDN_CHECKPOINT_BACKEND_ENVS = (
+    "VLLM_HCU_GDN_CHECKPOINT_BACKEND",
+    "VLLM_HCU_GDN_PREFILL_BACKEND",
+    "VLLM_HCU_GDN_BACKEND",
+)
 
 
 def _flag(name: str, *, default: bool) -> bool:
@@ -41,6 +48,13 @@ def custom_ops_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=False)
 
 
+def distill_qwen_nn_enabled() -> bool:
+    """Retain the v0.28 NN switch for the admitted Distill profile."""
+    master = _flag(_MASTER_SWITCH, default=True)
+    nn_enabled = _flag("VLLM_USE_NN", default=True)
+    return master and nn_enabled
+
+
 def rms_norm_enabled() -> bool:
     """Return whether the migrated LightOp RMSNorm paths are enabled."""
 
@@ -56,6 +70,16 @@ def fp8_fusions_enabled() -> bool:
     enabled. The same effective policy must control binding and cache identity.
     """
     return _flag(_MASTER_SWITCH, default=True)
+
+
+def shared_expert_overlap_mode() -> str:
+    """Default to auxiliary scheduling for eligible CT W4A8 LL shared experts."""
+    if not fp8_fusions_enabled():
+        return "off"
+    mode = os.environ.get(_SHARED_OVERLAP_SWITCH, "aux").strip().lower()
+    if mode not in ("off", "dispatch", "aux"):
+        raise ValueError("HCU_DSV41_LL_SHARED_OVERLAP must be off, dispatch or aux")
+    return mode
 
 
 def dsv41_profile_worker_enabled() -> bool:
@@ -112,6 +136,10 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
+        # Ray DP forwards registered variable names from the driver's
+        # environment. Register the actual switch with the normalized getter.
+        _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
+        "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
@@ -158,6 +186,37 @@ def prefill_delayer_max_wait_ms() -> float:
 def prefill_delayer_trace_dir() -> str | None:
     """Optional per-rank JSONL trace directory for prefill delayer decisions."""
     return os.environ.get(_PREFILL_DELAYER_TRACE_DIR)
+
+
+def mamba_prefill_checkpoint_enabled() -> bool:
+    """Opt-in internal GDN/PLE prefill checkpoint export on vLLM 0.33.
+
+    Disabled by default; honors VLLM_HCU_USE_CUSTOM_OPS=0 as a master kill switch.
+    """
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        _MAMBA_PREFILL_CHECKPOINT_SWITCH, default=False
+    )
+
+
+def mamba_prefill_checkpoint_backend() -> str:
+    """Resolve GDN prefill checkpoint recurrence backend: 'auto', 'aiter', or 'triton'."""
+    for name in _GDN_CHECKPOINT_BACKEND_ENVS:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            break
+    else:
+        return "auto"
+    normalized = raw.strip().lower()
+    if normalized == "auto":
+        return "auto"
+    if normalized in ("aiter", "hcu-aiter"):
+        return "aiter"
+    if normalized == "triton":
+        return "triton"
+    raise ValueError(
+        f"{name} must be one of 'auto', 'aiter', 'hcu-aiter', "
+        f"or 'triton', got {raw!r}"
+    )
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
