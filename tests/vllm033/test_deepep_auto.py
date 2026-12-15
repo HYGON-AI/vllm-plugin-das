@@ -353,25 +353,6 @@ def test_auto_rejects_cleanup_abi_without_dispatch_topk():
                                          clean_before_dispatch=True)
 
 
-@pytest.mark.parametrize("operation", ["kernel_reload", "checkpoint_reload", "weight_transfer"])
-def test_auto_rejects_weight_updates_before_mutation(operation):
-    import torch
-    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
-    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
-
-    layer = torch.nn.Linear(2, 2)
-    method = object.__new__(HcuDSV41ChannelFP8MoEMethod)
-    method._backend_mode = "auto"
-    layer.quant_method = method
-    original = layer.weight
-    values = original.detach().clone()
-    with pytest.raises(RuntimeError, match="both HT and LL"):
-        validate_model_weight_update(layer, operation=operation)
-    assert layer.weight is original and torch.equal(original, values)
-    method._backend_mode = "ht"
-    validate_model_weight_update(layer, operation=operation)
-
-
 @pytest.mark.parametrize("tokens", [None, 5, 7])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
 def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens, mode):

@@ -14,6 +14,24 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 
 
+@pytest.mark.parametrize("operation", ["kernel_reload", "checkpoint_reload", "weight_transfer"])
+def test_auto_rejects_weight_updates_before_mutation(operation):
+    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
+
+    layer = torch.nn.Linear(2, 2)
+    method = object.__new__(HcuDSV41ChannelFP8MoEMethod)
+    method._backend_mode = "auto"
+    layer.quant_method = method
+    original = layer.weight
+    values = original.detach().clone()
+    with pytest.raises(RuntimeError, match="both HT and LL"):
+        validate_model_weight_update(layer, operation=operation)
+    assert layer.weight is original and torch.equal(original, values)
+    method._backend_mode = "ht"
+    validate_model_weight_update(layer, operation=operation)
+
+
 @pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.33.0"])
 def test_activation_rejects_foreign_release_before_publication(monkeypatch, version):
     from hcu_vllm_das import dsv4_activation
