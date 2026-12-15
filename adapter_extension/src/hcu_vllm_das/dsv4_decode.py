@@ -21,6 +21,9 @@ def use_auto(cfg):
         return False
     if extra["dsv4_all2all_backend"] != "deepep_auto":
         raise ValueError("Expected dsv4_all2all_backend=deepep_auto")
+    # LL can remap round-robin IDs, but HT dispatch assumes contiguous experts.
+    if cfg.parallel_config.expert_placement_strategy != "linear":
+        raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear")
     if cfg.kv_transfer_config is not None or cfg.scheduler_config.max_num_seqs > 64:
         raise ValueError("V4 DeepEP auto requires colocated IFB and at most 64 sequences")
     return True

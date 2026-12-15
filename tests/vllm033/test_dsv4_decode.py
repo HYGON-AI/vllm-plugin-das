@@ -13,6 +13,7 @@ def decode_config():
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.parallel_config.data_parallel_size = 8
     cfg.parallel_config.all2all_backend = "deepep_low_latency"
+    cfg.parallel_config.expert_placement_strategy = "linear"
     cfg.model_config.hf_config.dspark_block_size = 5
     cfg.speculative_config = NS(method="dspark", num_speculative_tokens=5)
     return cfg
@@ -35,6 +36,18 @@ def test_ifb_opt_in_only():
     cfg.kv_transfer_config = None
     cfg.additional_config["dsv4_all2all_backend"] = "unknown"
     with pytest.raises(ValueError, match="deepep_auto"):
+        port.validate(cfg)
+
+
+def test_ifb_requires_linear_expert_placement_only_for_auto():
+    cfg = decode_config()
+    cfg.parallel_config.expert_placement_strategy = "round_robin"
+    port.validate(cfg)
+    assert not port.use_auto(cfg)
+
+    cfg.scheduler_config = NS(max_num_seqs=64)
+    cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+    with pytest.raises(ValueError, match="expert_placement_strategy=linear"):
         port.validate(cfg)
 
 
