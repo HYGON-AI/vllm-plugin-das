@@ -35,8 +35,11 @@ The cache key checks model components, disabled modalities, encoder sharding
 and device image normalization, including processor-derived constants.
 On non-first pipeline stages the key also tracks whether Runner V2 omits
 the vision tower. The loader rejects missing normalization buffers.
+Each PP rank checks the total layer count and the local start and end
+indices calculated by Core. Equivalent splits share a key. A different
+range fails before tensor export, allowing disk fallback when configured.
 
-The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v6` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v7` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
 Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
@@ -55,7 +58,11 @@ including D3 readout weights and the Kimi-Audio Whisper subfolder. Each side
 resolves these files under its own local checkpoint root. Use disk loading
 for external secondary repositories or non-repeatable source iterators.
 The producer rechecks the files after loading. The consumer checks the
-model's declarations before mapping or reloading weights.
+model's declarations before mapping or reloading weights. Both fresh and
+reused loaders recheck the primary and secondary sources after the reload
+response arrives, before copying the first tensor. If they changed during
+the request, the loader closes received descriptors and leaves the target
+parameters and buffers untouched.
 
 Use auto, hf, mistral, pt or the safetensors variants. Other loaders that
 cannot be fingerprinted by this protocol are rejected. Both native and

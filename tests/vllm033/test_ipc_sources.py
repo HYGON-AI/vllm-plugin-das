@@ -37,10 +37,10 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 1)
     threads = []
 
-    def start(fmt="auto", fallback=False, mode="copy"):
+    def start(fmt="auto", fallback=False, mode="copy", rank=0):
         producer = NS(**vars(runtime))
         producer.load_config = LoadConfig(load_format=fmt)
-        owner = daemon.WeightCacheDaemon(producer, 0, 0, "unused")
+        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused")
         owner.model = owner.get_model()
         client = ipc_loader.IpcModelLoader(LoadConfig(
             load_format="ipc_cache", model_loader_extra_config={"mode": mode, "fallback": fallback}
@@ -359,3 +359,168 @@ def test_primary_rejects_unsupported_patterns(pair, tmp_path, rule):
     pair.layer.allow_patterns_overrides = iter(["*.pt"]) if rule == "iterator" else [rule]
     with pytest.raises(CacheConfigMismatchError, match="primary|outside"):
         pair.start()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("partition", ["15,17", "16,16"])
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+def test_pp_partition_before_export(pair, tmp_path, monkeypatch, rank, fallback, partition, mode):
+    from vllm import envs
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.models.utils import make_layers
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    pair.runtime.parallel_config.pipeline_parallel_size = 2
+    pair.config.get_total_num_hidden_layers = lambda: 32
+    group = NS(world_size=2, rank_in_group=rank)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: group)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "15,17")
+
+    def build(**kwargs):
+        def layer(prefix):
+            block = torch.nn.Module()
+            block.self_attn = torch.nn.Linear(1, 1, bias=False)
+            block.self_attn.weight.data.fill_(int(prefix.split(".")[-1]) + 1)
+            return block
+
+        model = torch.nn.Module()
+        model.start_layer, model.end_layer, model.layers = make_layers(32, layer, "layers")
+        return model
+
+    pair.loader.create_model = lambda *args: build()
+    owner, client = pair.start(fallback=fallback, rank=rank, mode=mode)
+    monkeypatch.setattr(client, "_watch_daemon", lambda: None)
+    monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", partition)
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", build)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: "disk")
+    mapped = []
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading",
+                        lambda model, *a: mapped.append(model))
+    if partition == "15,17":
+        model = client.load_model(pair.runtime, pair.config)
+        assert mapped == [model]
+        assert client._cache_key == owner.cache_key
+        start, end = (0, 15) if rank == 0 else (15, 32)
+        assert (model.start_layer, model.end_layer) == (start, end)
+        values = list(range(start + 1, end + 1))
+        assert [w.item() for w in model.parameters()] == values
+        monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "16,16")
+        with pytest.raises(CacheConfigMismatchError, match="PP layer range"):
+            client.load_weights(model, pair.config)
+        for module in (ipc_loader, ipc_loader.native):
+            monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+        _, fresh = pair.start(rank=rank, mode=mode)
+        with pytest.raises(CacheConfigMismatchError, match="PP layer range"):
+            fresh.load_weights(model, pair.config)
+        assert [w.item() for w in model.parameters()] == values
+        return
+
+    exported = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda model: exported.append(model) or export(model))
+    if fallback:
+        assert client.load_model(pair.runtime, pair.config) == "disk"
+    else:
+        with pytest.raises(CacheConfigMismatchError, match="pp_layers"):
+            client.load_model(pair.runtime, pair.config)
+    assert not exported and not mapped
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("source", ["auto", "pt", "d3", "kimi"])
+@pytest.mark.parametrize("change", ["before", "during", "unchanged"])
+def test_reload_checks_response_before_any_copy(
+    pair, tmp_path, monkeypatch, mode, cached, source, change
+):
+    if source in ("d3", "kimi"):
+        publish = secondary(pair, tmp_path, source)
+    else:
+        path = tmp_path / ("model.pt" if source == "pt" else "model.bin")
+        torch.save({"w": torch.ones(1)}, path)
+
+        def publish():
+            torch.save({"w": torch.full((1,), 9)}, tmp_path / "next")
+            (tmp_path / "next").replace(path)
+
+    pair.layer.register_parameter("first", torch.nn.Parameter(torch.ones(1)))
+    pair.layer.register_buffer("last", torch.full((1,), 2.0))
+    owner, client = pair.start("pt" if source == "pt" else "auto", mode=mode)
+    target = torch.nn.Module()
+    target.register_parameter("first", torch.nn.Parameter(torch.full((1,), 7.0)))
+    target.register_buffer("last", torch.full((1,), 8.0))
+    target.secondary_weights = getattr(pair.layer, "secondary_weights", ())
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    if cached:
+        client.load_weights(target, pair.config)
+        assert client._cache_key == owner.cache_key
+        target.first.data.fill_(7)
+        target.last.fill_(8)
+
+    requested = []
+    handle = owner._handle_get_state
+
+    def respond(conn, request):
+        requested.append(request["is_reload"])
+        if change == "during":
+            publish()
+        handle(conn, request)
+
+    monkeypatch.setattr(owner, "_handle_get_state", respond)
+    if change == "before":
+        publish()
+    if change == "unchanged":
+        client.load_weights(target, pair.config)
+        assert (target.first.item(), target.last.item()) == (1, 2)
+    else:
+        with pytest.raises(CacheConfigMismatchError):
+            client.load_weights(target, pair.config)
+        assert (target.first.item(), target.last.item()) == (7, 8)
+        assert (client._cache_key is not None) == cached
+    if change != "before":
+        assert requested == [True]
+    assert client._reload_entries is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_reload_closes_received_descriptors_on_source_change(pair, tmp_path, monkeypatch, cached):
+    from hcu_vllm_das.strict_preload.host_weights import HostWeightHandle
+    from hcu_vllm_das.strict_preload.protocol import TensorEntry
+
+    path = tmp_path / "model.pt"
+    torch.save({"w": torch.ones(1)}, path)
+    owner, client = pair.start("pt", mode="zero_copy")
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    if cached:
+        client.load_weights(pair.layer, pair.config)
+    received = []
+    receive = HostWeightHandle.receive
+
+    def remember(handle, conn):
+        receive(handle, conn)
+        received.append(handle)
+
+    def respond(conn, request):
+        torch.save({"w": torch.zeros(1)}, tmp_path / "next")
+        (tmp_path / "next").replace(path)
+        entries = {k: TensorEntry("param", host_weight=HostWeightHandle((1,), torch.int8))
+                   for k in ("a", "b")}
+        daemon.send_msg(conn, {"status": "ok", "entries": entries,
+                               "daemon_generation": owner.generation})
+        for _ in entries:
+            socket.send_fds(conn, [b"H"], [conn.fileno()])
+
+    monkeypatch.setattr(HostWeightHandle, "receive", remember)
+    monkeypatch.setattr(owner, "_handle_get_state", respond)
+    with pytest.raises(CacheConfigMismatchError, match="Checkpoint changed"):
+        client.load_weights(pair.layer, pair.config)
+    assert len(received) == 2 and all(handle._fd is None for handle in received)
+    assert client._reload_entries is None and client._reload_target is None

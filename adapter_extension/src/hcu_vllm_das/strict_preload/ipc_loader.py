@@ -23,7 +23,7 @@ from .model import prepare_ple, restore_private_state
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
-    WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout,
+    WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout, pp_layer_range,
 )
 
 logger = init_logger(__name__)
@@ -51,7 +51,7 @@ class IpcModelLoader(native.IpcModelLoader):
     _config = None
     _watch_socket = None
     _reload_entries = None
-    _reload_sources = None
+    _reload_target = None
     _disk_format = "auto"
     _mapping_config = None
 
@@ -88,6 +88,8 @@ class IpcModelLoader(native.IpcModelLoader):
             with _model_registration(vllm_config):
                 prepare_ple(vllm_config, model_config)
                 model = super()._build_model(vllm_config, model_config, prefix, state)
+                if self._cache_key is not None:
+                    model._hcu_ipc_pp_layers = self._cache_key.pp_layers
                 if self.mode == "zero_copy":
                     model._hcu_ipc_generation = self._generation
                 return model
@@ -113,39 +115,48 @@ class IpcModelLoader(native.IpcModelLoader):
         if self._cache_key is not None:
             # Core caches the pre-construction config, but the backing files
             # can be replaced between load_model and an in-place reload.
-            self._check_sources(model, model_config)
+            self._check_sources(model, model_config, self._cache_key)
             if multimodal_layout(model_config) != self._cache_key.multimodal_layout:
                 raise CacheConfigMismatchError("Multimodal layout changed before IPC reload")
             if self._cache_key.multimodal_layout and self._cache_key.pp_rank > 0:
                 runtime = self._config or get_current_vllm_config_or_none()
                 if runtime and runtime.use_v2_model_runner != self._cache_key.skip_pp_tower:
                     raise CacheConfigMismatchError("PP tower layout changed before IPC reload")
-        else:
-            # Core's fresh reload copies directly, bypassing _apply_entries.
-            self._reload_sources = (
-                PrimarySource.from_model(model), secondary_sources(model, model_config.model)
-            )
         self._generation = getattr(model, "_hcu_ipc_generation", None)
+        self._reload_target = (model, model_config)
         try:
             return super().load_weights(model, model_config)
         finally:
             self._generation = None
-            self._reload_sources = None
+            self._reload_target = None
             if self._reload_entries is not None:
                 for entry in self._reload_entries.values():
                     if entry.host_weight is not None:
                         entry.host_weight.close()
                 self._reload_entries = None
 
-    def _check_sources(self, model, model_config):
-        key = self._cache_key
-        if key is None:
-            return
+    def _state_for_key(self, cache_key, *, is_reload=False):
+        target = self._reload_target if is_reload else None
+        if target is not None:
+            # A new loader may be paired with a model built under an older split.
+            model, model_config = target
+            if getattr(model, "_hcu_ipc_pp_layers", cache_key.pp_layers) != cache_key.pp_layers:
+                raise CacheConfigMismatchError("PP layer range changed before IPC reload")
+        state = super()._state_for_key(cache_key, is_reload=is_reload)
+        # Both native reload paths copy entries directly after this call.
+        # Validate outside the startup retry loop and before any copy_.
+        if target is not None:
+            self._check_sources(model, model_config, cache_key)
+        return state
+
+    def _check_sources(self, model, model_config, key):
+        if pp_layer_range(model_config, key.pp_rank, key.pp_size) != key.pp_layers:
+            raise CacheConfigMismatchError("PP layer range changed before IPC mapping or reload")
         if model_identity(model_config, self.is_draft) != key.model_id:
             raise CacheConfigMismatchError("Model or revision changed before IPC mapping or reload")
         primary = PrimarySource.from_model(model)
         if primary != key.primary:
-            raise CacheConfigMismatchError("Primary weight selection changed before IPC mapping")
+            raise CacheConfigMismatchError("Primary weight selection changed before IPC mapping or reload")
         current = hash_checkpoint(
             model_config.model, key.load_format, key.revision, source=primary
         ) or model_config.model
@@ -155,11 +166,11 @@ class IpcModelLoader(native.IpcModelLoader):
             model_config.model, key.load_format, secondary_sources(model, model_config.model)
         )
         if key.secondary_weights != actual:
-            raise CacheConfigMismatchError("Secondary weights changed before IPC mapping")
+            raise CacheConfigMismatchError("Secondary weights changed before IPC mapping or reload")
 
     def _apply_entries(self, model, state, device_index):
-        if self._mapping_config is not None:
-            self._check_sources(model, self._mapping_config)
+        if self._mapping_config is not None and self._cache_key is not None:
+            self._check_sources(model, self._mapping_config, self._cache_key)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
@@ -202,11 +213,11 @@ class IpcModelLoader(native.IpcModelLoader):
         # Keep the negotiated format even if fingerprinting or mapping fails.
         if not is_reload:
             self._disk_format = disk_format
-        elif self._reload_sources is not None:
-            declared_primary, declared_secondary = self._reload_sources
-            if primary != declared_primary:
+        elif self._reload_target is not None:
+            model, _ = self._reload_target
+            if primary != PrimarySource.from_model(model):
                 raise CacheConfigMismatchError("Primary source differs before IPC reload")
-            if sources != declared_secondary:
+            if sources != secondary_sources(model, model_config.model):
                 raise CacheConfigMismatchError("Secondary sources differ before IPC reload")
         cache_key = WeightCacheKey.from_model_config(
             model_config,

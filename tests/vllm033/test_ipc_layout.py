@@ -17,7 +17,7 @@ from hcu_vllm_das.strict_preload.protocol import WeightCacheKey, WeightCacheStat
 def config(path, **mm):
     if mm and not (path / "model.bin").exists():
         torch.save({"w": torch.ones(1)}, path / "model.bin")
-    return NS(model=str(path), hf_config=NS(), hf_text_config=NS(),
+    return NS(model=str(path), hf_config=NS(), hf_text_config=NS(num_hidden_layers=32),
               dtype=torch.bfloat16, revision=None, quantization=None,
               quantization_config=None, hf_image_processor_config={},
               multimodal_config=MultiModalConfig(**mm) if mm else None)
@@ -183,3 +183,20 @@ def test_unsupported_checkpoint_format_fails_closed(tmp_path):
     torch.save({"weight": torch.ones(3)}, tmp_path / "other.bin")
     with pytest.raises(CacheConfigMismatchError, match="No pt checkpoint"):
         key(config(tmp_path), load_format="pt")
+
+
+def test_pp_key_uses_effective_range_and_total(tmp_path, monkeypatch):
+    from vllm import envs
+
+    cfg = config(tmp_path)
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", None)
+    first = key(cfg, pp_size=2, pp_rank=0)
+    assert first.pp_layers == (32, 0, 16)
+    monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "16,16")
+    assert first == key(cfg, pp_size=2, pp_rank=0)
+    monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "16,17")
+    cfg.get_total_num_hidden_layers = lambda: 33
+    larger = key(cfg, pp_size=2, pp_rank=0)
+    assert larger.pp_layers == (33, 0, 16)
+    assert first.mismatched_fields(larger) == ["pp_layers"]

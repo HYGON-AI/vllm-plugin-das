@@ -12,6 +12,7 @@ import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import LoadConfig, ModelConfig
 from vllm.config.utils import normalize_value
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.model_loader.weight_cache import protocol as native
 from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
@@ -23,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# An older producer would silently ignore the client's component layout.
+# Older producers ignore unknown key fields, including the PP layer range.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v6"
+GET_STATE = "hcu_get_state_v7"
 RELEASE = "hcu_release_v1"
 
 
@@ -227,6 +228,26 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
+def pp_layer_range(
+    model_config: ModelConfig, pp_rank: int, pp_size: int,
+) -> tuple[int, int, int] | None:
+    """Use the same half-open interval as Core make_layers, including custom splits."""
+    get_total = getattr(model_config, "get_total_num_hidden_layers", None)
+    total = get_total() if get_total is not None else getattr(
+        getattr(model_config, "hf_text_config", None), "num_hidden_layers", None
+    )
+    if total is None:
+        if pp_size > 1:
+            raise CacheConfigMismatchError("Missing layer count for strict PP cache")
+        return None
+    if pp_size == 1:
+        return (total, 0, total)
+    start, end = get_pp_indices(total, pp_rank, pp_size)
+    if not 0 <= start <= end <= total:
+        raise CacheConfigMismatchError("Invalid PP layer range")
+    return (total, start, end)
+
+
 def multimodal_layout(model_config: ModelConfig) -> tuple | None:
     """Match Core's tower/LM construction and encoder sharding decisions."""
     mm = getattr(model_config, "multimodal_config", None)
@@ -256,6 +277,7 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
+    pp_layers: tuple[int, int, int] | None = None
     skip_pp_tower: bool = False
     load_format: str = "auto"
     model_id: str = ""
@@ -293,6 +315,7 @@ class WeightCacheKey(native.WeightCacheKey):
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
+            pp_layers=pp_layer_range(model_config, key.pp_rank, key.pp_size),
             skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),
             load_format=load_format,
             model_id=model_identity(model_config, key.is_draft),
