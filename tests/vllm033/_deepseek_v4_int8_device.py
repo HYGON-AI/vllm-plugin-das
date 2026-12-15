@@ -70,9 +70,29 @@ def _nonuniform_reference(hidden, ids, routing, coefficients, scale1, scale2,
     return result.bfloat16()
 
 
-def _assert_numerics(actual, expected, variant):
+def _expert_coefficients(device):
+    """Encode all five local-ID bits across output channels, using exact powers of two."""
     import torch
 
+    experts = torch.arange(32, device=device)[:, None]
+    bits = torch.arange(4096, device=device) % 5
+    return torch.where((experts >> bits) & 1 == 1, 8, 1).to(torch.int8)
+
+
+def _clamp_reference(ids, weights, coefficients, expert_map, signs):
+    import torch
+
+    local = expert_map[ids.long()]
+    contributions = coefficients[local.clamp_min(0).long()].float()
+    contributions = torch.where(local[..., None] >= 0, contributions, 0)
+    return ((contributions * weights[..., None]).sum(1) * (100 / 64) * signs[:, None]).bfloat16()
+
+
+def _assert_numerics(actual, expected, variant, ids, expert_map):
+    import torch
+
+    nonlocal_rows = (expert_map[ids.long()] < 0).all(dim=1)
+    assert torch.count_nonzero(actual[nonlocal_rows]) == 0
     tolerance = 0.02 if variant == 'nonuniform' else 0
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
     if variant == 'nonuniform':
@@ -103,8 +123,8 @@ def _component(variant):
     w1[:, :2048, 0] = 1
     w1[:, 2048:, 1] = 1
     w2 = torch.zeros((32, 4096, 2048), device=device, dtype=torch.int8)
-    coefficients = (2 ** (torch.arange(32, device=device) % 4)).to(torch.int8)
-    w2[:, :, 0] = coefficients[:, None]
+    coefficients = _expert_coefficients(device)
+    w2[:, :, 0] = coefficients
     scale1 = torch.ones((32, 4096, 1), device=device)
     scale2 = torch.full((32, 4096, 1), 1 / 64, device=device)
     if variant == 'nonuniform':
@@ -113,7 +133,7 @@ def _component(variant):
         scale1.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 16).unsqueeze(-1))
         scale2.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 64).unsqueeze(-1))
         channel_weights = (2 ** (torch.arange(8, device=device) % 4)).to(torch.int8)
-        w2[:, :, :8] = coefficients[:, None, None] * channel_weights
+        w2[:, :, :8] = coefficients[..., None] * channel_weights
     frozen_scales = (scale1.clone(), scale2.clone())
     observed = 0
     replays = 0
@@ -185,11 +205,7 @@ def _component(variant):
                         return _nonuniform_reference(
                             hidden, ids, weights, coefficients, scale1, scale2, expert_map,
                         )
-                    local = expert_map[ids.long()]
-                    contributions = coefficients[local.clamp_min(0).long()].float()
-                    contributions = torch.where(local >= 0, contributions, 0)
-                    scalar = (contributions * weights).sum(-1) * (100 / 64) * signs
-                    return scalar[:, None].expand_as(hidden).to(torch.bfloat16)
+                    return _clamp_reference(ids, weights, coefficients, expert_map, signs)
 
                 def execute():
                     expert.apply(
@@ -203,7 +219,7 @@ def _component(variant):
                     execute()
                 finally:
                     sys.setprofile(None)
-                _assert_numerics(output, reference, variant)
+                _assert_numerics(output, reference, variant, ids, expert_map)
                 assert torch.count_nonzero(output) > 0
                 if variant == 'nonuniform' and rank == 0 and rows == 16:
                     for scale_index in (0, 1):
@@ -237,7 +253,7 @@ def _component(variant):
                     output.fill_(float('nan'))
                     graph.replay()
                     torch.testing.assert_close(output, eager, rtol=0, atol=0)
-                    _assert_numerics(output, reference, variant)
+                    _assert_numerics(output, reference, variant, ids, expert_map)
                     assert not torch.equal(output, previous)
                     previous.copy_(output)
                     replays += 1

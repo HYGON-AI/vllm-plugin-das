@@ -147,10 +147,39 @@ def test_nonuniform_reference_detects_scale_broadcasts_and_missing_clamp(scale_i
 def test_all_nonlocal_routes_require_exact_zero_output(value):
     assert_numerics = runpy.run_path(str(Path(__file__).with_name('_deepseek_v4_int8_device.py')))[
         '_assert_numerics']
-    expected = torch.zeros((1, 4096), dtype=torch.bfloat16)
-    actual = torch.full_like(expected, value)
+    expected = torch.ones((2, 4096), dtype=torch.bfloat16)
+    expected[1].zero_()
+    actual = expected.clone()
+    actual[1].fill_(value)
+    ids = torch.tensor([[0, 1], [1, 1]])
+    expert_map = torch.tensor([0, -1])
     if value == 0:
-        assert_numerics(actual, expected, 'nonuniform')
+        assert_numerics(actual, expected, 'nonuniform', ids, expert_map)
     else:
         with pytest.raises(AssertionError):
-            assert_numerics(actual, expected, 'nonuniform')
+            assert_numerics(actual, expected, 'nonuniform', ids, expert_map)
+
+
+@pytest.mark.parametrize('variant', ['clamp', 'nonuniform'])
+def test_truncated_local_expert_ids_fail_numerics(variant):
+    helper = runpy.run_path(str(Path(__file__).with_name('_deepseek_v4_int8_device.py')))
+    coefficients = helper['_expert_coefficients']('cpu')
+    assert len(coefficients.unique(dim=0)) == 32
+    expert_map = torch.arange(33)
+    expert_map[-1] = -1
+    ids = torch.arange(32 * 6).reshape(32, 6) % 32
+    ids[:, -1] = 32
+    weights = torch.tensor([.5, .25, .125, .0625, .03125, .03125]).expand_as(ids)
+    hidden = torch.full((32, 4096), 32, dtype=torch.bfloat16)
+    scales = (2.0 ** ((torch.arange(32)[:, None] + torch.arange(4096)) % 4)).unsqueeze(-1)
+
+    def reference(mapping):
+        if variant == 'clamp':
+            return helper['_clamp_reference'](ids, weights, coefficients, mapping, torch.ones(32))
+        return helper['_nonuniform_reference'](
+            hidden, ids, weights, coefficients, scales / 16, scales / 64, mapping,
+        )
+
+    truncated = torch.where(expert_map < 0, -1, expert_map % 4)
+    with pytest.raises(AssertionError):
+        helper['_assert_numerics'](reference(truncated), reference(expert_map), variant, ids, expert_map)
