@@ -198,6 +198,7 @@ setup(
     packages=find_namespace_packages(include=["vllm_hcu", "vllm_hcu.*"]),
     package_data={
         "vllm_hcu": [
+            "ops/qwen3_vl_attn_tuning.json",
             "*.so",
             "so/*.so",
             "include/*.h",
