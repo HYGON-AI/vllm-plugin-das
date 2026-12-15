@@ -65,6 +65,15 @@ def select_method(layer, quant_config, moe):
     activation = str(getattr(moe.activation, "value", moe.activation)).lower()
     if activation not in ("silu", "swiglu", "swiglustep", "swiglu_step"):
         raise ValueError(f"deepgemm.mega does not support activation {activation}")
+    # fp8_mega_moe accepts a clamp but cannot apply SwiGLU alpha or beta.
+    for parameter in ("swiglu_alpha", "swiglu_beta"):
+        if (
+            getattr(layer, parameter, None) is not None
+            or getattr(moe, parameter, None) is not None
+        ):
+            raise ValueError(
+                f"deepgemm.mega does not support parameterized SwiGLU ({parameter})"
+            )
     return DeepGemmMegaMoEMethod(moe, weights)
 
 

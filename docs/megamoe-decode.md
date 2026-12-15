@@ -20,7 +20,10 @@ Activation limits are resolved from the explicit layer/config limit and the
 activation enum. `SWIGLUSTEP` intrinsically requires a 7.0 clamp even when the
 optional `swiglu_limit` field is `None`; ordinary SiLU remains unclamped unless
 an explicit limit is supplied. Both quantization metadata and the public
-`fp8_mega_moe` call receive the resolved limit.
+`fp8_mega_moe` call receive the resolved limit. This API only supports a clamp.
+The Channel-FP8 selector raises a configuration error if the layer or MoE config
+sets `swiglu_alpha` or `swiglu_beta` to any non-`None` value, including zero.
+Models that require these parameters need a backend that implements them.
 
 For the `megamoe-ll-opt` branch, set these variables before loading D weights:
 

@@ -369,21 +369,14 @@ def test_opt_in_patch_preserves_default_and_is_idempotent(monkeypatch):
         patch.apply_to_module(module)
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])
-@pytest.mark.parametrize("quant_name", [
-    "compressed-tensors", "slimquant_compressed_tensors_marlin", "slimquant_w4a8",
-])
-def test_pcp_hook_preserves_standalone_normal_backend(
-    monkeypatch, request, model_type, quant_name,
-):
+@pytest.fixture
+def megamoe_hook(monkeypatch, request):
+    """Exercise the patched RoutedExperts entry and both real selectors."""
     from vllm_hcu.patch.worker.core_fix import patch_deepseek_v4_megamoe as patch
 
     # Import the real hook before the isolated runtime fixture stubs vLLM.
     runtime = request.getfixturevalue("runtime")
     config, moe, layer = valid_config()
-    config.model_config.hf_config.model_type = model_type
-    moe.pcp_size = 8
-    monkeypatch.setenv("MEGAMOE_HCU_BACKEND", "ll")
     monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group", lambda: None, raising=False)
@@ -409,12 +402,55 @@ def test_pcp_hook_preserves_standalone_normal_backend(
     monkeypatch.setitem(sys.modules, ct.__name__, ct)
     scheme = dict(weights=NS(strategy="channel", symmetric=True, dynamic=False),
                   input_activations=NS(strategy="token", symmetric=True, dynamic=True))
-    quant = NS(get_name=lambda: quant_name, ignore=[], packed_modules_mapping={},
+    quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
                _add_fused_moe_to_target_scheme_map=lambda: None,
                get_scheme_dict=lambda *args: scheme, _is_fp8_w8a8=lambda *args: True)
+    return NS(config=config, moe=moe, owner=owner, quant=quant,
+              runtime=runtime, standard=standard)
+
+
+@pytest.mark.parametrize("source", ["owner", "moe"])
+@pytest.mark.parametrize("parameter,value", [
+    ("swiglu_alpha", 2.0), ("swiglu_beta", 3.0), ("swiglu_beta", 0.0),
+])
+def test_channel_fp8_hook_rejects_parameterized_swiglu(
+    megamoe_hook, source, parameter, value,
+):
+    hook = megamoe_hook
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    setattr(getattr(hook, source), parameter, value)
+    with pytest.raises(ValueError, match=parameter):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+def test_channel_fp8_hook_keeps_intrinsic_swiglustep_clamp(megamoe_hook):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = "step5"
+    hook.moe.activation = NS(value="swiglustep")
+    hook.owner.swiglu_limit = hook.moe.swiglu_limit = None
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    hook.moe.swiglu_alpha = hook.moe.swiglu_beta = None
+    method = hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.standard.DeepGemmMegaMoEMethod)
+    assert hook.standard.activation_clamp(method.moe, hook.owner) == 7.0
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])
+@pytest.mark.parametrize("quant_name", [
+    "compressed-tensors", "slimquant_compressed_tensors_marlin", "slimquant_w4a8",
+])
+def test_pcp_hook_preserves_standalone_normal_backend(
+    monkeypatch, megamoe_hook, model_type, quant_name,
+):
+    hook = megamoe_hook
+    owner, moe, quant = hook.owner, hook.moe, hook.quant
+    hook.config.model_config.hf_config.model_type = model_type
+    moe.pcp_size = 8
+    quant.get_name = lambda: quant_name
+    monkeypatch.setenv("MEGAMOE_HCU_BACKEND", "ll")
 
     method = owner._get_quant_method(owner.layer_name, quant, moe)
-    assert isinstance(method, runtime.HcuMegaMoEMethod)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
     assert method.quant_mode == ("int8" if quant_name == "slimquant_w4a8" else "fp8")
     assert method._backend(1) == "normal"
     moe.dp_size = 2
@@ -423,7 +459,7 @@ def test_pcp_hook_preserves_standalone_normal_backend(
     if quant_name != "slimquant_w4a8":
         moe.dp_size, moe.pcp_size = 1, 1
         assert isinstance(owner._get_quant_method(owner.layer_name, quant, moe),
-                          standard.DeepGemmMegaMoEMethod)
+                          hook.standard.DeepGemmMegaMoEMethod)
 
 
 def test_runner_avoids_duplicate_collectives_for_megamoe():
