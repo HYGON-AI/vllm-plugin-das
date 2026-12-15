@@ -163,6 +163,18 @@ def _make_fake_aiter(calls: list[tuple[str, dict]]):
     )
 
 
+def _checkpoint_fwd_h(
+    k, w, u, g=None, gk=None, initial_state=None, initial_state_indices=None,
+    output_final_state=True, chunk_size=64, save_new_value=True,
+    cu_seqlens=None, chunk_indices=None, chunk_offsets=None, use_exp2=False,
+    transpose_state_layout=True, kernel_cfg=None, checkpoint_state=None,
+    checkpoint_offsets=None, checkpoint_state_indices=None, null_state_index=-1,
+):
+    assert checkpoint_state is checkpoint_offsets is checkpoint_state_indices is None
+    assert null_state_index == -1
+    return ("aiter_h", "aiter_v", "aiter_final")
+
+
 def _make_fake_boltops(calls: list[tuple[str, dict]], *, with_full_chunks: bool = True):
     def fwd_h(
         k, w, u, g=None, gk=None, initial_state=None, initial_state_indices=None,
@@ -338,6 +350,7 @@ def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_abi_drift_fails_preflight_before_publication() -> None:
+    gdn_backend.record_prefill_config(SimpleNamespace(additional_config={}))
     calls: list[tuple[str, dict]] = []
     chunk, core_mods = _make_fake_core(calls)
     orig_fwd_h = chunk.chunk_gated_delta_rule_fwd_h
@@ -354,6 +367,39 @@ def test_abi_drift_fails_preflight_before_publication() -> None:
         )
     assert chunk.chunk_gated_delta_rule_fwd_h is orig_fwd_h
     assert gdn_prefill._installed is None
+
+
+@pytest.mark.parametrize("drift", [
+    "partial", "extra", "name", "keyword_only", "checkpoint_default",
+    "null_default", "old_default", "bool_as_int",
+])
+def test_aiter_checkpoint_abi_rejects_drift(drift):
+    parameters = list(inspect.signature(_checkpoint_fwd_h).parameters.values())
+    if drift == "partial":
+        parameters.pop()
+    elif drift == "extra":
+        parameters.append(parameters[-1].replace(name="extra"))
+    elif drift == "name":
+        parameters[-2] = parameters[-2].replace(name="state_indices")
+    elif drift == "keyword_only":
+        parameters[-1] = parameters[-1].replace(kind=inspect.Parameter.KEYWORD_ONLY)
+    else:
+        index, value = {
+            "checkpoint_default": (-3, 0), "null_default": (-1, 0),
+            "old_default": (8, 128), "bool_as_int": (7, 1),
+        }[drift]
+        parameters[index] = parameters[index].replace(default=value)
+
+    def invalid(*args, **kwargs):
+        raise AssertionError("preflight must not execute kernels")
+
+    invalid.__signature__ = inspect.Signature(parameters)
+    vendor = SimpleNamespace(chunk_gated_delta_rule_fwd_vllm_hip_blockdim64=invalid)
+    resolve = gdn_backend.make_aiter_gdn_resolver(
+        "chunk_gated_delta_rule_fwd_h", importer=lambda _: vendor
+    )
+    with pytest.raises(gdn_backend.GdnAbiError):
+        resolve()
 
 
 @pytest.mark.parametrize("positional_only_count", [1, None], ids=["mixed", "all"])
@@ -373,6 +419,7 @@ def test_positional_only_vendor_abi_fails_before_publication(
     with_full_chunks: bool,
     positional_only_count: int | None,
 ) -> None:
+    gdn_backend.record_prefill_config(SimpleNamespace(additional_config={}))
     chunk, core_mods = _make_fake_core([])
     originals = {
         name: getattr(chunk, name) for name in gdn_prefill._PREFILL_OPS
@@ -628,6 +675,49 @@ def test_upstream_prefill_resolver_pinned_to_fla_for_hcu_backends(
     assert not gdn_prefill.check_owned()
     with pytest.raises(RuntimeError, match="no longer owned"):
         gdn_prefill.check_health()
+
+
+@pytest.mark.parametrize("timing", ["current", "captured", "deferred"])
+@pytest.mark.parametrize("broken", ["aiter", "boltops"])
+def test_core_triton_admission_ignores_unused_vendors(monkeypatch, timing, broken):
+    import vllm.config as config
+
+    triton = SimpleNamespace(additional_config={"gdn_prefill_backend": "triton"})
+    current = [triton if timing == "current" else None]
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: current[0])
+    if timing == "captured":
+        gdn_backend.record_prefill_config(triton)
+    chunk, modules = _make_fake_core([])
+    qwen = modules[gdn_prefill._CHUNK_OP_MODULE]
+    aiter, boltops = _make_fake_aiter([]), _make_fake_boltops([])
+    if broken == "aiter":
+        aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = lambda wrong: None
+    else:
+        boltops.chunk_gated_delta_rule_fwd_h = lambda wrong: None
+    imports = []
+
+    def vendor(name):
+        imports.append(name)
+        return aiter if name == gdn_backend._AITER_MODULE else boltops
+
+    assert gdn_prefill.install(importer=modules.__getitem__, aiter_importer=vendor,
+                               boltops_importer=vendor)
+    assert not imports
+    current[0] = None
+    if timing != "deferred":
+        assert gdn_prefill.compile_identity().count("=triton") == 3
+    assert qwen._resolve_gdn_prefill_backend(triton) == ("triton", "triton")
+    layer = qwen.ChunkGatedDeltaRule()
+    tensor = _FakeCudaTensor((1, 64, 16, 128))
+    assert layer(tensor, None)[0] == "triton_h"
+    assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == "triton_h"
+    assert gdn_prefill.compile_identity().count("=triton") == 3
+    assert not imports
+    with pytest.raises(gdn_backend.GdnAbiError, match="incompatible parameters"):
+        qwen._resolve_gdn_prefill_backend(SimpleNamespace(additional_config={}))
+    assert imports
+    assert layer(tensor, None)[0] == "triton_h"
+    gdn_prefill.check_health()
 
 
 def test_explicit_triton_prefill_config_survives_cleared_vllm_config_context(

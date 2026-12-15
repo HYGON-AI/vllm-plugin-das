@@ -171,7 +171,7 @@ def gdn_decode_compile_identity() -> str:
 
 def gdn_model_routing_compile_identity() -> str:
     """Version model graphs and include frontend policy even if vendor leaves are missing."""
-    return f"qwen-gdn-model-v4|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
+    return f"qwen-gdn-model-v5|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
 
 
 def gdn_core_fused_mtp_allowed() -> bool:
@@ -338,6 +338,8 @@ def mamba_prefill_checkpoint_backend() -> str:
         return "auto"
     if normalized in ("aiter", "hcu-aiter"):
         return "aiter"
+    if normalized == "hcu-boltops" and name != "VLLM_HCU_GDN_CHECKPOINT_BACKEND":
+        return "triton"
     if normalized == "triton":
         return "triton"
     raise ValueError(

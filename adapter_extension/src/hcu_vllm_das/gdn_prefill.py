@@ -9,9 +9,9 @@ Rebinds the three prefill FLA entry points consumed by
 - ``recompute_w_u_fwd``
 
 Core retains the official ``ChunkGatedDeltaRule`` pipeline, varlen metadata,
-and Triton fallback. Core and reachable vendor ABIs are preflighted before
-any alias is published; foreign owners, reentry, and post-fork incomplete state
-fail closed.
+and Triton fallback. Core bindings are checked before publication. Vendor
+admission waits for the effective model selection when Core config is not
+available at activation.
 """
 
 from __future__ import annotations
@@ -36,11 +36,11 @@ from .gdn_backend import (
     make_provider_selector,
     make_stage_resolvers,
     prefill_triton_override,
-    preflight_vendor_abis,
     record_prefill_config,
     requested_backend,
     require_exact_signature,
     resolve_stage_compile_identity,
+    upstream_prefill_requests_triton,
 )
 from .gdn_installation import installation
 
@@ -406,6 +406,14 @@ def _build_wrappers(
     )
 
 
+def _admit_model(vllm_config: object | None) -> bool:
+    force_triton = record_prefill_config(vllm_config)
+    if vllm_config is not None and _plan_state is not None:
+        with prefill_triton_override(force_triton):
+            compile_identity()
+    return force_triton
+
+
 def _prepare_prefill_resolver(
     importer: Callable[[str], object],
 ) -> tuple[ModuleType, Callable]:
@@ -421,7 +429,7 @@ def _prepare_prefill_resolver(
 
     @functools.wraps(official_resolver)
     def hcu_resolve_gdn_prefill_backend(vllm_config):
-        record_prefill_config(vllm_config)
+        _admit_model(vllm_config)
         if gdn_master_enabled():
             # Pin Core's prefill frontend to FLA ('triton' in Core's resolver)
             # for both HCU providers and explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton,
@@ -483,7 +491,7 @@ def _prepare_chunk_op_oot(
                 vllm_config = get_current_vllm_config_or_none()
             except Exception:
                 vllm_config = None
-            self._hcu_force_triton = record_prefill_config(vllm_config)
+            self._hcu_force_triton = _admit_model(vllm_config)
 
         def forward_native(self, *args, **kwargs):
             with prefill_triton_override(self._hcu_force_triton):
@@ -536,22 +544,26 @@ def install(
         chunk = importer(_TARGET_MODULE)
         originals = _validate_core_targets(chunk, importer)
         custom_op, oot_cls, register_target = _prepare_chunk_op_oot(qwen_mod, importer)
-        resolvers = preflight_vendor_abis(
-            _PREFILL_OPS, backend=backend,
+        resolvers = make_stage_resolvers(
+            _PREFILL_OPS,
             aiter_importer=importer if aiter_importer is None else aiter_importer,
             boltops_importer=importer if boltops_importer is None else boltops_importer,
         )
         wrappers, selectors = _build_wrappers(chunk, originals, resolvers)
-        for selector in selectors:
-            selector()
-        requested = requested_backend("prefill")
-        identity = resolve_stage_compile_identity("prefill", _PREFILL_OPS, resolvers)
+        frozen = {}
+        if upstream_prefill_requests_triton() is not None:
+            requested = requested_backend("prefill")
+            frozen[requested] = resolve_stage_compile_identity(
+                "prefill", _PREFILL_OPS, resolvers
+            )
+            for selector in selectors:
+                selector()
         if register_target is not None:
             plan.register(custom_op.op_registry_oot, register_target, oot_cls)
         for name, wrapper in wrappers.items():
             plan.bind(chunk, name, wrapper)
         oot_state = (custom_op, oot_cls, qwen_mod.ChunkGatedDeltaRule)
-        plan.bind(stage, "_plan_state", (resolvers, {requested: identity}))
+        plan.bind(stage, "_plan_state", (resolvers, frozen))
         plan.bind(stage, "_installed", (chunk, originals, wrappers, oot_state, resolver_state))
         return True
 

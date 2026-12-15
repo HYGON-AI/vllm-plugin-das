@@ -454,6 +454,8 @@ def _slice_prefill_checkpoint(checkpoint, count: int):
 
 def patch_gdn(module=None) -> bool:
     """Enable HCU GDN internal prefill checkpoints without mutating Core files."""
+    from .gdn_conv1d import install_checkpoint_wrapper
+
     if module is None:
         module = importlib.import_module(GDN_TARGET_MODULE)
     layer_cls = module.QwenGatedDeltaNetAttention
@@ -564,10 +566,10 @@ def patch_gdn(module=None) -> bool:
         context.exported = True
         return result
 
+    install_checkpoint_wrapper(module, original_conv, conv)
     layer_cls.get_prefill_checkpoint_alignment = get_alignment
     layer_cls.get_kv_cache_spec = get_spec
     layer_cls._forward_core = core
-    module.causal_conv1d_fn = conv
     module.fla_chunk_gated_delta_rule = chunk
     setattr(layer_cls, _MARKER, True)
     return True

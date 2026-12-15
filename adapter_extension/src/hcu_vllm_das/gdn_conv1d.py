@@ -290,8 +290,24 @@ def install(*, importer=importlib.import_module, transaction=None) -> bool:
         _validate_core_abi(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
         wrapper = _build_wrapper(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
         plan.bind(module, "causal_conv1d_fn", wrapper)
-        plan.bind(stage, "_installed", (module, official, wrapper))
+        plan.bind(stage, "_installed", (module, official, wrapper, None))
         return True
+
+
+def install_checkpoint_wrapper(module, original, checkpoint) -> None:
+    """Publish the checkpoint extension's wrapper around the current owner."""
+    global _installed
+    with _lock:
+        if module.causal_conv1d_fn is not original or checkpoint.__wrapped__ is not original:
+            raise RuntimeError("causal_conv1d_fn changed during checkpoint installation")
+        if _installed is not None and _installed[0] is module:
+            _, official, wrapper, outer = _installed
+            if original is not wrapper or outer is not None:
+                raise RuntimeError(f"{_OWNER}.causal_conv1d_fn has a foreign owner")
+            module.causal_conv1d_fn = checkpoint
+            _installed = (module, official, wrapper, checkpoint)
+        else:
+            module.causal_conv1d_fn = checkpoint
 
 
 def check_owned() -> bool:
@@ -299,8 +315,11 @@ def check_owned() -> bool:
 
     if _installed is None:
         return False
-    module, _, wrapper = _installed
-    return getattr(module, "causal_conv1d_fn", None) is wrapper
+    module, _, wrapper, checkpoint = _installed
+    current = getattr(module, "causal_conv1d_fn", None)
+    if checkpoint is None:
+        return current is wrapper
+    return current is checkpoint and getattr(checkpoint, "__wrapped__", None) is wrapper
 
 
 def check_health() -> None:

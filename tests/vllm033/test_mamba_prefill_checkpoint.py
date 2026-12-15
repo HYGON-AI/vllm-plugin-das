@@ -80,6 +80,11 @@ def test_env_flag_master_kill_switch_and_backend_parsing(monkeypatch):
     assert env.mamba_prefill_checkpoint_backend() == "auto"
     monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "hcu-aiter")
     assert env.mamba_prefill_checkpoint_backend() == "aiter"
+    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", " HCU-BOLTOPS ")
+    assert env.mamba_prefill_checkpoint_backend() == "triton"
+    monkeypatch.setenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", "hcu-boltops")
+    with pytest.raises(ValueError, match="^VLLM_HCU_GDN_CHECKPOINT_BACKEND"):
+        env.mamba_prefill_checkpoint_backend()
     monkeypatch.setenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", "triton")
     assert env.mamba_prefill_checkpoint_backend() == "triton"
     monkeypatch.setenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", "aiter")
@@ -330,6 +335,9 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
     assert ple_layer.get_kv_cache_spec(config).num_prefill_checkpoint_blocks == 0
 
     monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
+    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "hcu-boltops")
+    assert env.gdn_prefill_backend() == "hcu-boltops"
+    assert env.mamba_prefill_checkpoint_backend() == "triton"
     assert gdn_layer.get_prefill_checkpoint_alignment() == 64
     assert ple_layer.get_prefill_checkpoint_alignment() == 1
     # Core's FlashInfer _checkpoint_alignment stays untouched.

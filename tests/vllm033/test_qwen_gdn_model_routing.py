@@ -359,6 +359,43 @@ def test_ineligible_gated_norm_keeps_core_dispatch(
         assert [name for name, _ in runtime.calls] == ([] if custom_ops == ["none"] else ["fla"])
 
 
+@pytest.mark.parametrize("unbacked", [False, True])
+def test_gated_norm_outer_dispatch_does_not_specialize_tokens(
+    model_runtime, monkeypatch, unbacked,
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._dynamo.decorators import mark_unbacked
+
+    runtime = model_runtime
+    runtime.config.custom_ops = ["all"]
+    monkeypatch.setattr(runtime.plugin, "torch", torch)
+    monkeypatch.setattr(torch.ops.vllm, "hcu_lightop_qwen_rmsnorm_gated",
+                        runtime.plugin._hcu_lightop_qwen_rmsnorm_gated_fake)
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    with FakeTensorMode(), torch.no_grad():
+        layer = runtime.norm(128, norm_before_gate=True, activation="silu",
+                             device="cuda", dtype=torch.bfloat16)
+        assert layer._core_uses_fla
+
+        def forward(inputs):
+            return layer(inputs, inputs.clone())
+
+        compiled = torch.compile(forward, backend=backend, fullgraph=True)
+        for tokens in (2, 3, 16384):
+            inputs = torch.empty(tokens, 16, 128, device="cuda", dtype=torch.bfloat16)
+            if unbacked:
+                mark_unbacked(inputs, 0)
+            else:
+                torch._dynamo.mark_dynamic(inputs, 0)
+            assert compiled(inputs).shape == inputs.shape
+    assert len(graphs) == 1
+
+
 def test_core_conflicting_norm_directives_still_raise(model_runtime):
     model_runtime.config.custom_ops = ["none", "+rms_norm_gated", "-rms_norm_gated"]
     with pytest.raises(ValueError, match="both enable and disable"):

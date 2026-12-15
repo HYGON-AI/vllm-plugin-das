@@ -109,6 +109,53 @@ def test_hcu_lightop_rms_norm_gated_numerics_and_changed_input_graph(
     record_property("lightop_native_calls", len(calls))
 
 
+def test_hcu_gated_norm_full_layer_dynamic_tokens(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("HCU GPU required")
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    from hcu_vllm_das.rms_norm_gated import HcuRMSNormGated
+    from hcu_vllm_das.extension import get_lightop_gated_norm
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "1")
+    provider = get_lightop_gated_norm()
+    native = provider.layer_norm_fwd_1pass_opt
+    calls, graphs = [], []
+
+    @wraps(native)
+    def tracked(*args, **kwargs):
+        calls.append(args[10])
+        return native(*args, **kwargs)
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    monkeypatch.setattr(provider, "layer_norm_fwd_1pass_opt", tracked)
+    config = VllmConfig()
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config), torch.no_grad():
+        layer = RMSNormGated(128, norm_before_gate=True, activation="silu",
+                             device="cuda", dtype=torch.bfloat16)
+        assert isinstance(layer, HcuRMSNormGated)
+        compiled = torch.compile(layer, backend=backend, fullgraph=True)
+        for tokens in (2, 3, 16384):
+            inputs = torch.randn(tokens, 16, 128, device="cuda", dtype=torch.bfloat16)
+            gate = torch.randn_like(inputs)
+            for value in (inputs, gate):
+                torch._dynamo.mark_dynamic(value, 0)
+            actual = compiled(inputs, gate)
+            expected = _reference_rms_norm_gated(inputs, gate, layer.weight, layer.eps)
+            torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    assert len(graphs) == 1
+    assert calls == [32, 48]
+
+
 @pytest.mark.parametrize("width", [128, 256])
 def test_hcu_gated_norm_opcheck_transposed_input(monkeypatch, record_property, width):
     if not torch.cuda.is_available():

@@ -949,7 +949,9 @@ Explicit Core `-rms_norm_gated` and `-gemma_rms_norm` directives take precedence
 over the Plugin defaults; Core still validates conflicting directives.
 Gated RMSNorm stores Core's dispatch choice at construction. Ineligible calls
 (including FP16, `swish` and batch-invariant execution) retain that native or
-device implementation even when the LightOp switch is enabled.
+device implementation even when the LightOp switch is enabled. During graph
+capture the FLA route checks the row whitelist inside the runtime op, without
+specializing the token dimension. Compiled native routes stay native.
 
 HCU decode registers Core's Qwen attention OOT implementation to prevent the
 independent fused MTP frontend from bypassing the selected HCU decode leaves.
@@ -962,9 +964,17 @@ Publication failures restore the previous bindings and OOT slots. A failed
 rollback or failure after irreversible operator registration is fatal to Adapter
 startup rather than leaving an optional, unhealthy extension running.
 
-GDN prefill and decode preflight only the configured fallback chain for each
-stage. Explicit `hcu-boltops` never requires AITER. Dispatch, input-specific
-fallback and compile-cache fingerprints share the same resolved exports.
+GDN prefill and decode preflight only the effective fallback chain for each
+stage. Core's per-model `additional_config.gdn_prefill_backend=triton` skips
+both prefill vendors, without changing decode. If no model config exists at
+activation, prefill admission waits for model selection or first use. Dispatch,
+input-specific fallback and compile-cache fingerprints share resolved exports.
+Ordinary AITER prefill accepts the original 16-parameter recurrence or the
+20-parameter checkpoint ABI; only the latter supports AITER checkpoint export.
+With `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1`, `hcu-boltops` prefill defaults to
+Triton checkpoint export. `VLLM_HCU_GDN_CHECKPOINT_BACKEND` independently
+overrides that choice with `auto`, `aiter`/`hcu-aiter`, or `triton`.
+
 Packed vendor decode validates the Core batch, head, device and stride contracts
 before either vendor can write state or output. Indices must be `[B]`, output
 must be contiguous `[B, 1, HV, V]`, and each state slot must have dense

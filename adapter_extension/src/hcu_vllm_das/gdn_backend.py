@@ -79,6 +79,7 @@ def require_exact_signature(
     *,
     positional: tuple[str, ...],
     defaults: Mapping[str, object] | None = None,
+    optional_tail: Mapping[str, object] | None = None,
 ) -> None:
     """Validate the audited positional-or-keyword ABI without invoking code."""
     implementations = (function, getattr(function, "__call__", None))
@@ -92,12 +93,15 @@ def require_exact_signature(
         raise GdnAbiError(f"cannot inspect required target {target}") from exc
 
     params = list(signature.parameters.values())
+    expected_defaults = dict(defaults or {})
+    if optional_tail and len(params) > len(positional):
+        positional = (*positional, *optional_tail)
+        expected_defaults.update(optional_tail)
     if tuple(param.name for param in params) != positional:
         raise GdnAbiError(
             f"target {target} has incompatible parameters "
             f"{tuple(param.name for param in params)!r}; expected {positional!r}"
         )
-    expected_defaults = dict(defaults or {})
     for param in params:
         # GDN wrappers mix positional and keyword calls, so matching names and
         # defaults alone cannot make a positional-only provider compatible.
@@ -107,7 +111,8 @@ def require_exact_signature(
                 f"{param.kind}"
             )
         if param.name in expected_defaults:
-            if param.default != expected_defaults[param.name]:
+            expected = expected_defaults[param.name]
+            if type(param.default) is not type(expected) or param.default != expected:
                 raise GdnAbiError(
                     f"target {target} parameter {param.name!r} default is "
                     f"{param.default!r}; expected {expected_defaults[param.name]!r}"
@@ -117,6 +122,14 @@ def require_exact_signature(
                 f"target {target} parameter {param.name!r} unexpectedly has "
                 f"default {param.default!r}"
             )
+
+
+_AITER_CHECKPOINT_TAIL = {
+    "checkpoint_state": None,
+    "checkpoint_offsets": None,
+    "checkpoint_state_indices": None,
+    "null_state_index": -1,
+}
 
 
 # name -> (attribute, positional parameters, defaults)
@@ -320,6 +333,9 @@ def make_aiter_gdn_resolver(
             f"{_AITER_MODULE}.{attribute} (audited aiter {_AITER_AUDITED_VERSION})",
             positional=positional,
             defaults=defaults,
+            optional_tail=(
+                _AITER_CHECKPOINT_TAIL if name == "chunk_gated_delta_rule_fwd_h" else None
+            ),
         )
         kernel = candidate
         resolved = True
@@ -470,7 +486,8 @@ def prefill_triton_override(force_triton: bool):
         _scoped_triton_prefill.reset(token)
 
 
-def _upstream_prefill_requests_triton() -> bool:
+def upstream_prefill_requests_triton() -> bool | None:
+    """Return None until Core exposes a model's prefill selection."""
     scoped = _scoped_triton_prefill.get()
     if scoped is not None:
         return scoped
@@ -482,9 +499,7 @@ def _upstream_prefill_requests_triton() -> bool:
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None:
             return record_prefill_config(vllm_config)
-    if _captured_config_triton_prefill is not None:
-        return _captured_config_triton_prefill
-    return False
+    return _captured_config_triton_prefill
 
 
 def _hash_file_cached(path_str: str) -> str:
@@ -629,7 +644,7 @@ def requested_backend(stage: Stage) -> str:
         )
     if stage == "prefill":
         backend = environment.gdn_prefill_backend()
-        if backend != TRITON and _upstream_prefill_requests_triton():
+        if backend != TRITON and upstream_prefill_requests_triton():
             return TRITON
         return backend
     decode_getter = getattr(environment, "gdn_decode_backend", None)
@@ -725,4 +740,5 @@ __all__ = [
     "require_exact_signature",
     "reset_captured_prefill_config",
     "resolve_stage_compile_identity",
+    "upstream_prefill_requests_triton",
 ]

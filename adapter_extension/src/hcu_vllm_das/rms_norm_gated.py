@@ -68,13 +68,18 @@ def _is_lightop_runtime_tensor_eligible(
     x: torch.Tensor,
     z: torch.Tensor,
     weight: torch.Tensor,
+    *,
+    check_rows: bool = True,
 ) -> bool:
     return (
         x.ndim >= 2
         and weight.ndim == 1
         and x.shape[-1] in _VERIFIED_QWEN_WIDTHS
-        and x.numel() // x.shape[-1] in _VERIFIED_QWEN_ROWS
-        and z.shape == x.shape
+        and z.ndim == x.ndim
+        and z.shape[-1] == x.shape[-1]
+        and (not check_rows or (
+            z.shape == x.shape and x.numel() // x.shape[-1] in _VERIFIED_QWEN_ROWS
+        ))
         and weight.shape[0] == x.shape[-1]
         and x.dtype is torch.bfloat16
         and z.dtype is x.dtype
@@ -162,7 +167,9 @@ def _is_qwen_gated_rmsnorm_eligible(
 ) -> bool:
     if not rms_norm_gated_enabled() or envs.VLLM_BATCH_INVARIANT:
         return False
-    if z is None or not _is_lightop_runtime_tensor_eligible(x, z, layer.weight):
+    if z is None or not _is_lightop_runtime_tensor_eligible(
+        x, z, layer.weight, check_rows=not torch.compiler.is_compiling()
+    ):
         return False
     effective_group_size = (
         x.shape[-1] if layer.group_size is None else layer.group_size
@@ -186,6 +193,7 @@ class HcuRMSNormGated(RMSNormGated):
                 or f"-{self.name}" in custom_ops):
             return core_forward
         self._core_forward = core_forward
+        self._core_uses_fla = core_forward == self.forward_hip
         return self._forward_with_lightop
 
     def _forward_with_lightop(
@@ -193,6 +201,8 @@ class HcuRMSNormGated(RMSNormGated):
         x: torch.Tensor,
         z: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if torch.compiler.is_compiling() and not self._core_uses_fla:
+            return self._core_forward(x, z)
         if _is_qwen_gated_rmsnorm_eligible(self, x, z):
             assert z is not None
             return torch.ops.vllm.hcu_lightop_qwen_rmsnorm_gated(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for device-test isolation and provider qualification."""
-from functools import partial
+from functools import partial, wraps
 from types import SimpleNamespace
 
 import pytest
@@ -114,7 +114,8 @@ def test_device_scope_restores_all_incoming_publications_and_state(
 
 
 @pytest.mark.parametrize("case", [
-    "active", "boltops", "prefill_abi", "decode_abi", "slot_conflict",
+    "active", "checkpoint_abi", "core_triton", "boltops", "prefill_abi",
+    "decode_abi", "slot_conflict",
     "registration_failure", "rollback_failure", "triton_late_failure",
 ])
 def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
@@ -123,6 +124,14 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
     from tests.vllm033.test_extension import context, successful_importer
 
     chunk, qwen, modules, aiter, boltops = _joint_runtime()
+    monkeypatch.delenv("VLLM_HCU_GDN_PREFILL_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", raising=False)
+    config = {"gdn_prefill_backend": "triton"} if case == "core_triton" else {}
+    gdn_backend.record_prefill_config(SimpleNamespace(additional_config=config))
+    if case == "checkpoint_abi":
+        aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = prefill_contracts._checkpoint_fwd_h
+    if case == "core_triton":
+        boltops.chunk_gated_delta_rule_fwd_h = lambda wrong: None
     registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
     registry["UnrelatedOp"] = object()
     target = qwen.QwenGatedDeltaNetAttention
@@ -170,7 +179,7 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
         backend = "hcu-boltops" if case == "boltops" else "triton"
         for stage_name in ("PREFILL", "DECODE"):
             monkeypatch.setenv(f"VLLM_HCU_GDN_{stage_name}_BACKEND", backend)
-    if case in ("boltops", "prefill_abi"):
+    if case in ("boltops", "prefill_abi", "core_triton"):
         aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = lambda wrong: None
     if case in ("boltops", "decode_abi"):
         aiter.vllm_fused_sigmoid_gating_delta_rule_update = lambda wrong: None
@@ -197,11 +206,43 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
             activate()
     else:
         report, = activate()
-        if case in ("active", "boltops"):
+        if case in ("active", "boltops", "checkpoint_abi", "core_triton"):
             assert report.status is ExtensionStatus.ACTIVE, report.reason
             assert all(stage.check_owned() for stage in stages)
             assert checks == [extension.check_health]
             checks[0]()
+            if case == "checkpoint_abi":
+                from hcu_vllm_das import mamba_prefill_checkpoint as checkpoint
+                from hcu_vllm_das.rms_provider import ProcessLocalLifecycle
+
+                monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
+                target.get_prefill_checkpoint_alignment = lambda self: None
+                target.get_kv_cache_spec = lambda self, config: None
+                target._forward_core = lambda self: None
+                qwen.fla_chunk_gated_delta_rule = lambda **kwargs: None
+                inner = qwen.causal_conv1d_fn
+                assert checkpoint.patch_gdn(qwen)
+                outer = qwen.causal_conv1d_fn
+                assert outer.__wrapped__ is inner
+                host = ProcessLocalLifecycle(runtime_action="test-host")
+                host.record_extension_reports((report,))
+                host.record_extension_health(report, checks[0])
+                host.require_extension_healthy("lightop-rms-norm")
+                for foreign in (inner, wraps(inner)(lambda *args: None)):
+                    qwen.causal_conv1d_fn = foreign
+                    with pytest.raises(RuntimeError, match="no longer owned"):
+                        checks[0]()
+                qwen.causal_conv1d_fn = outer
+                outer.__wrapped__ = official
+                with pytest.raises(RuntimeError, match="no longer owned"):
+                    checks[0]()
+                outer.__wrapped__ = inner
+                checks[0]()
+            if case in ("active", "checkpoint_abi", "core_triton"):
+                tensor = prefill_contracts._FakeCudaTensor((1, 64, 16, 128))
+                expected = "triton_h" if case == "core_triton" else "aiter_h"
+                assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == expected
+                assert "=hcu-aiter:" in gdn_decode.compile_identity()
             if case == "boltops":
                 tensor = prefill_contracts._FakeCudaTensor((1, 64, 16, 128))
                 assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == "boltops_h"
@@ -259,6 +300,7 @@ def test_qualification_requires_an_actual_call_and_preserves_the_audited_abi(mon
 def test_suppressed_recursive_activation_cannot_publish_bindings(
     monkeypatch, stage, backend, reenter_from,
 ):
+    gdn_backend.record_prefill_config(SimpleNamespace(additional_config={}))
     target = gdn_prefill if stage == "prefill" else gdn_decode
     contracts = prefill_contracts if stage == "prefill" else decode_contracts
     owner, modules = contracts._make_fake_core([])
