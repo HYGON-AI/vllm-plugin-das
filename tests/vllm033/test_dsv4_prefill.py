@@ -294,16 +294,21 @@ def test_replicated_writes_keep_local_queries(monkeypatch):
     slots = torch.arange(15).view(3, 5)
     blocks = [torch.zeros(2, 1, dtype=torch.int32) for _ in range(3)]
     state = object.__new__(attn.V4State)
-    state.runner = NS(pcp_manager=NS(global_batch=batch, restore_hidden_states=lambda x: x),
-                      block_tables=NS(gather_block_tables=lambda *_: blocks,
-                                      compute_slot_mappings=lambda *_: slots))
+    state.runner = NS(pcp_manager=NS(global_batch=batch, restore_hidden_states=lambda x: x,
+                                     _global_batch_slot_mappings=torch.nn.functional.pad(slots, (0, 3))),
+                      block_tables=NS(gather_block_tables=lambda *_: blocks))
     comp = object.__new__(attn.CompressorMetadata)
     swa = object.__new__(attn.DeepseekSparseSWAMetadata)
     local = torch.tensor([1])
     swa.slot_mapping = local
     index = NS(slot_mapping=local, block_table=local)
     metadata = dict(comp=comp, swa=swa, index=index)
-    monkeypatch.setattr(attn.DefaultModelState, 'prepare_attn', lambda *a, **kw: metadata)
+
+    def prepare(*args, **kwargs):
+        assert isinstance(kwargs["model_specific_attn_metadata"], attn._GlobalWrites)
+        return metadata
+
+    monkeypatch.setattr(attn.DefaultModelState, "prepare_attn", prepare)
     monkeypatch.setattr(attn, 'get_compressed_slot_mapping',
                         lambda n, slot, start, lens, table, size, ratio: slot // ratio)
     groups = [[NS(layer_names=[name], kv_cache_spec=NS(tokens_per_state=4, num_states=64))]
@@ -315,6 +320,59 @@ def test_replicated_writes_keep_local_queries(monkeypatch):
     assert torch.equal(swa.cache_slot_mapping, slots[1]) and swa.slot_mapping is local
     assert torch.equal(index.slot_mapping, slots[2] // 4) and index.block_table is local
     assert torch.equal(result['_v4_restore'][1], pos)
+
+
+@pytest.mark.parametrize("rank,rows", [(0, 7), (3, 1), (7, 0)])
+def test_c4_global_writes_skip_local_gather(monkeypatch, rank, rows):
+    import torch
+    from hcu_vllm_das.models import dsv4_attention as attn
+    from vllm.v1.attention.backends.mla import indexer
+
+    builder = object.__new__(attn._IndexerBackend.get_builder_cls())
+    builder.pcp_rank, builder.pcp_world_size = rank, 8
+    builder.use_pcp, builder.compress_ratio = True, 4
+    builder.decode_threshold = 1
+    builder.use_flattening = True
+    builder.kv_cache_spec = NS(num_states=64)
+    builder.dcp_world_size = builder.cp_kv_cache_interleave_size = 1
+    builder.compressed_slot_mapping_buffer = torch.zeros(8, dtype=torch.int64)
+    slots = torch.arange(64)
+    cm = NS(slot_mapping=slots, num_actual_tokens=rows, num_reqs=1,
+            query_start_loc=torch.tensor([0, rows]), seq_lens=torch.tensor([16 + rows]),
+            max_seq_len=16 + rows, block_table_tensor=None, dcp_local_seq_lens=None)
+    cm.query_start_loc_cpu = cm.query_start_loc
+    cm.replace = lambda **kw: NS(**{**vars(cm), **kw})
+    seen = []
+    monkeypatch.setattr(indexer, "get_pcp_group", lambda: pytest.fail("unexpected slot gather"))
+
+    def compress(n, local, *args, **kwargs):
+        seen.append(local)
+        return local[:n]
+
+    monkeypatch.setattr(indexer, "get_compressed_slot_mapping", compress)
+    # Stop after slot assembly, before Core builds device-specific query metadata.
+    class Planned(Exception):
+        pass
+
+    def split(*args, **kwargs):
+        assert not kwargs["treat_short_extends_as_decodes"]
+        raise Planned
+
+    monkeypatch.setattr(indexer, "split_decodes_and_prefills", split)
+    extra = attn._GlobalWrites().get_extra_attn_kwargs(builder, 1)
+    if rows:
+        with pytest.raises(Planned):
+            builder.build(0, cm, **extra)
+    else:
+        assert builder.build(0, cm, **extra).slot_mapping.numel() == 0
+    assert len(seen) == 1 and torch.equal(seen[0], slots.view(8, -1)[rank])
+    assert (builder.pcp_rank, builder.pcp_world_size) == (rank, 8)
+    assert attn._GlobalWrites().get_extra_attn_kwargs(object(), 1) == {}
+    if not rows:
+        # Without global replacement the original all-gather is still required.
+        group = NS(all_gather=lambda tensor, dim: slots)
+        monkeypatch.setattr(indexer, "get_pcp_group", lambda: group)
+        assert builder.build(0, cm).slot_mapping is slots
 
 
 def test_idle_pcp_rank_skips_empty_attention_only():

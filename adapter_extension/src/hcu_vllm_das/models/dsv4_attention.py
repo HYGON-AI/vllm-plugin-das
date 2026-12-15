@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-local V4 queries with globally ordered, replicated compressed KV."""
+from copy import copy
 from functools import cache
 from types import MethodType
 
@@ -13,10 +14,12 @@ from vllm.models.deepseek_v4.amd import rocm
 from vllm.models.deepseek_v4.attention import DeepseekV4Indexer
 from vllm.models.deepseek_v4.compressor import CompressorBackend, CompressorMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.indexer import DeepseekV4IndexerBackend
 from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend, DeepseekSparseSWAMetadata,
 )
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
 from ..hy4_constructor import bind_constructor
 
@@ -74,11 +77,39 @@ class _SWABackend(DeepseekSparseSWABackend):
         return _SWABuilder
 
 
+class _IndexerBuilder(DeepseekV4IndexerBackend.get_builder_cls()):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False,
+              *, global_writes=False):
+        if not global_writes or not self.use_pcp or self.compress_ratio != 4:
+            return super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # Keep Core's PCP query planning (use_pcp=True). Only slot assembly
+        # sees one local segment: V4State replaces it before the first write.
+        cm = common_attn_metadata
+        slots = cm.slot_mapping.view(self.pcp_world_size, -1)[self.pcp_rank]
+        local = copy(self)
+        local.pcp_world_size, local.pcp_rank = 1, 0
+        return super(_IndexerBuilder, local).build(
+            common_prefix_len, cm.replace(slot_mapping=slots), fast_build)
+
+
+class _IndexerBackend(DeepseekV4IndexerBackend):
+    @staticmethod
+    def get_builder_cls():
+        return _IndexerBuilder
+
+
+class _GlobalWrites(ModelSpecificAttnMetadata):
+    def get_extra_attn_kwargs(self, attn_metadata_builder, num_reqs):
+        return {"global_writes": True} if isinstance(attn_metadata_builder, _IndexerBuilder) else {}
+
+
 class V4State(DefaultModelState):
     """Reuse MRV2's global request order for writes and local chunk metadata for reads."""
 
     def prepare_attn(self, input_batch, cudagraph_mode, block_tables, slot_mappings,
                      attn_groups, kv_cache_config, **kwargs):
+        if input_batch.pcp is not None and kwargs.get("model_specific_attn_metadata") is None:
+            kwargs["model_specific_attn_metadata"] = _GlobalWrites()
         meta = super().prepare_attn(input_batch, cudagraph_mode, block_tables, slot_mappings,
                                     attn_groups, kv_cache_config, **kwargs)
         if input_batch.pcp is None:
@@ -90,8 +121,9 @@ class V4State(DefaultModelState):
         # PCP gathers local rows into its own buffers. Core's forward buffers
         # remain available for the unpartitioned compressor state tables.
         blocks = tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
-        slots = tables.compute_slot_mappings(batch.idx_mapping, batch.query_start_loc,
-                                             batch.positions, n)
+        # PCPManager.prepare_slot_mappings already populated this batch's
+        # global rows before converting them to the rank-major layout.
+        slots = manager._global_batch_slot_mappings[:, :n]
         ids = torch.bucketize(torch.arange(n, device=batch.positions.device),
                               batch.query_start_loc[1:batch.num_reqs + 1],
                               right=True, out_int32=True)
@@ -220,6 +252,7 @@ class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
             _bind_global_compressor(self.compressor)
         if self.indexer is not None:
             self.indexer.aux_stream = None
+            self.indexer.k_cache.get_attn_backend = lambda: _IndexerBackend
             _bind_global_compressor(self.indexer.compressor)
 
     def _get_indexer_cls(self, vllm_config):
