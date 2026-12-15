@@ -151,6 +151,8 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsLinearMethod,
     )
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
     from hcu_vllm_das import dspark_greedy_admission as admission
 
     class NativeModel:
@@ -202,28 +204,33 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     scheme.input_symmetric = True
     kernel_cls = consumer.TritonInt8ScaledMMLinearKernel
     kernel = kernel_cls.__new__(kernel_cls)
+    kernel.layer_param_names = ['weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj']
     scheme.kernel = kernel
     w1 = make_cuda(torch.empty((129280, 256), dtype=torch.bfloat16))
     w2 = make_cuda(torch.empty((129280, 256), dtype=torch.int8).t())
     w2_s = make_cuda(torch.empty((129280, 1), dtype=torch.float32))
     emb = torch.nn.Embedding(4, 4)
     emb._parameters['weight'] = w1
-    head = NS(
-        markov_w1=emb,
-        markov_w2=NS(
-            weight=w2, weight_scale=w2_s, bias=None, tp_size=1,
-            scheme=scheme, quant_method=method,
-        ),
+    head = DSparkMarkovHead.__new__(DSparkMarkovHead)
+    torch.nn.Module.__init__(head)
+    head.markov_w1 = emb
+    head.markov_w2 = NS(
+        weight=w2, weight_scale=w2_s, bias=None, tp_size=1,
+        scheme=scheme, quant_method=method,
     )
 
     model = NativeModel()
     model._hcu_markov_pointwise = False
     model._hcu_markov_int8_fused = True
     model.model = NS(markov_head=head)
-    model.logits_processor = NS(
-        head_dtype=torch.bfloat16, scale=1.0, soft_cap=None,
-        logits_as_input=False, org_vocab_size=129280,
-    )
+    processor = LogitsProcessor.__new__(LogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.head_dtype = torch.bfloat16
+    processor.scale = 1.0
+    processor.soft_cap = None
+    processor.logits_as_input = False
+    processor.org_vocab_size = 129280
+    model.logits_processor = processor
     spec = NativeSpec()
     spec.model = model
     spec.num_speculative_steps = 3
@@ -245,6 +252,53 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         assert not admission.qualify_markov(model, spec)
         assert not admission.supported(model, spec, 2, hidden, require_qualification=False)
         assert not admission.sample_sequential(model, spec, 2, hidden)
+
+    # Core calls head.bias -> LogitsProcessor(markov_w2, ...) on every step.
+    # A local hook may affect only that projection, leaving base logits alone.
+    calls = []
+
+    def force_seven(module, args, output):
+        if args[0] is head.markov_w2:
+            calls.append('bias')
+            output[:, 7] = 1
+        return output
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.ops, 'vllm', NS(int8_scaled_mm_func=lambda *a: torch.zeros((2, 16))))
+        from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+        mp.setattr(scaled_mm_triton.ops, 'scaled_int8_quant',
+                   lambda x, *a, **kw: (x.to(torch.int8), torch.ones((2, 1)), None))
+        x = torch.zeros((2, 256), dtype=torch.bfloat16)
+        with processor.register_forward_hook(force_seven):
+            assert_fallback()
+            ids = torch.stack([head.bias(x, processor).argmax(-1) for _ in range(3)], dim=1)
+            assert calls == ['bias'] * 3 and ids.tolist() == [[7] * 3] * 2
+        assert admission.supported(model, spec, 2, hidden)
+        assert head.bias(x, processor).argmax(-1).tolist() == [0, 0]
+        with processor.register_forward_pre_hook(lambda *_: None):
+            assert_fallback()
+
+    for owner, name in (
+        (head, 'embed'), (head, 'bias'), (processor, 'forward'),
+        (processor, '_get_logits'), (processor, '_apply_head'),
+        (kernel, '_get_layer_params'),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(owner.__dict__, name, lambda *a: None)
+            assert_fallback()
+        with monkeypatch.context() as mp:
+            mp.setattr(type(owner), name, lambda *a: None)
+            assert_fallback()
+
+    for index in range(5):
+        names = kernel.layer_param_names.copy()
+        names[index] = 'alternate'
+        with monkeypatch.context() as mp:
+            mp.setattr(kernel, 'layer_param_names', names)
+            assert_fallback()
+    with monkeypatch.context() as mp:
+        mp.delattr(kernel, 'layer_param_names')
+        assert_fallback()
 
     for owner in (scheme, kernel):
         with monkeypatch.context() as mp:
@@ -269,6 +323,25 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         assert_fallback()
     assert admission.supported(model, spec, 2, hidden)
     assert admission.qualify_markov(model, spec)
+
+    # A mixed deployment may still load a provider that reads raw storage.
+    # Refuse lazy negatives before the first write, including a negative out.
+    spec.draft_tokens.fill_(-1)
+    for obj, name in ((head.markov_w2, 'weight'), (head.markov_w2, 'weight_scale'),
+                      (spec, 'draft_tokens')):
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, name, torch._neg_view(getattr(obj, name)))
+            assert not admission.sample_sequential(model, spec, 2, hidden)
+    with monkeypatch.context() as mp:
+        mp.setitem(emb._parameters, 'weight', torch._neg_view(w1))
+        assert not admission.sample_sequential(model, spec, 2, hidden)
+    with monkeypatch.context() as mp:
+        mp.setattr(spec, 'sample_indices', torch.arange(6), raising=False)
+        base = torch.zeros((6, 129280), dtype=torch.bfloat16)
+        mp.setattr(model, 'compute_draft_logits', lambda _: torch._neg_view(base), raising=False)
+        assert not admission.sample_sequential(model, spec, 2, hidden)
+    assert spec.draft_tokens.eq(-1).all()
+    assert admission.supported(model, spec, 2, hidden)
 
     for target, name in (
         (model, 'markov_embed'), (model, 'markov_bias'),
@@ -380,6 +453,39 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
     out = grouped._int8_o_proj(owner, x, None)
     assert out.shape == (2, 16)
     assert events == ['quantized', 'scaled_mm']
+
+    # The native kernel selects parameters by name even with unchanged methods.
+    scales = []
+
+    def record_scale(q, weight, sa, sb, *args):
+        scales.append(sb[0, 0].item())
+        return torch.zeros((2, 16), dtype=torch.bfloat16)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.ops.vllm, 'int8_scaled_mm_func', record_scale)
+        wo_b.alt_weight_scale = torch.full_like(wo_b.weight_scale, 7.)
+        names = list(kernel_obj.layer_param_names)
+        mp.setattr(kernel_obj, 'layer_param_names', names)
+        def route(value):
+            if consumer.native_channel_int8_consumer(wo_b):
+                return value + 1
+            return value + 7
+
+        compiled = torch.compile(route, backend='eager', fullgraph=True)
+        value = torch.zeros(1)
+        assert compiled(value).item() == 1
+        grouped._int8_o_proj(owner, x, None)
+        names[1] = 'alt_weight_scale'
+        assert compiled(value).item() == 7
+        assert not grouped._can_bypass_wo_b(owner, wo_b, x)
+        grouped._int8_o_proj(owner, x, None)
+        names[1] = 'weight_scale'
+        assert compiled(value).item() == 1
+        grouped._int8_o_proj(owner, x, None)
+        assert scales == [1, 7, 1]
+        assert events[-4:] == ['quantized', 'grouped', 'consumer_quant', 'quantized']
+        mp.setitem(kernel_obj.__dict__, '_get_layer_params', lambda *a: None)
+        assert not grouped._can_bypass_wo_b(owner, wo_b, x)
 
     # 2. Global forward hook -> must fall back through _wo_b_after_wo_a -> wo_b(...) so hook fires.
     events.clear()

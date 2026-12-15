@@ -6,6 +6,8 @@ import os
 from types import MethodType, SimpleNamespace
 
 import torch
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 
 from hcu_adapter.operator_contracts import supports_operator_contract
 
@@ -16,6 +18,11 @@ from .quantization.v41_int8_consumer import (
 
 _LOG = logging.getLogger('vllm.' + __name__)
 _EMBEDDING_FORWARD = torch.nn.Embedding.forward
+_HEAD_EMBED = DSparkMarkovHead.embed
+_HEAD_BIAS = DSparkMarkovHead.bias
+_PROCESSOR_FORWARD = LogitsProcessor.forward
+_GET_LOGITS = LogitsProcessor._get_logits
+_APPLY_HEAD = LogitsProcessor._apply_head
 
 
 @lru_cache(maxsize=1)
@@ -51,6 +58,24 @@ def _has_sglang_vocab_head_provider(w2_mod) -> bool:
     return cls_apply is not None and not bound_method_matches(quant_method, 'apply', cls_apply)
 
 
+def _native_int8_markov(model, head):
+    # The fused loop reads W1/W2 directly instead of calling head.embed and
+    # head.bias. A processor hook can change only the Markov projection.
+    processor = getattr(model, 'logits_processor', None)
+    return (
+        type(head) is DSparkMarkovHead
+        and original_method(head, 'embed', _HEAD_EMBED)
+        and original_method(head, 'bias', _HEAD_BIAS)
+        and type(processor) is LogitsProcessor
+        and not processor._forward_hooks and not processor._forward_pre_hooks
+        and getattr(processor, '_compiled_call_impl', None) is None
+        and original_method(processor, 'forward', _PROCESSOR_FORWARD)
+        and original_method(processor, '_get_logits', _GET_LOGITS)
+        and original_method(processor, '_apply_head', _APPLY_HEAD)
+        and _is_int8_markov_w2(head)
+    )
+
+
 def _is_int8_markov_w2(head):
     w2_mod = getattr(head, 'markov_w2', None)
     if (w2_mod is None or _has_sglang_vocab_head_provider(w2_mod)
@@ -62,11 +87,11 @@ def _is_int8_markov_w2(head):
         isinstance(w2, torch.Tensor)
         and w2.dtype == torch.int8
         and w2.shape == (256, 129280)
-        and w2.t().is_contiguous()
+        and w2.t().is_contiguous() and not w2.is_neg()
         and isinstance(w2_scale, torch.Tensor)
         and w2_scale.dtype == torch.float32
         and w2_scale.shape in ((129280, 1), (129280,))
-        and w2_scale.is_contiguous()
+        and w2_scale.is_contiguous() and not w2_scale.is_neg()
         and w2_scale.device == w2.device
         and getattr(w2_mod, 'bias', None) is None
         and getattr(w2_mod, 'tp_size', 0) == 1
@@ -78,7 +103,7 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     tokens = getattr(spec, 'draft_tokens', None)
     bf16_enabled = bool(getattr(model, '_hcu_markov_pointwise', False))
     int8_enabled = bool(getattr(model, '_hcu_markov_int8_fused', False))
-    if ((not bf16_enabled and not int8_enabled)
+    if (bf16_enabled == int8_enabled
             or getattr(spec, 'model', None) is not model
             or type(num_reqs) is not int or not 1 <= num_reqs <= 64
             or type(steps) is not int or not 1 <= steps <= 7
@@ -92,7 +117,7 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')):
         return False
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
-    if head is None or type(head.markov_w1) is not torch.nn.Embedding:
+    if type(getattr(head, 'markov_w1', None)) is not torch.nn.Embedding:
         return False
     embedding = head.markov_w1
     w1 = embedding.weight
@@ -106,13 +131,15 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             or embedding._forward_pre_hooks
             or w1.shape != (129280, 256)
             or w1.dtype != torch.bfloat16
-            or not (w1.is_cuda and w1.is_contiguous())
+            or not (w1.is_cuda and w1.is_contiguous()) or w1.is_neg()
             or w2.device != w1.device or hidden.device != w1.device
             or hidden.dtype != torch.bfloat16 or hidden.ndim != 2
             or hidden.shape[1] != 5120):
         return False
-    processor = model.logits_processor
-    if (processor.head_dtype not in (None, torch.bfloat16)
+    processor = getattr(model, 'logits_processor', None)
+    if int8_enabled and not _native_int8_markov(model, head):
+        return False
+    if (processor is None or processor.head_dtype not in (None, torch.bfloat16)
             or processor.scale != 1.0 or processor.soft_cap is not None
             or processor.logits_as_input or processor.org_vocab_size != 129280):
         return False
@@ -124,13 +151,13 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             return False
     else:
         kernel = _int8_markov_kernel()
-        if (kernel is None or not hasattr(kernel, 'fused_int8_markov_greedy')
-                or not _is_int8_markov_w2(head)):
+        if not callable(getattr(kernel, 'fused_int8_markov_greedy', None)):
             return False
     if (not isinstance(tokens, torch.Tensor) or tokens.ndim != 2
             or tokens.shape[0] < num_reqs or tokens.shape[1] != steps
             or tokens.dtype != torch.int64 or tokens.stride(1) != 1
-            or tokens.device != w1.device):
+            or tokens.device != w1.device or tokens.is_neg()
+            or (num_reqs > 1 and tokens.stride(0) < steps)):
         return False
     valid, native_model, native_spec = _native_contract()
     if native_model is None or native_spec is None:
@@ -161,7 +188,7 @@ def qualify_markov(model, spec):
     declared, _, native_spec = _native_contract()
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
     # A native model contract cannot vouch for a replaced INT8 consumer.
-    if getattr(model, '_hcu_markov_int8_fused', False) and not _is_int8_markov_w2(head):
+    if getattr(model, '_hcu_markov_int8_fused', False) and not _native_int8_markov(model, head):
         return False
     if declared:
         return True
@@ -257,7 +284,8 @@ def sample_sequential(model, spec, num_reqs, head_hidden):
     sample_hidden = head_hidden[spec.sample_indices[:n]]
     base = model.compute_draft_logits(sample_hidden)
     # The layout check runs before any custom writes to the draft buffer.
-    if base.dtype != torch.bfloat16 or base.shape != (n, 129280) or not base.is_contiguous():
+    if (base.dtype != torch.bfloat16 or base.shape != (n, 129280)
+            or not base.is_contiguous() or base.is_neg()):
         return False
     _write_draft_tokens(model, spec, num_reqs, base)
     _log_admission()

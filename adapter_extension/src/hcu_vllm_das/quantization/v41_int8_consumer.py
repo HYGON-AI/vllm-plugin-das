@@ -15,6 +15,8 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 _LINEAR_APPLY = CompressedTensorsLinearMethod.apply
 _SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
 _KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
+_KERNEL_PARAMS = TritonInt8ScaledMMLinearKernel._get_layer_params
+_CHANNEL_PARAMS = ('weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj')
 
 
 def bound_method_matches(owner, name, expected) -> bool:
@@ -41,6 +43,9 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
 
     scheme = getattr(layer, 'scheme', None)
     kernel = getattr(scheme, 'kernel', None)
+    # The native implementation looks up all five tensors by name. A custom
+    # mapping can select different values even when apply_weights is unchanged.
+    names = getattr(kernel, 'layer_param_names', None)
     return (
         original_method(method, 'apply', expected)
         and type(scheme) is CompressedTensorsW8A8Int8
@@ -50,6 +55,8 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
         and getattr(scheme, 'input_symmetric', False)
         and type(kernel) is TritonInt8ScaledMMLinearKernel
         and original_method(kernel, 'apply_weights', _KERNEL_APPLY)
+        and original_method(kernel, '_get_layer_params', _KERNEL_PARAMS)
+        and type(names) in (list, tuple) and tuple(names) == _CHANNEL_PARAMS
         and getattr(layer, 'input_scale', None) is None
         and getattr(layer, 'input_zero_point', None) is None
         and getattr(layer, 'azp_adj', None) is None
