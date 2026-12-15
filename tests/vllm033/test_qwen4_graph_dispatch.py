@@ -526,7 +526,10 @@ def test_hisparse_live_counters_ignore_dummy_run(worker_seams):
         compilation_config=SimpleNamespace(static_forward_context={"qsa": layer}),
     )
     GPUModelRunner.gather_batch_req_state(runner, object(), True)
+    runner.cudagraph_manager = SimpleNamespace(graphs={})
+    GPUModelRunner.gather_batch_req_state(runner, object(), False)
     host.begin_serving.assert_not_called()
+    runner.cudagraph_manager.graphs[1] = object()
     for _ in range(2):
         GPUModelRunner.gather_batch_req_state(runner, object(), False)
     host.begin_serving.assert_called_once_with("qsa")
