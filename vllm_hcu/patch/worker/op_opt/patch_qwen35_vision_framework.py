@@ -84,6 +84,11 @@ def _patch_block(module: ModuleType) -> bool:
     # benchmark both variants locally, without retuning the language model.
     if henvs.VLLM_HCU_VISION_AUTOTUNE_NORM:
         options["triton.multi_kernel"] = 1
+        # On the DTK torch 2.11 build, a deserialized FX graph can call
+        # MultiKernelCall before Triton has restored JITFunction._hash_lock.
+        # Keep kernel caching, but rebuild this opt-in block graph on startup.
+        options["fx_graph_cache"] = False
+        options["fx_graph_remote_cache"] = False
     compiled = torch.compile(original, backend="inductor", fullgraph=True,
                              dynamic=True, options=options)
 

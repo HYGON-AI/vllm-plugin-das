@@ -144,3 +144,8 @@ def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected, au
     assert compile_calls[0]["options"].get("triton.multi_kernel") == (
         1 if autotune == "1" else None
     )
+    for key in ("fx_graph_cache", "fx_graph_remote_cache"):
+        if autotune == "1":
+            assert compile_calls[0]["options"][key] is False
+        else:
+            assert key not in compile_calls[0]["options"]
