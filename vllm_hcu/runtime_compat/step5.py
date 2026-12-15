@@ -97,6 +97,42 @@ def is_step5_tp4_deepep_ll(config=None):
     )
 
 
+def initialize_step5_ll_dsa(config, device):
+    """Prepare DSA on all Step5 LL ranks after binding the real KV cache."""
+    if not is_step5_tp4_deepep_ll(config):
+        return
+
+    import torch
+    from vllm.distributed import get_ep_group
+    from vllm_hcu.model_executor.layers.step4_dsa import _INDEXERS
+
+    # Every rank enters the same two collectives, including ranks whose state
+    # was already allocated by Mooncake. Never put a barrier inside the loop:
+    # indexers share state and the registry can also contain unrelated models.
+    group = get_ep_group().cpu_group
+    torch.distributed.barrier(group=group)
+    torch.cuda.synchronize(device)
+    context = config.compilation_config.static_forward_context
+    seen = set()
+    for name in sorted(_INDEXERS):
+        indexer = _INDEXERS[name]
+        attn = context.get(name)
+        if attn is None or attn is not indexer.owner.attn:
+            continue
+        state = indexer.state
+        if id(state) in seen:
+            continue
+        cache = attn.kv_cache
+        if cache.numel() == 0:
+            raise RuntimeError(f"{name}: Step5 LL requires a bound KV cache at startup")
+        state.ensure_allocated(cache, device)
+        seen.add(id(state))
+    # Don't allow the fastest rank to enter LL receive while a peer is
+    # allocating or zeroing its summary pool.
+    torch.cuda.synchronize(device)
+    torch.distributed.barrier(group=group)
+
+
 def configure_step5_deepep_hca(config, local_rank):
     """Bind rocSHMEM to the NIC selected by DeepEP for this logical device."""
     if not is_step5_tp4_deepep_ll(config):

@@ -374,6 +374,9 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             )
         self._init_host_seq_lens()
         if not is_profiling:
+            from vllm_hcu.runtime_compat.step5 import initialize_step5_ll_dsa
+
+            initialize_step5_ll_dsa(self.vllm_config, self.device)
             install_glm53_pcp_mtp_sync(self)
         if is_step5_config(self.vllm_config) and getattr(self, "ubatch_runner", None) is not None:
             from vllm_hcu.v1.hcu_dbo import install_runner

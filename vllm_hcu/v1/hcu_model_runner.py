@@ -7340,6 +7340,10 @@ class GPUModelRunner(
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
+        if not is_profiling:
+            from vllm_hcu.runtime_compat.step5 import initialize_step5_ll_dsa
+
+            initialize_step5_ll_dsa(self.vllm_config, self.device)
 
         if (
             self.speculative_config
