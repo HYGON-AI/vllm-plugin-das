@@ -30,7 +30,10 @@ def admission(monkeypatch):
     linear.UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
     source = (Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
               / "hcu_vllm_das" / "glm4_nn.py")
-    spec = importlib.util.spec_from_file_location("_glm4_nn_admission", source)
+    package = ModuleType("_glm4_nn_admission")
+    package.__path__ = [str(source.parent)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    spec = importlib.util.spec_from_file_location(f"{package.__name__}.glm4_nn", source)
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     pack = Mock(return_value=True)
@@ -46,6 +49,39 @@ def admission(monkeypatch):
     return SimpleNamespace(policy=policy, detector=detector, pack=pack, exporter=exporter, linear=linear,
                            envs=modules["vllm.envs"], config=config,
                            context=SimpleNamespace(vllm_config=config))
+
+
+@pytest.mark.parametrize("layout", ["root", "infra"])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_activation_resolves_adapter_kill_switch(admission, monkeypatch, layout, disabled):
+    policy = admission.policy
+    admission.envs.environment_variables = {}
+    if layout == "infra":
+        monkeypatch.setitem(sys.modules, "hcu_adapter.infra", ModuleType("hcu_adapter.infra"))
+        owner = "hcu_adapter.infra.kill_switch"
+    else:
+        monkeypatch.delitem(sys.modules, "hcu_adapter.infra", raising=False)
+        monkeypatch.delitem(sys.modules, "hcu_adapter.infra.kill_switch", raising=False)
+        owner = "hcu_adapter.kill_switch"
+    switch = ModuleType(owner)
+    switch.op_disabled = Mock(return_value=disabled)
+    monkeypatch.setitem(sys.modules, owner, switch)
+    bridge = ModuleType("hcu_adapter.bridges.vllm_model_load")
+    bridge.register_post_model_load = Mock()
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+    monkeypatch.setitem(sys.modules, f"{policy.__package__}.nn_export", SimpleNamespace(check_health=Mock()))
+
+    policy.activate(SimpleNamespace(vllm_version="0.33.0"))
+    policy.check_health()
+
+    switch.op_disabled.assert_called_with("glm4_linear_nn")
+    assert admission.envs.environment_variables[policy.FACTOR]() == policy.identity()
+    if disabled:
+        bridge.register_post_model_load.assert_not_called()
+    else:
+        bridge.register_post_model_load.assert_called_once_with(
+            policy.OWNER, policy.after_load, applies_to=policy.applies_to,
+        )
 
 
 @pytest.mark.parametrize("detected,architecture", [

@@ -13,8 +13,8 @@ _log = logging.getLogger(__name__)
 
 
 def enabled():
-    from hcu_adapter.infra.kill_switch import op_disabled
-    return not op_disabled("glm4_linear_nn")
+    from .adapter_api import adapter_module
+    return not adapter_module("kill_switch").op_disabled("glm4_linear_nn")
 
 
 def identity():
