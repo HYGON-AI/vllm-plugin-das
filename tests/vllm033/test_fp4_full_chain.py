@@ -9,9 +9,11 @@ local top-k and tensor address/stride operations are under test.
 from types import SimpleNamespace as NS
 from dataclasses import fields
 import importlib
+import weakref
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 from hcu_vllm_das import fp4_indexer as impl
 from hcu_vllm_das import fp4_indexer_lightop as reader
 from hcu_vllm_das import v41_indexer as scorer
@@ -99,7 +101,6 @@ def chain(monkeypatch):
     context = NS(attn_metadata={})
     monkeypatch.setattr(impl, 'get_forward_context', lambda: context)
     monkeypatch.setattr(reader, 'get_forward_context', lambda: context)
-    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     monkeypatch.setattr(torch.cuda, 'Event', lambda: object())
     from vllm.model_executor import custom_op
     monkeypatch.setattr(custom_op, 'op_registry_oot', {'SparseAttnIndexer': scorer.HcuV41SparseAttnIndexer})
@@ -190,6 +191,28 @@ def query(rows=2):
     return reader.Fp4Query(torch.zeros((rows, 32, 64), dtype=torch.uint8),
                            torch.full((rows, 32), 0x7f7f7f7f, dtype=torch.int32),
                            torch.ones((rows, 32, 128), dtype=torch.bfloat16))
+
+
+@pytest.fixture
+def lazy_profile_query(monkeypatch):
+    """Real lazy query/rotation with weak ownership of the profiled output."""
+    rotations = []
+    original_rotate = reader.rotate_bf16
+
+    def rotate(*args):
+        result = original_rotate(*args)
+        rotations.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(reader, 'rotate_bf16', rotate)
+
+    def make(rows):
+        views = query(rows)
+        positions = torch.arange(rows, dtype=torch.int64)
+        rope = torch.cat((torch.ones(rows, 32), torch.zeros(rows, 32)), dim=1)
+        return reader.Fp4Query(*views, lazy_bf16=(views.bf16, positions, rope))
+
+    return NS(make=make, rotations=rotations)
 
 
 def bind_cache(cache):
@@ -356,6 +379,95 @@ def test_decode_tail_excludes_padded_query_rows(chain):
     assert call[1].shape[0] == call[2].shape[0] == call[4].shape[0] == call[5].numel() == 1
     assert out[0].tolist() == [0, 1, 2, -1]
     assert out[1].eq(-1).all()
+
+
+def test_pure_decode_keeps_bf16_query_lazy(chain, lazy_profile_query):
+    indexer = make_attention(chain).indexer
+    bind_cache(indexer.k_cache)
+    metadata(chain, indexer.k_cache)
+    lazy = lazy_profile_query.make(2)
+    indexer.indexer_op.forward_hip(torch.empty((2, 128)), lazy, None, torch.ones((2, 32)))
+    assert lazy_profile_query.rotations == [] and lazy._bf16 is None
+    assert [call[0] for call in chain.calls] == ['decode']
+
+
+def test_mixed_chunks_release_lazy_bf16_before_decode(chain, monkeypatch):
+    indexer = make_attention(chain).indexer
+    bind_cache(indexer.k_cache)
+    meta = metadata(chain, indexer.k_cache)
+    meta.num_prefills, meta.num_prefill_tokens = 2, 3
+    chunks = []
+    for row, ks, ke, reuse in ((2, 0, 2, False), (3, 2, 4, True), (4, 2, 5, False)):
+        chunks.append(NS(
+            token_start=row, token_end=row + 1, total_seq_lens=5, max_seqlen_k=3,
+            skip_kv_gather=reuse,
+            token_to_seq=torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32),
+            cu_seq_lens=torch.tensor([0, 2, 5], dtype=torch.int32),
+            block_table=torch.tensor([[1], [0]], dtype=torch.int32),
+            cu_seqlen_ks=torch.tensor([ks], dtype=torch.int32),
+            cu_seqlen_ke=torch.tensor([ke], dtype=torch.int32)))
+    meta.prefill = NS(chunks=chunks)
+    layer = indexer.indexer_op
+    q = torch.arange(6 * 32 * 128).reshape(6, 32, 128).to(torch.bfloat16) / 256
+    positions = torch.arange(6, dtype=torch.int64)
+    angles = torch.arange(16, dtype=torch.float32)[:, None].expand(-1, 32) / 8
+    rope = torch.cat((angles.cos(), angles.sin()), dim=1)
+    lazy = reader.Fp4Query(*query(6), lazy_bf16=(q, positions, rope))
+    original_rotate = reader.rotate_bf16
+    rotations, storages, slices, observed = [], [], [], []
+    decode_calls = []
+    leaf = reader._providers
+
+    def rotate(*args):
+        result = original_rotate(*args)
+        assert result.shape == (6, 32, 128)
+        rotations.append(weakref.ref(result))
+        storages.append(StorageWeakRef(result.untyped_storage()))
+        return result
+
+    def prefill(q_pair, kv, weights, starts, ends, clean, width, candidates, lens):
+        # Keep copies and weak references only: a retained contiguous slice
+        # would itself pin the full rotated query through its Tensor._base.
+        slices.append(weakref.ref(q_pair[0]))
+        assert q_pair[0]._base is rotations[-1]()
+        observed.append(q_pair[0].clone())
+        out = torch.full((q_pair[0].shape[0], width), -float('inf'))
+        for row, length in enumerate((ends - starts).tolist()):
+            out[row, :length] = torch.arange(length).float()
+        return out
+
+    def decode(*args):
+        assert rotations[-1]() is None, 'prefill BF16 output still live at decode entry'
+        assert all(ref() is None for ref in slices), 'a prefill slice still owns BF16 storage'
+        assert storages[-1].expired(), 'an alias still retains the rotated BF16 storage'
+        decode_calls.append(args[0].shape[0])
+        return leaf.decode(*args)
+
+    # The usual provider recorder retains prefill arguments. Replace that
+    # leaf with one that drops its query view before returning.
+    monkeypatch.setattr(reader, 'rotate_bf16', rotate)
+    monkeypatch.setattr(reader, '_providers', reader.Providers(
+        leaf.gather, prefill, decode, leaf.native))
+    for batch in range(2):
+        if batch:
+            q.add_(1)
+            positions.add_(3)
+        before = q.clone()
+        expected = original_rotate(q, positions, rope)[2:5].clone()
+        observed.clear()
+        slices.clear()
+        chain.calls.clear()
+        out = layer.forward_hip(torch.empty((6, 128)), lazy, None, torch.ones((6, 32)))
+        assert len(rotations) == batch + 1 and lazy._bf16 is None
+        assert rotations[-1]() is None
+        torch.testing.assert_close(torch.cat(observed), expected, rtol=0, atol=0)
+        torch.testing.assert_close(q, before, rtol=0, atol=0)
+        assert [call[0] for call in chain.calls] == ['gather', 'gather', 'decode']
+        assert out[0].tolist() == [0, 1, 2, -1]
+        assert set(out[1].tolist()) == {1, 2, 3, 4}
+        assert out[2:5].tolist() == [[0, 1, -1, -1], [0, 1, -1, -1], [0, 1, 2, -1]]
+        assert out[5].eq(-1).all()
+    assert decode_calls == [2, 2]
 
 
 def test_bounded_decode_uses_live_width_and_tiles_without_changing_output(chain):

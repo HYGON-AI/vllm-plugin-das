@@ -229,6 +229,7 @@ class IndependentAsyncScheduler(AsyncScheduler):
         if not step:
             return super().update_from_output(scheduler_output, model_runner_output)
 
+        connector_scheduler = self.connector.connector_scheduler
         # A request preempted after this batch was queued can have stale output.
         # Check before Core drains its in-flight and stale token counters.
         eligible = set()
@@ -238,9 +239,9 @@ class IndependentAsyncScheduler(AsyncScheduler):
                     and request.status == RequestStatus.RUNNING
                     and request.num_stale_output_tokens == 0
                     and request.num_in_flight_tokens == tokens
-                    and (request.kv_transfer_params or {}).get('_p_side_truncated')):
+                    and connector_scheduler.uses_prefill_handoff(request)):
                 eligible.add(req_id)
 
         outputs = super().update_from_output(scheduler_output, model_runner_output)
-        self.connector.connector_scheduler.publish_prefill_handoffs(step, eligible)
+        connector_scheduler.publish_prefill_handoffs(step, eligible)
         return outputs
