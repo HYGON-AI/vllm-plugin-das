@@ -147,6 +147,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         )
         return super().create_weights(layer, *args, **kwargs)
 
+    def validate_weight_update(self, layer, *, operation):
+        # Native repacking replaces CT storage and is deliberately one-shot.
+        raise NotImplementedError(f"AITER W4A8 requires restart for {operation}")
+
     def process_weights_after_loading(self, layer):
         if getattr(self, '_weights_processed', False) or getattr(self, '_prepared', None) is not None:
             raise RuntimeError('AITER W4A8 weights already processed; cannot repack')

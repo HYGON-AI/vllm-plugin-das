@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep Core CT dense layers and load packed Qwen4 experts with HCU AITER."""
 
-from copy import copy, deepcopy
+from functools import wraps
 
 import torch
 from vllm.config import CUDAGraphMode
-from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
 from vllm.platforms import current_platform
 
 from ..models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
-from .fp8_moe import _validate
+from . import fp8_moe
 from .w4a8_policy import packed_channel
 
 
@@ -31,8 +30,48 @@ class Qwen4PackedMethod(HYV4FlashAiterW4A8Method):
             return prepare_routes(x, topk_weights, topk_ids)
         return super()._prepare_routes(x, topk_weights, topk_ids, experts)
 
+    def create_weights(self, layer, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        # TP1, no EP. Core splits fused tensors into per-expert projections
+        # before calling the parameter loader. Packed INT4 has no sentinel.
+        self._missing_packed = {
+            (i, shard) for i in range(self.moe.num_logical_experts)
+            for shard in ("w1", "w2", "w3")
+        }
+        for name in ("w13_weight_packed", "w2_weight_packed"):
+            param = getattr(layer, name)
+            param.weight_loader = self._track_loader(param.weight_loader, name)
+
+    def _track_loader(self, loader, name):
+        down = name == "w2_weight_packed"
+        expected = ((self.hidden, self.intermediate // 8) if down
+                    else (self.intermediate, self.hidden // 8))
+        shards = ("w2",) if down else ("w1", "w3")
+
+        @wraps(loader)
+        def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+            if (shard_id not in shards or not 0 <= expert_id < self.moe.num_logical_experts
+                    or loaded_weight.shape != expected or loaded_weight.dtype != torch.int32):
+                raise ValueError(f"Invalid Qwen4 packed expert {expert_id} {shard_id} for {name}")
+            loaded = loader(param, loaded_weight, weight_name, shard_id, expert_id,
+                            return_success=True)
+            if loaded:
+                self._missing_packed.discard((expert_id, shard_id))
+            return loaded if return_success else None
+
+        return load
+
+    def process_weights_after_loading(self, layer):
+        if self._missing_packed:
+            expert, shard = min(self._missing_packed)
+            raise RuntimeError(
+                f"Missing Qwen4 packed expert {expert} shard {shard} "
+                f"({len(self._missing_packed)} missing)"
+            )
+        return super().process_weights_after_loading(layer)
+
     def _admit_graph(self, config):
-        _validate(self.moe)
+        fp8_moe._validate(self.moe)
         mode = config.compilation_config.cudagraph_mode
         if mode == CUDAGraphMode.NONE:
             return False
@@ -45,21 +84,16 @@ class Qwen4PackedMethod(HYV4FlashAiterW4A8Method):
             raise RuntimeError("Qwen4 W4A8 capture requires local TP1 weights")
 
 
-class Qwen4PackedConfig(CompressedTensorsConfig):
-    def get_quant_method(self, layer, prefix):
-        if not isinstance(layer, RoutedExperts):
-            return super().get_quant_method(layer, prefix)
-        schemes = [
-            self.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
-            for expert in range(layer.moe_config.num_logical_experts)
-            for projection in (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
-                               layer.ckpt_down_proj_name)
-        ]
+class Qwen4PackedConfig(fp8_moe.Qwen4ChannelConfig):
+    def _expert_method(self, layer, prefix, schemes):
         if not any(packed_channel(s, self.quant_format) for s in schemes):
-            return super().get_quant_method(layer, prefix)
+            return super()._expert_method(layer, prefix, schemes)
         if not all(s == schemes[0] for s in schemes):
             raise ValueError("Qwen4 requires identical channel INT4/token INT8 experts")
-        _validate(layer.moe_config)
+        if (self._qwen4_pipeline_parallel_size != 1 or self.kv_cache_scheme is not None
+                or self.transform_config is not None or self.online_quantization_config is not None):
+            raise ValueError("Qwen4 W4A8 requires PP1 without CT KV, transforms or online quantization")
+        fp8_moe._validate(layer.moe_config)
         return Qwen4PackedMethod(layer.moe_config)
 
 
@@ -68,17 +102,6 @@ def packed_config(config, source):
             or current_platform.device_name != "hcu"
             or config.kernel_config.moe_backend != "aiter"):
         return config
-    if (config.parallel_config.pipeline_parallel_size != 1
-            or source.kv_cache_scheme is not None or source.transform_config is not None
-            or source.online_quantization_config is not None):
-        raise ValueError("Qwen4 W4A8 requires PP1 without CT KV, transforms or online quantization")
-    quant = Qwen4PackedConfig(
-        target_scheme_map=deepcopy(source.target_scheme_map), ignore=deepcopy(source.ignore),
-        quant_format=source.quant_format, config=deepcopy(source.config),
-        total_num_heads=source.total_num_heads, total_num_kv_heads=source.total_num_kv_heads,
+    return fp8_moe._copy_config(
+        config, source, Qwen4PackedConfig, channel_fp8=fp8_moe._is_hcu_gfx938(),
     )
-    quant.packed_modules_mapping = deepcopy(source.packed_modules_mapping)
-    quant._add_fused_moe_to_target_scheme_map()
-    result = copy(config)
-    result.quant_config = quant
-    return result
