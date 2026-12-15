@@ -21,6 +21,7 @@ EXPECTED_ENTRY_POINTS = {
         "minimax31_pcp_ep": "hcu_vllm_das.parallel.minimax31_pcp_activation:extension_spec",
         "minimax31_decode": "hcu_vllm_das.parallel.minimax31_decode_activation:extension_spec",
         "das_hcu": "hcu_vllm_das.extension:extension_spec",
+        "das_hcu_glm4_nn": "hcu_vllm_das.glm4_nn:extension_spec",
         "das_hcu_flash": "hcu_vllm_das.flash_activation:extension_spec",
         "das_hcu_slimquant": "hcu_vllm_das.slimquant_activation:extension_spec",
         "das_hcu_qwen4_qsa": "hcu_vllm_das.qwen4_qsa_activation:extension_spec",
