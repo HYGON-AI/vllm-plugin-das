@@ -61,6 +61,13 @@ class HcuDSV41ChannelFP8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
             gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
         )
 
+    def validate_weight_update(self, layer, *, operation):
+        if self._backend_mode == "auto":
+            raise RuntimeError(
+                f"DeepEP auto cannot update both HT and LL layouts via {operation}; restart the worker"
+            )
+        return super().validate_weight_update(layer, operation=operation)
+
     def process_weights_after_loading(self, layer):
         if self._backend_mode == "auto":
             if self._packed is not None:
