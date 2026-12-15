@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     VLLM_USE_NN : bool = False
     VLLM_HCU_VISION_POS_EMBED_REUSE: bool = False
     VLLM_HCU_VISION_COMPILE_BLOCK: bool = False
+    VLLM_HCU_VISION_AUTOTUNE_NORM: bool = False
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
@@ -339,6 +340,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_HCU_VISION_COMPILE_BLOCK": lambda: _environment_flag(
         os.environ.get("VLLM_HCU_VISION_COMPILE_BLOCK", "False")
+    ),
+    "VLLM_HCU_VISION_AUTOTUNE_NORM": lambda: _environment_flag(
+        os.environ.get("VLLM_HCU_VISION_AUTOTUNE_NORM", "False")
     ),
     # path to the logs of redirect-output, abstrac of related are ok
 

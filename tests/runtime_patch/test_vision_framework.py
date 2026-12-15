@@ -30,6 +30,7 @@ def target():
 def test_disabled_does_not_require_vision_target(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_VISION_POS_EMBED_REUSE", raising=False)
     monkeypatch.delenv("VLLM_HCU_VISION_COMPILE_BLOCK", raising=False)
+    monkeypatch.setenv("VLLM_HCU_VISION_AUTOTUNE_NORM", "1")
     assert patch.apply_to_module(ModuleType(patch.TARGET_MODULE)) is False
 
 
@@ -87,7 +88,12 @@ def test_unique_grids_call_original_once(monkeypatch):
     ("grad", False), ("capture", False), ("vllm_compile", False),
     ("outer_compile", False),
 ])
-def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected):
+@pytest.mark.parametrize("autotune", [None, "0", "1"])
+def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected, autotune):
+    if autotune is None:
+        monkeypatch.delenv("VLLM_HCU_VISION_AUTOTUNE_NORM", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_VISION_AUTOTUNE_NORM", autotune)
     monkeypatch.setenv("VLLM_HCU_VISION_POS_EMBED_REUSE", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_COMPILE_BLOCK", "1")
     module = ModuleType(patch.TARGET_MODULE)
@@ -135,3 +141,6 @@ def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected):
     assert bool(compiled_calls) is expected
     assert len(compile_calls) == 1
     assert compile_calls[0]["options"]["emulate_precision_casts"] is True
+    assert compile_calls[0]["options"].get("triton.multi_kernel") == (
+        1 if autotune == "1" else None
+    )

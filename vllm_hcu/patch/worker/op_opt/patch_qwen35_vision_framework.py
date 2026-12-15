@@ -79,8 +79,13 @@ def _patch_block(module: ModuleType) -> bool:
     ))
     # Compile the existing forward, including its Linear/custom-op boundaries.
     # No weights are repacked and no quantization or operator backend is replaced.
-    compiled = torch.compile(original, backend="inductor", fullgraph=True, dynamic=True,
-        options={"triton.cudagraphs": False, "emulate_precision_casts": True})
+    options = {"triton.cudagraphs": False, "emulate_precision_casts": True}
+    # At width 1152 Inductor normally skips persistent reductions. Let it
+    # benchmark both variants locally, without retuning the language model.
+    if henvs.VLLM_HCU_VISION_AUTOTUNE_NORM:
+        options["triton.multi_kernel"] = 1
+    compiled = torch.compile(original, backend="inductor", fullgraph=True,
+                             dynamic=True, options=options)
 
     @functools.wraps(original)
     def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
