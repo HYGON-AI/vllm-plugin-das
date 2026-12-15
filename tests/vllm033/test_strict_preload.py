@@ -648,7 +648,7 @@ def test_local_torch_checkpoint_replacement(tmp_path, monkeypatch, suffix):
         new.replace(path)
         return torch.nn.Module()
 
-    monkeypatch.setattr(daemon.native.WeightCacheDaemon, "get_model", replace_during_load)
+    monkeypatch.setattr(daemon.WeightCacheDaemon, "_load_model", replace_during_load)
     with pytest.raises(RuntimeError, match="Checkpoint changed"):
         server.get_model()
     assert original.mismatched_fields(_test_key(tmp_path)) == ["checkpoint"]
@@ -687,7 +687,7 @@ def test_legacy_moec_rejected_after_postprocess(monkeypatch):
         assert layer._slimquant_ready and method._legacy_moec is legacy
         return layer
 
-    monkeypatch.setattr(daemon.native.WeightCacheDaemon, "get_model", load)
+    monkeypatch.setattr(daemon.WeightCacheDaemon, "_load_model", load)
     server = object.__new__(daemon.WeightCacheDaemon)
     server.vllm_config, server.model_config = NS(), NS()
     server.cache_key, server._checkpoint_model = _test_key(), "checkpoint"

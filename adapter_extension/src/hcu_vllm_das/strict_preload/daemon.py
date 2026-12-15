@@ -4,6 +4,7 @@
 import itertools
 import socket
 from collections.abc import Iterator
+from dataclasses import replace
 from uuid import uuid4
 
 import torch
@@ -18,6 +19,7 @@ from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, TensorEntry, WeightCacheKey, hash_checkpoint, multimodal_layout,
+    secondary_identity, secondary_sources,
 )
 
 logger = init_logger(__name__)
@@ -112,13 +114,38 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             use_v2_model_runner=vllm_config.use_v2_model_runner,
         )
 
+    def _secondary_identity(self, model):
+        return secondary_identity(
+            self._checkpoint_model, self.cache_key.load_format,
+            secondary_sources(model, self._checkpoint_model),
+        )
+
+    def _load_model(self):
+        # Follow Core 0.33 get_model ordering. Only the constructed model
+        # declares its secondary sources, and we must snapshot before I/O.
+        config = self.vllm_config
+        loader = native.get_model_loader(config.load_config)
+        load_device = config.load_config.device
+        device = torch.device(config.device_config.device if load_device is None else load_device)
+        native.init_workspace_manager(device)
+        with native.set_default_torch_dtype(self.model_config.dtype):
+            with device:
+                model = loader.create_model(config, self.model_config)
+            check_ipc_quant_support(model)
+            self.cache_key = replace(self.cache_key, secondary_weights=self._secondary_identity(model))
+            loader.load_weights(model, self.model_config)
+            native.process_weights_after_loading(model, self.model_config, device)
+        return model.eval()
+
     def get_model(self):
         prepare_ple(self.vllm_config, self.model_config)
         with export_host_weights():
-            model = super().get_model()
+            model = self._load_model()
         # Core checks before loading. A post-load backend choice such as
         # gfx936 EP8 legacy MOE_C can revoke IPC support before publication.
         check_ipc_quant_support(model)
+        if self._secondary_identity(model) != self.cache_key.secondary_weights:
+            raise RuntimeError("Secondary weights changed during preload")
         if multimodal_layout(self.model_config) != self.cache_key.multimodal_layout:
             raise RuntimeError("Multimodal layout changed during preload")
         checkpoint = (
@@ -139,7 +166,10 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if cmd == GET_SOURCE:
             # The engine only knows its own load format (ipc_cache). Never
             # supply a trusted fingerprint or a producer-local file path.
-            send_msg(conn, {"status": "ok", "format": self.cache_key.load_format})
+            send_msg(conn, {
+                "status": "ok", "format": self.cache_key.load_format,
+                "sources": tuple(spec for spec, _ in self.cache_key.secondary_weights),
+            })
             return
         if cmd == GET_STATE:
             if generation is not None and generation != self.generation:

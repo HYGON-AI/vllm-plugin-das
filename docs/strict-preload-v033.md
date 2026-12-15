@@ -36,10 +36,20 @@ and device image normalization, including processor-derived constants.
 On non-first pipeline stages the key also tracks whether Runner V2 omits
 the vision tower. The loader rejects missing normalization buffers.
 
-The strict pair uses `hcu_get_source_v1`, `hcu_get_state_v4` and
+The strict pair uses `hcu_get_source_v2`, `hcu_get_state_v5` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
-On initial lookup the consumer asks for the producer's disk format, then
-fingerprints its own local shards. A cached reload uses that same format.
+The consumer fingerprints local files using the producer's disk format.
+A reload or disk fallback after negotiation preserves that format. With
+fallback enabled, an unreachable producer before negotiation leaves Core's
+default auto selection in effect.
+
+The key includes the ordered secondary sources declared by the model,
+including D3 readout weights and the Kimi-Audio Whisper subfolder. Each side
+resolves these files under its own local checkpoint root. Use disk loading
+for external secondary repositories or non-repeatable source iterators.
+The producer rechecks the files after loading. The consumer checks the
+model's declarations before mapping or reloading weights.
+
 Use auto, hf, mistral, pt or the safetensors variants. Other loaders that
 cannot be fingerprinted by this protocol are rejected. Both native and
 strict IPC reject the gfx936 EP8 legacy SlimQuant MOE_C layout before

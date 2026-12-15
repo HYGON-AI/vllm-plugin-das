@@ -24,8 +24,8 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
 # An older producer would silently ignore the client's component layout.
-GET_SOURCE = "hcu_get_source_v1"
-GET_STATE = "hcu_get_state_v4"
+GET_SOURCE = "hcu_get_source_v2"
+GET_STATE = "hcu_get_state_v5"
 RELEASE = "hcu_release_v1"
 
 
@@ -86,26 +86,72 @@ def _index_identity(path):
         return None
 
 
-def hash_checkpoint(model: str, load_format: str = "auto", revision=None) -> str | None:
-    """Fingerprint exactly the local shards selected by Core 0.33."""
-    if load_format not in (
-        "auto", "hf", "pt", "mistral", "safetensors", "fastsafetensors", "instanttensor",
-    ):
+DISK_FORMATS = frozenset({
+    "auto", "hf", "pt", "mistral", "safetensors", "fastsafetensors", "instanttensor",
+})
+
+
+@dataclass(frozen=True)
+class SecondarySource:
+    """Core Source options relative to the engine's own checkpoint root."""
+
+    subfolder: str | None
+    prefix: str
+    revision: str | None
+    fall_back_to_pt: bool
+    patterns: tuple[str, ...] | None
+
+
+def secondary_sources(model, root: str) -> tuple[SecondarySource, ...]:
+    sources = []
+    declared = getattr(model, "secondary_weights", ())
+    if iter(declared) is declared:
+        raise CacheConfigMismatchError("Strict IPC requires repeatable secondary weights")
+    for source in declared:
+        if os.path.realpath(source.model_or_path) != os.path.realpath(root):
+            raise CacheConfigMismatchError("External secondary weights require disk loading")
+        patterns = source.allow_patterns_overrides
+        sources.append(SecondarySource(
+            source.subfolder, source.prefix, source.revision, source.fall_back_to_pt,
+            tuple(patterns) if patterns is not None else None,
+        ))
+    return tuple(sources)
+
+
+def hash_checkpoint(model: str, load_format: str = "auto", revision=None, *, source=None):
+    """Fingerprint local shards selected by Core for one weight source."""
+    if load_format not in DISK_FORMATS:
         raise CacheConfigMismatchError(f"Unsupported strict IPC disk format: {load_format}")
     if not os.path.isdir(model):
         return None
 
+    subfolder = source.subfolder if source else None
+    patterns = source.patterns if source else None
+    folder = os.path.join(model, subfolder) if subfolder else model
+    # Only accept local, relative selectors. The daemon cannot choose a
+    # different root or ask the consumer to open an arbitrary absolute path.
+    if source:
+        for part in (subfolder or ".", *(patterns or ())):
+            if os.path.isabs(part) or ".." in part.split(os.sep):
+                raise CacheConfigMismatchError("Invalid secondary weight selector")
+        if any(os.path.dirname(pattern) for pattern in patterns or ()):
+            raise CacheConfigMismatchError("Use subfolder for secondary weight directories")
+        root = os.path.realpath(model)
+        if os.path.commonpath([os.path.realpath(folder), root]) != root:
+            raise CacheConfigMismatchError("Secondary folder outside the checkpoint")
+
     # The Core repo listing can be cached. Repeating its format rules using
     # a fresh glob can select different files when a directory is updated.
     indices = {
-        name: _index_identity(os.path.join(model, name))
+        name: _index_identity(os.path.join(folder, name))
         for name in (SAFE_WEIGHTS_INDEX_NAME, "consolidated.safetensors.index.json")
     }
     loader = DefaultModelLoader(LoadConfig(load_format=load_format))
     try:
         _, files, safetensors, index_name = loader._prepare_weights(
-            model_name_or_path=model, subfolder=None, revision=revision,
-            fall_back_to_pt=True, allow_patterns_overrides=None,
+            model_name_or_path=model, subfolder=subfolder, revision=revision,
+            fall_back_to_pt=source.fall_back_to_pt if source else True,
+            allow_patterns_overrides=list(patterns) if patterns is not None else None,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         raise CacheConfigMismatchError(
@@ -120,14 +166,26 @@ def hash_checkpoint(model: str, load_format: str = "auto", revision=None) -> str
             identity, header = _checkpoint_file_identity(os.stat(path)), b""
         hasher.update(json.dumps((os.path.basename(path), identity)).encode())
         hasher.update(header)
-    if safetensors:
-        index_path = os.path.join(model, index_name)
+    if safetensors and patterns is None:
+        index_path = os.path.join(folder, index_name)
         index_identity = indices[index_name]
         if index_identity != _index_identity(index_path):
             raise CacheConfigMismatchError(f"Checkpoint index changed: {index_path}")
         if index_identity is not None:
             hasher.update(json.dumps(index_identity).encode())
     return hasher.hexdigest()
+
+
+def secondary_identity(root, load_format, sources):
+    result = []
+    for source in sources:
+        if not isinstance(source, SecondarySource):
+            raise CacheConfigMismatchError("Invalid secondary weight descriptor")
+        digest = hash_checkpoint(root, load_format, source.revision, source=source)
+        if digest is None:
+            raise CacheConfigMismatchError("Secondary weights require a local checkpoint")
+        result.append((source, digest))
+    return tuple(result)
 
 
 def multimodal_layout(model_config: ModelConfig) -> tuple | None:
@@ -161,10 +219,12 @@ class WeightCacheKey(native.WeightCacheKey):
     multimodal_layout: tuple | None = None
     skip_pp_tower: bool = False
     load_format: str = "auto"
+    secondary_weights: tuple[tuple[SecondarySource, str], ...] = ()
 
     @classmethod
     def extend(
-        cls, key, model_config, engram_config, *, load_format="auto", use_v2_model_runner=False
+        cls, key, model_config, engram_config, *, load_format="auto",
+        use_v2_model_runner=False, sources=(),
     ):
         fields = vars(key).copy()
         # Mirror get_quant_config in vLLM 0.33 weight_utils. Core already
@@ -191,17 +251,18 @@ class WeightCacheKey(native.WeightCacheKey):
             multimodal_layout=layout,
             skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),
             load_format=load_format,
+            secondary_weights=secondary_identity(model_config.model, load_format, sources),
         )
 
     @classmethod
     def from_model_config(
         cls, model_config, *args, engram_config=None, load_format="auto",
-        use_v2_model_runner=False, **kwargs,
+        use_v2_model_runner=False, sources=(), **kwargs,
     ):
         key = native.WeightCacheKey.from_model_config(model_config, *args, **kwargs)
         return cls.extend(
             key, model_config, engram_config, load_format=load_format,
-            use_v2_model_runner=use_v2_model_runner,
+            use_v2_model_runner=use_v2_model_runner, sources=sources,
         )
 
 
