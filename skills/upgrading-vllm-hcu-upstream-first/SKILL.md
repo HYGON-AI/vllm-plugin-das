@@ -5,6 +5,12 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
+[the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
+Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
+Do not pass normalized x16 scales into the legacy native ABI or remove AITER's
+generic W4A8/EP router guards. Keep unmatched hosts on the existing prepared API.
+
 For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 [clean-Core qualification](references/deepseek-llama70b-w8a8-clean-core.md).
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
@@ -19,11 +25,33 @@ For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq3
 
 For Qwen4 GPTQ W4A8 on BW1000, read [QSA host-backed decode](references/qwen4-hisparse-v033.md) before enabling HiSparse. Verify actual host gathers, graph replay and cache memory cost.
 
+For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
+[shared registration and dispatch checks](references/dsv4-coactivation.md).
+Do not register competing model wrappers or runner factories.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
 Do not generalize the EP2 native plan or describe the AITER backend label as proof
 of native execution. Retain failed component evidence alongside model results.
+
+## DeepSeek-V4-Flash Channel INT8
+
+The BW1000 candidate adds genuine gfx936 admission to the same exact
+EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
+before native launch if that plan is unavailable; do not use an unclamped
+fallback. `tests/vllm033/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
+same six local EP cases and eighteen changing-route Graph replays as gfx938.
+The 2026-12-12 gfx936 original-command startup, main/MTP Graph and both actual
+64-client waves passed. Complete HumanEval scored161/164, with zero request
+errors and two30000-token truncations; its strict all-stop audit remains failed.
+The user accepted the measured accuracy for submission, not a clean audit.
+See [current commands, results and Core dependencies](references/deepseek-v4-flash-int8-qualification.md).
+
+For the DeepSeek-V4-Flash channel INT8 candidate, read
+[top6/clamp10 and scale-loading boundaries](references/deepseek-v4-flash-int8.md).
+CPU admission and scale-name checks do not qualify its sparse MLA, Graph or MTP
+execution. Keep its real-weight serving and full-evaluation gates separate.
 
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
@@ -32,6 +60,15 @@ of native execution. Retain failed component evidence alongside model results.
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## Choose an owner before carrying a patch
+
+For V4 DeepEP auto transport and the Core breakable Graph boundary, read
+[transport ownership and gates](references/dsv4-deepep-auto-v033.md).
+Retain the official capture descriptors and the shared-expert replay lifetime.
+
+For V4 mixed SlimQuant INT4 experts and INT8 attention/shared projections, read
+[the scoped implementation and qualification](references/dsv4-mixed-slimquant-v033.md).
+Keep DP8/EP8, DeepEP auto, E4M3 and probabilistic DSpark5 unchanged. Full
+HumanEval is 160/164 on both v0.28 and this locally validated v0.33 source pair.
 
 For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
 Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
@@ -351,6 +388,47 @@ bound separately; preserve the original evaluation and normalization protocol.
 
 For explicit FP8 KV names, writer bytes, mixed query/cache dtypes and native
 Flash prefill/decode boundaries, read [Flash KV formats](references/flash-kv-formats.md).
+
+### DeepSeek-V3-0324 channel-FP8 on gfx938 TP8
+
+For the original `--quantization slimquant_marlin` contract, use the public
+SlimQuant extension's CT compatibility class. It recognizes only an explicit
+legacy request on a compressed-tensors checkpoint; automatic CT and other
+quantization names retain their existing owners. Core still owns config parsing,
+Linear/expert loading, routing, models and scheduling. A scoped gfx938 TP8
+H7168/I256/E256/top8 channel-FP8 expert leaf uses the public AITER API; other
+configurations keep official CT dispatch. Never bypass the global ROCm/CDNA gate.
+Check genuine gfx938 admission before claiming quantization dispatch, not only
+after loading weights; negative-device contracts must preserve official CT.
+
+The audited ASM B8 stage1/stage2 packing is independent of SOL_ID/M tuning at
+this exact geometry. Keep PADDED_K in its layout identity and retain strict
+handling of unknown keys/other geometries. Preserve the existing known-ASM
+SOL_ID/M-tile behavior for other models rather than narrowing shared admission.
+Native numerical and changing-input
+Graph probes must reuse one prepared weight owner across the tested token sizes.
+The source/provider policy participates in Core compile factors. Use the existing
+`HCU_DISABLE_OPS=vllm_aiter_fp8_moe` switch; disabling leaves Core authoritative
+and does not silently choose another backend.
+
+Treat the kill policy as startup-only: freeze it in the compile factor, latch
+drift and require restart rather than continuing with packed/captured weights.
+Exercise real Core retained checkpoint storage on reload, not only fresh tensors.
+
+Keep TP8, FLASHMLA, AITER, E4M3 KV, prefix caching, Graph and MTP3 unchanged.
+Check both target and draft quantization. On nmz10/gfx938 the frozen source
+combination passed124 CPU contracts (10 existing hardware skips),12 native
+numerical/Graph cases, the original service and full HumanEval154/164 (93.90%).
+The post-feature-commit integration rerun completed153/164 (93.29%); retain both
+complete runs rather than choosing the higher score as the final result.
+The installed0.28 baseline was152/164 (92.68%) with identical input messages and
+token counts; this is one pass@1 run per runtime, not statistical equivalence.
+Two64-client prefix waves passed128/128 checks. Qualification uses source
+Core/Adapter/Plugin with recorded installed native libraries; the Plugin wheel
+payload and CPU contracts were separately checked. Do not extrapolate this to a
+rebuilt native stack, a fully installed three-wheel model run, other hardware,
+parallel modes or the163840-token context boundary. See
+[migration scope](../../docs/validation/deepseek-v3-0324-channel-fp8-candidate.md).
 
 ### v0.33 DeepSeek-V3 W4A8 with dense FlashMLA
 
@@ -792,3 +870,9 @@ For MiMo-V2-Flash Channel INT8 EP8, read [MiMo migration and validation](referen
 
 Read [current command and Core dependency](../../docs/validation/mimo-e5m2-current/README.md).
 The older score belongs to a separate configuration; distinguish CLI backend from actual kernel.
+
+For GLM-4-32B-0414 BF16 Linear NN, read [scoped post-load layout and validation](references/glm4-linear-nn.md). Preserve Core logical parameter shapes/loaders, use the paired post-load seam, and keep fresh-process rollback and actual graph evidence distinct from performance qualification.
+Retain Core storage for individually UVA-marked weights, regardless of the
+offload configuration. For sharded export, preflight aliases before copying
+and bound logical CPU conversions to the current shard; test real Core reload
+and weak-reference copy lifetimes rather than only inspecting tensor shapes.
