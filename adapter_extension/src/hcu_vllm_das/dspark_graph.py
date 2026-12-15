@@ -502,6 +502,23 @@ def project_draft_context_before_pcp_gather(runner) -> None:
         combined = speculator.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
         return hidden, _ProjectedContext(combined, indices), batch
 
+    def bounded_draft_context(projected, num_tokens):
+        # Compact sampling skips restore_with_projection. Defer the projected
+        # rows to the same bounded store, only while both hooks are active.
+        speculator = runner.speculator
+        indices = manager._hidden_restore_idx
+        store = getattr(speculator, "_store_hidden_states", None)
+        if (not getattr(store, _WORKSPACE_MARKER, False)
+                or not getattr(speculator, "_hcu_context_tile_rows", 0)
+                or indices is None or indices.numel() != num_tokens):
+            return None
+        workspace = speculator.hidden_states
+        if (num_tokens > workspace.shape[0] or projected.shape[1:] != workspace.shape[1:]
+                or projected.dtype != workspace.dtype or projected.device != workspace.device):
+            return None
+        return _ProjectedContext(projected, indices)
+
+    restore_with_projection._hcu_bounded_draft_context = bounded_draft_context
     manager.restore_for_sampling = restore_with_projection
 
 
@@ -561,6 +578,7 @@ def _patch_draft_context_workspace(cls) -> None:
         model.precompute_and_store_context_kv = precompute
         return model
 
+    setattr(store, _WORKSPACE_MARKER, True)
     cls._store_hidden_states = store
     cls.load_draft_model = load
     setattr(cls, _WORKSPACE_MARKER, True)

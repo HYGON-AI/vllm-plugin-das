@@ -56,6 +56,8 @@ def workspace_bytes(*, query_rows: int, decode_rows: int, max_model_len: int,
     Prefill and decode execute sequentially and release temporaries between
     phases. The caller freezes decode capacity from the scheduler at model
     construction, independently of the dummy prefill token count.
+    This covers reader scratch; execute() separately exercises the full lazy
+    BF16 query rotation during profiling, including its actual intermediates.
     """
     rows = min(query_rows, prefill_chunk_rows(max_model_len, 0, max_logits_bytes))
     if min(query_rows, decode_rows, total_seq_lens, topk_tokens) < 0:
