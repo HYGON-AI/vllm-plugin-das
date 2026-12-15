@@ -2,7 +2,9 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
 
 from hcu_vllm_das.moe import aiter_fp8 as native
 from hcu_vllm_das.quantization import deepseek_v3_fp8 as owner
@@ -10,6 +12,28 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     _copy_and_restore_kernel_tensors,
     get_layerwise_info,
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_configs():
+    owner._config.cache_clear()
+    yield
+    owner._config.cache_clear()
+
+
+def test_shared_config_is_bounded_and_device_specific(monkeypatch):
+    calls = []
+    monkeypatch.setattr(native, 'get_config', lambda geometry, **kw: calls.append(geometry))
+    for _ in range(58):
+        for tokens in range(1, 257):
+            owner._config(torch.device('cuda:0'), owner.problem(tokens))
+    assert len(calls) == 256
+    owner._config(torch.device('cuda:1'), owner.problem(1))
+    owner._config(torch.device('cuda:0'), owner.problem(1), use_shuffle=False)
+    assert len(calls) == 258
+    for tokens in range(257, 769):
+        owner._config(torch.device('cuda:0'), owner.problem(tokens))
+    assert owner._config.cache_info().currsize == 512
 
 
 def test_repacking_preserves_core_retained_parameters(monkeypatch):
@@ -24,6 +48,7 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
     layer._expert_routing_tables = lambda: None
     method = object.__new__(owner.DeepseekV3ChannelMethod)
     method.prepared = None
+    layer.quant_method = method
     method.moe = SimpleNamespace()
     method.experts_cls = owner.DeepseekV3ChannelExperts
     method.fp8_backend = owner.Fp8MoeBackend.AITER
@@ -31,6 +56,8 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
     monkeypatch.setattr(owner.policy, 'check_health', lambda: None)
     selected = object()
     monkeypatch.setattr(native, 'get_config', lambda *args, **kwargs: selected)
+    runs = []
+    monkeypatch.setattr(native, 'run', lambda *args, **kwargs: runs.append(args[3]))
     generations = []
 
     def pack(*args):
@@ -52,6 +79,11 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
         method.process_weights_after_loading(layer)
         original = {name: getattr(layer, name) for name in names}
         pointers = [tensor.data_ptr() for tensor in original.values()]
+        versions = [tensor._version for tensor in original.values()]
+        with pytest.raises(RuntimeError, match='checkpoint reload'):
+            validate_model_weight_update(layer, operation='kernel_reload')
+        assert versions == [tensor._version for tensor in original.values()]
+        validate_model_weight_update(layer, operation='checkpoint_reload')
         info = get_layerwise_info(layer)
         info.kernel_tensors = (original, {})
         info.kernel_non_persistent_buffers = set()
@@ -67,6 +99,13 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
             tensors = tuple(getattr(layer, name) for name in names)
             assert [tensor.data_ptr() for tensor in tensors] == pointers
             method.prepared.validate_bindings(tensors)
+            experts = method.moe_kernel.fused_experts
+            experts.quant_config = method.moe_quant_config
+            owner.DeepseekV3ChannelExperts.apply(
+                experts, None, torch.ones(1, 2), *tensors[:2], None, None,
+                owner.MoEActivation.SILU, 256, None, None, None, None, None, None, False,
+            )
+            assert runs[-1] is method.prepared
             assert method.moe_kernel.fused_experts.prepared is method.prepared
             assert method.moe_quant_config.w1_scale is original['w13_weight_scale']
             for actual, raw in zip(tensors, generations[-1]):

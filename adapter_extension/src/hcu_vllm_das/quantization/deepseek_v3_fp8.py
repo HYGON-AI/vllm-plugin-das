@@ -1,5 +1,7 @@
 """Scoped TP8 channel-FP8 AITER leaf; Core retains models, loading and routing."""
 
+from functools import lru_cache
+
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
@@ -105,6 +107,11 @@ def get_quant_method(config, layer, prefix):
     return DeepseekV3ChannelMethod(weight, activation, layer.moe_config)
 
 
+@lru_cache(maxsize=512)
+def _config(device, geometry, *, use_shuffle=True, solution_type=None):
+    return native.get_config(geometry, use_shuffle=use_shuffle, solution_type=solution_type)
+
+
 class DeepseekV3ChannelExperts(AiterFp8ChannelExperts):
     @staticmethod
     def _supports_current_device():
@@ -119,7 +126,6 @@ class DeepseekV3ChannelExperts(AiterFp8ChannelExperts):
         validate_moe(moe_config)
         super().__init__(moe_config, quant_config)
         self.prepared = None
-        self.configs = {}
 
     def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
               activation, global_num_experts, expert_map, a1q_scale, a2_scale,
@@ -138,11 +144,9 @@ class DeepseekV3ChannelExperts(AiterFp8ChannelExperts):
         tokens = hidden_states.shape[0]
         if tokens == 0:
             return
-        if tokens not in self.configs:
-            self.configs[tokens] = native.get_config(problem(tokens), use_shuffle=True,
-                                                     solution_type=None)
+        selected = _config(hidden_states.device, problem(tokens))
         native.run(hidden_states, topk_weights, topk_ids, self.prepared,
-                   self.configs[tokens], output=output)
+                   selected, output=output)
 
 
 class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
@@ -156,6 +160,11 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         self.fp8_backend = Fp8MoeBackend.AITER
         self.experts_cls = DeepseekV3ChannelExperts
         self.prepared = None
+
+    def validate_weight_update(self, layer, *, operation):
+        if operation == "kernel_reload":
+            raise RuntimeError("DeepSeek AITER requires checkpoint reload to rebind prepared weights")
+        return super().validate_weight_update(layer, operation=operation)
 
     def process_weights_after_loading(self, layer):
         policy.check_health()
@@ -173,7 +182,7 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
                    layer.w2_weight_scale)
         if self.prepared is not None and self.prepared.is_current(tensors):
             return
-        selected = native.get_config(problem(1), use_shuffle=True, solution_type=None)
+        selected = _config(tensors[0].device, problem(1))
         self.prepared = native.prepare_weights(*tensors, selected).copy_into(tensors)
         from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
@@ -190,4 +199,3 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             routing_tables=layer._expert_routing_tables(),
         )
         self.moe_kernel.fused_experts.prepared = self.prepared
-        self.moe_kernel.fused_experts.configs = {1: selected}
