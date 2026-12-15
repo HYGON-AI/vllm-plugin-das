@@ -56,6 +56,7 @@ _INT8_IMPL = reviewed_function(
     getattr(scaled_mm_triton, '_int8_scaled_mm_func', None),
     sources.INT8_IMPL_SOURCE,
 )
+_HCU_BRIDGE = 'hcu_adapter.bridges.vllm_scaled_mm'
 _TRITON_SOURCE = '265db419551558ac5e50b310dea0dee6f04c70aca7681242296f7e857b4c0e9d'
 
 
@@ -65,7 +66,7 @@ def _reviewed_scaled_mm(fn):
         return True
     # The adapter can install its bridge after this module was imported.
     # Validate its fallback too, so a wrapped provider cannot inherit trust.
-    if (fn.__module__ != 'hcu_adapter.bridges.vllm_scaled_mm'
+    if (fn.__module__ != _HCU_BRIDGE
             or not source_matches(fn, '9b8e12debb88eb0d1c8b2f65c27d086d4054f2cd3fa5e4e0bfcefd66248e8423')):
         return False
     return source_matches(getclosurevars(fn).nonlocals.get('original'), _TRITON_SOURCE)
@@ -79,11 +80,23 @@ def native_scaled_mm():
             or getattr(torch.ops.vllm, 'int8_scaled_mm_func', None) is not _INT8_OP
             or not isinstance(fn, FunctionType) or not _reviewed_scaled_mm(fn)):
         return None
-    if fn.__module__ == 'hcu_adapter.bridges.vllm_scaled_mm':
+    if fn.__module__ == _HCU_BRIDGE:
         marker = getattr(scaled_mm_triton, '_hcu_lightop_scaled_mm', None)
-        if not isinstance(marker, tuple) or not marker or marker[0] is not fn:
+        query = getattr(fn, '_hcu_markov_uses_lt', None)
+        if (not isinstance(marker, tuple) or not marker or marker[0] is not fn
+                or not callable(query) or query is not fn.__globals__.get('_markov_uses_lt')):
             return None
     return fn
+
+
+def markov_scales_first(rows, device):
+    """Resolve the active W2 epilogue after computing base logits on this stream."""
+    provider = native_scaled_mm()
+    if provider is None:
+        return None
+    if provider.__module__ == _HCU_BRIDGE:
+        return provider._hcu_markov_uses_lt(rows, device)
+    return False
 
 
 def bound_method_matches(owner, name, expected) -> bool:

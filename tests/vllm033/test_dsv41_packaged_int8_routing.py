@@ -890,3 +890,57 @@ def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
         mp.setitem(owner.__dict__, 'apply_weights', other.apply_weights)
         torch.testing.assert_close(compiled(x), x + 2)
     torch.testing.assert_close(compiled(x), x + 1)
+
+
+def test_markov_bridge_requires_its_live_route_query(monkeypatch):
+    device = torch.device('cuda:1')
+    assert consumer.markov_scales_first(8, device) is False
+
+    def bridge():
+        raise AssertionError('querying the route must not launch a GEMM')
+
+    def query(rows, target):
+        assert rows == 8 and target == device
+        return True
+
+    bridge.__module__ = consumer._HCU_BRIDGE
+    triton = consumer.scaled_mm_triton
+    monkeypatch.setattr(consumer, '_reviewed_scaled_mm', lambda fn: fn is bridge)
+    monkeypatch.setattr(triton, 'triton_scaled_mm', bridge)
+    monkeypatch.setattr(triton, '_hcu_lightop_scaled_mm', (bridge, ()), raising=False)
+    monkeypatch.setitem(bridge.__globals__, '_markov_uses_lt', query)
+    assert consumer.markov_scales_first(8, device) is None  # Older adapter.
+    bridge._hcu_markov_uses_lt = query
+    assert consumer.markov_scales_first(8, device) is True
+    bridge._hcu_markov_uses_lt = lambda *args: False
+    assert consumer.markov_scales_first(8, device) is None
+
+
+@pytest.mark.parametrize('route', [None, False, True])
+def test_markov_fusion_follows_stream_route_before_draft_writes(monkeypatch, route):
+    from hcu_vllm_das import dspark_greedy_admission as admission
+
+    calls = []
+
+    def select(rows, device):
+        assert rows == 2 and device == base.device
+        return route
+
+    def fused(*args, out, **kwargs):
+        calls.append(kwargs)
+        out.fill_(3)
+
+    monkeypatch.setattr(admission, 'markov_scales_first', select)
+    monkeypatch.setattr(admission, '_int8_markov_kernel', lambda: NS(fused_int8_markov_greedy=fused))
+    head = NS(markov_w1=NS(weight=torch.empty(1)),
+              markov_w2=NS(weight=torch.empty(1, 1), weight_scale=torch.ones(1)))
+    model = NS(model=NS(markov_head=head), _hcu_markov_int8_fused=True)
+    spec = NS(input_buffers=NS(input_ids=torch.arange(2)), _anchor_idx=torch.arange(2),
+              num_speculative_steps=1, draft_tokens=torch.full((3, 1), -1))
+    base = torch.zeros((2, 129280), dtype=torch.bfloat16)
+    assert admission._write_draft_tokens(model, spec, 2, base) is (route is not None)
+    if route is None:
+        assert not calls and spec.draft_tokens.eq(-1).all()
+    else:
+        assert calls == ([{'scales_first': True}] if route else [{}])
+        assert spec.draft_tokens[:, 0].tolist() == [3, 3, -1]

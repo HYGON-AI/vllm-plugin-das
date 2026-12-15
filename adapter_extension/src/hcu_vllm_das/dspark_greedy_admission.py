@@ -15,7 +15,7 @@ from hcu_adapter.operator_contracts import supports_operator_contract
 
 from .quantization.v41_int8_consumer import (
     bound_method_matches, native_channel_int8_consumer, native_module_call,
-    native_scaled_mm, original_method,
+    markov_scales_first, native_scaled_mm, original_method,
 )
 from .quantization.v41_int8_quant import declared_method
 
@@ -271,7 +271,8 @@ def qualify_markov(model, spec):
                 probe._sample_sequential(requests, hidden)
                 expected = probe.draft_tokens.clone()
                 probe.draft_tokens.fill_(-1)
-                _write_draft_tokens(model, probe, requests, base)
+                if not _write_draft_tokens(model, probe, requests, base):
+                    return False
                 if not torch.equal(expected, probe.draft_tokens):
                     _LOG.warning('HCU greedy Markov preflight differs from the native sampling loop')
                     return False
@@ -290,6 +291,11 @@ def _write_draft_tokens(model, spec, num_reqs, base):
     head = model.model.markov_head
     base_3d = base.view(num_reqs, spec.num_speculative_steps, 129280)
     if getattr(model, '_hcu_markov_int8_fused', False):
+        # A cold eager shape must go through the native loop once. During
+        # capture the live stream can fall back to Core even on a warm device.
+        scales_first = markov_scales_first(num_reqs, base.device)
+        if scales_first is None:
+            return False
         kernel = _int8_markov_kernel()
         kernel.fused_int8_markov_greedy(
             head.markov_w1.weight,
@@ -298,14 +304,16 @@ def _write_draft_tokens(model, spec, num_reqs, base):
             base_3d,
             anchors,
             out=spec.draft_tokens[:num_reqs],
+            **({'scales_first': True} if scales_first else {}),
         )
-        return
+        return True
     from .dspark_greedy_pointwise import greedy
 
     greedy(head.markov_w1.weight, head.markov_w2.weight,
            base_3d, anchors,
            bias_fn=model.markov_bias, embed_fn=model.markov_embed,
            out=spec.draft_tokens[:num_reqs])
+    return True
 
 
 def sample_sequential(model, spec, num_reqs, head_hidden):
@@ -323,6 +331,7 @@ def sample_sequential(model, spec, num_reqs, head_hidden):
     # A model callback can rebind the provider while computing base logits.
     if int8_enabled and (provider is None or native_scaled_mm() is not provider):
         return False
-    _write_draft_tokens(model, spec, num_reqs, base)
+    if not _write_draft_tokens(model, spec, num_reqs, base):
+        return False
     _log_admission(int8_enabled)
     return True
