@@ -181,11 +181,16 @@ async def run_round(client, args, metrics, concurrency):
 
         await snapshot('before')
         recording = asyncio.create_task(monitor())
+        workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
         try:
-            await asyncio.gather(*(worker() for _ in range(concurrency)))
+            await asyncio.gather(*workers)
         finally:
+            # gather propagates the first failure while siblings may still
+            # be writing. Drain them before sampling or closing either log.
+            for task in workers:
+                task.cancel()
             recording.cancel()
-            await asyncio.gather(recording, return_exceptions=True)
+            await asyncio.gather(*workers, recording, return_exceptions=True)
             await snapshot('after')
     assert len(record_rows) == total
     summary = summarize(record_rows, concurrency, 'p50' if args.quick_pd else 'p90')
