@@ -97,6 +97,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             from hcu_vllm_das.dspark_ll import install_model_entry_reset
             install_model_entry_reset(self, vllm_config, 128)
         self._hcu_markov_pointwise = native_ll and not self._hcu_int8_markov
+        self._hcu_markov_int8_fused = native_ll and self._hcu_int8_markov
 
     def _is_unused_draft_weight(self, name: str) -> bool:
         return self._remap_dspark_name(name) is None

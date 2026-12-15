@@ -3,12 +3,53 @@
 from types import MethodType
 
 import torch
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
+from vllm.models.deepseek_v41.amd import rocm
 
 from ..adapter_api import optional_adapter_module
 from ..dsa_prefill_pages import active_prefill_pages
+from .v41_int8_consumer import (
+    native_channel_int8_consumer, native_module_call, original_method,
+)
+from .v41_int8_quant import reviewed_function
+
+
+_WO_B_CONSUMER = reviewed_function(
+    rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a,
+    'adbefe2f49bd0900d4c87bc015f605399260bd769bcd76a5bd592d1a19ae5f61',
+)
+_WO_B_FORWARD = reviewed_function(
+    RowParallelLinear.forward, 'd90bdc0c707aa085d650177c867bcd21363d932c737bd89164a59301f35c24e0',
+)
+
+
+def _can_bypass_wo_b(self, wo_b, x) -> bool:
+    if not native_module_call(wo_b):
+        return False
+    if (not original_method(self, '_wo_b_after_wo_a', _WO_B_CONSUMER)
+            or not original_method(wo_b, 'forward', _WO_B_FORWARD)
+            or getattr(wo_b, 'bias', None) is not None
+            or getattr(wo_b, 'return_bias', False)
+            or getattr(wo_b, 'skip_bias_add', False)
+            or not (getattr(wo_b, 'input_is_parallel', True) or getattr(wo_b, 'tp_size', 1) == 1)
+            or (getattr(wo_b, 'tp_size', 1) != 1 and getattr(wo_b, 'reduce_results', False))
+            or not native_channel_int8_consumer(wo_b, allow_hcu_linear=True)):
+        return False
+    w_b = getattr(wo_b, 'weight', None)
+    ws_b = getattr(wo_b, 'weight_scale', None)
+    return (
+        isinstance(w_b, torch.Tensor) and w_b.dtype == torch.int8
+        and w_b.ndim == 2 and w_b.shape[0] == 8192 and w_b.shape[1] > 0
+        and w_b.device == x.device
+        and (w_b.is_contiguous() or w_b.t().is_contiguous())
+        and isinstance(ws_b, torch.Tensor) and ws_b.dtype == torch.float32
+        and ws_b.device == x.device
+        and ws_b.shape in ((w_b.shape[1],), (w_b.shape[1], 1))
+        and ws_b.is_contiguous()
+    )
 
 
 class _GroupedInt8Method(CompressedTensorsLinearMethod):
@@ -34,6 +75,16 @@ def _int8_o_proj(self, attn_out, positions):
     z = None
     if pages is not None and pages.complete_prompts and pages.has_cached_prefix:
         z = kernel.try_grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
+    if z is None and rows and getattr(self, '_wo_b_scale', None) is None and x.dtype == torch.bfloat16:
+        wo_b = getattr(self, 'wo_b', None)
+        fused_fn = getattr(kernel, 'grouped_projection_quantized', None)
+        if wo_b is not None and callable(fused_fn) and _can_bypass_wo_b(self, wo_b, x):
+            quantized = fused_fn(x, self.wo_a.weight, self.wo_a.weight_scale)
+            if quantized is not None:
+                z_q, z_s = quantized
+                return torch.ops.vllm.int8_scaled_mm_func(
+                    z_q, wo_b.weight, z_s, wo_b.weight_scale, x.dtype, None
+                )
     if z is None:
         z = kernel.grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
     return self._wo_b_after_wo_a(z.flatten(1))
