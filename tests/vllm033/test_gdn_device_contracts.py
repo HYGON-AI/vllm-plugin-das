@@ -116,7 +116,8 @@ def test_device_scope_restores_all_incoming_publications_and_state(
 @pytest.mark.parametrize("case", [
     "active", "checkpoint_abi", "core_triton", "boltops", "prefill_abi",
     "decode_abi", "slot_conflict",
-    "registration_failure", "rollback_failure", "triton_late_failure",
+    "registration_failure", "model_triton_registration_failure",
+    "rollback_failure", "triton_late_failure",
 ])
 def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionStatus, activate_extensions
@@ -132,6 +133,11 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
         aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = prefill_contracts._checkpoint_fwd_h
     if case == "core_triton":
         boltops.chunk_gated_delta_rule_fwd_h = lambda wrong: None
+    if case == "model_triton_registration_failure":
+        import vllm.config as vllm_config
+
+        triton_config = SimpleNamespace(additional_config={"gdn_prefill_backend": "triton"})
+        monkeypatch.setattr(vllm_config, "get_current_vllm_config_or_none", lambda: triton_config)
     registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
     registry["UnrelatedOp"] = object()
     target = qwen.QwenGatedDeltaNetAttention
@@ -185,9 +191,11 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
         aiter.vllm_fused_sigmoid_gating_delta_rule_update = lambda wrong: None
     if case == "slot_conflict":
         registry[target.__name__] = object()
-    if case in ("registration_failure", "rollback_failure"):
+    if case in ("registration_failure", "model_triton_registration_failure", "rollback_failure"):
         def fail_registration(replacement):
             assert gdn_conv1d.check_owned() and gdn_prefill.check_owned()
+            if case == "model_triton_registration_failure":
+                assert gdn_backend._captured_config_triton_prefill is True
             registry[target.__name__] = object() if case == "rollback_failure" else replacement
             raise RuntimeError("injected registration failure")
         monkeypatch.setattr(target, "register_oot", staticmethod(fail_registration))
@@ -258,6 +266,8 @@ def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
                 "injected registration failure") in report.reason
         assert "vllm.envs" not in imports
     assert not checks and not extension._activated
+    if case == "model_triton_registration_failure":
+        assert gdn_backend._captured_config_triton_prefill is False
     assert all(getattr(owner, name) is value for owner, name, value in saved)
     assert all(stage._installed is None and not stage._installing for stage in stages)
     assert gdn_decode._plan_state is None and gdn_prefill._plan_state is None

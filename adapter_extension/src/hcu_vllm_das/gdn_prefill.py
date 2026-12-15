@@ -407,11 +407,9 @@ def _build_wrappers(
 
 
 def _admit_model(vllm_config: object | None) -> bool:
-    force_triton = record_prefill_config(vllm_config)
-    if vllm_config is not None and _plan_state is not None:
-        with prefill_triton_override(force_triton):
-            compile_identity()
-    return force_triton
+    return record_prefill_config(
+        vllm_config, preflight=compile_identity if _plan_state is not None else None
+    )
 
 
 def _prepare_prefill_resolver(
@@ -551,13 +549,15 @@ def install(
         )
         wrappers, selectors = _build_wrappers(chunk, originals, resolvers)
         frozen = {}
-        if upstream_prefill_requests_triton() is not None:
-            requested = requested_backend("prefill")
-            frozen[requested] = resolve_stage_compile_identity(
-                "prefill", _PREFILL_OPS, resolvers
-            )
-            for selector in selectors:
-                selector()
+        force_triton = upstream_prefill_requests_triton(transaction=plan)
+        if force_triton is not None:
+            with prefill_triton_override(force_triton):
+                requested = requested_backend("prefill")
+                frozen[requested] = resolve_stage_compile_identity(
+                    "prefill", _PREFILL_OPS, resolvers
+                )
+                for selector in selectors:
+                    selector()
         if register_target is not None:
             plan.register(custom_op.op_registry_oot, register_target, oot_cls)
         for name, wrapper in wrappers.items():

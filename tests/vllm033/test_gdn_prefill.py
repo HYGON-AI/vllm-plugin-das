@@ -713,10 +713,18 @@ def test_core_triton_admission_ignores_unused_vendors(monkeypatch, timing, broke
     assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == "triton_h"
     assert gdn_prefill.compile_identity().count("=triton") == 3
     assert not imports
+    current[0] = SimpleNamespace(additional_config={})
     with pytest.raises(gdn_backend.GdnAbiError, match="incompatible parameters"):
-        qwen._resolve_gdn_prefill_backend(SimpleNamespace(additional_config={}))
+        gdn_prefill.compile_identity()
+    with pytest.raises(gdn_backend.GdnAbiError, match="incompatible parameters"):
+        qwen._resolve_gdn_prefill_backend(current[0])
     assert imports
+    current[0] = None
+    attempted = list(imports)
     assert layer(tensor, None)[0] == "triton_h"
+    assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == "triton_h"
+    assert gdn_prefill.compile_identity().count("=triton") == 3
+    assert imports == attempted
     gdn_prefill.check_health()
 
 

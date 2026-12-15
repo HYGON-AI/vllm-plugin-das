@@ -460,12 +460,17 @@ def _extract_triton_prefill_from_config(vllm_config: object) -> bool:
     return False
 
 
-def record_prefill_config(vllm_config: object | None) -> bool:
-    """Capture the model's ``gdn_prefill_backend`` while ``VllmConfig`` is live."""
+def record_prefill_config(
+    vllm_config: object | None, *, preflight: Callable[[], object] | None = None
+) -> bool:
+    """Publish the model's selection only after its reachable providers pass."""
     global _captured_config_triton_prefill
     if vllm_config is None:
         return bool(_captured_config_triton_prefill)
     requests_triton = _extract_triton_prefill_from_config(vllm_config)
+    if preflight is not None:
+        with prefill_triton_override(requests_triton):
+            preflight()
     _captured_config_triton_prefill = requests_triton
     return requests_triton
 
@@ -486,8 +491,8 @@ def prefill_triton_override(force_triton: bool):
         _scoped_triton_prefill.reset(token)
 
 
-def upstream_prefill_requests_triton() -> bool | None:
-    """Return None until Core exposes a model's prefill selection."""
+def upstream_prefill_requests_triton(*, transaction=None) -> bool | None:
+    """Read the live selection; only installation may stage its publication."""
     scoped = _scoped_triton_prefill.get()
     if scoped is not None:
         return scoped
@@ -498,7 +503,12 @@ def upstream_prefill_requests_triton() -> bool | None:
     if get_current_vllm_config_or_none is not None:
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None:
-            return record_prefill_config(vllm_config)
+            force_triton = _extract_triton_prefill_from_config(vllm_config)
+            if transaction is not None:
+                transaction.bind(
+                    sys.modules[__name__], "_captured_config_triton_prefill", force_triton
+                )
+            return force_triton
     return _captured_config_triton_prefill
 
 
