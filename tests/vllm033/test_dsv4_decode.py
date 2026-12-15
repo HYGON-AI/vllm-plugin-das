@@ -77,6 +77,41 @@ def test_ifb_route_across_ranks_and_graph_cleanup():
             _use_ll(ctx, buf, moe)
 
 
+def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
+    import torch
+    from hcu_vllm_das.moe import dsv4_auto as auto
+
+    cfg = decode_config()
+    cfg.scheduler_config = NS(max_num_seqs=64)
+    events = []
+    buf = NS(clean_low_latency_buffer=lambda *a, **kw: events.append("clean"))
+    base = auto.HcuDSV41ChannelFP8MoEMethod
+
+    def init(self, w, a, moe, name):
+        self._config = cfg
+        self.moe = moe
+        self.moe_kernel = NS(prepare_finalize=NS(buffer=buf))
+
+    monkeypatch.setattr(base, "__init__", init)
+    monkeypatch.setattr(base, "process_weights_after_loading", lambda *a: events.append("pack"))
+    monkeypatch.setattr(base, "apply", lambda *a: events.append("ll"))
+    monkeypatch.setattr(auto, "_reserve_ht", lambda *a: pytest.fail("draft reserved HT"))
+    moe = NS(max_num_tokens=8192, hidden_dim=4096, num_experts=256, experts_per_token=6)
+    method = auto.V4AutoMethod(None, None, moe, draft=True)
+    method.process_weights_after_loading(None)
+    assert method.moe.max_num_tokens == 384 and moe.max_num_tokens == 8192
+    for peak in (320, 384, 385):
+        dp = NS(num_tokens_across_dp_cpu=torch.tensor([0, peak] + [6] * 6))
+        ctx = NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None)
+        monkeypatch.setattr(auto, "get_forward_context", lambda: ctx)
+        if peak > 384:
+            with pytest.raises(RuntimeError, match="draft exceeded"):
+                method.apply(*([None] * 6))
+        else:
+            method.apply(*([None] * 6))
+    assert events == ["pack", "clean", "ll", "clean", "ll"]
+
+
 def test_ifb_ht_workspace_covers_skewed_routing(monkeypatch):
     import torch
     from hcu_vllm_das.moe import dsv4_auto as auto

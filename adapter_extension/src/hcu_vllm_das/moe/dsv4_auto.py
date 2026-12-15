@@ -61,19 +61,26 @@ def _reserve_ht(experts, moe):
 
 
 class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
-    def __init__(self, weight_quant, input_quant, moe, layer_name=None):
+    def __init__(self, weight_quant, input_quant, moe, layer_name=None, *, draft=False):
         # At most 64 sequences per rank, each verifying five draft tokens
         # plus one target token. Keep the scheduler's larger prompt budget.
         ll = copy(moe)
         ll.max_num_tokens = min(moe.max_num_tokens, 64 * 6)
         super().__init__(weight_quant, input_quant, ll, layer_name)
+        # DSpark precomputes context KV separately. Only the anchor and
+        # draft queries reach its MoE, in a separate MRV2 workspace.
+        self._ht_moe = None
+        if draft:
+            queries = 1 + self._config.speculative_config.num_speculative_tokens
+            if self._config.scheduler_config.max_num_seqs * queries <= ll.max_num_tokens:
+                return
         self._ht_moe = copy(moe)
         self._ht_moe.moe_parallel_config = replace(
             moe.moe_parallel_config, all2all_backend="deepep_high_throughput"
         )
 
     def process_weights_after_loading(self, layer):
-        if self._packed is not None:
+        if self._ht_moe is None or self._packed is not None:
             return super().process_weights_after_loading(layer)
         # gfx938 provides the same physical layout for both kernels.
         # Verify the actual provider bytes before sharing the installed weights.
@@ -98,13 +105,15 @@ class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
         self._reserved = False
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
-        if not self._reserved:
+        if self._ht_moe is not None and not self._reserved:
             _reserve_ht(self._ht_kernel.fused_experts, self._ht_moe)
             self._reserved = True
         buf = self.moe_kernel.prepare_finalize.buffer
         if _use_ll(get_forward_context(), buf, self.moe):
             return super().apply(layer, x, topk_weights, topk_ids,
                                  shared_experts, shared_experts_input)
+        if self._ht_moe is None:
+            raise RuntimeError("DSpark draft exceeded DeepEP LL capacity")
         return self._ht_kernel.apply(
             x, layer.w13_weight, layer.w2_weight, topk_weights, topk_ids,
             activation=layer.activation, global_num_experts=layer.global_num_experts,

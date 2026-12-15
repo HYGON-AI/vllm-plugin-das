@@ -30,25 +30,24 @@ from .dsv4_prefill import (
 )
 
 
-def _method(self, layer, prefix):
+def _method(self, layer, prefix, *, draft=False):
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
     w, a = _expert_quant_args(self, layer, prefix)
-    method = create_channel_fp8_moe_method
     if scope.use_auto(get_current_vllm_config()):
         from ..moe.dsv4_auto import V4AutoMethod
-        method = V4AutoMethod
-    return method(w, a, layer.moe_config, prefix)
+        return V4AutoMethod(w, a, layer.moe_config, prefix, draft=draft)
+    return create_channel_fp8_moe_method(w, a, layer.moe_config, prefix)
 
 
-def _config(cfg):
+def _config(cfg, *, draft=False):
     scope.check_health()
     scope.validate(cfg)
     if not isinstance(cfg.quant_config, CompressedTensorsConfig):
         raise ValueError("Expected a compressed-tensors DSpark checkpoint")
     local = copy(cfg)
     local.quant_config = copy(cfg.quant_config)
-    local.quant_config.get_quant_method = MethodType(_method, local.quant_config)
+    local.quant_config.get_quant_method = MethodType(partial(_method, draft=draft), local.quant_config)
     return local
 
 
@@ -273,7 +272,7 @@ _init_draft = bind_constructor(dspark.DSparkDeepseekV4ForCausalLM.__init__,
 
 class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
-        local = _config(vllm_config)
+        local = _config(vllm_config, draft=True)
         # Core draft layer construction also reads the active configuration.
         with set_current_vllm_config(local):
             _init_draft(self, vllm_config=local, prefix=prefix)
