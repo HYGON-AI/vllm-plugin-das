@@ -89,6 +89,28 @@ def test_conv1d_serialized_admission_and_out_of_place_null_mapping(runtime):
     provider.check_health()
 
 
+@pytest.mark.parametrize("first_slot,null_id,expected", [
+    (1, 0, [1, 5]), (0, 0, [-1, 5]), (1, None, [1, 5]), (1, -1, [1, 5]),
+])
+def test_mtp3_column_view_reaches_vendor_without_mutating_table(
+    runtime, first_slot, null_id, expected,
+):
+    assert provider.install(importer=runtime.modules.__getitem__)
+    table = CudaTensor(torch.arange(1, 9, dtype=torch.int32).reshape(2, 4))
+    table[0, 0] = first_slot
+    before = table.clone()
+    indices = table[:, 0]
+    assert indices.stride() == (4,)
+    inputs = dict(runtime.inputs, cache_indices=indices, null_block_id=null_id,
+                  conv_states=CudaTensor(torch.zeros(9, 4, 3)))
+    assert runtime.owner.causal_conv1d_fn(**inputs) is runtime.native_result
+    assert not runtime.official_calls
+    vendor_indices = runtime.native_calls[0]["cache_indices"]
+    assert vendor_indices.is_contiguous()
+    assert vendor_indices.tolist() == expected
+    assert torch.equal(table, before)
+
+
 @pytest.mark.parametrize("bad", ["metadata_dtype", "metadata_shape", "indices_dtype",
     "indices_shape", "initial_dtype", "initial_shape", "weight_shape", "bias_shape",
     "state_shape", "invalid_null", "invalid_pad", "nonunit_stride", "validation_layout",

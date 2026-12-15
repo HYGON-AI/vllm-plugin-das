@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import __future__
 import ast
-from contextlib import nullcontext
 import copy
 import functools
 import importlib.util
@@ -26,6 +25,7 @@ from vllm import ir
 
 from hcu_vllm_das import gdn_decode
 from tests.vllm033 import test_gdn_decode as contracts
+from tests.vllm033.gdn_device_utils import CpuKernelTorch
 
 
 def _source(relative):
@@ -96,7 +96,10 @@ def model_runtime(monkeypatch):
     utils.direct_register_custom_op = lambda **kw: registered.update({kw["op_name"]: kw["op_func"]})
     compilation = ModuleType("vllm.config.compilation")
     compilation.CompilationMode = SimpleNamespace(NONE=0)
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = platform
     for name, module in (("vllm.envs", envs), ("vllm.model_executor.custom_op", custom_op),
+                         ("vllm.platforms", platforms),
                          ("vllm.model_executor.layers.layernorm", layernorm),
                          ("vllm.utils.torch_utils", utils),
                          ("vllm.config.compilation", compilation)):
@@ -123,8 +126,7 @@ def model_runtime(monkeypatch):
         return reference(x, z, weight, eps)
 
     monkeypatch.setattr(plugin, "_lightop_layer_norm_fwd_1pass_opt", lambda: native)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=64))
-    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(plugin, "torch", CpuKernelTorch(torch))
     monkeypatch.setattr(torch.ops.vllm, "hcu_lightop_qwen_rmsnorm_gated",
                         registered["hcu_lightop_qwen_rmsnorm_gated"], raising=False)
     monkeypatch.setattr(torch.ops.vllm, "fla_rms_norm_gated", fla, raising=False)
@@ -328,6 +330,33 @@ def test_complete_oot_norm_respects_core_negative_directives(model_runtime, monk
     native = "-rms_norm_gated" in custom_ops or (custom_ops == ["none"] and switch != "default")
     assert (layer._forward_method.__name__ == "forward_native") == native
     assert [name for name, _ in r.calls] == ([] if native else ["lightop" if switch == "default" else "fla"])
+
+
+@pytest.mark.parametrize("custom_ops", [["none"], ["none", "+rms_norm_gated"], ["all"]])
+@pytest.mark.parametrize("activation,dtype,rows,invariant", [
+    ("swish", torch.bfloat16, 4, False),
+    ("silu", torch.float16, 4, False),
+    ("silu", torch.bfloat16, 4, True),
+    ("silu", torch.bfloat16, 37, False),
+])
+def test_ineligible_gated_norm_keeps_core_dispatch(
+    model_runtime, monkeypatch, custom_ops, activation, dtype, rows, invariant,
+):
+    runtime = model_runtime
+    runtime.envs.VLLM_BATCH_INVARIANT = invariant
+    inputs = CudaTensor(torch.randn(rows, 128, dtype=dtype))
+    gate = CudaTensor(torch.randn_like(inputs))
+    for switch in ("0", "1"):
+        runtime.config.custom_ops = custom_ops
+        monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", switch)
+        layer = runtime.norm(128, norm_before_gate=True, activation=activation, dtype=dtype)
+        runtime.config.custom_ops = ["all"] if custom_ops == ["none"] else ["none"]
+        runtime.calls.clear()
+        with torch.no_grad():
+            expected = layer.forward_native(inputs, gate)
+            actual = layer(inputs, gate)
+        torch.testing.assert_close(actual, expected)
+        assert [name for name, _ in runtime.calls] == ([] if custom_ops == ["none"] else ["fla"])
 
 
 def test_core_conflicting_norm_directives_still_raise(model_runtime):

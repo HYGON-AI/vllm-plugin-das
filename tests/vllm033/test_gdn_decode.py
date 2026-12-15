@@ -270,6 +270,32 @@ def test_packed_decode_requires_dense_heads_but_allows_padded_slots(monkeypatch,
     assert calls[-1][0] == backend.removeprefix("hcu-") + "_recurrent"
 
 
+@pytest.mark.parametrize("backend", ["hcu-aiter", "hcu-boltops"])
+@pytest.mark.parametrize("field,shape,step", [
+    ("ssm_state_indices", (1,), 1), ("ssm_state_indices", (2, 1), 1),
+    ("out", (2, 16, 128), 1), ("out", (2, 1, 8, 128), 1),
+    ("a", (2, 32), 2), ("b", (2, 32), 2), ("a", (1, 16), 1),
+    ("b", (2, 1, 16), 1), ("A_log", (32,), 2), ("dt_bias", (15,), 1),
+    ("mixed_qkv", (2, 8192), 2), ("mixed_qkv", (2, 4095), 1),
+    ("mixed_qkv", (2, 2816), 1),
+])
+def test_packed_decode_rejects_invalid_inputs_before_any_kernel(
+    monkeypatch, backend, field, shape, step,
+):
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", backend)
+    calls = []
+    qwen, modules = _make_fake_core(calls)
+    assert gdn_decode.install(
+        importer=modules.__getitem__, aiter_importer=lambda _: _make_fake_aiter(calls),
+        boltops_importer=lambda _: _make_fake_boltops(calls),
+    )
+    inputs = _recurrent_tensors()
+    inputs[field] = _FakeTensor(torch.zeros(shape, dtype=inputs[field].dtype)[..., ::step])
+    with pytest.raises(ValueError):
+        qwen.fused_recurrent_gated_delta_rule_packed_decode(**inputs)
+    assert not calls
+
+
 def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert environment.gdn_decode_backend() == "triton"

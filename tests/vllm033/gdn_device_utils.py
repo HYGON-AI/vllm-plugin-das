@@ -1,9 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scoped Core baselines and native-call evidence for GDN device tests."""
-from contextlib import contextmanager
+"""Scoped device doubles, Core baselines and native-call evidence for GDN tests."""
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 import importlib
 import inspect
+from types import SimpleNamespace
+
+
+class CpuKernelTorch:
+    """Stub CUDA only for the CPU kernel, leaving Dynamo's device probes intact."""
+
+    def __init__(self, torch):
+        self._torch = torch
+        self.cuda = SimpleNamespace(
+            device=lambda device: nullcontext(),
+            get_device_properties=lambda device: SimpleNamespace(multi_processor_count=64),
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._torch, name)
 
 
 @contextmanager

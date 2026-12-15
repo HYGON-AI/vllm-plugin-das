@@ -84,7 +84,7 @@ def rms_norm_gated_enabled() -> bool:
     """Return whether the LightOp Qwen gated RMSNorm path is enabled.
 
     Enabled by default for Qwen3.5/3.6 GDN; explicit master or child OFF
-    values retain the official FLA Triton path.
+    values retain Core's original dispatch.
     """
     master_enabled = _flag(_MASTER_SWITCH, default=True)
     child_enabled = _flag(_RMS_NORM_GATED_SWITCH, default=True)
@@ -164,7 +164,7 @@ def gdn_decode_compile_identity() -> str:
 
 def gdn_model_routing_compile_identity() -> str:
     """Version model graphs and include frontend policy even if vendor leaves are missing."""
-    return f"qwen-gdn-model-v3|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
+    return f"qwen-gdn-model-v4|core-fused-mtp={int(gdn_core_fused_mtp_allowed())}"
 
 
 def gdn_core_fused_mtp_allowed() -> bool:

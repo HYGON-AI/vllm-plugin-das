@@ -20,6 +20,7 @@ import functools
 import importlib
 import inspect
 import os
+import sys
 import threading
 from types import ModuleType
 
@@ -39,6 +40,7 @@ from .gdn_backend import (
     require_exact_signature,
     resolve_stage_compile_identity,
 )
+from .gdn_installation import installation
 
 _TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
 _CUSTOM_OP_MODULE = "vllm.model_executor.custom_op"
@@ -133,6 +135,39 @@ def _aiter_sigmoid_unsupported(arguments: dict[str, object]) -> str | None:
     ):
         return "mixed activation dtypes or non-fp32 A_log"
     return None
+
+
+def _validate_packed_decode(arguments: dict[str, object]) -> None:
+    """Enforce Core's packed tensor contract before either vendor can mutate state."""
+    mixed_qkv = arguments["mixed_qkv"]
+    initial_state = arguments["initial_state"]
+    ssm_state_indices = arguments["ssm_state_indices"]
+    out = arguments["out"]
+    gates = (arguments["a"], arguments["b"])
+    params = (arguments["A_log"], arguments["dt_bias"])
+    if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
+        raise ValueError("mixed_qkv must be 2D with contiguous last dimension")
+    batch, packed_width = mixed_qkv.shape
+    if ssm_state_indices.shape != (batch,):
+        raise ValueError("ssm_state_indices must have shape [B] for packed decode")
+    if initial_state.ndim != 4 or initial_state.stride()[1:] != (
+        initial_state.shape[2] * initial_state.shape[3], initial_state.shape[3], 1
+    ):
+        raise ValueError("packed decode requires dense initial_state [HV, V, K] dimensions")
+    heads, value_dim, key_dim = initial_state.shape[1:]
+    if any(gate.shape != (batch, heads) or gate.stride(-1) != 1 for gate in gates):
+        raise ValueError("a and b must have shape [B, HV] with contiguous last dimension")
+    if any(param.shape != (heads,) or param.stride(0) != 1 for param in params):
+        raise ValueError("A_log and dt_bias must be contiguous with shape [HV]")
+    if out.shape != (batch, 1, heads, value_dim) or not out.is_contiguous():
+        raise ValueError("packed decode requires a contiguous output buffer [B, 1, HV, V]")
+    tensors = (*gates, *params, initial_state, out, ssm_state_indices)
+    if any(tensor.device != mixed_qkv.device for tensor in tensors):
+        raise ValueError("All packed decode inputs must be on the same device")
+    qk_width = packed_width - heads * value_dim
+    if (min(heads, key_dim, value_dim, qk_width) <= 0 or qk_width % (2 * key_dim)
+            or heads % (qk_width // (2 * key_dim))):
+        raise ValueError("Invalid packed mixed_qkv width or head count")
 
 
 def _aiter_recurrent_unsupported(arguments: dict[str, object]) -> str | None:
@@ -255,15 +290,7 @@ def _build_wrappers(
         provider, kernel = select_recurrent()
         mixed_qkv = bound.arguments["mixed_qkv"]
         if provider != TRITON and getattr(mixed_qkv, "is_cuda", False):
-            state = bound.arguments["initial_state"]
-            if state.ndim != 4 or state.stride()[1:] != (
-                state.shape[2] * state.shape[3], state.shape[3], 1
-            ):
-                raise ValueError(
-                    "packed decode requires dense initial_state [HV, V, K] dimensions"
-                )
-            if not bound.arguments["out"].is_contiguous():
-                raise ValueError("packed decode requires a contiguous output buffer")
+            _validate_packed_decode(bound.arguments)
         if provider == AITER:
             reason = _aiter_recurrent_unsupported(bound.arguments)
             if reason is not None:
@@ -313,7 +340,7 @@ def _prepare_decode_attention_oot(qwen, importer):
     if not isinstance(registry, dict):
         raise GdnAbiError(f"{_CUSTOM_OP_MODULE}.op_registry_oot is unavailable")
     existing = registry.get(_ATTENTION_CLASS)
-    if existing is not None:
+    if _ATTENTION_CLASS in registry:
         if (not isinstance(existing, type) or not issubclass(existing, target)
                 or not getattr(existing, "_hcu_gdn_decode_owner", False)):
             raise GdnAbiError(f"{_ATTENTION_CLASS} OOT slot has a foreign owner")
@@ -360,79 +387,47 @@ def install(
     importer: Callable[[str], object] = importlib.import_module,
     aiter_importer: Callable[[str], object] | None = None,
     boltops_importer: Callable[[str], object] | None = None,
+    transaction=None,
 ) -> bool:
-    """Preflight ABIs and rebind the two Core decode GDN symbols once."""
-    global _installed, _installing, _failure, _plan_state
-
-    with _lock:
-        if _failure is not None:
-            raise RuntimeError(_failure)
-        if _installing:
-            _failure = "recursive HCU GDN decode activation"
-            raise RuntimeError(_failure)
-        if _installed is not None:
-            check_health()
+    """Prepare Core and vendor bindings for a standalone or joint install."""
+    stage = sys.modules[__name__]
+    with installation(transaction) as plan:
+        if not plan.prepare(stage, "GDN decode"):
             return True
         if not gdn_master_enabled():
             return False
 
         backend = gdn_decode_backend()
-        _installing = True
-        try:
-            qwen = importer(_TARGET_MODULE)
-            if _failure is not None:
-                raise RuntimeError(_failure)
-            if backend == TRITON:
-                # Explicit VLLM_HCU_GDN_DECODE_BACKEND=triton keeps Core's
-                # official Triton decode leaves untouched, but still disables
-                # Core's ROCm AITER single-token fast path (GDN_AITER_TRITON_AVAILABLE)
-                # so VLLM_ROCM_USE_AITER=1 cannot bypass the explicit Triton choice.
-                if getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
-                    setattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
-                    _installed = (qwen, {}, {}, None)
-                    return True
+        qwen = importer(_TARGET_MODULE)
+        if backend == TRITON:
+            if not getattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False):
                 return False
-
-            vendor_aiter = importer if aiter_importer is None else aiter_importer
-            vendor_boltops = importer if boltops_importer is None else boltops_importer
-            originals = _validate_core_targets(qwen, importer)
-            resolvers_by_op = preflight_vendor_abis(
-                _DECODE_OPS,
-                aiter_importer=vendor_aiter,
-                boltops_importer=vendor_boltops,
-            )
-            custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
-            wrappers, selectors = _build_wrappers(originals, resolvers_by_op)
-            for selector in selectors:
-                selector()
-            frozen_identities: dict[str, str] = {}
-            active_requested = requested_backend("decode")
-            frozen_identities[active_requested] = resolve_stage_compile_identity(
-                "decode", _DECODE_OPS, resolvers_by_op
-            )
-            if _failure is not None:
-                raise RuntimeError(_failure)
-            try:
-                if register_target is not None:
-                    register_target.register_oot(oot_cls)
-                # Disable Core's ROCm AITER single-token fast path so single-token
-                # decode routes through our HCU decode wrappers and slot-0 guard.
-                if hasattr(qwen, "GDN_AITER_TRITON_AVAILABLE"):
-                    setattr(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
-                for name, wrapper in wrappers.items():
-                    setattr(qwen, name, wrapper)
-            except BaseException as exc:
-                _failure = (
-                    "partial HCU GDN decode publication failed: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                raise RuntimeError(_failure) from exc
-            _plan_state = (resolvers_by_op, frozen_identities)
-            _installed = (qwen, originals, wrappers,
-                          (custom_op, oot_cls, getattr(qwen, _ATTENTION_CLASS)))
+            plan.bind(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
+            plan.bind(stage, "_installed", (qwen, {}, {}, None))
             return True
-        finally:
-            _installing = False
+
+        originals = _validate_core_targets(qwen, importer)
+        custom_op, oot_cls, register_target = _prepare_decode_attention_oot(qwen, importer)
+        resolvers = preflight_vendor_abis(
+            _DECODE_OPS, backend=backend,
+            aiter_importer=importer if aiter_importer is None else aiter_importer,
+            boltops_importer=importer if boltops_importer is None else boltops_importer,
+        )
+        wrappers, selectors = _build_wrappers(originals, resolvers)
+        for selector in selectors:
+            selector()
+        requested = requested_backend("decode")
+        identity = resolve_stage_compile_identity("decode", _DECODE_OPS, resolvers)
+        if register_target is not None:
+            plan.register(custom_op.op_registry_oot, register_target, oot_cls)
+        if hasattr(qwen, "GDN_AITER_TRITON_AVAILABLE"):
+            plan.bind(qwen, "GDN_AITER_TRITON_AVAILABLE", False)
+        for name, wrapper in wrappers.items():
+            plan.bind(qwen, name, wrapper)
+        oot_state = (custom_op, oot_cls, getattr(qwen, _ATTENTION_CLASS))
+        plan.bind(stage, "_plan_state", (resolvers, {requested: identity}))
+        plan.bind(stage, "_installed", (qwen, originals, wrappers, oot_state))
+        return True
 
 
 def check_owned() -> bool:

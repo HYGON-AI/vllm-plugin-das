@@ -11,6 +11,7 @@ import torch
 from vllm import envs
 from vllm.model_executor.custom_op import get_cached_compilation_config
 from vllm.model_executor.layers.layernorm import RMSNormGated
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .environment import rms_norm_gated_enabled
@@ -18,7 +19,7 @@ from .environment import rms_norm_gated_enabled
 logger = logging.getLogger("vllm.hcu_vllm_das.rms_norm_gated")
 
 # Verified Qwen3.5/Qwen3.6 decode and chunked-prefill geometries. Unmeasured
-# shapes retain vLLM's canonical Triton path.
+# shapes retain vLLM's configured dispatch.
 _VERIFIED_QWEN_ROWS = frozenset(
     {
         1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 144, 192,
@@ -161,22 +162,7 @@ def _is_qwen_gated_rmsnorm_eligible(
 ) -> bool:
     if not rms_norm_gated_enabled() or envs.VLLM_BATCH_INVARIANT:
         return False
-    if x.ndim < 2 or x.shape[-1] not in _VERIFIED_QWEN_WIDTHS:
-        return False
-    if z is None or z.shape != x.shape:
-        return False
-    weight = layer.weight
-    if not x.is_cuda or weight.ndim != 1 or weight.shape[0] != x.shape[-1]:
-        return False
-    if (
-        x.dtype is not torch.bfloat16
-        or z.dtype is not torch.bfloat16
-        or weight.dtype is not torch.bfloat16
-    ):
-        return False
-    if not weight.is_contiguous():
-        return False
-    if x.device != z.device or x.device != weight.device:
+    if z is None or not _is_lightop_runtime_tensor_eligible(x, z, layer.weight):
         return False
     effective_group_size = (
         x.shape[-1] if layer.group_size is None else layer.group_size
@@ -193,17 +179,16 @@ def _is_qwen_gated_rmsnorm_eligible(
 class HcuRMSNormGated(RMSNormGated):
     """Route verified Qwen3.5 gated RMSNorm calls to LightOp, else Core."""
 
-    @classmethod
-    def enabled(cls) -> bool:
-        # Evaluate Core first so conflicting directives retain its error, and
-        # an explicit negative directive always wins over the Plugin default.
-        core_enabled = super().enabled()
+    def dispatch_forward(self, compile_native: bool):
+        core_forward = super().dispatch_forward(compile_native=compile_native)
         custom_ops = get_cached_compilation_config().custom_ops
-        return core_enabled or (
-            rms_norm_gated_enabled() and f"-{cls.name}" not in custom_ops
-        )
+        if (not current_platform.is_rocm() or not rms_norm_gated_enabled()
+                or f"-{self.name}" in custom_ops):
+            return core_forward
+        self._core_forward = core_forward
+        return self._forward_with_lightop
 
-    def forward_hip(
+    def _forward_with_lightop(
         self,
         x: torch.Tensor,
         z: torch.Tensor | None = None,
@@ -216,7 +201,7 @@ class HcuRMSNormGated(RMSNormGated):
                 self.weight,
                 self.eps,
             )
-        return super().forward_cuda(x, z)
+        return self._core_forward(x, z)
 
 
 HcuRMSNormGated.name = RMSNormGated.name

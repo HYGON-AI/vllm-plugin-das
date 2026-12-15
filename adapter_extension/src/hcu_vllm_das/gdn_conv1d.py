@@ -18,12 +18,14 @@ from __future__ import annotations
 import importlib
 from functools import wraps
 import os
+import sys
 import threading
 
 import torch
 
 from .environment import causal_conv1d_enabled
 from .gdn_backend import require_exact_signature
+from .gdn_installation import installation
 
 _OWNER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
 _CANONICAL = "vllm.model_executor.layers.mamba.ops.causal_conv1d"
@@ -122,7 +124,7 @@ def _claims(x, weight, bias, conv_states, query_start_loc, cache_indices,
         return False
     if cache_indices is not None:
         if (not _matches(cache_indices, x, 1, torch.int32)
-                or cache_indices.numel() != batch or not cache_indices.is_contiguous()):
+                or cache_indices.numel() != batch):
             return False
     elif ((null_block_id is not None and null_block_id != pad_slot_id)
           or (conv_states is not None and conv_states.shape[0] < batch)):
@@ -251,6 +253,8 @@ def _build_wrapper(official, PAD_SLOT_ID, NULL_BLOCK_ID):
             vendor_cache_indices = cache_indices.masked_fill(
                 cache_indices == null_block_id, pad_slot_id
             )
+        if vendor_cache_indices is not None:
+            vendor_cache_indices = vendor_cache_indices.contiguous()
         return kernel(
             x,
             weight,
@@ -270,41 +274,24 @@ def _build_wrapper(official, PAD_SLOT_ID, NULL_BLOCK_ID):
     return hcu_causal_conv1d_fn
 
 
-def install(*, importer=importlib.import_module) -> bool:
+def install(*, importer=importlib.import_module, transaction=None) -> bool:
     """Validate and publish the Core wrapper without importing the optional vendor."""
-    global _installed, _installing, _failure
-    with _lock:
-        if _failure is not None:
-            raise RuntimeError(_failure)
-        if _installing:
-            _failure = "recursive HCU causal conv1d activation"
-            raise RuntimeError(_failure)
-        if _installed is not None:
-            check_health()
+    stage = sys.modules[__name__]
+    with installation(transaction) as plan:
+        if not plan.prepare(stage, "causal conv1d"):
             return True
         if not causal_conv1d_enabled():
             return False
-        _installing = True
-        try:
-            module = importer(_OWNER)
-            official = getattr(module, "causal_conv1d_fn", None)
-            if official is not getattr(importer(_CANONICAL), "causal_conv1d_fn", None):
-                raise RuntimeError(f"{_OWNER}.causal_conv1d_fn has a foreign owner")
-            constants = importer("vllm.v1.attention.backends.utils")
-            _validate_core_abi(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
-            wrapper = _build_wrapper(official, constants.PAD_SLOT_ID,
-                                     constants.NULL_BLOCK_ID)
-            if _failure is not None:
-                raise RuntimeError(_failure)
-            try:
-                module.causal_conv1d_fn = wrapper
-            except BaseException as error:
-                _failure = f"HCU causal conv1d publication failed: {type(error).__name__}"
-                raise RuntimeError(_failure) from error
-            _installed = (module, official, wrapper)
-            return True
-        finally:
-            _installing = False
+        module = importer(_OWNER)
+        official = getattr(module, "causal_conv1d_fn", None)
+        if official is not getattr(importer(_CANONICAL), "causal_conv1d_fn", None):
+            raise RuntimeError(f"{_OWNER}.causal_conv1d_fn has a foreign owner")
+        constants = importer("vllm.v1.attention.backends.utils")
+        _validate_core_abi(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
+        wrapper = _build_wrapper(official, constants.PAD_SLOT_ID, constants.NULL_BLOCK_ID)
+        plan.bind(module, "causal_conv1d_fn", wrapper)
+        plan.bind(stage, "_installed", (module, official, wrapper))
+        return True
 
 
 def check_owned() -> bool:

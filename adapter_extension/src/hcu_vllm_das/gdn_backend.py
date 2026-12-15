@@ -402,16 +402,18 @@ def make_stage_resolvers(
 def preflight_vendor_abis(
     op_names: Iterable[str],
     *,
+    backend: str,
     aiter_importer: Callable[[str], object] = importlib.import_module,
     boltops_importer: Callable[[str], object] = importlib.import_module,
 ) -> dict[str, dict[str, Resolver]]:
-    """Validate and freeze all installed vendor exports before publication."""
+    """Validate only providers reachable from this stage's configured backend."""
     resolvers = make_stage_resolvers(
         op_names, aiter_importer=aiter_importer, boltops_importer=boltops_importer
     )
     for providers in resolvers.values():
-        for resolve in providers.values():
-            resolve()
+        for provider in FALLBACK_CHAINS[backend]:
+            if provider in providers:
+                providers[provider]()
     return resolvers
 
 

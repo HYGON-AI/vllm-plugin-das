@@ -947,6 +947,9 @@ the product of leading dimensions. Both vendor and fallback outputs are
 contiguous, matching the custom op's fake output metadata.
 Explicit Core `-rms_norm_gated` and `-gemma_rms_norm` directives take precedence
 over the Plugin defaults; Core still validates conflicting directives.
+Gated RMSNorm stores Core's dispatch choice at construction. Ineligible calls
+(including FP16, `swish` and batch-invariant execution) retain that native or
+device implementation even when the LightOp switch is enabled.
 
 HCU decode registers Core's Qwen attention OOT implementation to prevent the
 independent fused MTP frontend from bypassing the selected HCU decode leaves.
@@ -954,18 +957,26 @@ Explicit HCU Triton selection or master OFF retains Core's original fused-MTP
 eligibility. `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile
 factor that invalidates graphs using the previous model routes or fake layout.
 
-GDN prefill and decode use the same preflighted kernel exports for dispatch,
-input-specific fallback and compile-cache fingerprints. Missing optional
-providers allow fallback; import failures inside an installed provider propagate.
-Packed vendor decode accepts padding between state slots but requires dense
-`[HV, V, K]` dimensions within each slot and a contiguous output buffer.
-Unsupported layouts raise before either vendor can write to the state or output.
+Activation checks conv1d, prefill and decode before publishing any GDN binding.
+Publication failures restore the previous bindings and OOT slots. A failed
+rollback or failure after irreversible operator registration is fatal to Adapter
+startup rather than leaving an optional, unhealthy extension running.
+
+GDN prefill and decode preflight only the configured fallback chain for each
+stage. Explicit `hcu-boltops` never requires AITER. Dispatch, input-specific
+fallback and compile-cache fingerprints share the same resolved exports.
+Packed vendor decode validates the Core batch, head, device and stride contracts
+before either vendor can write state or output. Indices must be `[B]`, output
+must be contiguous `[B, 1, HV, V]`, and each state slot must have dense
+`[HV, V, K]` dimensions. Padding between slots is allowed.
 
 The causal conv1d wrapper validates the Core ABI before publication, without
 importing the optional vendor. The first eligible GDN call resolves and validates
 the vendor once. A missing or incompatible vendor fails that call and remains
 visible to aggregate health checks; it never silently selects Core's fallback.
 Disabled or ineligible calls keep Core's fallback without resolving the vendor.
+MTP block-table column views are accepted: NULL-to-PAD mapping and contiguous
+index materialization happen on device without modifying the caller's table.
 CUDA Graph capture uses total token capacity as a safe sequence-length upper
 bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
 of this native path remains rejected.

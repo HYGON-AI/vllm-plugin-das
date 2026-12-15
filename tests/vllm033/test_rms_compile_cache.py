@@ -72,7 +72,7 @@ assert hashes[('0','0')][1] == hashes[('1','1')][1]
 assert envs.compile_factors()['VLLM_HCU_DAS_RMS_NORM_ENABLED'] is False
 assert envs.compile_factors()['VLLM_HCU_DAS_FP8_FUSIONS_ENABLED'] is True
 route_factor = 'VLLM_HCU_DAS_GDN_MODEL_ROUTING'
-assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v3|core-fused-mtp=0'
+assert envs.compile_factors()[route_factor] == 'qwen-gdn-model-v4|core-fused-mtp=0'
 current_route_hash = aot_compile_hash_factors(config)
 getter = envs.environment_variables.pop(route_factor)
 assert aot_compile_hash_factors(config) != current_route_hash
@@ -187,5 +187,5 @@ def test_model_compile_identity_uses_effective_fusion_policy(monkeypatch, master
             monkeypatch.setenv(key, value)
     assert gdn_core_fused_mtp_allowed() is allowed
     assert gdn_model_routing_compile_identity() == (
-        f"qwen-gdn-model-v3|core-fused-mtp={int(allowed)}"
+        f"qwen-gdn-model-v4|core-fused-mtp={int(allowed)}"
     )

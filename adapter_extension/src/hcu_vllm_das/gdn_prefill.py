@@ -9,7 +9,7 @@ Rebinds the three prefill FLA entry points consumed by
 - ``recompute_w_u_fwd``
 
 Core retains the official ``ChunkGatedDeltaRule`` pipeline, varlen metadata,
-and Triton fallback. All Core and optional vendor ABIs are preflighted before
+and Triton fallback. Core and reachable vendor ABIs are preflighted before
 any alias is published; foreign owners, reentry, and post-fork incomplete state
 fail closed.
 """
@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 import functools
 import importlib
 import os
+import sys
 import threading
 from types import ModuleType
 
@@ -41,6 +42,7 @@ from .gdn_backend import (
     require_exact_signature,
     resolve_stage_compile_identity,
 )
+from .gdn_installation import installation
 
 _TARGET_MODULE = "vllm.third_party.flash_linear_attention.ops.chunk"
 _CHUNK_OP_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
@@ -458,7 +460,7 @@ def _prepare_chunk_op_oot(
     if not isinstance(registry_oot, dict):
         raise GdnAbiError(f"{_CUSTOM_OP_MODULE}.op_registry_oot is unavailable")
     existing = registry_oot.get("ChunkGatedDeltaRule")
-    if existing is not None and (
+    if "ChunkGatedDeltaRule" in registry_oot and (
         not isinstance(existing, type) or not issubclass(existing, chunk_op_cls)
         or not getattr(existing, "_hcu_gdn_prefill_owner", False)
     ):
@@ -513,89 +515,45 @@ def install(
     importer: Callable[[str], object] = importlib.import_module,
     aiter_importer: Callable[[str], object] | None = None,
     boltops_importer: Callable[[str], object] | None = None,
+    transaction=None,
 ) -> bool:
-    """Preflight ABIs and rebind the three Core prefill FLA symbols once."""
-    global _installed, _installing, _failure, _plan_state
-
-    with _lock:
-        if _failure is not None:
-            raise RuntimeError(_failure)
-        if _installing:
-            _failure = "recursive HCU GDN prefill activation"
-            raise RuntimeError(_failure)
-        if _installed is not None:
-            check_health()
+    """Prepare Core and vendor bindings for a standalone or joint install."""
+    stage = sys.modules[__name__]
+    with installation(transaction) as plan:
+        if not plan.prepare(stage, "GDN prefill"):
             return True
         if not gdn_master_enabled():
             return False
 
         backend = gdn_prefill_backend()
-        _installing = True
-        try:
-            qwen_mod, resolver_wrapper = _prepare_prefill_resolver(importer)
-            if _failure is not None:
-                raise RuntimeError(_failure)
-            if backend == TRITON:
-                # Explicit VLLM_HCU_GDN_PREFILL_BACKEND=triton keeps Core's FLA
-                # leaf ops untouched, but pins Core's resolver to FLA so ROCm
-                # 'auto' cannot select aiter_flydsl behind the switch's back.
-                try:
-                    setattr(qwen_mod, "_resolve_gdn_prefill_backend", resolver_wrapper)
-                except BaseException as exc:
-                    _failure = (
-                        "HCU GDN prefill resolver publication failed: "
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                    raise RuntimeError(_failure) from exc
-                _installed = (None, {}, {}, None, (qwen_mod, resolver_wrapper))
-                return True
-
-            vendor_aiter = importer if aiter_importer is None else aiter_importer
-            vendor_boltops = importer if boltops_importer is None else boltops_importer
-            chunk = importer(_TARGET_MODULE)
-            originals = _validate_core_targets(chunk, importer)
-            resolvers_by_op = preflight_vendor_abis(
-                _PREFILL_OPS,
-                aiter_importer=vendor_aiter,
-                boltops_importer=vendor_boltops,
-            )
-            custom_op_mod, oot_cls, register_target = _prepare_chunk_op_oot(
-                qwen_mod, importer
-            )
-            wrappers, selectors = _build_wrappers(chunk, originals, resolvers_by_op)
-            # Freeze the active provider selection and compile identity now.
-            for selector in selectors:
-                selector()
-            frozen_identities: dict[str, str] = {}
-            active_requested = requested_backend("prefill")
-            frozen_identities[active_requested] = resolve_stage_compile_identity(
-                "prefill", _PREFILL_OPS, resolvers_by_op
-            )
-            if _failure is not None:
-                raise RuntimeError(_failure)
-            try:
-                if register_target is not None:
-                    register_target.register_oot(oot_cls)
-                setattr(qwen_mod, "_resolve_gdn_prefill_backend", resolver_wrapper)
-                for name, wrapper in wrappers.items():
-                    setattr(chunk, name, wrapper)
-            except BaseException as exc:
-                _failure = (
-                    "partial HCU GDN prefill publication failed: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                raise RuntimeError(_failure) from exc
-            _plan_state = (resolvers_by_op, frozen_identities)
-            _installed = (
-                chunk,
-                originals,
-                wrappers,
-                (custom_op_mod, oot_cls, qwen_mod.ChunkGatedDeltaRule),
-                (qwen_mod, resolver_wrapper),
-            )
+        qwen_mod, resolver_wrapper = _prepare_prefill_resolver(importer)
+        resolver_state = (qwen_mod, resolver_wrapper)
+        plan.bind(qwen_mod, "_resolve_gdn_prefill_backend", resolver_wrapper)
+        if backend == TRITON:
+            plan.bind(stage, "_installed", (None, {}, {}, None, resolver_state))
             return True
-        finally:
-            _installing = False
+
+        chunk = importer(_TARGET_MODULE)
+        originals = _validate_core_targets(chunk, importer)
+        custom_op, oot_cls, register_target = _prepare_chunk_op_oot(qwen_mod, importer)
+        resolvers = preflight_vendor_abis(
+            _PREFILL_OPS, backend=backend,
+            aiter_importer=importer if aiter_importer is None else aiter_importer,
+            boltops_importer=importer if boltops_importer is None else boltops_importer,
+        )
+        wrappers, selectors = _build_wrappers(chunk, originals, resolvers)
+        for selector in selectors:
+            selector()
+        requested = requested_backend("prefill")
+        identity = resolve_stage_compile_identity("prefill", _PREFILL_OPS, resolvers)
+        if register_target is not None:
+            plan.register(custom_op.op_registry_oot, register_target, oot_cls)
+        for name, wrapper in wrappers.items():
+            plan.bind(chunk, name, wrapper)
+        oot_state = (custom_op, oot_cls, qwen_mod.ChunkGatedDeltaRule)
+        plan.bind(stage, "_plan_state", (resolvers, {requested: identity}))
+        plan.bind(stage, "_installed", (chunk, originals, wrappers, oot_state, resolver_state))
+        return True
 
 
 def check_owned() -> bool:

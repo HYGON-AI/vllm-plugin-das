@@ -9,15 +9,16 @@ Actual HCU registration is covered separately in test_rms_norm_gated_hcu.py.
 from __future__ import annotations
 
 import ast
-from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import pytest
 import torch
 import torch.nn.functional as F
+
+from tests.vllm033.gdn_device_utils import CpuKernelTorch
 
 
 def _reference(x, z, weight, eps):
@@ -41,7 +42,7 @@ def gated_op(request, monkeypatch):
     functions = [node for node in tree.body
                  if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in functions} == names
-    namespace = {"torch": torch}
+    namespace = {"torch": CpuKernelTorch(torch)}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
     calls = []
 
@@ -69,9 +70,6 @@ def gated_op(request, monkeypatch):
     namespace["_lightop_layer_norm_fwd_1pass_opt"] = lambda: (
         None if request.param == "missing-kernel" else kernel
     )
-    monkeypatch.setattr(torch.cuda, "device", lambda *args: nullcontext())
-    monkeypatch.setattr(torch.cuda, "get_device_properties",
-                        lambda *args: SimpleNamespace(multi_processor_count=64))
     lib = torch.library.Library("hcu_gated_norm_layout_test", "DEF")
     try:
         lib.define("gated(Tensor x, Tensor z, Tensor weight, float eps) -> Tensor")

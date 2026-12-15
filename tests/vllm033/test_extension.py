@@ -18,7 +18,7 @@ PLUGIN_SOURCE_ROOT = (
 )
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 
-from hcu_adapter.extensions import ExtensionContext, ExtensionSpec
+from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext, ExtensionSpec
 from hcu_vllm_das import extension
 
 
@@ -130,12 +130,12 @@ def successful_importer(calls: list[str]):
         "hcu_vllm_das.rms_norm": SimpleNamespace(),
         "hcu_vllm_das.gemma_rms_norm": SimpleNamespace(),
         "hcu_vllm_das.rms_norm_gated": SimpleNamespace(),
-        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda: True),
+        "hcu_vllm_das.gdn_conv1d": SimpleNamespace(install=lambda transaction: True),
         "hcu_vllm_das.gdn_prefill": SimpleNamespace(
-            install=lambda: True, check_health=lambda: None,
+            install=lambda transaction: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.gdn_decode": SimpleNamespace(
-            install=lambda: True, check_health=lambda: None,
+            install=lambda transaction: True, check_health=lambda: None,
         ),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
@@ -267,14 +267,14 @@ def test_activation_accepts_the_vllm_033_release_line(
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
+        "hcu_vllm_das.gdn_conv1d",
+        "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.gdn_conv1d",
-        "hcu_vllm_das.gdn_prefill",
-        "hcu_vllm_das.gdn_decode",
     ]
 
 
@@ -494,14 +494,14 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
+        "hcu_vllm_das.gdn_conv1d",
+        "hcu_vllm_das.gdn_prefill",
+        "hcu_vllm_das.gdn_decode",
         "vllm.envs",
         "hcu_vllm_das.rms_norm",
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.gdn_conv1d",
-        "hcu_vllm_das.gdn_prefill",
-        "hcu_vllm_das.gdn_decode",
     ]
     assert set(calls[11:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
@@ -736,13 +736,13 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
     extension.activate_extension(context())
     extension.extension_spec().check_health()
     assert calls == ["vllm.model_executor.layers.layernorm", "vllm.utils.torch_utils",
+                     "hcu_vllm_das.gdn_conv1d",
+                     "hcu_vllm_das.gdn_prefill",
+                     "hcu_vllm_das.gdn_decode",
                      "vllm.envs", "hcu_vllm_das.rms_norm",
                      "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.rms_norm_gated",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
-                     "hcu_vllm_das.gdn_conv1d",
-                     "hcu_vllm_das.gdn_prefill",
-                     "hcu_vllm_das.gdn_decode",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 
@@ -941,7 +941,7 @@ def test_tie_guard_install_failure_does_not_publish_extension(monkeypatch):
         return base(name)
 
     monkeypatch.setattr(extension, "_import_module", importer)
-    with pytest.raises(extension.DasExtensionError, match="missing Qwen3-VL"):
+    with pytest.raises(ExtensionCommitError, match="missing Qwen3-VL"):
         extension.activate_extension(context())
     assert extension._activated is False
 
@@ -1187,7 +1187,8 @@ def test_activation_with_real_conv_wrapper_does_not_need_vendor(monkeypatch, ven
     modules = {conv._OWNER: core, conv._CANONICAL: core,
                "vllm.v1.attention.backends.utils": SimpleNamespace(PAD_SLOT_ID=-1, NULL_BLOCK_ID=0)}
     install = conv.install
-    monkeypatch.setattr(conv, "install", lambda: install(importer=modules.__getitem__))
+    monkeypatch.setattr(conv, "install", lambda transaction: install(
+        importer=modules.__getitem__, transaction=transaction))
     base = successful_importer([])
     monkeypatch.setattr(extension, "_import_module",
                         lambda name: conv if name == "hcu_vllm_das.gdn_conv1d" else base(name))
@@ -1205,7 +1206,7 @@ def test_activation_with_real_conv_wrapper_does_not_need_vendor(monkeypatch, ven
 def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
     calls = []
     base = successful_importer(calls)
-    gdn = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+    gdn = SimpleNamespace(install=lambda transaction: True, check_health=lambda: None)
 
     def importer(name):
         if name == "hcu_vllm_das.gdn_conv1d":
@@ -1227,7 +1228,7 @@ def test_gdn_conv1d_health_failure_propagates_through_check_health(monkeypatch):
 
 def test_gdn_prefill_health_failure_propagates_through_check_health(monkeypatch):
     base = successful_importer([])
-    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+    gdn_mod = SimpleNamespace(install=lambda transaction: True, check_health=lambda: None)
 
     def importer(name):
         if name == "hcu_vllm_das.gdn_prefill":
@@ -1247,7 +1248,7 @@ def test_gdn_prefill_health_failure_propagates_through_check_health(monkeypatch)
 
 def test_gdn_decode_health_failure_propagates_through_check_health(monkeypatch):
     base = successful_importer([])
-    gdn_mod = SimpleNamespace(install=lambda: True, check_health=lambda: None)
+    gdn_mod = SimpleNamespace(install=lambda transaction: True, check_health=lambda: None)
 
     def importer(name):
         if name == "hcu_vllm_das.gdn_decode":

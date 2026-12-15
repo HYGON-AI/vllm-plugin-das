@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for device-test isolation and provider qualification."""
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -26,11 +27,7 @@ def isolated_state(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "hcu-aiter")
 
 
-@pytest.mark.parametrize("incoming", ["fresh", "active", "triton", "failed"])
-@pytest.mark.parametrize("raise_in_test", [False, True])
-def test_device_scope_restores_all_incoming_publications_and_state(
-    monkeypatch, incoming, raise_in_test,
-):
+def _joint_runtime():
     chunk, prefill_modules = prefill_contracts._make_fake_core([])
     decode_qwen, decode_modules = decode_contracts._make_fake_core(
         [], registry=prefill_modules[gdn_prefill._CUSTOM_OP_MODULE].op_registry_oot)
@@ -45,6 +42,15 @@ def test_device_scope_restores_all_incoming_publications_and_state(
     vars(aiter).update(vars(decode_contracts._make_fake_aiter([])))
     boltops = prefill_contracts._make_fake_boltops([])
     vars(boltops).update(vars(decode_contracts._make_fake_boltops([])))
+    return chunk, qwen, modules, aiter, boltops
+
+
+@pytest.mark.parametrize("incoming", ["fresh", "active", "triton", "failed"])
+@pytest.mark.parametrize("raise_in_test", [False, True])
+def test_device_scope_restores_all_incoming_publications_and_state(
+    monkeypatch, incoming, raise_in_test,
+):
+    chunk, qwen, modules, aiter, boltops = _joint_runtime()
     importer = modules.__getitem__
 
     def install():
@@ -105,6 +111,117 @@ def test_device_scope_restores_all_incoming_publications_and_state(
     if incoming in ("active", "triton"):
         gdn_prefill.check_health()
         gdn_decode.check_health()
+
+
+@pytest.mark.parametrize("case", [
+    "active", "boltops", "prefill_abi", "decode_abi", "slot_conflict",
+    "registration_failure", "rollback_failure", "triton_late_failure",
+])
+def test_optional_adapter_activation_preserves_gdn_ownership(monkeypatch, case):
+    from hcu_adapter.extensions import ExtensionCommitError, ExtensionStatus, activate_extensions
+    from hcu_vllm_das import extension, gdn_conv1d
+    from tests.vllm033.test_extension import context, successful_importer
+
+    chunk, qwen, modules, aiter, boltops = _joint_runtime()
+    registry = modules[gdn_decode._CUSTOM_OP_MODULE].op_registry_oot
+    registry["UnrelatedOp"] = object()
+    target = qwen.QwenGatedDeltaNetAttention
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "1")
+    for name in ("_installed", "_failure", "_kernel"):
+        monkeypatch.setattr(gdn_conv1d, name, None)
+    monkeypatch.setattr(gdn_conv1d, "_installing", False)
+    monkeypatch.setattr(extension, "_activated", False)
+    for name in ("_provider_health", "_gdn_conv1d_module", "_gdn_prefill_module", "_gdn_decode_module"):
+        monkeypatch.setattr(extension, name, None)
+
+    def official(x, weight, bias, conv_states, query_start_loc, cache_indices=None,
+                 has_initial_state=None, activation="silu", pad_slot_id=-1,
+                 null_block_id=0, metadata=None, validate_data=False):
+        raise AssertionError("activation must not execute conv1d")
+
+    qwen.causal_conv1d_fn = official
+    modules[gdn_conv1d._CANONICAL] = SimpleNamespace(causal_conv1d_fn=official)
+    modules["vllm.v1.attention.backends.utils"] = SimpleNamespace(PAD_SLOT_ID=-1, NULL_BLOCK_ID=0)
+    vendor_imports = []
+
+    def importer(name):
+        if name in (gdn_backend._AITER_MODULE, gdn_backend._BOLTOPS_MODULE):
+            vendor_imports.append(name)
+            return aiter if name == gdn_backend._AITER_MODULE else boltops
+        return modules[name]
+
+    stages = (gdn_conv1d, gdn_prefill, gdn_decode)
+    for stage in stages:
+        monkeypatch.setattr(stage, "install", partial(stage.install, importer=importer))
+    imports = []
+    base = successful_importer(imports)
+
+    def load(name):
+        for stage in stages:
+            if name == stage.__name__:
+                return stage
+        if case == "triton_late_failure" and name == "hcu_vllm_das.rms_norm":
+            raise RuntimeError("injected late failure")
+        return base(name)
+
+    monkeypatch.setattr(extension, "_import_module", load)
+    if case in ("boltops", "triton_late_failure"):
+        backend = "hcu-boltops" if case == "boltops" else "triton"
+        for stage_name in ("PREFILL", "DECODE"):
+            monkeypatch.setenv(f"VLLM_HCU_GDN_{stage_name}_BACKEND", backend)
+    if case in ("boltops", "prefill_abi"):
+        aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64 = lambda wrong: None
+    if case in ("boltops", "decode_abi"):
+        aiter.vllm_fused_sigmoid_gating_delta_rule_update = lambda wrong: None
+    if case == "slot_conflict":
+        registry[target.__name__] = object()
+    if case in ("registration_failure", "rollback_failure"):
+        def fail_registration(replacement):
+            assert gdn_conv1d.check_owned() and gdn_prefill.check_owned()
+            registry[target.__name__] = object() if case == "rollback_failure" else replacement
+            raise RuntimeError("injected registration failure")
+        monkeypatch.setattr(target, "register_oot", staticmethod(fail_registration))
+
+    saved = [(owner, name, value) for owner in (chunk, qwen) for name, value in vars(owner).items()]
+    original_registry = dict(registry)
+    checks = []
+    point = SimpleNamespace(name="das_hcu", load=lambda: extension.extension_spec)
+
+    def activate():
+        return activate_extensions(context(), [point],
+                                   health_check_sink=lambda report, check: checks.append(check))
+
+    if case in ("rollback_failure", "triton_late_failure"):
+        with pytest.raises(ExtensionCommitError, match="rollback failed|injected late failure"):
+            activate()
+    else:
+        report, = activate()
+        if case in ("active", "boltops"):
+            assert report.status is ExtensionStatus.ACTIVE, report.reason
+            assert all(stage.check_owned() for stage in stages)
+            assert checks == [extension.check_health]
+            checks[0]()
+            if case == "boltops":
+                tensor = prefill_contracts._FakeCudaTensor((1, 64, 16, 128))
+                assert chunk.chunk_gated_delta_rule_fwd_h(tensor, tensor, tensor)[0] == "boltops_h"
+                result = qwen.fused_sigmoid_gating_delta_rule_update(**decode_contracts._sigmoid_tensors())
+                assert result[0] == "boltops_out"
+                assert "=hcu-boltops:" in gdn_prefill.compile_identity()
+                assert "=hcu-boltops:" in gdn_decode.compile_identity()
+                assert gdn_backend._AITER_MODULE not in vendor_imports
+            return
+        assert report.status is ExtensionStatus.FAILED
+        assert ("incompatible parameters" if case.endswith("_abi") else
+                "foreign owner" if case == "slot_conflict" else
+                "injected registration failure") in report.reason
+        assert "vllm.envs" not in imports
+    assert not checks and not extension._activated
+    assert all(getattr(owner, name) is value for owner, name, value in saved)
+    assert all(stage._installed is None and not stage._installing for stage in stages)
+    assert gdn_decode._plan_state is None and gdn_prefill._plan_state is None
+    if case != "rollback_failure":
+        assert registry == original_registry
 
 
 @pytest.mark.parametrize("provider", ["hcu-aiter", "hcu-boltops"])

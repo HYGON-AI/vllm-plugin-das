@@ -192,6 +192,9 @@ def check_health() -> None:
 def activate_extension(context: ExtensionContext) -> None:
     """Validate and register the migrated optimization capability once."""
 
+    from hcu_adapter.extensions import ExtensionCommitError
+    from .gdn_installation import GdnInstallation
+
     global _activated, _gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module
     _require_vllm_033_release_line(context.vllm_version)
     with _activation_lock:
@@ -230,45 +233,31 @@ def activate_extension(context: ExtensionContext) -> None:
         )
 
         try:
-            register_compile_factors(_import_module("vllm.envs"))
-            _import_module("hcu_vllm_das.rms_norm")
-            _import_module("hcu_vllm_das.gemma_rms_norm")
-            _import_module("hcu_vllm_das.rms_norm_gated")
-            _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
+            with GdnInstallation() as transaction:
+                gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
+                gdn_prefill = _import_module("hcu_vllm_das.gdn_prefill")
+                gdn_decode = _import_module("hcu_vllm_das.gdn_decode")
+                for module in (gdn_conv1d, gdn_prefill, gdn_decode):
+                    module.install(transaction=transaction)
+                with transaction.publish():
+                    register_compile_factors(_import_module("vllm.envs"))
+                    try:
+                        _import_module("hcu_vllm_das.rms_norm")
+                        _import_module("hcu_vllm_das.gemma_rms_norm")
+                        _import_module("hcu_vllm_das.rms_norm_gated")
+                        _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
+                    except Exception as error:
+                        raise ExtensionCommitError(
+                            f"cannot complete DAS operator registration: {error}"
+                        ) from error
+        except ExtensionCommitError:
+            raise
         except Exception as error:
-            if isinstance(error, DasExtensionError):
-                raise
             raise DasExtensionError(
-                f"cannot register DAS operator capabilities: {error}"
-            ) from error
-
-        try:
-            gdn_conv1d = _import_module("hcu_vllm_das.gdn_conv1d")
-            gdn_conv1d.install()
-        except Exception as error:
-            raise DasExtensionError(
-                f"cannot install the HCU causal conv1d provider: {error}"
+                f"cannot install DAS GDN providers or compile factors: {error}"
             ) from error
         _gdn_conv1d_module = gdn_conv1d
-        try:
-            gdn_prefill = _import_module("hcu_vllm_das.gdn_prefill")
-            gdn_prefill.install()
-        except Exception as error:
-            if isinstance(error, DasExtensionError):
-                raise
-            raise DasExtensionError(
-                f"cannot install the HCU GDN prefill provider: {error}"
-            ) from error
         _gdn_prefill_module = gdn_prefill
-        try:
-            gdn_decode = _import_module("hcu_vllm_das.gdn_decode")
-            gdn_decode.install()
-        except Exception as error:
-            if isinstance(error, DasExtensionError):
-                raise
-            raise DasExtensionError(
-                f"cannot install the HCU GDN decode provider: {error}"
-            ) from error
         _gdn_decode_module = gdn_decode
         _activated = True
 

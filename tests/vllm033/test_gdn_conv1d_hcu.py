@@ -209,6 +209,66 @@ def test_installed_hcu_conv1d_matches_core_cpu_oracle(
     record_property("conv1d_native_calls", len(calls))
 
 
+def test_mtp3_two_prompt_build_and_update_match_cpu(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import causal_conv1d_fn_cpu
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    calls = _track_native(monkeypatch, provider)
+    assert provider.install()
+    builder = GDNAttentionMetadataBuilder.__new__(GDNAttentionMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.kv_cache_spec = None
+    builder.num_spec = 3
+    builder.use_spec_decode = True
+    builder.use_full_cuda_graph = False
+    builder.gdn_prefill_backend = "triton"
+    builder.checkpoint_builder = SimpleNamespace(build=lambda *args: None)
+    table = torch.arange(1, 9, device="cuda", dtype=torch.int32).reshape(2, 4)
+    updated = table.clone()
+    updated[0, 0] = 0
+    updated[1, 0] = 6
+    originals = (table.clone(), updated.clone())
+    offsets = torch.tensor([0, 7, 15], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=offsets.cuda(), query_start_loc_cpu=offsets,
+        seq_lens=offsets.diff().cuda(), seq_lens_cpu_upper_bound=offsets.diff(),
+        is_prefilling=torch.ones(2, dtype=torch.bool), num_reqs=2,
+        num_actual_tokens=15, max_query_len=8, max_seq_len=8,
+        block_table_tensor=table, slot_mapping=torch.arange(15, device="cuda"),
+    )
+    built = builder.build(0, common, num_decode_draft_tokens_cpu=torch.tensor([-1, -1]))
+    refreshed = builder.update_block_table(built, updated, common.slot_mapping)
+    inputs = torch.randn(15, 128, device="cuda", dtype=torch.bfloat16).T
+    weight = torch.randn(128, 4, device="cuda", dtype=torch.bfloat16) * 0.3
+    for metadata, original, start in zip((built, refreshed), originals, (0, 7)):
+        indices = metadata.non_spec_state_indices_tensor
+        assert metadata.num_prefills == 2 and metadata.num_spec_decodes == 0
+        assert indices.stride() == (4,)
+        assert torch.equal(indices, original[:, 0])
+        states = torch.randn(9, 3, 128, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        expected_states = states.cpu().contiguous()
+        reference_indices = original[:, 0].cpu().contiguous()
+        expected = causal_conv1d_fn_cpu(
+            inputs.cpu(), weight.cpu(), None, conv_states=expected_states,
+            query_start_loc=offsets, cache_indices=reference_indices.masked_fill(
+                reference_indices == 0, -1), has_initial_state=metadata.has_initial_state.cpu(),
+            activation="silu", pad_slot_id=-1,
+        )
+        actual = gdn.causal_conv1d_fn(
+            inputs, weight, None, states, common.query_start_loc,
+            cache_indices=indices, has_initial_state=metadata.has_initial_state,
+        )
+        torch.testing.assert_close(actual[:, start:].cpu(), expected[:, start:], rtol=4e-2, atol=4e-2)
+        torch.testing.assert_close(states.cpu(), expected_states, rtol=4e-2, atol=4e-2)
+        assert torch.equal(table, originals[0]) and torch.equal(updated, originals[1])
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("null_id", (None, 0, 5))
 def test_hcu_conv1d_preserves_reserved_null_block_without_mutating_indices(
     monkeypatch: pytest.MonkeyPatch, null_id: int | None,
