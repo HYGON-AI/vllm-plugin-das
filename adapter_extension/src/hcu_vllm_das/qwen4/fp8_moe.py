@@ -212,9 +212,14 @@ class Qwen4ChannelConfig(CompressedTensorsConfig):
             for projection in (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                                layer.ckpt_down_proj_name)
         ]
+        return self._expert_method(layer, prefix, schemes)
+
+    def _expert_method(self, layer, prefix, schemes):
         # Dense FP8 targets do not imply that routed experts use FP8 as well.
         # Let Core retain dispatch (and validation) for every other scheme.
-        if not all(_is_channel_fp8_scheme(s, self.quant_format) for s in schemes):
+        if not self._qwen4_channel_fp8 or not all(
+            _is_channel_fp8_scheme(s, self.quant_format) for s in schemes
+        ):
             return super().get_quant_method(layer, prefix)
         if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
             raise ValueError("Qwen4 HCU AITER requires identical non-ignored expert schemes")
@@ -234,12 +239,24 @@ def local_config(config):
             or isinstance(config.quant_config, Qwen4ChannelConfig)):
         return config
     source = config.quant_config
-    if not isinstance(source, CompressedTensorsConfig) or not _is_hcu_gfx938():
+    if not isinstance(source, CompressedTensorsConfig):
+        return config
+    from .w4a8_policy import packed_channel
+
+    if any(packed_channel(s, source.quant_format) for s in source.target_scheme_map.values()):
+        from .w4a8_moe import packed_config
+
+        return packed_config(config, source)
+    if not _is_hcu_gfx938():
         return config
     if not any(_is_channel_fp8_scheme(s, source.quant_format)
                for s in source.target_scheme_map.values()):
         return config
-    quant = Qwen4ChannelConfig(
+    return _copy_config(config, source, Qwen4ChannelConfig, channel_fp8=True)
+
+
+def _copy_config(config, source, cls, *, channel_fp8):
+    quant = cls(
         target_scheme_map=deepcopy(source.target_scheme_map), ignore=deepcopy(source.ignore),
         quant_format=source.quant_format, config=deepcopy(source.config),
         kv_cache_scheme=deepcopy(source.kv_cache_scheme),
@@ -247,6 +264,7 @@ def local_config(config):
     )
     quant.transform_config = deepcopy(source.transform_config)
     quant.online_quantization_config = deepcopy(source.online_quantization_config)
+    quant._qwen4_channel_fp8 = channel_fp8
     quant._qwen4_pipeline_parallel_size = config.parallel_config.pipeline_parallel_size
     quant.packed_modules_mapping = deepcopy(source.packed_modules_mapping)
     quant._add_fused_moe_to_target_scheme_map()

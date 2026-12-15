@@ -142,6 +142,10 @@ def route(monkeypatch):
     qnorm.configure = lambda attention, config: None
     qnorm.try_split = lambda attention, qr_kv: None
     monkeypatch.setitem(sys.modules, qnorm.__name__, qnorm)
+    qnorm_int8 = ModuleType('int8_test.qnorm_token_int8')
+    qnorm_int8.configure = lambda attention, config: None
+    qnorm_int8.try_split = lambda attention, qr_kv: None
+    monkeypatch.setitem(sys.modules, qnorm_int8.__name__, qnorm_int8)
     env_key = 'VLLM_HCU_DSV41_INT8_WQ_B'
     monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv('HCU_DSV41_WQ_B_INT8_DIRECT', '0')
@@ -196,7 +200,7 @@ def route(monkeypatch):
     ns = dict(__name__='int8_test.fp4_indexer', torch=torch,
               common=NS(DeepseekV4Indexer=NativeIndexer, fused_indexer_q_rope_quant=index_q),
               rocm=NS(DeepseekV41ROCMAiterMLAAttention=NativeAttention),
-              _Fp4CommonAttention=object, Fp4Query=lambda *args: args,
+              _Fp4CommonAttention=object, Fp4Query=lambda *args, lazy_bf16=None: (*args, 'bf16') if lazy_bf16 is not None else args,
               rotate_bf16=lambda *_: 'bf16', qualify_qkv_split=lambda _: False,
               wo_a_layout=NS(configured=lambda *_: False))
     exec(compile(ast.Module(body=list(definitions.values()), type_ignores=[]), str(source), 'exec'), ns)

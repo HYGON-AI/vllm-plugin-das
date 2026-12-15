@@ -184,10 +184,17 @@ def bind_shared_expert_fp8(config, moe):
     if not fp8_fusions_enabled():
         return False
     parallel = config.parallel_config
-    if (parallel.tensor_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
+    if (parallel.tensor_parallel_size != 1 or parallel.decode_context_parallel_size != 1
             or not torch.cuda.is_available()):
+        return False
+    if parallel.prefill_context_parallel_size != 1 and not (
+            parallel.prefill_context_parallel_size in (4, 8)
+            and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.enable_expert_parallel
+            and parallel.all2all_backend == "deepep_high_throughput"
+            and config.model_config.quantization == "hcu_dsv41_channel_fp8"
+            and config.model_config.enforce_eager
+            and config.kernel_config.moe_backend == "deep_gemm_mega_moe"):
         return False
     arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                    "gcnArchName", "").split(":", 1)[0]

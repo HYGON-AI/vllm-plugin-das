@@ -111,6 +111,11 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
+    def _check_graph_worker(self, device):
+        from .fullgraph_runner import _require_qualified_graph_worker
+
+        _require_qualified_graph_worker(self.moe.tp_size, device)
+
     def _config_for_tokens(self, tokens):
         if tokens not in self._configs:
             ok, config = self._api.config(
@@ -142,6 +147,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         )
         return super().create_weights(layer, *args, **kwargs)
 
+    def validate_weight_update(self, layer, *, operation):
+        # Native repacking replaces CT storage and is deliberately one-shot.
+        raise NotImplementedError(f"AITER W4A8 requires restart for {operation}")
+
     def process_weights_after_loading(self, layer):
         if getattr(self, '_weights_processed', False) or getattr(self, '_prepared', None) is not None:
             raise RuntimeError('AITER W4A8 weights already processed; cannot repack')
@@ -150,10 +159,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if not _device_supported(layer.w13_weight_packed):
             raise NotImplementedError('Flash AITER W4A8 requires gfx938 or gfx936')
         if self._graph_admitted:
-            from .fullgraph_runner import _require_qualified_graph_worker
-
-            _require_qualified_graph_worker(
-                self.moe.tp_size, layer.w13_weight_packed.device)
+            self._check_graph_worker(layer.w13_weight_packed.device)
         super().process_weights_after_loading(layer)
         self._weights_processed = False
         raw_offload = getattr(self, '_raw_offload', False)
@@ -229,6 +235,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             self.moe.experts_per_token, prepared.layout,
         )
 
+    def _prepare_routes(self, x, topk_weights, topk_ids, experts):
+        torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
+                            'AITER W4A8 expert ID out of range')
+        valid = topk_ids >= 0
+        active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
+        # Core Graph padding may contain -1 routes, NaN weights/activations.
+        # Mask both operands before multiplication and keep all padding on GPU.
+        values = torch.where(active, x, 0)
+        weights = torch.where(valid, topk_weights, 0)
+        ids = _unique_padded_route_ids(topk_ids)
+        return values, weights, ids, active
+
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
         if not self._weights_processed or (not raw_offload and getattr(self, '_prepared', None) is None):
@@ -257,15 +275,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if x.shape[0] == 0:
             return torch.empty_like(x)
         experts = layer.w13_weight_packed.shape[0]
-        torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
-                            'AITER W4A8 expert ID out of range')
-        valid = topk_ids >= 0
-        active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
-        # Core Graph padding may contain -1 routes, NaN weights/activations.
-        # Mask both operands before multiplication and keep all padding on GPU.
-        values = torch.where(active, x, 0)
-        weights = torch.where(valid, topk_weights, 0)
-        ids = _unique_padded_route_ids(topk_ids)
+        values, weights, ids, active = self._prepare_routes(
+            x, topk_weights, topk_ids, experts,
+        )
         if raw_offload:
             native_weights = (packed_byte_view(layer.w13_weight_packed),
                               packed_byte_view(layer.w2_weight_packed))

@@ -11,7 +11,9 @@ import weakref
 import pytest
 import torch
 
-from test_fp4_full_chain import chain, make_attention, bind_cache, metadata, query
+from test_fp4_full_chain import (
+    chain, make_attention, bind_cache, metadata, query, lazy_profile_query,
+)
 validate_config = _adapter_module('fp4_indexer').validate_config
 from hcu_vllm_das import fp4_indexer as impl, fp4_indexer_lightop as reader
 from hcu_vllm_das import v41_pcp, v41_indexer as scorer
@@ -187,7 +189,9 @@ def test_prefill_subchunks_keep_windows_candidates_and_release_scores(
     assert all(ref() is None for ref in refs)
 
 
-def test_profile_uses_frozen_capacity_without_current_config(chain, monkeypatch):
+def test_profile_uses_frozen_capacity_without_current_config(
+    chain, monkeypatch, lazy_profile_query,
+):
     layer = make_attention(chain).indexer.indexer_op
     assert layer.fp4_decode_rows == 4
     chain.cfg.scheduler_config.max_num_seqs = 99999
@@ -203,19 +207,23 @@ def test_profile_uses_frozen_capacity_without_current_config(chain, monkeypatch)
     calls, allocations = [], []
     original_empty = torch.empty
     hidden = original_empty(16, 128)
+    profile_query = lazy_profile_query.make(16)
     def allocate(*args, **kwargs):
         calls.append((args, kwargs))
         tensor = original_empty(*args, **kwargs)
         allocations.append(weakref.ref(tensor))
         return tensor
     monkeypatch.setattr(torch, 'empty', allocate)
-    reader.execute(layer, hidden, None, None)
+    reader.execute(layer, hidden, profile_query, None)
     expected = reader.workspace_bytes(
         query_rows=16, decode_rows=4, max_model_len=layer.max_model_len,
         total_seq_lens=layer.max_total_seq_len, topk_tokens=4, num_query_heads=32,
         max_logits_bytes=layer.fp4_max_logits_bytes, physical_page_size=64)
     assert calls == [(((expected,),), dict(dtype=torch.uint8, device=hidden.device))]
     assert allocations[0]() is None
+    assert len(lazy_profile_query.rotations) == 1
+    assert lazy_profile_query.rotations[0]() is None
+    assert profile_query._bf16 is None
     assert not torch.cuda.is_initialized()
 
 
@@ -334,7 +342,9 @@ def test_pcp_fp4_honors_adapter_admission(chain, monkeypatch, disable):
         validate_config(cfg)
 
 
-def test_noncanonical_profile_reuses_frozen_decode_pool(chain, monkeypatch):
+def test_noncanonical_profile_reuses_frozen_decode_pool(
+    chain, monkeypatch, lazy_profile_query,
+):
     chain.cfg.model_config.hf_config.compress_ratios = [2, 0]
     layer = make_attention(chain).indexer.indexer_op
     plan = dict(layer.fp4_staging_plan)
@@ -343,6 +353,7 @@ def test_noncanonical_profile_reuses_frozen_decode_pool(chain, monkeypatch):
     chain.context.attn_metadata = None
     reserved = torch.empty(plan['shape'], dtype=torch.uint8)
     hidden = torch.empty(16, 128)
+    profile_query = lazy_profile_query.make(16)
     calls, transient = [], []
     original_empty = torch.empty
 
@@ -358,10 +369,13 @@ def test_noncanonical_profile_reuses_frozen_decode_pool(chain, monkeypatch):
     monkeypatch.setattr(reader, '_reserved_pools', {})
     monkeypatch.setattr(reader, '_staging_pool', pool)
     monkeypatch.setattr(torch, 'empty', allocate)
-    reader.execute(layer, hidden, None, None)
+    reader.execute(layer, hidden, profile_query, None)
     assert calls == [plan]
     assert reader._reserved_pools[32] is reserved
     assert len(transient) == 2 and all(ref() is None for ref in transient)
+    assert len(lazy_profile_query.rotations) == 1
+    assert lazy_profile_query.rotations[0]() is None
+    assert profile_query._bf16 is None
     assert not torch.cuda.is_initialized()
 
 

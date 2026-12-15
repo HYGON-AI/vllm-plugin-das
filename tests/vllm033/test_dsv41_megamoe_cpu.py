@@ -135,7 +135,7 @@ def mega_config():
         model_config=NS(enforce_eager=True, enable_sleep_mode=False,
             quantization="hcu_dsv41_channel_fp8", hf_config=NS(model_type="deepseek_v41")),
         kernel_config=NS(moe_backend="deep_gemm_mega_moe"),
-        speculative_config=None, offload_config=None,
+        speculative_config=None, offload_config=None, load_config=NS(load_format="auto"),
         cache_config=NS(swa_bounded_replay=False))
     moe = NS(pcp_size=8, ep_size=8, num_experts=384, num_logical_experts=384,
         moe_parallel_config=NS(use_deepep_ht_kernels=True),
@@ -166,7 +166,7 @@ def test_target_contract_and_excluded_features():
         setattr(owner, name, previous)
 
 
-def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
+def test_fp8_target_admits_swa_replay_and_eager_dspark(monkeypatch):
     from hcu_vllm_das.moe import dsv41_megamoe as module
     from hcu_vllm_das.moe.dsv41_deepgemm import (
         ChannelDeepGemmExperts, HcuDSV41DeepGemmMethod,
@@ -179,8 +179,130 @@ def test_swa_replay_is_admitted_only_by_core_deepep_deepgemm(monkeypatch):
     monkeypatch.setattr(module, "get_current_vllm_config", lambda: config)
     method = HcuDSV41DeepGemmMethod(None, None, moe, "experts")
     assert method.experts_cls is ChannelDeepGemmExperts
-    with pytest.raises(ValueError, match="SWA bounded replay"):
+
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    config.speculative_config = NS(
+        method="dspark", moe_backend="deep_gemm", draft_load_config=None,
+        draft_model_config=NS(enforce_eager=True),
+    )
+    method = module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    assert method.experts_cls is module.PCPMegaExperts
+    assert method.supports_eplb
+    assert not module.HcuDSV41PCP4MegaMoEMethod.supports_static_eplb
+    config.speculative_config.draft_model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="speculative decoding"):
         module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+
+
+def _fp8_dspark_config(monkeypatch, mode):
+    from test_pcp_dspark import config as dspark_config
+
+    monkeypatch.setenv("HCU_VLLM_PCP_IMPL", "native")
+    _, moe = mega_config()
+    cfg = dspark_config()
+    cfg.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    cfg.model_config.quantization = "hcu_dsv41_channel_fp8"
+    cfg.model_config.hf_config.n_routed_experts = 384
+    spec = cfg.speculative_config
+    spec.moe_backend = "deep_gemm"
+    spec.draft_load_config = None
+    spec.draft_model_config.hf_config.dspark_n_routed_experts = 128
+    spec.draft_model_config.get_num_experts = lambda: 384
+    cfg.load_config = NS(load_format="safetensors")
+    cfg.additional_config = {}
+    if mode != "no-eplb":
+        key = "expert_map_record_path" if mode == "calibrate" else "expert_map_path"
+        cfg.additional_config["hcu_static_eplb"] = {key: "/tmp/proposal.json"}
+    cfg.parallel_config.enable_ep_weight_filter = False
+    return cfg, moe
+
+
+@pytest.mark.parametrize("mode", ["no-eplb", "calibrate", "deploy"])
+def test_pcp_dspark_rejects_ep_weight_filter(monkeypatch, mode):
+    cfg, moe = _fp8_dspark_config(monkeypatch, mode)
+    validate_config(cfg, moe, supports_dspark=True, supports_static_eplb=True)
+    cfg.parallel_config.enable_ep_weight_filter = True
+    with pytest.raises(ValueError, match="--enable-ep-weight-filter"):
+        validate_config(cfg, moe, supports_dspark=True, supports_static_eplb=True)
+    if mode != "deploy":
+        cfg.speculative_config = None
+        validate_config(cfg, moe, supports_static_eplb=True)
+
+
+@pytest.mark.parametrize("mode", ["no-eplb", "calibrate", "deploy"])
+@pytest.mark.parametrize("dspark", [False, True], ids=["no-draft", "safe-draft"])
+@pytest.mark.parametrize("target", [
+    "sharded_state", "runai_streamer_sharded", "tensorizer", "safetensors",
+])
+def test_fp8_megamoe_checks_target_loader_independently(monkeypatch, mode, dspark, target):
+    from vllm.config.load import LoadConfig
+    from hcu_vllm_das.moe import dsv41_megamoe as module
+
+    cfg, moe = _fp8_dspark_config(monkeypatch, mode)
+    cfg.load_config = LoadConfig(load_format=target)
+    if dspark:
+        cfg.speculative_config.draft_load_config = LoadConfig(load_format="safetensors")
+    else:
+        cfg.speculative_config = None
+    cfg.parallel_config.worker_cls = "auto"
+    moe.max_num_tokens = 32768
+    monkeypatch.setattr(module, "get_current_vllm_config", lambda: cfg)
+    if target == "safetensors":
+        module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+    else:
+        with pytest.raises(ValueError, match=f"--load-format {target}"):
+            module.HcuDSV41MegaMoEMethod(None, None, moe, "experts")
+
+
+@pytest.mark.parametrize("target,draft,blocked", [
+    ("safetensors", "sharded_state", "sharded_state"),
+    ("safetensors", "runai_streamer_sharded", "runai_streamer_sharded"),
+    ("auto", "tensorizer", "tensorizer"),
+    ("sharded_state", None, "sharded_state"),
+    ("runai_streamer_sharded", None, "runai_streamer_sharded"),
+    ("tensorizer", None, "tensorizer"),
+    ("auto", None, None),
+    ("safetensors", "runai_streamer", None),
+])
+def test_fp8_megamoe_checks_effective_dspark_loader(target, draft, blocked):
+    from vllm.config.load import LoadConfig
+
+    cfg, moe = mega_config()
+    cfg.load_config = LoadConfig(load_format=target)
+    cfg.speculative_config = NS(
+        method="dspark", moe_backend="deep_gemm", draft_model_config=NS(enforce_eager=True),
+        draft_load_config=LoadConfig(load_format=draft) if draft else None,
+    )
+    if blocked:
+        owner = "DSpark" if draft else "target"
+        with pytest.raises(ValueError, match=f"{owner}.*{blocked}"):
+            validate_config(cfg, moe, supports_dspark=True)
+    else:
+        validate_config(cfg, moe, supports_dspark=True)
+
+
+@pytest.mark.parametrize("rows,expected", [(0, [0, 0, 0]), (6, [4, 2, 0]), (10, [4, 4, 2])])
+def test_fp8_replay_tiles_follow_common_pcp_extent(monkeypatch, rows, expected):
+    from hcu_vllm_das.moe import dsv41_megamoe as module
+
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(module, "get_forward_context",
+                        lambda: NS(batch_descriptor=NS(num_tokens=10)))
+    seen = []
+
+    def launch(self, output, x, ids, weights):
+        seen.append(x.shape[0])
+        output.copy_(x)
+        assert torch.equal(ids, x) and torch.equal(weights, x)
+
+    monkeypatch.setattr(MegaExperts, "run", launch)
+    experts = object.__new__(module.PCPMegaExperts)
+    experts.buffer = NS(num_max_tokens_per_rank=4)
+    tokens = torch.arange(rows).reshape(-1, 1)
+    output = torch.empty_like(tokens)
+    experts.run(output, tokens, tokens, tokens)
+    assert seen == expected
+    assert torch.equal(output, tokens)
 
 
 def test_identity_routes_and_no_redundant_factory():
@@ -215,7 +337,15 @@ def test_pcp_reports_ep_local_expert_count(monkeypatch):
         self.n_local_physical_experts = 384
         self.experts = NS(moe_config=NS(num_local_experts=48))
     monkeypatch.setattr(native.DeepseekV4MoE, "__init__", initialize)
-    assert model.HcuV41PcpMoE().n_local_physical_experts == 48
+    config = NS(model_config=NS(quantization="hcu_dsv41_channel_fp8"),
+                kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+    bound = []
+    from hcu_vllm_das.moe import shared_act_quant
+    monkeypatch.setattr(shared_act_quant, "bind_shared_expert_fp8",
+                        lambda cfg, moe: bound.append((cfg, moe)))
+    moe = model.HcuV41PcpMoE(config)
+    assert moe.n_local_physical_experts == 48
+    assert bound == [(config, moe)]
 
 
 @pytest.mark.parametrize("rows", [0, 2])

@@ -31,3 +31,9 @@ Keep shared product files identical on PRs 654 and 662 and merge both fixes.
 Historical model scores qualify their frozen original sources, not this revised
 publication. Repeat original-command serving, Graph and full HumanEval before
 claiming the revised combination has end-to-end device qualification.
+
+When merging newer v0.33 forward-pool wiring, retain the lazy per-checkpoint
+additional-config registrations in bind_ct_w4a8 and call the shared
+_bind_dsv41_megamoe_forward_pool helper once. Do not restore a second inline
+post-load owner. test_activation_discovery covers both provider-presence flags
+and repeat binding; these CPU checks do not qualify native model execution.

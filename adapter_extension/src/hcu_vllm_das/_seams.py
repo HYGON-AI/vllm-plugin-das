@@ -190,6 +190,15 @@ def _dspark_graph_check():
     return check_dspark_graph_support()
 
 
+def _bind_dsv41_megamoe_forward_pool():
+    from .environment import dsv41_megamoe_forward_pool_enabled
+    if dsv41_megamoe_forward_pool_enabled():
+        from hcu_adapter.bridges.vllm_model_load import register_post_model_load
+        from .moe.dsv41_forward_pool import configure_forward_pool
+
+        register_post_model_load("dsv41-megamoe.forward-pool", configure_forward_pool)
+
+
 def bind_dsv41() -> None:
     """Bind the plugin providers the DSV4.1 channel-FP8 admission consumes."""
     if "dsv41" in _bound:
@@ -204,6 +213,7 @@ def bind_dsv41() -> None:
     modules["dsv41_dspark_registration"].set_plugin_reference((
         "hcu_vllm_das.models.dsv41_dspark", "HcuDSparkDeepseekV41ForCausalLM",
     ))
+    _bind_dsv41_megamoe_forward_pool()
     _bound.add("dsv41")
 
 
@@ -225,10 +235,5 @@ def bind_ct_w4a8() -> None:
             additional('hcu_dsv4_slimquant_w4a8', _dsv4_slimquant_config_provider)
         if find_spec('hcu_vllm_das.quantization.dsv4_channel_fp8') is not None:
             additional('hcu_dsv4_channel_fp8', _dsv4_channel_fp8_config_provider)
-    from .environment import dsv41_megamoe_forward_pool_enabled
-    if dsv41_megamoe_forward_pool_enabled():
-        from hcu_adapter.bridges.vllm_model_load import register_post_model_load
-        from .moe.dsv41_forward_pool import configure_forward_pool
-
-        register_post_model_load("dsv41-w4a8-megamoe.forward-pool", configure_forward_pool)
+    _bind_dsv41_megamoe_forward_pool()
     _bound.add("ct_w4a8")
