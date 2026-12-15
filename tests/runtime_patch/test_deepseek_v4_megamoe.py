@@ -423,6 +423,16 @@ def test_channel_fp8_hook_rejects_parameterized_swiglu(
         hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
+@pytest.mark.parametrize("cpu_gb,group_size", [(1, 0), (0, 2)])
+def test_channel_fp8_hook_rejects_weight_offload(megamoe_hook, cpu_gb, group_size):
+    hook = megamoe_hook
+    hook.config.offload_config = NS(
+        uva=NS(cpu_offload_gb=cpu_gb), prefetch=NS(offload_group_size=group_size),
+    )
+    with pytest.raises(ValueError, match="weight offloading"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
 def test_channel_fp8_hook_keeps_intrinsic_swiglustep_clamp(megamoe_hook):
     hook = megamoe_hook
     hook.config.model_config.hf_config.model_type = "step5"

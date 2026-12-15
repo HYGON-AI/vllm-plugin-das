@@ -8,6 +8,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
+from vllm_hcu.runtime_compat.weight_offload import weight_offloading_enabled
 
 
 def activation_clamp(moe, layer):
@@ -51,6 +52,9 @@ def select_method(layer, quant_config, moe):
             and not weights.dynamic):
         raise ValueError("deepgemm.mega requires symmetric Channel-FP8/dynamic-token FP8")
     config = get_current_vllm_config()
+    # Packed weights and scales outlive parameter storage transitions.
+    if weight_offloading_enabled(config):
+        raise ValueError("deepgemm.mega does not support model weight offloading")
     parallel = config.parallel_config
     if not parallel.enable_expert_parallel or parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("deepgemm.mega requires EP and currently rejects EPLB/DBO")

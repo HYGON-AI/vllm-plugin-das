@@ -92,6 +92,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm_hcu.platforms.step5_envs import is_dsa_disabled
 from vllm_hcu.runtime_compat.step5 import is_step5_pd_config
+from vllm_hcu.runtime_compat.weight_offload import weight_offloading_enabled
 from vllm_hcu.platforms import envs as henvs
 from vllm_hcu.model_executor.layers.step4_dsa import (
     Step4DSAGeometry,
@@ -1511,6 +1512,10 @@ class Step5Model(nn.Module):
             and self.compute_dtype == torch.bfloat16 and config.hidden_size == 4096
             and config.num_hidden_layers == 92
             and self.start_layer == 0 and self.end_layer == config.num_hidden_layers
+            # forward_with_pending bypasses the offloader's layer.forward
+            # wrapper, including its wait and next-slot prefetch operations.
+            and not weight_offloading_enabled(vllm_config)
+            and not any("forward" in vars(layer) for layer in self.layers)
             and vllm_config.compilation_config.backend == "eager")
         if self.decode_fused_producers:
             from vllm_hcu.ops.step5 import decode_producers_runtime
