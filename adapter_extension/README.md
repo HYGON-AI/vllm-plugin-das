@@ -870,6 +870,25 @@ Restart with `HCU_VLLM_HY4_FUSED_ROUTING=0` to disable this policy, or
 `VLLM_HCU_USE_CUSTOM_OPS=0` for the master rollback. Changing a captured policy
 requires restarting the service.
 
+## HY4 FP8 CP gather
+
+`VLLM_HCU_ENABLE_TRITON_CP_GATHER=1`, together with
+`VLLM_HCU_USE_CUSTOM_OPS=1`, enables the opt-in gfx938 Triton gather for HY4
+non-deduplicated `fp8_ds_mla` prefill. It gathers packed FP8 rows, dequantizes
+NoPE, and copies RoPE bits into Core's existing BF16 workspace using the v0.33
+five-argument gather ABI. The persistent KV cache remains FP8.
+
+The default is disabled. Unsupported layouts, devices, or metadata types retain
+the native operator. Coalesced PCP workspace plans, decode kernels, BF16 KV and
+NVFP4 gathers retain their existing paths. No Core operator global is replaced.
+This switch is independent of `VLLM_HCU_HYV4_D576_MLS`.
+
+Single-GPU accuracy tests live in
+`tests/vllm033/gfx938/test_hy4_cp_gather_hcu.py` and are selected by the gfx938 CI
+tier. The explicit two-GPU device/stream regressions live in
+`tests/vllm033/multigpu/test_hy4_cp_gather_multigpu.py`; run them on at least two gfx938
+devices.
+
 ## Adapter directory layouts
 
 Adapter's root-module and `infra`/`features` layouts use the same Plugin entry

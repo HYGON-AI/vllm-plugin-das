@@ -47,6 +47,10 @@ class LayerSplitAttentionMixin:
 
     _compressed_kv_cache = DeepseekV4Attention._compressed_kv_cache
 
+    def _pcp_kv_allgather_stream(self):
+        pages = active_prefill_pages()
+        return pages.kv_allgather_stream if pages is not None else None
+
     def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
                          attn_metadata, swa_metadata, mxfp8_out=None):
         from .dsv41.prefill_workspace import try_prepared_prefill

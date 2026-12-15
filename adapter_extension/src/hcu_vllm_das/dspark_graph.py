@@ -26,6 +26,8 @@ _LOADER_MARKER = "_hcu_dsv41_dspark_graph_loader"
 _CONTEXT_MARKER = "_hcu_dsv41_dspark_graph_context"
 _BATCH_MARKER = "_hcu_dsv41_dspark_batch_capacity"
 _BUFFER_MARKER = "_hcu_dsv41_dspark_buffer_capacity"
+_WORKSPACE_MARKER = "_hcu_dsv41_dspark_bounded_context"
+_CONTEXT_TILE_ROWS = 8192
 _installed = False
 _loader_module = None
 _speculator_module = None
@@ -438,6 +440,121 @@ def _patch_draft_buffers(cls) -> None:
     setattr(cls, _BUFFER_MARKER, True)
 
 
+class _ProjectedContext(list):
+    """Rank-local projected context and the native PCP restore permutation."""
+
+    def __init__(self, local_states, restore_indices):
+        super().__init__((local_states,))
+        self.restore_indices = restore_indices
+
+
+def _restore_pcp_rows(local_states, indices, output):
+    import torch
+    import torch.distributed as dist
+    from vllm.distributed import get_pcp_group
+    from vllm.v1.worker.workspace import current_workspace_manager, use_workspace_lane
+
+    group = get_pcp_group()
+    shape = (group.world_size * local_states.shape[0], *local_states.shape[1:])
+    # Target attention has finished. Its scratch in lane 0 is also available
+    # when the subsequent draft runs in a separate workspace lane.
+    with use_workspace_lane(0):
+        gathered, = current_workspace_manager().get_simultaneous((shape, local_states.dtype))
+        dist.all_gather_into_tensor(gathered, local_states, group=group.device_group)
+        torch.index_select(gathered, 0, indices, out=output)
+
+
+def project_draft_context_before_pcp_gather(runner) -> None:
+    manager = runner.pcp_manager
+    restore = manager.restore_for_sampling
+
+    @functools.wraps(restore)
+    def restore_with_projection(hidden_states, aux_hidden_states):
+        speculator = runner.speculator
+        if not aux_hidden_states or not getattr(speculator, "_hcu_context_tile_rows", 0):
+            return restore(hidden_states, aux_hidden_states)
+        import torch
+
+        indices = manager._hidden_restore_idx
+        if indices is None:
+            hidden, _, batch = restore(hidden_states, None)
+        else:
+            workspace = speculator.hidden_states
+            if (indices.numel() > workspace.shape[0] or workspace.dtype != hidden_states.dtype
+                    or workspace.shape[1:] != hidden_states.shape[1:]):
+                return restore(hidden_states, aux_hidden_states)
+            # Core finishes sampling and prompt logprobs before calling the
+            # drafter. The eager target can use the draft buffer until then.
+            hidden = workspace[:indices.numel()]
+            _restore_pcp_rows(hidden_states, indices, hidden)
+            batch = manager.global_batch
+        combined = speculator.model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+        return hidden, _ProjectedContext(combined, indices), batch
+
+    manager.restore_for_sampling = restore_with_projection
+
+
+def _patch_draft_context_workspace(cls) -> None:
+    if getattr(cls, _WORKSPACE_MARKER, False):
+        return
+    native_store = cls._store_hidden_states
+    native_load = cls.load_draft_model
+
+    @functools.wraps(native_store)
+    def store(self, num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens=0):
+        if isinstance(aux_hidden_states, _ProjectedContext):
+            projected = aux_hidden_states[0]
+            indices = aux_hidden_states.restore_indices
+            if indices is None:
+                return native_store(self, num_tokens, projected, None, num_graph_tokens)
+            # Sampling has consumed the restored target before the draft
+            # context overwrites the same rows on Core's main stream.
+            _restore_pcp_rows(projected, indices, self.hidden_states[:indices.numel()])
+            return
+        tile_rows = getattr(self, "_hcu_context_tile_rows", 0)
+        if not tile_rows or not aux_hidden_states or num_tokens <= tile_rows or num_graph_tokens:
+            return native_store(self, num_tokens, last_hidden_states,
+                                aux_hidden_states, num_graph_tokens)
+        import torch
+
+        for start in range(0, num_tokens, tile_rows):
+            rows = slice(start, min(start + tile_rows, num_tokens))
+            combined = self.model.combine_hidden_states(
+                torch.cat([state[rows] for state in aux_hidden_states], dim=-1))
+            self.hidden_states[rows].copy_(combined)
+            del combined
+
+    @functools.wraps(native_load)
+    def load(self, target_model, target_attn_layer_names):
+        model = native_load(self, target_model, target_attn_layer_names)
+        from .fp4_workspace import uses_bounded_workspace
+
+        if not uses_bounded_workspace(self.device):
+            return model
+        self._hcu_context_tile_rows = _CONTEXT_TILE_ROWS
+        prepare = model.precompute_and_store_context_kv
+
+        @functools.wraps(prepare)
+        def precompute(context_states, context_positions, context_slot_mappings=None):
+            tile_rows = self._hcu_context_tile_rows
+            if context_states.shape[0] <= tile_rows:
+                return prepare(context_states, context_positions, context_slot_mappings)
+            for start in range(0, context_states.shape[0], tile_rows):
+                rows = slice(start, start + tile_rows)
+                slots = None if context_slot_mappings is None else [
+                    None if slot_mapping is None else slot_mapping[rows]
+                    for slot_mapping in context_slot_mappings
+                ]
+                prepare(context_states[rows], context_positions[rows], slots)
+
+        model.precompute_and_store_context_kv = precompute
+        return model
+
+    cls._store_hidden_states = store
+    cls.load_draft_model = load
+    setattr(cls, _WORKSPACE_MARKER, True)
+
+
 def _patch_draft_context() -> None:
     global _speculator_module, _context_original
     module = import_module("vllm.v1.worker.gpu.spec_decode.dflash.speculator")
@@ -448,6 +565,7 @@ def _patch_draft_context() -> None:
     _patch_draft_batch(cls)
     dspark_cls = import_module("vllm.v1.worker.gpu.spec_decode.dspark.speculator").DSparkSpeculator
     _patch_draft_buffers(dspark_cls)
+    _patch_draft_context_workspace(dspark_cls)
     if getattr(cls, _CONTEXT_MARKER, False):
         _speculator_module = module
         _context_original = getattr(cls, "_hcu_dsv41_original_run_model")

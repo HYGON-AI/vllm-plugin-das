@@ -23,19 +23,22 @@ def bind_shared_expert(config, moe):
         return
     if os.getenv(_ENV, '1') != '1':
         return
-    _LOG.warning_once('HCU DSV4.1 shared expert INT8 fusion requested')
     parallel = config.parallel_config
     pcp = parallel.prefill_context_parallel_size
+    if pcp == 8 and (config.kernel_config.moe_backend != 'deep_gemm_mega_moe'
+                     or config.model_config.quantization != 'hcu_dsv41_ct_w4a8'):
+        return
+    _LOG.warning_once('HCU DSV4.1 shared expert INT8 fusion requested')
     if (parallel.tensor_parallel_size != 1
-            or pcp not in (1, 4)
+            or pcp not in (1, 4, 8)
             or parallel.decode_context_parallel_size != 1
             or not torch.cuda.is_available()):
         _LOG.warning_once('Shared expert INT8 fusion skipped for parallel or device configuration')
         return
-    if pcp == 4 and (parallel.data_parallel_size != 1
-                     or not config.model_config.enforce_eager
-                     or not parallel.enable_expert_parallel
-                     or parallel.all2all_backend != 'deepep_high_throughput'):
+    if pcp in (4, 8) and (parallel.data_parallel_size != 1
+                          or not config.model_config.enforce_eager
+                          or not parallel.enable_expert_parallel
+                          or parallel.all2all_backend != 'deepep_high_throughput'):
         _LOG.warning_once('Shared expert INT8 fusion skipped for parallel or device configuration')
         return
     arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), 'gcnArchName', '')
@@ -65,17 +68,27 @@ def bind_shared_expert(config, moe):
     except ImportError:
         _LOG.warning_once('Shared expert INT8 fusion skipped because LightOp clamp quantization is unavailable')
         return
-    mlp.forward = partial(_forward, mlp, mlp.forward, fuse_silu_mul_clamp_quant)
+    # PCP8 serves up to 4096 local prefill rows in a 32768-token step.
+    max_rows = 4096 if pcp == 8 else 256
+    mlp.forward = partial(_forward, mlp, mlp.forward, fuse_silu_mul_clamp_quant,
+                          max_rows=max_rows)
+    if pcp == 8:
+        # Avoid HIP event handoffs between the shared INT8 GEMMs and the
+        # routed experts. Core still runs and combines the shared expert.
+        shared = moe.experts.shared_experts
+        if shared is not None and shared._layer is mlp and shared._stream is not None:
+            shared._stream = None
+            _LOG.info_once('HCU DSV4.1 PCP8 MegaMoE shared INT8 uses the main stream')
     _LOG.warning_once('HCU DSV4.1 shared expert INT8 fusion bound to MLP')
 
 
-def _forward(mlp, original, quantize, x):
+def _forward(mlp, original, quantize, x, *, max_rows=256):
     down = mlp.down_proj
     method = down.quant_method
     if (mlp._gateup_scale is not None or x.ndim != 2 or x.dtype != torch.bfloat16
-            or not x.is_cuda or not 1 <= x.shape[0] <= 256
+            or not x.is_cuda or not 1 <= x.shape[0] <= max_rows
             or not method.supports_shared_expert_prequantized(down)):
-        if x.ndim == 2 and 1 <= x.shape[0] <= 256:
+        if x.ndim == 2 and 1 <= x.shape[0] <= max_rows:
             _LOG.warning_once('Shared expert INT8 fallback: shape=%s dtype=%s gateup=%s weight=%s scale=%s',
                            tuple(x.shape), x.dtype, mlp._gateup_scale is not None,
                            tuple(down.weight.shape), tuple(down.weight_scale.shape))

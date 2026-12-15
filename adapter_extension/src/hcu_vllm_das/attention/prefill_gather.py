@@ -50,9 +50,11 @@ def run(vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str) -> Any:
     k, v = kwargs["k"], kwargs["v"]
     if layout == "LBHNC":
         k, v = k.transpose(1, 2), v.transpose(1, 2)
-    capacity = batch * kwargs["max_seqlen_k"]
-    gathered_k = torch.empty((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
-    gathered_v = torch.empty_like(gathered_k)
+    max_k = kwargs["max_seqlen_k"]
+    # Vendor varlen may read masked V lanes in its final 256-token tile.
+    capacity = (batch - 1) * max_k + ((max_k + 255) // 256) * 256
+    gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
+    gathered_v = torch.zeros_like(gathered_k)
     cuk = torch.zeros_like(cuq)
     torch.cumsum(kwargs["seqused_k"], dim=0, out=cuk[1:])
     # Each head slice has a contiguous page/content plane. The official C++

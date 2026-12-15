@@ -119,6 +119,12 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(unit, test_files('portable'))
         self.assertNotIn(device, test_files('portable'))
 
+    def test_e4m3_model_geometry_suite_runs_on_gfx938(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import test_files
+        self.assertIn('tests/vllm033/test_e4m3_attention_hcu.py', test_files('device-gfx938'))
+        self.assertNotIn('tests/vllm033/test_e4m3_attention_hcu.py', test_files('portable'))
+
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import test_files
