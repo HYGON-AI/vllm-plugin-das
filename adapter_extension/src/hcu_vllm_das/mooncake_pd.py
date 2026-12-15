@@ -220,6 +220,7 @@ def apply_to_module(module: ModuleType) -> bool:
             orig_worker_start_load,
             orig_worker_record_send,
             orig_worker_handle_failed,
+            getattr(worker_cls, "_complete_pull_task", None),
         )
     ):
         raise MooncakePDCompatibilityError(
@@ -358,34 +359,23 @@ def apply_to_module(module: ModuleType) -> bool:
         stale_err_reqs = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
-            if (
-                pull_meta is None
-                or not any(group for group in pull_meta.local_block_ids)
-                or pull_meta.d_req_id in abandoned
-            ):
+            if pull_meta is None:
+                continue
+            if not any(pull_meta.local_block_ids) or pull_meta.d_req_id in abandoned:
                 stale_err_reqs.append(req_id)
             else:
                 live_err_reqs.append(req_id)
         if stale_err_reqs:
             logger.warning(
                 "Ignoring stale Mooncake KV receive error for %s: %s. The "
-                "requests are finished/aborted, notification-only, or "
-                "unknown locally, so the failure is not propagated.",
+                "requests are finished, aborted or notification-only.",
                 stale_err_reqs,
                 reason,
             )
             for req_id in stale_err_reqs:
-                pull_meta = pull_metas.get(req_id)
-                if pull_meta is None:
-                    continue
-                has_blocks = any(group for group in pull_meta.local_block_ids)
-                if pull_meta.pull_tasks_count > 1:
-                    pull_meta.pull_tasks_count -= 1
-                    continue
-                pull_metas.pop(req_id, None)
-                pull_meta.pull_tasks_count = 0
-                if has_blocks:
-                    self.finished_recving_reqs.add(pull_meta.d_req_id)
+                pull_meta = pull_metas.pop(req_id, None)
+                if pull_meta is not None:
+                    self._complete_pull_task(pull_meta)
         if live_err_reqs:
             return orig_worker_handle_failed(self, pull_metas, live_err_reqs, reason)
 

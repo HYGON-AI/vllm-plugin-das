@@ -338,41 +338,97 @@ def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
     assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
 
 
-def test_buffer_capacity_auto_sizing_never_exceeds_int_max():
-    int_max = (1 << 31) - 1
+class _EP16Config:
+    def __init__(self, sms, recv_tokens=512, rdma_bytes=256 << 20):
+        self.sms = sms
+        self.recv_tokens = recv_tokens
+        self.rdma_bytes = rdma_bytes
 
-    class _Cfg:
-        def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
-            return 2_202_999_424
+    def get_nvl_buffer_size_hint(self, hidden_bytes, num_ranks):
+        assert num_ranks == 16
+        per_lane = self.recv_tokens * (hidden_bytes + 1544) + 28
+        return ((self.sms // 3 * 8 * per_lane + 127) // 128) * 128
 
-        def get_rdma_buffer_size_hint(self, hidden_bytes, num_ranks):
-            return 2_300_000_000
+    def get_rdma_buffer_size_hint(self, hidden_bytes, num_ranks):
+        return self.rdma_bytes
 
-    class _Buf:
-        @staticmethod
-        def get_dispatch_config(num_ranks):
-            return _Cfg()
 
-        @staticmethod
-        def get_combine_config(num_ranks):
-            return _Cfg()
+@pytest.mark.parametrize("initial_mib", [1024, 2000])
+def test_ep16_sm90_conservative_hint_still_fits(initial_mib):
+    dispatch = _EP16Config(90)
+    assert dispatch.get_nvl_buffer_size_hint(16384, 16) == 2_202_999_424
+    buffer = SimpleNamespace(
+        get_dispatch_config=lambda ranks: dispatch,
+        get_combine_config=lambda ranks: _EP16Config(90, 128),
+    )
+    manager = SimpleNamespace(world_size=16, hidden_bytes=16384, top_k=8)
+    kwargs = {"num_nvl_bytes": initial_mib << 20, "num_rdma_bytes": 256 << 20}
+    deepep_ht_sm._ensure_buffer_capacity(
+        manager, SimpleNamespace(Buffer=buffer), kwargs, 90
+    )
+    assert 2_022_119_040 <= kwargs["num_nvl_bytes"] < (1 << 31) - 1
+    assert kwargs["num_nvl_bytes"] == (2000 if initial_mib == 2000 else 2046) << 20
+    assert kwargs["num_rdma_bytes"] == 256 << 20
 
-    fake_deep_ep = SimpleNamespace(Buffer=_Buf)
-    manager = SimpleNamespace(world_size=16, hidden_bytes=8192 * 2)
 
-    # User-provided 2000 MiB buffer must not be pushed above INT_MAX.
-    kwargs_user = {
-        "num_nvl_bytes": 2000 * 1024 * 1024,
-        "num_rdma_bytes": 256 * 1024 * 1024,
-    }
-    deepep_ht_sm._ensure_buffer_capacity(manager, fake_deep_ep, kwargs_user, sms=90)
-    assert 2000 * 1024 * 1024 <= kwargs_user["num_nvl_bytes"] < int_max
-    assert kwargs_user["num_nvl_bytes"] % (2 * 1024 * 1024) == 0
-    assert 256 * 1024 * 1024 <= kwargs_user["num_rdma_bytes"] < int_max
-    assert kwargs_user["num_rdma_bytes"] % (2 * 1024 * 1024) == 0
+@pytest.mark.parametrize(
+    ("phase", "required"), [("dispatch", 2_156_926_976), ("combine", 2_152_732_672)]
+)
+def test_ep16_sm96_rejected_before_buffer_creation(monkeypatch, phase, required):
+    class Buffer:
+        num_sms = 24
 
-    # Default 1024 MiB buffer is raised safely below INT_MAX.
-    kwargs_default = {"num_nvl_bytes": 1024 * 1024 * 1024, "num_rdma_bytes": 0}
-    deepep_ht_sm._ensure_buffer_capacity(manager, fake_deep_ep, kwargs_default, sms=90)
-    assert kwargs_default["num_nvl_bytes"] == deepep_ht_sm._MAX_AUTO_BUFFER_BYTES
-    assert kwargs_default["num_nvl_bytes"] < int_max
+        @classmethod
+        def set_num_sms(cls, sms):
+            cls.num_sms = sms
+
+        @classmethod
+        def get_dispatch_config(cls, ranks):
+            return _EP16Config(cls.num_sms, 512 if phase == "dispatch" else 128)
+
+        @classmethod
+        def get_combine_config(cls, ranks):
+            return _EP16Config(cls.num_sms, 512 if phase == "combine" else 128)
+
+    class Manager:
+        world_size = 16
+        hidden_bytes = 16384
+        top_k = 8
+        num_sms = 20
+
+        def _make_all2all_kwargs(self):
+            return {"num_nvl_bytes": 2000 << 20, "num_rdma_bytes": 256 << 20}
+
+        def set_num_sms(self, sms):
+            Buffer.set_num_sms(sms)
+
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", "96")
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(Buffer=Buffer))
+    module = ModuleType(deepep_ht_sm.TARGET_MODULE)
+    module.DeepEPHTAll2AllManager = Manager
+    deepep_ht_sm.apply_to_module(module)
+    manager = Manager()
+    with pytest.raises(
+        ValueError, match=rf"{phase} num_nvl_bytes.*required={required}.*sms=96"
+    ):
+        manager._make_all2all_kwargs()
+    assert manager.num_sms == 20
+    assert Buffer.num_sms == 24
+
+
+@pytest.mark.parametrize("rdma_bytes", [0, 256 << 20])
+def test_unverified_oversized_hint_is_not_silently_clamped(rdma_bytes):
+    config = _EP16Config(90, rdma_bytes=2_300_000_000)
+    buffer = SimpleNamespace(
+        get_dispatch_config=lambda ranks: config,
+        get_combine_config=lambda ranks: config,
+    )
+    manager = SimpleNamespace(world_size=16, hidden_bytes=16384, top_k=8)
+    kwargs = {"num_nvl_bytes": 1024 << 20, "num_rdma_bytes": rdma_bytes}
+    kind = "num_rdma_bytes" if rdma_bytes else "num_nvl_bytes"
+    with pytest.raises(ValueError, match=rf"{kind}.*VLLM_HCU_DEEPEP_NUM_SMS"):
+        deepep_ht_sm._ensure_buffer_capacity(
+            manager, SimpleNamespace(Buffer=buffer), kwargs, 90
+        )
+    assert kwargs == {"num_nvl_bytes": 1024 << 20, "num_rdma_bytes": rdma_bytes}
