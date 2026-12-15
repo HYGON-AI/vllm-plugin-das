@@ -360,7 +360,10 @@ def test_ray_dp_preserves_driver_mode(monkeypatch, mode, master, expected):
     assert overlap.shared_mode() == expected
 
 
-@pytest.mark.parametrize('fail_at', ['gate', 'router', 'expert', 'combine', 'occupied', 'no_launch', 'cleanup_error'])
+@pytest.mark.parametrize('fail_at', [
+    'shared', 'record', 'gate', 'router', 'expert', 'combine', 'occupied', 'no_launch',
+    'cleanup_error', 'sync_error',
+])
 def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
     from contextlib import nullcontext
     from vllm.model_executor.layers.fused_moe.runner import moe_runner, shared_experts
@@ -380,7 +383,10 @@ def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
 
         def __call__(self, x):
             calls.append('shared')
-            return 3 * x
+            out = 3 * x
+            if fail_at in ('shared', 'sync_error'):
+                raise ValueError('shared')
+            return out
 
     class Method:
         _backend = 'deepep_low_latency'
@@ -394,15 +400,25 @@ def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
     torch.nn.Module.__init__(shared)
     shared._layer = Layer()
     shared.enable_dbo = False
-    shared._stream = 'aux'
+    def synchronize():
+        calls.append('sync')
+        if fail_at == 'sync_error':
+            raise RuntimeError('sync failed')
+
+    shared._stream = NS(synchronize=synchronize)
     shared._output = [None, None]
     shared._input_ready_event = [NS(record=lambda _: None, wait=lambda _: None)]
+
+    def record(_):
+        if fail_at == 'record':
+            raise ValueError('record')
+
     def wait(_):
         calls.append('wait')
         if fail_at == 'cleanup_error':
             raise RuntimeError('cleanup failed')
 
-    shared._output_ready_event = [NS(record=lambda _: None, wait=wait)]
+    shared._output_ready_event = [NS(record=record, wait=wait)]
     order = shared_experts.SharedExpertsOrder
     shared._determine_shared_experts_order = lambda _: (
         order.NO_OVERLAP if fail_at == 'no_launch' else order.MK_INTERNAL_OVERLAPPED)
@@ -434,13 +450,20 @@ def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
         assert shared._output[0] is x and not calls
         shared._output[0] = None
     else:
-        error = 'gate' if fail_at in ('no_launch', 'cleanup_error') else fail_at
+        error = {'no_launch': 'gate', 'cleanup_error': 'gate', 'sync_error': 'shared'}.get(fail_at, fail_at)
         with pytest.raises(ValueError, match=error) as caught:
             runner._forward_impl(x, x, x)
         if fail_at == 'cleanup_error':
             assert 'cleanup failed' in caught.value.__notes__[0]
+        if fail_at == 'sync_error':
+            assert 'sync failed' in caught.value.__notes__[0]
         assert shared._output[0] is None
-        assert calls == ([] if fail_at == 'no_launch' else ['shared', 'wait'])
+        if fail_at in ('shared', 'record', 'sync_error'):
+            assert calls == ['shared', 'sync']
+        elif fail_at == 'cleanup_error':
+            assert calls == ['shared', 'wait', 'sync']
+        else:
+            assert calls == ([] if fail_at == 'no_launch' else ['shared', 'wait'])
     calls.clear()
     fail_at = None
     result, routed = runner._forward_impl(x, x, x)

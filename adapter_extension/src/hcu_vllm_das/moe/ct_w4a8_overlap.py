@@ -182,11 +182,30 @@ def _bind_aux_cleanup(runner, shared):
     idle = object()
     pending = ContextVar("hcu_ct_aux_output", default=idle)
 
+    def drain_stream(error):
+        # A failed launch may have queued reads without recording its ready
+        # event. Only the exceptional path needs to drain the stream itself.
+        try:
+            shared._stream.synchronize()
+        except Exception as cleanup_error:
+            error.add_note(f"Shared expert synchronization failed: {cleanup_error}")
+
     @wraps(launch)
     def maybe_launch(*args, **kwargs):
-        started = launch(*args, **kwargs)
+        idx = shared._output_idx
+        if shared._output[idx] is not None:
+            # Preserve Core's assertion and the previous owner's output.
+            return launch(*args, **kwargs)
+        try:
+            started = launch(*args, **kwargs)
+        except BaseException as error:
+            # Either the MLP or recording its completion event can fail.
+            try:
+                drain_stream(error)
+            finally:
+                shared._output[idx] = None
+            raise
         if started and pending.get() is not idle:
-            idx = shared._output_idx
             pending.set((idx, shared._output[idx]))
         return started
 
@@ -205,6 +224,7 @@ def _bind_aux_cleanup(runner, shared):
                         shared.wait()
                     except Exception as cleanup_error:
                         error.add_note(f"Shared expert wait failed: {cleanup_error}")
+                        drain_stream(error)
                     finally:
                         shared._output[idx] = None
             raise
