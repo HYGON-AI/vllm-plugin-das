@@ -23,6 +23,10 @@ For v0.33, `adapter_extension` is the production project; repository-root
 
 For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
 
+For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
+[shared registration and dispatch checks](references/dsv4-coactivation.md).
+Do not register competing model wrappers or runner factories.
+
 ## Hy3 Channel INT8 EP8
 
 For Hy3-Channel-INT8-w8a8, read [Hy3 EP8 ownership and fallback](references/hy3-int8-ep8.md).
@@ -54,6 +58,15 @@ execution. Keep its real-weight serving and full-evaluation gates separate.
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## Choose an owner before carrying a patch
+
+For V4 DeepEP auto transport and the Core breakable Graph boundary, read
+[transport ownership and gates](references/dsv4-deepep-auto-v033.md).
+Retain the official capture descriptors and the shared-expert replay lifetime.
+
+For V4 mixed SlimQuant INT4 experts and INT8 attention/shared projections, read
+[the scoped implementation and qualification](references/dsv4-mixed-slimquant-v033.md).
+Keep DP8/EP8, DeepEP auto, E4M3 and probabilistic DSpark5 unchanged. Full
+HumanEval is 160/164 on both v0.28 and this locally validated v0.33 source pair.
 
 For DeepSeek-R1-Distill-Qwen-32B, read [the scoped dense port](references/distill-qwen-v033.md).
 Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
