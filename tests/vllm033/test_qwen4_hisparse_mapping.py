@@ -38,3 +38,46 @@ def test_two_request_mapping_must_cover_every_row(ids):
             reader.decode(*args)
         handle.swap_in.assert_not_called()
         reader.read.assert_not_called()
+
+
+def _config():
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, data_parallel_size=1, pipeline_parallel_size=1,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_match_unit=None,
+            enable_mamba_shared_prefix_checkpoint=False,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+    )
+
+
+@pytest.mark.parametrize("capacity", [True, 2048, 8192, 8204, 8257, 16448])
+def test_hisparse_capacity_accounts_for_mtp_union_and_page_alignment(capacity):
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry
+
+    with pytest.raises(ValueError, match="device_buffer_size"):
+        geometry(_config(), "fp8_e5m2", {"device_buffer_size": capacity})
+
+
+def test_hisparse_config_is_local_and_requires_whole_page_reuse():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry
+
+    options = {"device_buffer_size": 8256}
+    cfg = _config()
+    assert geometry(cfg, "fp8_e5m2", options) == (64, 8256, 4)
+    with pytest.raises(ValueError, match="E5M2"):
+        geometry(cfg, "fp8_e4m3", options)
+    cfg.cache_config.prefix_match_unit = 16
+    with pytest.raises(ValueError, match="whole-block"):
+        geometry(cfg, "fp8_e5m2", options)
+    cfg.cache_config.prefix_match_unit = None
+    cfg.kv_transfer_config = object()
+    with pytest.raises(ValueError, match="local"):
+        geometry(cfg, "fp8_e5m2", options)
+    cfg.kv_transfer_config = None
+    cfg.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="TP1"):
+        geometry(cfg, "fp8_e5m2", options)

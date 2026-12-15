@@ -112,6 +112,11 @@ def install():
                    reduce_results=True, prefix=""):
         cache = vllm_config.cache_config
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
+        options = (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
+        if options is not None:
+            from .qwen4_host_cache import QsaHostCache, geometry
+
+            shape = geometry(vllm_config, kv_cache_dtype, options)
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
         if fp8_arch is not None:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -143,6 +148,12 @@ def install():
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             # The fused Core preparation stores BF16 rows directly.
             self.use_fused_qsa_prepare = False
+            if options is not None:
+                if (self.num_kv_heads != 2 or self.head_dim != 256
+                        or self.indexer.token_topk != 2048 or self.indexer.compress_ratio != 4):
+                    raise ValueError("Qwen4 HCU HiSparse requires 2 KV heads, D256 and 2048x4 QSA")
+                current = torch.device("cuda", torch.cuda.current_device())
+                self.impl._hcu_hisparse = QsaHostCache(*shape, current)
         elif (
             cache is not None
             and cache.cache_dtype in ("auto", "bfloat16")
@@ -186,6 +197,10 @@ def install():
                 layer._k_scale, layer._v_scale,
             )
 
+            host = getattr(self, "_hcu_hisparse", None)
+            if host is not None:
+                host.publish(kv_cache, slot_mapping)
+
     @wraps(run_attention)
     def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
                token_to_req, output_scale=None, output_block_scale=None):
@@ -206,6 +221,16 @@ def install():
         if n:
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             logical_indices = layer.topk_indices_buffer[:n]
+            host = getattr(self, "_hcu_hisparse", None)
+            if (host is not None and n <= host.max_rows
+                    and 0 < attn_metadata.max_query_len <= host.rows_per_request):
+                host.decode(
+                    query[:n], logical_indices, token_to_req[:n], attn_metadata.block_table,
+                    output[:n], layer._k_scale, layer._v_scale,
+                )
+                return output
+            if host is not None:
+                host.report_once()
             max_seq_len = attn_metadata.max_seq_len
             if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
                 # The native selector packs valid tokens, including the causal

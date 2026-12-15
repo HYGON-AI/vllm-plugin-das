@@ -117,3 +117,57 @@ def test_qwen4_hisparse_core_handle():
     torch.testing.assert_close(logical, original)
     torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)
     assert runtime.index_group.shared_topk.swap_counts.item() == 1
+
+
+@torch.inference_mode()
+def test_qwen4_host_cache_replay_rewrite_and_padding():
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    hot = QsaHostCache(2, 8256, 4, dev)
+    cache = torch.zeros((5, 2, 1120, 512), device=dev, dtype=torch.uint8)
+    slots = torch.tensor([1120, 2240, -1], device=dev)
+    ids = torch.tensor([0, 1, 0], dtype=torch.int32, device=dev)
+    table = torch.tensor([[1], [2]], dtype=torch.int32, device=dev)
+    indices = torch.full((3, 2051), -1, device=dev, dtype=torch.int32)
+    indices[:, 0] = 0
+    q = torch.ones((3, 16, 256), device=dev, dtype=torch.bfloat16)
+    scale = torch.tensor(1.0, device=dev)
+    out = torch.empty_like(q)
+
+    def forward():
+        hot.publish(cache, slots)
+        hot.decode(q, indices, ids, table, out, scale, scale)
+
+    forward()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward()
+    for value in (2, 4):
+        cache[1, :, 0].view(torch.float8_e5m2).fill_(value)
+        cache[2, :, 0].view(torch.float8_e5m2).fill_(value + 1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert hot.host[1120].view(torch.float8_e5m2).float().eq(value).all()
+        assert out[0].eq(value).all()
+        assert out[1].eq(value + 1).all()
+        assert hot.stats[0].item() > 0
+    # The next writes leave both selected physical rows untouched.
+    slots[:2].add_(1)
+    before = hot.stats[0].item()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert hot.stats[0].item() == before
+    assert out[0].eq(4).all() and out[1].eq(5).all()
+
+    # V2 drops the profiling graph and its small cache before binding the
+    # production cache. An unrelated live cache cannot supersede this one.
+    real_cache = torch.zeros((7, 2, 1120, 512), device=dev, dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="live cache"):
+        hot.bind(real_cache)
+    del graph, cache
+    hot.bind(real_cache)
+    assert hot.mapped.eq(-1).all()
+    assert hot.stats.eq(0).all()
+    assert hot.host.shape[0] == 7 * 1120 + 1
