@@ -156,7 +156,8 @@ def _qualify_dspark_markov(context):
         return
     speculator = getattr(context.worker.model_runner, 'speculator', None)
     model = getattr(speculator, 'model', None)
-    if not getattr(model, '_hcu_markov_pointwise', False):
+    if not (getattr(model, '_hcu_markov_pointwise', False)
+            or getattr(model, '_hcu_markov_int8_fused', False)):
         return
     from .dspark_greedy_admission import qualify_markov
 

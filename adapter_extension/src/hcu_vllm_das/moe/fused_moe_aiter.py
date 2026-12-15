@@ -286,10 +286,22 @@ def apply_aiter_int8_moe(
         raise ValueError("AITER INT8 MoE top-k weights and IDs must match")
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
+    clamp_limit = getattr(moe_config, "swiglu_limit", None)
+    clamped = clamp_limit not in (None, 0.0)
+    if clamped:
+        from .int8_experts import config_rejection, is_deepseek_v4_clamped_profile
+
+        if (not is_deepseek_v4_clamped_profile(moe_config)
+                or config_rejection(moe_config) is not None):
+            raise ValueError("AITER INT8 clamp10 requires the exact DeepSeekV4 gfx936/gfx938 EP8 profile")
     problem = (m, e, n1, n2, k, top_k)
     if asm_only and required_vendor_solution is not None:
         raise ValueError("AITER ASM and an explicit vendor solution are mutually exclusive")
     solution_request = "asm" if asm_only else required_vendor_solution
+    if clamped:
+        if solution_request not in (None, "triton"):
+            raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
+        solution_request = "triton"
     api = _load_aiter_api()
     found, selected = api.get_config(
         m,
@@ -417,6 +429,8 @@ def apply_aiter_int8_moe(
             f"AITER {required_vendor_solution} has no compatible raw W8A8 config for {problem}"
         )
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
+        if clamped:
+            raise ValueError("DeepSeekV4 clamp10 has no admissible public AITER Triton plan")
         reason = (
             "config-miss"
             if not found
@@ -440,7 +454,11 @@ def apply_aiter_int8_moe(
         )
 
     # ASM has a second admission check against the actual native stage API.
-    if solution != "asm":
+    if clamped:
+        if solution != "triton":
+            raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
+        _record_once(logging.INFO, "selected:deepseek-v4-clamp10", problem, solution, selected)
+    elif solution != "asm":
         event = "selected-vendor-required" if required_vendor_solution else "selected"
         _record_once(logging.INFO, event, problem, solution, selected)
     return api.aiter_moe(
@@ -466,6 +484,7 @@ def apply_aiter_int8_moe(
         use_weight_shuffle=False,
         output_dtype=output_dtype,
         **({"require_asm": True} if required_vendor_solution == "asm" else {}),
+        **({"gemm1_limit": clamp_limit} if clamped else {}),
         **({"output": output} if output is not None else {}),
     )
 
