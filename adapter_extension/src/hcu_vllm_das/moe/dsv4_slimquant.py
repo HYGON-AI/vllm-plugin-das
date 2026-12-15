@@ -70,6 +70,9 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
                                         intermediate_size_per_partition,
                                         extra_weight_attrs.get("weight_loader"), extra_weight_attrs)
 
+    def validate_weight_update(self, layer, *, operation):
+        raise RuntimeError(f"V4 packed experts do not support {operation}; restart the worker")
+
     def get_fused_moe_quant_config(self, layer):
         if self._weights is None:
             return None

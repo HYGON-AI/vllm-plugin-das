@@ -1,6 +1,7 @@
 """Load signed packed V4 experts without changing the checkpoint scale domain."""
 
 from dataclasses import dataclass
+from weakref import ref
 
 import torch
 from torch.nn import Parameter
@@ -27,6 +28,8 @@ class SlimQuantWeights:
         if hidden % 512 or intermediate % 256 or not callable(loader):
             raise ValueError("V4 HIPC requires aligned dimensions and the Core expert loader")
         self.layer = layer
+        self.loader = loader
+        owner_ref = ref(self)
         self.state = "loading"
         self.shape = experts, hidden, intermediate
         self.loaded = set()
@@ -43,10 +46,12 @@ class SlimQuantWeights:
             layer.register_parameter(name, parameter)
 
             def load(param, loaded_weight, weight_name, shard_id, expert_id,
-                     return_success=False, *, parameter_name=name, expected_parameter=parameter):
-                if self.state != "loading":
+                     return_success=False, *, parameter_name=name, expected_parameter=ref(parameter)):
+                owner = owner_ref()
+                if owner is None or owner.state != "loading":
                     raise RuntimeError("V4 expert reload after packing requires a new worker")
-                if param is not expected_parameter or getattr(layer, parameter_name) is not param:
+                layer = owner.layer
+                if param is not expected_parameter() or getattr(layer, parameter_name) is not param:
                     raise ValueError("V4 loader received a foreign parameter")
                 if shard_id not in ("w1", "w2", "w3"):
                     raise ValueError("V4 loader received an unknown expert projection")
@@ -64,11 +69,11 @@ class SlimQuantWeights:
                 local = layer._map_global_expert_id_to_local_expert_id(expert_id)
                 if local != -1 and not 0 <= local < experts:
                     raise ValueError("V4 global-to-local expert mapping exceeds loaded storage")
-                success = loader(param, loaded_weight, weight_name, shard_id, expert_id, True)
+                success = owner.loader(param, loaded_weight, weight_name, shard_id, expert_id, True)
                 if success is not (local != -1):
                     raise RuntimeError("V4 Core loader disagrees with expert ownership")
                 if success:
-                    self.loaded.add((parameter_name, local, shard_id))
+                    owner.loaded.add((parameter_name, local, shard_id))
                 return success if return_success else None
 
             attrs = {key: value for key, value in extra_attrs.items()

@@ -103,6 +103,43 @@ def test_core_loader_and_pack_preserve_signed_bytes_and_raw_scales(rank):
         load_expert(layer, rank)
 
 
+def test_core_reload_metadata_does_not_retain_packed_layers():
+    import gc
+    import weakref
+    from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+
+    def build():
+        layer, weights = layer_and_weights()
+        layer.quant_method._weights = weights
+        record_metadata_for_reloading(layer)
+        load_expert(layer, 0)
+        weights.pack(SimpleNamespace(pack=lambda tensor: tensor,
+                                    view_n32=lambda tensor: tensor.view(
+                                        1, tensor.shape[2] // 32, tensor.shape[1] // 32, 4, 32, 8)))
+        return weakref.ref(layer), weakref.ref(layer.w13_weight)
+
+    refs = [build() for _ in range(4)]
+    gc.collect()
+    assert all(reference() is None for pair in refs for reference in pair)
+
+
+@pytest.mark.parametrize('operation', ['checkpoint_reload', 'kernel_reload', 'weight_transfer'])
+def test_preflight_rejects_updates_before_parameter_replacement(operation):
+    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+    from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
+
+    layer, weights = layer_and_weights()
+    layer.quant_method = object.__new__(HcuDSV4SlimQuantMoEMethod)
+    layer.quant_method._weights = weights
+    load_expert(layer, 0)
+    before = {name: (param, param.clone()) for name, param in layer.named_parameters()}
+    with pytest.raises(RuntimeError, match=operation):
+        validate_model_weight_update(layer, operation=operation)
+    for name, (param, data) in before.items():
+        assert getattr(layer, name) is param and param.device == data.device
+        assert torch.equal(param, data)
+
+
 def test_incomplete_checkpoint_cannot_pack():
     _, weights = layer_and_weights()
     with pytest.raises(ValueError, match="missing"):
