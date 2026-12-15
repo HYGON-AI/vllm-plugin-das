@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM4 BF16 NN layout, preserving Core parameter shapes and TP loaders."""
 import logging
+import weakref
 from hcu_adapter.extensions import ExtensionSpec
 
 OWNER = "glm4-bf16-linear-nn"
 FACTOR = "VLLM_HCU_GLM4_NN_POLICY"
 _active = False
 _compile_publication = None
-_layout_publications = []
+_layout_publications = {}
 LAYOUT_CONFIG = "hcu_glm4_nn_layout"
 _log = logging.getLogger(__name__)
 
@@ -184,7 +185,10 @@ def applies_to(context):
         return False
     from hcu_adapter.bridges.vllm import detect_hcu
     detected = detect_hcu()
-    return bool(detected.detected and detected.architecture == "gfx936")
+    if not detected.detected or detected.architecture != "gfx936":
+        return False
+    from vllm import envs
+    return cfg.parallel_config.pipeline_parallel_size == 1 and not envs.VLLM_BATCH_INVARIANT
 
 
 def _publish_layout(config, names):
@@ -195,14 +199,24 @@ def _publish_layout(config, names):
         raise RuntimeError("GLM4 NN requires dict additional_config for its compile policy")
     policy = dict(layout="nn-v1", worker=getattr(config.parallel_config, "worker_cls", None),
                   layers=sorted(names))
-    previous = next((record for record in _layout_publications if record[0] is config), None)
-    if LAYOUT_CONFIG in metadata and (
-        previous is None or metadata[LAYOUT_CONFIG] != previous[1] or policy != previous[1]
-    ):
+    key = id(config)
+    previous = _layout_publications.get(key)
+    if previous is not None:
+        if (previous[0]() is not config or metadata.get(LAYOUT_CONFIG) != previous[1]
+                or policy != previous[1]):
+            raise RuntimeError("GLM4 NN layout compile policy changed owner; restart")
+        return
+    if LAYOUT_CONFIG in metadata:
         raise RuntimeError("GLM4 NN layout compile policy changed owner; restart")
+
+    def discard(reference):
+        record = _layout_publications.get(key)
+        if record is not None and record[0] is reference:
+            del _layout_publications[key]
+
+    reference = weakref.ref(config, discard)
     config.additional_config = dict(metadata, **{LAYOUT_CONFIG: policy})
-    if previous is None:
-        _layout_publications.append((config, dict(policy, layers=list(policy['layers']))))
+    _layout_publications[key] = reference, dict(policy, layers=list(policy["layers"]))
 
 
 def after_load(context):
@@ -210,11 +224,6 @@ def after_load(context):
         return
     cfg = context.vllm_config
     import torch
-    from vllm import envs
-    if envs.VLLM_BATCH_INVARIANT:
-        raise RuntimeError("GLM4 NN is not qualified for batch-invariant execution")
-    if getattr(cfg.parallel_config, "pipeline_parallel_size", 1) != 1:
-        raise RuntimeError("GLM4 NN is qualified only for PP1")
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     runner = context.worker.model_runner
     model = runner.model
@@ -274,7 +283,10 @@ def check_health():
             or registry.get(FACTOR) is not identity
             or identity() != policy):
         raise RuntimeError("GLM4 NN compile policy changed owner; restart")
-    for config, layout in _layout_publications:
+    for reference, layout in tuple(_layout_publications.values()):
+        config = reference()
+        if config is None:
+            continue
         metadata = getattr(config, "additional_config", None)
         if (not isinstance(metadata, dict) or metadata.get(LAYOUT_CONFIG) != layout
                 or getattr(config.parallel_config, "worker_cls", None) != layout['worker']):

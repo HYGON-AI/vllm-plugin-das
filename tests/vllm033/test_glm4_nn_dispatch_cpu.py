@@ -64,6 +64,27 @@ def test_selected_owner_still_requires_supported_host_loading(
         vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
 
 
+@pytest.mark.parametrize("pp,batch_invariant", [(2, False), (1, True), (2, True)])
+def test_gfx936_unsupported_modes_skip_adapter_admission(worker, monkeypatch, pp, batch_invariant):
+    import torch
+    from vllm import envs
+
+    config = worker.vllm_config
+    config.model_config.hf_config.model_type = "glm4"
+    config.model_config.dtype = torch.bfloat16
+    config.parallel_config.enable_elastic_ep = False
+    config.parallel_config.pipeline_parallel_size = pp
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
+                        lambda: SimpleNamespace(detected=True, architecture="gfx936"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    monkeypatch.setattr(vllm_model_load, "require_post_model_load",
+                        lambda config: pytest.fail("Core execution reached NN admission"))
+    vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
+    assert not hasattr(config, "additional_config")
+    glm4_nn.check_health()
+
+
 def test_sleep_mode_skips_the_callback_before_host_or_model_access(worker, monkeypatch):
     worker.vllm_config.model_config.hf_config.model_type = "glm4"
     worker.vllm_config.model_config.enable_sleep_mode = True

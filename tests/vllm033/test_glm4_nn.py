@@ -27,6 +27,7 @@ def test_ipc_admission_preserves_zero_copy_pointer_and_copy_independence(monkeyp
     dispatch = projection.quant_method._gemm_impl
     config = NS(model_config=NS(hf_config=NS(model_type='glm4'), runner_type='generate',
                                quantization=None, dtype=torch.bfloat16),
+                parallel_config=NS(pipeline_parallel_size=1),
                 load_config=NS(load_format='ipc_cache', model_loader_extra_config=(
                     {} if mode is None else {'mode': mode})))
     monkeypatch.setattr('hcu_adapter.bridges.vllm.detect_hcu',

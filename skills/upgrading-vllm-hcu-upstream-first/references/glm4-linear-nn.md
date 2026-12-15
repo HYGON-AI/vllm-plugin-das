@@ -64,8 +64,12 @@ Boundary regressions also cover singleton Linear dimensions, tied-weight
 export/reload, unsupported shared-storage views, and offload callback exclusion.
 Check hardware admission before NN-only execution restrictions. Non-gfx936 or
 undetected hardware must return without rejecting Core PP or batch-invariant
-execution and without accessing the worker model. Admitted BF16 gfx936 still
-rejects PP>1 and batch-invariant execution. The source CI tier runs
+execution and without accessing the worker model. On gfx936, PP>1 or
+batch-invariant execution also stays on Core: decline the callback before
+Adapter admission, without packing, installing export hooks or publishing an NN
+layout. Track each live config by weak reference so engine teardown releases
+its health-check record while other active layouts remain protected.
+The source CI tier runs
 `tests/vllm033/test_glm4_nn_admission.py` without Torch/Core/device dependencies;
 these control-flow contracts do not replace the historical model accuracy gate.
 When registering `das_hcu_glm4_nn`, keep the exact `EXPECTED_ENTRY_POINTS`

@@ -9,6 +9,10 @@ from unittest.mock import Mock
 import pytest
 
 
+class _Config(SimpleNamespace):
+    pass
+
+
 @pytest.fixture
 def admission(monkeypatch):
     names = (
@@ -40,7 +44,7 @@ def admission(monkeypatch):
     monkeypatch.setattr(policy, "pack_linear", pack)
     exporter = Mock()
     monkeypatch.setattr(policy, "_install_sharded_state_export", exporter)
-    config = SimpleNamespace(
+    config = _Config(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm4"),
                                      quantization=None, dtype=modules["torch"].bfloat16,
                                      runner_type="generate"),
@@ -104,20 +108,23 @@ def test_non_admitted_hardware_preserves_core_modes(
     admission.pack.assert_not_called()
 
 
-@pytest.mark.parametrize("batch_invariant,pipeline_parallel_size,error", [
-    (True, 1, "batch-invariant"), (False, 2, "PP1"),
+@pytest.mark.parametrize("batch_invariant,pipeline_parallel_size", [
+    (True, 1), (False, 2), (True, 2),
 ])
-def test_admitted_gfx936_retains_execution_mode_restrictions(
-    admission, batch_invariant, pipeline_parallel_size, error,
+def test_gfx936_preserves_core_for_unsupported_nn_modes(
+    admission, batch_invariant, pipeline_parallel_size,
 ):
     admission.envs.VLLM_BATCH_INVARIANT = batch_invariant
     admission.config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
 
-    with pytest.raises(RuntimeError, match=error):
-        admission.policy.after_load(admission.context)
+    admission.config.additional_config = {"unrelated": "preserved"}
+    assert not admission.policy.applies_to(admission.context)
+    admission.policy.after_load(admission.context)
 
-    admission.detector.assert_called_once_with()
     admission.pack.assert_not_called()
+    admission.exporter.assert_not_called()
+    assert admission.config.additional_config == {"unrelated": "preserved"}
+    assert not admission.policy._layout_publications
 
 
 def test_admitted_gfx936_pp1_still_packs_core_linear(admission):
