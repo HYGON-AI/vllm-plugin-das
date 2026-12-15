@@ -10,7 +10,7 @@ from hcu_vllm_das import environment
 from hcu_vllm_das.moe import ct_w4a8_overlap as overlap
 
 
-@pytest.mark.parametrize('value,expected', [(None, 'off'), ('off', 'off'),
+@pytest.mark.parametrize('value,expected', [(None, 'aux'), ('off', 'off'),
     ('aux', 'aux'), ('dispatch', 'dispatch'), (' AUX ', 'aux')])
 def test_effective_mode_and_compile_factor(monkeypatch, value, expected):
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
@@ -240,6 +240,9 @@ def test_actual_aot_hash_distinguishes_effective_overlap_modes(monkeypatch):
         hashes[mode] = aot_compile_hash_factors(cfg)
     assert hashes['off'] != hashes['aux']
     assert hashes['aux'] != hashes['dispatch']
+    monkeypatch.delenv('HCU_DSV41_LL_SHARED_OVERLAP')
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS')
+    assert aot_compile_hash_factors(cfg) == hashes['aux']
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
     monkeypatch.setenv('HCU_DSV41_LL_SHARED_OVERLAP', 'off')
     disabled = aot_compile_hash_factors(cfg)
@@ -248,13 +251,14 @@ def test_actual_aot_hash_distinguishes_effective_overlap_modes(monkeypatch):
         assert aot_compile_hash_factors(cfg) == disabled
 
 
-@pytest.mark.parametrize('guard', [None, 'ht', 'draft', 'dbo', 'no_stream', 'tp', 'reduce', 'sequence_parallel'])
+@pytest.mark.parametrize('guard', [None, 'ht', 'draft', 'dbo', 'no_stream', 'tp', 'reduce', 'sequence_parallel', 'no_launch', 'no_wait'])
 def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, guard):
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
     from vllm.models.deepseek_v4.amd import model as native_model
     from hcu_vllm_das.quantization import ct_w4a8_method
     s = scheduling
-    monkeypatch.setenv('HCU_DSV41_LL_SHARED_OVERLAP', 'aux')
+    monkeypatch.delenv('HCU_DSV41_LL_SHARED_OVERLAP')
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS')
     class Method:
         _backend = 'deepep_low_latency'
         moe = NS(num_experts=384)
@@ -271,7 +275,7 @@ def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, 
     method, layer, runner = Method(), Layer(), Runner()
     shared = NS(enable_dbo=False, _stream='aux', _layer=layer,
                 _determine_shared_experts_order=lambda _: s.order.MK_INTERNAL_OVERLAPPED,
-                maybe_forward_async=lambda _: False)
+                maybe_forward_async=lambda _: False, wait=lambda: None)
     runner.routed_experts = NS(quant_method=method)
     runner.shared_experts = shared
     if guard == 'ht':
@@ -282,6 +286,10 @@ def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, 
         shared.enable_dbo = True
     elif guard == 'no_stream':
         shared._stream = None
+    elif guard == 'no_launch':
+        shared.maybe_forward_async = None
+    elif guard == 'no_wait':
+        shared.wait = None
     elif guard == 'tp':
         layer.gate_up_proj.tp_size = 2
     elif guard == 'reduce':
@@ -292,11 +300,28 @@ def test_model_binding_is_owned_guarded_and_idempotent(scheduling, monkeypatch, 
     overlap.bind_shared_overlap(model)
     if guard:
         assert not hasattr(shared, '_hcu_ct_dispatch_branch')
-        assert shared._determine_shared_experts_order(None) is s.order.MK_INTERNAL_OVERLAPPED
+        assert shared._determine_shared_experts_order(s.kwargs['hidden_states']) is s.order.MK_INTERNAL_OVERLAPPED
     else:
         branch = shared._hcu_ct_dispatch_branch
         determine = shared._determine_shared_experts_order
-        assert determine(None) is s.order.MULTI_STREAM_OVERLAPPED
+        assert determine(s.kwargs['hidden_states']) is s.order.MULTI_STREAM_OVERLAPPED
         overlap.bind_shared_overlap(model)
         assert shared._hcu_ct_dispatch_branch is branch
         assert shared._determine_shared_experts_order is determine
+
+
+def test_default_aux_respects_core_token_threshold(scheduling, monkeypatch):
+    import vllm.envs as envs
+
+    s = scheduling
+    monkeypatch.delenv('HCU_DSV41_LL_SHARED_OVERLAP')
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS')
+    monkeypatch.setattr(envs, 'VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD', 2)
+    s.shared._determine_shared_experts_order = lambda _: s.order.MK_INTERNAL_OVERLAPPED
+    overlap._bind_aux_order(s.shared, s.order)
+    determine = s.shared._determine_shared_experts_order
+    assert determine(None) is s.order.MK_INTERNAL_OVERLAPPED
+    assert determine(torch.empty(2, 1)) is s.order.MULTI_STREAM_OVERLAPPED
+    assert determine(torch.empty(3, 1)) is s.order.MK_INTERNAL_OVERLAPPED
+    monkeypatch.setenv('HCU_DSV41_LL_SHARED_OVERLAP', 'off')
+    assert determine(torch.empty(2, 1)) is s.order.MK_INTERNAL_OVERLAPPED

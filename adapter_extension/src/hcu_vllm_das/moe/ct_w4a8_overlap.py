@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in shared-expert scheduling using the existing DeepEP LL receive hook.
+"""Shared-expert scheduling on the native auxiliary stream or LL receive hook.
 
 No IPC kernel, pinned-layout, or Down-GEMM/combine-SBO interface is required.
 """
@@ -118,7 +118,8 @@ class LLForward:
 
 def bind_shared_overlap(model):
     """Bind only admitted TP1 W4A8 target instances; Core classes stay native."""
-    if shared_mode() == "off":
+    mode = shared_mode()
+    if mode == "off":
         return
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExpertsOrder
@@ -134,8 +135,13 @@ def bind_shared_overlap(model):
                 or method.moe.num_experts != 384):
             continue
         shared = runner.shared_experts
-        if (shared is None or shared.enable_dbo or shared._stream is None
+        if (shared is None or shared.enable_dbo or getattr(shared, "_stream", None) is None
                 or hasattr(shared, "_hcu_ct_dispatch_branch")):
+            continue
+        if mode == "aux" and not (
+                callable(getattr(shared, "maybe_forward_async", None))
+                and callable(getattr(shared, "wait", None))
+                and callable(getattr(shared, "_determine_shared_experts_order", None))):
             continue
         layer = shared._layer
         if (type(layer) is not DeepseekV4MLP
@@ -149,11 +155,16 @@ def bind_shared_overlap(model):
 
 
 def _bind_aux_order(shared, order):
+    from vllm import envs
+
     original = shared._determine_shared_experts_order
 
     def determine(hidden_states):
         selected = original(hidden_states)
-        if selected == order.MK_INTERNAL_OVERLAPPED and shared_mode() == "aux":
+        # Core returns MK_INTERNAL before checking its auxiliary-stream size limit.
+        if (selected == order.MK_INTERNAL_OVERLAPPED and shared_mode() == "aux"
+                and hidden_states is not None
+                and hidden_states.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD):
             return order.MULTI_STREAM_OVERLAPPED
         return selected
 

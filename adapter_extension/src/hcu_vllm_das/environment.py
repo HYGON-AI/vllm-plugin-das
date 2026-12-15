@@ -59,10 +59,10 @@ def fp8_fusions_enabled() -> bool:
 
 
 def shared_expert_overlap_mode() -> str:
-    """Optional CT W4A8 LL scheduling; include its effective mode in cache keys."""
+    """Default to auxiliary scheduling for eligible CT W4A8 LL shared experts."""
     if not fp8_fusions_enabled():
         return "off"
-    mode = os.environ.get("HCU_DSV41_LL_SHARED_OVERLAP", "off").strip().lower()
+    mode = os.environ.get("HCU_DSV41_LL_SHARED_OVERLAP", "aux").strip().lower()
     if mode not in ("off", "dispatch", "aux"):
         raise ValueError("HCU_DSV41_LL_SHARED_OVERLAP must be off, dispatch or aux")
     return mode
