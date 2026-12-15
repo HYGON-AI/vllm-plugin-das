@@ -170,6 +170,7 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     )
     engine.scheduler = SimpleNamespace(
         kv_cache_manager=_manager(),
+        requests={"finished": object(), "running": object()},
         has_requests=lambda: False,
         schedule=Mock(),
         update_from_output=Mock(return_value={}),
@@ -201,15 +202,18 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     monkeypatch.setattr(pd, "_compile_schedule", lambda original: original)
     pd.install(engine, 100)
     controller = getattr(engine, pd._ATTR)
+    controller.unpaired_requests.update(engine.scheduler.requests)
 
     def complete():
         assert controller.finalized, "must agree before blocking on old GPU work"
+        del engine.scheduler.requests["finished"]
         return object()
 
     future = SimpleNamespace(result=complete)
     engine.batch_queue.append((future, object(), future))
     assert engine._has_global_unfinished_reqs(False)
     outputs, executed = engine.step_fn()
+    assert controller.unpaired_requests == {"running"}
     assert outputs == {} and not executed
     assert not engine.batch_queue
     engine.execute_dummy_batch()
@@ -297,13 +301,16 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"))
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_PREFILL_DELAYER", raising=False)
-    installed = Mock()
+
+    installed = Mock(side_effect=lambda engine, *_: setattr(engine, pd._ATTR, object()))
     monkeypatch.setattr(pd, "install", installed)
     assert pd.apply_to_module(module)
     assert not pd.apply_to_module(module)
     assert Core(config).initialized
     monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
-    assert Core(config).initialized
+    consumer_engine = Core(config)
+    assert consumer_engine.initialized
+    assert consumer_engine.run_busy_loop() == "ran"
     installed.assert_not_called()
     config.kv_transfer_config.kv_role = "kv_producer"
     config.parallel_config = SimpleNamespace(
@@ -316,11 +323,16 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(
     config.use_v2_model_runner = True
     # Works with VLLM_HCU_USE_CUSTOM_OPS unset (master defaults True).
     engine = Core(config)
+    assert installed.call_count == 1
     assert installed.call_args.args[0] is engine
+    # Entering run_busy_loop must not reinstall when __init__ already installed.
+    assert engine.run_busy_loop() == "ran"
+    assert installed.call_count == 1
     installed.reset_mock()
     # Master kill switch disables it.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    Core(config)
+    off_engine = Core(config)
+    assert off_engine.run_busy_loop() == "ran"
     installed.assert_not_called()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     config.use_v2_model_runner = False
@@ -587,13 +599,11 @@ def _paired_running_chunk_worker(rank, init_path, output_dir):
         controller.finalize(scheduled_tokens)
         controller.end()
 
-    controller.unpaired_requests.intersection_update({})
     with open(f"{output_dir}/running-chunk-{rank}.json", "w") as stream:
         json.dump(
             {
                 "admitted_at": admitted_at,
                 "timeouts": controller.counts["timeouts"],
-                "unpaired_after_finish": list(controller.unpaired_requests),
             },
             stream,
         )
@@ -613,7 +623,6 @@ def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tm
     assert rank0["admitted_at"][2][2] == ["req_long"]
     assert rank0["admitted_at"][3][2] == ["req_long"]
     assert rank0["timeouts"] == 1
-    assert rank0["unpaired_after_finish"] == []
 
 
 def test_running_chunk_exemption_recorded_on_timeout_and_preserved_across_all_ready():
@@ -723,6 +732,13 @@ def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode, backend):
     proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, backend, str(out)))
     proc.start()
     proc.join(timeout=120)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5)
+        pytest.fail(f"spawn child timed out after 120s for mode={mode}, backend={backend}")
     assert proc.exitcode == 0, f"spawn child failed for mode={mode}, backend={backend}"
     res = json.loads(out.read_text())
     assert res["installed_after_init"] is False

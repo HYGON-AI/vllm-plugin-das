@@ -113,6 +113,12 @@ def _make_fake_mooncake_module():
             for req_id in req_ids:
                 pull_metas.pop(req_id, None)
 
+        def _complete_pull_task(self, pull_meta):
+            if pull_meta.pull_tasks_count > 0:
+                pull_meta.pull_tasks_count -= 1
+            if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
+                self.finished_recving_reqs.add(pull_meta.d_req_id)
+
     mod = ModuleType(mooncake_pd.TARGET_MODULE)
     mod.MooncakeConnector = FakeConnector
     mod.MooncakeConnectorWorker = FakeWorker
@@ -311,6 +317,10 @@ def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
             attempts["query"] += 1
             if attempts["query"] == 1:
                 resp.json = Mock(return_value={})
+            elif attempts["query"] == 2:
+                resp.json = Mock(return_value={"0": {"engine_id": "partial"}, "1": {}})
+            elif attempts["query"] == 3:
+                resp.json = Mock(return_value={"1": {"engine_id": "sparse"}})
             else:
                 resp.json = Mock(return_value={"0": {"engine_id": "eng-0"}})
             return resp
@@ -336,9 +346,26 @@ def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
 
     prefillers, is_ready, query_attempts = asyncio.run(run_bootstrap())
     assert is_ready is True
-    assert query_attempts == 2
+    assert query_attempts == 4
     assert prefillers[0]["dp_size"] == 1
     assert prefillers[0]["dp_engine_id"] == {0: "eng-0"}
+
+
+def test_already_failed_prefill_does_not_start_decode():
+    proxy = _load_proxy_module()
+
+    async def run():
+        async def decode():
+            pytest.fail("decode must not start")
+            yield b"unreachable"
+
+        failed = asyncio.get_running_loop().create_future()
+        failed.set_exception(RuntimeError("already failed"))
+        stream = proxy._stream_guarded_by_prefill(failed, decode(), "failed")
+        with pytest.raises(RuntimeError, match="already failed"):
+            await asyncio.wait_for(anext(stream), timeout=1)
+
+    asyncio.run(run())
 
 
 def test_extension_activation_respects_master_kill_switch(monkeypatch):
@@ -364,7 +391,8 @@ def test_extension_activation_respects_master_kill_switch(monkeypatch):
     assert applied == [True]
 
 
-def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch):
+@pytest.mark.parametrize("second_peer_ok", [True, False])
+def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch, second_peer_ok):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     mod = _make_fake_mooncake_module()
     assert mooncake_pd.apply_to_module(mod) is True
@@ -379,15 +407,20 @@ def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch):
         pull_tasks_count=2,
     )
     pull_metas = {"req-2peer": meta_2peer}
+    peer_two = pull_metas.copy()
     worker._handle_failed_recv(pull_metas, ["req-2peer"], "peer-0 failed")
+    assert not pull_metas
+    worker._handle_failed_recv(pull_metas, list(pull_metas), "FINISH")
+    worker._handle_failed_recv(pull_metas, ["req-2peer"], "duplicate error")
     assert meta_2peer.pull_tasks_count == 1
-    assert "req-2peer" in pull_metas
     assert "req-2peer" not in worker.finished_recving_reqs
 
-    # Second peer failure transitions 1 -> 0, pops metadata, and notifies finish.
-    worker._handle_failed_recv(pull_metas, ["req-2peer"], "peer-1 failed")
+    if second_peer_ok:
+        worker._complete_pull_task(peer_two.pop("req-2peer"))
+    else:
+        worker._handle_failed_recv(peer_two, ["req-2peer"], "peer-1 failed")
     assert meta_2peer.pull_tasks_count == 0
-    assert "req-2peer" not in pull_metas
+    assert not peer_two
     assert "req-2peer" in worker.finished_recving_reqs
 
     # 2. Cancelled request whose bootstrap peer lookup failed before receive_kv
