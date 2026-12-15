@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -917,6 +919,104 @@ def test_bootstrap_address_follows_engine_topology(
     )
 
     assert mooncake.get_mooncake_bootstrap_addr(config) == (expected_host, 9876)
+
+
+@pytest.fixture
+def receiver(mooncake):
+    worker = _worker(mooncake, blocks_first=True)
+    worker.is_kv_producer = False
+    worker.hostname, worker.rpc_port = "localhost", 1234
+    worker.kv_caches_base_addr = worker.block_len_per_layer = []
+    worker.kv_block_len_per_layer = worker.num_blocks_per_layer = []
+    worker.registered_layer_names = worker.registered_layer_indices = []
+    worker.registered_group_indices = []
+    worker.async_zmq_ctx = worker.xfer_stats = Mock()
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker._xfer_resp_decoder = msgspec.msgpack.Decoder(mooncake.MooncakeXferResponse)
+    return worker
+
+
+@pytest.mark.parametrize("stage", ["readiness", "bootstrap", "topology", "encoding"])
+def test_receive_setup_failure_reaches_worker_poll(mooncake, receiver, stage):
+    worker = receiver
+    worker._tp_size = {"engine": 2}
+    worker._remote_agents = {"engine": {0: {0: "addr"}}}
+    worker._pending_bootstrap_queries = {}
+    worker.transfer_topo.handshake_target_ranks = lambda size: [0]
+    worker.receiver_loop = asyncio.new_event_loop()
+    pull = mooncake.PullReqMeta("d", "transfer", [[0]], "engine", "bootstrap")
+    if stage == "readiness":
+        event = Mock()
+        event.synchronize.side_effect = RuntimeError("readiness failed")
+        worker._step5_aux = SimpleNamespace(prepare_pulls=lambda pulls: event)
+    elif stage == "bootstrap":
+        worker._remote_agents.clear()
+
+        async def bootstrap(addr):
+            raise ValueError("bootstrap failed")
+
+        worker._connect_to_prefiller_bootstrap = bootstrap
+    elif stage == "topology":
+        worker._remote_agents["engine"][0] = {}
+    else:
+        worker._encoder = Mock()
+        worker._encoder.encode.side_effect = ValueError("encoding failed")
+
+    async def drain():
+        await asyncio.sleep(0)
+        while pending := asyncio.all_tasks() - {asyncio.current_task()}:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    try:
+        worker.start_load_kv(SimpleNamespace(reqs_to_recv={"engine": {"d": pull}}))
+        worker.receiver_loop.run_until_complete(drain())
+        with pytest.raises(RuntimeError, match=stage):
+            worker.receiver_loop.run_until_complete(worker.fetch_finished_recving_reqs())
+        assert not worker.finished_recving_reqs
+    finally:
+        worker.receiver_loop.close()
+
+
+@pytest.mark.parametrize("last_ids", [["b"], ["a", "b"], ["b", "b"], [], ["unknown"]])
+def test_receive_counts_each_producer_once_per_request(mooncake, receiver, monkeypatch, last_ids):
+    worker = receiver
+    status = mooncake.MooncakeXferResponseStatus
+    replies = iter([
+        mooncake.MooncakeXferResponse(status.CONTINUE, ok_reqs=["a"]),
+        mooncake.MooncakeXferResponse(status.FINISH, ok_reqs=last_ids),
+    ])
+
+    class Socket:
+        def setsockopt(self, *args):
+            pass
+
+        async def send(self, data):
+            pass
+
+        async def recv(self):
+            return msgspec.msgpack.encode(next(replies))
+
+    monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(Socket()))
+    pulls = {
+        key: mooncake.PullReqMeta(key, key, [[0]], "engine", "addr", pull_tasks_count=2)
+        for key in ("a", "b")
+    }
+    # The producer may have already retired the release-only notification.
+    pulls["aborted"] = mooncake.PullReqMeta("aborted", "z", [[]], "engine", "addr")
+    asyncio.run(worker.receive_kv_from_single_worker("addr", pulls))
+    assert not worker.finished_recving_reqs
+    assert pulls["a"].pull_tasks_count == 1
+    if last_ids == ["b"]:
+        assert pulls["b"].pull_tasks_count == 1
+        assert worker._kv_load_error is None
+        worker.process_pulling_result(
+            mooncake.MooncakeXferResponse(status.FINISH, ok_reqs=["a", "b"]), pulls
+        )
+        assert asyncio.run(worker.fetch_finished_recving_reqs()) == {"a", "b"}
+    else:
+        assert pulls["b"].pull_tasks_count == 2
+        with pytest.raises(RuntimeError, match="acknowledg"):
+            asyncio.run(worker.fetch_finished_recving_reqs())
 
 
 def test_receive_kv_selects_matching_remote_pp_workers(mooncake):

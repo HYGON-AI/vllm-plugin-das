@@ -2648,7 +2648,9 @@ class MooncakeConnectorWorker:
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        req_ids = set(pull_metas)
+        # Each producer may acknowledge a batch across several messages.
+        # Never let one producer consume another producer's completion slot.
+        pending = set(pull_metas)
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -2676,7 +2678,7 @@ class MooncakeConnectorWorker:
             "Size of encoded MooncakeXferMetadata: %d bytes", len(encoded_data)
         )
         logger.debug(
-            "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
+            "Sending kv transfer request for %s on path: %s", pending, worker_addr
         )
 
         # Send query for the request.
@@ -2692,10 +2694,13 @@ class MooncakeConnectorWorker:
                 while True:
                     ret_msg = await sock.recv()
                     response = self._xfer_resp_decoder.decode(ret_msg)
-                    if response.status == MooncakeXferResponseStatus.ERROR:
+                    if (
+                        response.status == MooncakeXferResponseStatus.ERROR
+                        or response.err_reqs
+                    ):
                         logger.error(
                             "Error happens during transferring kvcache for %s: %s",
-                            req_ids,
+                            pending,
                             response.err_msg,
                         )
                         if not response.err_reqs:
@@ -2707,13 +2712,30 @@ class MooncakeConnectorWorker:
                         self.process_pulling_result(response, pull_metas)
                         self.xfer_stats.record_failed_recv()
                         return
+                    for req_id in response.ok_reqs or ():
+                        if req_id not in pending:
+                            raise ValueError(
+                                f"Duplicate or unknown acknowledgement for {req_id} "
+                                f"from {worker_addr}"
+                            )
+                        pending.remove(req_id)
+                    finished = response.status == MooncakeXferResponseStatus.FINISH
+                    if finished and pending:
+                        # A release-only notification has no destination KV.
+                        missing = [
+                            rid for rid in pending if any(pull_metas[rid].local_block_ids)
+                        ]
+                        if missing:
+                            raise ValueError(
+                                f"Missing acknowledgement for {missing} from {worker_addr}"
+                            )
                     self.process_pulling_result(response, pull_metas)
-                    if response.status == MooncakeXferResponseStatus.FINISH:
+                    if finished:
                         break
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
-            logger.error("MooncakeXferMetadata transfer failed for %s: %s", req_ids, e)
+            logger.error("MooncakeXferMetadata transfer failed for %s: %s", pending, e)
             self._fail_pull_metas(pull_metas, str(e))
             self.xfer_stats.record_failed_recv()
             return
@@ -2849,6 +2871,11 @@ class MooncakeConnectorWorker:
             worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
 
         count = len(worker_addrs)
+        if not count or any(not ranks for ranks in selected_remote_pp.values()):
+            self._fail_pull_metas(
+                pull_metas, f"Incomplete Mooncake producer topology for {remote_engine_id}"
+            )
+            return
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer virtual TP "
             "ranks %s (pcp_size=%d, layer_split=%s) and PP ranks %s",
@@ -2862,7 +2889,9 @@ class MooncakeConnectorWorker:
             pull_meta.pull_tasks_count = count
         for worker_addr in worker_addrs:
             asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
+                self._run_pull(
+                    self.receive_kv_from_single_worker, worker_addr, pull_metas
+                )
             )
 
     async def handle_new_engine_id(
@@ -2887,6 +2916,16 @@ class MooncakeConnectorWorker:
 
         self.receive_kv(remote_engine_id, pull_metas)
 
+    async def _run_pull(self, operation, *args):
+        # These tasks run independently of the worker thread. Surface failures
+        # before socket I/O (readiness, bootstrap, encoding) through get_finished.
+        try:
+            await operation(*args)
+        except Exception as exc:
+            if self._kv_load_error is None:
+                self._kv_load_error = f"Mooncake KV receive setup failed: {exc}"
+            logger.exception("Mooncake KV receive setup failed")
+
     async def _start_load_kv(
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]], readiness=None
     ):
@@ -2895,7 +2934,9 @@ class MooncakeConnectorWorker:
         for remote_engine_id, pull_metas in reqs_to_recv.items():
             if remote_engine_id not in self._remote_agents:
                 asyncio.create_task(
-                    self.handle_new_engine_id(remote_engine_id, pull_metas)
+                    self._run_pull(
+                        self.handle_new_engine_id, remote_engine_id, pull_metas
+                    )
                 )
             else:
                 self.receive_kv(remote_engine_id, pull_metas)
@@ -2953,7 +2994,8 @@ class MooncakeConnectorWorker:
             ])
         if not self.is_kv_producer and metadata.reqs_to_recv:
             asyncio.run_coroutine_threadsafe(
-                self._start_load_kv(metadata.reqs_to_recv, readiness), self.receiver_loop
+                self._run_pull(self._start_load_kv, metadata.reqs_to_recv, readiness),
+                self.receiver_loop,
             )
 
         if not self.is_kv_consumer and (

@@ -62,7 +62,7 @@ def connector_lifecycle_methods():
     tree = ast.parse(source.read_text())
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     methods = {"MooncakeConnector": ["bind_connector_metadata", "get_finished"],
-               "MooncakeConnectorWorker": ["start_load_kv", "_start_load_kv", "record_send_reqs",
+               "MooncakeConnectorWorker": ["start_load_kv", "_start_load_kv", "_run_pull", "record_send_reqs",
                                           "fetch_finished_sending_reqs", "get_finished",
                                           "process_pulling_result"]}
     body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
@@ -385,6 +385,7 @@ def test_preallocation_abort_notification_survives_mixed_worker_batch(aux, monke
     dispatched = []
     worker.receive_kv = lambda engine, batch: dispatched.append((engine, batch))
     worker._start_load_kv = worker_type._start_load_kv.__get__(worker)
+    worker._run_pull = worker_type._run_pull.__get__(worker)
     monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda coro, loop: asyncio.run(coro))
     worker_type.start_load_kv(worker, SimpleNamespace(reqs_to_recv={"producer": pulls},
         reqs_to_send={}, reqs_not_processed=set()))
