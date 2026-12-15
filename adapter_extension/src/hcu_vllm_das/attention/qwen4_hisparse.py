@@ -57,8 +57,16 @@ class QsaPhysicalReader:
                 or logical.ndim != 2 or logical.shape[0] != query.shape[0]
                 or not 0 < query.shape[0] <= self.requests.numel()):
             raise ValueError("HiSparse QSA requires the bound decode-only index group")
+        # Core copies into a fixed row slice. A singleton would broadcast
+        # request zero to every row before graph padding is masked.
+        request_ids = getattr(metadata, "req_id_per_token", None)
+        if (not isinstance(request_ids, torch.Tensor)
+                or request_ids.shape != (query.shape[0],)
+                or request_ids.device != logical.device
+                or request_ids.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("req_id_per_token must contain one request ID per QSA row")
         physical = handle.swap_in(
-            metadata.req_id_per_token, handle.source_block_table, logical,
+            request_ids, handle.source_block_table, logical,
             block_size=metadata.block_size, num_valid_rows=metadata.query_start_loc[-1:],
             return_valid_counts=True,
         )[0]
