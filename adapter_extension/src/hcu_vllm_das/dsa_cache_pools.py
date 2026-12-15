@@ -3,15 +3,17 @@
 
 ``num_blocks`` is an admission accounting unit, not a tensor's page count.
 Each pool has its own native block IDs and an explicitly sized byte interval.
-One reservation bundle holds one maximum-length request in every pool. This
-keeps Core's group-aware capacity formula exact without changing cache specs,
-window lifetimes, or its cross-worker minimum-capacity convergence.
+One reservation bundle holds one maximum-length request in every pool. The
+compressor state pool can hold more requests because its per-request demand
+does not grow with the context length.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from math import lcm
+from typing import NamedTuple
 
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _get_layer_block_stride
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec, KVCacheConfig, KVCacheTensor, MLAAttentionSpec,
@@ -19,10 +21,11 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .dsa_cache_layout import _owner, _specs
-from .dsa_cache_layer_split import split_config
+from .dsa_cache_layer_split import split_config, transport_payload_offset
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
+MIN_COMPRESSOR_SLOTS = 32
 
 
 @dataclass
@@ -102,7 +105,7 @@ def pool_geometry(config, groups):
                     *(s.get_block_stride_alignment() for _, s in all_specs))
     pitches = {n: _get_layer_block_stride(s) for n, s in all_specs}
     offsets = [{} for _ in range(width)]
-    costs, demands = [], []
+    costs = []
     for group in groups:
         if len({s.dtype for _, s in _specs(group)}) != 1:
             raise ValueError('Independent KV pool contains mixed precisions')
@@ -123,39 +126,122 @@ def pool_geometry(config, groups):
                 cursor += max((pitches[name] for name in receive_slot), default=0)
             cost = max(cost, cursor)
         costs.append((cost + alignment - 1) // alignment * alignment)
-        spec = group.kv_cache_spec
-        demand_bytes = spec.max_memory_usage_bytes(config)
-        demands.append((demand_bytes + spec.page_size_bytes - 1) // spec.page_size_bytes)
+    return offsets, pitches, tuple(costs), _pool_demands(config, groups)
+
+
+def _pool_demands(config, groups):
+    demands = tuple(
+        (spec.max_memory_usage_bytes(config) + spec.page_size_bytes - 1) // spec.page_size_bytes
+        for spec in (group.kv_cache_spec for group in groups)
+    )
     if min(demands) <= 0:
         raise ValueError('Invalid cache admission demand')
-    return offsets, pitches, tuple(costs), tuple(demands)
+    return demands
+
+
+def _pool_minimums(config, groups):
+    scheduler = config.scheduler_config
+    peers = config.parallel_config.prefill_context_parallel_size
+    w4a8_pcp8 = (peers == 8
+                 and getattr(config.model_config, 'quantization', None) == 'hcu_dsv41_ct_w4a8')
+    speculation = getattr(config, 'speculative_config', None)
+    lookahead = (config.num_lookahead_tokens
+                 if w4a8_pcp8 and getattr(speculation, 'method', None) == 'dspark' else 0)
+    active_limit = getattr(scheduler, 'max_num_active_seqs', None) or scheduler.max_num_seqs
+    compressor_slots = active_limit if w4a8_pcp8 else min(MIN_COMPRESSOR_SLOTS, active_limit)
+    minimums = []
+    for group in groups:
+        spec = next(iter(_specs(group)))[1]
+        if all(isinstance(layer_spec, CircularBufferSpec) for _, layer_spec in _specs(group)):
+            # W4A8 PCP8 can fill the scheduler with short requests even when
+            # the byte budget fits only a few maximum-context bundles.
+            minimum = compressor_slots
+        elif lookahead and isinstance(spec, SlidingWindowMLASpec):
+            # The native SWA demand covers a single full-budget query. A batch
+            # of complete PCP prefills reserves lookahead and rounds each
+            # request to pages independently, in both target and draft pools.
+            tokens = scheduler.max_num_batched_tokens
+            shortest = 2 * peers * spec.sliding_window
+            requests = min(scheduler.max_num_seqs, tokens // shortest)
+            minimum = cdiv(tokens + requests * (lookahead + spec.block_size - 1),
+                           spec.block_size)
+        else:
+            minimum = 0
+        minimums.append(minimum)
+    return tuple(minimums)
+
+
+class _PoolLayout(NamedTuple):
+    counts: tuple[int, ...]
+    wire_offset: int
+    wire_bytes: int
+    total_bytes: int
+
+
+@dataclass(frozen=True)
+class _PoolSizing:
+    costs: tuple[int, ...]
+    demands: tuple[int, ...]
+    minimums: tuple[int, ...]
+
+    @property
+    def units(self):
+        return sum(self.demands)
+
+    def counts(self, bundles):
+        return tuple(max(bundles * demand, floor) + 1
+                     for demand, floor in zip(self.demands, self.minimums))
+
+    def layout(self, bundles):
+        counts = self.counts(bundles)
+        wire_offset = sum(n * cost for n, cost in zip(counts, self.costs))
+        # Keep the normal transfer chunk even for a small admission budget.
+        # Floor and null pages have physical IDs and also need header slots.
+        payload_start = transport_payload_offset(wire_offset, max(counts))
+        wire_bytes = max(WIRE_BYTES_PER_UNIT * bundles * self.units,
+                         payload_start - wire_offset + WIRE_BYTES_PER_UNIT)
+        total = cdiv(wire_offset + wire_bytes, BACKING_ALIGNMENT) * BACKING_ALIGNMENT
+        return _PoolLayout(counts, wire_offset, wire_bytes, total)
+
+    def blocks_for_budget(self, budget):
+        # Without floors, null pages and alignment this is a lower bound on
+        # the price of each additional maximum-length request.
+        slope = sum(c * d for c, d in zip(self.costs, self.demands))
+        slope += WIRE_BYTES_PER_UNIT * self.units
+        low, high = 0, budget // slope
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.layout(mid).total_bytes <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        return low * self.units
+
+
+def _sizing(config, groups):
+    _, _, costs, demands = pool_geometry(config, groups)
+    return _PoolSizing(costs, demands, _pool_minimums(config, groups))
 
 
 def unit_cost(config, groups):
-    _, _, costs, demands = pool_geometry(config, groups)
-    # Include one null page per pool in *every* bundle's budget. Only one set
-    # is allocated, so this is conservative, linear, and replan-idempotent.
-    bundle_bytes = sum(c * (d + 1) for c, d in zip(costs, demands)) + BACKING_ALIGNMENT - 1
-    units = sum(demands)
-    return (bundle_bytes + units - 1) // units + WIRE_BYTES_PER_UNIT
+    # Scalar quotation for callers of Core's bytes-per-block interface.
+    # The initial byte-budget plan uses the actual nonlinear layout below.
+    sizing = _sizing(config, groups)
+    return cdiv(sizing.layout(1).total_bytes, sizing.units)
 
 
 def materialize(config, groups, num_blocks, rank):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
-    units = sum(demands)
-    bundles = num_blocks // units
+    sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups))
+    bundles = num_blocks // sizing.units
     if bundles < 1:
         raise ValueError('Independent DSA pools cannot hold one maximum-length request')
-    num_blocks = bundles * units
-    counts = tuple(bundles * d + 1 for d in demands)  # a distinct null page per pool
+    num_blocks = bundles * sizing.units
+    counts, wire_offset, wire_bytes, total = sizing.layout(bundles)
     starts, cursor = [], 0
     for count, cost in zip(counts, costs):
         starts.append(cursor)
         cursor += count * cost
-    wire_offset = cursor
-    wire_bytes = WIRE_BYTES_PER_UNIT * num_blocks
-    total = (cursor + wire_bytes + BACKING_ALIGNMENT - 1) // BACKING_ALIGNMENT * BACKING_ALIGNMENT
-    assert total <= num_blocks * unit_cost(config, groups)
     tensors, layer_pool = [], {}
     layout = config.cache_config.get_resolved_kv_cache_layout()
     for pool, group in enumerate(groups):

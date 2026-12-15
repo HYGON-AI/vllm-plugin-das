@@ -15,9 +15,10 @@ def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens):
             or type(tokenizer.decoder) is not ByteLevel):
         return prompt_token_ids
     # Search adjacent UTF-8 boundaries with work independent of prompt length.
-    for size in (32, 33, 34, 35, 64, 65, 66, 67):
+    # An earlier replacement character can mask a clean, shorter suffix.
+    for size in (32, 33, 34, 35, 64, 65, 66, 67, 4, 5, 6, 7):
         if size >= len(prompt_token_ids):
-            break
+            continue
         tail = prompt_token_ids[-size:]
         try:
             decoded = tokenizer.decode(tail, skip_special_tokens=skip_special_tokens)

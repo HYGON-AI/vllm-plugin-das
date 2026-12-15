@@ -64,6 +64,7 @@ def chain(monkeypatch):
     hf.compress_ratios = [1, 0]
     cfg.compilation_config = NS(static_forward_context={})
     cfg.quant_config = None
+    cfg.model_config.quantization = None
     cfg.cache_config.cache_dtype = 'fp8_ds_mla'
     cfg.cache_config.swa_bounded_replay = False
     cfg.cache_config.enable_prefix_caching = False
@@ -318,6 +319,62 @@ def test_actual_oot_forward_reaches_both_readers_with_padded_strides(chain, pref
         assert out[0].tolist() == [0, 1, 2, -1]
         assert set(out[1].tolist()) == {1, 2, 3, 4}
     assert backing[:, 4352:].eq(0xA5).all()
+
+
+def test_noncanonical_decode_chunks_keep_the_original_row_outputs(chain):
+    chain.cfg.model_config.hf_config.compress_ratios = [2, 0]
+    indexer = make_attention(chain).indexer
+    indexer.k_cache.bind_kv_cache(torch.zeros((2, 1, 32, 68), dtype=torch.uint8))
+    meta = metadata(chain, indexer.k_cache)
+    layer = indexer.indexer_op
+    pages = ((layer.max_model_len + 63) // 64) * 2
+    meta.decode.block_table = meta.decode.block_table.repeat(1, pages)
+
+    def run():
+        return layer.forward_hip(torch.empty((2, 128)), query(), None,
+                                 torch.ones((2, 32), dtype=torch.float32))[:2].clone()
+
+    original = run()
+    chain.calls.clear()
+    layer.fp4_staging_plan = dict(layer.fp4_staging_plan, fused=True, requests=1)
+    chunked = run()
+
+    assert torch.equal(original, chunked)
+    assert [call[5].tolist() for call in chain.calls if call[0] == 'decode'] == [[3], [5]]
+
+
+def test_decode_tail_excludes_padded_query_rows(chain):
+    indexer = make_attention(chain).indexer
+    bind_cache(indexer.k_cache)
+    metadata(chain, indexer.k_cache, decode_lens=(3,))
+    layer = indexer.indexer_op
+    layer.fp4_staging_plan = {'fused': True, 'requests': 4}
+    out = layer.forward_hip(torch.empty((2, 128)), query(2), None,
+                            torch.ones((2, 32), dtype=torch.float32))
+    call, = chain.calls
+    assert call[0] == 'decode'
+    assert call[1].shape[0] == call[2].shape[0] == call[4].shape[0] == call[5].numel() == 1
+    assert out[0].tolist() == [0, 1, 2, -1]
+    assert out[1].eq(-1).all()
+
+
+def test_bounded_decode_uses_live_width_and_tiles_without_changing_output(chain):
+    indexer = make_attention(chain).indexer
+    bind_cache(indexer.k_cache)
+    meta = metadata(chain, indexer.k_cache)
+    meta.max_seq_len = 7
+    layer = indexer.indexer_op
+
+    def run():
+        return layer.forward_hip(torch.empty((2, 128)), query(), None,
+                                 torch.ones((2, 32), dtype=torch.float32))[:2].clone()
+
+    expected = run()
+    chain.calls.clear()
+    layer.fp4_decode_group_rows = 1
+    layer.fp4_max_logits_bytes = 1024
+    assert torch.equal(run(), expected)
+    assert [call[5].tolist() for call in chain.calls if call[0] == 'decode'] == [[3], [5]]
 
 
 @pytest.mark.parametrize('page_records', [32, 64, 128])

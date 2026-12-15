@@ -596,8 +596,12 @@ def test_per_row_ple_api_only_required_by_selected_quantized_table(monkeypatch, 
     monkeypatch.setattr(slimquant, "get_current_vllm_config_or_none", lambda: context)
     prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
     if quantized:
-        with pytest.raises(RuntimeError, match="public per-row PLE Core API"):
-            config.get_embedding_method(prefix, object)
+        import torch
+        from hcu_vllm_das.qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod
+
+        method = config.get_embedding_method(prefix, object)
+        assert type(method) is Qwen4ExpPLEPerRowEmbeddingMethod
+        assert method.storage_dtype == torch.int8
     else:
         assert isinstance(
             config.get_embedding_method(prefix, object),
@@ -642,7 +646,8 @@ def test_packed_aiter_ep_loads_global_shards_into_local_slots(monkeypatch):
     from hcu_vllm_das import slimquant_packed_aiter as packed
 
     parallel = NS(pcp_size=1, dp_size=1, ep_size=2, tp_size=1, sp_size=1,
-                  use_ep=True, enable_eplb=False)
+                  use_ep=True, enable_eplb=False,
+                  all2all_backend="allgather_reducescatter")
     moe = NS(moe_parallel_config=parallel, num_local_experts=2, num_experts=4,
              experts_per_token=2, activation="silu", is_act_and_mul=True,
              moe_backend="aiter")
@@ -679,14 +684,19 @@ def test_packed_aiter_ep_maps_off_rank_routes_before_padding():
 
 
 @pytest.mark.parametrize(
-    ("use_ep", "backend", "supported"),
+    ("dp_size", "use_ep", "backend", "supported"),
     [
-        (True, "allgather_reducescatter", True),
-        (False, "allgather_reducescatter", False),
-        (True, "passthrough", False),
+        (4, True, "allgather_reducescatter", True),
+        (4, False, "allgather_reducescatter", False),
+        (4, True, "passthrough", False),
+        (1, True, "allgather_reducescatter", True),
+        (1, True, "passthrough", False),
+        (1, True, "deepep_high_throughput", False),
+        (1, False, "allgather_reducescatter", True),
+        (1, False, "passthrough", True),
     ],
 )
-def test_packed_aiter_dp_requires_core_expert_dispatch(use_ep, backend, supported):
+def test_packed_aiter_dp_requires_core_expert_dispatch(dp_size, use_ep, backend, supported):
     from types import SimpleNamespace
 
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
@@ -697,7 +707,7 @@ def test_packed_aiter_dp_requires_core_expert_dispatch(use_ep, backend, supporte
     parallel = FusedMoEParallelConfig(
         tp_size=1,
         pcp_size=1,
-        dp_size=4,
+        dp_size=dp_size,
         ep_size=ep_size,
         tp_rank=0,
         pcp_rank=0,

@@ -925,7 +925,7 @@ def test_auto_selected_v2_runner_with_unset_env_succeeds(monkeypatch):
             self.output_token_ids.extend(new_token_ids)
 
         def get_next_output_text(self, finished=False, delta=True):
-            return "" 
+            return ""
 
     class _FakeOutputProcessor:
         def __init__(self):

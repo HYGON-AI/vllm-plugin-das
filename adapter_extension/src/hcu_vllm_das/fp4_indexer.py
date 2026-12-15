@@ -20,6 +20,7 @@ from vllm.v1.attention.backends.mla import indexer as metadata
 
 from . import fp4_packer, wo_a_layout
 from .fp4_indexer_lightop import Fp4Query, cache_view, load_providers, providers, rotate_bf16
+from .fp4_workspace import bounded_prefill_rows, uses_bounded_workspace
 from .v41_pcp import HcuV41PcpAttention
 from .qkv_split import qualify_qkv_split, try_attention_split
 from .v41_pcp_layer_split import LayerSplitAttentionMixin, LayerSplitIndexerMixin
@@ -80,11 +81,18 @@ def _select(cfg):
     return validate_config(cfg) is not None
 
 
+_METADATA_INIT = _constructor(
+    'metadata', metadata.DeepseekV32IndexerMetadataBuilder.__init__,
+    {'dsa_indexer_uses_fp4': _select, '_use_flattening': lambda cfg: True,
+     '_supports_varlen_paged_mqa_logits': lambda: False})
+
+
 class Fp4MetadataBuilder(metadata.DeepseekV32IndexerMetadataBuilder):
-    __init__ = _constructor('metadata', metadata.DeepseekV32IndexerMetadataBuilder.__init__,
-                            {'dsa_indexer_uses_fp4': _select,
-                             '_use_flattening': lambda cfg: True,
-                             '_supports_varlen_paged_mqa_logits': lambda: False})
+    def __init__(self, *args, block_table_width: int, **kwargs) -> None:
+        _METADATA_INIT(self, *args, block_table_width=block_table_width, **kwargs)
+        if uses_bounded_workspace(self.device):
+            self.max_prefill_buffer_size = bounded_prefill_rows(
+                self.max_prefill_buffer_size, self.vllm_config.model_config.max_model_len)
 
 
 class Fp4IndexerBackend(metadata.DeepseekV41IndexerBackend):
