@@ -53,10 +53,15 @@ def _digest_paths():
     from hcu_adapter import kernels
 
     kernel_dir = Path(kernels.__file__).resolve().parent
+    # Older Adapter wheels can lack either optional projection. Pin any
+    # installed source without making it a prerequisite for native fallback.
+    optional = (kernel_dir / 'compressor_gemm_triton.py',
+                kernel_dir / 'qkv_norm_token_fp8_triton.py')
     return (
         Path(__file__).with_name('fp4_indexer.py'),
         Path(__file__).with_name('wo_a_layout.py'),
         Path(__file__).with_name('qkv_split.py'),
+        Path(__file__).with_name('qnorm_token_int8.py'),
         Path(__file__).with_name('dspark_post.py'),
         Path(__file__).with_name('fp4_indexer_lightop.py'),
         Path(__file__).with_name('fp4_rowgroup.py'),
@@ -68,6 +73,7 @@ def _digest_paths():
         kernel_dir / 'indexer_live_mask_triton.py',
         kernel_dir / 'indexer_topk_lightop.py',
         kernel_dir / 'indexer_topk_post_triton.py',
+        *(path for path in optional if path.is_file()),
     )
 
 
@@ -97,8 +103,11 @@ def policy_factor():
     if _state is not None and _state.get('fp4', False):
         from . import qkv_split, wo_a_layout
 
+        disabled = _adapter_module('kill_switch').disabled_ops()
         return ('fp4-lightop', _state['digest'], qkv_split.preflight_admitted(),
-                wo_a_layout.preflight_admitted())
+                wo_a_layout.preflight_admitted(),
+                'vllm_compressor_gemm' not in disabled,
+                'vllm_qkv_norm_int8' not in disabled)
     return _state['enabled'] if _state is not None else _flag(_FLAG, default=True)
 
 

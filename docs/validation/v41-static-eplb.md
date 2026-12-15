@@ -62,6 +62,29 @@ can distribute the weights, so the filter can discard weights needed by the
 new layout, including W4A8 packed weights. Deployment rejects this combination
 at startup.
 
+For PCP DSpark, keep `--enable-ep-weight-filter` disabled even during
+calibration or without static EPLB. The checkpoint filter can partition
+384 experts while the draft uses only 128. The draft keeps its own expert
+partition even though its attention runs with PCP1.
+
+PCP MegaMoE checks the target's `--load-format` even when static EPLB and
+DSpark are disabled. It rejects `sharded_state`, `runai_streamer_sharded`
+and `tensorizer`. DSpark checks its own effective loader independently.
+Setting `draft_load_config` in `--speculative-config` only changes the draft
+loader. For a standard safetensors checkpoint, leave the draft override unset.
+
+Use a logical checkpoint with `--load-format safetensors` for both calibration
+and deployment. Static EPLB rejects `sharded_state` and `runai_streamer_sharded`
+in both modes. During calibration, vLLM 0.33 selects shards by TP and PP rank.
+With TP1/PP1/PCP8 all eight EP ranks can read the same 48 experts and pass
+shape checks, corrupting the recorded load. During deployment these loaders
+copy physical slots directly, bypassing any permutation in the map even with
+zero redundant experts.
+
+Both modes also reject `tensorizer`. On vLLM 0.33, its logical-weight path
+skips layer post-load hooks, and the vLLM-native snapshot path also skips
+the model hook that publishes routing and starts calibration.
+
 Calibration uses identity placement with zero deployed redundancy. The
 configured redundant count determines the proposed map. Replace
 `expert_map_path` with `expert_map_record_path` and configure a start marker,
@@ -81,12 +104,54 @@ for example when recording a single request:
 1. Use a new run directory or remove the old start marker before launching the
    calibration service. The marker must be absent while every rank starts up.
 2. After `/v1/models` reports the model ready, create the marker at the
-   configured path, for example with `touch /shared/run/record.start`. All EP
-   ranks must see that file before you send the first calibration request.
+   configured path, for example with `touch /shared/run/record.start`. EP
+   rank 0 must see that file before you send the first calibration request.
 3. Send the calibration requests and keep the marker in place until the
    service stops. Verify that the proposal was written, then start a fresh
    service with the resulting file as `expert_map_path`. Omit the recording
    fields from the deployment configuration.
+
+For marker-triggered finalization, configure `record_flush_file` in place of
+`record_step_interval`. When reusing a run directory, clear both markers
+before startup. Create the finish marker after the calibration traffic has
+completed so the next forward with attention metadata can publish the map.
+
+During calibration setup, only EP rank 0 expands paths and checks the map,
+optional load summary and markers for aliases and hard links. Relative paths
+and `~` use the writer's working directory and home. The writer broadcasts
+the validation result once over the EP CPU group before installing routing.
+If validation fails, all ranks stop setup. Check the original error on rank 0.
+Other ranks do not need access to the calibration directory.
+
+In either mode, when a marker is configured, only EP rank 0 checks the
+marker files. It broadcasts one decision per forward over the CPU group.
+A missing start marker pauses recording. A failed check stops the forward
+on all ranks before routing tokens. Check the original filesystem error on
+rank 0. If the executor is still active, restore access and retry with the
+accumulated load intact. Without markers, this broadcast is skipped.
+
+The periodic interval counts recording forwards across the group. A rank
+that receives no input rows still joins the reductions. Its local step
+counter stays unchanged.
+
+For both periodic and marker-triggered calibration, EP rank 0 broadcasts
+the result of each nonempty publication over the CPU group. If writing the
+summary or map fails, all ranks report failure. Rank 0 retains the original
+filesystem error. If the executor remains active, correct the output path.
+Periodic calibration retries at the next interval with cumulative counts.
+For marker-triggered calibration, leave the finish marker in place and
+trigger another forward. All ranks finalize only after a successful write.
+
+V41 FP8 MegaMoE and standard HY4 also write `<expert_map_record_path>.load.json`.
+Give each marker its own path, distinct from both outputs. In the summary,
+`logical_expert_load` sums routed tokens across the EP group. The field
+`ep_rank0_steps` (previously `steps`) counts recording forwards with attention
+metadata and at least one input row on rank 0 before filtering padding.
+A padding-only forward counts as one local step and adds no expert load.
+The count can be zero if only other ranks received rows. The finalizing
+forward is excluded.
+The summary is written before replacing the deployable map. Its `map_sha256`
+identifies the map it describes.
 
 Calibration with SWA bounded replay requires `VLLM_MOE_SKIP_PADDING=1`
 (the vLLM default). The router marks replay padding with invalid expert IDs

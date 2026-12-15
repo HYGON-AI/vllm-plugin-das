@@ -431,13 +431,17 @@ def test_prefill_failure_between_chunks_closes_decode_before_next_read():
 
 
 def test_extension_activation_respects_master_kill_switch(monkeypatch):
+    from hcu_vllm_das import mooncake_pd_first_token
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(current_platform, "device_name", "hcu")
 
     applied = []
-    monkeypatch.setattr(mooncake_pd, "apply", lambda: applied.append(True))
+    monkeypatch.setattr(mooncake_pd, "apply", lambda: applied.append("pd"))
+    monkeypatch.setattr(
+        mooncake_pd_first_token, "apply", lambda: applied.append("first-token")
+    )
 
     spec = activation.extension_spec()
     assert spec.name == "das-hcu-mooncake-pd"
@@ -450,7 +454,7 @@ def test_extension_activation_respects_master_kill_switch(monkeypatch):
 
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
-    assert applied == [True]
+    assert applied == ["pd", "first-token"]
 
 
 @pytest.mark.parametrize("second_peer_ok", [True, False])

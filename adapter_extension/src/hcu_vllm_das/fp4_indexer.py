@@ -11,6 +11,7 @@ from types import FunctionType
 
 import torch
 validate_config = _adapter_module('fp4_indexer').validate_config
+_op_disabled = _adapter_module('kill_switch').op_disabled
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41 import attention as common
@@ -176,8 +177,7 @@ class Fp4Indexer(common.DeepseekV4Indexer):
             positions, q, rotary_emb.cos_sin_cache, indexer_weights,
             self.softmax_scale, self.n_head**-0.5, use_fp4=True,
             weights_out_dtype=torch.float32)
-        bf16 = rotate_bf16(q, positions, rotary_emb.cos_sin_cache)
-        return Fp4Query(*packed, bf16), None, weights
+        return Fp4Query(*packed, lazy_bf16=(q, positions, rotary_emb.cos_sin_cache)), None, weights
 
 
 def _compressor_factory(*args, **kwargs):
@@ -224,8 +224,12 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
 
             self._int8_wq_b_device = configured_device(self.indexer.vllm_config)
         from .qnorm_token_fp8 import configure
+        from .qnorm_token_int8 import configure as configure_int8
 
         self._hcu_qnorm_token_fp8 = configure(self, cfg)
+        self._hcu_qnorm_token_int8 = (
+            None if self._hcu_qnorm_token_fp8 is not None else configure_int8(self, cfg)
+        )
 
     def _o_proj(self, attn_out, positions):
         if self._hcu_wo_a_layout and wo_a_layout.supported(self, attn_out):
@@ -235,12 +239,119 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
     def _indexer_cls(self, k_cache):
         return Fp4Indexer
 
+    @staticmethod
+    def _compressor_kv_score_mm(hidden_states, weight):
+        from .adapter_api import optional_adapter_module
+        from .environment import fp8_fusions_enabled
+
+        # Earlier providers changed reduction order at M=65/129. Only the
+        # fixed-partition API is eligible. Never hide launch or OOM errors.
+        mod = None
+        if fp8_fusions_enabled() and not _op_disabled('vllm_compressor_gemm'):
+            mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
+        supported = getattr(mod, 'supported', None)
+        project = getattr(mod, 'bf16_to_fp32_mm', None)
+        if (getattr(mod, 'SPLIT_K', None) == 8 and callable(supported)
+                and callable(project) and supported(hidden_states, weight) is True):
+            result = project(hidden_states, weight)
+            if result is not None and result is not NotImplemented:
+                return result
+        return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
+
+    def _run_parallel_input_projections(self, hidden_states):
+        if self.compressor is None:
+            return super()._run_parallel_input_projections(hidden_states)
+        from vllm import envs
+        try:
+            from vllm.utils.multi_stream_utils import execute_in_parallel
+        except ImportError:
+            from vllm.utils.torch_utils import execute_in_parallel
+
+        aux_streams = self.aux_stream_list
+        if aux_streams is not None:
+            aux_streams = aux_streams[:2]
+        compressor = self.compressor
+        aux_fns = [
+            lambda: self._compressor_kv_score_mm(hidden_states, compressor.fused_wkv_wgate.weight),
+            None,
+        ]
+        if self.indexer is not None:
+            indexer = self.indexer
+            aux_fns[1] = lambda: indexer.weights_proj(hidden_states)[0]
+        qr_kv, (kv_score, indexer_weights) = execute_in_parallel(
+            lambda: self._fused_wqa_wkv_gemm(hidden_states),
+            aux_fns,
+            self.ln_events[0],
+            self.ln_events[1:3],
+            aux_streams,
+            enable=hidden_states.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD,
+        )
+        return qr_kv, kv_score, indexer_weights
+
+    def _forward_csa2_full(self, hidden_states, positions):
+        try:
+            from vllm.utils.multi_stream_utils import execute_in_parallel
+        except ImportError:
+            from vllm.utils.torch_utils import execute_in_parallel
+
+        attn_metadata = get_forward_context().attn_metadata
+        compressor = self.compressor
+        indexer = self.indexer
+        assert compressor is not None and indexer is not None
+        aux_streams = self.aux_stream_list
+        assert aux_streams is not None and len(aux_streams) >= 2
+
+        def default_chain():
+            qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
+            qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+            q = self._wq_b_proj(qr, qr_scale).view(
+                -1, self.n_local_heads, self.head_dim
+            )
+            return (
+                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata),
+                qr,
+                qr_scale,
+                kv,
+            )
+
+        def compressor_chain():
+            kv_score = self._compressor_kv_score_mm(
+                hidden_states, compressor.fused_wkv_wgate.weight
+            )
+            latent = compressor(kv_score, positions)
+            compressor.insert_cache(latent, positions, self.rotary_emb)
+            return latent
+
+        def indexer_weights_chain():
+            weights, _ = indexer.weights_proj(hidden_states)
+            return weights
+
+        (q, qr, qr_scale, kv), (latent, indexer_weights) = execute_in_parallel(
+            default_chain,
+            [compressor_chain, indexer_weights_chain],
+            self.ln_events[0],
+            self.ln_events[1:3],
+            aux_streams[:2],
+            enable=True,
+            default_first=True,
+        )
+
+        indexer._produce_k(latent, positions, self.indexer_rotary_emb)
+        index_q, index_q_scale, index_weights_out = indexer.forward_q(
+            qr, qr_scale, indexer_weights, positions, self.indexer_rotary_emb
+        )
+        return q, kv, index_q, index_q_scale, index_weights_out
+
     def _split_qkv_and_norm(self, qr_kv):
         from .qnorm_token_fp8 import try_split
+        from .qnorm_token_int8 import try_split as try_split_int8
 
         fused = try_split(self, qr_kv)
         if fused is not None:
             return fused
+        fused_int8 = try_split_int8(self, qr_kv)
+        if fused_int8 is not None:
+            return fused_int8
         qr, qr_scale, kv = super()._split_qkv_and_norm(qr_kv)
         if (self._int8_wq_b_device is not None and type(self) is Fp4Attention
                 and type(self.indexer) is Fp4Indexer

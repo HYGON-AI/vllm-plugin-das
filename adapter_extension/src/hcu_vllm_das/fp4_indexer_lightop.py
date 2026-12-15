@@ -21,11 +21,54 @@ from .fp4_workspace import prefill_chunk_rows, query_chunk_rows, workspace_bytes
 
 
 class Fp4Query(tuple):
-    """Native packed Q/scale pair retaining prefill's BF16 RoPE view."""
-    def __new__(cls, packed, scales, bf16):
+    """Native packed Q/scale pair with lazy prefill BF16 RoPE view.
+
+    Decode only reads the packed FP4 query and scales; deferring rotate_bf16
+    until ``.bf16`` is accessed eliminates ~11 dead eager ops + Memcpy DtoD per
+    indexer layer on pure-decode steps while keeping prefill bit-identical.
+    """
+    def __new__(cls, packed, scales, bf16=None, *, lazy_bf16=None):
         result = super().__new__(cls, (packed, scales))
-        result.bf16 = bf16
+        result._bf16 = bf16
+        result._lazy_bf16 = lazy_bf16
         return result
+
+    @property
+    def bf16(self):
+        if self._bf16 is not None:
+            return self._bf16
+        if self._lazy_bf16 is not None:
+            q, positions, rope = self._lazy_bf16
+            return rotate_bf16(q, positions, rope)
+        return None
+
+    def _bf16_meta(self):
+        if self._bf16 is not None:
+            t = self._bf16
+            return t.dtype, t.shape, t.device
+        if self._lazy_bf16 is not None:
+            q, _, _ = self._lazy_bf16
+            return q.dtype, q.shape, q.device
+        return None, None, None
+
+
+_ZERO_STARTS_CACHE: dict[torch.device, list[torch.Tensor]] = {}
+
+
+def _zero_starts(n: int, device: torch.device) -> torch.Tensor:
+    """Return a read-only int32 slice with a stable address for Graph replay."""
+    pools = _ZERO_STARTS_CACHE.get(device)
+    if pools and pools[-1].numel() >= n:
+        return pools[-1][:n]
+    if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
+        return torch.zeros((n,), dtype=torch.int32, device=device)
+    # A captured selector keeps only a device address. Retain every earlier
+    # allocation when growing, even after its last Python view disappears.
+    # Doubling bounds total retained storage to less than 2x the largest pool.
+    capacity = max(n, 2 * pools[-1].numel() if pools else 4096)
+    buf = torch.zeros((capacity,), dtype=torch.int32, device=device)
+    _ZERO_STARTS_CACHE.setdefault(device, []).append(buf)
+    return buf[:n]
 
 
 @dataclass(frozen=True)
@@ -375,9 +418,10 @@ def _validate(layer, meta, hidden, cache, query, weights):
     if not isinstance(query, Fp4Query):
         raise TypeError('FP4 reader requires packed/scales/BF16 query views')
     q, scale = query
+    bf16_dtype, bf16_shape, bf16_device = query._bf16_meta()
     if (q.dtype != torch.uint8 or q.ndim != 3 or q.shape[1:] != (32, 64)
-            or q.shape[0] < actual or query.bf16.dtype != torch.bfloat16
-            or query.bf16.shape != (q.shape[0], 32, 128)
+            or q.shape[0] < actual or bf16_dtype != torch.bfloat16
+            or bf16_shape != (q.shape[0], 32, 128)
             or scale.dtype != torch.int32 or scale.shape != q.shape[:2]
             or weights.dtype != torch.float32 or weights.shape != q.shape[:2]):
         raise ValueError('FP4 query/weight schema mismatch')
@@ -385,7 +429,7 @@ def _validate(layer, meta, hidden, cache, query, weights):
     if (out.dtype != torch.int32 or out.ndim != 2 or out.shape[0] < hidden.shape[0]
             or out.shape[0] < actual or out.shape[1] < layer.topk_tokens):
         raise ValueError('FP4 output buffer contract mismatch')
-    if any(t.device != q.device for t in (cache, weights, scale, query.bf16, out)):
+    if any(d != q.device for d in (cache.device, weights.device, scale.device, bf16_device, out.device)):
         raise ValueError('FP4 tensor devices differ')
     candidates = layer.candidate_blocks
     if candidates is not None:
@@ -455,11 +499,17 @@ def execute(layer, hidden, query, weights):
         # The real decode reuses the teacher's ratio-specific reserved pool.
         # Profile only the scratch that coexists with that pool.
         reserve_staging_plan(plan, hidden.device)
+        if hidden.is_cuda:
+            _zero_starts(4096, hidden.device)
         # These allocations are transient in execute(), not consumers of the
         # persistent WorkspaceManager. Keep the estimate transient too: Core
         # memory_profiling records allocated_bytes.all.peak after it is freed.
         temporary = torch.empty((size,), dtype=torch.uint8, device=hidden.device)
-        del temporary
+        # Real prefill keeps the original lazy query plus a full rotated BF16
+        # view. Exercise its actual intermediates while reader scratch is live
+        # so Core's peak allocator profile accounts for this deferred work too.
+        profile_bf16 = query.bf16
+        del profile_bf16, temporary
         return layer.topk_indices_buffer
     from .v41_indexer import _select
     cache = cache_view(layer.k_cache.kv_cache)
@@ -469,13 +519,19 @@ def execute(layer, hidden, query, weights):
     width = (layer.max_model_len + 3) // 4 * 4
     candidates = layer.candidate_blocks
     out = layer.topk_indices_buffer[:, :layer.topk_tokens]
-    out[:hidden.shape[0]].fill_(-1)
+    # Pure-decode rows [0:num_decode_tokens] are completely overwritten by _select();
+    # skip filling them with -1 to eliminate 8x FillFunctor<int> per decode step.
+    if meta.prefill is not None or not meta.num_decode_tokens:
+        out[:hidden.shape[0]].fill_(-1)
+    elif meta.num_decode_tokens < hidden.shape[0]:
+        out[meta.num_decode_tokens:hidden.shape[0]].fill_(-1)
     page_records = physical_page_records(cache)
     if meta.prefill is not None:
         flat = cache.as_strided(
             (cache.shape[0], page_records * 68), (cache.stride(0), 1)
         )
         pages = active_prefill_pages()
+        prefill_bf16 = None
         gathered = None
         for chunk in meta.prefill.chunks:
             # Core marks additional query slices over the same gathered KV.
@@ -509,8 +565,10 @@ def execute(layer, hidden, query, weights):
                 row_end = min(end, row_start + rows)
                 lo, hi = row_start - start, row_end - start
                 ks, ke = chunk.cu_seqlen_ks[lo:hi], chunk.cu_seqlen_ke[lo:hi]
+                if prefill_bf16 is None:
+                    prefill_bf16 = query.bf16
                 logits = p.prefill(
-                    (query.bf16[row_start:row_end].contiguous(), None), gathered,
+                    (prefill_bf16[row_start:row_end].contiguous(), None), gathered,
                     weights[row_start:row_end].contiguous(), ks, ke,
                     False, prefill_width, None, None)
                 # LightOp columns are relative to each query's K window.
@@ -541,7 +599,10 @@ def execute(layer, hidden, query, weights):
                         _select(logits, starts, lengths, selected, None,
                                 layer.candidate_block_size, False)
                 del logits, lengths, starts
-        del gathered
+        # Contiguous query slices are passed directly to the provider, so no
+        # local view retains this full BF16 allocation after the prefill loop.
+        # Release it before decode staging and logits extend the live peak.
+        del gathered, prefill_bf16
     if meta.num_decode_tokens:
         n = meta.num_decode_tokens
         d = meta.decode
@@ -596,7 +657,7 @@ def execute(layer, hidden, query, weights):
             if not live_schedule:
                 columns = torch.arange(logits.shape[1], dtype=lengths.dtype, device=logits.device)
                 logits.masked_fill_(columns[None, :] >= chunk_lengths[:, None], -float('inf'))
-            _select(logits, torch.zeros_like(chunk_lengths), chunk_lengths, out[rows],
+            _select(logits, _zero_starts(chunk_lengths.shape[0], lengths.device), chunk_lengths, out[rows],
                     None if layer.candidate_blocks is None else layer.candidate_blocks[rows],
                     layer.candidate_block_size, layer.candidate_write, bounded=live_schedule)
             del logits, decode_cache, decode_table, schedule
