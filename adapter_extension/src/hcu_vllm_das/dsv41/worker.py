@@ -3,7 +3,7 @@
 from vllm.logger import init_logger
 from hcu_adapter.bridges.vllm_worker import Worker
 
-from .profile_worker import local_token_bound
+from .profile_worker import WORKER, local_token_bound
 from ..quantization.dsv41_channel_fp8 import _is_v41
 
 # vLLM configures a non-propagating handler on the ``vllm`` namespace only.
@@ -15,7 +15,7 @@ def uses_pcp_channel_fp8(config):
     from .. import dsv4_prefill
 
     if dsv4_prefill.is_v4(config):
-        if config.parallel_config.worker_cls != __name__ + ".HcuDSV41PcpWorker":
+        if config.parallel_config.worker_cls != WORKER:
             return False
         dsv4_prefill.check_health()
         dsv4_prefill.validate(config)

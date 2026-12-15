@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from hcu_vllm_das import dsv4_prefill as port
+from hcu_vllm_das.dsv41.profile_worker import WORKER
 
 
 def config(backend="deep_gemm_mega_moe"):
@@ -12,8 +13,9 @@ def config(backend="deep_gemm_mega_moe"):
             num_experts_per_tok=6, hidden_size=4096, moe_intermediate_size=2048,
             index_topk=512, head_dim=512, index_head_dim=128, num_attention_heads=64)
     return NS(
-        parallel_config=NS(prefill_context_parallel_size=8, tensor_parallel_size=1,
-                           pipeline_parallel_size=1, data_parallel_size=1,
+        parallel_config=NS(worker_cls=WORKER, prefill_context_parallel_size=8,
+                           tensor_parallel_size=1, pipeline_parallel_size=1,
+                           data_parallel_size=1,
                            decode_context_parallel_size=1, enable_expert_parallel=True,
                            enable_eplb=False, enable_dbo=False, all2all_backend="deepep_high_throughput"),
         model_config=NS(hf_config=hf, enforce_eager=True, quantization="compressed-tensors"),
@@ -57,7 +59,14 @@ def test_no_shape_inference_from_name():
         port.validate(cfg)
 
 
-def test_publication(monkeypatch):
+@pytest.fixture
+def prefill_platform(monkeypatch):
+    from hcu_adapter.bridges.vllm import HcuPlatform
+    from vllm import platforms
+
+    class Host(HcuPlatform):
+        _worker_selector = None
+
     class Registry:
         models = {port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH)}
 
@@ -72,12 +81,82 @@ def test_publication(monkeypatch):
     with pytest.raises(RuntimeError):
         port.activate(context)
     context.requested_extensions.add(port.ENTRY)
-    port.activate(context)
-    port.activate(context)
+    with monkeypatch.context() as patch:
+        patch.setattr(platforms, "current_platform", Host())
+        port.activate(context)
+        port.activate(context)
+    return Host, Registry
+
+
+def test_publication(prefill_platform):
+    _, registry = prefill_platform
     port.check_health()
-    Registry.models[port.ARCH] = object()
+    registry.models[port.ARCH] = object()
     with pytest.raises(RuntimeError):
         port.check_health()
+
+
+@pytest.mark.parametrize("backend", ["deep_gemm", "deep_gemm_mega_moe"])
+def test_auto_worker_binds_v4_runner(prefill_platform, monkeypatch, backend):
+    import torch
+    from hcu_adapter.bridges.vllm_worker import Worker
+    from hcu_vllm_das.models.dsv4_attention import V4State
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    host, _ = prefill_platform
+    # The V4.1 optional memory profile switch must not disable V4's runner binding.
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "0")
+    cfg = config(backend)
+    cfg.parallel_config.worker_cls = "auto"
+    cfg.parallel_config.distributed_executor_backend = "mp"
+    cfg.model_config.is_mm_prefix_lm = False
+    cfg.scheduler_config = NS()
+    cfg.attention_config = NS(indexer_kv_dtype="fp8")
+    cfg.compilation_config = NS(cudagraph_mode=CUDAGraphMode.NONE)
+    host.check_and_update_config(cfg)
+    assert cfg.parallel_config.worker_cls == WORKER
+    port.validate(cfg)
+
+    worker = object.__new__(resolve_obj_by_qualname(cfg.parallel_config.worker_cls))
+    worker.vllm_config = cfg
+    worker.device = None
+    state = object.__new__(V4State)
+    worker.model_runner = NS(model_state=state, pcp_manager=object())
+
+    def initialize(self, kv_cache_config):
+        assert state.runner is self.model_runner
+        return kv_cache_config
+
+    monkeypatch.setattr(Worker, "initialize_from_config", initialize)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(gcnArchName="cpu"))
+    cache = object()
+    assert worker.initialize_from_config(cache) is cache
+
+
+@pytest.mark.parametrize("worker", ["auto", "user.module.CustomWorker"])
+def test_prefill_rejects_incompatible_resolved_worker(worker):
+    cfg = config()
+    cfg.parallel_config.worker_cls = worker
+    with pytest.raises(ValueError, match="HcuDSV41PcpWorker"):
+        port.validate(cfg)
+
+
+def test_prefill_worker_requires_active_flash_pcp8(prefill_platform, monkeypatch):
+    from hcu_adapter.bridges.vllm_model_load import POST_MODEL_LOAD_WORKER
+
+    host, _ = prefill_platform
+    cfg = config()
+    default = POST_MODEL_LOAD_WORKER
+    cfg.parallel_config.worker_cls = default
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    assert host._worker_selector(default, cfg) == default
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.model_config.hf_config.num_hidden_layers = 61
+    assert host._worker_selector(default, cfg) == default
+    monkeypatch.setattr(port, "_entry", None)
+    cfg.model_config.hf_config.num_hidden_layers = 43
+    assert host._worker_selector(default, cfg) == default
 
 
 def test_flash_methods_do_not_inherit_v41_replay_or_draft_support():
@@ -163,10 +242,9 @@ def test_constructor_isolation():
 
 def test_profile_worker_retains_load_seam(monkeypatch):
     from hcu_adapter.bridges.vllm_model_load import _fp8_pcp_worker_inherits_load_seam
-    from hcu_vllm_das.dsv41.profile_worker import WORKER, profile_token_capacity
+    from hcu_vllm_das.dsv41.profile_worker import profile_token_capacity
 
     cfg = config()
-    cfg.parallel_config.worker_cls = WORKER
     cfg.scheduler_config = NS(max_num_batched_tokens=32768, max_num_seqs=64)
     monkeypatch.setattr(port, "check_health", lambda: None)
     assert _fp8_pcp_worker_inherits_load_seam(WORKER)

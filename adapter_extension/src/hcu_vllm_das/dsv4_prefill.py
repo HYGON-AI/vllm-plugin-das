@@ -2,6 +2,8 @@
 """Opt-in DeepSeek V4 Flash PCP8 model, discovered without importing Core."""
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
+from .dsv41 import profile_worker
+
 ENTRY = "das_hcu_dsv4_prefill"
 ARCH = "DeepseekV4ForCausalLM"
 CAPABILITY = "dsv4-prefill"
@@ -25,6 +27,12 @@ def is_flash(cfg):
         43, 4096, 2048, 256, 6, 64, 512, 128, 512)
 
 
+def requires_pcp_worker(cfg):
+    """Only the explicitly published Flash PCP8 model needs V4State.runner."""
+    return (_entry is not None and is_flash(cfg)
+            and cfg.parallel_config.prefill_context_parallel_size == 8)
+
+
 def validate(cfg):
     p, m, cache = cfg.parallel_config, cfg.model_config, cfg.cache_config
     if not is_flash(cfg):
@@ -42,6 +50,9 @@ def validate(cfg):
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")
             or m.quantization != "compressed-tensors"):
         raise ValueError("V4 prefill requires standalone eager MRV2 with Channel FP8 and FP8 KV")
+    if p.worker_cls != profile_worker.WORKER:
+        raise ValueError(f"V4 prefill requires --worker-cls {profile_worker.WORKER} "
+                         "or automatic HCU worker selection")
 
 
 def _registry():
@@ -70,7 +81,10 @@ def activate(context):
     registry = _registry()
     if _key(registry.models.get(ARCH)) != ("vllm.models.deepseek_v4", ARCH):
         raise RuntimeError("Refusing to overwrite foreign DeepSeek V4 registration")
+    from vllm.platforms import current_platform
+
     try:
+        profile_worker.install(current_platform)
         registry.register_model(ARCH, ":".join(_TARGET))
         _entry = registry.models[ARCH]
         check_health()
