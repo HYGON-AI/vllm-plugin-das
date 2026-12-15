@@ -59,10 +59,14 @@ def test_draft_resolution_is_local_and_idempotent(monkeypatch):
         return draft
 
     monkeypatch.setattr(mtp, "_make_draft_vllm_config", resolve, raising=False)
-    monkeypatch.setattr(w4a8_moe, "packed_config", lambda c, s: (c, s))
+
+    def select(config, source, *, mtp_start_layer_idx):
+        return config, source, mtp_start_layer_idx
+
+    monkeypatch.setattr(w4a8_moe, "packed_config", select)
     w4a8_policy.install_draft_config()
     w4a8_policy.install_draft_config()
-    assert mtp._make_draft_vllm_config("target", 40) == (draft, source)
+    assert mtp._make_draft_vllm_config("target", 40) == (draft, source, 40)
     draft.kernel_config.moe_backend = "auto"
     assert mtp._make_draft_vllm_config("target", 40) is draft
     draft.kernel_config.moe_backend = "aiter"
@@ -150,25 +154,46 @@ def test_mixed_ct_keeps_fp8_experts(monkeypatch, extra):
         assert other.get_quant_method(expert_layer(), prefix) == "core"
 
 
-def test_draft_ct_ignore_uses_runtime_index(monkeypatch):
+@pytest.mark.parametrize("target,ignore", [
+    ("mtp.layers.0.fc", "mtp.layers.0.other"),
+    (r"re:^mtp\.layers\.0\.fc$", r"re:^mtp\.layers\.0\.other$"),
+    (r"re:^mtp\.layers\.[02]\.fc$", r"re:^mtp\.layers\.(0|2)\.other$"),
+])
+def test_draft_ct_matches_checkpoint_names(monkeypatch, target, ignore):
     from vllm.models.qwen4_exp.amd import mtp
 
     from hcu_vllm_das.qwen4 import w4a8_moe as packed, w4a8_policy
 
     monkeypatch.setattr(packed.current_platform, "device_name", "hcu")
+    targets = {
+        target: scheme(),
+        r"re:^mtp\.layers\.\d+\.other$": scheme(),
+        r"re:^mtp\.layers\.1\.mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$": scheme(),
+        "model.layers.40.fc": scheme(),
+        "mtp.layers.40.trap": scheme(),
+    }
     source = packed.CompressedTensorsConfig(
-        target_scheme_map={r"re:mtp\.layers\.\d+\..*": scheme()},
-        ignore=["mtp.layers.0.fc", "model.layers.0.fc"], quant_format="pack-quantized",
+        target_scheme_map=targets, ignore=[ignore, "model.layers.0.fc"],
+        quant_format="pack-quantized",
     )
     draft = NS(kernel_config=NS(moe_backend="aiter"), quant_config=source,
                parallel_config=NS(pipeline_parallel_size=1))
     monkeypatch.setattr(mtp, "_make_draft_vllm_config", lambda *_: draft)
     w4a8_policy.install_draft_config()
-    for _ in range(2):
-        quant = mtp._make_draft_vllm_config(None, 40).quant_config
-        assert quant.ignore == ["mtp.layers.40.fc", "model.layers.0.fc"]
-        assert quant.get_scheme_dict(expert_layer(), "mtp.layers.40.fc") is None
-    assert source.ignore == ["mtp.layers.0.fc", "model.layers.0.fc"]
+    layer = expert_layer()
+    for start in (40, 48):
+        quant = mtp._make_draft_vllm_config(None, start).quant_config
+        assert quant.get_scheme_dict(layer, f"mtp.layers.{start}.fc") == scheme()
+        assert quant.get_scheme_dict(layer, f"mtp.layers.{start + 1}.fc") is None
+        assert quant.get_scheme_dict(layer, f"mtp.layers.{start}.other") is None
+        assert quant.get_scheme_dict(layer, f"mtp.layers.{start + 1}.other") == scheme()
+        assert quant.get_scheme_dict(layer, f"mtp.layers.{start}.trap") is None
+        assert quant.get_scheme_dict(layer, "model.layers.40.fc") == scheme()
+        method = quant.get_quant_method(layer, f"mtp.layers.{start + 1}.mlp.experts")
+        assert isinstance(method, packed.Qwen4PackedMethod)
+    assert source.ignore == [ignore, "model.layers.0.fc"]
+    assert source.get_scheme_dict(layer, "mtp.layers.0.fc") == scheme()
+    assert source.get_scheme_dict(layer, "mtp.layers.40.fc") is None
 
 
 @pytest.mark.parametrize("operation", ["checkpoint_reload", "kernel_reload", "weight_transfer"])
