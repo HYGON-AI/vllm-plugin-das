@@ -498,6 +498,125 @@ def test_index_invalidation_releases_all_sparse_chunks_but_keeps_dense(monkeypat
         assert torch.all(dense == 9)
 
 
+@pytest.fixture
+def selector_reader(monkeypatch, sparse_kv_dequant):
+    ns = types.SimpleNamespace
+    combines = []
+
+    def combine(topk_ids, starts, seq, counts, *args):
+        # Same shape and storage offsets in both views, different SWA rows.
+        combines.append(counts.item())
+        return torch.cat((topk_ids, counts.view(1, 1)), dim=1), counts
+
+    native = ns(__globals__={"combine_topk_swa_indices": combine})
+    rocm = ns(DeepseekV41ROCMAiterMLAAttention=ns(_forward_prefill=native),
+              DeepseekV41ROCMAiterSparseSWAMetadata=ns, rocm_sparse_attn_prefill=object())
+    bridge = ns(_publication=ns(replacement=rocm.rocm_sparse_attn_prefill))
+    monkeypatch.setitem(sys.modules, "hcu_adapter.bridges", ns(vllm_flashmla=bridge))
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.deepseek_v41.common.ops.cache_utils",
+        ns(combine_topk_swa_indices=combine),
+    )
+    ws = _load_workspace(monkeypatch, sparse_kv_dequant, rocm)
+    ws._selector_device = lambda device: True
+    context = object()
+    ws.get_forward_context = lambda: context
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 1)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    q = torch.empty((1, 64, 512), dtype=torch.bfloat16)
+    layer = ns(_use_aiter_sparse_mla=False, use_pcp=True, prefix="index",
+               _index_source_prefix="index", topk_indices_buffer=torch.tensor([[1]]),
+               is_index_source=True, layer_id=0)
+    cache = torch.empty(1)
+    source = ws._Source("kv", cache, context)
+    pages = ns(prepared_kv_source=source)
+    views = [ns(num_decodes=0, num_prefill_tokens=1, counts=torch.tensor([i])) for i in (2, 3)]
+
+    def select(view):
+        return ws._selector_batch(layer, ns(__func__=native), pages, q, cache, source, view, None)
+
+    return ws, layer, pages, views, select, combines
+
+
+@pytest.mark.parametrize(
+    ("order", "sparse", "expected_selectors", "expected_gathers"),
+    [
+        ((0, 0, 0, 0), True, [2], 1),
+        ((0, 1, 1, 1), True, [2, 3], 2),
+        ((0, 1, 0, 0), True, [2, 3, 2], 3),
+        ((0, 1, 1, 1), False, [2, 3], 1),
+    ],
+)
+def test_prepared_kv_rebuilds_once_per_swa_view(
+    selector_reader, order, sparse, expected_selectors, expected_gathers
+):
+    ws, layer, pages, views, select, combines = selector_reader
+    source = pages.prepared_kv_source
+    out, cache, seq, table = _make_dummy_inputs(8)
+    starts = torch.tensor([0, 1])
+    calls = []
+
+    def dequant(target, *args):
+        calls.append("sparse" if sparse else "dense")
+        target[0, 1, 0] = 7
+        return True
+
+    def gather(target, cache, seq, counts, *args):
+        if counts is None:
+            dequant(target)
+        else:
+            target[0, counts.item(), 0] = 10 + layer.layer_id
+
+    ws.rocm.dequantize_and_gather_k_cache = gather
+    ws.can_defer_sparse_dequant = lambda *args: sparse
+    ws.try_sparse_dequant_compressed = dequant
+    for i, view in enumerate(order):
+        layer.layer_id, layer.is_index_source = i, i == 0
+        counts = views[view].counts
+        state = ws._ChunkReads(source, (8,), 2)
+        state.chunks = [(0, 1, 2, 8)]
+        scope = ws._scope.set(state)
+        token = ws._selector_context().set(select(views[view]))
+        try:
+            ws._gather(out, cache, seq, None, table, 64, 0, False, 2)
+            ws._gather(out, cache, seq, counts, table, 64, 2)
+            ids, lengths = ws._prepared_combine_selectors(
+                layer.topk_indices_buffer, starts, seq, counts, 128, 2, 1, 8, 2
+            )
+            target = state.buffer if state.buffer is not None else out
+            assert ids.tolist() == [[1, counts.item()]]
+            assert lengths.item() == counts.item()
+            assert target[0, ids[0], 0].tolist() == [7, 10 + i]
+            assert len(source.buffers) == 1 and source.used == out.nbytes
+        finally:
+            ws._selector_context().reset(token)
+            ws._scope.reset(scope)
+    assert len(calls) == expected_gathers
+    assert combines == expected_selectors
+
+
+@pytest.mark.parametrize("change", ["context", "source", "topk", "stream", "order"])
+def test_swa_view_change_requires_live_index_publication(selector_reader, monkeypatch, change):
+    ws, layer, pages, views, select, _ = selector_reader
+    assert select(views[0]) is not None
+    layer.is_index_source = False
+    layer.layer_id = 1
+    if change == "context":
+        ws.get_forward_context = object
+    elif change == "source":
+        layer._index_source_prefix = "other"
+    elif change == "topk":
+        layer.topk_indices_buffer = layer.topk_indices_buffer.clone()
+    elif change == "stream":
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 2)
+    else:
+        layer.layer_id = 0
+    assert select(views[1]) is None
+    assert pages.prefill_selectors is None
+    layer.layer_id = 2
+    assert select(views[1]) is None
+
+
 def _install_fake_lightop(
     monkeypatch,
     *,

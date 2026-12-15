@@ -384,19 +384,25 @@ def _selector_batch(layer, stock, pages, q, compressed, metadata, swa_metadata, 
     stream = torch.cuda.current_stream(q.device)
     source = layer._index_source_prefix
     topk = layer.topk_indices_buffer
-    batch = getattr(pages, 'prefill_selectors', None)
-    if layer.is_index_source and source == layer.prefix and topk is not None:
-        batch = pages.prefill_selectors = _SelectorBatch(
-            context, source, swa_metadata, topk, stream, layer.layer_id)
-        return batch
-    if (batch is not None and batch.context is context and batch.source == source
-            and batch.metadata is swa_metadata and batch.topk is topk
-            and batch.stream == stream and batch.layer_id < layer.layer_id):
-        batch.layer_id = layer.layer_id
-        return batch
-    # A replay view or a nonmonotonic visit cannot inherit this publication.
-    _invalidate_selectors(pages)
-    return None
+    if layer.is_index_source:
+        if source != layer.prefix or topk is None:
+            return None
+    else:
+        batch = getattr(pages, 'prefill_selectors', None)
+        if (batch is None or batch.context is not context or batch.source != source
+                or batch.topk is not topk or batch.stream != stream
+                or batch.layer_id >= layer.layer_id):
+            _invalidate_selectors(pages)
+            return None
+        if batch.metadata is swa_metadata:
+            batch.layer_id = layer.layer_id
+            return batch
+        # Bounded replay gives the first layer its own SWA window. The TopK
+        # publication is still live, but the combined rows depend on the view.
+        _invalidate_selectors(pages)
+    batch = pages.prefill_selectors = _SelectorBatch(
+        context, source, swa_metadata, topk, stream, layer.layer_id)
+    return batch
 
 
 def layer_split_prefill(layer, stock, q, positions, compressed, swa, output,
