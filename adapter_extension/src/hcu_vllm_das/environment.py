@@ -12,6 +12,7 @@ WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
+_SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
@@ -63,6 +64,16 @@ def fp8_fusions_enabled() -> bool:
     enabled. The same effective policy must control binding and cache identity.
     """
     return _flag(_MASTER_SWITCH, default=True)
+
+
+def shared_expert_overlap_mode() -> str:
+    """Default to auxiliary scheduling for eligible CT W4A8 LL shared experts."""
+    if not fp8_fusions_enabled():
+        return "off"
+    mode = os.environ.get(_SHARED_OVERLAP_SWITCH, "aux").strip().lower()
+    if mode not in ("off", "dispatch", "aux"):
+        raise ValueError("HCU_DSV41_LL_SHARED_OVERLAP must be off, dispatch or aux")
+    return mode
 
 
 def dsv41_profile_worker_enabled() -> bool:
@@ -119,6 +130,10 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
+        # Ray DP forwards registered variable names from the driver's
+        # environment. Register the actual switch with the normalized getter.
+        _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
+        "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
