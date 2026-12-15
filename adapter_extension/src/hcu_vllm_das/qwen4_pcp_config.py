@@ -91,9 +91,11 @@ def validate_qwen4_pcp(config) -> None:
             raise ValueError("Qwen4 PCP MTP requires fixed verification")
     if config.lora_config is not None or getattr(parallel, "enable_eplb", False):
         raise ValueError("Qwen4 PCP does not support LoRA or EPLB")
-    if config.kv_transfer_config is not None:
-        if config.kv_transfer_config.kv_connector != "MooncakeConnector":
-            raise ValueError("Qwen4 PCP KV transfer requires MooncakeConnector")
+    if (
+        config.kv_transfer_config is not None
+        and config.kv_transfer_config.kv_connector != "MooncakeConnector"
+    ):
+        raise ValueError("Qwen4 PCP KV transfer requires MooncakeConnector")
     # Serialize the effective policies before hashing/worker transport, including
     # defaults. Do not mutate a sidecar mapping shared with another config.
     options = dict(getattr(config, "additional_config", None) or {})

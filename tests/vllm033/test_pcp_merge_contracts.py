@@ -133,11 +133,14 @@ def test_profile_worker_is_scoped_to_integrated_channel_fp8_route(pcp, quant, ex
 
 @pytest.fixture
 def prefill_runtime_targets(monkeypatch):
-    from hcu_vllm_das.dsv41 import prefill_runtime
+    from hcu_vllm_das.dsv41 import prefill_runtime, prefill_sample_rpc
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
     indexer = [(DeepseekV32IndexerMetadataBuilder, "build")]
     uva = [
@@ -147,12 +150,30 @@ def prefill_runtime_targets(monkeypatch):
         (StagedWriteTensor, "apply_write"),
         (StagedWriteTensor, "clear_staged_writes"),
     ]
+    compressor = [(DeepseekV4Attention, "_run_parallel_input_projections")]
+    sample_rpc = [
+        (GPUModelRunner, "sample_tokens"),
+        (MultiprocExecutor, "execute_model"),
+    ]
     # Register each Core descriptor for teardown before install can change it.
-    for owner, name in indexer + uva:
+    for owner, name in indexer + uva + compressor + sample_rpc:
         monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    had_restore = hasattr(PCPManager, "restore_sampled_hidden_states")
+    if had_restore:
+        monkeypatch.setattr(
+            PCPManager,
+            "restore_sampled_hidden_states",
+            inspect.getattr_static(PCPManager, "restore_sampled_hidden_states"),
+        )
     monkeypatch.setattr(prefill_runtime, "_installed_methods",
                         dict(prefill_runtime._installed_methods))
-    return prefill_runtime, indexer, uva
+    monkeypatch.setattr(prefill_sample_rpc, "_installed",
+                        dict(prefill_sample_rpc._installed))
+    try:
+        yield prefill_runtime, indexer, uva, compressor
+    finally:
+        if not had_restore and hasattr(PCPManager, "restore_sampled_hidden_states"):
+            delattr(PCPManager, "restore_sampled_hidden_states")
 
 
 @pytest.mark.parametrize("indexer_enabled,uva_enabled", [
@@ -160,9 +181,10 @@ def prefill_runtime_targets(monkeypatch):
 ])
 def test_prefill_runtime_repeated_install_keeps_the_same_descriptors(
         prefill_runtime_targets, monkeypatch, indexer_enabled, uva_enabled):
-    runtime, indexer, uva = prefill_runtime_targets
+    runtime, indexer, uva, _ = prefill_runtime_targets
     monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, str(int(indexer_enabled)))
     monkeypatch.setenv(runtime.UVA_WRITE_ENV, str(int(uva_enabled)))
+    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "0")
     enabled = (indexer if indexer_enabled else []) + (uva if uva_enabled else [])
     disabled = (indexer if not indexer_enabled else []) + (uva if not uva_enabled else [])
     originals = {target: inspect.getattr_static(*target) for target in indexer + uva}
@@ -182,11 +204,40 @@ def test_prefill_runtime_repeated_install_keeps_the_same_descriptors(
     assert all(inspect.getattr_static(*target) is not originals[target] for target in disabled)
 
 
+def test_prefill_runtime_compressor_gemm_toggle_and_idempotence(
+        prefill_runtime_targets, monkeypatch):
+    runtime, indexer, uva, compressor = prefill_runtime_targets
+    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "0")
+    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "0")
+    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "0")
+    originals = {
+        target: inspect.getattr_static(*target)
+        for target in indexer + uva + compressor
+    }
+    runtime.install()
+    assert all(
+        inspect.getattr_static(*target) is method
+        for target, method in originals.items()
+    )
+
+    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
+    runtime.install()
+    installed = inspect.getattr_static(*compressor[0])
+    assert installed is not originals[compressor[0]]
+    assert all(
+        inspect.getattr_static(*target) is originals[target]
+        for target in indexer + uva
+    )
+    runtime.install()
+    assert inspect.getattr_static(*compressor[0]) is installed
+
+
 def test_prefill_runtime_rejects_foreign_wrapper_before_publication(
         prefill_runtime_targets, monkeypatch):
-    runtime, indexer, uva = prefill_runtime_targets
+    runtime, indexer, uva, compressor = prefill_runtime_targets
     monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
     monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
+    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
     owner, name = uva[0]
     native = inspect.getattr_static(owner, name).__func__
 
@@ -195,10 +246,41 @@ def test_prefill_runtime_rejects_foreign_wrapper_before_publication(
         return native(cls, *args, **kwargs)
 
     monkeypatch.setattr(owner, name, classmethod(foreign))
-    before = {target: inspect.getattr_static(*target) for target in indexer + uva}
+    before = {
+        target: inspect.getattr_static(*target)
+        for target in indexer + uva + compressor
+    }
     with pytest.raises(RuntimeError, match="already wrapped.*NewRequestData.from_request"):
         runtime.install()
     assert all(inspect.getattr_static(*target) is method for target, method in before.items())
+
+
+def test_prefill_runtime_rejects_foreign_compressor_wrapper_before_publication(
+        prefill_runtime_targets, monkeypatch):
+    runtime, indexer, uva, compressor = prefill_runtime_targets
+    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
+    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
+    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
+    owner, name = compressor[0]
+    native = inspect.getattr_static(owner, name)
+
+    @functools.wraps(native)
+    def foreign(self, *args, **kwargs):
+        return native(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, foreign)
+    before = {
+        target: inspect.getattr_static(*target)
+        for target in indexer + uva + compressor
+    }
+    with pytest.raises(
+        RuntimeError, match="already wrapped.*_run_parallel_input_projections"
+    ):
+        runtime.install()
+    assert all(
+        inspect.getattr_static(*target) is method
+        for target, method in before.items()
+    )
 
 
 @pytest.fixture

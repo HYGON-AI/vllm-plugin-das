@@ -5,20 +5,19 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import importlib.util
 import json
-from pathlib import Path
 import sys
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
 from hcu_vllm_das import first_token as ft
-from hcu_vllm_das import mooncake_first_token as mft
 from hcu_vllm_das import mooncake_first_token_proxy as proxy_ft
 from hcu_vllm_das import mooncake_pd
+from hcu_vllm_das import mooncake_pd_first_token as mft
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROXY_PATH = (
@@ -62,6 +61,99 @@ def test_first_token_handoff_and_seed_validation():
         }
         with pytest.raises(ValueError, match="Invalid HCU first-token"):
             ft.seed_token(bad, 10)
+
+
+def test_pd_and_layer_split_frontends_coexist(monkeypatch):
+    from hcu_vllm_das import mooncake_first_token as layer_split
+    from hcu_vllm_das import mooncake_first_token_frontend as frontend
+    from hcu_vllm_das import mooncake_pd_activation
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    pd_spec = mooncake_pd_activation.extension_spec()
+    split_spec = frontend.extension_spec()
+    assert pd_spec.capabilities.isdisjoint(split_spec.capabilities)
+    assert pd_spec.priority > split_spec.priority
+    assert ft.FIRST_TOKEN_KEY != layer_split.FIRST_TOKEN_KEY
+
+    class OutputProcessor:
+        _hcu_use_v2_model_runner = True
+
+        def __init__(self):
+            self.request_states = {}
+
+        def add_request(self, request, prompt):
+            self.request_states[request.request_id] = SimpleNamespace(
+                detokenizer=MagicMock()
+            )
+
+    class Completion:
+        model_config = SimpleNamespace(max_model_len=128)
+        default_sampling_params = None
+        override_max_tokens = None
+        _extract_prompt_len = staticmethod(len)
+
+        async def create_completion(self, request):
+            return request
+
+        async def completion_stream_generator(
+            self, request, engine_inputs, result_generator
+        ):
+            yield 'data: {"choices":[{"text":"next"}]}\n\n'
+
+    class CompletionRequest(SimpleNamespace):
+        def to_sampling_params(self):
+            return self.sampling_params
+
+    output = ModuleType(mft.OUTPUT_PROCESSOR_MODULE)
+    output.OutputProcessor = OutputProcessor
+    serving = ModuleType(mft.COMPLETION_SERVING_MODULE)
+    serving.OpenAIServingCompletion = Completion
+    assert mft.apply_output_processor(output)
+    assert mft.apply_completion_serving(serving)
+    hooks = frontend.install(
+        Completion, OutputProcessor, lambda *args, **kwargs: 4, CompletionRequest
+    )
+    assert not mft.apply_output_processor(output)
+    assert not mft.apply_completion_serving(serving)
+    assert all(getattr(owner, name) is hook for owner, name, hook in hooks)
+
+    async def run(key):
+        handoff = {"version": 1, "token_id": 17, "prompt_tokens": 2}
+        params = {"do_remote_prefill": True, key: handoff}
+        request = CompletionRequest(
+            request_id="req",
+            prompt_token_ids=[13, 14],
+            resumable=False,
+            kv_transfer_params=params,
+            max_tokens=4,
+            truncate_prompt_tokens=None,
+            sampling_params=SimpleNamespace(
+                extra_args={"kv_transfer_params": params},
+                max_tokens=4,
+                detokenize=True,
+                logprobs=None,
+                prompt_logprobs=None,
+                stop=None,
+            ),
+        )
+        completion = Completion()
+        if key == ft.FIRST_TOKEN_KEY:
+            assert await completion.create_completion(request) is request
+        processor = OutputProcessor()
+        processor.add_request(request, None)
+        state = processor.request_states["req"]
+        state.detokenizer.update.assert_called_once_with([17], stop_terminated=False)
+        assert state.sent_tokens_offset == 1
+        chunks = [
+            json.loads(chunk[6:])
+            async for chunk in completion.completion_stream_generator(
+                request, [[13, 14]], None
+            )
+        ]
+        assert chunks == [{"choices": [{"text": "next"}], key: handoff}]
+
+    asyncio.run(run(ft.FIRST_TOKEN_KEY))
+    asyncio.run(run(layer_split.FIRST_TOKEN_KEY))
 
 
 def test_seed_output_state_primes_detokenizer_and_preserves_utf8_remainder():
@@ -309,7 +401,8 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
     assert first_chunk["id"] == "cmpl-p1"
     assert first_chunk["choices"][0]["text"] == first_text
     assert first_chunk["choices"][0]["finish_reason"] is None
-    assert first_chunk[ft.FIRST_TOKEN_KEY] == {
+    assert ft.FIRST_TOKEN_KEY not in first_chunk
+    assert first_chunk["hcu_first_token"] == {
         "version": 1,
         "token_id": first_tid,
         "prompt_tokens": 3,
@@ -325,6 +418,7 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
     assert second_chunk["id"] == "cmpl-p1"
     assert second_chunk["created"] == 12345
     assert ft.FIRST_TOKEN_KEY not in second_chunk
+    assert "hcu_first_token" not in second_chunk
     assert "prompt_token_ids" not in second_chunk["choices"][0]
     assert second_chunk["choices"][0]["text"] == " there"
 
@@ -406,7 +500,8 @@ def test_stream_first_token_max_tokens_one_releases_only_when_non_terminal(termi
     assert len(d_client.streams) == 0
     assert events[-1] == "data: [DONE]\n\n"
     first_chunk = json.loads(events[0][6:])
-    assert first_chunk[ft.FIRST_TOKEN_KEY] == {
+    assert ft.FIRST_TOKEN_KEY not in first_chunk
+    assert first_chunk["hcu_first_token"] == {
         "version": 1,
         "token_id": 7,
         "prompt_tokens": 2,
@@ -517,13 +612,7 @@ def test_output_processor_and_completion_serving_and_mooncake_scheduler_adapters
         yield "data: [DONE]\n\n"
 
     orig_saved = OpenAIServingCompletion._hcu_original_completion_stream_generator
-    # Test against a fresh fake module to avoid mutating the real class's original
-    fake_serving_mod = SimpleNamespace(
-        __name__=mft.COMPLETION_SERVING_MODULE,
-    )
-    import types
-
-    mod = types.ModuleType(mft.COMPLETION_SERVING_MODULE)
+    mod = ModuleType(mft.COMPLETION_SERVING_MODULE)
 
     class _FakeServing:
         completion_stream_generator = fake_orig
@@ -891,13 +980,27 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
         assert release_calls == []
 
 
+def test_runner_binding_does_not_hide_missing_dependencies(monkeypatch):
+    def missing_module(name):
+        raise ModuleNotFoundError(name=name)
+
+    monkeypatch.setattr(mft, "import_module", missing_module)
+    assert mft.apply_engine_runner_binding() == 0
+
+    def broken_module(name):
+        raise ModuleNotFoundError("missing dependency", name="dependency")
+
+    monkeypatch.setattr(mft, "import_module", broken_module)
+    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
+        mft.apply_engine_runner_binding()
+
+
 def test_auto_selected_v2_runner_with_unset_env_succeeds(monkeypatch):
-    from types import ModuleType
     from vllm import envs
-    from vllm.v1.engine import async_llm, llm_engine
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
         mooncake_connector as mc,
     )
+    from vllm.v1.engine import async_llm, llm_engine
 
     mft.apply()
     # Both AsyncLLM and LLMEngine should propagate resolved use_v2_model_runner.
@@ -925,7 +1028,7 @@ def test_auto_selected_v2_runner_with_unset_env_succeeds(monkeypatch):
             self.output_token_ids.extend(new_token_ids)
 
         def get_next_output_text(self, finished=False, delta=True):
-            return "" 
+            return ""
 
     class _FakeOutputProcessor:
         def __init__(self):

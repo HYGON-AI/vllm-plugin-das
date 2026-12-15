@@ -29,6 +29,22 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## DeepSeek-R1-Distill-Qwen-32B
+
+The scoped dense extension retains Core's Qwen2 model, checkpoint/TP loaders
+and compiled SwiGLU/RMSNorm. It ports the legacy NN physical weight layout
+without modifying the serving command, attention backend or KV
+format. Other Qwen2 models keep the official construction path.
+
+For this admitted BF16 checkpoint, `VLLM_USE_NN` defaults on;
+`VLLM_USE_NN=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` disables this provider.
+Change policy in a new process. The original command does not enable the
+legacy HIP SwiGLU override, so no forced vendor activation is carried.
+Quantized weights, LoRA and batch-invariant mode are not admitted by this port.
+See the [migration and validation boundary](../skills/upgrading-vllm-hcu-upstream-first/references/distill-qwen-v033.md).
+Component evidence does not replace complete HumanEval or original-parameter
+model qualification.
+
 ## Qwen4-35B-A3B
 
 The Adapter loads the Qwen4 MoE compatibility extension at startup. The
@@ -869,6 +885,25 @@ are not serving throughput or TTFT measurements.
 Restart with `HCU_VLLM_HY4_FUSED_ROUTING=0` to disable this policy, or
 `VLLM_HCU_USE_CUSTOM_OPS=0` for the master rollback. Changing a captured policy
 requires restarting the service.
+
+## HY4 FP8 CP gather
+
+`VLLM_HCU_ENABLE_TRITON_CP_GATHER=1`, together with
+`VLLM_HCU_USE_CUSTOM_OPS=1`, enables the opt-in gfx938 Triton gather for HY4
+non-deduplicated `fp8_ds_mla` prefill. It gathers packed FP8 rows, dequantizes
+NoPE, and copies RoPE bits into Core's existing BF16 workspace using the v0.33
+five-argument gather ABI. The persistent KV cache remains FP8.
+
+The default is disabled. Unsupported layouts, devices, or metadata types retain
+the native operator. Coalesced PCP workspace plans, decode kernels, BF16 KV and
+NVFP4 gathers retain their existing paths. No Core operator global is replaced.
+This switch is independent of `VLLM_HCU_HYV4_D576_MLS`.
+
+Single-GPU accuracy tests live in
+`tests/vllm033/gfx938/test_hy4_cp_gather_hcu.py` and are selected by the gfx938 CI
+tier. The explicit two-GPU device/stream regressions live in
+`tests/vllm033/multigpu/test_hy4_cp_gather_multigpu.py`; run them on at least two gfx938
+devices.
 
 ## Adapter directory layouts
 

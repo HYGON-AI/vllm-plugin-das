@@ -99,9 +99,11 @@ def test_async_scheduler_validates_window_value(async_scheduler_config, wait_ms)
 
 
 @pytest.mark.parametrize('is_decode', [False, True])
-def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode):
+@pytest.mark.parametrize('kv_role', [None, 'kv_producer', 'kv_consumer'])
+def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode, kv_role):
     import pickle
 
+    from hcu_vllm_das.mooncake_layer_split import CONNECTOR, MODULE
     from vllm.v1.core.sched.output import SchedulerOutput
 
     req = SimpleNamespace(num_prompt_tokens=65536, replay_start=0, prompt_token_ids=[1],
@@ -109,8 +111,11 @@ def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode):
     scheduler.requests = {'a': req}
     scheduler.use_v2_model_runner = True
     scheduler.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization="hcu_dsv41_ct_w4a8"),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
-        kv_transfer_config=None,
+        kv_transfer_config=(SimpleNamespace(kv_role=kv_role, kv_connector=CONNECTOR,
+                                           kv_connector_module_path=MODULE)
+                            if kv_role else None),
     )
     full_ids = ([1, 4, 7], [0, 2, 8])
     scheduler.kv_cache_manager = SimpleNamespace(get_block_ids=lambda rid: full_ids)
@@ -125,7 +130,7 @@ def test_continue_prefill_transmits_full_host_page_table(scheduler, is_decode):
         update.assert_called_once_with(output)
     transmitted = pickle.loads(pickle.dumps(output))
     snapshot = getattr(transmitted, 'hcu_prefill_continuations', ())
-    if is_decode:
+    if is_decode or kv_role == 'kv_consumer':
         assert not snapshot
     else:
         assert snapshot[0].num_computed_tokens == 65024

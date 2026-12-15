@@ -19,8 +19,8 @@ queries, then runs normal replicated QSA on steps 1+.
 
 from __future__ import annotations
 
-from functools import wraps
 import logging
+from functools import wraps
 
 import torch
 

@@ -12,7 +12,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from hcu_vllm_das import environment, qwen4_gdn_prefix_scan, qwen4_pcp_config
 
 
@@ -168,7 +167,7 @@ def test_scan_triton_kernels_match_reference_hcu():
         g_last = gc[-1]  # (heads,)
         # v_new = u - w @ S^T
         v_new = uc - torch.einsum("thk,hvk->thv", wc, s)
-        decay_k = torch.exp((g_last[None, :] - gc))[:, :, None] * kc
+        decay_k = torch.exp(g_last[None, :] - gc)[:, :, None] * kc
         s = s * torch.exp(g_last)[:, None, None] + torch.einsum("thv,thk->hvk", v_new, decay_k)
     direct = s0 @ summary[:, :k_dim, :] + summary[:, k_dim:, :]
     assert torch.allclose(direct, s, atol=2e-2, rtol=2e-2)

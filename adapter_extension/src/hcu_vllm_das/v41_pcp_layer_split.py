@@ -47,15 +47,17 @@ class LayerSplitAttentionMixin:
 
     _compressed_kv_cache = DeepseekV4Attention._compressed_kv_cache
 
+    def _pcp_kv_allgather_stream(self):
+        pages = active_prefill_pages()
+        return pages.kv_allgather_stream if pages is not None else None
+
     def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
                          attn_metadata, swa_metadata, mxfp8_out=None):
-        from .dsv41.prefill_workspace import try_prepared_prefill
+        from .dsv41.prefill_workspace import layer_split_prefill
 
-        if try_prepared_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
-                                attn_metadata, swa_metadata, mxfp8_out):
-            return
-        return super()._forward_prefill(q, positions, compressed_k_cache, swa_k_cache, output,
-                                        attn_metadata, swa_metadata, mxfp8_out)
+        return layer_split_prefill(self, super()._forward_prefill, q, positions,
+                                   compressed_k_cache, swa_k_cache, output, attn_metadata,
+                                   swa_metadata, mxfp8_out)
 
     def _run_parallel_input_projections(self, hidden_states):
         pages = active_prefill_pages()
@@ -143,6 +145,11 @@ class LayerSplitAttentionMixin:
                 _prefix_owner_rank(self.compressed_cache_prefix, state[1], state[0]),
                 self._compressed_kv_cache(),
             )
+
+    # The adapter may hand off the FlashMLA result to this layer's owned
+    # output when the native prefill reader fills it in one call. The
+    # prepared-KV, sparse-dequant and selector-reuse routes share that ABI.
+    _hcu_flashmla_prefill_storage_swap = True
 
     def forward_mqa(self, q, kv, positions, output):
         if get_forward_context().attn_metadata is not None:

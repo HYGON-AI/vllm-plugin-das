@@ -9,8 +9,9 @@ Final/checkpoint states are replicated for native decode and Mooncake export.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
@@ -344,7 +345,7 @@ def prefill_forward(layer, hidden, batch, metadata):
         bounds = [lo] + ([cut] if lo < cut < hi else []) + [hi]
         # Splitting at the requested checkpoint exports its exact token state,
         # including when its offset is not aligned to a local 64-token chunk.
-        for begin, end in zip(bounds, bounds[1:]):
+        for begin, end in pairwise(bounds):
             wy = prepare_wy(*(x[begin - lo : end - lo] for x in inputs))
             summaries[side, req] = compose(summaries[side, req], wy.summary())
             rows = slice(local.start + begin - lo, local.start + end - lo)

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import torch
 from torch import nn
-
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -99,7 +98,7 @@ class Qwen4HeadRowLinear(RowParallelLinear):
 
 def finish_head_construction(layer, module, size: int, rank: int) -> None:
     """Keep native kernels/state layout; replace only their head-owned weights."""
-    common = dict(head_size=size, head_rank=rank, bias=False)
+    common = {"head_size": size, "head_rank": rank, "bias": False}
     layer.conv1d = ColumnParallelLinear(
         layer.conv_kernel_size,
         layer.conv_dim // size,

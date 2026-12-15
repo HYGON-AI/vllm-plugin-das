@@ -28,6 +28,8 @@ vLLM 本体不做改动，所有修复在本副本中实现。
 4. 诊断 ``print()`` 全部加 ``flush=True``：经 ``tee`` 落盘时 stdout 是块
    缓冲的，否则故障现场要等缓冲区满才可见。配合启动脚本的 ``python3 -u``。
 
+首 token 直返使用普通 Mooncake PD 专用的内部标记，避免与 Layer Split 混用。
+启用时请同步升级 P、D 和 proxy；客户端 SSE 字段仍为 ``hcu_first_token``。
 注意：proxy 启动时会缓存各 P 的 engine_id，**P 重启后必须重启本 proxy**。
 另外起栈前务必确认目标端口没有残留的旧实例前端——vLLM 的 API server 用
 SO_REUSEPORT，残留前端会与新实例一起被内核分发连接，且照常回 /health 200

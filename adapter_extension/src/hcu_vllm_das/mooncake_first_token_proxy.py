@@ -14,7 +14,12 @@ import logging
 import os
 
 from .environment import _MASTER_SWITCH, _flag
-from .first_token import FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION, seed_token
+from .first_token import (
+    FIRST_TOKEN_KEY,
+    FIRST_TOKEN_SSE_KEY,
+    FIRST_TOKEN_VERSION,
+    seed_token,
+)
 
 logger = logging.getLogger(__name__)
 _cleanup_tasks: set[asyncio.Task] = set()
@@ -219,7 +224,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         # Detokenization can hide a sampled special token or buffer a partial
         # UTF-8 character. Identify the generated token without requiring clients
         # to request (and receive) the entire prompt's token IDs.
-        chunk[FIRST_TOKEN_KEY] = {
+        chunk[FIRST_TOKEN_SSE_KEY] = {
             "version": FIRST_TOKEN_VERSION,
             "token_id": token_id,
             "prompt_tokens": len(prompt),

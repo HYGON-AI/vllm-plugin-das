@@ -6,11 +6,15 @@ The transferred cache covers the original prompt (N tokens). The sampled
 token belongs to the output history, has no KV yet, and is the decoder's
 next input. Keep it out of prompt_token_ids: penalties and token limits use
 the prompt/output boundary.
+
+Use a private PD marker between the proxy and workers. The public SSE marker
+is also used by Layer Split, whose frontend must not process PD handoffs.
 """
 
 from __future__ import annotations
 
-FIRST_TOKEN_KEY = "hcu_first_token"
+FIRST_TOKEN_KEY = "hcu_mooncake_pd_first_token"
+FIRST_TOKEN_SSE_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
 
 

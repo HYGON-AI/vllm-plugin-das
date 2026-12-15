@@ -35,6 +35,19 @@ def test_native_stream_continuations_match_complete_prompt(text):
         assert shortened.step(t, token) == original.step(t, token)
 
 
+@pytest.mark.parametrize('skip_special_tokens', [True, False])
+def test_clean_short_suffix_after_replacement(skip_special_tokens):
+    t = tokenizer()
+    t.add_special_tokens(['<end>'])
+    ids = t.encode('x' * 120 + '\ufffdabcd').ids
+    tail = choose_prompt_tail(t, ids, skip_special_tokens)
+    assert tail == ids[-4:]
+    original = decoders.DecodeStream(ids=ids, skip_special_tokens=skip_special_tokens)
+    shortened = decoders.DecodeStream(ids=tail, skip_special_tokens=skip_special_tokens)
+    for token in t.encode('汉😀 <end> abc').ids:
+        assert shortened.step(t, token) == original.step(t, token)
+
+
 def test_budget_and_fallback_keep_original_identity():
     class AlwaysReplacement:
         decoder = decoders.ByteLevel()
@@ -46,7 +59,7 @@ def test_budget_and_fallback_keep_original_identity():
     t = AlwaysReplacement()
     ids = [0] * 85000
     assert choose_prompt_tail(t, ids, True) is ids
-    assert len(t.sizes) == 8 and sum(t.sizes) == 396
+    assert len(t.sizes) == 12 and sum(t.sizes) == 418
 
 
 def test_constructor_is_idempotent_and_does_not_mutate_request():

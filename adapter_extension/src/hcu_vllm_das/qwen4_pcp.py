@@ -22,12 +22,12 @@ Partitioning strategy for Qwen4Exp's hybrid architecture (QSA + GDN + PLE + MoE)
 from __future__ import annotations
 
 import copy
+import inspect
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, wraps
-import inspect
-import logging
 from types import MethodType, ModuleType
 from typing import Any
 
@@ -424,6 +424,7 @@ def install_qwen4_pcp(runner) -> None:
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+
     # Import amd.model before amd.qsa to prevent Core circular import.
     from vllm.models.qwen4_exp.amd import model as _qwen4_model  # noqa: F401
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
@@ -662,6 +663,7 @@ def apply_gdn_init_to_module(module: ModuleType) -> bool:
                     "Qwen4 PCP requires non-interleaved native GDN projections"
                 )
             from vllm.distributed import get_pcp_group
+
             from .qwen4_gdn_cp import finish_head_construction
 
             finish_head_construction(self, module, size, get_pcp_group().rank_in_group)
@@ -671,6 +673,7 @@ def apply_gdn_init_to_module(module: ModuleType) -> bool:
         if size == 1:
             return orig_qkvz(self, hidden_size, key_dim, value_dim, quant_config, prefix)
         from vllm.distributed import get_pcp_group
+
         from .qwen4_gdn_cp import Qwen4HeadMergedLinear
 
         return Qwen4HeadMergedLinear(
@@ -688,6 +691,7 @@ def apply_gdn_init_to_module(module: ModuleType) -> bool:
         if size == 1:
             return orig_ba(self, hidden_size, num_v_heads, quant_config, prefix)
         from vllm.distributed import get_pcp_group
+
         from .qwen4_gdn_cp import Qwen4HeadMergedLinear
 
         return Qwen4HeadMergedLinear(

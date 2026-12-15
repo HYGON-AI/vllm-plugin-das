@@ -513,47 +513,104 @@ def test_deepep_ht_empty_sender_fix():
     )
 
 
-@pytest.mark.parametrize(
-    ("pcp_size", "backend", "sp_size", "supported"),
-    [
-        (4, "allgather_reducescatter", 1, True),
-        (4, "passthrough", 1, False),
-        (4, "allgather_reducescatter", 2, False),
-    ],
-)
-def test_slimquant_packed_aiter_pcp_admission(pcp_size, backend, sp_size, supported):
-    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+def _packed_pcp_moe(dp_size, use_ep=True, backend="allgather_reducescatter", sp_size=1):
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
+    pcp_size = 4
+    ep_size = pcp_size * dp_size if use_ep else 1
     parallel = FusedMoEParallelConfig(
-        tp_size=1,
+        tp_size=1 if use_ep else pcp_size * dp_size,
         pcp_size=pcp_size,
-        dp_size=1,
-        ep_size=pcp_size,
+        dp_size=dp_size,
+        ep_size=ep_size,
         tp_rank=0,
         pcp_rank=0,
         dp_rank=0,
         ep_rank=0,
         sp_size=sp_size,
-        use_ep=True,
+        use_ep=use_ep,
         all2all_backend=backend,
         enable_eplb=False,
     )
-    moe = SimpleNamespace(
+    return SimpleNamespace(
         moe_parallel_config=parallel,
-        num_local_experts=512 // pcp_size,
+        num_local_experts=512 // ep_size,
         num_experts=512,
         experts_per_token=10,
         activation="silu",
         is_act_and_mul=True,
         moe_backend="aiter",
     )
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "use_ep", "backend", "sp_size", "supported"),
+    [
+        (1, True, "allgather_reducescatter", 1, True),
+        (2, True, "allgather_reducescatter", 1, True),
+        (1, False, "allgather_reducescatter", 1, False),
+        (1, True, "passthrough", 1, False),
+        (2, True, "deepep_high_throughput", 1, False),
+        (1, True, "allgather_reducescatter", 2, False),
+    ],
+)
+def test_slimquant_packed_aiter_pcp_admission(
+    dp_size, use_ep, backend, sp_size, supported
+):
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+    moe = _packed_pcp_moe(dp_size, use_ep, backend, sp_size)
     if supported:
         method = SlimQuantPackedAiterExperts(moe)
         assert method._use_ep is True
     else:
         with pytest.raises(ValueError, match="Packed SlimQuant requires"):
             SlimQuantPackedAiterExperts(moe)
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_slimquant_pcp_dispatches_only_when_core_does_not(monkeypatch, dp_size):
+    from hcu_vllm_das import slimquant_packed_aiter as packed
+    from vllm import distributed
+
+    method = packed.SlimQuantPackedAiterExperts(_packed_pcp_moe(dp_size))
+    method._provider = MagicMock()
+    method._prepared = (object(), object(), object())
+    method._quant_type = object()
+    layer = SimpleNamespace(
+        _slimquant_ready=True, _slimquant_geometry=(128, 8, 4), expert_map=object()
+    )
+    hidden = MagicMock(is_cuda=True, dtype=torch.bfloat16, ndim=2, shape=(2, 8))
+    weights = MagicMock(dtype=torch.float32, shape=(2, 10))
+    ids = MagicMock(dtype=torch.int32, shape=(2, 10))
+    group = MagicMock()
+    gathered = (MagicMock(shape=(8, 8)), object(), object())
+    group.dispatch.return_value = gathered
+    remap = MagicMock()
+    monkeypatch.setattr(distributed, "get_ep_group", lambda: group)
+    monkeypatch.setattr(packed.lifecycle, "check_health", lambda: None)
+    monkeypatch.setattr(packed, "map_packed_ep_expert_ids", remap)
+    monkeypatch.setattr(packed, "prepare_packed_provider_inputs", lambda *args: args)
+
+    result = method.apply(layer, hidden, weights, ids)
+    if dp_size == 1:
+        group.dispatch.assert_called_once_with(
+            hidden, weights.contiguous.return_value, ids.contiguous.return_value
+        )
+        remap.assert_called_once_with(gathered[2], layer.expert_map)
+        assert method._provider.call_args.args[0] is gathered[0]
+        assert method._provider.call_args.args[3] is gathered[1]
+        group.combine.assert_called_once_with(method._provider.return_value)
+        assert result is group.combine.return_value
+        group.dispatch.return_value = (hidden, weights, ids)
+        with pytest.raises(RuntimeError, match="missed peer rows"):
+            method.apply(layer, hidden, weights, ids)
+        method._provider.assert_called_once()
+    else:
+        group.dispatch.assert_not_called()
+        group.combine.assert_not_called()
+        remap.assert_called_once_with(ids, layer.expert_map)
+        assert result is method._provider.return_value
 
 
 def test_gdn_head_linear_sharding_matches_full_linear(monkeypatch):

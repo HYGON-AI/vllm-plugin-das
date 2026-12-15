@@ -523,6 +523,7 @@ def test_fresh_spawn_child_installs_delayer_on_first_engine_core_before_scheduli
     module, events = make_fresh_module()
     engine = module.DPEngineCoreProc(_supported_producer_config(backend))
     assert not hasattr(engine, pd._ATTR)
+    installed.assert_not_called()
     assert engine.run_busy_loop() == "loop_done"
     assert installed.call_count == 1
     assert installed.call_args.args[0] is engine
@@ -542,6 +543,19 @@ def test_fresh_spawn_child_installs_delayer_on_first_engine_core_before_scheduli
     with pytest.raises(ValueError, match="V2 runner"):
         bad_engine.run_busy_loop()
     assert events == ["enter_original_init", "exit_original_init"]
+    installed.assert_not_called()
+
+    module, events = make_fresh_module()
+    consumer_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer")
+    )
+    consumer_engine = module.DPEngineCoreProc(consumer_cfg)
+    assert consumer_engine.run_busy_loop() == "loop_done"
+    assert events == [
+        "enter_original_init",
+        "exit_original_init",
+        ("run_busy_loop", False),
+    ]
     installed.assert_not_called()
 
 

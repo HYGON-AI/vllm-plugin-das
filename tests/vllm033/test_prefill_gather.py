@@ -139,6 +139,9 @@ def test_reuses_strided_head_gather_preserves_arguments_and_caller_output(monkey
     captured=[]
     def vendor(**arguments):
         captured.append(arguments)
+        assert arguments['k'].shape[0] == 262
+        assert torch.count_nonzero(arguments['k'][9:]) == 0
+        assert torch.count_nonzero(arguments['v'][9:]) == 0
         assert 'block_table' not in arguments and 'seqused_k' not in arguments
         assert arguments['cu_seqlens_k'].tolist()==[0,5,9]
         assert arguments['max_seqlen_q']==3 and arguments['max_seqlen_k']==6

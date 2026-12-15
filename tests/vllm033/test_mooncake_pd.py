@@ -251,7 +251,6 @@ def test_stale_vs_live_recv_errors_and_abandoned_map_cap(monkeypatch):
     worker = mod.MooncakeConnectorWorker(is_kv_producer=False, is_kv_consumer=True)
     worker.get_finished = lambda: (None, None)
     connector = mod.MooncakeConnector(worker)
-    worker._ABANDONED_PRUNE_AT = 4
     worker._ABANDONED_MAX = 6
 
     # Record finished reqs via connector.get_transfer_results forwarding.
@@ -277,6 +276,45 @@ def test_stale_vs_live_recv_errors_and_abandoned_map_cap(monkeypatch):
     for i in range(20):
         worker.note_finished_requests({f"req-{i}"})
     assert len(worker._hcu_abandoned_pull_reqs) <= 6
+
+
+def test_finished_requests_refresh_order_and_evict_oldest(monkeypatch):
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(mooncake_pd, "time", SimpleNamespace(monotonic=clock))
+    worker = SimpleNamespace(_ABANDONED_MAX=3, _hcu_abandoned_retention_s=10.0)
+    mooncake_pd.note_finished_requests(worker, ["a", "b", "c"])
+    clock.return_value = 15.0
+    mooncake_pd.note_finished_requests(worker, ["a", "d"])
+    assert list(worker._hcu_abandoned_pull_reqs) == ["c", "a", "d"]
+    clock.return_value = 21.0
+    mooncake_pd.note_finished_requests(worker, ())
+    assert list(worker._hcu_abandoned_pull_reqs) == ["a", "d"]
+
+
+def test_empty_polls_bound_expiry_work_and_ignore_expired_backlog(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(mooncake_pd, "time", SimpleNamespace(monotonic=clock))
+    mod = _make_fake_mooncake_module()
+    mooncake_pd.apply_to_module(mod)
+    worker = mod.MooncakeConnectorWorker(is_kv_consumer=True)
+    worker._hcu_abandoned_retention_s = 10.0
+    worker.get_finished = lambda: (None, None)
+    connector = mod.MooncakeConnector(worker)
+    worker.note_finished_requests([str(index) for index in range(2048)])
+    abandoned = worker._hcu_abandoned_pull_reqs
+    monkeypatch.setattr(
+        abandoned, "items", Mock(side_effect=AssertionError("full scan"))
+    )
+    connector.get_transfer_results(set())
+    assert len(abandoned) == 2048
+    clock.return_value = 21.0
+    connector.get_finished(set())
+    assert len(abandoned) == 2048 - mooncake_pd._ABANDONED_PRUNE_BATCH
+    assert "2047" in abandoned
+    pending = {"2047": mod.PullReqMeta("2047", "transfer", [[1]])}
+    worker._handle_failed_recv(pending, ["2047"], "live timeout")
+    assert worker.live_failed_calls == [(["2047"], "live timeout")]
 
 
 def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
@@ -368,14 +406,42 @@ def test_already_failed_prefill_does_not_start_decode():
     asyncio.run(run())
 
 
+def test_prefill_failure_between_chunks_closes_decode_before_next_read():
+    proxy = _load_proxy_module()
+
+    async def run():
+        closed = asyncio.Event()
+
+        async def decode():
+            try:
+                yield b"first"
+                pytest.fail("decode must not resume after prefill failure")
+            finally:
+                closed.set()
+
+        prefill = asyncio.get_running_loop().create_future()
+        stream = proxy._stream_guarded_by_prefill(prefill, decode(), "between-chunks")
+        assert await anext(stream) == b"first"
+        prefill.set_exception(RuntimeError("prefill failed between chunks"))
+        with pytest.raises(RuntimeError, match="prefill failed between chunks"):
+            await asyncio.wait_for(anext(stream), timeout=1)
+        assert closed.is_set()
+
+    asyncio.run(run())
+
+
 def test_extension_activation_respects_master_kill_switch(monkeypatch):
+    from hcu_vllm_das import mooncake_pd_first_token
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(current_platform, "device_name", "hcu")
 
     applied = []
-    monkeypatch.setattr(mooncake_pd, "apply", lambda: applied.append(True))
+    monkeypatch.setattr(mooncake_pd, "apply", lambda: applied.append("pd"))
+    monkeypatch.setattr(
+        mooncake_pd_first_token, "apply", lambda: applied.append("first-token")
+    )
 
     spec = activation.extension_spec()
     assert spec.name == "das-hcu-mooncake-pd"
@@ -388,13 +454,20 @@ def test_extension_activation_respects_master_kill_switch(monkeypatch):
 
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
-    assert applied == [True]
+    assert applied == ["pd", "first-token"]
 
 
 @pytest.mark.parametrize("second_peer_ok", [True, False])
 def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch, second_peer_ok):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeConnectorWorker,
+    )
+
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     mod = _make_fake_mooncake_module()
+    worker_cls = mod.MooncakeConnectorWorker
+    worker_cls._complete_pull_task = MooncakeConnectorWorker._complete_pull_task
+    worker_cls.process_pulling_result = MooncakeConnectorWorker.process_pulling_result
     assert mooncake_pd.apply_to_module(mod) is True
     worker = mod.MooncakeConnectorWorker(is_kv_consumer=True)
 
@@ -408,7 +481,10 @@ def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch, seco
     )
     pull_metas = {"req-2peer": meta_2peer}
     peer_two = pull_metas.copy()
-    worker._handle_failed_recv(pull_metas, ["req-2peer"], "peer-0 failed")
+    worker.process_pulling_result(
+        SimpleNamespace(err_reqs=["req-2peer"], err_msg="peer-0 failed", ok_reqs=[]),
+        pull_metas,
+    )
     assert not pull_metas
     worker._handle_failed_recv(pull_metas, list(pull_metas), "FINISH")
     worker._handle_failed_recv(pull_metas, ["req-2peer"], "duplicate error")
@@ -416,7 +492,9 @@ def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch, seco
     assert "req-2peer" not in worker.finished_recving_reqs
 
     if second_peer_ok:
-        worker._complete_pull_task(peer_two.pop("req-2peer"))
+        worker.process_pulling_result(
+            SimpleNamespace(err_reqs=[], ok_reqs=["req-2peer"]), peer_two
+        )
     else:
         worker._handle_failed_recv(peer_two, ["req-2peer"], "peer-1 failed")
     assert meta_2peer.pull_tasks_count == 0
