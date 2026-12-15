@@ -76,9 +76,12 @@ removed after gathering. Source capacity is `ceil(max_num_batched_tokens / TP)`.
 For TP4 and a 256-token scheduler budget this is 64; C32/DP2/MTP3 normally gives
 64 rows per DP and 16 source tokens per EP rank, before routing.
 
-Packing replaces the canonical weight storage instead of retaining another
-complete expert copy. Weight reload into already-packed parameters is not
-supported by this adapter; restart for new weights or a different layout.
+Packing replaces the canonical weight storage. The adapter keeps references to
+packed tensors and scales, so it rejects CPU/UVA weight offload and grouped
+prefetch before packing. For other backends, Step5 uses ordinary layer calls
+when weight offload or a per-layer forward wrapper is present. This preserves
+the offloader's wait and next-layer prefetch operations. Restart the process
+for new weights or a different layout.
 Keep the DeepGEMM environment fixed for the process lifetime. Do not switch
 between decode packing and W6 packing after model loading.
 
@@ -86,8 +89,28 @@ The upstream branch documents the phased path for a separate D instance.
 The single-node validation campaign prepares context in unmeasured small
 chunks under the same D configuration and reports only the common decode
 window. This does not establish support for large-token mixed P/D workloads.
-The branch's default activation uses `swiglu_nv` clamp ordering; its mathematical
-and model accuracy results must be checked independently of older Step5 scores.
+### Activation accuracy and replay checks
+
+With DeepGEMM `6dc94c9`, **SWIGLUSTEP is approximate**. The public API takes a
+limit but exposes no switch for the order of clipping. Both paths clamp the up
+operand to [-7, 7]. Native Step5 computes `min(SiLU(gate), 7)`, while the
+pinned decode kernel computes `SiLU(min(gate, 7))`. The difference survives
+BF16 rounding and can change the FP8 input to GEMM2.
+
+The CPU boundary test uses a 1536-channel row with gate values [8, 4], up
+values [0.640625, 3.03125], and zeros elsewhere. Both scales are 11.9375 / 448.
+
+| Reference | First BF16 value | First E4M3FN value |
+| --- | ---: | ---: |
+| Native Step5 (`swiglustep`) | 4.5 | 176 |
+| Pinned kernel formula (`swiglu_nv`) | 4.46875 | 160 |
+
+The replay report compares eager and Graph outputs against both references.
+`pass_reference` identifies the backend formula used for the tolerance check.
+The native comparison records drift separately, including tolerance failures.
+Non-finite outputs always fail. The `clamp_boundary` probe uses a one-hot down
+projection to report the fused kernel's first output alongside both predictions.
+The CPU values above do not measure the target GPU or whole-model accuracy.
 
 CPU contract tests:
 
@@ -96,16 +119,19 @@ HIP_VISIBLE_DEVICES=-1 ROCR_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
   VLLM_PLUGINS=__disabled__ python -m pytest -q \
   tests/runtime_patch/test_deepgemm_megamoe.py \
   tests/runtime_patch/test_deepseek_v4_megamoe.py \
+  tests/runtime_patch/test_megamoe_replay.py \
   tests/runtime_patch/test_shutdown_lifecycle.py
 ```
 
 GPU/operator, trace and GSM8K results belong to the pinned campaign artifacts;
 CPU contract tests alone do not establish GPU correctness or performance.
 
-The GPU replay script is the same mathematical and TP4 test used for the
-validation below. It requires eight idle gfx938 GPUs, PyTorch, DeepGEMM and
-the normal plugin extension; it is not included in the CPU test command.
-The report timing includes preprocessing and MegaMoE, not just GEMM time.
+The updated replay requires eight idle gfx938 GPUs, PyTorch, DeepGEMM and
+the normal plugin extension. Both direct and TP4 replays alternate two inputs
+and routings at fixed addresses, poisoning the output with NaNs before each
+correctness check. Empty ranks participate in the same collective order.
+Timing uses the restored first input and includes preprocessing and MegaMoE.
+The historical run below predates these additional checks.
 
 ```bash
 DG_MEGA_DECODE_PHASED=1 DG_MEGA_DECODE_MAX_CAP=64 DG_MEGA_DISABLE_RING=1 \
@@ -118,9 +144,8 @@ DG_MEGA_DECODE_PHASED=1 DG_MEGA_DECODE_MAX_CAP=64 DG_MEGA_DISABLE_RING=1 \
 DeepGEMM is the unmodified `megamoe-ll-opt` commit
 `6dc94c996d2610b7adc264163844a1666f4b26ad`. The tested framework runtime is
 `ed93ffa13aa97610cb74acd5d23f270796d95fac`, published in standalone integration
-`4af38e348cd43b24999cc9162fce97d13b2a9cd6`. The generic adapter and replay test
-are ported unchanged into PR #504; existing PR-specific P/D and Dense code is
-preserved rather than replaced by that standalone branch.
+`4af38e348cd43b24999cc9162fce97d13b2a9cd6`. The original port into PR #504
+preserved PR-specific P/D and Dense code.
 
 **The GPU, accuracy and warmup results below belong to the standalone revision,
 not the combined PR #504 revision.** The PR integration is checked on CPU only
