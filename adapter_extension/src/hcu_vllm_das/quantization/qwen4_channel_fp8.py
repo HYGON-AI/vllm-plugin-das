@@ -45,6 +45,7 @@ from ..adapter_api import adapter_module
 from ..moe import aiter_fp8
 from ..qwen4_channel_fp8_activation import QUANTIZATION
 from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
+from .channel_kv_cache import channel_kv_method
 
 logger = init_logger(__name__)
 EXPERTS = 512
@@ -179,6 +180,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
             method = super().get_quant_method(layer, prefix)
+            method = channel_kv_method(self, method)
             return channel_fp8_linear(self, layer, prefix, method, require_channel=False)
 
         self._add_fused_moe_to_target_scheme_map()

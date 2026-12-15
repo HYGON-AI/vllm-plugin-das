@@ -15,7 +15,10 @@ from vllm.config import ModelConfig
 from vllm.config.utils import normalize_value
 from vllm.model_executor.model_loader.weight_cache import protocol as native
 from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
-from vllm.model_executor.model_loader.weight_utils import filter_duplicate_safetensors_files
+from vllm.model_executor.model_loader.weight_utils import (
+    filter_duplicate_safetensors_files,
+    filter_files_not_needed_for_inference,
+)
 from vllm.utils.hashing import safe_hash
 
 from .host_weights import HostWeightHandle, get_host_weight_handle
@@ -24,7 +27,8 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-GET_STATE = "hcu_get_state_v2"
+# An older producer would silently ignore the client's component layout.
+GET_STATE = "hcu_get_state_v3"
 RELEASE = "hcu_release_v1"
 
 
@@ -79,27 +83,38 @@ def _safetensors_shard_identity(path: str) -> tuple[tuple[int, ...], bytes]:
 
 
 def hash_checkpoint(model: str) -> str | None:
-    """Identify local safetensors shards without reading their weight payloads.
-
-    File identity and change metadata invalidate the key on replacement or
-    modification even when the safetensors headers stay the same. Returns
-    None when local safetensors files cannot be located.
-    """
+    """Fingerprint local shards in DefaultModelLoader auto selection order."""
     if not os.path.isdir(model):
         return None
-    files = glob.glob(os.path.join(model, "*.safetensors"))
-    index_path = os.path.join(model, SAFE_WEIGHTS_INDEX_NAME)
-    index_identity = None
-    if os.path.isfile(index_path):
-        index_identity = _checkpoint_file_identity(os.stat(index_path))
-        files = filter_duplicate_safetensors_files(
-            files, model, SAFE_WEIGHTS_INDEX_NAME
-        )
-    if not files:
+    for pattern in ("consolidated*.safetensors", "*.safetensors", "*.bin", "*.pt"):
+        files = glob.glob(os.path.join(glob.escape(model), pattern))
+        if files:
+            break
+    else:
         return None
+
+    safetensors = pattern.endswith(".safetensors")
+    index_identity = None
+    if safetensors:
+        index_name = (
+            "consolidated.safetensors.index.json"
+            if pattern.startswith("consolidated") else SAFE_WEIGHTS_INDEX_NAME
+        )
+        index_path = os.path.join(model, index_name)
+        if os.path.isfile(index_path):
+            index_identity = _checkpoint_file_identity(os.stat(index_path))
+            files = filter_duplicate_safetensors_files(files, model, index_name)
+    else:
+        files = filter_files_not_needed_for_inference(files)
+    if not files:
+        raise CacheConfigMismatchError(f"No usable checkpoint shards in {model}")
     hasher = safe_hash(b"checkpoint-file-identity-v1", usedforsecurity=False)
     for path in sorted(files, key=os.path.basename):
-        identity, header = _safetensors_shard_identity(path)
+        if safetensors:
+            identity, header = _safetensors_shard_identity(path)
+        else:
+            # Never deserialize a torch pickle to identify its backing file.
+            identity, header = _checkpoint_file_identity(os.stat(path)), b""
         hasher.update(json.dumps((os.path.basename(path), identity)).encode())
         hasher.update(header)
     if index_identity is not None:
@@ -109,10 +124,25 @@ def hash_checkpoint(model: str) -> str | None:
     return hasher.hexdigest()
 
 
+def multimodal_layout(model_config: ModelConfig) -> tuple | None:
+    """Match Core's tower/LM construction and encoder sharding decisions."""
+    mm = getattr(model_config, "multimodal_config", None)
+    if mm is None:
+        return None
+    # Positive limits affect request capacity, not the weights. Track zero
+    # limits for all modalities, including paired image/video vision towers.
+    disabled = tuple(sorted(
+        modality for modality in mm.limit_per_prompt
+        if mm.get_limit_per_prompt(modality) == 0
+    ))
+    return (mm.language_model_only, mm.mm_encoder_only, mm.mm_encoder_tp_mode, disabled)
+
+
 @dataclass(frozen=True)
 class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
+    multimodal_layout: tuple | None = None
 
     @classmethod
     def extend(cls, key, model_config, engram_config):
@@ -135,6 +165,7 @@ class WeightCacheKey(native.WeightCacheKey):
             **fields,
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
+            multimodal_layout=multimodal_layout(model_config),
         )
 
     @classmethod

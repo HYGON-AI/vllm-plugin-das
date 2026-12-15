@@ -46,7 +46,7 @@ def activate(context):
         from vllm.model_executor.layers import quantization as registry
 
         from .moe import aiter_fp8
-        from .quantization import channel_fp8_linear, qwen4_channel_fp8
+        from .quantization import channel_fp8_linear, channel_kv_cache, qwen4_channel_fp8
 
         api_version = Version(context.vllm_version or "0")
         if api_version.epoch or api_version.release[:2] != (0, 33):
@@ -56,7 +56,7 @@ def activate(context):
             raise RuntimeError("Qwen4 channel FP8 found an existing registry owner")
 
         digest = sha256()
-        for module in (qwen4_channel_fp8, channel_fp8_linear, aiter_fp8):
+        for module in (qwen4_channel_fp8, channel_kv_cache, channel_fp8_linear, aiter_fp8):
             digest.update(Path(module.__file__).read_bytes())
         policy = (
             f"{QUANTIZATION}:{version('aiter')}:{version('boltops')}:{digest.hexdigest()}"

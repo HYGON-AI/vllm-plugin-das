@@ -336,3 +336,46 @@ def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
         method = config.get_quant_method(consumer, prefix)
         assert type(method) is ct.CompressedTensorsLinearMethod
         assert not method.supports_pre_processed_weights
+
+
+@pytest.mark.parametrize("family", ["fp8", "int8"])
+def test_qwen4_non_qsa_kv_restore(family):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.utils import weights_already_processed
+    from hcu_vllm_das.quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
+
+    cls = provider.Qwen4ChannelFp8Config if family == "fp8" else Qwen4ChannelInt8Config
+    config = object.__new__(cls)
+    config.kv_cache_scheme = None
+
+    def build(device):
+        layer = object.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.quant_method = config.get_quant_method(layer, "model.layers.0.self_attn.attn")
+        layer._k_scale_cpu = torch.zeros(())
+        layer._v_scale_cpu = torch.zeros(())
+        with torch.device(device):
+            layer.quant_method.create_weights(layer)
+        return layer
+
+    producer = build("cpu")
+    producer.quant_method.process_weights_after_loading(producer)
+    consumer = build("meta")
+    assert consumer.k_scale.is_meta
+    for name, value in producer.named_buffers():
+        consumer.register_buffer(name, value)
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+    for key in ("_k_scale", "_v_scale", "_q_scale"):
+        assert getattr(consumer, key) is getattr(producer, key)
+        assert getattr(consumer, key + "_float") == 1.0
+    assert consumer._k_scale_cpu.item() == consumer._v_scale_cpu.item() == 1.0
+    assert not list(consumer.parameters())
+
+    # Calibrated scales keep Core's normal disk path but do not advertise
+    # support for the uncalibrated scalar IPC contract.
+    config.kv_cache_scheme = dict(type="float", num_bits=8, strategy="tensor", symmetric=True)
+    calibrated = build("cpu")
+    assert not calibrated.quant_method.supports_pre_processed_weights
+    calibrated.quant_method.process_weights_after_loading(calibrated)
+    assert calibrated._k_scale_float == 1.0

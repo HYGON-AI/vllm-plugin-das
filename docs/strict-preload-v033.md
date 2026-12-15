@@ -31,7 +31,12 @@ Check the installed entry point, exact Core paths, both TP ranks, MTP draft,
 same-producer restart, real images, prefix reuse and model quality on HCU.
 Historical results from Core feacfee768 belong to the earlier implementation.
 
-The strict pair uses hcu_get_state_v2 and hcu_release_v1. Keep the native
+The cache key checks language-only and encoder-only construction, disabled
+modalities and encoder sharding before exporting tensors. Local auto loading
+tracks the selected safetensors, .bin or .pt shards. Restart both processes
+together because older producers cannot validate the new key fields.
+
+The strict pair uses hcu_get_state_v3 and hcu_release_v1. Keep the native
 get_memory endpoint for draft accounting. A zero-copy reader retains its
 original state socket from export through engine shutdown, including model
 construction. A release with live readers is refused. If the daemon exits,

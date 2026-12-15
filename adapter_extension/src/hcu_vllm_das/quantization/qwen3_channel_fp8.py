@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Restore Qwen3, Qwen3-VL and Qwen3.5 CT channel-FP8 weights with Core Triton."""
 
-import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsKVCacheMethod,
 )
-from vllm.model_executor.utils import is_weights_pre_processed
 
 from ..qwen3_channel_fp8_activation import QUANTIZATION
 from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
+from .channel_kv_cache import ChannelKVCacheMethod as Qwen3ChannelFp8KVCacheMethod
 
 
 class Qwen3ChannelFp8Config(CompressedTensorsConfig):
@@ -81,25 +80,3 @@ class Qwen3ChannelFp8Config(CompressedTensorsConfig):
                 raise ValueError("Qwen3 channel FP8 IPC requires the uncalibrated KV cache scheme")
             return Qwen3ChannelFp8KVCacheMethod(self)
         return channel_fp8_linear(self, layer, prefix, method, require_channel=True)
-
-
-class Qwen3ChannelFp8KVCacheMethod(CompressedTensorsKVCacheMethod):
-    def process_weights_after_loading(self, layer):
-        if not is_weights_pre_processed():
-            super().process_weights_after_loading(layer)
-            return
-
-        for name in ("_k_scale", "_v_scale", "_q_scale"):
-            scale = getattr(layer, name)
-            if scale.is_meta or scale.shape != (1,) or scale.dtype != torch.float32:
-                raise ValueError(f"Invalid mapped Qwen3 FP8 KV buffer {name}")
-
-            setattr(layer, f"{name}_float", scale.item())
-
-        # The CT producer already consumed the loader parameters. Keep the
-        # mapped device buffers and restore the scalar CPU copies used by
-        # attention backends.
-        for name in ("k_scale", "v_scale", "q_scale", "k_zero_point", "v_zero_point", "q_zero_point"):
-            delattr(layer, name)
-        layer._k_scale_cpu = layer._k_scale.detach().reshape(()).to("cpu")
-        layer._v_scale_cpu = layer._v_scale.detach().reshape(()).to("cpu")

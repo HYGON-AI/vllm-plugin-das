@@ -20,7 +20,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 from .model import prepare_ple, restore_private_state
 from .protocol import (
     GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
-    WeightCacheKey, WeightCacheState, hash_checkpoint,
+    WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout,
 )
 
 logger = init_logger(__name__)
@@ -69,6 +69,8 @@ class IpcModelLoader(native.IpcModelLoader):
             current = hash_checkpoint(model_config.model) or model_config.model
             if current != self._cache_key.checkpoint:
                 raise CacheConfigMismatchError("Checkpoint changed before IPC reload")
+            if multimodal_layout(model_config) != self._cache_key.multimodal_layout:
+                raise CacheConfigMismatchError("Multimodal layout changed before IPC reload")
         self._generation = getattr(model, "_hcu_ipc_generation", None)
         try:
             return super().load_weights(model, model_config)

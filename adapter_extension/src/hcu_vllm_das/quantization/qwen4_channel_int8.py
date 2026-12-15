@@ -24,6 +24,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 
 from ..qwen4_channel_int8_activation import QUANTIZATION
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
+from .channel_kv_cache import channel_kv_method
 
 
 class Qwen4ChannelInt8Config(CompressedTensorsConfig):
@@ -100,7 +101,7 @@ class Qwen4ChannelInt8Config(CompressedTensorsConfig):
             ):
                 raise ValueError("Qwen4 requires symmetric channel-INT8 linear weights")
             return Qwen4Int8LinearMethod(self)
-        return method
+        return channel_kv_method(self, method)
 
 
 class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):

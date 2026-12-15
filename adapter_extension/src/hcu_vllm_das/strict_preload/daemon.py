@@ -10,7 +10,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_cache import daemon as native
 from vllm.model_executor.model_loader.weight_cache.protocol import (
-    get_current_device_uuid, recv_msg, send_msg,
+    check_ipc_quant_support, get_current_device_uuid, recv_msg, send_msg,
 )
 from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
 
@@ -112,6 +112,9 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         prepare_ple(self.vllm_config, self.model_config)
         with export_host_weights():
             model = super().get_model()
+        # Core checks before loading. A post-load backend choice such as
+        # gfx936 EP8 legacy MOE_C can revoke IPC support before publication.
+        check_ipc_quant_support(model)
         checkpoint = hash_checkpoint(self._checkpoint_model) or self._checkpoint_model
         if checkpoint != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")

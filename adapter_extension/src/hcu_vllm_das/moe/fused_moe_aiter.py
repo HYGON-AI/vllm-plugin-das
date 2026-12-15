@@ -42,7 +42,7 @@ def _runtime_logger() -> logging.Logger:
 def _load_aiter_api() -> _AiterApi:
     module = import_module("aiter.moe")
 
-    def execute(**arguments):
+    def execute(*, require_asm=False, **arguments):
         output = arguments.pop("output", None)
         solution = arguments["moe_config"].solution_type
         if solution != "asm":
@@ -56,11 +56,6 @@ def _load_aiter_api() -> _AiterApi:
         # device-side conversion. Only CK consumes a binary ownership mask.
         native_arguments = dict(arguments)
         reason = unsupported_reason(native_arguments, native)
-        if reason is None:
-            return execute_asm(
-                native=native, **native_arguments,
-                **({"output": output} if output is not None else {}),
-            )
         hidden, w1, w2, topk = (
             arguments[name] for name in ("hidden_states", "w1", "w2", "topk_ids")
         )
@@ -72,6 +67,15 @@ def _load_aiter_api() -> _AiterApi:
             hidden.shape[1],
             topk.shape[1],
         )
+        if reason is None:
+            event = "selected-vendor-required" if require_asm else "selected"
+            _record_once(logging.INFO, event, problem, solution, arguments["moe_config"])
+            return execute_asm(
+                native=native, **native_arguments,
+                **({"output": output} if output is not None else {}),
+            )
+        if require_asm:
+            raise RuntimeError(f"Required AITER asm cannot execute {problem}: {reason}")
         _record_once(
             logging.WARNING,
             f"fallback:{reason}",
@@ -435,8 +439,10 @@ def apply_aiter_int8_moe(
             quant_config=quant_config,
         )
 
-    event = "selected-vendor-required" if required_vendor_solution else "selected"
-    _record_once(logging.INFO, event, problem, solution, selected)
+    # ASM has a second admission check against the actual native stage API.
+    if solution != "asm":
+        event = "selected-vendor-required" if required_vendor_solution else "selected"
+        _record_once(logging.INFO, event, problem, solution, selected)
     return api.aiter_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -459,6 +465,7 @@ def apply_aiter_int8_moe(
         routed_scaling_factor=1.0,
         use_weight_shuffle=False,
         output_dtype=output_dtype,
+        **({"require_asm": True} if required_vendor_solution == "asm" else {}),
         **({"output": output} if output is not None else {}),
     )
 
