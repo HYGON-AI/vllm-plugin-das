@@ -92,6 +92,7 @@ def test_packed_postload_binds_selected_provider_storage(monkeypatch, family, la
     runtime = NS(replace_parameter=setattr, is_weights_pre_processed=lambda: False)
     namespace = dict(torch=fake_torch, lifecycle=NS(check_health=lambda: None),
                      runtime_utils=runtime, asdict=asdict, json=json, ref=ref,
+                     prepare_legacy_moec=lambda *args: None,
                      _aiter_version=lambda: "test",
                      logger=NS(info=lambda *a: None, debug=lambda *a: None))
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
@@ -113,13 +114,19 @@ def test_packed_postload_binds_selected_provider_storage(monkeypatch, family, la
     runtime.is_weights_pre_processed = lambda: True
     consumer = NS(moe=method.moe, _quant_type=method._quant_type)
     consumer._restore_prepared = lambda target: namespace["_restore_prepared"](consumer, target)
-    mapped = NS(**vars(layer))
+    # IPC maps tensors onto a fresh layer, not the producer's Python state.
+    mapped = NS(**dict(vars(layer), _slimquant_ready=False))
     process(consumer, mapped)
     assert len(calls) == 1 and len(restored) == 1
     assert consumer._prepared == (p1, p2, restored[0])
     assert mapped._slimquant_ready
 
+    with pytest.raises(ValueError, match="already processed"):
+        process(consumer, mapped)
+    assert mapped._slimquant_ready and len(restored) == 1
+
     # A foreign family must not reach the vendor or leave the layer usable.
+    mapped = NS(**dict(vars(layer), _slimquant_ready=False))
     meta = json.loads(bytes(mapped._slimquant_ipc_meta.tolist()))
     meta["decision"]["family"] = "foreign"
     mapped._slimquant_ipc_meta = fake_torch.tensor(
@@ -127,3 +134,46 @@ def test_packed_postload_binds_selected_provider_storage(monkeypatch, family, la
     with pytest.raises(RuntimeError, match="Incompatible packed"):
         process(consumer, mapped)
     assert not mapped._slimquant_ready and len(restored) == 1
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_legacy_postload_uses_single_layout_after_complete_load(complete):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+
+    path = Path(__file__).resolve().parents[2] / "adapter_extension/src/hcu_vllm_das/slimquant_packed_aiter.py"
+    tree = ast.parse(path.read_text())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SlimQuantPackedAiterExperts")
+    function = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "process_weights_after_loading")
+    first, second = object(), object()
+    provider = NS(weights=(first, second))
+    calls = []
+
+    def prepare(moe, layer):
+        calls.append((moe, layer))
+        return provider
+
+    namespace = {
+        "prepare_legacy_moec": prepare,
+        "lifecycle": NS(check_health=lambda: None),
+        "runtime_utils": NS(replace_parameter=setattr, is_weights_pre_processed=lambda: False),
+        "torch": NS(cuda=NS(empty_cache=lambda: None)),
+        "logger": NS(info=lambda *args: None),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    method = NS(moe=object())
+    layer = NS(
+        _slimquant_geometry=(1, 2, 3), _slimquant_ready=False,
+        _slimquant_loaded={"w2_weight": {(0, "w2")} if complete else set()},
+    )
+    if not complete:
+        with pytest.raises(ValueError, match="incomplete"):
+            namespace[function.name](method, layer)
+        assert not calls
+        return
+    namespace[function.name](method, layer)
+    assert layer.w13_weight is first and layer.w2_weight is second
+    assert not method.supports_pre_processed_weights
+    assert method._legacy_moec is provider and method._prepared is None
+    assert layer._slimquant_ready

@@ -121,8 +121,18 @@ def create_channel_fp8_moe_method(weight_quant, input_quant, moe, layer_name=Non
 
         method = HcuDSV41PCP4MegaMoEMethod if pcp_size == 4 else HcuDSV41MegaMoEMethod
         return method(weight_quant, input_quant, moe, layer_name)
-    if backend == "deep_gemm" and ht_target and pcp_size == ep_size == 8:
-        from ..moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
+    if backend == "deep_gemm" and ht_target and pcp_size in (4, 8) and ep_size == pcp_size:
+        from vllm.config import get_current_vllm_config_or_none
+        from ..pcp_dspark_draft import moe_pcp_size
 
-        return HcuDSV41DeepGemmMethod(weight_quant, input_quant, moe, layer_name)
+        config = get_current_vllm_config_or_none()
+        if (config is not None and config.parallel_config.prefill_context_parallel_size == 1
+                and moe_pcp_size(config) == pcp_size):
+            # The native draft uses replicated attention with the target's EP
+            # group. Its existing HT provider accepts the draft expert shape.
+            return HcuDSV41ChannelFP8MoEMethod(weight_quant, input_quant, moe, layer_name)
+        if pcp_size == 8:
+            from ..moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
+
+            return HcuDSV41DeepGemmMethod(weight_quant, input_quant, moe, layer_name)
     return HcuDSV41ChannelFP8MoEMethod(weight_quant, input_quant, moe, layer_name)

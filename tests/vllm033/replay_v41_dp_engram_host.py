@@ -39,7 +39,7 @@ def reject(fn):
 def cfg(dp=8):
     hf=NS(model_type='deepseek_v41',engram_layer_ids=[1],hidden_size=4,rms_norm_eps=1e-6,hc_eps=1e-6,hc_mult=2,hc_sinkhorn_iters=3)
     return NS(model_config=NS(enforce_eager=True,hf_config=hf),use_v2_model_runner=True,
-        parallel_config=NS(data_parallel_size=dp,prefill_context_parallel_size=1,decode_context_parallel_size=1,pipeline_parallel_size=1,enable_eplb=False,enable_elastic_ep=False,enable_dbo=False),
+        parallel_config=NS(data_parallel_size=dp,tensor_parallel_size=1,prefill_context_parallel_size=1,decode_context_parallel_size=1,pipeline_parallel_size=1,enable_eplb=False,enable_elastic_ep=False,enable_dbo=False),
         engram_config=NS(cpu_offload=True,dp_shared_memory=False,use_thp=False,embedding_across_dp=True),lora_config=None,
         scheduler_config=NS(max_num_batched_tokens=8),quant_config=None)
 class Projection(torch.nn.Module):
@@ -54,6 +54,7 @@ class Group:
     def __init__(self,rank,width,offset=0):self.rank_in_group=rank;self.world_size=width;self.ranks=list(range(offset,offset+width))
     def all_gather(self,x,dim):return self.collect(x,dim)
 def configure(stack,c,group,tp=1,tp_rank=0,global_rank=None):
+    c.parallel_config.tensor_parallel_size=tp
     stack.enter_context(patch.object(prod,'get_current_vllm_config',return_value=c))
     stack.enter_context(patch.object(native,'get_current_vllm_config',return_value=c))
     stack.enter_context(patch.dict(prod.HcuV41HostEngram._create_embedding.__globals__,get_current_vllm_config=lambda:c))
