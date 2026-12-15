@@ -84,8 +84,22 @@ def test_env_flag_master_kill_switch_and_backend_parsing(monkeypatch):
     assert env.mamba_prefill_checkpoint_backend() == "triton"
     monkeypatch.setenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", "aiter")
     assert env.mamba_prefill_checkpoint_backend() == "aiter"
-    monkeypatch.setenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", "bogus")
-    with pytest.raises(ValueError, match="VLLM_HCU_GDN_CHECKPOINT_BACKEND"):
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "VLLM_HCU_GDN_CHECKPOINT_BACKEND",
+        "VLLM_HCU_GDN_PREFILL_BACKEND",
+        "VLLM_HCU_GDN_BACKEND",
+    ],
+)
+def test_invalid_checkpoint_backend_reports_source(monkeypatch, source):
+    monkeypatch.delenv("VLLM_HCU_GDN_CHECKPOINT_BACKEND", raising=False)
+    monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "  ")
+    monkeypatch.setenv("VLLM_HCU_GDN_BACKEND", "triton")
+    monkeypatch.setenv(source, "bogus")
+    with pytest.raises(ValueError, match=rf"^{source} must be .*got 'bogus'"):
         env.mamba_prefill_checkpoint_backend()
 
 

@@ -20,8 +20,8 @@ _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
 _PREFILL_DELAYER_TRACE_DIR = "VLLM_HCU_PREFILL_DELAYER_TRACE_DIR"
 _MAMBA_PREFILL_CHECKPOINT_SWITCH = "VLLM_HCU_MAMBA_PREFILL_CHECKPOINT"
-_GDN_CHECKPOINT_BACKEND_ENV = "VLLM_HCU_GDN_CHECKPOINT_BACKEND"
-_GDN_PREFILL_BACKEND_FALLBACK_ENVS = (
+_GDN_CHECKPOINT_BACKEND_ENVS = (
+    "VLLM_HCU_GDN_CHECKPOINT_BACKEND",
     "VLLM_HCU_GDN_PREFILL_BACKEND",
     "VLLM_HCU_GDN_BACKEND",
 )
@@ -178,14 +178,11 @@ def mamba_prefill_checkpoint_enabled() -> bool:
 
 def mamba_prefill_checkpoint_backend() -> str:
     """Resolve GDN prefill checkpoint recurrence backend: 'auto', 'aiter', or 'triton'."""
-    raw = os.environ.get(_GDN_CHECKPOINT_BACKEND_ENV)
-    if raw is None or not raw.strip():
-        for fallback in _GDN_PREFILL_BACKEND_FALLBACK_ENVS:
-            candidate = os.environ.get(fallback)
-            if candidate is not None and candidate.strip():
-                raw = candidate
-                break
-    if raw is None or not raw.strip():
+    for name in _GDN_CHECKPOINT_BACKEND_ENVS:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            break
+    else:
         return "auto"
     normalized = raw.strip().lower()
     if normalized == "auto":
@@ -195,7 +192,7 @@ def mamba_prefill_checkpoint_backend() -> str:
     if normalized == "triton":
         return "triton"
     raise ValueError(
-        f"{_GDN_CHECKPOINT_BACKEND_ENV} must be one of 'auto', 'aiter', 'hcu-aiter', "
+        f"{name} must be one of 'auto', 'aiter', 'hcu-aiter', "
         f"or 'triton', got {raw!r}"
     )
 
