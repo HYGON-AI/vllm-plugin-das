@@ -70,7 +70,10 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
    rows, then one follow-up prefill. Wait for the asynchronous per-layer
    receipt without sending another request. Verify nonzero host rows
    for the selected layers only. In mirror mode, check both target and
-   MTP paths. Compare a cold lookup,
+   MTP paths. If the worker warns that gather logs are disabled, restore
+   thread availability and restart the worker before validating counters.
+   Missing logs in that case do not establish zero host reads.
+   Compare a cold lookup,
    resident hit, overwrite, request reorder and a prefill past the window.
 3. Under target FULL capture, preserve device-only G12 head padding and
    cropping in both mirror and resident modes. Check the G12 warmup

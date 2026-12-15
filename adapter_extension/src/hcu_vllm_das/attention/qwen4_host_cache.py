@@ -122,15 +122,29 @@ class QsaHostCache:
         self.mapped.fill_(-1)
 
     def report_once(self):
+        global _REPORTS
+        reports = _REPORTS
         receipt = self.receipt
-        if receipt is None or receipt.reported or torch.cuda.is_current_stream_capturing():
+        if reports is None or receipt is None or receipt.reported:
+            return
+        if torch.cuda.is_current_stream_capturing():
             return
         # Each prefill owns its snapshot. An earlier zero snapshot can still
         # be in flight when the last prefill observes graph-replayed misses.
         snapshot = torch.empty_like(self.stats, device="cpu", pin_memory=True)
         snapshot.copy_(self.stats, non_blocking=True)
         ready = torch.cuda.current_stream(self.stats.device).record_event()
-        _REPORTS.submit(receipt.finish, ready, snapshot)
+        try:
+            reports.submit(receipt.finish, ready, snapshot)
+        except (RuntimeError, OSError) as exc:
+            # submit() can enqueue the pinned snapshot before Thread.start()
+            # fails. Drop pending diagnostics and stop retrying across layers.
+            _REPORTS = None
+            reports.shutdown(wait=False, cancel_futures=True)
+            logger.warning(
+                "Disabling Qwen4 HiSparse gather logs in this worker after "
+                "submission failed on %s: %s", receipt.layer_name, exc,
+            )
 
     def offload_spec(self, spec):
         # Core still schedules one manager block per logical page. Keep a

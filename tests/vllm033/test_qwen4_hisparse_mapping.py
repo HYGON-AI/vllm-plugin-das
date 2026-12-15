@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate decode metadata before Core copies request IDs into its workspace."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -101,3 +103,37 @@ def test_host_offload_keeps_unselected_and_draft_layers_on_device():
             select_layer(dict(opts, resident_size=size), cfg, 1)
     with pytest.raises(ValueError):
         geometry(_config(), "fp8_e5m2", {"device_buffer_size": 8256, "resident_size": 64})
+
+
+@pytest.mark.parametrize("failure", ["thread_start", "shutdown"])
+def test_gather_report_failure_does_not_interrupt_prefill(monkeypatch, failure):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    host = object.__new__(cache.QsaHostCache)
+    host.stats = torch.zeros(2, dtype=torch.int64)
+    host.mapped = torch.zeros(1, dtype=torch.int32)
+    host.begin_serving("qsa.39")
+    snapshot = Mock()
+    stream = Mock()
+    warning = Mock()
+    monkeypatch.setattr(cache.logger, "warning", warning)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch, "empty_like", lambda *a, **kw: snapshot)
+    with ThreadPoolExecutor(max_workers=1) as reports:
+        monkeypatch.setattr(cache, "_REPORTS", reports)
+        if failure == "shutdown":
+            reports.shutdown()
+        else:
+            start = Mock(side_effect=RuntimeError("can't start new thread"))
+            monkeypatch.setattr(Thread, "start", start)
+        shutdown = Mock(wraps=reports.shutdown)
+        monkeypatch.setattr(reports, "shutdown", shutdown)
+        host.report_once()
+        shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        host.begin_serving("qsa.40")
+        host.report_once()
+
+    warning.assert_called_once()
+    snapshot.copy_.assert_called_once()
+    stream.record_event.return_value.synchronize.assert_not_called()
