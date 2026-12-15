@@ -433,6 +433,13 @@ def test_channel_fp8_hook_rejects_weight_offload(megamoe_hook, cpu_gb, group_siz
         hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
+def test_channel_fp8_hook_rejects_sleep_mode(megamoe_hook):
+    hook = megamoe_hook
+    hook.config.model_config.enable_sleep_mode = True
+    with pytest.raises(ValueError, match="sleep mode"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
 def test_channel_fp8_hook_keeps_intrinsic_swiglustep_clamp(megamoe_hook):
     hook = megamoe_hook
     hook.config.model_config.hf_config.model_type = "step5"

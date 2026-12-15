@@ -118,13 +118,45 @@ def test_weight_preparation_uses_public_api_and_releases_canonical_storage(
     moe = NS(num_experts=experts, hidden_dim=hidden, intermediate_size_per_partition=intermediate,
              max_num_tokens=64, experts_per_token=8)
     method = adapter.DeepGemmMegaMoEMethod(moe, None)
-    method.process_weights_after_loading(layer)
+    layer.expert_map = torch.full((experts,), -1, dtype=torch.int32)
+    layer.expert_map[:experts // 8] = torch.arange(experts // 8)
+    same_node = Mock(return_value=[True] * 8)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        NS(in_the_same_node_as=same_node))
+    with torch.device("meta"):
+        method.process_weights_after_loading(layer)
+    # Later layers share the IPC allocation and must not repeat the collective.
+    second = NS(**vars(layer))
+    second.w13_weight = torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn)
+    second.w2_weight = torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn)
+    adapter.DeepGemmMegaMoEMethod(moe, None).process_weights_after_loading(second)
+    same_node.assert_called_once_with(ep.cpu_group, source_rank=0)
+    mega.get_symm_buffer_for_mega_moe.assert_called_once()
     assert layer.w13_weight.data_ptr() == packed[0][0].data_ptr()
     assert layer.w2_weight.data_ptr() == packed[1][0].data_ptr()
     assert mega.transform_weights_for_mega_moe.call_args.kwargs == {}
     assert mega.get_symm_buffer_for_mega_moe.call_args.args == (ep.cpu_group, experts, 64, 8, hidden, intermediate)
     assert mega.get_symm_buffer_for_mega_moe.call_args.kwargs == {
         "use_fp8_dispatch": True, "activation": "swiglu", "peer_memory_mode": "ipc"}
+
+
+def test_multi_node_ep_rejected_before_weight_packing(adapter, monkeypatch):
+    ep = NS(world_size=8, rank_in_group=0, cpu_group=object())
+    monkeypatch.setattr(adapter, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(adapter, "get_tp_group", lambda: NS(world_size=1))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        NS(in_the_same_node_as=lambda *a, **kw: [True] * 4 + [False] * 4))
+    mega = Mock()
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=mega))
+    moe = NS(num_experts=8, hidden_dim=4096, intermediate_size_per_partition=1536,
+             max_num_tokens=64, experts_per_token=2)
+    layer = NS(w13_weight=torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn),
+               w2_weight=torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn),
+               w13_weight_scale=torch.ones(1, 3072), w2_weight_scale=torch.ones(1, 4096))
+    with pytest.raises(ValueError, match="single node"):
+        adapter.DeepGemmMegaMoEMethod(moe, None).process_weights_after_loading(layer)
+    mega.transform_weights_for_mega_moe.assert_not_called()
+    mega.get_symm_buffer_for_mega_moe.assert_not_called()
 
 
 def test_old_production_entry_is_removed():

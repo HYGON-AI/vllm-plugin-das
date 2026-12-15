@@ -55,6 +55,8 @@ def select_method(layer, quant_config, moe):
     # Packed weights and scales outlive parameter storage transitions.
     if weight_offloading_enabled(config):
         raise ValueError("deepgemm.mega does not support model weight offloading")
+    if getattr(config.model_config, "enable_sleep_mode", False):
+        raise ValueError("deepgemm.mega does not support sleep mode")
     parallel = config.parallel_config
     if not parallel.enable_expert_parallel or parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("deepgemm.mega requires EP and currently rejects EPLB/DBO")
@@ -143,12 +145,22 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         hidden, intermediate = int(self.moe.hidden_dim), int(self.moe.intermediate_size_per_partition)
         if experts % ep.world_size:
             raise ValueError("deepgemm.mega requires evenly partitioned experts")
+        cache = getattr(ep, "_hcu_deepgemm_mega_buffers", None)
+        if not cache:
+            # IPC handles cannot be opened across hosts. Check the EP group
+            # once before replacing any canonical weights with packed storage.
+            from vllm.distributed.parallel_state import in_the_same_node_as
+
+            if not all(in_the_same_node_as(ep.cpu_group, source_rank=0)):
+                raise ValueError("deepgemm.mega IPC requires all EP ranks on a single node")
         expert_map = getattr(layer, "expert_map", None)
         if expert_map is not None:
             count = experts // ep.world_size
-            expected = torch.full((experts,), -1, dtype=expert_map.dtype)
+            expected = torch.full((experts,), -1, dtype=expert_map.dtype, device="cpu")
             first = ep.rank_in_group * count
-            expected[first:first + count] = torch.arange(count, dtype=expert_map.dtype)
+            expected[first:first + count] = torch.arange(
+                count, dtype=expert_map.dtype, device="cpu"
+            )
             if not torch.equal(expert_map[:experts].cpu(), expected):
                 raise ValueError("deepgemm.mega requires contiguous physical expert IDs")
         if (layer.w13_weight.ndim, layer.w2_weight.ndim) != (3, 3):
@@ -163,7 +175,6 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         self._weights = packed
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self._capacity = math.ceil(int(self.moe.max_num_tokens) / tp.world_size)
-        cache = getattr(ep, "_hcu_deepgemm_mega_buffers", None)
         if cache is None:
             cache = ep._hcu_deepgemm_mega_buffers = {}
         key = (layer.w13_weight.device, experts, self.moe.experts_per_token,

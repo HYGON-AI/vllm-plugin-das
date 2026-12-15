@@ -13,6 +13,11 @@ EP16 Decode and WASP128 Prefill launch profiles retain their current backends
 and dependency pins. Do not replace the Prefill nightly wheel or enable this
 EP8 decode configuration on the existing dual-node profiles.
 
+The Channel-FP8 adapter checks that all EP ranks share one host before packing
+the first layer. Its communication buffers use local IPC. Leave sleep mode
+and weight offloading disabled because the adapter retains packed weights and
+IPC buffers across calls.
+
 The legacy `step5_pair32_megamoe.py` entry and the
 `HCU_PAIR32_MEGAMOE_DECODE` / `HCU_MEGAMOE_ALL_DECODE` gates are removed.
 
