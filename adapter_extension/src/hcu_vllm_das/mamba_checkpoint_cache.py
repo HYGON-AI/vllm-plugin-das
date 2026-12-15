@@ -330,6 +330,19 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                 total_computed_tokens > num_local_computed_tokens
                 and request_id not in self.num_cached_block
             ):
+                skipped = (
+                    self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+                )
+                touched = new_computed_blocks[skipped:]
+                result -= self._get_num_evictable_blocks(new_computed_blocks[:skipped])
+                if (
+                    not touched
+                    and request_id not in self._partial_hit_reqs
+                    and self._has_partial_local_hit(
+                        new_computed_blocks, num_local_computed_tokens
+                    )
+                ):
+                    result -= 1
                 ext_blocks = (
                     total_computed_tokens + self.block_size - 1
                 ) // self.block_size
@@ -341,9 +354,7 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                     num_required_blocks = end_blocks + self.num_speculative_blocks
                     uncapped = num_required_blocks - existing
                     has_partial_hit = (
-                        self._has_partial_local_hit(
-                            new_computed_blocks, num_local_computed_tokens
-                        )
+                        self._has_partial_local_hit(touched, num_local_computed_tokens)
                         or request_id in self._partial_hit_reqs
                     )
                     if has_partial_hit:
@@ -372,10 +383,9 @@ def apply_cache_manager(module: ModuleType | None = None) -> bool:
                     cap = 1 + int(has_partial_hit) + extra_checkpoint + 1
                     if not blocks_allocated:
                         cap += self.num_speculative_blocks
-                    num_evictable = self._get_num_evictable_blocks(new_computed_blocks)
+                    num_evictable = self._get_num_evictable_blocks(touched)
                     adjusted = min(uncapped, cap) + num_evictable
-                    if adjusted > result:
-                        result = adjusted
+                    result = max(result, adjusted)
             # This reservation participates in the native all-group capacity
             # check. Admission probes must not mutate an in-flight plan.
             if separate:

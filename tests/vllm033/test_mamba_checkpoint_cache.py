@@ -590,41 +590,60 @@ def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
     assert mgr_spec7.block_pool.get_num_free_blocks() == 0
 
 
-def test_sync_external_prefix_reused_checkpoint_column_no_overcount():
-    # External hit 192 (block 1) continuing to 320 (block 2) with internal
-    # checkpoint at 256 (column 1): imported state and checkpoint share block 1,
-    # so actual allocation is 3 FA + 2 Mamba = 5 blocks (not 6).
-    for full_seq in (False, True):
-        mgr5 = _uniform_128_manager(num_blocks=6, speculative=0)
-        assert mgr5.block_pool.get_num_free_blocks() == 5
-        req = _request_64(f"ext-192-320-{full_seq}", list(range(320)))
-        assert (
-            mgr5.allocate_slots(
-                req,
-                num_new_tokens=128,
-                num_new_computed_tokens=0,
-                new_computed_blocks=None,
-                num_external_computed_tokens=192,
-                full_sequence_must_fit=full_seq,
-            )
-            is not None
-        )
-        assert mgr5.block_pool.get_num_free_blocks() == 0
+@pytest.mark.parametrize("local_tokens", [0, 128])
+@pytest.mark.parametrize("free_blocks", [4, 5])
+@pytest.mark.parametrize("full_sequence_must_fit", [False, True])
+def test_sync_external_prefix_reused_checkpoint_column_no_overcount(
+    local_tokens, free_blocks, full_sequence_must_fit
+):
+    manager = _uniform_128_manager(num_blocks=free_blocks + 1)
+    if local_tokens:
+        owner = _request_64("owner", list(range(129)))
+        assert manager.allocate_slots(owner, 129) is not None
+        manager.free(owner)
+        manager.new_step_starts()
 
-        mgr4 = _uniform_128_manager(num_blocks=5, speculative=0)
-        assert mgr4.block_pool.get_num_free_blocks() == 4
-        assert (
-            mgr4.allocate_slots(
-                _request_64(f"ext-192-320-tight-{full_seq}", list(range(320))),
-                num_new_tokens=128,
-                num_new_computed_tokens=0,
-                new_computed_blocks=None,
-                num_external_computed_tokens=192,
-                full_sequence_must_fit=full_seq,
-            )
-            is None
-        )
+    request = _request_64("resume", list(range(320)))
+    computed, hit, _ = manager.get_computed_blocks(request)
+    assert hit == local_tokens
+    assert manager.block_pool.get_num_free_blocks() == free_blocks
+    result = manager.allocate_slots(
+        request,
+        num_new_tokens=128,
+        num_new_computed_tokens=hit,
+        new_computed_blocks=computed,
+        num_external_computed_tokens=192 - hit,
+        full_sequence_must_fit=full_sequence_must_fit,
+    )
+    if free_blocks == 4:
+        assert result is None
+        assert manager.block_pool.get_num_free_blocks() == free_blocks
+    else:
+        assert result is not None
+        assert manager.block_pool.get_num_free_blocks() == 0
+        mamba = manager.coordinator.single_type_managers[1]
+        assert mamba._checkpoints[request.request_id] == (256, 1)
 
+
+@pytest.mark.parametrize("total_tokens, expected", [(128, 4), (192, 2)])
+def test_mixed_prefix_only_reserves_cow_for_a_touched_partial_hit(total_tokens, expected):
+    manager = _uniform_128_manager(num_blocks=8)
+    mamba = manager.coordinator.single_type_managers[1]
+    partial = SimpleNamespace(block_hash=None, ref_cnt=0, is_null=False)
+    for probe in (True, False):
+        assert mamba.get_num_blocks_to_allocate(
+            request_id="partial",
+            num_tokens=320,
+            new_computed_blocks=[partial],
+            total_computed_tokens=total_tokens,
+            num_local_computed_tokens=64,
+            num_tokens_main_model=320,
+            apply_admission_cap=probe,
+            prefill_end=320,
+        ) == expected
+
+
+def test_sync_external_prefix_distinct_checkpoint_column():
     # Distinct columns: external hit 64 (block 0) -> 384 (block 2) with
     # checkpoint at 320 (column 1) needs 3 FA + 3 Mamba = 6 blocks.
     mgr_sep5 = _uniform_128_manager(num_blocks=6, speculative=0)

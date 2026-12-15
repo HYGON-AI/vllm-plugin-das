@@ -296,9 +296,6 @@ def _resolve_model_shape(manager: object) -> tuple[int | None, int | None]:
     return hidden_bytes, get_topk() if callable(get_topk) else None
 
 
-# DeepEP C++ Buffer constructor enforces num_nvl_bytes / num_rdma_bytes < INT_MAX
-# and alignment to NUM_BUFFER_ALIGNMENT_BYTES. Cap auto-sizing at 2046 MiB
-# (2 MiB aligned, strictly below INT_MAX = 2,147,483,647).
 _MAX_AUTO_BUFFER_BYTES = 2046 * 1024 * 1024
 
 
@@ -336,7 +333,7 @@ def _internode_nvl_bytes(
 def _ensure_buffer_capacity(
     manager: object, deep_ep: object, kwargs: dict, sms: int
 ) -> None:
-    """Raise NVL/RDMA buffer bytes when higher SM count exceeds default 1 GiB."""
+    """Cap automatic growth, preserving larger 64-bit NVL buffers without RDMA."""
     buffer_cls = getattr(deep_ep, "Buffer", None)
     get_dispatch = getattr(buffer_cls, "get_dispatch_config", None)
     get_combine = getattr(buffer_cls, "get_combine_config", None)
@@ -363,7 +360,7 @@ def _ensure_buffer_capacity(
     for kind in kinds:
         key = f"num_{kind}_bytes"
         current = int(kwargs.get(key, 0))
-        if current >= (1 << 31) - 1:
+        if internode and current >= (1 << 31) - 1:
             raise ValueError(f"DeepEP HT {key}={current} must be below INT_MAX")
         target = current
         limit = max(current, _MAX_AUTO_BUFFER_BYTES)
@@ -386,7 +383,7 @@ def _ensure_buffer_capacity(
                 )
             if required is None or required > limit:
                 raise ValueError(
-                    f"DeepEP HT {phase} {key} cannot fit safely below INT_MAX: "
+                    f"DeepEP HT {phase} {key} exceeds the safe buffer budget: "
                     f"hint={hint}, required={required}, limit={limit}, sms={sms}, "
                     f"ep={num_ranks}, hidden_bytes={hidden_bytes}. "
                     "Reduce VLLM_HCU_DEEPEP_NUM_SMS."
