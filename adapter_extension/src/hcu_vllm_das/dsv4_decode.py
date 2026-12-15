@@ -15,6 +15,11 @@ _MODELS = {
 _entries = {}
 
 
+def ll_capacity(max_num_tokens):
+    # At most 64 requests per rank, each verifying five drafts and one target.
+    return min(max_num_tokens, 64 * 6)
+
+
 def use_auto(cfg):
     extra = getattr(cfg, "additional_config", None)
     if not isinstance(extra, dict) or "dsv4_all2all_backend" not in extra:
@@ -26,6 +31,19 @@ def use_auto(cfg):
         raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear")
     if cfg.kv_transfer_config is not None or cfg.scheduler_config.max_num_seqs > 64:
         raise ValueError("V4 DeepEP auto requires colocated IFB and at most 64 sequences")
+    if not cfg.model_config.enforce_eager:
+        compilation = cfg.compilation_config
+        mode = compilation.cudagraph_mode
+        # MRV2 bounds separate decode graphs by the query count. Mixed
+        # graphs can use every capture size, including HT's CPU dispatch.
+        if mode and mode.mixed_mode():
+            capacity = ll_capacity(cfg.scheduler_config.max_num_batched_tokens)
+            sizes = compilation.cudagraph_capture_sizes
+            largest = max(sizes) if sizes else compilation.max_cudagraph_capture_size
+            if largest and largest > capacity:
+                raise ValueError(
+                    f"V4 DeepEP auto mixed graph capture exceeds LL capacity {capacity}. "
+                    "Use FULL_DECODE_ONLY or reduce mixed capture sizes.")
     return True
 
 

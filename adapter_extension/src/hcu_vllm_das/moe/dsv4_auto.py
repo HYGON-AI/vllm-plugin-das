@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.workspace import current_workspace_manager
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
+from ..dsv4_decode import ll_capacity
 from ..quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 from .channel_fp8_prepare import HcuChannelFP8HTPrepareAndFinalize
 from .channel_fp8_runtime import ChannelFP8ContiguousExperts, pack_channel_weights
@@ -41,6 +42,9 @@ def _use_ll(ctx, buffer, moe):
             quant_group_size=0, num_topk=moe.experts_per_token,
         )
         logger.info_once("V4 DeepEP auto selected LL (capacity %d)", moe.max_num_tokens)
+    elif ctx.cudagraph_runtime_mode:
+        # Core may downgrade decode-only graphs to piecewise after model init.
+        raise RuntimeError("V4 DeepEP auto HT requires eager execution")
     else:
         logger.info_once("V4 DeepEP auto selected HT (DP peak %d)", peak)
     ctx.additional_kwargs[key] = (layout, ll)
@@ -62,10 +66,8 @@ def _reserve_ht(experts, moe):
 
 class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe, layer_name=None, *, draft=False):
-        # At most 64 sequences per rank, each verifying five draft tokens
-        # plus one target token. Keep the scheduler's larger prompt budget.
         ll = copy(moe)
-        ll.max_num_tokens = min(moe.max_num_tokens, 64 * 6)
+        ll.max_num_tokens = ll_capacity(moe.max_num_tokens)
         super().__init__(weight_quant, input_quant, ll, layer_name)
         # DSpark precomputes context KV separately. Only the anchor and
         # draft queries reach its MoE, in a separate MRV2 workspace.

@@ -51,6 +51,31 @@ def test_ifb_requires_linear_expert_placement_only_for_auto():
         port.validate(cfg)
 
 
+@pytest.mark.parametrize("mode,limit,allowed", [
+    ("FULL_AND_PIECEWISE", 384, True), ("FULL_AND_PIECEWISE", 512, False),
+    ("FULL", 385, False), ("PIECEWISE", 400, False),
+    ("FULL_DECODE_ONLY", 512, True), ("NONE", 512, True),
+])
+def test_ifb_mixed_capture_capacity(mode, limit, allowed):
+    from vllm.config.compilation import CUDAGraphMode
+
+    cfg = decode_config()
+    cfg.model_config.enforce_eager = False
+    cfg.scheduler_config = NS(max_num_seqs=64, max_num_batched_tokens=8192)
+    cfg.compilation_config = NS(cudagraph_mode=CUDAGraphMode[mode],
+                                cudagraph_capture_sizes=[limit, 16],
+                                max_cudagraph_capture_size=limit)
+    port.validate(cfg)  # Pure LL does not instantiate the HT path.
+    cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+    if allowed:
+        port.validate(cfg)
+    else:
+        with pytest.raises(ValueError, match="mixed graph capture exceeds LL capacity 384"):
+            port.validate(cfg)
+        cfg.model_config.enforce_eager = True
+        port.validate(cfg)
+
+
 def test_ifb_route_across_ranks_and_graph_cleanup():
     import torch
     from hcu_vllm_das.moe.dsv4_auto import _use_ll
@@ -61,13 +86,18 @@ def test_ifb_route_across_ranks_and_graph_cleanup():
 
     def context(*sizes):
         dp = NS(num_tokens_across_dp_cpu=torch.tensor(sizes, dtype=torch.int32))
-        return NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None)
+        return NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None, cudagraph_runtime_mode=None)
 
     for n in (8192, 385, 384, 1, 4096, 6):
         ctx = context(0, 1, n, 1, 0, 6, 0, 0)
         for _ in range(3):
             assert _use_ll(ctx, buf, moe) is (n <= 384)
     assert calls == [((384, 4096, 256), {"quant_group_size": 0, "num_topk": 6})] * 3
+    mixed = context(0, 0, 0, 385, 0, 0, 0, 0)
+    from vllm.config.compilation import CUDAGraphMode
+    mixed.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+    with pytest.raises(RuntimeError, match="HT requires eager"):
+        _use_ll(mixed, buf, moe)
     with pytest.raises(RuntimeError, match="eight"):
         _use_ll(context(1), buf, moe)
     for change in ({"dp_metadata": None}, {"ubatch_slices": [1]}):
@@ -102,7 +132,7 @@ def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
     assert method.moe.max_num_tokens == 384 and moe.max_num_tokens == 8192
     for peak in (320, 384, 385):
         dp = NS(num_tokens_across_dp_cpu=torch.tensor([0, peak] + [6] * 6))
-        ctx = NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None)
+        ctx = NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None, cudagraph_runtime_mode=None)
         monkeypatch.setattr(auto, "get_forward_context", lambda: ctx)
         if peak > 384:
             with pytest.raises(RuntimeError, match="draft exceeded"):
