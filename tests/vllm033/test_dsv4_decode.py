@@ -18,6 +18,78 @@ def decode_config():
     return cfg
 
 
+def test_ifb_opt_in_only():
+    cfg = decode_config()
+    assert not port.use_auto(cfg)
+    cfg.scheduler_config = NS(max_num_seqs=64)
+    cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+    port.validate(cfg)
+    assert port.use_auto(cfg)
+    cfg.scheduler_config.max_num_seqs = 65
+    with pytest.raises(ValueError, match="64 sequences"):
+        port.validate(cfg)
+    cfg.scheduler_config.max_num_seqs = 64
+    cfg.kv_transfer_config = NS()
+    with pytest.raises(ValueError, match="colocated"):
+        port.validate(cfg)
+    cfg.kv_transfer_config = None
+    cfg.additional_config["dsv4_all2all_backend"] = "unknown"
+    with pytest.raises(ValueError, match="deepep_auto"):
+        port.validate(cfg)
+
+
+def test_ifb_route_across_ranks_and_graph_cleanup():
+    import torch
+    from hcu_vllm_das.moe.dsv4_auto import _use_ll
+
+    calls = []
+    buf = NS(clean_low_latency_buffer=lambda *a, **kw: calls.append((a, kw)))
+    moe = NS(max_num_tokens=384, hidden_dim=4096, num_experts=256, experts_per_token=6)
+
+    def context(*sizes):
+        dp = NS(num_tokens_across_dp_cpu=torch.tensor(sizes, dtype=torch.int32))
+        return NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None)
+
+    for n in (8192, 385, 384, 1, 4096, 6):
+        ctx = context(0, 1, n, 1, 0, 6, 0, 0)
+        for _ in range(3):
+            assert _use_ll(ctx, buf, moe) is (n <= 384)
+    assert calls == [((384, 4096, 256), {"quant_group_size": 0, "num_topk": 6})] * 3
+    with pytest.raises(RuntimeError, match="eight"):
+        _use_ll(context(1), buf, moe)
+    for change in ({"dp_metadata": None}, {"ubatch_slices": [1]}):
+        ctx = context(*([6] * 8))
+        vars(ctx).update(change)
+        with pytest.raises(RuntimeError, match="synchronized"):
+            _use_ll(ctx, buf, moe)
+
+
+def test_ifb_ht_workspace_covers_skewed_routing(monkeypatch):
+    import torch
+    from hcu_vllm_das.moe import dsv4_auto as auto
+
+    reservations = []
+    monkeypatch.setattr(auto, "current_workspace_manager",
+                        lambda: NS(get_simultaneous=lambda *a: reservations.append(a)))
+    moe = NS(max_num_tokens=8192, dp_size=8, experts_per_token=6,
+             intermediate_size_per_partition=2048, hidden_dim=4096,
+             num_experts=256, num_local_experts=32, in_dtype=torch.bfloat16,
+             activation=None)
+    experts = object.__new__(auto.ChannelFP8ContiguousExperts)
+    auto._reserve_ht(experts, moe)
+    ((rows, width), dtype), second = reservations[0]
+    assert dtype == torch.bfloat16 and width == 4096
+    assert second == reservations[0][0]
+    assert rows == 401408  # round_up(8 * 8192 * 6 + 32 * 255, 256)
+    # A rank can receive all six assignments of every token.
+    counts = torch.tensor([65536] * 6 + [0] * 26)
+    meta = NS(expert_num_tokens_cpu=counts)
+    w13, w2, out = experts.workspace_shapes(
+        65536, 4096, 4096, 6, 256, 32, meta, None,
+    )
+    assert max(w13[0], w2[0], out[0]) <= rows
+
+
 @pytest.mark.parametrize("owner,key,value", [
     ("parallel_config", "prefill_context_parallel_size", 8),
     ("parallel_config", "data_parallel_size", 4),

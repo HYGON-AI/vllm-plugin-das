@@ -15,6 +15,17 @@ _MODELS = {
 _entries = {}
 
 
+def use_auto(cfg):
+    extra = getattr(cfg, "additional_config", None)
+    if not isinstance(extra, dict) or "dsv4_all2all_backend" not in extra:
+        return False
+    if extra["dsv4_all2all_backend"] != "deepep_auto":
+        raise ValueError("Expected dsv4_all2all_backend=deepep_auto")
+    if cfg.kv_transfer_config is not None or cfg.scheduler_config.max_num_seqs > 64:
+        raise ValueError("V4 DeepEP auto requires colocated IFB and at most 64 sequences")
+    return True
+
+
 def validate(cfg):
     p = cfg.parallel_config
     spec = cfg.speculative_config
@@ -28,6 +39,7 @@ def validate(cfg):
             or (p.data_parallel_size, p.tensor_parallel_size, p.pipeline_parallel_size,
                 p.prefill_context_parallel_size, p.decode_context_parallel_size) != (8, 1, 1, 1, 1)):
         raise ValueError("Expected V4 DSpark MRV2 TP1 DP8 EP8 with DeepEP LL")
+    use_auto(cfg)
     cache = cfg.cache_config
     if (cache.enable_prefix_caching or cache.swa_bounded_replay or cache.block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")):

@@ -180,6 +180,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     assert "hcu_vllm_das/models/dsv4_prefill.py" in names
     assert "hcu_vllm_das/dsv4_decode.py" in names
     assert "hcu_vllm_das/models/dsv4_decode.py" in names
+    assert "hcu_vllm_das/moe/dsv4_auto.py" in names
     assert "hcu_vllm_das/hyv4_flash_config_activation.py" in names
     assert "hcu_vllm_das/hyv4_flash_model_activation.py" in names
     for module in ("model", "attention", "dfly", "dfly_compat", "quantization", "vl_model", "sparse_backend"):

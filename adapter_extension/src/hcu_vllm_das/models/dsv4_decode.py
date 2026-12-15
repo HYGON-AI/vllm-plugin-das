@@ -32,7 +32,11 @@ def _method(self, layer, prefix):
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
     scheme = self.target_scheme_map["Linear"]
-    return create_channel_fp8_moe_method(
+    method = create_channel_fp8_moe_method
+    if scope.use_auto(get_current_vllm_config()):
+        from ..moe.dsv4_auto import V4AutoMethod
+        method = V4AutoMethod
+    return method(
         scheme["weights"], scheme["input_activations"], layer.moe_config, prefix)
 
 
