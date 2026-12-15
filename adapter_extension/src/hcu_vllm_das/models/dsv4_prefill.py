@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """V4 Flash PCP8. Keep native model, hash router, weight loop and MRV2 sampling."""
 from copy import copy
+from itertools import product
 from types import MethodType
 
 import torch
@@ -41,7 +42,7 @@ class V4DeepGemm(_FlashShape, HcuDSV41DeepGemmMethod):
         return False
 
 
-def _expert_quant_args(config, layer, prefix):
+def _expert_quant_args(config, layer, prefix, *, checkpoint=None):
     # Follow Core's CompressedTensorsMoEMethod projection matching. Both
     # target expansion and format resolution mutate the scheme map.
     local = copy(config)
@@ -56,13 +57,14 @@ def _expert_quant_args(config, layer, prefix):
     # The checkpoint has logical experts only, independent of EP rank and
     # the extra physical slots reserved by static EPLB.
     scheme = None
-    for expert in range(layer.moe_config.num_logical_experts):
-        for projection in projections:
-            name = f"{prefix}.{expert}.{projection}"
-            current = local.get_scheme_dict(layer, name)
-            if current is None or (scheme is not None and current != scheme):
-                raise ValueError(f"{name} does not share the fused Channel-FP8 scheme")
-            scheme = current
+    prefixes = (prefix,) if checkpoint is None else (prefix, checkpoint)
+    for base, expert, projection in product(
+            prefixes, range(layer.moe_config.num_logical_experts), projections):
+        name = f"{base}.{expert}.{projection}"
+        current = local.get_scheme_dict(layer, name)
+        if current is None or (scheme is not None and current != scheme):
+            raise ValueError(f"{name} does not share the fused Channel-FP8 scheme")
+        scheme = current
     if scheme is None:
         raise ValueError(f"{prefix} requires at least one logical Channel-FP8 expert")
     w, a = scheme.get("weights"), scheme.get("input_activations")

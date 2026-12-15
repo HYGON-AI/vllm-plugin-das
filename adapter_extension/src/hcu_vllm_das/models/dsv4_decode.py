@@ -30,11 +30,28 @@ from .dsv4_prefill import (
 )
 
 
+def _draft_expert_prefix(prefix, config):
+    # Core numbers draft constructors after the target, but its loader
+    # consumes mtp.{stage} directly from the checkpoint.
+    _, marker, tail = prefix.rpartition("model.layers.")
+    index, _, suffix = tail.partition(".")
+    if not marker or not index.isdecimal() or suffix != "ffn.experts":
+        raise ValueError(f"Unexpected DSpark expert prefix: {prefix}")
+    stage = int(index) - config.num_hidden_layers
+    if not 0 <= stage < (getattr(config, "n_mtp_layers", None) or 3):
+        raise ValueError(f"Unexpected DSpark stage for {prefix}")
+    return f"mtp.{stage}.{suffix}"
+
+
 def _method(self, layer, prefix, *, draft=False):
     if not isinstance(layer, RoutedExperts):
         return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
-    w, a = _expert_quant_args(self, layer, prefix)
-    if scope.use_auto(get_current_vllm_config()):
+    cfg = get_current_vllm_config()
+    checkpoint = None
+    if draft:
+        checkpoint = _draft_expert_prefix(prefix, cfg.speculative_config.draft_model_config.hf_config)
+    w, a = _expert_quant_args(self, layer, prefix, checkpoint=checkpoint)
+    if scope.use_auto(cfg):
         from ..moe.dsv4_auto import V4AutoMethod
         return V4AutoMethod(w, a, layer.moe_config, prefix, draft=draft)
     return create_channel_fp8_moe_method(w, a, layer.moe_config, prefix)

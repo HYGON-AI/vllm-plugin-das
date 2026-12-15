@@ -210,6 +210,44 @@ def test_registration(monkeypatch):
         port.check_health()
 
 
+@pytest.mark.parametrize("stage", [0, 1, 2])
+@pytest.mark.parametrize("rule", ["ignore", "regex", "override", "uniform"])
+def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
+    import re
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    cfg = decode_config()
+    cfg.speculative_config.draft_model_config = NS(hf_config=NS(num_hidden_layers=43))
+    monkeypatch.setattr(dec, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(port, "check_health", lambda: None)
+    monkeypatch.setattr(dec, "create_channel_fp8_moe_method", lambda *args: args)
+    fp8 = dict(num_bits=8, type="float", symmetric=True)
+    group = dict(targets=["Linear"], weights=dict(fp8, strategy="channel", dynamic=False),
+                 input_activations=dict(fp8, strategy="token", dynamic=True))
+    quant = cfg.quant_config = dec.CompressedTensorsConfig.from_config(dict(
+        config_groups={"base": group}, format="float-quantized", ignore=[]))
+    layer = object.__new__(dec.RoutedExperts)
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = "w1", "w3", "w2"
+    layer.moe_config = NS(num_logical_experts=8)
+    prefix = f"draft.model.layers.{43 + stage}.ffn.experts"
+    raw = f"mtp.{stage}.ffn.experts.7.w2"
+    assert dec.HcuV4DraftForCausalLM._remap_dspark_name(None, raw) == (
+        f"model.layers.{stage}.ffn.experts.7.w2")
+    if rule == "override":
+        quant.target_scheme_map[raw] = dict(quant.target_scheme_map["Linear"], input_activations=None)
+    elif rule != "uniform":
+        quant.ignore = [raw if rule == "ignore" else f"re:^{re.escape(raw)}$"]
+
+    target = dec._config(cfg).quant_config
+    draft = dec._config(cfg, draft=True).quant_config
+    assert target.get_quant_method(layer, "model.layers.2.ffn.experts")[-1] == "model.layers.2.ffn.experts"
+    if rule == "uniform":
+        assert draft.get_quant_method(layer, prefix)[-1] == prefix
+    else:
+        with pytest.raises(ValueError, match=re.escape(raw)):
+            draft.get_quant_method(layer, prefix)
+
+
 def test_draft_and_target_use_private_decoder():
     from hcu_vllm_das.models import dsv4_decode as dec
 
