@@ -24,3 +24,17 @@ Plugin 使用 Adapter all-to-all 注册桥及官方 communicator/runner 扩展�
 最终组合已于2026-12-12在nmz10完成原参数 DP8/EP 默认 Graph 服务、功能探针及完整
 HumanEval：28 156/164，33 158/164。CPU替身测试本身不是 GPU 传输或精度证明。
 依赖模型/DSpark 激活的后续特性；不为任意模型开启此传输，也不承诺调优后吞吐。
+
+## In-place packer ownership
+
+Native Marlin FP8 masked/contiguous packers may mutate their inputs and return
+views. DeepEP auto must clone LL's pristine weights and channel scales before
+either packer runs, then pack HT from the original tensors. Never feed one
+layout's permuted storage into the other packer. Keep both packed bundles alive;
+storage witnesses alone cannot detect overwritten contents.
+
+The auto-build CPU regression covers mutating view-returning packers and verifies
+both pristine inputs, distinct HT/LL storage, expected packed bytes, unchanged
+channel scales and installed HT witnesses under both Graph modes. This is a
+storage/dispatch contract test, not native numerical or full-model qualification.
+The existing auto reload/offload rejection remains in force.
