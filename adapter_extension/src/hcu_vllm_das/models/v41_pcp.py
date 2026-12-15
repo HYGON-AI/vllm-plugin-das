@@ -331,8 +331,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
         quant_config = vllm_config.quant_config
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
+            from ..moe.ct_w4a8_overlap import bind_shared_overlap
             from ..w4a8_projections import bind_vocab_head, bind_wo_a
 
+            bind_shared_overlap(self.language_model)
             bind_wo_a(self.language_model.model.layers, quant_config)
             self._hcu_int8_lm_head = bind_vocab_head(
                 self.language_model.lm_head, quant_config, "language_model.lm_head",
