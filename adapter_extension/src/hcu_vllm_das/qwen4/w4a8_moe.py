@@ -18,6 +18,18 @@ from .w4a8_policy import packed_channel
 class Qwen4PackedMethod(HYV4FlashAiterW4A8Method):
     """Share CT packing, channel scale conversion and the native MOE_C ABI."""
 
+    def _prepare_routes(self, x, topk_weights, topk_ids, experts):
+        if (
+            experts == 256 and x.shape[1] == 2048 and topk_ids.shape[1] == 8
+            and x.shape[0] < 2**20
+            and x.is_contiguous() and topk_weights.is_contiguous() and topk_ids.is_contiguous()
+            and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0] == "gfx936"
+        ):
+            from .w4a8_routes import prepare_routes
+
+            return prepare_routes(x, topk_weights, topk_ids)
+        return super()._prepare_routes(x, topk_weights, topk_ids, experts)
+
     def create_weights(self, layer, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)
         # TP1, no EP. Core splits fused tensors into per-expert projections
