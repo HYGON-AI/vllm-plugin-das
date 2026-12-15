@@ -391,3 +391,58 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(monkeypatch):
         mp.setattr(wo_b.quant_method, 'apply', lambda *a: events.append('custom_apply') or 'apply_custom')
         assert grouped._int8_o_proj(owner, x, None) == 'apply_custom'
         assert events == ['grouped', 'custom_apply']
+
+    # An instance override must run even if the scheme has the expected type.
+    events.clear()
+    with monkeypatch.context() as mp:
+        mp.setitem(scheme_obj.__dict__, 'apply_weights',
+                   lambda *a, **kw: events.append('custom_scheme') or 'scheme_custom')
+        assert grouped._int8_o_proj(owner, x, None) == 'scheme_custom'
+        assert events == ['grouped', 'custom_scheme']
+
+    # A bound method can have the expected function but a different receiver.
+    with monkeypatch.context() as mp:
+        other = CompressedTensorsW8A8Int8.__new__(CompressedTensorsW8A8Int8)
+        mp.setitem(scheme_obj.__dict__, 'apply_weights', other.apply_weights)
+        assert not grouped._can_bypass_wo_b(owner, wo_b, x)
+
+    events.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(CompressedTensorsW8A8Int8, 'apply_weights',
+                   lambda *a, **kw: events.append('class_scheme') or 'scheme_class')
+        assert grouped._int8_o_proj(owner, x, None) == 'scheme_class'
+        assert events == ['grouped', 'class_scheme']
+
+    events.clear()
+    with monkeypatch.context() as mp:
+        mp.setitem(kernel_obj.__dict__, 'apply_weights',
+                   lambda *a, **kw: events.append('custom_kernel') or 'kernel_custom')
+        assert grouped._int8_o_proj(owner, x, None) == 'kernel_custom'
+        assert events == ['grouped', 'custom_kernel']
+
+    # Restoring the native methods permits the original fast path again.
+    events.clear()
+    assert grouped._int8_o_proj(owner, x, None).shape == (2, 16)
+    assert events == ['quantized', 'scaled_mm']
+
+
+@pytest.mark.parametrize('cls', [
+    grouped.CompressedTensorsW8A8Int8, grouped.TritonInt8ScaledMMLinearKernel,
+])
+def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
+    original = cls.apply_weights
+    owner = cls.__new__(cls)
+    other = cls.__new__(cls)
+
+    def route(x):
+        if grouped._has_original_apply_weights(owner, original):
+            return x + 1
+        return x + 2
+
+    compiled = torch.compile(route, backend='eager', fullgraph=True)
+    x = torch.zeros(1)
+    torch.testing.assert_close(compiled(x), x + 1)
+    with monkeypatch.context() as mp:
+        mp.setitem(owner.__dict__, 'apply_weights', other.apply_weights)
+        torch.testing.assert_close(compiled(x), x + 2)
+    torch.testing.assert_close(compiled(x), x + 1)

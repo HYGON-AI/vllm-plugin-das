@@ -20,6 +20,18 @@ from ..dsa_prefill_pages import active_prefill_pages
 
 _WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
 _WO_B_FORWARD = RowParallelLinear.forward
+_WO_B_SCHEME_APPLY = CompressedTensorsW8A8Int8.apply_weights
+_WO_B_KERNEL_APPLY = TritonInt8ScaledMMLinearKernel.apply_weights
+
+
+def _has_original_apply_weights(owner, expected) -> bool:
+    # Keep instance overrides on the native path, even when a replacement
+    # binds the original function to another scheme or kernel.
+    if 'apply_weights' in owner.__dict__:
+        return False
+    method = getattr(owner, 'apply_weights', None)
+    return (isinstance(method, MethodType) and method.__self__ is owner
+            and method.__func__ is expected)
 
 
 def _can_bypass_wo_b(self, wo_b, x) -> bool:
@@ -49,13 +61,12 @@ def _can_bypass_wo_b(self, wo_b, x) -> bool:
     scheme = getattr(wo_b, 'scheme', None)
     kernel = getattr(scheme, 'kernel', None)
     if (type(scheme) is not CompressedTensorsW8A8Int8
-            or getattr(type(scheme), 'apply_weights', None) is not CompressedTensorsW8A8Int8.apply_weights
+            or not _has_original_apply_weights(scheme, _WO_B_SCHEME_APPLY)
             or getattr(scheme, 'strategy', None) != 'channel'
             or getattr(scheme, 'is_static_input_scheme', True)
             or not getattr(scheme, 'input_symmetric', False)
             or type(kernel) is not TritonInt8ScaledMMLinearKernel
-            or getattr(getattr(kernel, 'apply_weights', None), '__func__', None)
-            is not TritonInt8ScaledMMLinearKernel.apply_weights):
+            or not _has_original_apply_weights(kernel, _WO_B_KERNEL_APPLY)):
         return False
     w_b = getattr(wo_b, 'weight', None)
     ws_b = getattr(wo_b, 'weight_scale', None)
