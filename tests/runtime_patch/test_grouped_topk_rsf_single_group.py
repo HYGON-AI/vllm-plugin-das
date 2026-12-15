@@ -105,13 +105,16 @@ def test_multi_group_router_keeps_kernel_scaling(monkeypatch):
     ids = torch.tensor([[0, 1]])
     _install_fake_lightop(monkeypatch, calls, weights, ids)
 
-    router = _make_router(num_expert_group=8, routed_scaling_factor=2.446)
+    # 8 experts must be strictly more than the number of groups, otherwise
+    # `valid_grouping` in router_runtime falls back to the official router.
+    router = _make_router(num_expert_group=2, routed_scaling_factor=2.446)
     out_weights, out_ids = router._compute_routing(
         None, torch.ones((1, 8)), None
     )
 
     # Existing multi-group behaviour must stay untouched: the kernel keeps
     # receiving the effective scale and applies it internally.
+    assert calls[0]["num_expert_group"] == 2
     assert calls[0]["routed_scaling_factor"] == 2.446
     assert calls[0]["apply_scaling_on_output"] is True
     torch.testing.assert_close(out_weights, weights * 2.446)
