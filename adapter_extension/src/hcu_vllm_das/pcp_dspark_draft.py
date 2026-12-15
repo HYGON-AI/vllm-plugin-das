@@ -7,8 +7,26 @@ import copy
 from .dspark_capacity import token_capacity
 from .dsv41.profile_worker import HT_FIXED_CAPACITY_KEY, HT_SENDER_INT8_KEY
 from .layer_split_config import KEY as LAYER_SPLIT_KEY
+from .pcp_weight_loading import pcp_load_error
 
 _KEY = '_hcu_dsv41_pcp_dspark_draft'
+
+
+def validate_draft_loading(cfg, load_config):
+    """Check PCP expert ownership before the loader can skip or copy weights."""
+    # DFlash resets draft attention to PCP1, but the draft experts still
+    # belong to the target EP group. Core's filter can use n_routed_experts
+    # while the draft maps weights using dspark_n_routed_experts instead.
+    target = getattr(cfg.speculative_config, 'target_parallel_config', None)
+    if (getattr(cfg.parallel_config, 'enable_ep_weight_filter', False)
+            or getattr(target, 'enable_ep_weight_filter', False)):
+        raise ValueError(
+            'PCP DSpark cannot use --enable-ep-weight-filter: the draft expert '
+            'partition can differ from the checkpoint filter. Disable EP weight filtering.')
+
+    error = pcp_load_error(load_config, 'PCP DSpark draft', option='draft_load_config.load_format')
+    if error:
+        raise ValueError(error)
 
 
 def draft_config(cfg):
@@ -34,6 +52,9 @@ def draft_config(cfg):
             or parallel.all2all_backend != 'deepep_high_throughput'
             or target.all2all_backend != parallel.all2all_backend):
         raise ValueError('PCP DSpark draft requires eager TP1/DP1 and target PCP/EP HT')
+    # At draft construction Core has applied draft_load_config and any
+    # loader overrides. Check the actual loader even for non-MegaMoE targets.
+    validate_draft_loading(cfg, cfg.load_config)
     capacity = token_capacity(cfg)
     result = copy.copy(cfg)
     # DFlash retains the target kernel config. Apply the requested MoE backend

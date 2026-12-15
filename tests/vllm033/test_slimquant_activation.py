@@ -13,21 +13,24 @@ from hcu_vllm_das import slimquant_activation as activation
 
 @pytest.fixture
 def registry(monkeypatch):
-    state = dict(owner=None, calls=0, commit_failure=False)
-    config = type('FormatConfig', (), {})
+    state = dict(owners={}, calls=[], commit_failure=None)
+    configs = {
+        activation.METHOD: type('W4A8Config', (), {}),
+        activation.W8_METHOD: type('W8A8Config', (), {}),
+    }
 
     def get(name):
-        assert name == activation.METHOD
-        if state['owner'] is None:
+        assert name in configs
+        if name not in state['owners']:
             raise ValueError('unknown method')
-        return state['owner']
+        return state['owners'][name]
 
     def register(name):
-        assert name == activation.METHOD
+        assert name in configs
         def publish(cls):
-            state['calls'] += 1
-            state['owner'] = cls
-            if state['commit_failure']:
+            state['calls'].append(name)
+            state['owners'][name] = cls
+            if state['commit_failure'] == name:
                 raise RuntimeError('failure after registry write')
             return cls
         return publish
@@ -39,7 +42,10 @@ def registry(monkeypatch):
         if name == 'vllm.models.qwen4_exp.common.ngram_embedding':
             pytest.fail("format registration must not probe PLE")
         if name == 'hcu_vllm_das.slimquant':
-            return SimpleNamespace(SlimQuantConfig=config)
+            return SimpleNamespace(
+                SlimQuantConfig=configs[activation.METHOD],
+                SlimQuantW8A8Config=configs[activation.W8_METHOD],
+            )
         assert name == 'vllm.model_executor.layers.quantization'
         return public
 
@@ -48,7 +54,7 @@ def registry(monkeypatch):
     monkeypatch.setattr(activation, '_activating', False)
     monkeypatch.setattr(activation, '_lock', RLock())
     monkeypatch.setattr(activation, 'import_module', load)
-    return state, config
+    return state, configs
 
 
 def context(required=True):
@@ -56,49 +62,57 @@ def context(required=True):
                             {activation.CAPABILITY} if required else ())
 
 
-def test_foreign_owner_is_never_replaced(registry):
+@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+def test_foreign_owner_is_never_replaced(registry, method):
     state, _ = registry
-    state['owner'] = object()
+    owner = object()
+    state['owners'][method] = owner
     with pytest.raises(RuntimeError, match='another owner'):
         activation.activate(context())
-    assert state['calls'] == 0
+    assert state['calls'] == []
+    assert state['owners'] == {method: owner}
 
 
 def test_concurrent_publication_is_idempotent(registry):
-    state, config = registry
+    state, configs = registry
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(activation.activate, [context()] * 8))
     activation.check_health()
-    assert state['owner'] is config and state['calls'] == 1
+    assert state['owners'] == configs and state['calls'] == list(configs)
     assert activation.extension_spec().check_health is activation.check_health
 
 
-def test_write_then_failure_permanently_refuses_reactivation(registry):
-    state, _ = registry
-    state['commit_failure'] = True
+@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+def test_write_then_failure_permanently_refuses_reactivation(registry, method):
+    state, configs = registry
+    state['commit_failure'] = method
     with pytest.raises(ExtensionCommitError):
         activation.activate(context())
-    state['commit_failure'] = False
+    state['commit_failure'] = None
     with pytest.raises(ExtensionCommitError):
         activation.activate(context())
-    assert state['calls'] == 1 and not activation._activating
+    published = list(configs)[:list(configs).index(method) + 1]
+    assert state['calls'] == published and not activation._activating
+    assert state['owners'] == {name: configs[name] for name in published}
 
 
-def test_owner_drift_is_reported_without_republication(registry):
-    state, _ = registry
+@pytest.mark.parametrize('method', [activation.METHOD, activation.W8_METHOD])
+def test_owner_drift_is_reported_without_republication(registry, method):
+    state, configs = registry
     activation.activate(context())
-    state['owner'] = object()
+    state['owners'][method] = object()
     with pytest.raises(ExtensionCommitError, match='owner changed'):
         activation.check_health()
     with pytest.raises(ExtensionCommitError):
         activation.activate(context())
-    assert state['calls'] == 1
+    assert state['calls'] == list(configs)
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires actual CPU fork')
 @pytest.mark.parametrize('in_flight', [False, True])
 def test_fork_preserves_idle_publication_and_refuses_in_flight_child(registry, in_flight):
     import signal
+    state, configs = registry
     activation.activate(context())
     activation._activating = in_flight
     pid = os.fork()
@@ -116,13 +130,15 @@ def test_fork_preserves_idle_publication_and_refuses_in_flight_child(registry, i
     activation._activating = False
     assert os.waitstatus_to_exitcode(status) == 0
     activation.check_health()
+    assert state['owners'] == configs and state['calls'] == list(configs)
 
 
 def test_adapter_discovery_registers_format_without_explicit_request_or_ple(registry):
-    state, config = registry
+    state, configs = registry
     spec = activation.extension_spec()
     spec.activate(context(False))
-    assert state['owner'] is config and state['calls'] == 1
+    assert state['owners'] == configs and state['calls'] == list(configs)
+    assert spec.capabilities == {activation.CAPABILITY, 'hcu-slimquant-w8a8'}
     spec.check_health()
 
 
@@ -142,4 +158,4 @@ def test_automatic_registration_leaves_explicit_specialists_in_charge(
     )
     with pytest.raises(RuntimeError, match='specialized SlimQuant'):
         activation.extension_spec().activate(selection)
-    assert state['calls'] == 0 and state['owner'] is None
+    assert state['calls'] == [] and state['owners'] == {}

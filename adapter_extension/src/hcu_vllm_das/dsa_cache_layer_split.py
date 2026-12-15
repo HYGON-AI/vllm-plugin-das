@@ -454,6 +454,11 @@ def _swa_live_block_ids(meta, prefix, num_blocks):
     return sorted(selected)
 
 
+def transport_payload_offset(bitmap_offset, num_pages):
+    # A byte per physical page, followed by aligned int64 page IDs.
+    return (bitmap_offset + num_pages + 7) // 8 * 8 + num_pages * 8
+
+
 def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.Tensor, *, page_ids=None):
     """Make the requested owner pages visible in the local scratch view.
 
@@ -499,8 +504,8 @@ def broadcast_kv_source_cache(prefix: str, owner_rank: int, local_cache: torch.T
     else:
         bitmap_offset = num_blocks * byte_stride
         end = storage.nbytes()
-    ids_offset = (bitmap_offset + num_blocks + 7) // 8 * 8
-    wire_offset = ids_offset + num_blocks * 8
+    wire_offset = transport_payload_offset(bitmap_offset, num_blocks)
+    ids_offset = wire_offset - num_blocks * 8
     capacity = end - wire_offset
     if capacity <= 0 or page_bytes > byte_stride:
         raise RuntimeError(f'DSA layer split transport region missing for {prefix}')

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Prepare Qwen4 packed top-8 routes on device, including Graph padding."""
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _pack(X, W, I, Y, V, J, Active, Good):
+    row = tl.program_id(0)
+    k = tl.arange(0, 8)
+    ptr = row * 8 + k
+    ids = tl.load(I + ptr)
+    weights = tl.load(W + ptr)
+    legal = (ids >= -1) & (ids < 256)
+    valid = legal & (ids >= 0)
+    weights = tl.where(valid, weights, 0.)
+    active = tl.max(((weights != 0.) | (weights != weights)).to(tl.int32), 0)
+    tl.store(Good + row, tl.min(legal.to(tl.int32), 0))
+    tl.store(Active + row, active)
+    # Fill each padding slot with the corresponding unused expert in 0..7.
+    # AITER sorts through a single cell per (token, expert), even at weight 0.
+    free = tl.max((ids[:, None] == k[None, :]).to(tl.int32), 0) == 0
+    lower = k[:, None] >= k[None, :]
+    rank = tl.sum((lower & free[None, :]).to(tl.int32), 1)
+    holes = tl.sum((lower & (~valid)[None, :]).to(tl.int32), 1)
+    match = (holes[:, None] == rank[None, :]) & free[None, :]
+    dummy = tl.sum(tl.where(match, k[None, :], 0), 1)
+    tl.store(J + ptr, tl.where(valid, ids, dummy))
+    tl.store(V + ptr, weights)
+    col = row * 2048 + tl.arange(0, 2048)
+    tl.store(Y + col, tl.where(active != 0, tl.load(X + col), 0.))
+
+
+def prepare_routes(x, weights, ids):
+    n = x.shape[0]
+    y = torch.empty_like(x)
+    v = torch.empty_like(weights)
+    j = torch.empty_like(ids, dtype=torch.int32)
+    active = torch.empty((n, 1), dtype=torch.bool, device=x.device)
+    good = torch.empty_like(active)
+    _pack[(n,)](x, weights, ids, y, v, j, active, good, num_warps=1)
+    torch._assert_async(good.all(), "AITER W4A8 expert ID out of range")
+    return y, v, j, active

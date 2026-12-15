@@ -78,11 +78,21 @@ def select_attention(cfg):
     return attention_class(cfg, dspark=cfg.speculative_config is not None)
 
 
+def _bind_fp8_mega_shared_expert(vllm_config, moe):
+    if (vllm_config.model_config.quantization == 'hcu_dsv41_channel_fp8'
+            and vllm_config.kernel_config.moe_backend == 'deep_gemm_mega_moe'):
+        from ..moe.shared_act_quant import bind_shared_expert_fp8
+
+        if bind_shared_expert_fp8(vllm_config, moe):
+            native.logger.info_once('DSV4.1 FP8 MegaMoE shared expert activation fusion enabled')
+
+
 class HcuV41PcpMoE(native.DeepseekV4MoE):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
         # Model protocol fields must describe the actual EP-owned partition.
         self.n_local_physical_experts = self.experts.moe_config.num_local_experts
+        _bind_fp8_mega_shared_expert(vllm_config, self)
 
 
 _DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
@@ -156,7 +166,12 @@ _HOST_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
 
 
 class HcuV41HostDecoderLayer(native.DeepseekV4DecoderLayer):
-    __init__ = _HOST_DECODER_INIT
+    def __init__(self, *args, **kwargs):
+        _HOST_DECODER_INIT(self, *args, **kwargs)
+        cfg = args[0] if args else kwargs['vllm_config']
+        from ..moe.router_stagger import bind_router
+
+        bind_router(cfg, self.ffn)
 
 
 _HOST_BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
@@ -207,6 +222,7 @@ class HcuV41EplbMoE(native.DeepseekV4MoE, _HcuEplbBaseMoE):
         finally:
             _MOE_CONFIG.reset(token)
         static_eplb.publish_physical_metadata(self, vllm_config, prefix)
+        _bind_fp8_mega_shared_expert(vllm_config, self)
 
 
 _EPLB_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
@@ -405,7 +421,7 @@ class HcuV41Fp4DecoderLayer(native.DeepseekV4DecoderLayer):
             init = _FP4_HOST_DECODER_INIT if use_host_target(cfg) else _FP4_DECODER_INIT
         init(self, *args, **kwargs)
         self._hcu_paired_attention_norm = False
-        if not use_pcp or cfg.parallel_config.prefill_context_parallel_size == 4:
+        if not use_pcp or cfg.parallel_config.prefill_context_parallel_size in (4, 8):
             from ..shared_expert_int8 import bind_shared_expert
 
             bind_shared_expert(cfg, self.ffn)
@@ -464,7 +480,7 @@ class HcuV41Fp4EplbDecoderLayer(native.DeepseekV4DecoderLayer):
     def __init__(self, *args, **kwargs):
         _FP4_EPLB_DECODER_INIT(self, *args, **kwargs)
         cfg = args[0] if args else kwargs['vllm_config']
-        if cfg.parallel_config.prefill_context_parallel_size == 4:
+        if cfg.parallel_config.prefill_context_parallel_size in (4, 8):
             from ..shared_expert_int8 import bind_shared_expert
 
             bind_shared_expert(cfg, self.ffn)
