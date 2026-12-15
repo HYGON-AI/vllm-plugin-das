@@ -275,13 +275,18 @@ def test_scheduler_adapter_rejects_an_unknown_stop_condition():
         cache_fix.apply_scheduler(module)
 
 
-def test_short_tail_allocates_independent_checkpoint_and_exports_via_builder():
+def test_short_tail_allocates_independent_checkpoint_and_exports_via_builder(monkeypatch):
     """Short tail [128, 150) with block_size=64 uses an independent slot at 144."""
     from vllm.model_executor.layers.mamba import checkpoint as core_ckpt
+    from vllm.utils import torch_utils
     from vllm.v1.attention.backend import CommonAttentionMetadata
 
     from hcu_vllm_das import mamba_checkpoint_step as step_mod
 
+    def unexpected_h2d(*args, **kwargs):
+        pytest.fail("CPU checkpoint metadata must not require pinned memory or H2D")
+
+    monkeypatch.setattr(torch_utils, "async_tensor_h2d", unexpected_h2d)
     step_mod.apply_checkpoint_builder()
 
     # Legacy compute_mamba_prefill_checkpoints declines [128, 150) without explicit target

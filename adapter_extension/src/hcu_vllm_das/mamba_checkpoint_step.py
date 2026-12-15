@@ -136,6 +136,17 @@ def checkpoint_runner_scope(function):
     return execute
 
 
+def _checkpoint_tensor(data, *, dtype, device):
+    if device.type == "cpu":
+        import torch
+
+        return torch.tensor(data, dtype=dtype, device=device)
+
+    from vllm.utils.torch_utils import async_tensor_h2d
+
+    return async_tensor_h2d(data, dtype=dtype, device=device)
+
+
 def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
     """Adapt vLLM 0.33's MambaPrefillCheckpointBuilder to honor explicit slots."""
     target = import_module(CHECKPOINT_MODULE) if module is None else module
@@ -206,7 +217,6 @@ def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
             return meta
 
         import torch
-        from vllm.utils.torch_utils import async_tensor_h2d
         from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
         assert m.seq_lens_cpu_upper_bound is not None
@@ -252,19 +262,19 @@ def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
             )
 
         device = m.query_start_loc.device
-        checkpoint_offsets_tensor = async_tensor_h2d(
+        checkpoint_offsets_tensor = _checkpoint_tensor(
             checkpoint_offsets, dtype=torch.int32, device=device
         )
-        request_rows_tensor = async_tensor_h2d(
+        request_rows_tensor = _checkpoint_tensor(
             request_rows, dtype=torch.int64, device=device
         )
-        checkpoint_cols_tensor = async_tensor_h2d(
+        checkpoint_cols_tensor = _checkpoint_tensor(
             checkpoint_cols, dtype=torch.int64, device=device
         )
         indices = target._gather_checkpoint_state_indices(
             m.block_table_tensor, request_rows_tensor, checkpoint_cols_tensor
         )
-        physical = async_tensor_h2d(
+        physical = _checkpoint_tensor(
             [tgt[0] if tgt is not None else NULL_BLOCK_ID for tgt in targets],
             device=device,
             dtype=indices.dtype,
@@ -293,10 +303,9 @@ def apply_checkpoint_builder(module: ModuleType | None = None) -> bool:
         if not any(t is not None for t in targets):
             return regathered
         import torch
-        from vllm.utils.torch_utils import async_tensor_h2d
         from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-        physical = async_tensor_h2d(
+        physical = _checkpoint_tensor(
             [tgt[0] if tgt is not None else NULL_BLOCK_ID for tgt in targets],
             device=regathered.state_indices.device,
             dtype=regathered.state_indices.dtype,

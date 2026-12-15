@@ -543,6 +543,36 @@ def _packed_pcp_moe(dp_size, use_ep=True, backend="allgather_reducescatter", sp_
     )
 
 
+@pytest.fixture
+def packed_reload_apis(monkeypatch):
+    from hcu_vllm_das import slimquant_packed_aiter as packed
+
+    def unexpected_reload(*args, **kwargs):
+        pytest.fail("PCP admission and dispatch must not reload weights")
+
+    owners = {
+        "validate_weight_update": packed.FusedMoEMethodBase,
+        "register_derived_buffer": packed.runtime_utils,
+        "set_derived_buffer": packed.runtime_utils,
+    }
+    for name, owner in owners.items():
+        if not callable(getattr(owner, name, None)):
+            monkeypatch.setattr(owner, name, unexpected_reload, raising=False)
+    return owners
+
+
+@pytest.mark.parametrize(
+    "missing", ["validate_weight_update", "register_derived_buffer", "set_derived_buffer"]
+)
+def test_slimquant_pcp_rejects_missing_reload_api(monkeypatch, packed_reload_apis, missing):
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts
+
+    monkeypatch.setattr(packed_reload_apis[missing], missing, None)
+    with pytest.raises(ValueError, match="derived-buffer reload APIs and weight-update preflight"):
+        SlimQuantPackedAiterExperts(_packed_pcp_moe(1))
+
+
+@pytest.mark.usefixtures("packed_reload_apis")
 @pytest.mark.parametrize(
     ("dp_size", "use_ep", "backend", "sp_size", "supported"),
     [
@@ -568,6 +598,7 @@ def test_slimquant_packed_aiter_pcp_admission(
             SlimQuantPackedAiterExperts(moe)
 
 
+@pytest.mark.usefixtures("packed_reload_apis")
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_slimquant_pcp_dispatches_only_when_core_does_not(monkeypatch, dp_size):
     from hcu_vllm_das import slimquant_packed_aiter as packed
