@@ -24,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# Older producers ignore unknown key fields, including the PP layer range.
+# Older producers ignore unknown key fields, including embedding sharing.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v7"
+GET_STATE = "hcu_get_state_v8"
 RELEASE = "hcu_release_v1"
 
 
@@ -228,6 +228,19 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
+def embedding_layout(config):
+    """Use the resolved flags, after Core's checkpoint-based untying."""
+    hf = getattr(config, "hf_config", None)
+    text = getattr(config, "hf_text_config", None)
+    nested = getattr(hf, "text_config", None)
+    return (
+        getattr(hf, "tie_word_embeddings", None),
+        getattr(text, "tie_word_embeddings", None),
+        getattr(nested, "tie_word_embeddings", None),
+        getattr(config, "word_embeddings_untied_by_checkpoint", False),
+    )
+
+
 def pp_layer_range(
     model_config: ModelConfig, pp_rank: int, pp_size: int,
 ) -> tuple[int, int, int] | None:
@@ -277,6 +290,9 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
+    tie_word_embeddings: tuple[bool | None, bool | None, bool | None, bool] = (
+        None, None, None, False,
+    )
     pp_layers: tuple[int, int, int] | None = None
     skip_pp_tower: bool = False
     load_format: str = "auto"
@@ -315,6 +331,7 @@ class WeightCacheKey(native.WeightCacheKey):
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
+            tie_word_embeddings=embedding_layout(model_config),
             pp_layers=pp_layer_range(model_config, key.pp_rank, key.pp_size),
             skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),
             load_format=load_format,

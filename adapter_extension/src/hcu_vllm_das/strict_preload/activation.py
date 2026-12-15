@@ -9,6 +9,57 @@ _lifecycle = ProcessLocalLifecycle(runtime_action=ENTRY, error_type=ExtensionCom
 _publication = None
 
 
+def _shared(model):
+    return getattr(model, "_hcu_ipc_generation", None) is not None
+
+
+def _overlaps_shared_weights(model, other):
+    # A private speculative draft can borrow the target embedding or head.
+    if model is None or not _shared(other):
+        return False
+    from itertools import chain
+
+    def storages(module):
+        for tensor in chain(module.parameters(), module.buffers()):
+            if not tensor.is_meta and tensor.numel():
+                yield tensor.untyped_storage()
+
+    shared = set(storages(other))
+    return any(storage in shared for storage in storages(model))
+
+
+def _guard_shared_weights(context):
+    """Protect the loaded model even after load config overrides."""
+    worker = context.worker
+    runner = getattr(worker, "model_runner", worker)
+    get_target = getattr(runner, "get_model", None)
+    get_draft = getattr(runner, "get_draft_model", None)
+    target = get_target() if get_target else getattr(runner, "model", None)
+    draft = get_draft() if get_draft else None
+    # Core can temporarily swap a quantized draft head for its source head
+    # during transfer. That source may live on the shared target.
+    speculative = getattr(worker, "speculative_config", None)
+    if context.role == "draft":
+        model = draft
+        if _shared(target) and getattr(speculative, "draft_lm_head_quantization", None):
+            raise RuntimeError("Cannot update draft heads backed by a zero_copy IPC target")
+    else:
+        model = target
+        if context.operation == "start_weight_update":
+            engine = getattr(worker, "weight_transfer_engine", None)
+            engine_model = getattr(engine, "model", None)
+            if engine_model is not None:
+                model = engine_model
+    if _shared(model) or any(
+        _overlaps_shared_weights(model, other) for other in (target, draft)
+        if other is not model
+    ):
+        raise RuntimeError(
+            "Cannot update shared zero_copy IPC weights in place. "
+            "Use copy mode or load a private model from disk."
+        )
+
+
 def check_health():
     _lifecycle.require_runtime_healthy()
     if _publication is None:
@@ -35,6 +86,7 @@ def activate(context):
     _lifecycle.require_runtime_healthy()
     _require_vllm_033_release_line(context.vllm_version)
     from hcu_adapter.bridges import vllm_preload as bridge
+    from hcu_adapter.bridges.vllm_model_load import register_model_mutation_guard
     from vllm.model_executor import model_loader as registry
     from vllm.model_executor.model_loader.weight_cache import ipc_loader, protocol
 
@@ -55,6 +107,7 @@ def activate(context):
         if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not ipc_loader.IpcModelLoader:
             raise RuntimeError("ipc_cache changed during activation")
         try:
+            register_model_mutation_guard(ENTRY, _guard_shared_weights)
             bridge.register_provider(WeightCacheDaemon)
             # Core's draft routing and external-memory accounting use this
             # exact format, so the explicitly selected pair retains its name.

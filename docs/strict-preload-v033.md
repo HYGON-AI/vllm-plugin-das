@@ -39,7 +39,7 @@ Each PP rank checks the total layer count and the local start and end
 indices calculated by Core. Equivalent splits share a key. A different
 range fails before tensor export, allowing disk fallback when configured.
 
-The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v7` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v8` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
 Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
@@ -47,6 +47,11 @@ and target/draft role. With fallback enabled, an unavailable or unrelated
 producer leaves Core's auto selection in effect. A matching producer's
 format survives a stale cache or failed mapping. Failed construction
 restores the previous Attention and MoE registrations before any disk retry.
+
+The key includes the resolved tie_word_embeddings flags on the model and
+text configs, along with Core's checkpoint-based untying decision. When
+the local stage contains one token embedding and one output head, the
+loader checks their alias relationship before mapping or reloading.
 
 Primary files follow the model's own patterns and PT fallback policy.
 For Cosmos3 and Cosmos3 Edge this includes transformer/ and vision_encoder/
@@ -73,5 +78,9 @@ Keep the native get_memory endpoint for draft accounting. A zero-copy reader ret
 original state socket from export through engine shutdown, including model
 construction. A release with live readers is refused. If the daemon exits,
 the reader reports its loss even if the socket path has already been reused.
-Reload into a shared model must use the original generation. Restart both
+The Adapter Worker rejects reload_weights and weight transfer updates
+to shared zero_copy weights before any write, including draft updates.
+Use copy mode or a private disk load for mutable weights. Zero-copy
+serving requires the Adapter mutation guard on a supported uni/mp worker.
+Direct IPC loader refreshes must use the original generation. Restart both
 sides on upgrade, including when moving from an earlier development build.

@@ -19,7 +19,7 @@ from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
-    hash_checkpoint, model_identity, multimodal_layout, pp_layer_range,
+    embedding_layout, hash_checkpoint, model_identity, multimodal_layout, pp_layer_range,
     secondary_identity, secondary_sources,
 )
 
@@ -160,6 +160,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if self._secondary_identity(model) != self.cache_key.secondary_weights:
             raise RuntimeError("Secondary weights changed during preload")
         key = self.cache_key
+        if embedding_layout(self.model_config) != key.tie_word_embeddings:
+            raise RuntimeError("Embedding sharing changed during preload")
         if pp_layer_range(self.model_config, key.pp_rank, key.pp_size) != key.pp_layers:
             raise RuntimeError("PP layer range changed during preload")
         if multimodal_layout(self.model_config) != self.cache_key.multimodal_layout:

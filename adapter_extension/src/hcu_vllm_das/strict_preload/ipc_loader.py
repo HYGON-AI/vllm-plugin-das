@@ -23,10 +23,36 @@ from .model import prepare_ple, restore_private_state
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
-    WeightCacheKey, WeightCacheState, hash_checkpoint, multimodal_layout, pp_layer_range,
+    WeightCacheKey, WeightCacheState, embedding_layout, hash_checkpoint, multimodal_layout,
+    pp_layer_range,
 )
 
 logger = init_logger(__name__)
+
+
+def _check_embedding_aliases(model, state, model_config, *, initial=False):
+    """Compare parameter identity, including on meta where data pointers are unusable."""
+    embeds, heads = {}, {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        if name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight"):
+            embeds[name] = param
+        elif name == "lm_head.weight" or name.endswith(".lm_head.weight"):
+            heads[name] = param
+    # PP can separate these modules. Only compare an unambiguous local pair.
+    if len(embeds) != 1 or len(heads) != 1:
+        return
+    embed, tokens = embeds.popitem()
+    head, output = heads.popitem()
+    source = state.aliases.get(embed, embed)
+    dest = state.aliases.get(head, head)
+    if source not in state.entries or dest not in state.entries:
+        raise CacheConfigMismatchError("Missing IPC embedding or output head weight")
+    # Core can re-tie equal checkpoint tensors after the producer loads them.
+    if (initial and source == dest
+            and getattr(model_config, "word_embeddings_untied_by_checkpoint", False)):
+        return
+    if (source == dest) != (tokens is output):
+        raise CacheConfigMismatchError("IPC embedding and output head aliases differ")
 
 
 @contextmanager
@@ -90,6 +116,7 @@ class IpcModelLoader(native.IpcModelLoader):
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
                     model._hcu_ipc_pp_layers = self._cache_key.pp_layers
+                    model._hcu_ipc_embedding_layout = self._cache_key.tie_word_embeddings
                 if self.mode == "zero_copy":
                     model._hcu_ipc_generation = self._generation
                 return model
@@ -140,6 +167,9 @@ class IpcModelLoader(native.IpcModelLoader):
         if target is not None:
             # A new loader may be paired with a model built under an older split.
             model, model_config = target
+            layout = getattr(model, "_hcu_ipc_embedding_layout", cache_key.tie_word_embeddings)
+            if layout != cache_key.tie_word_embeddings:
+                raise CacheConfigMismatchError("tie_word_embeddings changed before IPC reload")
             if getattr(model, "_hcu_ipc_pp_layers", cache_key.pp_layers) != cache_key.pp_layers:
                 raise CacheConfigMismatchError("PP layer range changed before IPC reload")
         state = super()._state_for_key(cache_key, is_reload=is_reload)
@@ -147,9 +177,12 @@ class IpcModelLoader(native.IpcModelLoader):
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
+            _check_embedding_aliases(model, state, model_config)
         return state
 
     def _check_sources(self, model, model_config, key):
+        if embedding_layout(model_config) != key.tie_word_embeddings:
+            raise CacheConfigMismatchError("tie_word_embeddings changed before mapping or reload")
         if pp_layer_range(model_config, key.pp_rank, key.pp_size) != key.pp_layers:
             raise CacheConfigMismatchError("PP layer range changed before IPC mapping or reload")
         if model_identity(model_config, self.is_draft) != key.model_id:
@@ -171,6 +204,7 @@ class IpcModelLoader(native.IpcModelLoader):
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
             self._check_sources(model, self._mapping_config, self._cache_key)
+            _check_embedding_aliases(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
@@ -213,6 +247,10 @@ class IpcModelLoader(native.IpcModelLoader):
         # Keep the negotiated format even if fingerprinting or mapping fails.
         if not is_reload:
             self._disk_format = disk_format
+            if self.mode == "zero_copy":
+                from hcu_adapter.bridges.vllm_model_load import require_model_mutation_guard
+
+                require_model_mutation_guard(runtime)
         elif self._reload_target is not None:
             model, _ = self._reload_target
             if primary != PrimarySource.from_model(model):

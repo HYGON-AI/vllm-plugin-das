@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU producer and consumer using Core's real file selection and IPC socket protocol."""
+import copy
 import json
 import socket
 import threading
@@ -19,7 +20,9 @@ from hcu_vllm_das.strict_preload import daemon, ipc_loader
 def pair(tmp_path, monkeypatch):
     model = NS(model=str(tmp_path), hf_config=NS(), hf_text_config=NS(), is_moe=False,
                quantization=None, quantization_config=None, revision=None, dtype=torch.float32)
-    parallel = NS(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
+    from hcu_adapter.bridges.vllm_model_load import POST_MODEL_LOAD_WORKER
+    parallel = NS(worker_cls=POST_MODEL_LOAD_WORKER, distributed_executor_backend="uni",
+                  enable_elastic_ep=False, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
                   enable_eplb=False, enable_expert_parallel=False, expert_placement_strategy="linear")
     runtime = NS(model_config=model, parallel_config=parallel, cache_config=CacheConfig(),
                  kernel_config=KernelConfig(), use_v2_model_runner=False, engram_config=None,
@@ -524,3 +527,226 @@ def test_reload_closes_received_descriptors_on_source_change(pair, tmp_path, mon
         client.load_weights(pair.layer, pair.config)
     assert len(received) == 2 and all(handle._fd is None for handle in received)
     assert client._reload_entries is None and client._reload_target is None
+
+
+def _tiny_lm(tied):
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.embed_tokens = torch.nn.Embedding(2, 2)
+    model.lm_head = torch.nn.Linear(2, 2, bias=False)
+    if tied:
+        model.lm_head.weight = model.model.embed_tokens.weight
+    return model
+
+
+@pytest.mark.parametrize("fmt", ["auto", "pt"])
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("consumer", [True, False])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_embedding_tie_layout(pair, tmp_path, monkeypatch, fmt, mode, producer, consumer, fallback):
+    weights = {"model.embed_tokens.weight": torch.tensor([[3., 0.], [0., 1.]]),
+               "lm_head.weight": torch.tensor([[0., 1.], [7., 0.]])}
+    path = tmp_path / ("model.pt" if fmt == "pt" else "model.bin")
+    torch.save(weights, path)
+
+    def disk(tied):
+        model = _tiny_lm(tied)
+        state = torch.load(path, weights_only=True)
+        if tied:
+            del state["lm_head.weight"]
+        model.load_state_dict(state, strict=not tied)
+        return model
+
+    pair.config.hf_config.tie_word_embeddings = producer
+    pair.loader.create_model = lambda *a: disk(producer)
+    owner, client = pair.start(fmt, fallback, mode)
+    pair.config.hf_config.tie_word_embeddings = consumer
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: _tiny_lm(consumer))
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+    monkeypatch.setattr(client, "_watch_daemon", lambda: None)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: disk(consumer))
+    exports = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda model: exports.append(model) or export(model))
+    if producer != consumer and not fallback:
+        with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+            client.load_model(pair.runtime, pair.config)
+        assert not exports
+        return
+    lm = client.load_model(pair.runtime, pair.config)
+    x = torch.tensor([1., 0.])
+    assert torch.equal(lm.lm_head(x), disk(consumer).lm_head(x))
+    assert (lm.lm_head.weight is lm.model.embed_tokens.weight) == consumer
+    assert (client._cache_key == owner.cache_key) == (producer == consumer)
+    assert bool(exports) == (producer == consumer)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy", "fallback"])
+def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode):
+    from hcu_adapter.bridges import vllm_model_load as bridge
+    from hcu_adapter import model_load
+    from hcu_vllm_das.strict_preload import activation
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.model_executor import model_loader
+    from hcu_adapter.bridges import vllm_preload
+
+    monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
+    monkeypatch.setattr(activation, "_publication", None)
+    monkeypatch.setattr(activation, "_lifecycle", activation.ProcessLocalLifecycle(
+        runtime_action=activation.ENTRY, error_type=activation.ExtensionCommitError))
+    monkeypatch.setattr(vllm_preload, "register_provider", lambda cls: None)
+    monkeypatch.setattr(vllm_preload, "check_provider", lambda cls: None)
+    monkeypatch.setattr(model_loader, "_LOAD_FORMAT_TO_MODEL_LOADER",
+                        model_loader._LOAD_FORMAT_TO_MODEL_LOADER.copy())
+    ctx = NS(requested_extensions=(activation.ENTRY,), requested_capabilities=(),
+             vllm_version="0.33.0")
+    activation.activate(ctx)
+    activation.activate(ctx)
+    torch.save({"w": torch.tensor([2.])}, tmp_path / "model.bin")
+    pair.layer.register_parameter("w", torch.nn.Parameter(torch.tensor([2.])))
+    owner, client = pair.start(mode="copy" if mode == "copy" else "zero_copy",
+                               fallback=mode == "fallback")
+    pair.runtime.lora_config = None
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: torch.nn.Module())
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+    monkeypatch.setattr(client, "_watch_daemon", lambda: None)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    # Socket serialization copies CPU tensors. Simulate device IPC's shared storage.
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", lambda self, index: owner.model.w.detach())
+    if mode == "fallback":
+        def offline(timeout):
+            raise ConnectionRefusedError()
+
+        monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: copy.deepcopy(pair.layer))
+        monkeypatch.setattr(client, "_connect", offline)
+
+    def load():
+        return client.load_model(pair.runtime, pair.config)
+
+    a, b = load(), load()
+    worker = NS(get_model=lambda: a, get_draft_model=lambda: None)
+
+    def update():
+        bridge.dispatch_model_mutation(worker, operation="reload_weights", role="target")
+        with torch.no_grad():
+            reload_weights(pair.runtime, a, [("w", torch.tensor([9.]))], None, False)
+
+    if mode == "zero_copy":
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            update()
+        assert a.w.item() == 2
+    else:
+        update()
+        assert a.w.item() == 9
+    assert (owner.model.w.item(), b.w.item(), load().w.item()) == (2, 2, 2)
+
+    private = torch.nn.Linear(1, 1)
+    worker.model_runner = NS(get_model=lambda: private, get_draft_model=lambda: a)
+    worker.weight_transfer_engine = NS(model=private)
+
+    def start(role):
+        bridge.dispatch_model_mutation(worker, operation="start_weight_update", role=role)
+
+    start("target")
+    if mode == "zero_copy":
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            start("draft")
+        worker.weight_transfer_engine.model = a
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            start("target")
+        worker.weight_transfer_engine.model = private
+        worker.model_runner = NS(get_model=lambda: a, get_draft_model=lambda: private)
+        start("draft")
+        worker.speculative_config = NS(draft_lm_head_quantization="fp8")
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            start("draft")
+        worker.speculative_config = None
+        private.weight = torch.nn.Parameter(a.w.view(1, 1))
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            start("draft")
+        with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
+            start("target")
+    else:
+        start("draft")
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_zero_copy_requires_worker_guard(pair, tmp_path, monkeypatch, fallback):
+    from hcu_adapter.bridges.vllm_model_load import ModelMutationError
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    owner, client = pair.start(fallback=fallback, mode="zero_copy")
+    pair.runtime.parallel_config.worker_cls = "foreign.Worker"
+    monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: pair.layer)
+    if fallback:
+        assert client.load_model(pair.runtime, pair.config) is pair.layer
+    else:
+        with pytest.raises(ModelMutationError, match="foreign.Worker"):
+            client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("field", ["hf_text_config", "text_config", "checkpoint"])
+def test_effective_text_layout_is_in_key(pair, tmp_path, field):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    pair.config.hf_config.text_config = NS(tie_word_embeddings=False)
+    pair.config.hf_text_config.tie_word_embeddings = False
+    owner, client = pair.start()
+    if field == "checkpoint":
+        pair.config.word_embeddings_untied_by_checkpoint = True
+    elif field == "text_config":
+        pair.config.hf_config.text_config.tie_word_embeddings = True
+    else:
+        pair.config.hf_text_config.tie_word_embeddings = True
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_alias_mismatch_before_reload_or_mapping(pair, tmp_path, monkeypatch, producer):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    pair.loader.create_model = lambda *a: _tiny_lm(producer)
+    owner, client = pair.start()
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: _tiny_lm(not producer))
+    monkeypatch.setattr(ipc_loader.native, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    target = _tiny_lm(not producer)
+    original = copy.deepcopy(target.state_dict())
+    with pytest.raises(CacheConfigMismatchError, match="aliases differ"):
+        client.load_weights(target, pair.config)
+    torch.testing.assert_close(target.state_dict(), original)
+    with pytest.raises(CacheConfigMismatchError, match="aliases differ"):
+        client.load_model(pair.runtime, pair.config)
+
+
+def test_initial_mapping_allows_checkpoint_retie():
+    key = "model.embed_tokens.weight"
+    state = NS(entries={key: object()}, aliases={"lm_head.weight": key})
+    config = NS(word_embeddings_untied_by_checkpoint=True)
+    ipc_loader._check_embedding_aliases(_tiny_lm(False), state, config, initial=True)
+    with pytest.raises(CacheConfigMismatchError):
+        ipc_loader._check_embedding_aliases(_tiny_lm(False), state, config)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_reload_checks_original_embedding_layout(pair, tmp_path, monkeypatch, cached):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    pair.config.hf_config.tie_word_embeddings = False
+    owner, client = pair.start()
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: torch.nn.Module())
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    target = client.load_model(pair.runtime, pair.config)
+    pair.config.hf_config.tie_word_embeddings = True
+    if not cached:
+        _, client = pair.start()
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_weights(target, pair.config)
