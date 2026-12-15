@@ -301,13 +301,16 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"))
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_PREFILL_DELAYER", raising=False)
-    installed = Mock()
+
+    installed = Mock(side_effect=lambda engine, *_: setattr(engine, pd._ATTR, object()))
     monkeypatch.setattr(pd, "install", installed)
     assert pd.apply_to_module(module)
     assert not pd.apply_to_module(module)
     assert Core(config).initialized
     monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
-    assert Core(config).initialized
+    consumer_engine = Core(config)
+    assert consumer_engine.initialized
+    assert consumer_engine.run_busy_loop() == "ran"
     installed.assert_not_called()
     config.kv_transfer_config.kv_role = "kv_producer"
     config.parallel_config = SimpleNamespace(
@@ -320,11 +323,16 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(
     config.use_v2_model_runner = True
     # Works with VLLM_HCU_USE_CUSTOM_OPS unset (master defaults True).
     engine = Core(config)
+    assert installed.call_count == 1
     assert installed.call_args.args[0] is engine
+    # Entering run_busy_loop must not reinstall when __init__ already installed.
+    assert engine.run_busy_loop() == "ran"
+    assert installed.call_count == 1
     installed.reset_mock()
     # Master kill switch disables it.
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    Core(config)
+    off_engine = Core(config)
+    assert off_engine.run_busy_loop() == "ran"
     installed.assert_not_called()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     config.use_v2_model_runner = False
