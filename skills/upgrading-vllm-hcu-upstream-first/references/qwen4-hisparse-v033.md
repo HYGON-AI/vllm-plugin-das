@@ -32,9 +32,14 @@ the reader alone does not demonstrate that the service swapped any rows.
   high-water mark after startup rather than adding these costs to peak VRAM.
 * Resident pages double as the prefill workspace. Decode reuses a 64-row
   page only if both endpoints still map to the same source generations.
-  This matters at the 1120-token boundary. A longer mixed or prefill batch
-  can read mapped host memory directly. Measure this separately before
-  deploying a longer context, since it can be bandwidth limited.
+  This matters at the 1120-token boundary. For longer prefills and mixed
+  batches, the Plugin can use idle slots in the same prefill workspace.
+  Its page budget is `max_num_seqs * resident_size / block_size`. Each row
+  of the batch block table needs enough columns for the longest sequence
+  in the batch, rounded up to full blocks. With 64 slots of 16 pages, 8
+  rows of 32K tokens need 240 pages and fit. A full 64-row 32K batch needs
+  1920 pages and falls back to mapped host reads, which can be bandwidth
+  limited. This does not enlarge the per-request decode window or LRU.
 * Leave the option absent for ordinary GPU-only QSA. Keep Core's DSA
   connector disabled for this route. Review partial prefix copies, KV
   transfers and alternate parallel layouts separately before using them.
@@ -73,8 +78,9 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors \
    MTP paths. If the worker warns that gather logs are disabled, restore
    thread availability and restart the worker before validating counters.
    Missing logs in that case do not establish zero host reads.
-   Compare a cold lookup,
-   resident hit, overwrite, request reorder and a prefill past the window.
+   Compare a cold lookup, resident hit, overwrite and request reorder.
+   Alternate long and short prefills to check borrowed page invalidation.
+   Test both sides of the total workspace limit.
 3. Under target FULL capture, preserve device-only G12 head padding and
    cropping in both mirror and resident modes. Check the G12 warmup
    log and host gather receipts for a selected layer. Compare both 64-row and 256-row

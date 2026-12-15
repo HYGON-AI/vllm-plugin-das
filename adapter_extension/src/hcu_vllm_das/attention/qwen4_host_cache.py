@@ -163,19 +163,22 @@ class QsaHostCache:
         table = metadata.block_table
         nr = table.shape[0]
         width = (metadata.max_seq_len + self.page - 1) // self.page
-        # The vendor accepts mapped E5M2 views. Never truncate a longer
-        # sequence to the resident window, including during graph warmup.
-        if width <= 0 or width > self.columns or width > table.shape[1]:
+        # Borrow idle request slots for long prefills. Tags describe physical
+        # stage pages, so decode can still check its original fixed layout.
+        columns = max(width, self.columns)
+        pages = nr * columns
+        if not 0 < width <= table.shape[1] or pages > self.tags.numel():
             return *self.mapped_views(), table
+        tags = self.tags.view(-1)[:pages].view(nr, columns)[:, :width]
+        remap = self.remap.view(-1)[:pages].view(nr, columns)
         ids = table[:, :width].long()
         valid = self.col[:width] * self.page < metadata.seq_lens[:nr, None]
         valid &= (ids >= 0) & (ids < self.version.numel() - 1)
         keys = self.version[ids.clamp(0, self.version.numel() - 1)]
-        tags = self.tags[:nr, :width]
         changed = (keys != tags) & valid
-        stage_rows(self.alias, self.stage, ids, changed, self.page, self.columns)
+        stage_rows(self.alias, self.stage, ids, changed, self.page, columns)
         tags.copy_(torch.where(valid, keys, tags))
-        return *self.stage.view(-1, self.page, 2, 512).chunk(2, -1), self.remap[:nr]
+        return *self.stage.view(-1, self.page, 2, 512).chunk(2, -1), remap
 
     def resident_table(self, table):
         # Manager blocks may straddle a 64-row hot page. Both endpoints
@@ -227,7 +230,7 @@ class QsaHostCache:
             self.stage = self.hot[self.start:].view(-1, _WIDTH)
             self.tags = torch.full((nr, self.columns), -1, dtype=torch.int64, device=device)
             self.version = torch.arange(blocks + 1, dtype=torch.int64, device=device)
-            self.col = torch.arange(self.columns, device=device)
+            self.col = torch.arange(nr * self.columns, device=device)
             self.remap = torch.arange(nr * self.columns, dtype=torch.int32,
                                       device=device).view(nr, -1)
             self.resident = torch.arange(self.start, self.hot.shape[0], dtype=torch.int32,

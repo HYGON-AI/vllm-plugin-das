@@ -287,3 +287,55 @@ def test_decode_receipt_needs_only_one_followup_prefill(monkeypatch):
     assert log.call_args.args[1:] == (3, 7, "qsa.39")
     host.report_once()
     log.assert_called_once()
+
+
+@torch.inference_mode()
+def test_qwen4_prefill_borrows_idle_resident_pages_without_stale_hits():
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 1120
+    host = QsaHostCache(4, 2112, 1, device, resident_size=2 * page)
+    host.logical_page = page
+    descriptor = torch.empty((7, 2, 1, 512), device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    for i, block in enumerate(host.host[:-1].view(7, page, 1024)):
+        block.fill_(i)
+
+    def batch(blocks, length):
+        return SimpleNamespace(
+            block_table=torch.tensor(blocks, dtype=torch.int32, device=device),
+            max_seq_len=length,
+            seq_lens=torch.full((len(blocks),), length, dtype=torch.int32, device=device),
+        )
+
+    short = batch([[1, 2], [3, 4]], 2 * page)
+    long = batch([[1, 2, 5, 6], [4, 3, -1, -1]], 4 * page)
+    long.seq_lens[1] = 2 * page
+    host.prefill(short)
+    k, v, table = host.prefill(long)
+    assert k.data_ptr() == host.stage.data_ptr()
+    assert table.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert k[4].eq(4).all() and v[5].eq(3).all()
+    assert k[2].eq(5).all() and v[3].eq(6).all()
+    # The second short request's pages were overwritten by the long one.
+    assert not host.resident_table(short.block_table)[1].any()
+    host.prefill(short)
+    assert host.stage[2 * page].eq(3).all()
+    assert host.resident_table(short.block_table)[1].gt(0).all()
+
+    host.prefill(long)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        k, _, _ = host.prefill(long)
+    host.host[5 * page].fill_(19)
+    host.invalidate(torch.tensor([5 * page], device=device))
+    graph.replay()
+    assert k[2, 0].eq(19).all()
+    assert k[5].eq(3).all()
+
+    # Even a single valid row must not be truncated to the block table width.
+    long.max_seq_len += 1
+    k, _, original = host.prefill(long)
+    assert k.data_ptr() == host.alias.data_ptr() and original is long.block_table
