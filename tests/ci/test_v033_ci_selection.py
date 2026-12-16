@@ -136,6 +136,19 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertNotIn(suite, test_files(tier))
 
+    def test_router_numeric_graph_contract_runs_only_on_gfx938(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v033_ci import _has_hcu_contracts, test_files
+        policy = 'tests/vllm033/test_router_fusion_policy.py'
+        numeric = 'tests/vllm033/gfx938/test_router_fusion_hcu.py'
+        self.assertIn(policy, test_files('portable'))
+        for tier in ('device', 'device-gfx938'):
+            self.assertNotIn(policy, test_files(tier))
+        self.assertTrue(_has_hcu_contracts(ROOT / numeric))
+        self.assertEqual(test_files('device-gfx938').count(numeric), 1)
+        for tier in ('portable', 'device', 'source'):
+            self.assertNotIn(numeric, test_files(tier))
+
     def test_distill_qwen_numerics_and_replay_run_on_both_devices(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v033_ci import test_files
@@ -157,6 +170,8 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn(deepgemm, test_files('portable'))
         self.assertEqual(set(test_files('device')), {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm033').glob('*_hcu.py')
+        } | {
+            p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm033/gfx936').glob('*_hcu.py')
         } | {'tests/vllm033/test_slimquant.py',
              'tests/vllm033/test_minimax31_prefill_gpu.py',
              'tests/vllm033/test_minimax31_online_markov.py',

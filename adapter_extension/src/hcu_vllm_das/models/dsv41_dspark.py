@@ -5,7 +5,7 @@ The native loader and the compressed-tensors scale-alias load view belong to the
 adapter (`hcu_adapter.dsv41_draft_weight_alias`): they are the naming bridge the
 distinct channel-FP8 route creates, which is an adapter route this plugin does
 not own. This plugin owns the AG-RS construction config, the draft compute
-path, and admission to checkpoint shard filtering for PCP CT W4A8 drafts.
+path, and admission to checkpoint shard filtering for PCP drafts.
 """
 from __future__ import annotations
 
@@ -59,9 +59,9 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             constructor_config = local
             with set_current_vllm_config(local):
                 constructor(vllm_config=local, prefix=prefix)
-            if _owned_quant_kind(local) == "ct_w4a8":
-                # DefaultModelLoader uses this optional predicate before iterating tensors.
-                self.is_unused_checkpoint_weight = self._is_unused_draft_weight
+            # Core's remap drops all target-only weights for both draft schemas.
+            # Filter before iterating tensors to avoid reading those shards twice.
+            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
             init_logger('vllm.hcu_dspark_pcp').info(
                 'HCU PCP DSpark drafter ready: attention_PCP=%d expert_PCP=%d speculative_tokens=%d',
                 local.parallel_config.prefill_context_parallel_size, moe_pcp_size(local),
@@ -97,9 +97,52 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             from hcu_vllm_das.dspark_ll import install_model_entry_reset
             install_model_entry_reset(self, vllm_config, 128)
         self._hcu_markov_pointwise = native_ll and not self._hcu_int8_markov
+        self._hcu_markov_int8_fused = native_ll and self._hcu_int8_markov
 
     def _is_unused_draft_weight(self, name: str) -> bool:
         return self._remap_dspark_name(name) is None
+
+    def get_pcp_context_projector(self, config):
+        from vllm.model_executor.layers.linear import (
+            ReplicatedLinear,
+            UnquantizedLinearMethod,
+        )
+
+        from ..dspark_agrs import _owned_quant_kind
+        from ..layer_split_config import layer_split_enabled
+
+        parallel = config.parallel_config
+        spec = config.speculative_config
+        if (
+            (
+                parallel.tensor_parallel_size,
+                parallel.pipeline_parallel_size,
+                parallel.data_parallel_size,
+                parallel.decode_context_parallel_size,
+                parallel.prefill_context_parallel_size,
+            ) != (1, 1, 1, 1, 8)
+            or not parallel.enable_expert_parallel
+            or parallel.all2all_backend != "deepep_high_throughput"
+            or not config.model_config.enforce_eager
+            or spec is None
+            or spec.method != "dspark"
+            or not spec.draft_model_config.enforce_eager
+            or getattr(spec, "enable_adaptive_verification", False)
+            or not layer_split_enabled(config)
+            or _owned_quant_kind(config) != "ct_w4a8"
+        ):
+            return None
+        proj = self.model.main_proj
+        if (
+            type(proj) is not ReplicatedLinear
+            or type(proj.quant_method) is not UnquantizedLinearMethod
+            or proj.weight.dtype != torch.bfloat16
+        ):
+            return None
+        return self._project_pcp_context
+
+    def _project_pcp_context(self, aux_hidden_states):
+        return self.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
 
     @torch.inference_mode()
     def precompute_and_store_context_kv(
