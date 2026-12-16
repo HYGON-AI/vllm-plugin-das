@@ -109,6 +109,7 @@ def model_runtime(monkeypatch):
     spec = importlib.util.spec_from_file_location("hcu_vllm_das._norm_model_contract", path)
     plugin = importlib.util.module_from_spec(spec)
     plugin.__package__ = "hcu_vllm_das"
+    monkeypatch.setitem(sys.modules, spec.name, plugin)
     spec.loader.exec_module(plugin)
 
     def reference(x, z, weight, eps):
@@ -389,7 +390,7 @@ def test_gated_norm_outer_dispatch_does_not_specialize_tokens(
         for tokens in (2, 3, 16384):
             inputs = torch.empty(tokens, 16, 128, device="cuda", dtype=torch.bfloat16)
             if unbacked:
-                mark_unbacked(inputs, 0)
+                mark_unbacked(inputs, 0, strict=True)
             else:
                 torch._dynamo.mark_dynamic(inputs, 0)
             assert compiled(inputs).shape == inputs.shape
