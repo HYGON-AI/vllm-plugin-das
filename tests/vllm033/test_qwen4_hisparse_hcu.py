@@ -335,7 +335,36 @@ def test_qwen4_prefill_borrows_idle_resident_pages_without_stale_hits():
     assert k[2, 0].eq(19).all()
     assert k[5].eq(3).all()
 
-    # Even a single valid row must not be truncated to the block table width.
-    long.max_seq_len += 1
-    k, _, original = host.prefill(long)
-    assert k.data_ptr() == host.alias.data_ptr() and original is long.block_table
+
+@pytest.mark.parametrize(
+    "requests, columns",
+    [
+        pytest.param(1, 4, id="source-table-too-narrow"),
+        pytest.param(2, 5, id="resident-pool-too-small"),
+    ],
+)
+@torch.inference_mode()
+def test_qwen4_prefill_falls_back_to_mapped_kv(requests, columns):
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 1120
+    host = QsaHostCache(4, 2112, 1, device, resident_size=2 * page)
+    host.logical_page = page
+    descriptor = torch.empty((11, 2, 1, 512), device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    assert host.tags.numel() == 8
+
+    # Five pages per request. Only the second case exceeds the eight-page pool.
+    length = 4 * page + 1
+    table = torch.arange(1, requests * columns + 1, device=device, dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_table=table.view(requests, columns),
+        max_seq_len=length,
+        seq_lens=torch.full((requests,), length, dtype=torch.int32, device=device),
+    )
+    k, v, original = host.prefill(meta)
+    mapped_k, mapped_v = host.mapped_views()
+    assert k.data_ptr() == mapped_k.data_ptr()
+    assert v.data_ptr() == mapped_v.data_ptr()
+    assert original is meta.block_table
