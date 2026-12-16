@@ -197,6 +197,33 @@ def _validate_bootstrap_worker_topology(
         raise ValueError("Mooncake bootstrap returned an invalid worker address")
 
 
+def _gdn_layouts_cache_key(layouts: dict[str, Any] | None) -> tuple:
+    """Canonical hashable key for per-layer GDN conv/SSM shapes and element sizes."""
+    if not layouts:
+        return ()
+    items = []
+    for layer_name in sorted(layouts):
+        layout = layouts[layer_name]
+        if isinstance(layout, (list, tuple)) and len(layout) == 4:
+            conv_shape, conv_bytes, ssm_shape, ssm_bytes = layout
+            items.append(
+                (
+                    layer_name,
+                    tuple(conv_shape)
+                    if isinstance(conv_shape, (list, tuple))
+                    else conv_shape,
+                    conv_bytes,
+                    tuple(ssm_shape)
+                    if isinstance(ssm_shape, (list, tuple))
+                    else ssm_shape,
+                    ssm_bytes,
+                )
+            )
+        else:
+            items.append((layer_name, repr(layout)))
+    return tuple(items)
+
+
 def _build_qwen4_head_transfer_regions(
     worker: Any,
     meta: Any,
@@ -346,9 +373,18 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                     f"got=({payload.pcp_size}, {payload.qwen4_gdn_head_sharded})."
                 ),
             )
-        dp_entry.worker_addr.setdefault(payload.tp_rank, {})[payload.pp_rank] = (
-            payload.addr
-        )
+        tp_entry = dp_entry.worker_addr.setdefault(payload.tp_rank, {})
+        existing_addr = tp_entry.get(payload.pp_rank)
+        if existing_addr is not None and existing_addr != payload.addr:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Worker (dp={payload.dp_rank}, tp={payload.tp_rank}, "
+                    f"pp={payload.pp_rank}) already registered with addr "
+                    f"{existing_addr}, got {payload.addr}."
+                ),
+            )
+        tp_entry[payload.pp_rank] = payload.addr
         return {"status": "ok"}
 
     # Bind the concrete Pydantic model class (not a stringified annotation from
@@ -705,10 +741,12 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             source_size,
             dest_size,
             int(getattr(meta, "qwen4_gdn_head_rank", 0)),
+            _gdn_layouts_cache_key(getattr(meta, "qwen4_gdn_layouts", None)),
         )
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
-            self._remember_peer_layout(meta, cached)
+            if cached[2] is None:
+                self._remember_peer_layout(meta, cached)
             return cached
 
         def finish(local, remote, err):

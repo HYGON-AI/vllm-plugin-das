@@ -1059,3 +1059,131 @@ def test_qsa_pcp_octave_switches_to_local_positions_before_forward_qsa(monkeypat
         qwen4_pcp._BATCH.reset(tok)
     assert recorded["kv_update_pos"] == [0, 1, 2, 3, 4, 5, 6, 7]
     assert recorded["forward_qsa_pos"] == [2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("pcp_size", "head_sharded", "tp_rank"),
+    [(1, False, 0), (2, True, 0), (2, True, 1)],
+)
+def test_mooncake_pcp_bootstrap_rejects_conflicting_worker_addr(
+    pcp_size, head_sharded, tp_rank
+):
+    from fastapi.testclient import TestClient
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_utils
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    server = mooncake_utils.MooncakeBootstrapServer("127.0.0.1", 0)
+    client = TestClient(server.app)
+
+    base = mooncake_utils.RegisterWorkerPayload(
+        engine_id="p-engine",
+        dp_rank=0,
+        tp_rank=tp_rank,
+        pp_rank=0,
+        addr="tcp://10.0.0.1:5000",
+        pcp_size=pcp_size,
+        qwen4_gdn_head_sharded=head_sharded,
+    ).model_dump()
+
+    # Initial registration succeeds; identical retry is idempotent (HTTP 200).
+    assert client.post("/register", json=base).status_code == 200
+    assert client.post("/register", json=base).status_code == 200
+
+    # Conflicting address for the same slot is rejected without mutating table.
+    conflict = base | {"addr": "tcp://10.0.0.1:5001"}
+    resp = client.post("/register", json=conflict)
+    assert resp.status_code == 400, resp.text
+
+    query = client.get("/query").json()
+    assert query["0"]["worker_addr"][str(tp_rank)]["0"] == "tcp://10.0.0.1:5000"
+
+
+@pytest.mark.parametrize("compat_first", [True, False])
+def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector,
+    )
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.tp_size = 1
+    worker.pp_size = 1
+    worker.pcp_rank = 0
+    worker._qwen4_gdn_head_size = 2
+    worker._qwen4_gdn_layouts = {
+        "layer.0": ([4, 4096], 2, [16, 128, 128], 4),
+    }
+    worker.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            linear_num_key_heads=16,
+            linear_key_head_dim=128,
+            linear_num_value_heads=32,
+            linear_value_head_dim=128,
+        )
+    )
+    worker.kv_caches_base_addr = [0x100000]
+    worker.block_len_per_layer = [1081344]
+    worker.kv_block_len_per_layer = [1081344]
+    worker.registered_layer_names = ["layer.0"]
+    worker.registered_layer_indices = [0]
+    worker.registered_group_indices = [0]
+    worker.region_shared_groups = [(0,)]
+    worker.region_row_offsets = [0]
+    worker._prepared_transfer_regions = {}
+    remembered = []
+    worker._remember_peer_layout = lambda meta, prepared: remembered.append(
+        (getattr(meta, "layout_id", 0), prepared[2])
+    )
+
+    meta_cls = mooncake_connector.MooncakeXferMetadata
+
+    def _make_meta(conv_shape, layout_id):
+        return meta_cls(
+            req_blocks={},
+            remote_hostname="127.0.0.1",
+            remote_port=5000,
+            remote_tp_rank=0,
+            remote_tp_size=1,
+            remote_pp_size=1,
+            kv_caches_base_addr=[0x200000],
+            block_lens=[2162688],
+            kv_block_lens=[2162688],
+            registered_layer_names=["layer.0"],
+            registered_layer_indices=[0],
+            registered_group_indices=[0],
+            registered_shared_group_ids=[(0,)],
+            registered_row_offsets=[0],
+            layout_id=layout_id,
+            qwen4_gdn_head_size=1,
+            qwen4_gdn_head_rank=0,
+            qwen4_gdn_layouts={"layer.0": (conv_shape, 2, [32, 128, 128], 4)},
+        )
+
+    compat_meta = _make_meta([4, 8192], 1)
+    incompat_meta = _make_meta([8192, 4], 2)
+
+    if compat_first:
+        local1, remote1, err1 = worker._prepare_transfer_regions(compat_meta)
+        assert err1 is None and len(local1) == 13 and len(remote1) == 13
+        local2, remote2, err2 = worker._prepare_transfer_regions(incompat_meta)
+        assert err2 is not None and "matching conv state layouts" in err2
+        assert local2 == [] and remote2 == []
+    else:
+        local1, remote1, err1 = worker._prepare_transfer_regions(incompat_meta)
+        assert err1 is not None and "matching conv state layouts" in err1
+        assert local1 == [] and remote1 == []
+        local2, remote2, err2 = worker._prepare_transfer_regions(compat_meta)
+        assert err2 is None and len(local2) == 13 and len(remote2) == 13
+
+    # Re-calling incompatible layout hits error cache without remembering layout.
+    prev_remembered = len(remembered)
+    _, _, err_again = worker._prepare_transfer_regions(incompat_meta)
+    assert err_again is not None and "matching conv state layouts" in err_again
+    assert len(remembered) == prev_remembered
+
+    # Re-calling compatible layout with layout_id=0 reuses cached 13 regions.
+    compat_legacy = _make_meta([4, 8192], 0)
+    local3, remote3, err3 = worker._prepare_transfer_regions(compat_legacy)
+    assert err3 is None and len(local3) == 13 and len(remote3) == 13
+    assert len(worker._prepared_transfer_regions) == 2
