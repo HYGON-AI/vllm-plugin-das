@@ -10,7 +10,7 @@ from math import isfinite
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_etp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -67,11 +67,18 @@ def _validate_checkpoint(model):
                 and get_layerwise_info(table).kernel_tensors is None
             )
             if initial or rows is not None:
-                _validate_row_intervals(table, rows or {name: [] for name in names})
-                completed.append(table)
+                _validate_row_intervals(
+                    table, rows or {name: [] for name in names},
+                    broadcast=session.get("broadcast", False),
+                )
+                completed.append(layer)
         layer._complete_hash_buffer_reload()
-    for table in completed:
-        table._hcu_ple_rows_loaded = True
+    # Core can write back as soon as one rank has all its rows. Replay
+    # staged local slices only after checking every touched broadcast table.
+    for layer in completed:
+        for param, value, start in session.get(layer, {}).pop("pending", ()):
+            param.weight_loader(param, value, checkpoint_start=start)
+        layer.ngram_embedding._hcu_ple_rows_loaded = True
 
 
 def ple_weight_update(model, action):
@@ -82,7 +89,10 @@ def ple_weight_update(model, action):
         if getattr(model, "_hcu_ple_update_state", None) is not None:
             raise RuntimeError("PLE weight update is already active")
         begin_ple_checkpoint(model)
-        model._hcu_ple_update_state = {}
+        # Dense NCCL broadcasts the same checkpoint to every rank. Disk and
+        # rank-specific transfers must still check only the local partition.
+        config = getattr(get_current_vllm_config_or_none(), "weight_transfer_config", None)
+        model._hcu_ple_update_state = {"broadcast": getattr(config, "backend", None) == "nccl"}
     elif getattr(model, "_hcu_ple_update_state", None) is not None:
         if action == "validate":
             _validate_checkpoint(model)
@@ -339,15 +349,15 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
         names = _checkpoint_row_names(embedding.quant_method)
+        broadcast = bool(names and scale_load and scale_load.get("broadcast"))
         if names:
             from .ple import record_row_interval
 
             def record_rows(table, name, *args):
-                # Even a non-local shard touches this table. Only its local
-                # intersection counts towards coverage or overlap.
+                # A non-local shard still touches the table on this rank.
                 if "rows" not in load_state:
                     load_state["rows"] = {key: [] for key in names}
-                record_row_interval(load_state["rows"], table, name, *args)
+                record_row_interval(load_state["rows"], table, name, *args, broadcast=broadcast)
         else:
             record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
@@ -416,14 +426,19 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                     record_rows(
                         embedding, parameter_name, checkpoint_start, expected_rows
                     )
-                if (
-                    PLEVocabParallelEmbedding._compute_shard_overlap(
-                        embedding,
-                        checkpoint_start=checkpoint_start,
-                        checkpoint_rows=expected_rows,
-                    )
-                    is None
-                ):
+                overlap = PLEVocabParallelEmbedding._compute_shard_overlap(
+                    embedding, checkpoint_start=checkpoint_start, checkpoint_rows=expected_rows,
+                )
+                if overlap is None:
+                    continue
+                if broadcast:
+                    # Packed receive buffers may be reused immediately. Keep
+                    # only owned rows, off device, until the transfer drains.
+                    local = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
+                    load_state.setdefault("pending", []).append((
+                        parameter, local.detach().to("cpu", copy=True),
+                        checkpoint_start + overlap.source_start,
+                    ))
                     continue
                 parameter.weight_loader(
                     parameter,

@@ -3260,6 +3260,8 @@ def _ple_table(kind, rank):
     table = layer.ngram_embedding = PLEVocabParallelEmbedding.__new__(PLEVocabParallelEmbedding)
     torch.nn.Module.__init__(table)
     table.org_vocab_size = 72
+    table.tp_rank = rank or 0
+    table.tp_size = 1 if rank is None else 2
     rows = 72 if rank is None else 36
     start = 36 * (rank or 0)
     table.shard_indices = NS(org_vocab_start_index=start, org_vocab_end_index=start + rows)
@@ -3316,13 +3318,13 @@ def test_ple_checkpoint_coverage(pair, linear_ipc, tmp_path, monkeypatch, origin
 
 
 @pytest.mark.parametrize("defect,reason", [("missing_scale", "missing"), ("overlap_scale", "overlapping")])
-def test_inferred_ple_scale_coverage(tmp_path, defect, reason):
+def test_inferred_ple_scale_coverage(linear_ipc, tmp_path, defect, reason):
     with pytest.raises(ValueError, match=reason):
         _ple_table("inferred", None).load_weights(_ple_shards(tmp_path, "inferred", defect))
 
 
 @pytest.mark.parametrize("kind", ["bf16", "inferred"])
-def test_ple_incremental_coverage(tmp_path, kind):
+def test_ple_incremental_coverage(linear_ipc, tmp_path, kind):
     from hcu_vllm_das.qwen4.ple_amd import ple_weight_update
 
     model = _ple_table(kind, 1)
@@ -3348,6 +3350,93 @@ def test_ple_incremental_coverage(tmp_path, kind):
         ple_weight_update(model, "validate")
     finally:
         ple_weight_update(model, "finish")
+
+
+@pytest.mark.parametrize("kind", ["bf16", "inferred"])
+@pytest.mark.parametrize("rank", [None, 0, 1])
+@pytest.mark.parametrize("split", [False, True])
+def test_ple_worker_transfer(linear_ipc, monkeypatch, tmp_path, kind, rank, split):
+    """Use Core's unpacked NCCL loop and layerwise reload, including the Worker boundary."""
+    from functools import partial
+
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+    from hcu_adapter.bridges import vllm_worker
+    from hcu_vllm_das.qwen4.ple_amd import ple_weight_update
+
+    model = _ple_table(kind, rank)
+    model._hcu_ple_weight_update = partial(ple_weight_update, model)
+    shards = _ple_shards(tmp_path, kind, None)
+    model.load_weights(shards)
+    table = model.ngram_embedding
+    original = table.weight
+    before = original.detach().clone()
+    record_metadata_for_reloading(model)
+    monkeypatch.setattr(vllm_worker, "_check_optimized_owners", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    worker = object.__new__(vllm_worker.Worker)
+    worker.vllm_config = NS(
+        parallel_config=NS(), model_config=NS(dtype=torch.bfloat16),
+        weight_transfer_config=NS(backend="nccl"),
+    )
+    worker.model_runner = NS(reset_lora_state=lambda: None)
+    worker._weight_update_active = False
+    engine = worker.weight_transfer_engine = NCCLWeightTransferEngine(
+        worker.vllm_config.weight_transfer_config, worker.vllm_config, torch.device("cpu"), model
+    )
+
+    def send(entries):
+        values = iter(tensor for _, tensor in entries)
+        engine.model_update_group = NS(broadcast=lambda out, **kw: out.copy_(next(values)))
+        worker.update_weights(dict(
+            names=[name for name, _ in entries],
+            dtype_names=[str(t.dtype).removeprefix("torch.") for _, t in entries],
+            shapes=[list(t.shape) for _, t in entries],
+        ))
+
+    expected = torch.tensor([9, 13]).repeat_interleave(36)
+    if rank is not None:
+        expected = expected.chunk(2)[rank]
+    updated = [(name, value + (2 if name.endswith(".weight") else 0.25))
+               for name, value in shards]
+    updated.sort(key=lambda item: item[0].endswith(".weight"))  # Scales first.
+
+    # Both ranks receive the same truncated broadcast. Even the owner of
+    # shard 0 must not commit its new rows before the stream is checked.
+    worker.start_weight_update()
+    send([(name, value) for name, value in updated if "shard_0" in name])
+    with pytest.raises(ValueError, match="missing"):
+        worker.finish_weight_update()
+    assert table.weight is original and torch.equal(original, before)
+    if kind == "inferred":
+        assert torch.all(table.weight_scale == 0.5)
+    assert not worker._weight_update_active
+    assert not hasattr(model, "_hcu_ple_update_state")
+
+    # A late duplicate must abort even if every rank has already seen all rows.
+    worker.start_weight_update()
+    send(updated)
+    assert torch.equal(original, before)
+    with pytest.raises(ValueError, match="overlapping"):
+        send(updated[-1:])
+    assert table.weight is original and torch.equal(original, before)
+    assert not worker._weight_update_active
+    assert not hasattr(model, "_hcu_ple_update_state")
+
+    # Retry the complete update on the same worker.
+    worker.start_weight_update()
+    if split:
+        for entry in updated:
+            send([entry])
+    else:
+        send(updated)
+    assert torch.equal(original, before)
+    worker.finish_weight_update()
+    assert table.weight is original and torch.all(original == expected[:, None])
+    if kind == "inferred":
+        assert torch.all(table.weight_scale == 0.75)
+    assert not hasattr(model, "_hcu_ple_update_state")
 
 
 @pytest.mark.parametrize("kind,defect", [("bf16", None), ("bf16", "missing_rows"), ("bf16", "overlap")] + [

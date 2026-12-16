@@ -46,11 +46,17 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
-def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None):
+def _row_bounds(layer, broadcast):
+    if broadcast:
+        return 0, layer.org_vocab_size
+    indices = layer.shard_indices
+    return indices.org_vocab_start_index, indices.org_vocab_end_index
+
+
+def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None, *, broadcast=False):
     if name not in coverage:
         return
-    indices = layer.shard_indices
-    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    start, end = _row_bounds(layer, broadcast)
     if checkpoint_start is not None:
         start = max(start, checkpoint_start)
         end = min(end, checkpoint_start + rows)
@@ -62,10 +68,9 @@ def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None)
     intervals.append((start, end))
 
 
-def _validate_row_intervals(layer, intervals):
+def _validate_row_intervals(layer, intervals, *, broadcast=False):
     """Require checkpoint coverage, independently of Core's reload queue."""
-    indices = layer.shard_indices
-    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    start, end = _row_bounds(layer, broadcast)
     for name, spans in intervals.items():
         covered = start
         for lo, hi in sorted(spans):
