@@ -28,6 +28,9 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 DEVICE_TIERS = ('device', 'device-gfx938')
+MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_online_markov.py',
+                      'tests/vllm033/test_dsv4_decode.py',
+                      'tests/vllm033/test_dsv4_prefill.py')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
@@ -68,7 +71,8 @@ def test_files(tier):
     if tier == 'device-gfx938':
         # These installed INT8 and attention contracts admit both HCU
         # targets. Retain gfx938's own DeepGEMM suite as well.
-        candidates.extend(ROOT / name for name in (*INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS, *DENSE_DEVICE_TESTS)
+        candidates.extend(ROOT / name for name in (*INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS,
+                                                   *DENSE_DEVICE_TESTS, *MIXED_GFX938_TESTS)
                           if (ROOT / name).is_file())
     return [p.relative_to(ROOT).as_posix()
             for p in candidates
@@ -179,8 +183,8 @@ def main():
             _run_public_selector_cases(environment)
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
-    marker_args = [] if args.tier == 'source' else [
-        '-m', 'hcu' if args.tier in DEVICE_TIERS else 'not hcu']
+    markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
+    marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
     result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *files, *marker_args,
         '--strict-markers', '--junitxml', str(args.junit.resolve()),
         '-o', 'xfail_strict=true', '-o', 'cache_dir=.pytest_cache/v033'], cwd=ROOT, env=environment)

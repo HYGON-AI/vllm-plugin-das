@@ -488,6 +488,8 @@ def test_draft_and_target_use_private_decoder():
 
 
 @pytest.mark.parametrize("width", [1, 6])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_c4_nonzero_pages(monkeypatch, width):
     import torch
     from hcu_vllm_das.models.dsv4_attention import _paged
@@ -545,6 +547,8 @@ def test_decode_plans_scoped_to_step_and_layer_type(monkeypatch):
 
 
 @pytest.mark.parametrize("page", [2, 64])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_dense_graph(monkeypatch, page):
     """Nonzero SWA + compressed pages, masked padding, fresh lengths on replay."""
     import torch
@@ -639,6 +643,8 @@ def test_decode_mhc_policy(monkeypatch, mode, choice, expected):
 
 
 @pytest.mark.parametrize("rows", [6, 48, 384])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_mhc_split_graph(rows):
     import torch
     from hcu_adapter.kernels.mhc_aiter import MhcAiterRuntime, load_provider
@@ -670,6 +676,7 @@ def test_decode_mhc_split_graph(rows):
 
 
 @pytest.mark.parametrize("m", [6, 12, 16, 48])
+@pytest.mark.hcu
 def test_decode_scaled_mm_tiles(m):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec
@@ -702,6 +709,7 @@ def test_decode_scaled_mm_tiles(m):
 
 
 @pytest.mark.parametrize("n", [512, 1024, 2048])
+@pytest.mark.hcu
 def test_decode_compressor_graph(n):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec
@@ -772,6 +780,8 @@ def test_decode_wo_a_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize("rows", [5, 6, 12, 48, 49])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_wo_a_graph(rows):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec

@@ -37,8 +37,11 @@ the immutable official target `4ba787ec9959e566d3b587a796dff07673324da5`.
 It does not certify the whole portable suite, native ABI, or model quality.
 Portable collects ordinary contract files and uses `-m 'not hcu'` with devices
 hidden. Device uses AST marker discovery without importing pure portable modules,
-then `-m hcu` with the live flags. Module/class marks and decorated cases also
-cover a file containing
+then runs `-m 'hcu and not gfx938'` on gfx936 and `-m hcu` on gfx938.
+Mixed files with gfx938-only tests belong in `MIXED_GFX938_TESTS`.
+Mark those cases with both `hcu` and `gfx938` so that portable and gfx936
+do not attempt them. Shared HIP cases in those files run on both devices.
+Module/class marks and decorated cases also cover a file containing
 portable format contracts and native numerical cases together, including
 SlimQuant's six marked cases in `test_slimquant.py`. Device enables the existing
 `HCU_SLIMQUANT_LIVE=1` opt-in. Deselected cases belong to the other tier; executed

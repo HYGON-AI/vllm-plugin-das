@@ -77,8 +77,29 @@ class MixedTierContracts(unittest.TestCase):
         call = self.run_tier('device')
         command = call.args[0]
         self.assertIn('-m', command[4:])
-        self.assertEqual(command[command.index('-m', 4) + 1], 'hcu')
+        self.assertEqual(command[command.index('-m', 4) + 1], 'hcu and not gfx938')
         self.assertEqual(call.kwargs['env'].get('HCU_SLIMQUANT_LIVE'), '1')
+
+    def test_gfx938_mixed_contracts_stay_collected(self):
+        command = self.run_tier('device-gfx938').args[0]
+        self.assertEqual(command[command.index('-m', 4) + 1], 'hcu')
+        for tier in ('portable', 'device-gfx938'):
+            files = RUNNER.test_files(tier)
+            for name in ('minimax31_online_markov', 'dsv4_decode', 'dsv4_prefill'):
+                self.assertEqual(files.count(f'tests/vllm033/test_{name}.py'), 1)
+
+    def test_architecture_markers_do_not_orphan_mixed_cases(self):
+        gfx938 = set(RUNNER.test_files('device-gfx938'))
+        for path in (ROOT / 'tests/vllm033').glob('test_*.py'):
+            source = path.read_text(encoding='utf-8')
+            if 'pytest.mark.gfx938' not in source:
+                continue
+            self.assertIn(path.relative_to(ROOT).as_posix(), gfx938)
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    marks = {ast.unparse(d) for d in node.decorator_list}
+                    if 'pytest.mark.gfx938' in marks:
+                        self.assertIn('pytest.mark.hcu', marks, node.name)
 
     def test_installed_tiers_require_record_origin_guard(self):
         for tier in ('portable', 'device'):
