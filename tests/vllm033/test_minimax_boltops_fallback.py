@@ -265,6 +265,9 @@ def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
 
 @pytest.mark.parametrize('annotation,default,accepted', [
     (bool, True, False),
+    ('bool', True, False),
+    ('Optional[Unknown]', None, False),
+    ('get_type()', None, False),
     (bool | None, True, True),
     (inspect.Parameter.empty, True, False),
     (inspect.Parameter.empty, None, True),
@@ -423,7 +426,7 @@ def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path,
         construct()
 
 
-@pytest.mark.parametrize('guarded', [False, True])
+@pytest.mark.parametrize('guarded', [False, True, 'deferred'])
 def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path, discovery,
                                                          guarded_function, guarded):
     root = tmp_path / 'boltops'
@@ -436,14 +439,16 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
 
     def kernel(hidden_states, topk_weights, inplace=True, no_combine=True,
-               routed_scaling_factor=2.0, **kwargs):
+               routed_scaling_factor=2.0, is_gated=True, gemm1_limit=1.0, **kwargs):
+        if guarded == 'deferred':
+            assert is_gated is None and gemm1_limit is None
         if inplace:
             hidden_states.zero_()
         weighted = hidden_states[:, None, :] * topk_weights[:, :, None]
         return (weighted if no_combine else weighted.sum(1)) * routed_scaling_factor
 
     names = sorted(owner._ARGUMENTS)
-    if guarded:
+    if guarded is True:
         fields = ', '.join('Tensor ' + name if name in ('hidden_states', 'topk_weights')
                            else 'Any ' + name for name in names)
         schema = torch._C.parse_schema('boltops::fused_experts_impl(' + fields +
@@ -454,9 +459,15 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     else:
         parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
                       for name in names]
+        annotations = {'inplace': 'bool', 'no_combine': 'bool',
+                       'routed_scaling_factor': 'float', 'is_gated': 'bool | None',
+                       'gemm1_limit': 'Optional[float]'}
+        if guarded == 'deferred':
+            kernel.__annotations__ = annotations
+        options = annotations if guarded == 'deferred' else ('inplace', 'no_combine',
+                                                             'routed_scaling_factor')
         kernel.__signature__ = inspect.Signature(parameters + [
-            inspect.signature(kernel).parameters[name]
-            for name in ('inplace', 'no_combine', 'routed_scaling_factor')])
+            inspect.signature(kernel).parameters[name] for name in options])
         module.fused_experts_impl = kernel
     prepared = owner.prepare()
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)

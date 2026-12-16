@@ -125,6 +125,20 @@ def _guard_signature(function):
     ])
 
 
+def _deferred_option_type(annotation):
+    # Never evaluate vendor annotations or import their forward references.
+    for name, scalar in (('bool', bool), ('float', float),
+                         ('Tensor', torch.Tensor), ('torch.Tensor', torch.Tensor),
+                         ('torch.dtype', torch.dtype)):
+        if annotation == name:
+            return scalar
+        if annotation in (f'Optional[{name}]', f'typing.Optional[{name}]',
+                          f'{name} | None', f'None | {name}',
+                          f'{name}|None', f'None|{name}'):
+            return scalar | None
+    return None
+
+
 def _accepts_option(parameter, value, *, dispatcher):
     annotation = parameter.annotation
     if dispatcher:
@@ -135,6 +149,8 @@ def _accepts_option(parameter, value, *, dispatcher):
         return scalar.kind() == ('BoolType' if isinstance(value, bool) else 'FloatType')
     if annotation is inspect.Parameter.empty:
         return value is not None or parameter.default is None
+    if isinstance(annotation, str):
+        annotation = _deferred_option_type(annotation.strip())
     if get_origin(annotation) in (Union, UnionType):
         return type(value) in get_args(annotation)
     return annotation is type(value)
