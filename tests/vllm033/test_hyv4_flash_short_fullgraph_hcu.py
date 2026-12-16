@@ -4,8 +4,7 @@
 No attention/cache/provider doubles. Use exactly one assigned HCU device.
 Missing hardware, activation or kernels fail rather than skip.
 """
-from importlib import import_module, metadata
-from pathlib import Path
+from importlib import import_module
 from types import SimpleNamespace as NS
 
 import pytest
@@ -15,15 +14,14 @@ pytestmark = pytest.mark.hcu
 
 
 @pytest.fixture(scope="session")
-def ops():
+def ops(check_plugin_origin):
     assert torch.version.hip is not None and torch.cuda.is_available()
     assert torch.cuda.device_count() == 1
     torch.cuda.set_device(0)
     from hcu_adapter.bridges.vllm import hcu_runtime_plugin
     hcu_runtime_plugin()
     module = import_module("hcu_vllm_das.models.hy_v4_flash.indexpool_ops")
-    root = Path(metadata.distribution("hcu-vllm-das-plugin").locate_file("")).resolve()
-    assert Path(module.__file__).resolve().is_relative_to(root)
+    check_plugin_origin(module)
     assert module.is_hcu_platform()
     return module
 

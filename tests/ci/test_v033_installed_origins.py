@@ -38,6 +38,10 @@ class InstalledOrigins(unittest.TestCase):
             foreign.mkdir(parents=True)
             (foreign / '__init__.py').write_text('LABEL = "source"\n')
             (foreign / 'foreign.py').write_text('LABEL = "source"\n')
+            if mode == 'metadata-after':
+                info = source / 'hcu_vllm_das_plugin-2.0.egg-info'
+                info.mkdir()
+                (info / 'PKG-INFO').write_text('Name: hcu-vllm-das-plugin\nVersion: 2.0\n')
             script = '''
 import importlib.util, os, sys
 os.environ['HCU_V033_VERIFY_INSTALLED'] = '1'
@@ -53,7 +57,20 @@ try:
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
-    if MODE == 'path-after': sys.path.insert(0, SOURCE)
+    if MODE in ('path-after', 'metadata-after'): sys.path.insert(0, SOURCE)
+    if MODE == 'metadata-after':
+        from pathlib import Path
+        from types import SimpleNamespace
+        import hcu_vllm_das
+        shadow = guard.metadata.distribution('hcu-vllm-das-plugin')
+        assert Path(shadow.locate_file('')).resolve() == Path(SOURCE)
+        guard._check_plugin_origin(hcu_vllm_das)
+        try:
+            guard._check_plugin_origin(SimpleNamespace(__file__=FOREIGN), SOURCE)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('source override bypassed installed RECORD')
     guard.pytest_collection_finish(None)
 except RuntimeError as error:
     if MODE == 'broken-modern':
@@ -62,7 +79,7 @@ except RuntimeError as error:
         assert MODE in ('shadow-before', 'foreign-after', 'duplicate', 'pure-kernel'), str(error)
         assert 'not owned' in str(error), str(error)
 else:
-    assert MODE in ('clean', 'path-after', 'host-only'), 'unowned source was accepted'
+    assert MODE in ('clean', 'path-after', 'metadata-after', 'host-only'), 'unowned source was accepted'
     import hcu_vllm_das
     assert hcu_vllm_das.LABEL == 'installed'
 '''
@@ -85,6 +102,9 @@ else:
 
     def test_source_path_addition_keeps_locked_installed_package(self):
         self.probe('path-after')
+
+    def test_source_metadata_after_collection_cannot_replace_plugin_record(self):
+        self.probe('metadata-after')
 
     def test_modern_split_adapter_is_owned_by_host_dist(self):
         self.probe('clean','split')
