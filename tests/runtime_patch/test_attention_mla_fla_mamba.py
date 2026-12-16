@@ -3515,3 +3515,57 @@ def test_gdn_prefill_conv_contract(monkeypatch, case):
     assert args["cache_indices"].is_contiguous()
     assert ids.tolist() == [1, 0, 4]
     assert args["pad_slot_id"] == -1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "many", "padded", "different_cu", "norm", "grad", "capture", "state", "no_ck"],
+)
+def test_gdn_ck_single_prefill(monkeypatch, case):
+    ck = _adapter("_gdn_ck_prefill")
+
+    class FakeDevice(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    cu = torch.tensor([0, 513], dtype=torch.int32)
+    indices = torch.empty(9, 2, dtype=torch.int32)
+    cpu = torch.tensor([0, 64, 513]) if case == "many" else cu
+    ck._tag_single(cu, cpu, indices)
+
+    def bf(h):
+        return torch.empty(1, 513, h, 128, dtype=torch.bfloat16).as_subclass(FakeDevice)
+
+    p = dict(
+        q=bf(16), k=bf(16), v=bf(32),
+        g=torch.empty(1, 513, 32), beta=torch.empty(1, 513, 32),
+        initial_state=torch.empty(1, 32, 128, 128),
+        chunk_indices=indices, cu_seqlens=cu,
+        output_final_state=True, use_qk_l2norm_in_kernel=case == "norm",
+    )
+    if case == "different_cu":
+        p["cu_seqlens"] = cu.clone()
+    if case == "state":
+        p["initial_state"] = p["initial_state"].bfloat16()
+    if case == "padded":
+        p["q"] = torch.empty(1, 514, 16, 128, dtype=torch.bfloat16).as_subclass(FakeDevice)
+
+    calls = []
+
+    def kernel(q, k, v, g, beta, **kw):
+        calls.append(kw)
+        return v, kw["initial_state"]
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
+    monkeypatch.setattr(ck, "_resolve", lambda _: None if case == "no_ck" else kernel)
+    with torch.set_grad_enabled(case == "grad"):
+        result = ck._try_ck(p)
+    if case != "ok":
+        assert result is None and not calls
+        return
+    assert result[0].shape == p["v"].shape
+    assert result[1] is p["initial_state"]
+    assert calls[0]["use_exp2"] is False
+    assert calls[0]["transpose_state"] is True
+    assert "cu_seqlens" not in calls[0]
