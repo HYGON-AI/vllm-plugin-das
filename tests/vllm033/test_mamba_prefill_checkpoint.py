@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import inspect
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -108,9 +109,32 @@ def test_invalid_checkpoint_backend_reports_source(monkeypatch, source):
         env.mamba_prefill_checkpoint_backend()
 
 
-def test_aiter_resolver_validates_pr41_signature_and_preserves_transitive_errors(
-    monkeypatch,
-):
+@pytest.mark.parametrize("drift", ["positional_only", "null_type", "async"])
+def test_checkpoint_rejects_incompatible_aiter_exports(monkeypatch, drift):
+    def kernel(*args, **kwargs):
+        raise AssertionError("ABI checks must not execute the kernel")
+
+    async def async_kernel(*args, **kwargs):
+        raise AssertionError("checkpoint recurrence must be synchronous")
+
+    params = list(inspect.signature(_aiter_stub_kernel).parameters.values())
+    if drift == "positional_only":
+        params[0] = params[0].replace(kind=inspect.Parameter.POSITIONAL_ONLY)
+    elif drift == "null_type":
+        params[-1] = params[-1].replace(default=-1.0)
+    else:
+        kernel = async_kernel
+    kernel.__signature__ = inspect.Signature(params)
+    module = SimpleNamespace(chunk_gated_delta_rule_fwd_vllm_hip_blockdim64=kernel)
+    monkeypatch.setattr(ckpt.importlib, "import_module", lambda name: module)
+    ckpt.aiter_checkpoint_kernel.cache_clear()
+    try:
+        assert ckpt.aiter_checkpoint_kernel() is None
+    finally:
+        ckpt.aiter_checkpoint_kernel.cache_clear()
+
+
+def test_aiter_resolver_validates_pr41_signature(monkeypatch):
     ckpt.aiter_checkpoint_kernel.cache_clear()
     try:
         # Valid aiter-das PR #41 signature is accepted.
@@ -126,24 +150,31 @@ def test_aiter_resolver_validates_pr41_signature_and_preserves_transitive_errors
         monkeypatch.setattr(ckpt.importlib, "import_module", lambda name: old_mod)
         assert ckpt.aiter_checkpoint_kernel() is None
 
-        # Missing aiter package returns None, while missing transitive dependency raises.
+        # Both optional packages are missing.
         ckpt.aiter_checkpoint_kernel.cache_clear()
 
         def missing_aiter(name):
-            raise ModuleNotFoundError("missing", name="aiter")
+            # Each import reports its own missing package, including aiter_kernel.
+            raise ModuleNotFoundError("missing", name=name.split(".")[0])
 
         monkeypatch.setattr(ckpt.importlib, "import_module", missing_aiter)
         assert ckpt.aiter_checkpoint_kernel() is None
-
+    finally:
         ckpt.aiter_checkpoint_kernel.cache_clear()
 
-        def missing_dep(name):
-            raise ModuleNotFoundError("missing dep", name="broken_dep")
 
-        monkeypatch.setattr(ckpt.importlib, "import_module", missing_dep)
+@pytest.mark.parametrize("dependency", ["broken_dep", "aiter.ops.fl", "aiter"])
+def test_checkpoint_preserves_transitive_import_errors(monkeypatch, dependency):
+    def missing_dep(name):
+        # Missing aiter is optional for aiter.ops.fla but transitive for aiter_kernel.
+        raise ModuleNotFoundError("missing dep", name=dependency)
+
+    monkeypatch.setattr(ckpt.importlib, "import_module", missing_dep)
+    ckpt.aiter_checkpoint_kernel.cache_clear()
+    try:
         with pytest.raises(ModuleNotFoundError) as exc_info:
             ckpt.aiter_checkpoint_kernel()
-        assert exc_info.value.name == "broken_dep"
+        assert exc_info.value.name == dependency
     finally:
         ckpt.aiter_checkpoint_kernel.cache_clear()
 

@@ -299,6 +299,23 @@ _BOLTOPS_CONTRACTS: dict[str, tuple[tuple[str, ...], dict[str, object]]] = {
 }
 
 
+def matches_aiter_checkpoint_signature(kernel: object) -> bool:
+    """Checkpoint export uses named arguments and requires the full PR #41 ABI."""
+    if not callable(kernel):
+        return False
+    attribute, positional, defaults = _AITER_CONTRACTS["chunk_gated_delta_rule_fwd_h"]
+    try:
+        require_exact_signature(
+            kernel,
+            attribute,
+            positional=(*positional, *_AITER_CHECKPOINT_TAIL),
+            defaults={**defaults, **_AITER_CHECKPOINT_TAIL},
+        )
+    except GdnAbiError:
+        return False
+    return True
+
+
 def make_aiter_gdn_resolver(
     name: str,
     importer: Callable[[str], object] = importlib.import_module,
@@ -742,6 +759,7 @@ __all__ = [
     "make_boltops_gdn_resolver",
     "make_provider_selector",
     "make_stage_resolvers",
+    "matches_aiter_checkpoint_signature",
     "prefill_triton_override",
     "preflight_vendor_abis",
     "provider_source_fingerprint",
