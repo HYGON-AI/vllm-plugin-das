@@ -17,9 +17,9 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
 
 from .host_weights import export_host_weights, get_host_weight_handle
-from .model import prepare_ple, private_buffers, quant_layout, rollback_model_on_error
+from .model import packing_matches, prepare_ple, private_buffers, quant_layout, rollback_model_on_error
 from .protocol import (
-    GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
+    GET_SOURCE, GET_STATE, RELEASE, PrimarySource, QuantLayout, TensorEntry, WeightCacheKey,
     attention_layout, bias_layout, changed_biases, defer_checkpoint, embedding_layout, hash_checkpoint,
     close_entries, model_identity, multimodal_layout, pp_layer_range, rotary_signature,
     secondary_identity, secondary_sources,
@@ -164,6 +164,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             with device:
                 model = loader.create_model(config, self.model_config)
             check_ipc_quant_support(model)
+            self._check_quantization()
             if self.cache_key.is_draft:
                 # EagleCohere prepends the target layer types during construction.
                 # Compare both the original request and the resolved draft layout.
@@ -189,7 +190,18 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         with rollback_model_on_error(self.vllm_config, self.model_config):
             return self._load_and_validate_model()
 
+    def _quantization_matches(self):
+        actual = QuantLayout.from_config(self.model_config, self.vllm_config.kernel_config)
+        return actual == QuantLayout.from_key(self.cache_key)
+
+    def _check_quantization(self):
+        # Retries reuse the daemon's original key. Updating that key in place
+        # would also change the contract for clients already using the daemon.
+        if not self._quantization_matches():
+            raise RuntimeError("IPC quantization layout changed; restart the daemon")
+
     def _load_and_validate_model(self):
+        self._check_quantization()
         prepare_ple(self.vllm_config, self.model_config)
         with export_host_weights():
             model = self._load_model()
@@ -214,6 +226,9 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         primary = PrimarySource.from_model(model)
         if primary != self.cache_key.primary or self._checkpoint(primary) != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
+        self._check_quantization()
+        if not packing_matches(model, self.model_config, processed=True):
+            raise RuntimeError("Packed quantization layout differs from the daemon key")
         self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
         return model
 
@@ -278,6 +293,10 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if ("rope_parameters_hash" not in mismatched
                 and hash_rope_parameters(self.model_config) != loaded_rope):
             mismatched.append("rope_parameters_hash")
+        if not mismatched and self.model is not None:
+            if (not self._quantization_matches()
+                    or not packing_matches(self.model, self.model_config, processed=True)):
+                mismatched.append("quantization")
         if mismatched:
             logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
             send_msg(conn, {"status": "mismatch", "fields": mismatched})

@@ -25,7 +25,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 )
 
 from .model import (
-    local_tensors, prepare_ple, private_buffers, quant_method_id, restore_private_state,
+    local_tensors, packing_matches, prepare_ple, private_buffers, quant_method_id, restore_private_state,
     rollback_model_on_error,
 )
 from .protocol import (
@@ -168,6 +168,66 @@ def _check_embedding_aliases(model, state, model_config, *, initial=False):
         raise CacheConfigMismatchError("IPC embedding and output head aliases differ")
 
 
+class _ReloadLayout(NamedTuple):
+    """Resolved model geometry, independent of the loader and checkpoint."""
+    attention_layout: str
+    linear_biases: tuple
+    tie_word_embeddings: tuple
+    pp_layers: tuple | None
+    pp_size: int
+    pp_rank: int
+    tp_size: int
+    tp_rank: int
+    multimodal_layout: tuple | None
+    skip_pp_tower: bool
+
+    @classmethod
+    def from_key(cls, key):
+        return cls(*(getattr(key, name) for name in cls._fields))
+
+    @classmethod
+    def from_config(cls, config, runtime):
+        pp = get_pp_group()
+        mm = multimodal_layout(config)
+        return cls(
+            attention_layout(config), bias_layout(config), embedding_layout(config),
+            pp_layer_range(config, pp.rank_in_group, pp.world_size),
+            pp.world_size, pp.rank_in_group,
+            get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank(),
+            mm, bool(mm and pp.rank_in_group > 0 and runtime.use_v2_model_runner),
+        )
+
+    def check(self, other, *, operation="IPC reload"):
+        for name in self._fields:
+            if getattr(self, name) == getattr(other, name):
+                continue
+            if name == "linear_biases":
+                name = changed_biases(self.linear_biases, other.linear_biases)
+            elif name == "pp_layers":
+                name = "PP layer range"
+            raise CacheConfigMismatchError(f"{name} changed before {operation}")
+
+
+def _remember_layout(model, layout, quant, rope):
+    model._hcu_ipc_layout = layout
+    model._hcu_ipc_quant_layout = quant
+    model._hcu_ipc_rope_hash = rope
+
+
+def check_worker_layout(model, runtime):
+    # Core's iterator-based updates bypass IpcModelLoader.load_weights.
+    layout = getattr(model, "_hcu_ipc_layout", None)
+    if layout is None:
+        raise CacheConfigMismatchError("Missing original model layout before weight update")
+    config = runtime.model_config
+    layout.check(_ReloadLayout.from_config(config, runtime), operation="weight update")
+    if model._hcu_ipc_rope_hash != hash_rope_parameters(config):
+        raise CacheConfigMismatchError("RoPE parameters changed before weight update")
+    if (model._hcu_ipc_quant_layout != QuantLayout.from_config(config, runtime.kernel_config)
+            or not packing_matches(model, config, processed=True)):
+        raise CacheConfigMismatchError("quantization layout changed before weight update")
+
+
 def _check_quant_layout(model, model_config, key):
     # Shapes and dtypes cannot distinguish packed rows such as MiniMax
     # split vs interleaved gate/up. A fresh loader only knows the new key.
@@ -175,7 +235,7 @@ def _check_quant_layout(model, model_config, key):
     original = getattr(model, "_hcu_ipc_quant_layout", None)
     if original is None:
         if (key.quantization is not None or model_config.quantization is not None
-                or hasattr(model, "_hcu_ipc_pp_layers")):
+                or hasattr(model, "_hcu_ipc_layout")):
             raise CacheConfigMismatchError("Missing target quantization layout for IPC reload")
     elif original != requested:
         raise CacheConfigMismatchError("Target quantization layout differs from IPC reload key")
@@ -190,7 +250,7 @@ def _check_quant_layout(model, model_config, key):
             quantization=model_config.quantization,
             quant_config_hash=quant_config_hash(model_config),
         )
-    if live != requested:
+    if live != requested or not packing_matches(model, model_config, processed=True):
         raise CacheConfigMismatchError("Active quantization layout changed during IPC reload")
 
 
@@ -387,10 +447,20 @@ class IpcModelLoader(native.IpcModelLoader):
         # inherit a cached IPC identity for subsequent in-place reloads.
         self._cache_key = None
         with rollback_model_on_error(vllm_config, model_config):
-            layout = QuantLayout.from_config(model_config, vllm_config.kernel_config)
+            quant = QuantLayout.from_config(model_config, vllm_config.kernel_config)
+            layout = _ReloadLayout.from_config(model_config, vllm_config)
             model = super()._fallback_load(vllm_config, model_config, prefix)
             if isinstance(model, torch.nn.Module):
-                model._hcu_ipc_quant_layout = layout
+                # Constructors can resolve draft layer types and RoPE in place.
+                # Never borrow the rejected daemon's key for this disk model.
+                resolved = _ReloadLayout.from_config(model_config, vllm_config)
+                if self.is_draft:
+                    layout = layout._replace(attention_layout=resolved.attention_layout)
+                layout.check(resolved, operation="disk load completion")
+                if (quant != QuantLayout.from_config(model_config, vllm_config.kernel_config)
+                        or not packing_matches(model, model_config, processed=True)):
+                    raise CacheConfigMismatchError("quantization layout changed during disk load")
+                _remember_layout(model, resolved, quant, hash_rope_parameters(model_config))
             return model
 
     def load_model(self, vllm_config, model_config, prefix=""):
@@ -416,14 +486,12 @@ class IpcModelLoader(native.IpcModelLoader):
         try:
             with rollback_model_on_error(vllm_config, model_config), _isolated_rope_cache():
                 prepare_ple(vllm_config, model_config)
+                self._check_mapping_quantization()
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
-                    model._hcu_ipc_quant_layout = QuantLayout.from_key(self._cache_key)
-                    model._hcu_ipc_pp_layers = self._cache_key.pp_layers
-                    model._hcu_ipc_rope_hash = state.loaded_rope_hash
-                    model._hcu_ipc_attention_layout = self._cache_key.attention_layout
-                    model._hcu_ipc_linear_biases = self._cache_key.linear_biases
-                    model._hcu_ipc_embedding_layout = self._cache_key.tie_word_embeddings
+                    key = self._cache_key
+                    _remember_layout(model, _ReloadLayout.from_key(key),
+                                     QuantLayout.from_key(key), state.loaded_rope_hash)
                 if self.mode == "zero_copy":
                     model._hcu_ipc_generation = self._generation
                 return model
@@ -508,6 +576,8 @@ class IpcModelLoader(native.IpcModelLoader):
             # A slow device import can outlive the selected checkpoint.
             self._check_sources(model, model_config, self._cache_key)
             _check_quant_layout(model, model_config, self._cache_key)
+            if hash_rope_parameters(model_config) != state.loaded_rope_hash:
+                raise CacheConfigMismatchError("RoPE parameters changed during IPC reload")
             with torch.inference_mode():
                 for target, source in staged:
                     # Match Core's inference-only reload. A regular copy_
@@ -525,17 +595,11 @@ class IpcModelLoader(native.IpcModelLoader):
             # A new loader may be paired with a model built under an older split.
             model, model_config = target
             _check_quant_layout(model, model_config, cache_key)
-            layout = getattr(model, "_hcu_ipc_attention_layout", cache_key.attention_layout)
-            if layout != cache_key.attention_layout:
-                raise CacheConfigMismatchError("attention_layout changed before IPC reload")
-            bias = getattr(model, "_hcu_ipc_linear_biases", cache_key.linear_biases)
-            if changed := changed_biases(bias, cache_key.linear_biases):
-                raise CacheConfigMismatchError(f"{changed} changed before IPC reload")
-            layout = getattr(model, "_hcu_ipc_embedding_layout", cache_key.tie_word_embeddings)
-            if layout != cache_key.tie_word_embeddings:
-                raise CacheConfigMismatchError("tie_word_embeddings changed before IPC reload")
-            if getattr(model, "_hcu_ipc_pp_layers", cache_key.pp_layers) != cache_key.pp_layers:
-                raise CacheConfigMismatchError("PP layer range changed before IPC reload")
+            layout = getattr(model, "_hcu_ipc_layout", None)
+            if layout is not None:
+                layout.check(cache_key)
+            elif hasattr(model, "_hcu_ipc_quant_layout"):
+                raise CacheConfigMismatchError("Missing original model layout before IPC reload")
         state = super()._state_for_key(cache_key, is_reload=is_reload)
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
@@ -568,8 +632,16 @@ class IpcModelLoader(native.IpcModelLoader):
         if key.secondary_weights != actual:
             raise CacheConfigMismatchError("Secondary weights changed before IPC mapping or reload")
 
+    def _check_mapping_quantization(self):
+        actual = QuantLayout.from_config(self._mapping_config, self._config.kernel_config)
+        if actual != QuantLayout.from_key(self._cache_key):
+            raise CacheConfigMismatchError("IPC quantization layout changed before mapping")
+
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
+            self._check_mapping_quantization()
+            if not packing_matches(model, self._mapping_config, processed=False):
+                raise CacheConfigMismatchError("IPC quantization packing differs before mapping")
             if self._cache_key.is_draft:
                 if not state.loaded_attention_layout:
                     raise CacheConfigMismatchError("Missing resolved draft attention_layout")
@@ -579,6 +651,8 @@ class IpcModelLoader(native.IpcModelLoader):
             self._check_sources(model, self._mapping_config, self._cache_key)
             _preflight(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
+        if self._mapping_config is not None and self._cache_key is not None:
+            self._check_mapping_quantization()
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
             restore_private_state(model, torch.device(torch.device(device).type, device_index))

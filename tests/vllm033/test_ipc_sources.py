@@ -634,7 +634,7 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
         return client.load_model(pair.runtime, pair.config)
 
     a, b = load(), load()
-    worker = NS(get_model=lambda: a, get_draft_model=lambda: None)
+    worker = NS(get_model=lambda: a, get_draft_model=lambda: None, vllm_config=pair.runtime)
 
     def update():
         bridge.dispatch_model_mutation(worker, operation="reload_weights", role="target")
@@ -646,6 +646,11 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
             update()
         assert a.w.item() == 2
     else:
+        with monkeypatch.context() as patch:
+            patch.setattr(pair.config.hf_text_config, "vocab_size", 127, raising=False)
+            with pytest.raises(bridge.ModelMutationError, match="attention_layout"):
+                update()
+            assert a.w.item() == 2
         update()
         assert a.w.item() == 9
     assert (owner.model.w.item(), b.w.item(), load().w.item()) == (2, 2, 2)
@@ -2605,11 +2610,15 @@ def test_reload_quant_drift_during_import(pair, minimax_ipc, monkeypatch, cached
 def test_reload_disk_fallback_packing(pair, minimax_ipc, monkeypatch, new):
     minimax_ipc("deepgemm_hipc_v1")
     _, client = pair.start(fallback=True)
+    monkeypatch.setattr(client, "_connect", _offline)
+    disk = DefaultModelLoader.load_model
 
-    def unavailable(timeout):
-        raise ConnectionRefusedError()
+    def processed(*args, **kwargs):
+        model = disk(*args, **kwargs)
+        model.quant_method.process_weights_after_loading(model)
+        return model
 
-    monkeypatch.setattr(client, "_connect", unavailable)
+    monkeypatch.setattr(DefaultModelLoader, "load_model", processed)
     target = client.load_model(pair.runtime, pair.config)
     assert client._cache_key is None
     target.w13_weight_scale.fill_(7)
@@ -2706,3 +2715,204 @@ def test_external_reload_quant_layout(pair, tmp_path, linear_ipc, monkeypatch, m
     assert all(torch.all(param == 7) for param in target.parameters())
     assert client._cache_key is key
     assert client._reload_entries is None
+
+
+def _offline(timeout):
+    raise ConnectionRefusedError()
+
+
+@pytest.mark.parametrize("first", ["ipc", "disk"])
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("size", [127, 128])
+def test_reload_padded_vocab(pair, tmp_path, linear_ipc, monkeypatch, first, mode, size):
+    from vllm.model_executor.layers import vocab_parallel_embedding as vocab
+
+    monkeypatch.setattr(vocab, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(vocab, "get_tensor_model_parallel_world_size", lambda: 1)
+    path = tmp_path / "model.bin"
+    cfg = pair.config
+    cfg.hf_text_config.vocab_size = 128
+    torch.save(torch.full((128, 4), 128.), path)
+
+    def create(config):
+        model = torch.nn.Module()
+        model.embed_tokens = vocab.VocabParallelEmbedding(config.hf_text_config.vocab_size, 4)
+        return model
+
+    def load(model, config):
+        table = model.embed_tokens
+        table.weight_loader(table.weight, torch.load(path, weights_only=True))
+
+    linear_ipc(create, load)
+    _, loader = pair.start(fallback=True)
+    if first == "disk":
+        monkeypatch.setattr(loader, "_connect", _offline)
+    target = loader.load_model(pair.runtime, cfg)
+    assert (loader._cache_key is None) == (first == "disk")
+    weight = target.embed_tokens.weight
+    assert torch.all(weight[127] == 128)
+    cfg.hf_text_config.vocab_size = size
+    torch.save(torch.full((size, 4), 3.), path)
+    owner, fresh = pair.start(mode=mode)
+    assert owner.model.embed_tokens.weight.shape == weight.shape == (128, 4)
+    if size == 127:
+        assert torch.all(owner.model.embed_tokens.weight[127] == 0)
+        with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+            fresh.load_weights(target, cfg)
+        assert torch.all(weight == 128)
+        assert fresh._cache_key is None
+    else:
+        fresh.load_weights(target, cfg)
+        assert torch.all(weight == 3)
+
+
+@pytest.mark.parametrize("old", ["deepgemm_hipc_v1", "bolt"])
+@pytest.mark.parametrize("stage", ["same", "retry", "postprocess", "response", "constructor"])
+def test_minimax_layout_transition(pair, minimax_ipc, monkeypatch, old, stage):
+    other = "bolt" if old != "bolt" else "deepgemm_hipc_v1"
+    owner, client = minimax_ipc(old)
+    cfg = pair.config
+    if stage in ("same", "retry", "postprocess"):
+        pair.runtime.load_config = LoadConfig(load_format="auto")
+        retry = daemon.WeightCacheDaemon(pair.runtime, 0, 0, "unused")
+        key = retry.cache_key
+
+        def fail(*args):
+            raise RuntimeError("read failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pair.loader, "load_weights", fail)
+            with pytest.raises(RuntimeError, match="read failed"):
+                retry.get_model()
+        if stage == "same":
+            result = retry.get_model()
+            assert torch.equal(result.w13_weight_scale, owner.model.w13_weight_scale)
+            return
+        if stage == "retry":
+            cfg.hf_config.quantization_config["hcu_minimax_routed_backend"] = other
+        else:
+            process = daemon.native.process_weights_after_loading
+
+            def change(*args):
+                process(*args)
+                cfg.hf_config.quantization_config["hcu_minimax_routed_backend"] = other
+
+            monkeypatch.setattr(daemon.native, "process_weights_after_loading", change)
+        with pytest.raises(RuntimeError, match="quantization"):
+            retry.get_model()
+        assert retry.cache_key.quant_config_hash == key.quant_config_hash
+        return
+
+    if stage == "response":
+        request = client._request_state
+
+        def change(*args, **kw):
+            state = request(*args, **kw)
+            cfg.hf_config.quantization_config["hcu_minimax_routed_backend"] = other
+            return state
+
+        monkeypatch.setattr(client, "_request_state", change)
+    else:
+        create = ipc_loader.native.initialize_model
+
+        def change(**kw):
+            cfg.hf_config.quantization_config["hcu_minimax_routed_backend"] = other
+            return create(**kw)
+
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", change)
+    with pytest.raises(CacheConfigMismatchError, match="quantization"):
+        client.load_model(pair.runtime, cfg)
+    assert client._cache_key is None
+
+
+@pytest.mark.parametrize("stage", ["pack", "export", "mapping", "reload"])
+def test_minimax_resolved_packing(pair, minimax_ipc, monkeypatch, stage):
+    # Keep the HF config fixed. A parsed quantizer or packed layer can still
+    # disagree with it, even if both sides pass the config hash check.
+    owner, client = minimax_ipc("deepgemm_hipc_v1")
+    if stage == "pack":
+        process = daemon.native.process_weights_after_loading
+
+        def wrong_order(model, *args):
+            model.quant_method.quant_config.routed_backend = "bolt"
+            process(model, *args)
+
+        monkeypatch.setattr(daemon.native, "process_weights_after_loading", wrong_order)
+        with pytest.raises(RuntimeError, match="quantization"):
+            minimax_ipc("deepgemm_hipc_v1")
+        return
+    if stage == "mapping":
+        create = ipc_loader.native.initialize_model
+
+        def stale_method(**kw):
+            model = create(**kw)
+            model.quant_method.quant_config.routed_backend = "bolt"
+            return model
+
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", stale_method)
+    if stage == "reload":
+        model = client.load_model(pair.runtime, pair.config)
+        model.w13_weight_scale.fill_(7)
+        model._minimax31_expert_layout = "signed-high-nibble-first-interleaved-v1"
+        with pytest.raises(CacheConfigMismatchError, match="quantization"):
+            client.load_weights(model, pair.config)
+        assert torch.all(model.w13_weight_scale == 7)
+        return
+    if stage == "export":
+        owner.model._minimax31_expert_layout = "signed-high-nibble-first-interleaved-v1"
+    with pytest.raises(CacheConfigMismatchError, match="quantization"):
+        client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("field", ["rope", "bias", "tie", "pp", "vision", "missing"])
+def test_disk_reload_original_layout(pair, tables, monkeypatch, field):
+    from vllm import envs
+
+    cfg = pair.config
+    if field == "pp":
+        pair.runtime.parallel_config.pipeline_parallel_size = 2
+        cfg.hf_text_config.num_hidden_layers = 32
+        monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: NS(world_size=2, rank_in_group=0))
+        monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "15,17")
+    _, client = pair.start(fmt="pt", fallback=True)
+    monkeypatch.setattr(client, "_connect", _offline)
+    model = client.load_model(pair.runtime, cfg)
+    assert client._cache_key is None
+    model.first.data.fill_(7)
+    if field == "rope":
+        cfg.hf_text_config.rope_parameters = {"rope_theta": 1000}
+    elif field == "bias":
+        cfg.hf_text_config.mlp_bias = True
+    elif field == "tie":
+        cfg.hf_text_config.tie_word_embeddings = True
+    elif field == "pp":
+        monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "16,16")
+    elif field == "vision":
+        cfg.hf_config.vision_config.patch_size = 14
+    else:
+        del model._hcu_ipc_layout
+    _, fresh = pair.start(fmt="pt")
+    with pytest.raises(CacheConfigMismatchError, match="RoPE|bias|tie_word|PP layer|attention_layout|Missing"):
+        fresh.load_weights(model, cfg)
+    assert model.first.item() == 7
+    assert fresh._cache_key is None
+
+
+@pytest.mark.parametrize("field", ["vocab", "quantization"])
+def test_disk_layout_drift_during_load(pair, tables, monkeypatch, field):
+    _, client = pair.start(fmt="pt", fallback=True)
+    monkeypatch.setattr(client, "_connect", _offline)
+    disk = DefaultModelLoader.load_model
+
+    def changed(*args, **kw):
+        model = disk(*args, **kw)
+        if field == "vocab":
+            pair.config.hf_text_config.vocab_size = 127
+        else:
+            pair.config.quantization = "fp8"
+        return model
+
+    monkeypatch.setattr(DefaultModelLoader, "load_model", changed)
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout|quantization"):
+        client.load_model(pair.runtime, pair.config)
+    assert client._cache_key is None

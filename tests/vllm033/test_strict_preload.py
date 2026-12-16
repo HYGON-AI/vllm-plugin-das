@@ -3,6 +3,7 @@
 import threading
 
 import pytest
+from vllm.config import KernelConfig
 
 from hcu_vllm_das.strict_preload.protocol import GET_STATE, RELEASE
 
@@ -213,6 +214,7 @@ def test_watch_survives_build_and_never_reconnects_to_replacement(monkeypatch):
     owner = object.__new__(daemon.WeightCacheDaemon)
     owner.cache_key = key
     owner.model_config = config
+    owner.vllm_config = SimpleNamespace(kernel_config=KernelConfig())
     owner.generation = "original"
     owner.model = torch.nn.Linear(2, 2)
     owner._watchers = []
@@ -586,7 +588,9 @@ def test_mm_layout_checked_before_export(monkeypatch, options):
     partial = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False, **options))
     server = object.__new__(daemon.WeightCacheDaemon)
     server.model = torch.nn.Module()
-    server.model_config = NS(hf_config=NS(), hf_text_config=NS())
+    server.vllm_config = NS(kernel_config=KernelConfig())
+    server.model_config = NS(hf_config=NS(), hf_text_config=NS(), quantization=None,
+                             quantization_config=None)
     server.generation, server.role, server.global_rank = "test", "target", 0
     replies, exports = [], []
     monkeypatch.setattr(daemon, "send_msg", lambda conn, msg: replies.append(msg))
@@ -653,7 +657,9 @@ def test_local_torch_checkpoint_replacement(tmp_path, monkeypatch, suffix):
     assert original == _test_key(tmp_path)
     server = object.__new__(daemon.WeightCacheDaemon)
     server._checkpoint_model = str(tmp_path)
-    server.vllm_config, server.model_config = NS(), NS(model=str(tmp_path))
+    server.vllm_config = NS(kernel_config=KernelConfig())
+    server.model_config = NS(model=str(tmp_path), hf_config=NS(), quantization=None,
+                             quantization_config=None)
     server.cache_key = original
     monkeypatch.setattr(daemon, "prepare_ple", lambda *args: None)
 
@@ -704,7 +710,8 @@ def test_legacy_moec_rejected_after_postprocess(monkeypatch):
 
     monkeypatch.setattr(daemon.WeightCacheDaemon, "_load_model", load)
     server = object.__new__(daemon.WeightCacheDaemon)
-    server.vllm_config, server.model_config = NS(), NS()
+    server.vllm_config = NS(kernel_config=KernelConfig())
+    server.model_config = NS(hf_config=NS(), quantization=None, quantization_config=None)
     server.cache_key, server._checkpoint_model = _test_key(), "checkpoint"
     server.model = None
     with pytest.raises(UnsupportedQuantForIPCError):
@@ -729,6 +736,7 @@ def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary)
     cache, kernel = CacheConfig(), KernelConfig()
     owner = object.__new__(daemon.WeightCacheDaemon)
     owner.model_config = cfg
+    owner.vllm_config = NS(kernel_config=kernel)
     owner.cache_key = WeightCacheKey.from_model_config(
         cfg, 1, 0, cache_config=cache, kernel_config=kernel, load_format="pt"
     )

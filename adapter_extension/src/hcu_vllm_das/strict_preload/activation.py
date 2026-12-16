@@ -58,6 +58,10 @@ def _guard_shared_weights(context):
             "Cannot update shared zero_copy IPC weights in place. "
             "Use copy mode or load a private model from disk."
         )
+    if context.role == "target" and hasattr(model, "_hcu_ipc_quant_layout"):
+        from .ipc_loader import check_worker_layout
+
+        check_worker_layout(model, worker.vllm_config)
 
 
 def check_health():

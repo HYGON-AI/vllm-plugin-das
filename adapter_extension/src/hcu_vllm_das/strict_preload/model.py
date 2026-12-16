@@ -108,6 +108,24 @@ def quant_method_id(module):
     return (cls.__module__, cls.__qualname__)
 
 
+def packing_matches(model, model_config, *, processed):
+    """Check method-specific row order that tensor shape and dtype cannot express."""
+    if model_config.quantization != "slimquant_w4a8":
+        return True
+    from .protocol import _quant_config
+
+    config = _quant_config(model_config)
+    if hasattr(config, "to_dict"):
+        config = config.to_dict()
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        check = getattr(method, "ipc_packing_matches", None)
+        if check is not None and (not isinstance(config, dict)
+                                  or not check(layer, config, processed=processed)):
+            return False
+    return True
+
+
 def quant_layout(model):
     """Record only metadata, never retain pre-pack tensor storage."""
     return {name: (method, layout) for name, module, _, layout in local_tensors(model)

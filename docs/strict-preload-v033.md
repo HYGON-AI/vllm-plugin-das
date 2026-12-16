@@ -111,6 +111,20 @@ the layout changes observed while loading and packing. Initial mapping
 checks both the consumer's original layout and the exported packed layout
 for the same quantizer. Reload compares packed tensors directly.
 
+An IPC load and a successful disk fallback both record the model's logical
+vocabulary, attention geometry, linear biases, embedding sharing, resolved
+RoPE parameters, TP/PP placement, local layer range and multimodal tower
+layout. A disk fallback keeps no daemon key. A later loader compares its key
+with the model snapshot even if TP padding hides a vocabulary change.
+The Plugin also checks the snapshot through the Adapter's pre-mutation
+callback before target updates that bypass the IPC loader.
+
+The daemon validates the original quantization key on every construction
+attempt, after construction and processing, and before exporting handles.
+The consumer rechecks the key after receiving state and during mapping.
+MiniMax W4A8 also checks the resolved expert backend and processed row order.
+Restart the daemon if its quantization configuration changes.
+
 Models built by this loader, including disk fallbacks, retain the original
 quantization method, effective checkpoint and runtime quantization hash,
 MoE backend, linear backend and per-quantization overrides. Fresh and reused
