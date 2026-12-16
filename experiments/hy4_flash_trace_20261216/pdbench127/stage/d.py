@@ -76,6 +76,21 @@ def main():
     print(json.dumps(dict(launcher=os.getpid(), run=str(work), check=a.check_only)), flush=True)
     # The verified production wrapper installs SIGTERM/SIGINT handlers, creates
     # its own child process group, then waits for orderly worker teardown.
+    # Standalone decode includes genuine, chunked prefill. Do not specialize
+    # a new IndexPool for every growing sequence length during this phase.
+    src=Path('/home/chenhw5/vllmhcu033/experiments/hy4_flash_share_20261212/prepare_dynamic_indexpool.py')
+    digest=hashlib.sha256(src.read_bytes()).hexdigest()
+    if digest!='4bfc64e67b65cdb94b9f58055035a6d1db58bb54e737cd238ea5fd10fae37527':
+        raise ValueError("Recheck the IndexPool helper")
+    spec=importlib.util.spec_from_file_location('hy4_d_dynamic_indexpool',src)
+    helper=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.activate(os.environ, root)
+    kernels = Path(os.environ['PYTHONPATH'].split(os.pathsep)[0])/'hcu_adapter'/'kernels'
+    meta = dict(helper=digest,role='d',dynamic_scalars=True,
+                sources={name:hashlib.sha256((kernels/name).read_bytes()).hexdigest()
+                         for name in helper._FILES})
+    (root/'dynamic_indexpool.json').write_text(json.dumps(meta,indent=2))
     base.run("d", work, a.check_only)
 
 

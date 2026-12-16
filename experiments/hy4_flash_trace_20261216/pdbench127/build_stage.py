@@ -47,6 +47,22 @@ d=sub(d, '    leaf = "cli_check"', '''    from cold import OLD, allocate
     current["environment"] = {k:v.replace(OLD,str(cache)) if isinstance(v,str) else v
                               for k,v in current["environment"].items()}
     leaf = "cli_check"''')
+d=sub(d,'    base.run("d", work, a.check_only)', '''    # Standalone decode includes genuine, chunked prefill. Do not specialize
+    # a new IndexPool for every growing sequence length during this phase.
+    src=Path('/home/chenhw5/vllmhcu033/experiments/hy4_flash_share_20261212/prepare_dynamic_indexpool.py')
+    digest=hashlib.sha256(src.read_bytes()).hexdigest()
+    if digest!='4bfc64e67b65cdb94b9f58055035a6d1db58bb54e737cd238ea5fd10fae37527':
+        raise ValueError("Recheck the IndexPool helper")
+    spec=importlib.util.spec_from_file_location('hy4_d_dynamic_indexpool',src)
+    helper=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.activate(os.environ, root)
+    kernels = Path(os.environ['PYTHONPATH'].split(os.pathsep)[0])/'hcu_adapter'/'kernels'
+    meta = dict(helper=digest,role='d',dynamic_scalars=True,
+                sources={name:hashlib.sha256((kernels/name).read_bytes()).hexdigest()
+                         for name in helper._FILES})
+    (root/'dynamic_indexpool.json').write_text(json.dumps(meta,indent=2))
+    base.run("d", work, a.check_only)''')
 (base/'d.py').write_text(d)
 serve=sub(serve, "cache_root != Path('/model_copy/chenhw5/hy4_flash_pd_20261213/cache_v4')", "cache_root != ROOT.parent / 'cc' or cache_root.resolve()!=cache_root")
 serve=sub(serve, '    if opts.check_only:\n        os.environ.update(env)',"""    from cold import evidence

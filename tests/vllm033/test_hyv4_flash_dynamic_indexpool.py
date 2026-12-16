@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline tests of the two adapter files used by Flash IndexPool on P16."""
+"""Offline tests of the two adapter files used by Flash IndexPool on P16 and local D16 fills."""
 from pathlib import Path
 from types import SimpleNamespace as NS
 import hashlib
@@ -59,7 +59,7 @@ def test_indexpool_in_separate_process(tmp_path, mode):
 
 def _compare(torch, kernels):
     torch.manual_seed(37)
-    for width in (512, 513, 10240, 28096, 29952):
+    for width in (512, 513, 10240, 28096, 29952, 25536, 25920, 72576, 76672, 81920):
         n = 5
         lengths = torch.tensor([0, 1, 511, 512, width], dtype=torch.int32)
         scores = torch.randn(n, width + 7, dtype=torch.float32)[:, :width]
@@ -87,7 +87,7 @@ def _compare(torch, kernels):
             return out.view(torch.int32), scratch.view(torch.int32), selected
         baseline, actual = map(compute, kernels)
         assert all(torch.equal(x, y) for x, y in zip(baseline, actual))
-    print("Mask, score remapping and Top511 agree bit-for-bit across five layouts")
+    print("Mask, score remapping and Top511 agree bit-for-bit across ten layouts")
 
 
 def _compile(torch, kernels):
@@ -120,6 +120,9 @@ def _compile(torch, kernels):
               28160, 28224, 28736, 28800, 28864, 29120, 29184, 29248, 29312,
               29376, 29440, 29504, 29568, 29632, 29696, 29824, 29888, 29952,
               513, 512, 1)
+    # Local D16 prefill grows in chunks of 128 prompt tokens. The 4-way
+    # compressed logits are rounded to the next 64-column page.
+    widths = tuple(dict.fromkeys((*widths, *range(512, 81921, 64))))
     for index, pair in enumerate(zip(*kernels)):
         for changed, k in enumerate(pair):
             binder = create_function_from_signature(k.signature, k.params, backend)

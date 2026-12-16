@@ -2,7 +2,7 @@
   "render_stage/bin/local_route.py": "55738aca75b6129d035b42b7fb30b3e69d594109f24d9f8c67020c47b83a8f84",
   "render_stage/bin/vllm": "1763c6e32486fda31ed8d8e4311ed5b0e54745ba6c7479dd1026a98354a8e97c",
   "render_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
-  "render_stage/d.py": "86debafd0651ed17b36b4ed65884e56b38ecea1717fc30ac53ebbf918ec29ace",
+  "render_stage/d.py": "6c43aca9ae1c2ddab8cd6f9491b27b0fb16140c0e35cbf34a53c0903ad507d54",
   "render_stage/p.py": "e8cea31cb5957feee62d812b26f78fdec51dc517da7111cabbd763dfbcb91e1e",
   "render_stage/serve_role.py": "54fbd52d5e22b84adeda510018d831357335fe956e02a6014a6f7973e6f55225"
 }

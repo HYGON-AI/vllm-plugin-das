@@ -81,3 +81,11 @@ tokenizer.json 的第一层隔离每组一至三个数字。选择数字后紧�
 - 两个进程的第一份驱动记录都出现 triton_poi_fused_dynamic_scaled_int8_quant_mul_sigmoid_0。编译缓存显示该段读取 attention 的输出，计算 out 乘 sigmoid(gate)。两份记录均显示第二个指针没有对应的分配记录。元素总量 524288 等于 32 行乘 16384 列，符合分段图补齐后的规模。工作进程异常发生在客户端零成功导致工具报除零之前。
 - 直接返回的注意力输出来自图外的动态分配，分段回放的后续消费者要求输入位置保持不变。f610f2e2 在此模式切回由调用方分配的原路径，保留原本的 MLA 和 MegaMoE。尚需完整回放检查稳定性。修复没有把握解决所有可能的 VMFault。
 - make_fix.sh 将 f23d076 与该修复组合，校验实际加载模块，127 上 12 项 CPU 合同测试结果见 attention_cpu_tests.txt。pfix 使用原参数单独测试。此后的 P 参数实验都保留这个修复，ppacked 和 pcompact 另通过 make_combined.sh 保留已隔离的实验代码。D 的加载方式不变。
+
+## 单 D 实际 KV 预填的重复编译
+
+12 月 17 日 02:04，仅更新下一次冷启动的 D 入口，已经运行的 base256k/d 仍使用旧版 fcc59f2 中的 stage/d.py。该轮 01:47:47 就绪，02:04:26 首批预热还没完成，私有 Triton 目录中已有 202 个 _topk_live_scores.ttir。单 D 每批最多调度 128 个 token，随 KV 长度增长，IndexPool 使用的宽度和行跨度不断变化。
+
+下一次启动沿用 P 已有的 prepare_dynamic_indexpool.py，只将 _owned_logits_mask、_topk_live_scores、_indexpool_top511_output 的动态宽度和行跨度改为运行时参数。保留分块大小和固定步长，校验两个原文件与加载器指纹，在本次服务专用 PYTHONPATH 中生成覆盖文件，并保存 dynamic_indexpool.json。没有修改 vLLM 客户端、请求、分词文件、DP 路由、KV 预填或接受率。
+
+127 容器 CPU 检查通过，10 种宽度包括对齐和未对齐情形，结果逐位一致。模拟 1275 种宽度的 Triton 编译键，每个内核从 1275 个降到 1 个，另完成 gfx938 离线编译。记录见 checks/dyn_index/index_test.log 与 checks/dyn_d_cli.log。实际冷启动和预填时间须另计，同一桶下复测才可认定收益。
