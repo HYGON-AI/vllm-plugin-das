@@ -216,7 +216,7 @@ class SingleP:
             vals = sorted(r[key] for r in rows)
             m['mean_'+key] = statistics.mean(vals)
             m['p95_'+key] = vals[math.ceil(.95*n)-1]
-        m['latency_ok'] = m['mean_ttft_ms'] <= 7000
+        m['latency_ok'] = m['mean_ttft_ms'] < 7000
         m['throughput_ok'] = (m['input_tpm_per_card']>=self.target and
                               (m['miss_tpm_per_card'] or 0)>=self.miss_target)
         m['valid_internal_sample'] = not issues

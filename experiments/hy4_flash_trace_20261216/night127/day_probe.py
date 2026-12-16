@@ -12,7 +12,9 @@ HOME = Path('/root/chenhw5-hy4-20261216')
 ROLE = sys.argv[1]
 owner = json.loads((HOME / 'day.json').read_text())
 require(owner['role']==ROLE, 'wrong daytime role')
-end = dt.datetime(2026,12,16,18,53,tzinfo=TZ)
+extra = sys.argv[1:] == ["p", "--extra"]
+require(extra or sys.argv[1:] in (["p"], ["d"]), "bad options")
+end = dt.datetime(2026,12,16,18,55,30,tzinfo=TZ) if extra else dt.datetime(2026,12,16,18,53,tzinfo=TZ)
 require((end-now()).total_seconds()>60, 'late')
 signal.alarm(int((end-now()).total_seconds()))
 stop(owner,dry=True)
@@ -34,7 +36,9 @@ if ROLE == 'p':
     rows=[]
     for bucket in ['256k','1m']:
         case=client.SingleP(out,bucket)
-        for c in (8,case.c):
+        tiers = {'256k': (24,32,48), '1m': (12,)}[bucket] if extra else (8,case.c)
+        for c in tiers:
+            require((end-now()).total_seconds()>(90 if bucket=='1m' else 40),'too late for next tier')
             label='c'+str(c)
             case.prime(label)
             case.phase('warmup_'+label,10,min(c,10),586000)
