@@ -26,3 +26,7 @@ python3 -Bu check_mqa.py --stride 2015232 --repeat 5
 ## D 端 TopK
 
 [可复现的两档耗时和索引差分](topk/README.md) 涵盖原生 TopK、去掉重复掩码拷贝和准备阶段融合的独立测试。现有服务未替换 Adapter，也没有热更新正在使用的图。
+
+## D 端稀疏注意力 66 行
+
+[66 行 DSA 分拆](curve/README.md) 只作用于 H32 的 K2048 小批解码。十项图回放通过，未进入正式服务。注意数值及捕获开销。

@@ -158,6 +158,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_window_device = None
         self._hcu_pcp_swa_k512 = False
         self._hcu_p_h32 = self._hcu_d_h32 = self._hcu_d_swa_k512 = False
+        self._hcu_d_split66 = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -252,6 +253,9 @@ class FlashSparseImpl(CoreSinkImpl):
                 and getattr(spec, "num_speculative_tokens", None) == 5):
             self._hcu_d_h32 = (self.num_heads == 32
                                and os.environ.get("HCU_HY4_FLASH_D_H32") == "1")
+            self._hcu_d_split66 = (
+                self._hcu_d_h32 and os.environ.get("HCU_HY4_FLASH_D_SPLIT66") == "1"
+            )
             self._hcu_d_swa_k512 = (self.num_heads == 64
                                     and os.environ.get("HCU_HY4_FLASH_D_SWA_K512") == "1")
 
@@ -729,6 +733,19 @@ class FlashSparseImpl(CoreSinkImpl):
             q, kv_c_and_k_pe_cache, topk_indices
         )
         heads = q.shape[2]
+        if (use_small_heads and not use_window_prefix
+                and getattr(self, "_hcu_d_h32", False)
+                and getattr(self, "_hcu_d_split66", False)
+                and heads == 32 and q.shape[1] == 66 and topk_indices.shape[-1] == 2048):
+            # Re-enter the qualified H32 path with two smaller row counts.
+            # Each call creates its own scheduler and private index buffer.
+            left, left_lse = self._fp8_flash_mla_kernel(
+                q[:, :64], kv_c_and_k_pe_cache, topk_indices[:, :64], None
+            )
+            right, right_lse = self._fp8_flash_mla_kernel(
+                q[:, 64:], kv_c_and_k_pe_cache, topk_indices[:, 64:], None
+            )
+            return torch.cat((left, right), dim=1), torch.cat((left_lse, right_lse), dim=-1)
         padded = heads if use_small_heads else self.fp8_decode_padded_heads
         sinks = self._sinks_for_query(q, 2, padded)
         if use_small_heads:
