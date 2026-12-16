@@ -11,6 +11,7 @@ CHOICES={
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
    'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
    'prender':('p','HY4_RENDER_THREADS','4'),
+   'dgraph':('d','HY4_D_GRAPH_TRIAL','1'),
    'drender':('d','HY4_RENDER_THREADS','4'),
    'ppacked':('p','HCU_HY4_FLASH_P_PACKED_IDS','1'),
    'pcompact':('p','HCU_HY4_FLASH_P_MQA','compact'),
@@ -49,14 +50,16 @@ def inventory(fix=False,combined=False):
 
 
 def checked_stage(tag):
-    if not (tag.startswith("render_") or tag.startswith("trial_pcompact_")):
+    graph=tag.startswith('graph_dgraph_')
+    if not (graph or tag.startswith("render_") or tag.startswith("trial_pcompact_")):
         return ct.N / 'stage'
-    stage = ct.N / 'render_stage'
-    pins = json.loads(Path(__file__).with_name("render_stage.json").read_text())
+    key='graph_stage' if graph else 'render_stage'
+    stage = ct.N / key
+    pins = json.loads(Path(__file__).with_name(key+'.json').read_text())
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
               for f in stage.rglob('*') if f.is_file() and f.resolve()==f}
     ct.require(stage.resolve()==stage and active==pins and not any(f.is_symlink() for f in stage.rglob('*')),
-               'unverified render stage')
+               'unverified launch stage')
     return stage
 
 
@@ -81,7 +84,7 @@ def setup(choice,bucket):
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
     if flag=='HY4_SEGMENTED_PROMPT':
         opts.update(segmented_env())
-    elif role=='d' and flag!='HY4_RENDER_THREADS':
+    elif role=='d' and flag not in ('HY4_RENDER_THREADS','HY4_D_GRAPH_TRIAL'):
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     if role=='p':
         combined=choice in ('pcompact','ppacked')
@@ -103,6 +106,8 @@ def main():
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
     prefix='segment_' if 'HY4_SEGMENTED_PROMPT' in opts else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    if args.choice=='dgraph':
+        prefix='graph_'
     if args.choice=='pfix':
         prefix='fix_'
     tag=prefix+args.choice+'_'+args.bucket

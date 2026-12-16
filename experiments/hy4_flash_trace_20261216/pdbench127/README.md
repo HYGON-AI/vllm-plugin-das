@@ -109,3 +109,9 @@ dp_arrivals.py 对齐单机 16 份 Torch trace，按相邻 CPU execute_context �
 此表是容量反推，不计入客户成绩。分词后输入长度、实际命中率和各轮时长以 kit 输出为准。256K 的 848 和 1M 的 524 固定输出下，TPOT 上界分别按平均总时长除以 847 和 523 计算。仅通过 25 ms 的内部延迟线并不能保证单卡吞吐达标。要测更高并发，须由测试协议支持更大的回放集，不能篡改请求或减少物理卡数分母。
 
 d_meters.py 读取单 D 客户端保存的 server_metrics 前后快照与对应的客户端 JSON。每行同时列出客户端正式请求、包含预热的服务端请求、DP 副本分配、实际前缀命中、KV 重算、抢占和模拟草稿接受率。每请求分配到哪个 DP 副本与 MoE 专家分布是两个维度，不能用请求计数推断专家过载。
+
+## 单 D 草稿图对照准备
+
+graph_policy.py 从已核对的 eager 草稿入口中只移除 --eager-dfly-draft。这样恢复服务的 DFly 草稿图配置，原目标模型图保持开启。build_dgraph_stage.py 在独立目录 graph_stage 生成入口，校验清单 graph_stage.json。对照保持 DP16、EP16、DeepEP LL、目标 70% 和 DFly5 不变。新 D 入口都使用运行时 IndexPool 宽度。只有在明确选择 dgraph 的独立冷启动时启用。
+
+127 的 checks/graph_d_cli/cli_check/cli_checks/d16/checked_config_summary.json 配置检查通过。主模型与草稿的 enforce_eager 均为 false，命令逐项核对，差异为草稿策略和独立编译路径。检查结束时运行时报告 SharedSignalPool 警告，既有的 --check-only 也出现同一警告。此项仅验证参数可用，实际图捕获、GPU 稳定性和性能待测。
