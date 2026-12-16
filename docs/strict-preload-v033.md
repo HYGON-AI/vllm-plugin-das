@@ -36,6 +36,13 @@ With Channel INT8, explicit and inferred INT8 tables use the same shard
 checks. The producer checks local coverage of both weights and row scales.
 The consumer maps the two host allocations and rebuilds both UVA views.
 
+For private Qwen4Exp models, dense NCCL updates stage local PLE rows on
+the host until the Worker drains the broadcast. Whole tables and split
+shards share the same coverage checks. Each TP rank checks every row scale
+after conversion to the destination dtype, including rows owned by peers.
+Missing or duplicate rows and invalid scales reject the update before any
+staged PLE table is replayed. Disk and rank-specific loads check local rows.
+
 When embedding_across_dp is enabled, TP and DP ranks jointly select the PLE
 vocabulary range. An existing model cannot change its DP size or rank on
 reload. Rebuild it on the new rank even if the local table shape matches.

@@ -36,12 +36,27 @@ logger = init_logger(__name__)
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
-def _checkpoint_row_names(method):
+def _checkpoint_row_names(method, *, broadcast):
     # Core's exact IPC method validates scale values but not row coverage.
     # Use the same contract when inferred INT8 is loaded directly from disk.
     if type(method) is getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None):
         return ("weight", "weight_scale")
+    if broadcast and hasattr(method, "broadcast_row_names"):
+        return method.broadcast_row_names
     return getattr(method, "checkpoint_row_names", ())
+
+
+@torch.inference_mode()
+def _clear_broadcast_padding(session):
+    # Local replay bypasses Core's whole-table padding fill. Only after
+    # layerwise finish are the final (possibly inference) parameters live.
+    for table, names in session.get("padding", ()):
+        indices = table.shard_indices
+        rows = indices.org_vocab_end_index - indices.org_vocab_start_index
+        for name in names:
+            param = table.get_parameter(name)
+            if rows < param.shape[0]:
+                param[rows:].zero_()
 
 
 def _validate_checkpoint(model):
@@ -50,14 +65,20 @@ def _validate_checkpoint(model):
     validate_ple_checkpoint(model)
     update = getattr(model, "_hcu_ple_update_state", None)
     session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
+    broadcast = session.get("broadcast", False)
     completed = []
     for layer in model.modules():
         if not isinstance(layer, HcuQwen4NGramEmbedding):
             continue
         table = layer.ngram_embedding
-        names = _checkpoint_row_names(table.quant_method)
+        names = _checkpoint_row_names(table.quant_method, broadcast=broadcast)
         if names:
-            rows = session.get(layer, {}).get("rows")
+            state = session.get(layer, {})
+            rows = state.get("rows")
+            # The Worker drains all transfers before validation. An invalid
+            # late scale must reject the update before *any* table is replayed.
+            if state.get("invalid_scales") and torch.stack(state["invalid_scales"]).any():
+                raise ValueError("PLE checkpoint has invalid row scales")
             # A first disk load must supply the entire local table. Later
             # updates may omit it, but must be complete if they touch it.
             initial = (
@@ -69,9 +90,11 @@ def _validate_checkpoint(model):
             if initial or rows is not None:
                 _validate_row_intervals(
                     table, rows or {name: [] for name in names},
-                    broadcast=session.get("broadcast", False),
+                    broadcast=broadcast,
                 )
                 completed.append(layer)
+                if broadcast:
+                    session.setdefault("padding", []).append((table, names))
         layer._complete_hash_buffer_reload()
     # Core can write back as soon as one rank has all its rows. Replay
     # staged local slices only after checking every touched broadcast table.
@@ -100,6 +123,8 @@ def ple_weight_update(model, action):
             try:
                 if action == "abort":
                     restore_pending_reload(model)
+                elif action == "end":
+                    _clear_broadcast_padding(model._hcu_ple_update_state)
             finally:
                 end_ple_checkpoint(model)
                 del model._hcu_ple_update_state
@@ -348,8 +373,9 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         supplied_buffers = load_state.setdefault("buffers", set())
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
-        names = _checkpoint_row_names(embedding.quant_method)
-        broadcast = bool(names and scale_load and scale_load.get("broadcast"))
+        broadcast = bool(scale_load and scale_load.get("broadcast"))
+        names = _checkpoint_row_names(embedding.quant_method, broadcast=broadcast)
+        local_record = getattr(embedding.quant_method, "record_checkpoint_rows", None)
         if names:
             from .ple import record_row_interval
 
@@ -358,8 +384,10 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                 if "rows" not in load_state:
                     load_state["rows"] = {key: [] for key in names}
                 record_row_interval(load_state["rows"], table, name, *args, broadcast=broadcast)
+                if local_record is not None:
+                    local_record(table, name, *args)
         else:
-            record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
+            record_rows = local_record
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
             get_layerwise_info(embedding).restore_device = torch.device("cpu")
 
@@ -394,7 +422,6 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                         f"PLE embedding shard index {shard_index} exceeds "
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
-                embedding = self.ngram_embedding
                 parameter = embedding.get_parameter(parameter_name)
                 if isinstance(parameter, PerTensorScaleParameter):
                     _load_scalar_scale(
@@ -414,52 +441,66 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, *parameter.shape[1:])
-                if tuple(loaded_weight.shape) != expected_shape:
-                    raise ValueError(
-                        f"Shape mismatch for PLE embedding shard {shard_index}: "
-                        f"expected {expected_shape}, got "
-                        f"{tuple(loaded_weight.shape)}"
+                description = f"embedding shard {shard_index}"
+            elif (
+                broadcast and leaf_name in names and name == f"ngram_embedding.{leaf_name}"
+            ):
+                parameter_name = leaf_name
+                parameter = embedding.get_parameter(parameter_name)
+                checkpoint_start = 0
+                expected_rows = embedding.org_vocab_size
+                description = parameter_name
+            else:
+                if name == "ngram_embedding.weight_scale" and isinstance(
+                    embedding.weight_scale, PerTensorScaleParameter
+                ):
+                    _load_scalar_scale(
+                        embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
                     )
-                loaded.add(f"ngram_embedding.{parameter_name}")
-                if record_rows is not None:
-                    record_rows(
-                        embedding, parameter_name, checkpoint_start, expected_rows
-                    )
-                overlap = PLEVocabParallelEmbedding._compute_shard_overlap(
-                    embedding, checkpoint_start=checkpoint_start, checkpoint_rows=expected_rows,
+                    loaded.add(name)
+                    continue
+                if record_rows is not None and name in (
+                    "ngram_embedding.weight",
+                    "ngram_embedding.weight_scale",
+                ):
+                    parameter_name = name.removeprefix("ngram_embedding.")
+                    record_rows(embedding, parameter_name)
+                regular_weights.append((name, loaded_weight))
+                continue
+
+            expected_shape = (expected_rows, *parameter.shape[1:])
+            if tuple(loaded_weight.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for PLE {description}: "
+                    f"expected {expected_shape}, got {tuple(loaded_weight.shape)}"
                 )
-                if overlap is None:
-                    continue
-                if broadcast:
-                    # Packed receive buffers may be reused immediately. Keep
-                    # only owned rows, off device, until the transfer drains.
-                    local = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
-                    load_state.setdefault("pending", []).append((
-                        parameter, local.detach().to("cpu", copy=True),
-                        checkpoint_start + overlap.source_start,
-                    ))
-                    continue
+            loaded.add(f"ngram_embedding.{parameter_name}")
+            if record_rows is not None:
+                record_rows(embedding, parameter_name, checkpoint_start, expected_rows)
+            stage = broadcast and parameter_name in names
+            if stage and parameter_name == "weight_scale":
+                # Check the stored dtype on every rank, including non-local
+                # rows. Defer rejection until the Worker drains the transfer.
+                loaded_weight = loaded_weight.to(dtype=parameter.dtype)
+                invalid = (~torch.isfinite(loaded_weight) | (loaded_weight <= 0)).any()
+                load_state.setdefault("invalid_scales", []).append(invalid)
+            overlap = PLEVocabParallelEmbedding._compute_shard_overlap(
+                embedding, checkpoint_start=checkpoint_start, checkpoint_rows=expected_rows,
+            )
+            if overlap is None:
+                continue
+            if stage:
+                # Packed receive buffers may be reused immediately. Keep
+                # only owned rows, off device, until the transfer drains.
+                local = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
+                load_state.setdefault("pending", []).append((
+                    parameter, local.detach().to("cpu", copy=True),
+                    checkpoint_start + overlap.source_start,
+                ))
+            else:
                 parameter.weight_loader(
-                    parameter,
-                    loaded_weight,
-                    checkpoint_start=checkpoint_start,
+                    parameter, loaded_weight, checkpoint_start=checkpoint_start,
                 )
-                continue
-            if name == "ngram_embedding.weight_scale" and isinstance(
-                embedding.weight_scale, PerTensorScaleParameter
-            ):
-                _load_scalar_scale(
-                    embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
-                )
-                loaded.add(name)
-                continue
-            if record_rows is not None and name in (
-                "ngram_embedding.weight",
-                "ngram_embedding.weight_scale",
-            ):
-                record_rows(embedding, name.removeprefix("ngram_embedding."))
-            regular_weights.append((name, loaded_weight))
 
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))

@@ -303,6 +303,9 @@ def from_quant_config(
 class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     """Serialized INT8 or E4M3 rows with one scale per vocabulary entry."""
 
+    # Dense transfers need global coverage in addition to the local ledger.
+    broadcast_row_names = ("weight", "weight_scale")
+
     def __init__(self, storage_dtype: torch.dtype) -> None:
         if storage_dtype not in (torch.int8, torch.float8_e4m3fn):
             raise ValueError("Row-scaled PLE storage must be INT8 or E4M3")
