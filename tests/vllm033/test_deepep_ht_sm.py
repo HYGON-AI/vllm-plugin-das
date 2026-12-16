@@ -185,7 +185,8 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
             defer_input_quant,
         ):
             orig_defer_flags.append(defer_input_quant)
-            return token_data, None, "meta", expert_topk_ids, expert_topk_weights
+            x, scale = token_data if has_scales else (token_data, None)
+            return x, scale, "meta", expert_topk_ids, expert_topk_weights
 
     mod = ModuleType(deepep_ht_sm.HT_PREPARE_MODULE)
     mod.DeepEPHTPrepareAndFinalize = FakePrepare
@@ -221,6 +222,19 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
     assert out_x is empty and out_scale is None
     assert meta == "meta" and ids == "ids" and weights == "w"
     assert len(quant_calls) == 1
+
+    # A second quantization would discard these per-token scales.
+    q = torch.arange(64, dtype=torch.int8).reshape(4, 16)
+    scales = torch.tensor([[0.25], [0.5], [1.0], [2.0]])
+    for rows in (4, 0):
+        tokens = q[:rows], scales[:rows]
+        rx, rx_scale, meta, ids, weights = FakePrepare()._receiver(
+            None, True, tokens, "ids", 8, [rows], "w", None, qc_per_token, False
+        )
+        assert rx is tokens[0] and rx_scale is tokens[1]
+        assert meta == "meta" and ids == "ids" and weights == "w"
+        assert orig_defer_flags.pop() is True
+        assert len(quant_calls) == 1
 
     # Non-per-token quant falls straight through unchanged.
     qc_per_tensor = SimpleNamespace(

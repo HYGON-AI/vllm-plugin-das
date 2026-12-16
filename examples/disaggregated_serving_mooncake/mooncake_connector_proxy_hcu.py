@@ -322,14 +322,17 @@ def _validate_single_request(api: str, req_data: Any) -> None:
             )
     if api == "/v1/completions":
         prompt = req_data.get("prompt")
-        if (
-            isinstance(prompt, list)
-            and len(prompt) > 1
-            and not all(
-                isinstance(item, int) and not isinstance(item, bool)
-                for item in prompt
-            )
+        # Core appends embeddings and prompts to the same input batch.
+        # A flat token ID list represents a single prompt.
+        embeds = req_data.get("prompt_embeds")
+        num_inputs = len(embeds) if isinstance(embeds, list) else int(embeds is not None)
+        if isinstance(prompt, list) and not all(
+            isinstance(item, int) and not isinstance(item, bool) for item in prompt
         ):
+            num_inputs += len(prompt)
+        elif prompt is not None and prompt != []:
+            num_inputs += 1
+        if num_inputs > 1:
             raise HTTPException(
                 status_code=400,
                 detail="Mooncake PD proxy only supports a single prompt per request",
