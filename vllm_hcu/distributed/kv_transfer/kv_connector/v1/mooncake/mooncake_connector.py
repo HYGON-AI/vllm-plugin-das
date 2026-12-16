@@ -11,7 +11,7 @@ import time
 import weakref
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
@@ -186,6 +186,30 @@ class HCUEngineEntry:
     worker_addr: dict[int, dict[int, str]]
     pcp_size: int = 1
     enable_dsa_cache_layer_split: bool = False
+    # Logical sizes, before flattening TP x PCP. Older servers omit both.
+    tp_size: int | None = None
+    pp_size: int | None = None
+
+    def registration_complete(self) -> bool:
+        """Validate declared dimensions and wait for every expected rank."""
+        tp, pp = self.tp_size, self.pp_size
+        if tp is None and pp is None:
+            # Older producers only report addresses. The caller still checks
+            # their rank layout, but cannot discover an absent trailing rank.
+            return True
+        if type(tp) is not int or type(pp) is not int or min(tp, pp, self.pcp_size) <= 0:
+            raise ValueError("Mooncake requires positive TP, PP and PCP sizes")
+        expected = tp * (self.pcp_size if self.enable_dsa_cache_layer_split else 1)
+        for rank, stages in self.worker_addr.items():
+            if (
+                not 0 <= rank < tp * self.pcp_size
+                or (not self.enable_dsa_cache_layer_split and rank % self.pcp_size)
+                or any(not 0 <= stage < pp for stage in stages)
+            ):
+                raise ValueError("Mooncake rank outside declared producer topology")
+        return len(self.worker_addr) == expected and all(
+            len(stages) == pp for stages in self.worker_addr.values()
+        )
 
 
 def _validate_bootstrap_worker_topology(
@@ -208,6 +232,9 @@ def _validate_bootstrap_worker_topology(
     virtual_ranks = sorted(int(rank) for rank in worker_addr)
     if not virtual_ranks:
         raise ValueError("Mooncake bootstrap registered no virtual TP workers")
+    endpoints = [addr for stages in worker_addr.values() for addr in stages.values()]
+    if len(set(endpoints)) != len(endpoints) or not all(endpoints):
+        raise ValueError("Mooncake bootstrap requires a distinct address for each worker")
     if layer_split:
         if virtual_ranks != list(range(len(virtual_ranks))):
             raise ValueError(
@@ -253,6 +280,11 @@ def _validate_bootstrap_worker_topology(
 class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
     """Bootstrap server that records PCP topology per engine."""
 
+    def __init__(self, host: str, port: int, *, tp_size: int, pp_size: int):
+        super().__init__(host, port)
+        self.tp_size = tp_size
+        self.pp_size = pp_size
+
     def _register_routes(self):
         self.app.post("/register")(self.register_worker)
         self.app.get("/query", response_model=dict[int, HCUEngineEntry])(
@@ -267,19 +299,27 @@ class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
                 status_code=400,
                 detail=f"pcp_size must be positive, got {payload.pcp_size}",
             )
-        if payload.tp_rank < 0 or payload.pp_rank < 0:
+        if (
+            not 0 <= payload.tp_rank < self.tp_size * payload.pcp_size
+            or not 0 <= payload.pp_rank < self.pp_size
+            or (not payload.enable_dsa_cache_layer_split and payload.tp_rank % payload.pcp_size)
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "tp_rank and pp_rank must be non-negative, got "
+                    "Worker outside the producer topology: "
                     f"tp_rank={payload.tp_rank}, pp_rank={payload.pp_rank}"
                 ),
             )
 
+        if not payload.addr.strip():
+            raise HTTPException(status_code=400, detail="Missing worker address")
         if payload.dp_rank not in self.workers:
             self.workers[payload.dp_rank] = HCUEngineEntry(
                 engine_id=payload.engine_id,
                 worker_addr={},
+                tp_size=self.tp_size,
+                pp_size=self.pp_size,
                 pcp_size=payload.pcp_size,
                 enable_dsa_cache_layer_split=(
                     payload.enable_dsa_cache_layer_split
@@ -310,9 +350,11 @@ class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
                     f"layer_split={payload.enable_dsa_cache_layer_split}"
                 ),
             )
-        if payload.tp_rank not in dp_entry.worker_addr:
-            dp_entry.worker_addr[payload.tp_rank] = {}
-        tp_entry = dp_entry.worker_addr[payload.tp_rank]
+        if any(
+            payload.addr in stages.values() for stages in dp_entry.worker_addr.values()
+        ):
+            raise HTTPException(status_code=400, detail="Duplicate worker address")
+        tp_entry = dp_entry.worker_addr.setdefault(payload.tp_rank, {})
         if payload.pp_rank in tp_entry:
             raise HTTPException(
                 status_code=400,
@@ -338,7 +380,12 @@ class HCUMooncakeBootstrapServer(MooncakeBootstrapServer):
         return {"status": "ok"}
 
     async def query(self) -> dict[int, HCUEngineEntry]:
-        return self.workers
+        # A contiguous prefix (e.g. TP0 and TP1 of TP4) looks like a smaller
+        # complete group to legacy clients. Never publish such a prefix.
+        return {
+            rank: entry if entry.registration_complete() else replace(entry, worker_addr={})
+            for rank, entry in self.workers.items()
+        }
 
 
 @dataclass(frozen=True)
@@ -1965,7 +2012,9 @@ class MooncakeConnectorWorker:
             # Start bootstrap server on global rank 0.
             if should_launch_bootstrap_server(vllm_config):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
-                self.bootstrap_server = HCUMooncakeBootstrapServer("0.0.0.0", port)
+                self.bootstrap_server = HCUMooncakeBootstrapServer(
+                    "0.0.0.0", port, tp_size=self.tp_size, pp_size=self.pp_size
+                )
                 self.bootstrap_server.start()
 
         if not self.is_kv_producer:
@@ -3368,6 +3417,60 @@ class MooncakeConnectorWorker:
                 )
             )
 
+    async def _resolve_bootstrap(
+        self, engine: EngineId, addr: str, live: bool
+    ) -> HCUEngineEntry:
+        """Wait for the requested DP engine, independently of its peers."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        delay = 0.05
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Mooncake registration incomplete for {engine} at {addr}")
+            try:
+                data = await asyncio.wait_for(
+                    self._connect_to_prefiller_bootstrap(addr), timeout=remaining
+                )
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"Mooncake registration incomplete for {engine} at {addr}"
+                ) from exc
+            entries = [
+                entry for entry in data.values()
+                if isinstance(entry, dict) and entry.get("engine_id") == engine
+            ]
+            if len(entries) != 1:
+                raise ValueError(
+                    f"Expected one entry for engine {engine} at {addr}, got {len(entries)}"
+                )
+            entry = entries[0]
+            workers = {
+                int(tp): {int(pp): endpoint for pp, endpoint in ranks.items()}
+                for tp, ranks in entry["worker_addr"].items()
+            }
+            agent = HCUEngineEntry(
+                engine_id=engine,
+                worker_addr=workers,
+                pcp_size=int(entry.get("pcp_size", 1)),
+                enable_dsa_cache_layer_split=bool(entry.get("enable_dsa_cache_layer_split", False)),
+                tp_size=entry.get("tp_size"),
+                pp_size=entry.get("pp_size"),
+            )
+            if agent.registration_complete():
+                break
+            await asyncio.sleep(min(delay, max(0, deadline - loop.time())))
+            delay = min(1.0, delay * 2)
+
+        _validate_bootstrap_worker_topology(
+            workers, agent.pcp_size, agent.enable_dsa_cache_layer_split
+        )
+        # Publish before the shared task completes. Otherwise a new waiter
+        # could start another query between task retirement and cache fill.
+        if live:
+            self._remote_agents[engine, addr] = agent
+        return agent
+
     async def handle_new_engine_id(
         self,
         remote_engine_id: EngineId,
@@ -3375,15 +3478,14 @@ class MooncakeConnectorWorker:
     ):
         live = next((p for p in pull_metas.values() if any(p.local_block_ids)), None)
         addr = (live or next(iter(pull_metas.values()))).remote_bootstrap_addr
-        key = (remote_engine_id, addr)
-        agent = self._remote_agents.get(key)
+        agent = self._remote_agents.get((remote_engine_id, addr))
         if agent is None:
             # An earlier cleanup or another DP engine may have queried the
             # endpoint while this engine was still registering its ranks.
             query_key = (remote_engine_id, addr, live is not None)
             query = self._pending_bootstrap_queries.get(query_key)
             if query is None:
-                query = asyncio.create_task(self._connect_to_prefiller_bootstrap(addr))
+                query = asyncio.create_task(self._resolve_bootstrap(*query_key))
                 self._pending_bootstrap_queries[query_key] = query
 
                 def forget(done):
@@ -3395,29 +3497,7 @@ class MooncakeConnectorWorker:
                 query.add_done_callback(forget)
 
             # Cancelling one waiter must not cancel the shared HTTP request.
-            data = await asyncio.shield(query)
-            entries = [
-                entry for entry in data.values()
-                if isinstance(entry, dict) and entry.get("engine_id") == remote_engine_id
-            ]
-            if len(entries) != 1:
-                raise ValueError(
-                    f"Expected one entry for engine {remote_engine_id} at {addr}, "
-                    f"got {len(entries)}"
-                )
-            entry = entries[0]
-            workers = {
-                int(tp): {int(pp): endpoint for pp, endpoint in ranks.items()}
-                for tp, ranks in entry["worker_addr"].items()
-            }
-            pcp = int(entry.get("pcp_size", 1))
-            split = bool(entry.get("enable_dsa_cache_layer_split", False))
-            _validate_bootstrap_worker_topology(workers, pcp, split)
-            agent = HCUEngineEntry(remote_engine_id, workers, pcp, split)
-            # An abort can precede complete worker registration. Only a live
-            # request can populate the persistent cache for this engine.
-            if live is not None:
-                self._remote_agents[key] = agent
+            agent = await asyncio.shield(query)
 
         self.receive_kv(agent, pull_metas)
 

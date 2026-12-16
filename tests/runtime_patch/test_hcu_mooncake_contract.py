@@ -1940,6 +1940,33 @@ def test_shared_bootstrap_survives_initiator_cancellation(mooncake, receiver, bo
     asyncio.run(run())
 
 
+def test_same_route_is_cached_before_shared_bootstrap_task_retires(
+    mooncake, receiver, bootstrap_transport, monkeypatch,
+):
+    pulls = _live_bootstrap_batch(mooncake, ["good", "good"]).reqs_to_recv["remote"]
+    connect = receiver._connect_to_prefiller_bootstrap
+
+    async def query(addr):
+        if bootstrap_transport.queries:
+            raise RuntimeError("unexpected duplicate bootstrap")
+        result = await connect(addr)
+        # Queue another scheduler step just before the HTTP future completes.
+        # Its waiter can run after the done callback but before the first
+        # shielded caller resumes and dispatches its own transfer.
+        asyncio.create_task(receiver._start_load_kv({"remote": {"req-1": pulls["req-1"]}}))
+        return result
+
+    async def run():
+        monkeypatch.setattr(receiver, "_connect_to_prefiller_bootstrap", query)
+        await receiver._start_load_kv({"remote": {"req-0": pulls["req-0"]}})
+        await _drain_bootstrap(receiver)
+        assert await receiver.fetch_finished_recving_reqs() == {"req-0", "req-1"}
+        assert bootstrap_transport.queries == ["http://good/query"]
+        assert len(bootstrap_transport.sends) == 2
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("first_kind", ["cleanup", "other_engine"])
 def test_live_pull_does_not_join_an_older_partial_bootstrap(
     mooncake, receiver, bootstrap_transport, first_kind,
@@ -1989,7 +2016,107 @@ def test_live_pull_does_not_join_an_older_partial_bootstrap(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("invalid", ["other", "target", "missing", "ambiguous", "empty_pp"])
+@pytest.mark.parametrize("tp,pp,pcp,split,visible_tp,visible_pp", [
+    (4, 1, 1, False, 0, 0),  # new server hides an incomplete registration
+    (4, 1, 1, False, 1, 1),
+    (4, 1, 1, False, 2, 1),
+    (2, 2, 1, False, 2, 1),  # complete TP but missing the final PP stage
+    (2, 1, 2, False, 1, 1),  # replicated PCP registers virtual ranks 0 and 2
+    (2, 1, 2, True, 2, 1),   # only the first TP's PCP shards are registered
+])
+def test_first_live_bootstrap_waits_for_complete_producer_topology(
+    mooncake, receiver, bootstrap_transport, tp, pp, pcp, split, visible_tp, visible_pp,
+):
+    io = bootstrap_transport
+    handshake = Mock(side_effect=lambda size: list(range(size)))
+    receiver.transfer_topo.handshake_target_ranks = handshake
+    ranks = list(range(tp * pcp)) if split else [i * pcp for i in range(tp)]
+    expected = sorted(f"tcp://tp-{i}-pp-{j}" for i in ranks for j in range(pp))
+
+    async def topology(attempt):
+        visible = ranks[:visible_tp] if attempt == 1 else ranks
+        stages = visible_pp if attempt == 1 else pp
+        workers = {
+            str(i): {str(j): f"tcp://tp-{i}-pp-{j}" for j in range(stages)}
+            for i in visible
+        }
+        return {"0": dict(
+            engine_id="remote", tp_size=tp, pp_size=pp, pcp_size=pcp,
+            enable_dsa_cache_layer_split=split, worker_addr=workers,
+        )}
+
+    async def run():
+        io.topology = topology
+        for _ in range(2):
+            io.sends.clear()
+            await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["good"]))
+            assert sorted(addr for addr, _ in io.sends) == expected
+            assert await receiver.fetch_finished_recving_reqs() == {"req-0"}
+            assert not await receiver.fetch_finished_recving_reqs()
+            assert len(io.queries) == 2  # incomplete, complete, then cache hit
+        assert [call.args[0] for call in handshake.call_args_list] == [tp, tp]
+
+    asyncio.run(run())
+
+
+def test_incomplete_live_bootstrap_timeout_never_dispatches_partial_kv(
+    mooncake, receiver, bootstrap_transport, monkeypatch,
+):
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.01)
+
+    async def topology(attempt):
+        return {"0": dict(engine_id="remote", tp_size=4, pp_size=1,
+                          worker_addr={"0": {"0": "tcp://tp-0"}})}
+
+    async def run():
+        bootstrap_transport.topology = topology
+        await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["good"]))
+        assert not bootstrap_transport.sends and not receiver._remote_agents
+        assert not receiver.finished_recving_reqs
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="incomplete"):
+                await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+def test_bootstrap_server_hides_partial_dp_and_rejects_duplicate_endpoints(mooncake):
+    from fastapi import HTTPException
+
+    server = mooncake.HCUMooncakeBootstrapServer("127.0.0.1", 0, tp_size=2, pp_size=1)
+
+    async def register(dp, tp, pp=0, addr=None):
+        await server.register_worker(mooncake.HCURegisterWorkerPayload(
+            engine_id=f"e{dp}", dp_rank=dp, tp_rank=tp, pp_rank=pp,
+            addr=addr or f"tcp://dp-{dp}-tp-{tp}",
+        ))
+
+    async def run():
+        await register(0, 0)
+        await register(1, 0)
+        await register(1, 1)
+        for tp, pp, addr in [(2, 0, None), (1, 1, None), (1, 0, "tcp://dp-0-tp-0")]:
+            with pytest.raises(HTTPException) as exc:
+                await register(0, tp, pp, addr)
+            assert exc.value.status_code == 400
+        partial = await server.query()
+        assert (partial[0].tp_size, partial[0].pp_size) == (2, 1)
+        assert not partial[0].worker_addr
+        assert partial[1].worker_addr == {
+            0: {0: "tcp://dp-1-tp-0"}, 1: {0: "tcp://dp-1-tp-1"},
+        }
+        await register(0, 1)
+        assert (await server.query())[0].worker_addr == {
+            0: {0: "tcp://dp-0-tp-0"}, 1: {0: "tcp://dp-0-tp-1"},
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", [
+    "other", "target", "missing", "ambiguous", "empty_pp", "duplicate_endpoint",
+    "missing_tp", "missing_pp", "excess_tp", "excess_pp", "zero_tp", "negative_pp",
+])
 def test_bootstrap_validates_only_the_requested_engine(
     mooncake, receiver, bootstrap_transport, invalid,
 ):
@@ -1999,11 +2126,28 @@ def test_bootstrap_validates_only_the_requested_engine(
         valid = {"0": {"0": "tcp://ready"}, "1": {"0": "tcp://ready-1"}}
         partial = {"1": {"0": "tcp://starting"}}
         target = {"0": {}} if invalid == "empty_pp" else valid
+        target_entry = {"engine_id": "unrelated" if invalid == "missing" else "remote",
+                        "worker_addr": partial if invalid == "target" else target}
+        if invalid == "duplicate_endpoint":
+            target_entry.update(tp_size=2, pp_size=1, worker_addr={"0": valid["0"], "1": valid["0"]})
+        elif invalid == "missing_tp":
+            target_entry.update(pp_size=1)
+        elif invalid == "missing_pp":
+            target_entry.update(tp_size=2)
+        elif invalid == "excess_tp":
+            target_entry.update(tp_size=1, pp_size=1)
+        elif invalid == "excess_pp":
+            target_entry.update(tp_size=1, pp_size=1, worker_addr={"0": {
+                "0": "tcp://ready", "1": "tcp://unexpected",
+            }})
+        elif invalid == "zero_tp":
+            target_entry.update(tp_size=0, pp_size=1)
+        elif invalid == "negative_pp":
+            target_entry.update(tp_size=2, pp_size=-1)
         return {
             "0": {"engine_id": "remote" if invalid == "ambiguous" else "other",
                   "worker_addr": partial if invalid == "other" else valid},
-            "1": {"engine_id": "unrelated" if invalid == "missing" else "remote",
-                  "worker_addr": partial if invalid == "target" else target},
+            "1": target_entry,
         }
 
     async def run():
@@ -2014,6 +2158,7 @@ def test_bootstrap_validates_only_the_requested_engine(
             assert list(receiver._remote_agents) == [("remote", "http://good")]
         else:
             assert not io.sends and not receiver._remote_agents
+            assert io.queries == ["http://good/query"]
             with pytest.raises(RuntimeError, match="receive setup failed"):
                 await receiver.fetch_finished_recving_reqs()
 
