@@ -13,6 +13,15 @@ from types import SimpleNamespace as S
 import pytest
 
 
+_FP8 = pytest.mark.dsv4_fp8
+_ORDERS = [
+    ("mixed",),
+    pytest.param(("fp8",), marks=_FP8),
+    pytest.param(("mixed", "fp8"), marks=_FP8),
+    pytest.param(("fp8", "mixed"), marks=_FP8),
+]
+
+
 def optional_peer(monkeypatch):
     peer = os.environ.get("HCU_DSV4_PEER_SOURCE")
     if peer:
@@ -108,7 +117,7 @@ def fork_probe(callback):
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
-@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
+@pytest.mark.parametrize("order", _ORDERS)
 def test_inherited_active_runner_fails_closed_and_latches_in_child(publication, order):
     activate_order(publication, order)
     entries, token = publication.shared.require_publication()
@@ -134,7 +143,7 @@ def test_inherited_active_runner_fails_closed_and_latches_in_child(publication, 
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
-@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
+@pytest.mark.parametrize("order", _ORDERS)
 def test_child_can_activate_before_parent_publishes_any_runner(publication, order):
     if any(name not in publication.modules for name in order):
         pytest.skip('peer source not installed')
@@ -155,7 +164,7 @@ def quant_config(name):
         getattr(importlib.import_module("hcu_vllm_das.quantization." + module), cls))
 
 
-@pytest.mark.parametrize("order", [("mixed",), ("fp8",), ("mixed", "fp8"), ("fp8", "mixed")])
+@pytest.mark.parametrize("order", _ORDERS)
 def test_extension_activation_and_single_runner(publication, order):
     activate_order(publication, order)
     assert len(publication.runners._factories) == 1
@@ -173,6 +182,7 @@ def test_extension_activation_and_single_runner(publication, order):
 
 
 @pytest.mark.parametrize("order", [("mixed", "fp8"), ("fp8", "mixed")])
+@pytest.mark.dsv4_fp8
 def test_coactivation_health_rejects_foreign_replacement(publication, order):
     activate_order(publication, order)
     publication.registry.models["DeepseekV4ForCausalLM"] = object()
@@ -197,7 +207,7 @@ def test_config_name_alone_cannot_enable_channel_aliases(publication):
 
 
 @pytest.mark.parametrize("role", ["main", "draft"])
-@pytest.mark.parametrize("owner", ["mixed", "fp8", "core"])
+@pytest.mark.parametrize("owner", ["mixed", pytest.param("fp8", marks=_FP8), "core"])
 def test_model_alias_scope_uses_actual_quant_config(publication, monkeypatch, role, owner):
     if owner != "core" and owner not in publication.modules:
         pytest.skip("peer source not installed")
@@ -216,7 +226,7 @@ def test_model_alias_scope_uses_actual_quant_config(publication, monkeypatch, ro
     assert model.load_weights(iter(weights)) == ("core" if owner == "core" else "channel", tuple(weights))
 
 
-@pytest.mark.parametrize("owner,kind", [("mixed", "dsv4_slimquant"), ("fp8", "dsv4_channel_fp8")])
+@pytest.mark.parametrize("owner,kind", [("mixed", "dsv4_slimquant"), pytest.param("fp8", "dsv4_channel_fp8", marks=_FP8)])
 def test_both_quantizations_retain_owned_dspark_scope(publication, owner, kind):
     if owner not in publication.modules:
         pytest.skip("peer source not installed")

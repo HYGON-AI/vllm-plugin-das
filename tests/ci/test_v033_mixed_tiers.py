@@ -56,10 +56,12 @@ class MixedTierContracts(unittest.TestCase):
             return next(call for call in run.call_args_list if 'pytest' in call.args[0])
 
     def test_portable_filters_device_markers_in_mixed_files(self):
-        call = self.run_tier('portable')
-        command = call.args[0]
-        self.assertIn('-m', command[4:])
-        self.assertEqual(command[command.index('-m', 4) + 1], 'not hcu')
+        for shipped, expected in [(True, 'not hcu'), (False, 'not hcu and not dsv4_fp8')]:
+            with self.subTest(shipped=shipped), patch.object(Path, 'is_file', return_value=shipped):
+                call = self.run_tier('portable')
+                command = call.args[0]
+                self.assertIn('-m', command[4:])
+                self.assertEqual(command[command.index('-m', 4) + 1], expected)
 
     def test_cpu_tiers_hide_devices_without_disabling_upstream_triton_imports(self):
         # Core treats an empty mask as a deferred driver environment. '-1'

@@ -29,6 +29,16 @@ class HardwareClassificationTests(unittest.TestCase):
                     if other != tier:
                         self.assertNotIn(path, runner.test_files(other))
 
+    def test_external_assets_require_explicit_inputs(self):
+        for name, key in runner.EXTERNAL_INPUTS.items():
+            tier = 'portable' if key == 'HY4_PD_PROXY_PATH' else 'device-gfx938'
+            with self.subTest(name=name):
+                self.assertNotIn(name, runner.selected_files(tier, {}))
+                self.assertIn(name, runner.selected_files(tier, {key: '1'}))
+                self.assertNotIn(name, runner.test_files('device'))
+                if tier == 'device-gfx938':
+                    self.assertNotIn(name, runner.test_files('portable'))
+
     def test_workspace_and_masked_experts_are_native_contracts(self):
         for name in ('test_hy4_prefill_workspace_gpu.py', 'test_minimax31_ll_gpu.py'):
             with self.subTest(name=name):

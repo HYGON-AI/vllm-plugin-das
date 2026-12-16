@@ -59,6 +59,33 @@ def _has_hcu_contracts(path):
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
 
 
+EXTERNAL_INPUTS = {
+    'tests/vllm033/gfx938/test_v41_int8_projections.py': 'DSV41_W4A8_CHECKPOINT',
+    'tests/vllm033/gfx938/test_hy4_ihc_launch_gpu.py': 'RUN_HCU_HY4_IHC_GPU',
+    'tests/vllm033/test_hy4_standard_pd_proxy.py': 'HY4_PD_PROXY_PATH',
+}
+
+
+def selected_files(tier, environment):
+    """External assets are opt-in. Invalid configured paths must still fail."""
+    files = test_files(tier)
+    for name, key in EXTERNAL_INPUTS.items():
+        if name in files and not environment.get(key):
+            print(f'{tier}: {name} requires {key}', file=sys.stderr)
+            files.remove(name)
+    return files
+
+
+def portable_markers():
+    # Use the checkout so missing files in a built wheel still fail. Source
+    # overlays are tested separately: installed tests require RECORD ownership.
+    peer = ROOT / 'adapter_extension/src/hcu_vllm_das/dsv4_activation.py'
+    if peer.is_file():
+        return 'not hcu'
+    print('portable: standalone build without DSV4 channel-FP8 peer', file=sys.stderr)
+    return 'not hcu and not dsv4_fp8'
+
+
 def test_files(tier):
     if tier == 'source':
         return SOURCE_TESTS
@@ -140,7 +167,7 @@ def main():
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--junit', type=Path, default=Path('v033-results.xml'))
     args = parser.parse_args()
-    files = test_files(args.tier)
+    files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
     if not files:
@@ -179,11 +206,14 @@ def main():
                         '--no-build-isolation', '--force-reinstall',
                         str(ROOT / 'adapter_extension')], env=environment, cwd=ROOT, check=True)
         if args.tier == 'portable':
+            environment.pop('HCU_DSV4_PEER_SOURCE', None)
             environment['VLLM_TARGET_ROOT'] = installed_root
             _run_public_selector_cases(environment)
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
     markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
+    if args.tier == 'portable':
+        markers['portable'] = portable_markers()
     marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
     result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *files, *marker_args,
         '--strict-markers', '--junitxml', str(args.junit.resolve()),

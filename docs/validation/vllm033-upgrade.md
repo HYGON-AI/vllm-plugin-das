@@ -152,3 +152,34 @@ frozen evidence, not current model integration. Official v0.33 INT8 auto/triton
 owns model selection/conversion/construction; the corrected extension advertises
 only LightOp RMSNorm plus the separately registered Flash provider. Required
 AITER INT8 capability is unavailable until a supported public integration exists.
+
+### Standalone v0.33 CI inputs
+
+The portable job runs CPU cases from the mixed DeepSeek V4 prefill and
+decode suites. Their HCU cases run on gfx938. Every selected JUnit case
+must pass without a skip or xfail.
+
+The installed job selects the V4 channel-FP8 integration cases when
+`adapter_extension/src/hcu_vllm_das/dsv4_activation.py` ships in the
+checkout. An installed wheel missing that provider then fails validation.
+To test coactivation before both providers land, use a separate source
+run of `tests/vllm033/test_dsv4_coactivation.py` with
+`HCU_DSV4_PEER_SOURCE` pointing at the peer's `adapter_extension/src`.
+Source overlays cannot establish installed RECORD ownership.
+
+The following inputs enable additional suites in `tools/run_v033_ci.py`.
+Use `--list` with the same environment to check file selection. A missing
+input is reported separately and gives no coverage for that integration.
+
+| Tier | Input | Coverage |
+| --- | --- | --- |
+| portable | `HY4_PD_PROXY_PATH` | Canonical external proxy serialization |
+| device-gfx938 | `DSV41_W4A8_CHECKPOINT` | Target and draft output projections |
+| device-gfx938 | `RUN_HCU_HY4_IHC_GPU=1` and `HY4_TEST_MODEL_DIR` | HY4 layer 0 and 37 decoder replay |
+
+WO-A layout comparisons use the native projection in the same execution
+mode. The tests also bound native Graph versus eager drift by BF16 epsilon.
+For V4 decode scaled MM, changed scales must match the native Graph exactly.
+Any discrepant eager output is additionally checked against an FP64 dot
+product. Qwen4 mixed QSA checks both prefix batch shapes against FP64
+attention over the dequantized cache.

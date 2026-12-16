@@ -148,25 +148,22 @@ def test_qwen4_fp8_mixed_split_and_cudagraph_changed_input_replay():
         out=o_suf, k_scale=k_scale, v_scale=v_scale, kv_cache_dtype=cache_dtype,
     )
     out_split[n_prefix:].copy_(o_suf[:, :8])
-    if cache_dtype == "fp8_e5m2":
-        # gfx936 G8 rounding differs between 5 and 517 rows. Require exact
-        # repeatability for the same shape, then check both launches against
-        # the actual FP8 bytes with FP64 accumulation. For this seeded prefix
-        # the absolute budget is one BF16 step at 1/32.
-        prefix = torch.empty_like(q_mix[:n_prefix])
-        sparse_gqa_paged_attn_fp8_func(
-            q_mix[:n_prefix], k_cache, v_cache, idx_mix[:n_prefix], block_table,
-            t2r_mix[:n_prefix], out=prefix, k_scale=k_scale, v_scale=v_scale,
-            kv_cache_dtype=cache_dtype,
-        )
-        torch.testing.assert_close(out_split[:n_prefix], prefix, rtol=0, atol=0)
-        scores = q_mix[:n_prefix].double() @ k_deq[:2048].T * head_size**-0.5
-        reference = torch.softmax(scores, dim=-1) @ v_deq[:2048]
-        for result in (out_split, out_ref):
-            torch.testing.assert_close(result[:n_prefix].double(), reference, rtol=0, atol=2**-12)
-        torch.testing.assert_close(out_split[:n_prefix], out_ref[:n_prefix], rtol=0, atol=2**-12)
-    else:
-        torch.testing.assert_close(out_split[:n_prefix], out_ref[:n_prefix], rtol=0, atol=0)
+    # G8 rounding differs between 5 and 517 rows. Require exact
+    # repeatability for the same shape, then check both launches against
+    # the actual FP8 bytes with FP64 accumulation. For this seeded prefix
+    # the absolute budget is one BF16 step at 1/32.
+    prefix = torch.empty_like(q_mix[:n_prefix])
+    sparse_gqa_paged_attn_fp8_func(
+        q_mix[:n_prefix], k_cache, v_cache, idx_mix[:n_prefix], block_table,
+        t2r_mix[:n_prefix], out=prefix, k_scale=k_scale, v_scale=v_scale,
+        kv_cache_dtype=cache_dtype,
+    )
+    torch.testing.assert_close(out_split[:n_prefix], prefix, rtol=0, atol=0)
+    scores = q_mix[:n_prefix].double() @ k_deq[:2048].T * head_size**-0.5
+    reference = torch.softmax(scores, dim=-1) @ v_deq[:2048]
+    for result in (out_split, out_ref):
+        torch.testing.assert_close(result[:n_prefix].double(), reference, rtol=0, atol=2**-12)
+    torch.testing.assert_close(out_split[:n_prefix], out_ref[:n_prefix], rtol=0, atol=2**-12)
     torch.testing.assert_close(out_split[n_prefix:], out_ref[n_prefix:], rtol=1e-2, atol=1e-2)
 
     # 2. Bounded decode G12 CUDAGraph capture + 5 changed-input replays.

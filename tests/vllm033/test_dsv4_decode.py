@@ -701,11 +701,26 @@ def test_decode_scaled_mm_tiles(m):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = run()
+            native = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
         for _ in range(2):
             sa.uniform_(generator=gen)
             graph.replay()
             ref = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
-            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            torch.testing.assert_close(out, native, rtol=0, atol=0)
+            # Different Triton tiles can round the last BF16 bit differently.
+            # Keep Graph parity exact and audit every discrepant eager value
+            # against an independent FP64 dot product and both scales.
+            eager = run()
+            eps = torch.finfo(ref.dtype).eps
+            torch.testing.assert_close(native, ref, rtol=eps, atol=0)
+            torch.testing.assert_close(eager, ref, rtol=eps, atol=0)
+            i, j = torch.where((native != ref) | (eager != ref))
+            if i.numel():
+                lhs = a.view(torch.uint8)[i].view(a.dtype).double()
+                rhs = b.view(torch.uint8)[j].view(b.dtype).double()
+                exact = (lhs * rhs).sum(1) * sa[i, 0].double() * sb[j, 0].double()
+                for value in (native, eager, ref):
+                    torch.testing.assert_close(value[i, j].double(), exact, rtol=eps, atol=0)
 
 
 @pytest.mark.parametrize("n", [512, 1024, 2048])
