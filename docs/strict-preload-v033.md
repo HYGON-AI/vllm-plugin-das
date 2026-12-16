@@ -109,9 +109,18 @@ runtime buffers remain excluded.
 For quantizers that support preprocessed weights, the producer records
 the layout changes observed while loading and packing. Initial mapping
 checks both the consumer's original layout and the exported packed layout
-for the same quantizer. Reload compares packed tensors directly. Update and
-restart both ends together even though the state command remains v12.
-Different key inputs or missing packing metadata can prevent reuse.
+for the same quantizer. Reload compares packed tensors directly.
+
+Models built by this loader, including disk fallbacks, retain the original
+quantization method, effective checkpoint and runtime quantization hash,
+MoE backend, linear backend and per-quantization overrides. Fresh and reused
+loaders compare that snapshot with the requested key and live config before
+GET_STATE and again before the first write. A standalone reload without an
+active vLLM context uses the cached kernel settings. A quantized target
+without a snapshot requires a new model load. For example, switching MiniMax
+M3.1 W4A8 from HIPC split rows to Bolt interleaved rows requires rebuilding
+the model even when all tensor names, shapes and dtypes are identical.
+These checks are local to the consumer. The wire command remains v12.
 
 Primary files follow the model's own patterns and PT fallback policy.
 Both sides defer checkpoint hashing until selection, so explicit PT loading

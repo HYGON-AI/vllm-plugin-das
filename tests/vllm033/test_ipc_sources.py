@@ -2466,3 +2466,186 @@ def test_reload_protects_staged_readers(pair, tmp_path, linear_ipc, monkeypatch,
             client.load_weights(target, pair.config)
         assert torch.all(target.first == 7)
     assert torch.all(target.last == 8)
+
+
+@pytest.fixture
+def minimax_ipc(pair, tmp_path, linear_ipc, monkeypatch):
+    import sys
+
+    from hcu_vllm_das.quantization.minimax31 import MiniMax31W4A8MoEMethod
+
+    # Exercise both real postprocessors. Only the HIPC device packer is unavailable on CPU.
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(pack_w4a8_moe_hipc_weight=lambda x: x))
+    monkeypatch.setattr(MiniMax31W4A8MoEMethod, "get_fused_moe_quant_config", lambda *a: None)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
+    torch.save({}, tmp_path / "model.bin")
+    pair.config.quantization = "slimquant_w4a8"
+
+    def create(config):
+        layer = torch.nn.Module()
+        for name, rows in (("w13", 8), ("w2", 4)):
+            weight = torch.empty(1, rows, 2, dtype=torch.int8)
+            scale = torch.empty(1, rows, 1, dtype=torch.float32)
+            setattr(layer, name + "_weight", torch.nn.Parameter(weight, requires_grad=False))
+            setattr(layer, name + "_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+        backend = config.hf_config.quantization_config["hcu_minimax_routed_backend"]
+        layer.quant_method = MiniMax31W4A8MoEMethod(
+            NS(routed_backend=backend), NS(activation="swigluoai_uninterleave",
+                                           hidden_dim=4, intermediate_size_per_partition=4),
+        )
+        return layer
+
+    def load(layer, config):
+        for tensor in layer.parameters():
+            tensor.copy_(torch.arange(1, tensor.numel() + 1).reshape_as(tensor))
+
+    def process(layer, *args, **kwargs):
+        layer.quant_method.process_weights_after_loading(layer)
+
+    linear_ipc(create, load)
+    for module in (daemon.native, ipc_loader.native):
+        monkeypatch.setattr(module, "process_weights_after_loading", process)
+
+    def start(backend):
+        pair.config.hf_config.quantization_config = {"hcu_minimax_routed_backend": backend}
+        return pair.start()
+
+    return start
+
+
+@pytest.mark.parametrize("old", ["deepgemm_hipc_v1", "bolt"])
+@pytest.mark.parametrize("new", ["deepgemm_hipc_v1", "bolt"])
+@pytest.mark.parametrize("loader", ["fresh", "cached", "original"])
+def test_reload_minimax_packing(pair, minimax_ipc, old, new, loader):
+    _, original = minimax_ipc(old)
+    target = original.load_model(pair.runtime, pair.config)
+    owner, client = minimax_ipc(new)
+    if loader == "cached":
+        client.load_model(pair.runtime, pair.config)
+    elif loader == "original":
+        client = original
+    assert target.w13_weight_scale.shape == owner.model.w13_weight_scale.shape
+    assert target.w13_weight_scale.dtype == owner.model.w13_weight_scale.dtype
+    assert torch.equal(target.w13_weight_scale, owner.model.w13_weight_scale) == (old == new)
+    for tensor in target.parameters():
+        tensor.fill_(7)
+    if old != new:
+        key = client._cache_key
+        with pytest.raises(CacheConfigMismatchError, match="quant"):
+            client.load_weights(target, pair.config)
+        assert client._cache_key is key
+        assert all(torch.all(tensor == 7) for tensor in target.parameters())
+    else:
+        client.load_weights(target, pair.config)
+        for actual, expected in zip(target.parameters(), owner.model.parameters()):
+            assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("field", [
+    "quantization", "runtime", "text", "compression", "moe_backend",
+    "linear_backend", "linear_backend_per_quant",
+])
+def test_reload_quant_identity(pair, tmp_path, linear_ipc, monkeypatch, cached, field):
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
+    torch.save({}, tmp_path / "model.bin")
+    linear_ipc(lambda cfg: torch.nn.Linear(2, 2), lambda layer, cfg: layer.weight.data.fill_(1))
+    hf = pair.config.hf_config
+    hf.text_config = NS()
+    _, client = pair.start()
+    target = client.load_model(pair.runtime, pair.config)
+    target.weight.data.fill_(7)
+    if field == "quantization":
+        pair.config.quantization = "fp8"
+    elif field == "runtime":
+        pair.config.quantization_config = {"runtime": True}
+    elif field == "text":
+        hf.text_config.quantization_config = {"ignore": ["qkv_proj"]}
+    elif field == "compression":
+        hf.compression_config = {"ignore": ["qkv_proj"]}
+    else:
+        setattr(pair.runtime.kernel_config, field,
+                {"fp8": "aiter"} if field == "linear_backend_per_quant" else "aiter")
+    if not cached:
+        _, client = pair.start()
+    with pytest.raises(CacheConfigMismatchError, match="quant"):
+        client.load_weights(target, pair.config)
+    assert torch.all(target.weight == 7)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_reload_quant_drift_during_import(pair, minimax_ipc, monkeypatch, cached):
+    _, client = minimax_ipc("bolt")
+    target = client.load_model(pair.runtime, pair.config)
+    if not cached:
+        _, client = minimax_ipc("bolt")
+    for tensor in target.parameters():
+        tensor.fill_(7)
+    request = client._request_state
+
+    def change_config(*args, **kwargs):
+        state = request(*args, **kwargs)
+        entry = list(state.entries.values())[-1]
+        rebuild = entry.rebuild
+
+        def rebuild_last(*args):
+            pair.config.hf_config.quantization_config["hcu_minimax_routed_backend"] = "deepgemm_hipc_v1"
+            return rebuild(*args)
+
+        monkeypatch.setattr(entry, "rebuild", rebuild_last)
+        return state
+
+    monkeypatch.setattr(client, "_request_state", change_config)
+    with pytest.raises(CacheConfigMismatchError, match="quant"):
+        client.load_weights(target, pair.config)
+    assert all(torch.all(tensor == 7) for tensor in target.parameters())
+
+
+@pytest.mark.parametrize("new", ["bolt", "deepgemm_hipc_v1"])
+def test_reload_disk_fallback_packing(pair, minimax_ipc, monkeypatch, new):
+    minimax_ipc("deepgemm_hipc_v1")
+    _, client = pair.start(fallback=True)
+
+    def unavailable(timeout):
+        raise ConnectionRefusedError()
+
+    monkeypatch.setattr(client, "_connect", unavailable)
+    target = client.load_model(pair.runtime, pair.config)
+    assert client._cache_key is None
+    target.w13_weight_scale.fill_(7)
+    owner, fresh = minimax_ipc(new)
+    if new == "bolt":
+        with pytest.raises(CacheConfigMismatchError, match="quantization layout"):
+            fresh.load_weights(target, pair.config)
+        assert torch.all(target.w13_weight_scale == 7)
+    else:
+        fresh.load_weights(target, pair.config)
+        assert torch.equal(target.w13_weight_scale, owner.model.w13_weight_scale)
+
+
+def test_reload_missing_packing_snapshot(pair, minimax_ipc):
+    _, client = minimax_ipc("bolt")
+    target = client.load_model(pair.runtime, pair.config)
+    del target._hcu_ipc_quant_layout
+    target.w13_weight_scale.fill_(7)
+    with pytest.raises(CacheConfigMismatchError, match="Missing target quantization"):
+        client.load_weights(target, pair.config)
+    assert torch.all(target.w13_weight_scale == 7)
+
+
+def test_reload_interleaved_columns(monkeypatch):
+    from collections import defaultdict
+
+    regions = defaultdict(list)
+    matrix = torch.empty(16, 2048)
+    for i, column in enumerate(matrix.unbind(1)):
+        ipc_loader._record_region(regions, str(i), column, write=True)
+    probe = ipc_loader._overlapping_regions
+    monkeypatch.setattr(ipc_loader, "_overlapping_regions",
+                        lambda *a: pytest.fail("unexpected pairwise scan"))
+    ipc_loader._check_reload_regions(regions)
+    monkeypatch.setattr(ipc_loader, "_overlapping_regions", probe)
+    # The first block is in the next period, overlapping a later row.
+    ipc_loader._record_region(regions, "source", matrix[1:, 0], write=False)
+    with pytest.raises(CacheConfigMismatchError, match="storage overlap"):
+        ipc_loader._check_reload_regions(regions)

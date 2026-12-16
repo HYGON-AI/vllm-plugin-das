@@ -397,6 +397,46 @@ def defer_checkpoint(model_config):
     return view
 
 
+def _quant_config(model_config):
+    # Match get_quant_config in vLLM 0.33, including the CT fallbacks.
+    hf = model_config.hf_config
+    quant = getattr(hf, "quantization_config", None)
+    if quant is None:
+        quant = getattr(getattr(hf, "text_config", None), "quantization_config", None)
+    if quant is None:
+        quant = getattr(hf, "compression_config", None)
+    return quant
+
+
+def quant_config_hash(model_config):
+    return native._hash_quant_config(
+        quant_config=_quant_config(model_config),
+        runtime_quant_config=model_config.quantization_config,
+    )
+
+
+class QuantLayout(NamedTuple):
+    """Immutable packing identity, independent of the checkpoint path."""
+    quantization: str | None
+    quant_config_hash: str
+    moe_backend: str
+    linear_backend: str
+    linear_backend_per_quant: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def from_config(cls, model_config, kernel):
+        return cls(
+            model_config.quantization, quant_config_hash(model_config),
+            kernel.moe_backend, kernel.linear_backend,
+            tuple(sorted((kernel.linear_backend_per_quant or {}).items())),
+        )
+
+    @classmethod
+    def from_key(cls, key):
+        return cls(key.quantization, key.quant_config_hash, key.moe_backend,
+                   key.linear_backend, key.linear_backend_per_quant)
+
+
 @dataclass(frozen=True)
 class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
@@ -420,19 +460,10 @@ class WeightCacheKey(native.WeightCacheKey):
         use_v2_model_runner=False, sources=(), primary=PrimarySource(),
     ):
         fields = vars(key).copy()
-        # Mirror get_quant_config in vLLM 0.33 weight_utils. Core already
-        # hashes the top-level scheme, but omits both CT fallback locations.
-        hf = model_config.hf_config
-        if getattr(hf, "quantization_config", None) is None:
-            text = getattr(hf, "text_config", None)
-            quant = getattr(text, "quantization_config", None)
-            if quant is None:
-                quant = getattr(hf, "compression_config", None)
-            if quant is not None:
-                fields["quant_config_hash"] = native._hash_quant_config(
-                    quant_config=quant,
-                    runtime_quant_config=model_config.quantization_config,
-                )
+        # Core already fingerprints a top-level scheme.
+        if (getattr(model_config.hf_config, "quantization_config", None) is None
+                and _quant_config(model_config) is not None):
+            fields["quant_config_hash"] = quant_config_hash(model_config)
         # The daemon only knows primary selectors once create_model returns.
         if primary is not None:
             fields["checkpoint"] = (

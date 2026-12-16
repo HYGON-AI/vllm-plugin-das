@@ -30,7 +30,7 @@ from .model import (
 )
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
-    PrimarySource, model_identity, secondary_identity, secondary_sources,
+    PrimarySource, QuantLayout, model_identity, quant_config_hash, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
     close_entries, embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range, rotary_signature,
 )
@@ -168,6 +168,32 @@ def _check_embedding_aliases(model, state, model_config, *, initial=False):
         raise CacheConfigMismatchError("IPC embedding and output head aliases differ")
 
 
+def _check_quant_layout(model, model_config, key):
+    # Shapes and dtypes cannot distinguish packed rows such as MiniMax
+    # split vs interleaved gate/up. A fresh loader only knows the new key.
+    requested = QuantLayout.from_key(key)
+    original = getattr(model, "_hcu_ipc_quant_layout", None)
+    if original is None:
+        if key.quantization is not None or hasattr(model, "_hcu_ipc_pp_layers"):
+            raise CacheConfigMismatchError("Missing target quantization layout for IPC reload")
+        return  # Unquantized external model without an IPC snapshot.
+    if original != requested:
+        raise CacheConfigMismatchError("Target quantization layout differs from IPC reload key")
+
+    # A reused loader can still have the original key while its caller's
+    # config has changed. Standalone reload need not have a runtime context.
+    runtime = get_current_vllm_config_or_none()
+    if runtime is not None:
+        live = QuantLayout.from_config(model_config, runtime.kernel_config)
+    else:
+        live = requested._replace(
+            quantization=model_config.quantization,
+            quant_config_hash=quant_config_hash(model_config),
+        )
+    if live != original:
+        raise CacheConfigMismatchError("Active quantization layout changed during IPC reload")
+
+
 def _writable_layout(tensor):
     if tensor.is_meta or tensor.layout != torch.strided:
         return False
@@ -250,17 +276,50 @@ def _overlapping_regions(left, right):
     return False
 
 
+def _disjoint_columns(group):
+    # Sorted first blocks occupy separate columns within one shared
+    # period. All further blocks shift by whole periods, even for mixed
+    # strides. Otherwise leave the decision to the pairwise check.
+    end = group[0].start
+    period = 0
+    for view in group:
+        if view.start < end:
+            return False
+        end = view.start + view.width
+        for step, _ in view.axes:
+            period = math.gcd(period, step)
+    return end - group[0].start <= period
+
+
 def _check_reload_regions(regions):
     for views in regions.values():
-        active = []
-        for view in sorted(views, key=lambda v: v.start):
-            active = [prev for prev in active if prev.end > view.start]
-            for prev in active:
-                if (view.write or prev.write) and _overlapping_regions(prev, view):
-                    raise CacheConfigMismatchError(
-                        f"IPC reload storage overlap between {prev.name} and {view.name}"
-                    )
-            active.append(view)
+        ordered = sorted(views, key=lambda v: v.start)
+        # Isolate connected ranges so independent weights do not prevent
+        # the linear check for a large set of interleaved views.
+        first = 0
+        while first < len(ordered):
+            stop = first + 1
+            end = ordered[first].end
+            while stop < len(ordered) and ordered[stop].start < end:
+                end = max(end, ordered[stop].end)
+                stop += 1
+            if stop > first + 1:
+                group = ordered[first:stop]
+                if not _disjoint_columns(group):
+                    _check_region_pairs(group)
+            first = stop
+
+
+def _check_region_pairs(group):
+    active = []
+    for view in group:
+        active = [prev for prev in active if prev.end > view.start]
+        for prev in active:
+            if (view.write or prev.write) and _overlapping_regions(prev, view):
+                raise CacheConfigMismatchError(
+                    f"IPC reload storage overlap between {prev.name} and {view.name}"
+                )
+        active.append(view)
 
 
 def _check_tensor_layout(model, state, *, initial):
@@ -328,7 +387,11 @@ class IpcModelLoader(native.IpcModelLoader):
         # inherit a cached IPC identity for subsequent in-place reloads.
         self._cache_key = None
         with rollback_model_on_error(vllm_config, model_config):
-            return super()._fallback_load(vllm_config, model_config, prefix)
+            layout = QuantLayout.from_config(model_config, vllm_config.kernel_config)
+            model = super()._fallback_load(vllm_config, model_config, prefix)
+            if isinstance(model, torch.nn.Module):
+                model._hcu_ipc_quant_layout = layout
+            return model
 
     def load_model(self, vllm_config, model_config, prefix=""):
         self._cache_key = None
@@ -355,6 +418,7 @@ class IpcModelLoader(native.IpcModelLoader):
                 prepare_ple(vllm_config, model_config)
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
+                    model._hcu_ipc_quant_layout = QuantLayout.from_key(self._cache_key)
                     model._hcu_ipc_pp_layers = self._cache_key.pp_layers
                     model._hcu_ipc_rope_hash = state.loaded_rope_hash
                     model._hcu_ipc_attention_layout = self._cache_key.attention_layout
@@ -443,6 +507,7 @@ class IpcModelLoader(native.IpcModelLoader):
             _check_reload_regions(regions)
             # A slow device import can outlive the selected checkpoint.
             self._check_sources(model, model_config, self._cache_key)
+            _check_quant_layout(model, model_config, self._cache_key)
             with torch.inference_mode():
                 for target, source in staged:
                     # Match Core's inference-only reload. A regular copy_
@@ -459,6 +524,7 @@ class IpcModelLoader(native.IpcModelLoader):
         if target is not None:
             # A new loader may be paired with a model built under an older split.
             model, model_config = target
+            _check_quant_layout(model, model_config, cache_key)
             layout = getattr(model, "_hcu_ipc_attention_layout", cache_key.attention_layout)
             if layout != cache_key.attention_layout:
                 raise CacheConfigMismatchError("attention_layout changed before IPC reload")
