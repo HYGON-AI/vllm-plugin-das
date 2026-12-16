@@ -11,6 +11,160 @@ from contextlib import contextmanager
 
 
 _SPLIT_GROUP_COMPAT_MARKER = "_vllm_hcu_backend_compat"
+_PA_GRAPH_PREPARE_MARKER = "_vllm_hcu_pa_graph_preparation"
+
+
+def _qwen_pa_decode_model_supported(config: object) -> bool:
+    """Reject metadata-ineligible models before loading or reserving PA state."""
+    try:
+        model, parallel, cache = (
+            config.model_config, config.parallel_config, config.cache_config
+        )
+        return (
+            hasattr(cache, "kv_cache_memory_bytes")
+            and str(model.dtype) == "torch.bfloat16"
+            and model.get_head_size() == 256
+            and model.get_num_attention_heads(parallel) == 16
+            and model.get_num_kv_heads(parallel) == 2
+            and cache.cache_dtype == "fp8_e5m2"
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def install_qwen_pa_decode_graph_preparation() -> bool:
+    """Prepare the actual MRV2 capture stream outside CUDA graph capture.
+
+    MRV2 enters this module-local distributed context before its warmup and
+    explicitly passes that current stream to ``torch.cuda.graph``. Do not
+    replace the distributed context, stream, graph pool or Core implementation.
+    """
+    pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
+    if not pa.enabled():
+        return False
+    module = importlib.import_module("vllm.v1.worker.gpu.cudagraph_utils")
+    original = module.graph_capture
+    if getattr(original, _PA_GRAPH_PREPARE_MARKER, False):
+        return False
+
+    @contextmanager
+    @functools.wraps(original)
+    def graph_capture_with_pa(device):
+        with original(device=device) as capture_context:
+            if pa.graph_preparation_allowed(device):
+                pa.prepare_for_stream(device)
+            yield capture_context
+
+    setattr(graph_capture_with_pa, _PA_GRAPH_PREPARE_MARKER, True)
+    module.graph_capture = graph_capture_with_pa
+    return True
+
+
+def configure_qwen_pa_decode_worker(worker: object) -> None:
+    """Qualify after device binding; deny unproved concurrent graph ownership."""
+    pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
+    if not pa.enabled():
+        return
+    config = worker.vllm_config
+    parallel = config.parallel_config
+    allow_graphs = (
+        worker.use_v2_model_runner
+        and _qwen_pa_decode_model_supported(config)
+        # Core treats this value as an explicit KV budget, not free device
+        # memory. Keep that budget intact and retain native attention instead
+        # of allocating an additional unbudgeted capture workspace.
+        and config.cache_config.kv_cache_memory_bytes is None
+        and not parallel.enable_dbo
+        and config.speculative_config is None
+        and parallel.tensor_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.data_parallel_size == 1
+    )
+    # Core also permanently denies a second worker owner on the same device.
+    pa.configure_worker(worker.device, allow_graphs=allow_graphs)
+    if allow_graphs and pa.prepare_for_device(worker.device):
+        install_qwen_pa_decode_graph_preparation()
+
+
+def prepare_qwen_pa_decode_profile(model_runner: object) -> bool:
+    """Allocate the eager compute workspace inside Worker.memory_profiling."""
+    pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
+    if not pa.enabled() or not pa.prepare_for_device(model_runner.device):
+        return False
+    import torch
+
+    # main_stream is Core MRV2's cached execution stream, not an output-copy
+    # stream. Keep this permanent allocation in the existing profile peak.
+    with torch.cuda.device(model_runner.device), torch.cuda.stream(
+        model_runner.main_stream
+    ):
+        return pa.prepare_for_stream(model_runner.device)
+
+
+def profile_qwen_pa_decode_graph_memory(model_runner: object, profile) -> int:
+    """Drop temporary PA buffers only after Core destroys its profiling graphs."""
+    model_runner._hcu_pa_profile_workspace_bytes = 0
+    pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
+    if not pa.graph_preparation_allowed(model_runner.device):
+        return profile()
+    keep = pa.snapshot_prepared_streams(model_runner.device)
+    # On failure leave buffers alive: Core teardown may itself have failed.
+    # A successful return proves its clear_all_graphs/_teardown finally ran.
+    measured = profile()
+    created = pa.snapshot_prepared_streams(model_runner.device) - keep
+    if created:
+        workspace_bytes = len(created) * pa.workspace_size_bytes()
+        # Core includes the preparation once before its per-graph samples.
+        # Credit only bytes actually represented by the returned estimate.
+        model_runner._hcu_pa_profile_workspace_bytes = min(
+            workspace_bytes, max(int(measured), 0)
+        )
+        # This API synchronizes before releasing only the temporary streams.
+        pa.release_profile_workspaces(model_runner.device, keep)
+    return measured
+
+
+def reserve_qwen_pa_decode_graph_memory(worker: object, available: int) -> int:
+    """Reserve one real serial capture buffer if Core did not already budget it."""
+    config = worker.vllm_config
+    if (not _qwen_pa_decode_model_supported(config)
+            or config.cache_config.kv_cache_memory_bytes is not None):
+        return available
+    pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
+    if not pa.graph_preparation_allowed(worker.device):
+        return available
+    if (
+        config.model_config.enforce_eager
+        or config.compilation_config.cudagraph_mode.name == "NONE"
+        or not pa.prepare_for_device(worker.device)
+    ):
+        return available
+    # The admitted MRV2 path has one target manager, no DBO/speculator, and
+    # one graph_capture context per real capture_model(). Its new stream owns
+    # a separate buffer from the permanent eager compute workspace.
+    reserve = pa.workspace_size_bytes()
+    envs = importlib.import_module("vllm.envs")
+    if (
+        envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+        and getattr(worker, "cudagraph_memory_estimate", 0) > 0
+    ):
+        reserve -= min(
+            reserve,
+            getattr(worker.model_runner, "_hcu_pa_profile_workspace_bytes", 0),
+        )
+    if reserve:
+        available -= reserve
+        if available <= 0:
+            raise RuntimeError("PA512 capture workspace leaves no KV cache budget")
+        if hasattr(worker, "available_kv_cache_memory_bytes"):
+            worker.available_kv_cache_memory_bytes = available
+        importlib.import_module("vllm.logger").init_logger("vllm." + __name__).info(
+            "Reserved %d bytes for the PA512 capture-stream workspace; "
+            "KV cache budget is %d bytes", reserve, available
+        )
+    return available
 
 
 def install_split_group_backend_compat(distributed: object) -> bool:
@@ -198,10 +352,15 @@ def maybe_create_ubatch_slices(
 
 
 __all__ = [
+    "configure_qwen_pa_decode_worker",
     "create_sm_control_context_without_compute",
     "deep_gemm_has_sms_api",
     "install_split_group_backend_compat",
+    "install_qwen_pa_decode_graph_preparation",
     "maybe_create_ubatch_slices",
+    "prepare_qwen_pa_decode_profile",
+    "profile_qwen_pa_decode_graph_memory",
+    "reserve_qwen_pa_decode_graph_memory",
     "share_eagle_topk_buffer",
     "suppress_pp_v2_warmup_sample_broadcast",
 ]
