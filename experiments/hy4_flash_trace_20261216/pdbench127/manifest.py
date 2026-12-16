@@ -55,7 +55,10 @@ def cold_status():
     assert all(path/'cc' in Path(child).parents for child in meta['env'].values())
     if meta['preexisting_files']:
         return False
-    previous=work/'cold-'+role+'.json'
+    previous=work/('cold-'+role+'.json')
+    if previous.exists():
+        assert json.loads(previous.read_text()) == meta
+        return True
     with previous.open('x') as f:
         json.dump(meta,f,indent=2)
     return True

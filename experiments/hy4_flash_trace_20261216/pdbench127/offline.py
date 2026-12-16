@@ -30,6 +30,8 @@ for b in ['256k','1m']:
             chk=json.loads((n/('checked_'+role+'.json')).read_text())
             root=path if role=='p' else path/'local_d'
             args=[s.replace('@INSTANCE@',str(root)).replace('@CC@',str(path/'cc')) for s in chk]
+            cc=json.loads(args[args.index('--compilation-config')+1])['cache_dir']
+            (path/'cold.json').write_text(json.dumps(dict(role=role,cache=str(path/'cc'),compile=cc,env=dict(TRITON_CACHE_DIR=str(path/'cc/triton')),preexisting_files=[])))
             (path/'state.json').write_text(json.dumps(dict(role=role,phase='service_starting',argv=args,http_port=int(args[args.index('--port')+1]))))
-            subprocess.run([sys.executable,'-I',str(n/'manifest.py'),b,role,'offline',str(work),str(path)],check=True)
+            subprocess.run([sys.executable,'-I',str(n/os.getenv('TEST_MANIFEST','manifest.py')),b,role,'offline',str(work),str(path)],check=True)
             subprocess.run([sys.executable,'-I',kit,'validate-manifest','--profile','hy4-flash-'+b,str(work/'vendor_manifest.yaml')],check=True)
