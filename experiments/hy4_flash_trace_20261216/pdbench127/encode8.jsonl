@@ -1,0 +1,8 @@
+{"bucket": "1m", "workers": 8, "n": 5, "block_chars": 0, "ms": 571.887, "match": true, "edge_tests": 837, "token_count": 306492}
+{"bucket": "1m", "workers": 8, "n": 5, "block_chars": 65536, "ms": 196.289, "match": true, "edge_tests": 837, "token_count": 306492}
+{"bucket": "1m", "workers": 8, "n": 5, "block_chars": 32768, "ms": 182.383, "match": true, "edge_tests": 837, "token_count": 306492}
+{"bucket": "1m", "workers": 8, "n": 5, "block_chars": 16384, "ms": 174.239, "match": true, "edge_tests": 837, "token_count": 306492}
+{"bucket": "256k", "workers": 8, "n": 5, "block_chars": 0, "ms": 231.046, "match": true, "edge_tests": 837, "token_count": 103572}
+{"bucket": "256k", "workers": 8, "n": 5, "block_chars": 65536, "ms": 91.522, "match": true, "edge_tests": 837, "token_count": 103572}
+{"bucket": "256k", "workers": 8, "n": 5, "block_chars": 32768, "ms": 68.931, "match": true, "edge_tests": 837, "token_count": 103572}
+{"bucket": "256k", "workers": 8, "n": 5, "block_chars": 16384, "ms": 67.659, "match": true, "edge_tests": 837, "token_count": 103572}

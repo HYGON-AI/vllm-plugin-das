@@ -8,6 +8,7 @@ import signal
 import controller as ct
 
 CHOICES={
+   'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
    'prender':('p','HY4_RENDER_THREADS','4'),
    'drender':('d','HY4_RENDER_THREADS','4'),
    'ppacked':('p','HCU_HY4_FLASH_P_PACKED_IDS','1'),
@@ -48,12 +49,28 @@ def checked_stage(tag):
     return stage
 
 
+def segmented_env():
+    src=ct.N/'segment_bin'
+    pins = json.loads(Path(__file__).with_name('segment_bin.json').read_text())
+    live = {f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in src.iterdir()
+            if f.is_file() and f.resolve()==f}
+    ct.require(src.resolve()==src and live==pins and len(list(src.iterdir()))==len(live),
+               'Unreviewed parallel tokenizer')
+    # Preserve the original container PATH; prepend the isolated vllm executable.
+    path=ct.subprocess.check_output([ct.DOCKER,'exec',ct.CID_NAME,'printenv','PATH'], text=True, timeout=10).strip()
+    ct.require('/usr/local/bin' in path.split(':') and all(p.startswith('/') for p in path.split(':')),
+               'Unknown container path')
+    return {'PATH':str(src)+':'+path,'TOKENIZERS_PARALLELISM':'false'}
+
+
 def setup(choice,bucket):
     role,flag,value=CHOICES[choice]
     if choice=='pcompact' and bucket!='1m':
         raise ValueError('compact is qualified only on long inputs')
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
-    if flag!='HY4_RENDER_THREADS':
+    if flag=='HY4_SEGMENTED_PROMPT':
+        opts.update(segmented_env())
+    elif flag!='HY4_RENDER_THREADS':
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     if choice=='pcompact':
         opts['HY4_COMPACT_TRIAL']='1'
@@ -70,7 +87,7 @@ def main():
     args=parser.parse_args()
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
-    prefix='render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    prefix='segment_' if 'HY4_SEGMENTED_PROMPT' in opts else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
     tag=prefix+args.choice+'_'+args.bucket
     checked_stage(tag)
     ct.say('Candidate',tag,opts)

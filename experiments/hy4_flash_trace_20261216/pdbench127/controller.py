@@ -229,7 +229,7 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
-    if mode.startswith(('trial_', 'render_')):
+    if mode.startswith(('trial_', 'render_', 'segment_')):
         from run_candidate import setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         r,expected=setup(mode.split('_')[1],buckets[0])
@@ -267,6 +267,11 @@ def run_role(mode,name,buckets,options,hold):
             healthy(server,owner)
             rc=command(['/bin/bash',str(N/'trace.sh'),name,mode,str(path)],path/'trace.log',server,owner)
             say('Separate diagnostic profile',name,rc)
+        if options.get('HY4_SEGMENTED_PROMPT')=='1':
+            log=path/'services/p16/server.log'
+            activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
+            save(path/'segment_activation.json',verified=activated)
+            say('Segmented encoder activated',activated)
         if hold:
             save(path/'status.json',phase='ready_for_next_experiment',results=results)
             say('Awaiting next authorized experiment or stop with current service online')

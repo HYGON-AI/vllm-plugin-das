@@ -1,0 +1,16 @@
+#!/usr/local/bin/python3.12
+"""Isolated P server entry. Use the unmodified CLI, model, and tokenizer data."""
+import sys
+
+if __name__ == '__main__':
+    argv = sys.argv
+    if (argv[1]!='serve' or argv[2]!='/model_copy/Hy4-flash-Channel-INT4-w4a8'
+            or argv[argv.index('--port')+1]!='29420'
+            or argv[argv.index('--api-server-count')+1]!='1'
+            or argv[argv.index('--prefill-context-parallel-size')+1]!='16'
+            or argv[argv.index('--tokenizer')+1]!='/model_copy/chenhw5_hy4_night_20261216/ref_tokenizer'):
+        raise RuntimeError('Dedicated P experiment only')
+    from vllm.entrypoints.cli.main import main
+    from parallel_chat import install
+    install()
+    sys.exit(main())

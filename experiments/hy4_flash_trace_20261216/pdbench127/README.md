@@ -61,3 +61,14 @@ run_candidate.py 默认只校验配置。ppacked 比较长输入整理，pcompac
 使用 build_render_stage.py 生成独立的 render_stage 目录，与 render_stage.json 的哈希逐项比对。prender 和 drender 用原适配器，启动参数只新增 --renderer-num-workers 4。对照前保留基线入口及专属锁。P、D 均已在 127 容器用 --check-only 检查 CLI 和配置。pcompact 使用该目录，仅恢复经过验证的 compact 开关，不混入多线程改动。控制器和手工实验共用原目录中的 handover.py 和 kit.lock。只在这一轮预约内使用。
 
 request_breakdown.py 的客户端时间只覆盖正式请求。服务端时间来自每轮前后指标差，包含预热。服务端 TTFT 减去排队及 prefill 的剩余时间还包含模板处理、分词、进程间传输等环节，不能全部归入分词。单 token 输出可能在抓取运行中请求数前已完成，诊断用返回首 token 数的增量来检测预热结束。计分与诊断严格分离。
+
+### 分段分词候选 psegment
+
+适用范围只包括本次隔离服务端里的 Hy4-Flash 纯文本、长输入、只返回 token ID 的请求。HF 库、序列化词表及分词配置都要与验证版相同。没有跨请求缓存，不对原提示做截断或填充，也不改变客户的工具、请求和 KV 命中统计。
+
+tokenizer.json 的第一层隔离每组一至三个数字。选择数字后紧跟 ASCII 空格的位置，在空格前切开。数字序列在这里确定结束，已验证的 added tokens 均不含空格且不吸收左右空白，无归一化、无额外加前缀空格。只合并 token ID，不输出 offset。模型目录、版本、后端配置、提示类型不符合前提时不启用。库或词表变更后需要重新评审。正式启用时还保留第一条长请求对照，运行日志须出现 HY4 segmented prompt IDs verified。
+
+- parallel_encode.py 先离线验证边界，含 837 条测试，测 8 个 Rayon 线程的 encode_batch_fast。原始结果在 encode8.jsonl。
+- parallel_chat.py 使用有界 8 线程池，禁用嵌套 Rayon。在原有聊天模板渲染结束后处理完整的文本，所有请求独立。check_chat.py 验证两个桶各十条长请求、串并行一致性和回退条件。check_vllm_chat.py 经过容器内的 vLLM 模板入口检查另一个并发的两条样本。chat_cpu.jsonl、chat_vllm_checks.txt 保存原始记录。所有这些耗时是离线 CPU 对照。
+- segment_bin 目录下包含 parallel_encode.py、parallel_chat.py 和名为 vllm 的 segment_vllm 可执行入口，哈希见 segment_bin.json。psegment 只有单 P 实验启用，运行前重新核对可执行入口，基线、D 和用户目录中的主代码都不变。
+- paired_stats.py 只读已完成的 16 份 trace，写到独立 trace_check 目录。按卡均值报告，各 kernel 时间可能重叠。统计空隙时取各流时间区间的并集。

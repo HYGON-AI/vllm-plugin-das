@@ -1,0 +1,2 @@
+{"bucket": "1m", "n": 10, "same_ids": true, "full_ms": 883.22, "segmented_ms": 110.52, "concurrent_rps": 9.28}
+{"bucket": "256k", "n": 10, "same_ids": true, "full_ms": 335.4, "segmented_ms": 65.79, "concurrent_rps": 16.05}

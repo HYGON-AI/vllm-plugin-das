@@ -1,0 +1,5 @@
+HY4 segmented prompt IDs verified, 53 parts, 8 threads
+{"round": 1, "tokens": 306492, "match": true, "base_ms": 683.2, "trial_ms": 877.47}
+{"round": 1, "tokens": 103539, "match": true, "base_ms": 177.44, "trial_ms": 83.77}
+{"round": 2, "tokens": 306492, "match": true, "base_ms": 683.2, "trial_ms": 148.38}
+{"round": 2, "tokens": 103539, "match": true, "base_ms": 177.44, "trial_ms": 47.58}
