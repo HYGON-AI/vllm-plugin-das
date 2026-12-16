@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     VLLM_HCU_VISION_COORD: bool = False
     VLLM_HCU_VISION_FLAT_MLP: bool = False
     VLLM_HCU_QWEN35_QK: bool = False
+    VLLM_HCU_VISION_SPLIT_ROPE: bool = False
     VLLM_HCU_VISION_INLINE_ROPE: bool = False
     VLLM_HCU_VISION_AUTOTUNE_NORM: bool = False
     VLLM_HCU_USE_FLASH_ATTN: bool = False
@@ -359,6 +360,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HCU_VISION_COORD": lambda: _environment_flag(os.environ.get("VLLM_HCU_VISION_COORD", "False")),
     "VLLM_HCU_VISION_FLAT_MLP": lambda: _environment_flag(os.environ.get("VLLM_HCU_VISION_FLAT_MLP", "False")),
     "VLLM_HCU_QWEN35_QK": lambda: _environment_flag(os.environ.get("VLLM_HCU_QWEN35_QK", "False")),
+    "VLLM_HCU_VISION_SPLIT_ROPE": lambda: _environment_flag(
+        os.environ.get("VLLM_HCU_VISION_SPLIT_ROPE", "False")
+    ),
     "VLLM_HCU_VISION_INLINE_ROPE": lambda: _environment_flag(
         os.environ.get("VLLM_HCU_VISION_INLINE_ROPE", "False")
     ),

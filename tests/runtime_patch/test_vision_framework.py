@@ -153,12 +153,14 @@ def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected, au
 
 @pytest.mark.parametrize("tokens", [1, 7, 130])
 @pytest.mark.parametrize("trig_dtype", [torch.float32, torch.bfloat16])
-def test_inline_rope_bf16(tokens, trig_dtype):
+@pytest.mark.parametrize("split", [False, True])
+def test_inline_rope_bf16(tokens, trig_dtype, split):
     g = torch.Generator().manual_seed(792)
     y = torch.randn(tokens, 1, 3456, generator=g).bfloat16()
     phase = torch.randn(tokens, 36, generator=g)
     cos, sin = (fn(phase).to(trig_dtype) for fn in (torch.cos, torch.sin))
-    q, k, v = patch._rope_qkv(y, cos, sin)
+    rotate = patch._split_rope_qkv if split else patch._rope_qkv
+    q, k, v = rotate(y, cos, sin)
     raw = y.view(tokens, 3, 16, 72)
     for i, projected in enumerate((q, k)):
         src = raw[:, i].float()

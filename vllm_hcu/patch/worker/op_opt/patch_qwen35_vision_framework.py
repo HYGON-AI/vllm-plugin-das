@@ -99,14 +99,30 @@ def _rope_qkv(y, cos, sin):
     return q, k, qkv[:, :, 2].transpose(0, 1)
 
 
+def _split_rope_qkv(y, cos, sin):
+    """Expose two compact RoPE outputs without transposing a combined QK tensor."""
+    tokens = y.shape[0]
+    q, k, v = y.view(1, tokens, 3, 16, 72).unbind(2)
+    c = cos.view(1, tokens, 1, 36).float()
+    s = sin.view(1, tokens, 1, 36).float()
+
+    def rotate(x):
+        a, b = x.float().chunk(2, dim=-1)
+        z = torch.cat((a * c - b * s, a * s + b * c), dim=-1)
+        return z.to(x.dtype).contiguous()
+
+    return rotate(q), rotate(k), v
+
+
 def _rope_block(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                 max_seqlen, sequence_lengths, *, flat=False, flatq=False,
-                flatp=False, fc1_only=False):
+                flatp=False, fc1_only=False, split_rope=False):
     attn = self.attn
     n = self.norm1(x)
     y, _ = attn.qkv(n.reshape(-1, 1152) if flatq else n)
     y = y.view(x.shape[0], 1, -1)
-    q, k, v = _rope_qkv(y, rotary_pos_emb_cos, rotary_pos_emb_sin)
+    rotate = _split_rope_qkv if split_rope else _rope_qkv
+    q, k, v = rotate(y, rotary_pos_emb_cos, rotary_pos_emb_sin)
     context = attn.attn(
         query=q, key=k, value=v, cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen, sequence_lengths=sequence_lengths,
@@ -158,12 +174,14 @@ def _patch_block(module: ModuleType) -> bool:
                                             "max_seqlen", "sequence_lengths"))
         flat = henvs.VLLM_HCU_VISION_FLAT_MLP
         flatq = henvs.VLLM_HCU_VISION_FLAT_QKV
+        split_rope = getattr(henvs, "VLLM_HCU_VISION_SPLIT_ROPE", False)
         flatp = henvs.VLLM_HCU_VISION_FLAT_PROJ
         fc1_only = henvs.VLLM_HCU_VISION_FC1_ONLY
 
         def specialized(block, x, cu, c, s, longest, lengths):
             return _rope_block(block, x, cu, c, s, longest, lengths, flat=flat,
-                               flatq=flatq, flatp=flatp, fc1_only=fc1_only)
+                               flatq=flatq, flatp=flatp, fc1_only=fc1_only,
+                               split_rope=split_rope)
         rope_options = dict(options)
         if henvs.VLLM_HCU_VISION_COORD:
             rope_options["coordinate_descent_tuning"] = True
@@ -190,6 +208,8 @@ def _patch_block(module: ModuleType) -> bool:
             self, attention_cls, x, rotary_pos_emb_cos, rotary_pos_emb_sin
         ):
             inline_logger.info_once("Selected inline vision RoPE")
+            if split_rope:
+                inline_logger.info_once("Selected separate vision Q/K rotation")
             fn = compiled_rope
         return fn(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                   max_seqlen, sequence_lengths)
