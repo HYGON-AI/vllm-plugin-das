@@ -100,7 +100,7 @@ def _rope_qkv(y, cos, sin):
 
 
 def _rope_block(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
-                max_seqlen, sequence_lengths):
+                max_seqlen, sequence_lengths, *, flat=False):
     attn = self.attn
     y, _ = attn.qkv(self.norm1(x))
     q, k, v = _rope_qkv(y, rotary_pos_emb_cos, rotary_pos_emb_sin)
@@ -110,7 +110,10 @@ def _rope_block(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
     )
     projected, _ = attn.proj(context.transpose(0, 1).reshape_as(x).contiguous())
     x = x + projected
-    return x + self.mlp(self.norm2(x))
+    normed = self.norm2(x)
+    if flat:
+        return x + self.mlp(normed.view(-1, 1152)).view_as(x)
+    return x + self.mlp(normed)
 
 
 def _patch_block(module: ModuleType) -> bool:
@@ -146,8 +149,18 @@ def _patch_block(module: ModuleType) -> bool:
                                 positional=("self", "x", "cu_seqlens",
                                             "rotary_pos_emb_cos", "rotary_pos_emb_sin",
                                             "max_seqlen", "sequence_lengths"))
-        compiled_rope = torch.compile(_rope_block, backend="inductor", fullgraph=True,
-                                      dynamic=True, options=options)
+        flat = henvs.VLLM_HCU_VISION_FLAT_MLP
+        def specialized(block, x, cu, c, s, longest, lengths):
+            return _rope_block(block, x, cu, c, s, longest, lengths, flat=flat)
+        rope_options = dict(options)
+        if henvs.VLLM_HCU_VISION_COORD:
+            rope_options["coordinate_descent_tuning"] = True
+        compiled_rope = torch.compile(specialized, backend="inductor", fullgraph=True,
+                                      dynamic=True, options=rope_options)
+
+    if compiled_rope is not None:
+        from vllm.logger import init_logger
+        inline_logger = init_logger("vllm.hcu.vision")
 
     @functools.wraps(original)
     def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
@@ -164,6 +177,7 @@ def _patch_block(module: ModuleType) -> bool:
         if eligible and compiled_rope is not None and _can_inline_rope(
             self, attention_cls, x, rotary_pos_emb_cos, rotary_pos_emb_sin
         ):
+            inline_logger.info_once("Selected inline vision RoPE")
             fn = compiled_rope
         return fn(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                   max_seqlen, sequence_lengths)
