@@ -94,6 +94,16 @@ class _SnapshotPool:
                 self._free.append(row)
 
 
+class _SnapshotSource:
+    """One prefill allocation. A resumed transfer gets a fresh identity."""
+
+    def __init__(self, transfer_id: str, keys: set[tuple[int, int]]):
+        self.transfer_id = transfer_id
+        self.keys = keys
+        self.readers = 0
+        self.retired = False
+
+
 class Step5AuxManager:
     def __init__(self, worker: Any, indexers: dict[str, Any], kv_caches: dict):
         self.worker = worker
@@ -102,8 +112,10 @@ class Step5AuxManager:
             id(indexer): worker._layer_group_indices[name]
             for name, indexer in indexers.items()
         }
+        self._snapshot_groups = frozenset(self._indexer_groups.values())
         self.pools: dict[int, _SnapshotPool] = {}
-        self._sources: dict[str, list[list[int]]] = {}
+        self._sources: dict[str, _SnapshotSource] = {}
+        self._owners: dict[tuple[int, int], _SnapshotSource] = {}
         self._lock = threading.RLock()
         self._imports: dict[str, _ImportLease] = {}
         self._released_imports: set[str] = set()
@@ -247,17 +259,17 @@ class Step5AuxManager:
             if qlen <= 0 or lengths[row] <= 0:
                 continue
             first_block = int(table[row][0])
+            key = (group, first_block)
             with self._lock:
-                tracked = any(
-                    group < len(groups) and groups[group]
-                    and groups[group][0] == first_block
-                    for groups in self._sources.values()
-                )
-            if not tracked:
-                continue
+                source_owner = self._owners.get(key)
+                if source_owner is None or source_owner.retired:
+                    continue
+                if source_owner.readers:
+                    raise RuntimeError("Cannot overwrite a Step5 snapshot during transfer")
+                snapshot_row = pool.acquire(key)
             last_len = (lengths[row] - 1) % region + 1
             prefix = max(last_len - qlen, 0)
-            destination = pool.tensor[indexer.slot, pool.acquire((group, first_block))]
+            destination = pool.tensor[indexer.slot, snapshot_row]
             destination.zero_()
             if prefix:
                 source_row = pending[row]
@@ -273,37 +285,61 @@ class Step5AuxManager:
 
     def track_source(self, transfer_id: str, block_ids: list[list[int]]) -> None:
         groups = self.worker._logical_to_kernel_block_ids(block_ids)
+        # Sliding-window groups may recycle their first block during a
+        # live prefill. Only the indexer's own KV group identifies its tail.
+        keys = {
+            (group, groups[group][0]) for group in self._snapshot_groups
+            if group < len(groups) and groups[group]
+        }
         with self._lock:
             old = self._sources.get(transfer_id)
+            if old is not None and old.keys == keys and not old.retired:
+                return  # Chunked prefill can grow without changing the first block.
+            conflicts = {self._owners[key] for key in keys if key in self._owners}
             if old is not None:
-                changed = [
-                    previous if previous and (
-                        i >= len(groups) or not groups[i]
-                        or previous[0] != groups[i][0]
-                    ) else []
-                    for i, previous in enumerate(old)
-                ]
-                self._release_groups(changed)
-            self._sources[transfer_id] = groups
+                conflicts.add(old)
+            if any(source.readers for source in conflicts):
+                raise RuntimeError("Cannot rebind a Step5 snapshot during transfer")
+            for source in conflicts:
+                self._retire(source)
+            source = _SnapshotSource(transfer_id, keys)
+            self._sources[transfer_id] = source
+            for key in keys:
+                self._owners[key] = source
 
-    def _release_groups(self, groups: list[list[int]]) -> None:
-        released = set()
-        for name, indexer in self.indexers.items():
-            group = self.worker._layer_group_indices[name]
-            if group >= len(groups) or not groups[group]:
-                continue
-            key = (id(indexer.state), group, groups[group][0])
-            if key not in released:
-                self.pools[id(indexer.state)].release((group, groups[group][0]))
-                released.add(key)
-
-    def release(self, transfer_id: str) -> None:
-        if not self.worker.is_kv_producer:
+    def _retire(self, source: _SnapshotSource) -> None:
+        # Called under the manager lock. Never release a physical key that
+        # belongs to a different allocation, even if the transfer ID matches.
+        source.retired = True
+        if source.readers:
             return
+        if self._sources.get(source.transfer_id) is source:
+            del self._sources[source.transfer_id]
+        for key in source.keys:
+            if self._owners.get(key) is source:
+                del self._owners[key]
+                for pool in self.pools.values():
+                    pool.release(key)
+
+    def pin_source(self, transfer_id: str) -> _SnapshotSource:
         with self._lock:
-            groups = self._sources.pop(transfer_id, None)
-            if groups is not None:
-                self._release_groups(groups)
+            source = self._sources.get(transfer_id)
+            if source is None or source.retired:
+                raise RuntimeError("Step5 snapshot source is no longer available")
+            source.readers += 1
+            return source
+
+    def unpin_source(self, source: _SnapshotSource) -> None:
+        with self._lock:
+            source.readers -= 1
+            if source.retired and not source.readers:
+                self._retire(source)
+
+    def release(self, transfer_id: str, generation: _SnapshotSource | None = None) -> None:
+        with self._lock:
+            source = self._sources.get(transfer_id)
+            if source is not None and (generation is None or generation is source):
+                self._retire(source)
 
     def prepare_pull(self, pull_meta: Any) -> None:
         # Aborted-before-allocation requests still notify P to release its KV.
@@ -366,9 +402,15 @@ class Step5AuxManager:
             )
         pull_meta.dsa_aux = descriptors
 
-    def transfer_parameters(self, request_id: str, agent_meta: Any,
-                            source_groups: list[list[int]],
-                            target_groups: list[list[int]]) -> tuple[list[int], list[int], list[int]]:
+    def transfer_parameters(
+        self,
+        request_id: str,
+        agent_meta: Any,
+        source_groups: list[list[int]],
+        target_groups: list[list[int]],
+        *,
+        generation: _SnapshotSource | None = None,
+    ) -> tuple[list[int], list[int], list[int]]:
         # Each indexer's K/Z and summary are TP-replicated. When a D rank pulls
         # several P shards, one leader sends these bytes while all send main KV.
         ratio = self.worker.transfer_topo.tp_ratio(agent_meta.remote_tp_size)
@@ -415,7 +457,11 @@ class Step5AuxManager:
                 sources.append(summary.data_ptr() + source_block * stride)
                 targets.append(remote_base + target_block * stride)
                 sizes.append(count * stride)
-            row = self.pools[id(state)].get((group, src[0]))
+            key = (group, src[0])
+            with self._lock:
+                if generation is not None and self._owners.get(key) is not generation:
+                    raise RuntimeError("Step5 snapshot does not belong to this transfer")
+                row = self.pools[id(state)].get(key)
             snapshot = self.pools[id(state)].tensor[indexer.slot, row]
             sources += [snapshot[0].data_ptr(), snapshot[1].data_ptr()]
             targets += [tail_k, tail_z]

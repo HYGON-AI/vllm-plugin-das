@@ -9,6 +9,7 @@ import ctypes
 import importlib.util
 import logging
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -120,7 +121,7 @@ def test_model_runner_v2_binding_captures_before_deferred_start_load(aux):
     worker.is_kv_consumer = False
     connector = connector_type()
     connector.connector_worker = worker
-    metadata = SimpleNamespace(dsa_source_blocks={"x": [[7]]},
+    metadata = SimpleNamespace(dsa_source_blocks={"x": [[7]]}, dsa_preempted=set(),
                                reqs_not_processed=set(), reqs_to_recv={}, reqs_to_send={})
     # Runner V2 binds before forward, but calls start_load_kv after forward.
     connector.bind_connector_metadata(metadata)
@@ -148,7 +149,7 @@ def test_binding_releases_aborted_source_before_forward(aux):
     manager.pools[id(state)].acquire((0, 7))
     connector = connector_type()
     connector.connector_worker = worker
-    connector.bind_connector_metadata(SimpleNamespace(dsa_source_blocks={},
+    connector.bind_connector_metadata(SimpleNamespace(dsa_source_blocks={}, dsa_preempted=set(),
                                                       reqs_not_processed={"x"}, reqs_to_send={}))
     assert not manager._sources
     with pytest.raises(RuntimeError, match="no indexer tail"):
@@ -175,6 +176,7 @@ def _send_worker(worker_type, monkeypatch):
     send = SimpleNamespace(p_req_id="done", transfer_id="x", local_block_ids=[],
                            ready=asyncio.Event(), expire_time=float("inf"), sending=0)
     worker = SimpleNamespace(reqs_need_send={"x": send}, _pcp_dummy_sender=False,
+                             _retired_transfers=set(),
                              finished_sending_reqs=set(), _kv_send_error=None)
     worker.record_send_reqs = worker_type.record_send_reqs.__get__(worker)
     return worker, send
@@ -281,7 +283,7 @@ def test_completed_step5_send_is_published_before_forward_only_once(aux, monkeyp
                         lambda coro, loop: pending.append(coro))
     connector = connector_type()
     connector.connector_worker = worker
-    metadata = SimpleNamespace(dsa_source_blocks={"x": [[7]]}, reqs_not_processed=set(),
+    metadata = SimpleNamespace(dsa_source_blocks={"x": [[7]]}, dsa_preempted=set(), reqs_not_processed=set(),
                                reqs_to_recv={}, reqs_to_send={"done": ("x", [[7]])})
     connector.bind_connector_metadata(metadata)
     assert len(pending) == 1  # Before model forward.
@@ -550,6 +552,172 @@ def test_imported_tail_is_not_erased_by_deferred_cleanup_of_reused_block(aux):
     manager.prepare_pull(SimpleNamespace(d_req_id="d", local_block_ids=[[2]], num_prompt_tokens=5, dsa_aux={}))
     assert state._schedule.completed_slots == [slot + 1]
     assert slot in state.pending._row_of_slot
+
+
+@pytest.mark.parametrize("action", ["resume", "cancel", "release_while_sending", "same_step"])
+def test_preempted_prefill_cannot_recycle_new_owners_sending_tail(aux, action):
+    from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector as mc,
+    )
+
+    producer, state, indexers, pworker = make_manager(aux, True)
+    consumer, dstate, _, dworker = make_manager(aux, False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="step5")),
+        cache_config=SimpleNamespace(block_size=16),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnector", kv_role="kv_producer"),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, disable_hybrid_kv_cache_manager=True),
+    )
+    cache = SimpleNamespace(kv_cache_groups=[], has_mamba_layers=False)
+    scheduler = mc.MooncakeConnectorScheduler(config, "p", cache)
+    connector_type, _ = connector_lifecycle_methods()
+    connector = connector_type()
+    pworker._step5_aux = producer
+    connector.connector_worker = pworker
+
+    def bind(preempted=None, scheduled=None):
+        meta = scheduler.build_connector_meta(SimpleNamespace(
+            finished_req_ids=set(), preempted_req_ids=preempted,
+            num_scheduled_tokens=scheduled or {},
+        ))
+        connector.bind_connector_metadata(SimpleNamespace(**vars(meta)))
+        return meta
+
+    def capture(name, block, value, preempted=None):
+        req = SimpleNamespace(
+            request_id=f"p-{name}", num_prompt_tokens=5,
+            kv_transfer_params=dict(transfer_id=name, do_remote_decode=True),
+        )
+        blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ([block],))
+        scheduler.update_state_after_alloc(req, blocks, 0)
+        bind(preempted, {req.request_id: 5})
+        state.step_cache.clear()
+        md = SimpleNamespace(query_start_loc=torch.tensor([0, 5]),
+                             seq_lens=torch.tensor([5]), block_table=torch.tensor([[block]]))
+        plan = SimpleNamespace(decode=False, spec=False,
+                               requests=[SimpleNamespace(row=0, pending_row_in=-1)])
+        for indexer in indexers.values():
+            values = torch.full((5, 1, 4), value + indexer.slot, dtype=state.dtype)
+            producer.capture(indexer, md, plan, values, values + 1)
+        return req
+
+    old = capture("a", 7, 11)
+    first_generation = producer._sources["a"]
+    if action == "same_step":
+        old = capture("a", 7, 12, {old.request_id})
+        assert scheduler._snapshots[old.request_id] == "a"
+        assert producer._sources["a"] is not first_generation
+        producer.release("a", first_generation)
+        assert producer.pools[id(state)].get((0, 7)) >= 0
+    current = capture("b", 7, 22, {old.request_id})
+    assert old.request_id not in scheduler._snapshots
+    assert "a" not in producer._sources
+    generation = producer._sources["b"]
+    current.status = mc.RequestStatus.FINISHED_LENGTH_CAPPED
+    assert scheduler.request_finished(current, ([7],)) == (True, None)
+    pworker.start_load_kv = lambda metadata: None
+    bind()
+    assert producer._sources["b"] is generation
+    pull = SimpleNamespace(d_req_id="d", local_block_ids=[[2]], num_prompt_tokens=5)
+    consumer.prepare_pull(pull)
+    peer = SimpleNamespace(remote_tp_size=4, remote_tp_rank=0, remote_hostname="d",
+                           remote_port=1234, dsa_aux={"d": pull.dsa_aux},
+                           req_blocks={"d": ("b", [[2]])})
+    worker = object.__new__(mc.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._step5_aux = producer
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())])
+    worker._sender_executor = None
+    entry = mc.SendBlockMeta("p-b", "b", [[7]], asyncio.Event())
+    worker.reqs_need_send = {"b": entry}
+    worker._retired_transfers = mc._RetiredTransfers()
+    worker.finished_sending_reqs = set()
+    started, resume = threading.Event(), threading.Event()
+
+    def delayed_write(session, sources, targets, sizes):
+        started.set()
+        assert resume.wait(5)
+        copy_registered(pworker, dworker, (sources, targets, sizes))
+        return 0
+
+    worker._send_blocks = delayed_write
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        task = asyncio.create_task(worker._send_ready_batch(
+            [("d", entry)], peer, [], [], [0], mc.MooncakeXferResponseStatus.FINISH,
+        ))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            if action in ("resume", "same_step"):
+                capture("a", 8, 44)
+            elif action == "cancel":
+                old.status = mc.RequestStatus.FINISHED_ABORTED
+                scheduler.request_finished(old, ())
+                bind()
+            else:
+                producer.release("b")
+            capture("c", 9, 33)
+        finally:
+            resume.set()
+            response = await task
+        assert response.ok_reqs == ["d"]
+        row = dstate.pending._row_of_slot[4]
+        for layer in range(2):
+            for tensor, value in ((dstate.pending_key, 22), (dstate.pending_z, 23)):
+                tail = tensor[layer, row]
+                expected = torch.zeros_like(tail)
+                expected[:5].fill_(value + layer)
+                assert torch.equal(tail.view(torch.uint8), expected.view(torch.uint8))
+        assert (0, 7) not in producer.pools[id(state)]._rows
+
+    asyncio.run(run())
+
+
+def test_reused_sliding_window_block_does_not_retire_an_indexer_snapshot(aux):
+    manager, state, _, _ = make_manager(aux, True)
+    pool = manager.pools[id(state)]
+    manager.track_source("a", [[7], [10]])
+    row = pool.acquire((0, 7))
+    generation = manager.pin_source("a")
+    try:
+        # Only group zero has indexers. The SWA group can recycle block 10.
+        manager.track_source("b", [[8], [10]])
+        other = pool.acquire((0, 8))
+        assert row != other
+        assert manager._sources["a"] is generation
+        manager.release("a")
+        assert pool.get((0, 7)) == row
+        assert pool.get((0, 8)) == other
+    finally:
+        manager.unpin_source(generation)
+    assert (0, 7) not in pool._rows
+    assert pool.get((0, 8)) == other
+
+
+def test_retired_generation_cannot_read_or_release_a_reused_snapshot(aux):
+    manager, state, _, _ = make_manager(aux, True)
+    pool = manager.pools[id(state)]
+    manager.track_source("a", [[7]])
+    pool.acquire((0, 7))
+    first = manager.pin_source("a")
+    second = manager.pin_source("a")
+    manager.release("a")
+    manager.unpin_source(first)
+    with pytest.raises(RuntimeError, match="during transfer"):
+        manager.track_source("b", [[7]])
+    manager.unpin_source(second)
+    manager.track_source("a", [[7]])
+    new_row = pool.acquire((0, 7))
+    manager.release("a", first)
+    assert pool.get((0, 7)) == new_row
+    consumer, _, _, _ = make_manager(aux, False)
+    pull = SimpleNamespace(d_req_id="d", local_block_ids=[[2]], num_prompt_tokens=5)
+    consumer.prepare_pull(pull)
+    peer = SimpleNamespace(remote_tp_size=4, dsa_aux={"d": pull.dsa_aux})
+    with pytest.raises(RuntimeError, match="does not belong"):
+        manager.transfer_parameters("d", peer, [[7]], [[2]], generation=first)
 
 
 def test_snapshot_keys_preserve_kv_group_identity(aux):
