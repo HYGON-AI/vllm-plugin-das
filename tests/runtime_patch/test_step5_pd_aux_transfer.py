@@ -733,8 +733,11 @@ def test_cancelled_import_stays_reserved_until_dma_finishes(aux,eager):
         assert state.pending.is_reserved(slot,owner)
     manager.finish_pulls(set(),{'request'})
     assert state.pending.is_reserved(slot,owner)
+    assert not manager.take_released_imports()
     manager.finish_pulls({'request'},set())
     assert slot not in state.pending._row_of_slot and not manager._imports
+    assert manager.take_released_imports() == {"request"}
+    assert not manager.take_released_imports()
 
 
 @pytest.mark.parametrize('eager', [False, True])
@@ -745,15 +748,39 @@ def test_ready_import_waits_for_consumption_and_stale_cleanup_cannot_release_reu
     old=manager._imports['request'].owner;slot=4
     manager.finish_pulls({'request'},set())
     assert state.pending.is_reserved(slot,old)
+    assert not manager.take_released_imports()
     for i in range(4):state.pending.begin_step();state.pending.acquire(20+i)
     state.pending.get(slot)
     manager.finish_pulls(set(),set())
     assert not manager._imports
+    assert manager.take_released_imports() == {"request"}
     new=object();state.pending.reserve(slot,new)
     state.pending.release_reservation(slot,old)
     assert state.pending.is_reserved(slot,new)
     with pytest.raises(RuntimeError,match='another import'):
         state.pending.reserve(slot,object())
+
+
+@pytest.mark.parametrize('eager', [False, True])
+def test_cancelled_ready_tail_releases_before_same_block_reuse(aux, eager):
+    connector_type, _ = connector_lifecycle_methods()
+    manager, state, _, worker = make_manager(aux, False, eager=eager)
+    worker._step5_aux = manager
+    connector = connector_type()
+    connector.connector_worker = worker
+
+    def reserve(req_id):
+        manager.prepare_pull(SimpleNamespace(
+            d_req_id=req_id, local_block_ids=[[2]], num_prompt_tokens=5,
+        ))
+
+    reserve("old")
+    manager.finish_pulls({"old"}, set())
+    connector.bind_connector_metadata(SimpleNamespace(dsa_finished={"old"}))
+    reserve("new")
+    manager.finish_pulls(set(), {"old"})
+    assert manager.take_released_imports() == {"old"}
+    assert state.pending.is_reserved(4, manager._imports["new"].owner)
 
 
 @pytest.mark.parametrize('eager', [False, True])

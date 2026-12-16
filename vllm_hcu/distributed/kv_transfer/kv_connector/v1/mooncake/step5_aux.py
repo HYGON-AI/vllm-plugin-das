@@ -23,6 +23,11 @@ _DTYPE_CODES = {torch.bfloat16: 1, torch.float16: 2, torch.float32: 3}
 _logger = logging.getLogger("vllm.step5.pd")
 
 
+def snapshot_capacity(max_num_seqs: int) -> int:
+    """Share the producer's physical pool size with scheduler admission."""
+    return 4 * max_num_seqs + 32
+
+
 def _coalesced_block_runs(source: list[int], target: list[int]) -> list[tuple[int, int, int]]:
     """Merge paired adjacent blocks, preserving each source-to-target mapping."""
     runs = []
@@ -101,11 +106,12 @@ class Step5AuxManager:
         self._sources: dict[str, list[list[int]]] = {}
         self._lock = threading.RLock()
         self._imports: dict[str, _ImportLease] = {}
+        self._released_imports: set[str] = set()
         # Transport and captured consumers retain these addresses. Keep the
         # allocations alive, and reject rebinding until KV is registered again.
         self._allocations: dict[int, tuple] = {}
         registered: dict[int, Any] = {}
-        capacity = 4 * worker.vllm_config.scheduler_config.max_num_seqs + 32
+        capacity = snapshot_capacity(worker.vllm_config.scheduler_config.max_num_seqs)
 
         for name, indexer in indexers.items():
             state = indexer.state
@@ -198,8 +204,13 @@ class Step5AuxManager:
             if lease.finished or all(not state.pending.is_reserved(slot, lease.owner)
                                      for state, slot in lease.rows):
                 self._imports.pop(request_id)
+                self._released_imports.add(request_id)
                 _logger.debug("Step5 PD import lease released: request=%s finished=%s pending=%d",
                               request_id, lease.finished, len(self._imports))
+
+    def take_released_imports(self) -> set[str]:
+        released, self._released_imports = self._released_imports, set()
+        return released
 
     def capture(self, indexer: Any, md: Any, sched: Any,
                 index_k: torch.Tensor, index_z: torch.Tensor) -> None:

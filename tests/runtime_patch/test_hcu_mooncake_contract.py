@@ -1019,6 +1019,152 @@ def test_receive_counts_each_producer_once_per_request(mooncake, receiver, monke
             asyncio.run(worker.fetch_finished_recving_reqs())
 
 
+def _pd_scheduler(mooncake, role, limit, *, model="step5"):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model)),
+        cache_config=SimpleNamespace(block_size=16),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnector", kv_role=role),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=limit, disable_hybrid_kv_cache_manager=True,
+        ),
+        parallel_config=SimpleNamespace(world_size=2),
+    )
+    connector = object.__new__(mooncake.MooncakeConnector)
+    connector.connector_worker = None
+    connector.connector_scheduler = mooncake.MooncakeConnectorScheduler(
+        config, "local", SimpleNamespace(kv_cache_groups=[], has_mamba_layers=False)
+    )
+    return connector
+
+
+def _pd_request(i, *, producer=False):
+    return SimpleNamespace(
+        request_id=f"req-{i}", prompt_token_ids=list(range(5)), num_prompt_tokens=5,
+        kv_transfer_params=dict(
+            transfer_id=f"xfer-{i}", remote_engine_id="remote",
+            remote_bootstrap_addr="bootstrap", do_remote_prefill=not producer,
+            do_remote_decode=producer,
+        ),
+    )
+
+
+def _allocate_pd(connector, req, i, tokens):
+    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ([i + 1],))
+    connector.update_state_after_alloc(req, blocks, tokens)
+
+
+@pytest.mark.parametrize("limit", [4, 64])
+def test_step5_imports_delay_bursts_until_all_workers_consume(mooncake, limit):
+    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+
+    connector = _pd_scheduler(mooncake, "kv_consumer", limit)
+    batch = SimpleNamespace(finished_req_ids=set())
+    # The core can visit every waiting request without adding a running seq.
+    for i in range(3 * limit + 17):
+        req = _pd_request(i)
+        matched = connector.get_num_new_matched_tokens(req, 0)
+        if i < limit:
+            assert matched == (5, True)
+            _allocate_pd(connector, req, i, 5)
+        else:
+            assert matched == (None, False)
+    assert len(connector.build_connector_meta(batch).reqs_to_recv["remote"]) == limit
+    assert connector.get_num_new_matched_tokens(req, 5) == (0, False)
+    connector.update_connector_output(mooncake.KVConnectorOutput(finished_recving={"req-0"}))
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+
+    def released(rank):
+        worker = object.__new__(mooncake.MooncakeConnector)
+        worker.connector_worker = SimpleNamespace(
+            _step5_pd=True, is_kv_consumer=True, pp_rank=0, bootstrap_tp_rank=rank,
+            _step5_aux=SimpleNamespace(take_released_imports=lambda: {"req-0"}),
+        )
+        return worker.build_connector_worker_meta()
+
+    # A repeated report from one rank cannot provide another rank's credit.
+    output = mooncake.KVConnectorOutput(kv_connector_worker_meta=released(0))
+    connector.update_connector_output(output)
+    connector.update_connector_output(output)
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    results = [
+        SimpleNamespace(kv_connector_output=mooncake.KVConnectorOutput(
+            kv_connector_worker_meta=released(rank),
+        )) for rank in (0, 1)
+    ]
+    aggregated = KVOutputAggregator(2).aggregate(results).kv_connector_output
+    assert not aggregated.is_empty()
+    connector.update_connector_output(aggregated)
+    assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+    _allocate_pd(connector, req, limit, 5)
+    assert connector.get_num_new_matched_tokens(_pd_request(999), 0) == (None, False)
+
+
+def test_step5_cancel_waits_for_dma_and_stage_without_sparse_layers(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1)
+    req = _pd_request(0)
+    _allocate_pd(connector, req, 0, 5)
+    connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+    req.status = mooncake.RequestStatus.FINISHED_ABORTED
+    connector.request_finished_all_groups(req, ([1],))
+    meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids={"req-0"}))
+    assert meta.dsa_finished == {"req-0"}
+    waiting = _pd_request(1)
+    assert connector.get_num_new_matched_tokens(waiting, 0) == (None, False)
+
+    for pp in (0, 1):
+        stage = object.__new__(mooncake.MooncakeConnector)
+        stage.connector_worker = SimpleNamespace(
+            _step5_pd=True, is_kv_consumer=True, pp_rank=pp, bootstrap_tp_rank=0,
+            get_finished=lambda: (None, {"req-0"}),
+        )
+        assert stage.build_connector_worker_meta() is None
+        stage.get_finished(set())
+        result = stage.build_connector_worker_meta()
+        assert stage.build_connector_worker_meta() is None
+        connector.update_connector_output(mooncake.KVConnectorOutput(
+            kv_connector_worker_meta=result,
+        ))
+        assert connector.get_num_new_matched_tokens(waiting, 0) == (
+            (5, True) if pp else (None, False)
+        )
+
+
+@pytest.mark.parametrize("limit", [4, 64])
+def test_step5_snapshot_backpressure_until_send_completion_or_abort(mooncake, limit):
+    connector = _pd_scheduler(mooncake, "kv_producer", limit)
+    batch = SimpleNamespace(finished_req_ids=set())
+    capacity = 4 * limit + 32
+    for i in range(capacity):
+        req = _pd_request(i, producer=True)
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        _allocate_pd(connector, req, i, 0)
+        if i < capacity - 1:
+            req.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
+            assert connector.request_finished_all_groups(req, ([i + 1],)) == (True, None)
+        connector.build_connector_meta(batch)
+    waiting = _pd_request(capacity, producer=True)
+    assert connector.get_num_new_matched_tokens(waiting, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    # ACKs and safe sender timeouts both use finished_sending.
+    connector.update_connector_output(mooncake.KVConnectorOutput(finished_sending={"req-0"}))
+    assert connector.get_num_new_matched_tokens(waiting, 0) == (0, False)
+    _allocate_pd(connector, waiting, capacity, 0)
+    another = _pd_request(capacity + 1, producer=True)
+    assert connector.get_num_new_matched_tokens(another, 0) == (None, False)
+    req.status = mooncake.RequestStatus.FINISHED_ABORTED
+    assert connector.request_finished_all_groups(req, ([capacity],)) == (False, None)
+    assert connector.get_num_new_matched_tokens(another, 0) == (0, False)
+    assert req.kv_transfer_params["transfer_id"] in connector.build_connector_meta(batch).reqs_not_processed
+
+
+def test_non_step5_mooncake_has_no_dsa_admission_limit(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1, model="other")
+    for i in range(30):
+        req = _pd_request(i)
+        assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+        _allocate_pd(connector, req, i, 5)
+
+
 def test_receive_kv_selects_matching_remote_pp_workers(mooncake):
     worker = _worker(mooncake, blocks_first=True)
     worker.pp_size = 2

@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
@@ -71,12 +72,14 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
     create_step5_aux_manager,
+    snapshot_capacity,
 )
 from vllm_hcu.runtime_compat.step5 import is_step5_pd_config
 
@@ -879,6 +882,19 @@ class SendBlockMeta:
     ttft_send_start_logged: bool = False
 
 
+@dataclass
+class Step5ImportReleases(KVConnectorWorkerMetadata):
+    """Ranks that no longer pin a request's imported DSA tail."""
+
+    ranks: dict[ReqId, set[tuple[int, int]]]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "Step5ImportReleases":
+        assert isinstance(other, Step5ImportReleases)
+        for req_id, ranks in other.ranks.items():
+            self.ranks.setdefault(req_id, set()).update(ranks)
+        return self
+
+
 class MooncakeConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         # Use (engine_id, dp_rank) to group reqs with same dp.
@@ -887,6 +903,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         self.reqs_not_processed: set[TransferId] = set()
         self.dsa_source_blocks: dict[TransferId, list[list[int]]] = {}
+        self.dsa_finished: set[ReqId] = set()
 
     def add_new_req(
         self,
@@ -964,7 +981,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -988,6 +1005,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_connector_output(connector_output)
 
     def request_finished(
         self,
@@ -1024,7 +1045,25 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         auxiliary = getattr(self.connector_worker, "_step5_aux", None)
         if auxiliary is not None:
             auxiliary.finish_pulls(result[1] or set(), finished_req_ids)
+        elif result[1] and getattr(self.connector_worker, "_step5_pd", False):
+            # A PP stage without sparse layers has no tail to consume.
+            self._step5_no_tail = result[1]
         return result
+
+    def build_connector_worker_meta(self) -> Step5ImportReleases | None:
+        worker = self.connector_worker
+        if worker is None or not worker._step5_pd or not worker.is_kv_consumer:
+            return None
+        auxiliary = getattr(worker, "_step5_aux", None)
+        if auxiliary is None:
+            released = getattr(self, "_step5_no_tail", None)
+            self._step5_no_tail = None
+        else:
+            released = auxiliary.take_released_imports()
+        if not released:
+            return None
+        rank = (worker.pp_rank, worker.bootstrap_tp_rank)
+        return Step5ImportReleases({rid: {rank} for rid in released})
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
@@ -1032,6 +1071,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         # Snapshot capture must know the source blocks before indexer forward.
         worker = self.connector_worker
         auxiliary = getattr(worker, "_step5_aux", None)
+        if (
+            auxiliary is not None
+            and not worker.is_kv_producer
+            and connector_metadata.dsa_finished
+        ):
+            # Process cancellations before another import can reuse the same
+            # physical KV block. In-flight destinations stay pinned until DMA.
+            auxiliary.finish_pulls(set(), connector_metadata.dsa_finished)
         if auxiliary is not None and worker.is_kv_producer:
             assert isinstance(connector_metadata, MooncakeConnectorMetadata)
             for transfer_id, groups in connector_metadata.dsa_source_blocks.items():
@@ -1097,6 +1144,14 @@ class MooncakeConnectorScheduler:
     ):
         self.vllm_config = vllm_config
         self._needs_step5_aux = is_step5_pd_config(vllm_config)
+        if self._needs_step5_aux:
+            # Step5 allocates one import row per sequence in addition to
+            # active and speculative rollback rows. Async loads bypass the
+            # core running-request limit, so budget them independently.
+            self._import_limit = vllm_config.scheduler_config.max_num_seqs
+            self._snapshot_limit = snapshot_capacity(self._import_limit)
+            self._imports: dict[ReqId, set[tuple[int, int]]] = {}
+            self._snapshots: set[ReqId] = set()
         self.block_size = vllm_config.cache_config.block_size
 
         assert vllm_config.kv_transfer_config
@@ -1196,7 +1251,7 @@ class MooncakeConnectorScheduler:
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
@@ -1206,8 +1261,8 @@ class MooncakeConnectorScheduler:
             num_computed_tokens (int): the number of locally
                 computed tokens for this request
         Returns:
-            * the number of tokens that can be loaded from the
-              external KV cache beyond what is already computed.
+            * the number of tokens that can be loaded from the external KV
+              cache, or None to retry after DSA capacity becomes available.
             * true if the external KV cache tokens will be loaded
               asynchronously (between scheduler steps).
         """
@@ -1231,7 +1286,22 @@ class MooncakeConnectorScheduler:
                 num_computed_tokens
             )
             if count > 0:
+                if (
+                    self._needs_step5_aux
+                    and len(self._imports) >= self._import_limit
+                    and request.request_id not in self._imports
+                ):
+                    return None, False
                 return count, True
+
+        if (
+            self._needs_step5_aux
+            and params.get("do_remote_decode")
+            and params.get("transfer_id")
+            and len(self._snapshots) >= self._snapshot_limit
+            and request.request_id not in self._snapshots
+        ):
+            return None, False
 
         # No remote prefill for this request.
         return 0, False
@@ -1251,7 +1321,7 @@ class MooncakeConnectorScheduler:
         if not params:
             return
 
-        if getattr(self, "_needs_step5_aux", False):
+        if self._needs_step5_aux:
             params["_hcu_dsa_prompt_tokens"] = int(request.num_prompt_tokens)
             if params.get("do_remote_decode"):
                 params["_hcu_dsa_source_blocks"] = [
@@ -1273,6 +1343,8 @@ class MooncakeConnectorScheduler:
                     else ()
                 )
                 local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                if self._needs_step5_aux and any(local_block_ids):
+                    self._imports.setdefault(request.request_id, set())
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (request, local_block_ids)
             else:
@@ -1290,13 +1362,38 @@ class MooncakeConnectorScheduler:
                 logger.warning("Missing transfer_id in kv_transfer_params from router!")
             else:
                 # Add an empty list to worker to create event.
+                if self._needs_step5_aux:
+                    self._snapshots.add(request.request_id)
                 self._reqs_need_send[request.request_id] = (request, [])
+
+    def update_connector_output(self, output: KVConnectorOutput) -> None:
+        if not self._needs_step5_aux:
+            return
+        # Both acknowledgement and safe timeout release the sender's snapshot.
+        self._snapshots.difference_update(output.finished_sending or ())
+        meta = output.kv_connector_worker_meta
+        if not isinstance(meta, Step5ImportReleases):
+            return
+        # finished_recving only means DMA completed. A ready request may
+        # still wait many steps before its first decode consumes the tail.
+        expected = (
+            output.expected_finished_count
+            or self.vllm_config.parallel_config.world_size
+        )
+        for req_id, ranks in meta.ranks.items():
+            released = self._imports.get(req_id)
+            if released is not None:
+                released.update(ranks)
+                if len(released) == expected:
+                    del self._imports[req_id]
 
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
+        if self._needs_step5_aux and self._imports:
+            meta.dsa_finished = self._imports.keys() & scheduler_output.finished_req_ids
 
         # Loop through scheduled reqs and convert to PullReqMeta.
         if not self.is_kv_producer:
@@ -1366,6 +1463,8 @@ class MooncakeConnectorScheduler:
             # Also include the case of a P/D Prefill request with immediate
             # block free (eg abort). Stop tracking this request.
             self._reqs_not_processed.add(params["transfer_id"])
+            if self._needs_step5_aux:
+                self._snapshots.discard(request.request_id)
             return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
@@ -1377,6 +1476,9 @@ class MooncakeConnectorScheduler:
                 request,
                 self.get_sw_clipped_blocks(block_ids),
             )
+        elif self._needs_step5_aux:
+            self._snapshots.discard(request.request_id)
+            self._reqs_not_processed.add(params["transfer_id"])
 
         return delay_free_blocks, None
 
