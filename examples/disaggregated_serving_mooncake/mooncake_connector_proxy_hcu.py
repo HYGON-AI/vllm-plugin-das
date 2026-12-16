@@ -545,10 +545,17 @@ class _PDResponse(StreamingResponse):
                 "status": self.status_code,
                 "headers": self.raw_headers,
             })
-            if first is not None:
-                await send({"type": "http.response.body", "body": first, "more_body": True})
-            async for chunk in chunks:
+
+            async def send_chunk(chunk):
+                # The first-token bridge yields text, ordinary PD yields bytes.
+                if isinstance(chunk, str):
+                    chunk = chunk.encode(self.charset)
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+            if first is not None:
+                await send_chunk(first)
+            async for chunk in chunks:
+                await send_chunk(chunk)
             await send({"type": "http.response.body", "body": b""})
 
     async def __call__(self, scope, receive, send):
@@ -635,7 +642,7 @@ async def _handle_completions(api: str, request: Request):
                         }},
                         status_code=400,
                     )
-                return StreamingResponse(chunks, media_type="text/event-stream")
+                return _PDResponse(chunks, media_type="text/event-stream")
 
         async def generate_stream():
             # Start both legs inside the response lifetime so a cancelled

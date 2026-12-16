@@ -13,6 +13,8 @@ import json
 import logging
 import os
 
+import httpx
+
 from .environment import _MASTER_SWITCH, _flag
 from .first_token import (
     FIRST_TOKEN_KEY,
@@ -161,7 +163,13 @@ def _background_release(prefill_task, prefill, dp_rank, decode, endpoint, reques
             terminal = (result.get("kv_transfer_params") or {}).get(
                 FIRST_TOKEN_KEY, {}
             ).get("terminal") is True
-        except Exception:
+        except Exception as exc:
+            # A validation rejection never admitted a transfer. A transport
+            # failure or server error can still leave blocks pinned on P.
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+                400, 422
+            ):
+                return
             logger.debug(
                 "Prefill failed before cleanup for %s", request_id, exc_info=True
             )
@@ -206,6 +214,7 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
         _prefill(prefill, dp_rank, endpoint, data, request_id)
     )
     decode_owns_transfer = False
+    first_emitted = False
     terminal = False
     try:
         # Keep the P POST alive on disconnect so cleanup can notify it as soon
@@ -256,7 +265,9 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
         )
         if continuous_usage:
             chunk["usage"] = result["usage"]
-        yield _sse(chunk)
+        first_event = _sse(chunk)
+        first_emitted = True
+        yield first_event
         if finished:
             if options.get("include_usage") or force_usage:
                 yield _sse(
@@ -383,6 +394,13 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
                 yield _sse(chunk)
             raise RuntimeError("Decoder stream ended without [DONE]")
     except Exception as exc:
+        # Before the first event the proxy can still send the upstream HTTP
+        # status and body. Once streaming, errors must stay in the SSE stream.
+        if not first_emitted:
+            if isinstance(exc, httpx.HTTPError):
+                raise
+            logger.exception("Invalid Mooncake prefill response for %s", request_id)
+            raise httpx.RemoteProtocolError("Invalid Mooncake prefill response") from exc
         logger.exception("Mooncake first-token request %s failed", request_id)
         yield _sse(
             {"error": {"message": str(exc), "type": "server_error", "code": 500}}
