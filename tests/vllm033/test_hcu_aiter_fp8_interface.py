@@ -273,3 +273,38 @@ def test_version_changed_source_cannot_be_rebound(vendor):
     prepared.s1.add_(1)
     with pytest.raises(ValueError, match="changed"):
         prepared.rebind(tuple(t.detach() for t in prepared.tensors))
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_shared_plan_keeps_packing_and_launch_layer_local(vendor, shuffle):
+    problem = _problem()
+    plan = api.shared_config(problem, use_shuffle=shuffle)
+    first = api.prepare_weights(*_weights(), plan)
+    second = api.prepare_weights(*_weights(), api.shared_config(problem, use_shuffle=shuffle))
+    assert first.w1.data_ptr() != second.w1.data_ptr()
+    launches = []
+
+    def launch(x, w1, w2, weights, ids, cfg, **kwargs):
+        assert cfg is plan.vendor_config
+        launches.append((w1, kwargs["w1_scale"]))
+        return x.new_zeros((problem.tokens, problem.n2))
+
+    vendor.aiter_moe = launch
+    for prepared in (first, second):
+        api.run(*_inputs(problem), prepared, plan)
+        assert launches[-1][0] is prepared.w1
+        assert launches[-1][1] is prepared.s1
+
+
+def test_shared_profile_does_not_escape_qualification(vendor):
+    vendor.get_aiter_moe_config = lambda *args, **kw: (False, None)
+    problem = _problem()
+    profile = api.QualifiedProfile(
+        problem.weight_key, False, (("BLOCK_SIZE_M", 32),), "current", problem.tokens,
+    )
+    plan = api.shared_config(problem, use_shuffle=False, profiles=(profile,))
+    assert plan.provenance == "qualified_profile"
+    with pytest.raises(NotImplementedError):
+        api.shared_config(problem, use_shuffle=False)
+    with pytest.raises(NotImplementedError):
+        api.shared_config(problem, use_shuffle=False, profiles=(replace(profile, max_tokens=1),))

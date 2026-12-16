@@ -63,7 +63,7 @@ def test_vendor_packed_layout_is_rejected(monkeypatch, weight_shuffle, scale_shu
             need_shuffle=weight_shuffle, need_shuffle_scale=scale_shuffle,
         ))
 
-    monkeypatch.setattr(provider.aiter_fp8, "get_config", resolve)
+    monkeypatch.setattr(provider.aiter_fp8, "shared_config", resolve)
     with pytest.raises(ValueError, match="canonical"):
         provider._resolve(17)
 
@@ -143,10 +143,13 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
         return True, config
 
     monkeypatch.setattr(vendor, "get_aiter_moe_config", get_config)
-    assert provider._resolve_bf16(17) is config
+    shared = provider._shared_bf16(17)
+    assert provider._shared_bf16(17) is shared
+    assert shared.config == config.config
     config.need_shuffle = True
+    assert not shared.need_shuffle
     with pytest.raises(ValueError, match="no canonical BF16 config"):
-        provider._resolve_bf16(17)
+        provider._query_bf16(get_config, 17)
 
 
 @pytest.mark.parametrize("phase", ["producer", "consumer", "ordinary"])

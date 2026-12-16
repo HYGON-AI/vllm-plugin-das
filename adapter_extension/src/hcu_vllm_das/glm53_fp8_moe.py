@@ -86,7 +86,6 @@ class Glm53ChannelExperts(AiterFp8ChannelExperts):
         validate_moe(moe_config)
         super().__init__(moe_config, quant_config)
         self.prepared = None
-        self.configs = {}
 
     def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
               activation, global_num_experts, expert_map, a1q_scale, a2_scale,
@@ -101,9 +100,8 @@ class Glm53ChannelExperts(AiterFp8ChannelExperts):
         tokens = hidden_states.shape[0]
         if tokens == 0:
             return
-        if tokens not in self.configs:
-            self.configs[tokens] = common.get_config(problem(tokens),use_shuffle=True,solution_type=None)
-        common.run(hidden_states,topk_weights,topk_ids,self.prepared,self.configs[tokens],output=output)
+        config = common.shared_config(problem(tokens), use_shuffle=True, solution_type=None)
+        common.run(hidden_states,topk_weights,topk_ids,self.prepared,config,output=output)
 
 
 class Glm53ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
@@ -128,7 +126,7 @@ class Glm53ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         tensors=(layer.w13_weight,layer.w2_weight,layer.w13_weight_scale,layer.w2_weight_scale)
         if self.prepared is not None and self.prepared.is_current(tensors):
             return
-        selected=common.get_config(problem(1),use_shuffle=True,solution_type=None)
+        selected = common.shared_config(problem(1), use_shuffle=True, solution_type=None)
         self.prepared=common.prepare_weights(*tensors,selected).copy_into(tensors)
         # Core creates raw staging parameters during checkpoint reload, then
         # restores Graph-owned kernel storage. Pack the new checkpoint first,
@@ -147,7 +145,6 @@ class Glm53ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
                                           self.fp8_backend,routing_tables=layer._expert_routing_tables())
         experts=self.moe_kernel.fused_experts
         experts.prepared=self.prepared
-        experts.configs={1:selected}
 
 
 def local_config(config):

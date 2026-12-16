@@ -23,31 +23,35 @@ from .model import prepare_ple, restore_private_state
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
-    WeightCacheKey, WeightCacheState, attention_bias_layout, embedding_layout,
+    WeightCacheKey, WeightCacheState, bias_layout, changed_biases, embedding_layout,
     hash_checkpoint, multimodal_layout, pp_layer_range,
 )
 
 logger = init_logger(__name__)
 
 
-def _check_qkv_bias(model, state):
+def _check_linear_biases(model, state):
     """Core can register an extra bias or materialize a missing meta parameter."""
-    from vllm.model_executor.layers.linear import QKVParallelLinear, UnquantizedLinearMethod
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
     for prefix, layer in model.named_modules(remove_duplicate=False):
-        if not isinstance(layer, QKVParallelLinear) or not isinstance(
-            layer.quant_method, UnquantizedLinearMethod
-        ):
+        plain = isinstance(layer, LinearBase) and isinstance(
+            getattr(layer, "quant_method", None), UnquantizedLinearMethod
+        )
+        if not plain and not isinstance(layer, torch.nn.Linear):
             continue
         name = f"{prefix}.bias" if prefix else "bias"
         canonical = state.aliases.get(name, name)
         entry = state.entries.get(canonical)
-        if layer.bias is None:
+        if getattr(layer, "bias", None) is None:
             valid = name not in state.entries and name not in state.aliases
         else:
-            valid = entry is not None and entry.kind == "param"
+            valid = (
+                entry is not None and entry.kind == "param"
+                and not (name in state.aliases and name in state.entries)
+            )
         if not valid:
-            raise CacheConfigMismatchError(f"IPC attention_bias mismatch for {name}")
+            raise CacheConfigMismatchError(f"IPC linear bias mismatch for {name}")
 
 
 def _check_embedding_aliases(model, state, model_config, *, initial=False):
@@ -136,7 +140,7 @@ class IpcModelLoader(native.IpcModelLoader):
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
                     model._hcu_ipc_pp_layers = self._cache_key.pp_layers
-                    model._hcu_ipc_attention_bias = self._cache_key.attention_bias
+                    model._hcu_ipc_linear_biases = self._cache_key.linear_biases
                     model._hcu_ipc_embedding_layout = self._cache_key.tie_word_embeddings
                 if self.mode == "zero_copy":
                     model._hcu_ipc_generation = self._generation
@@ -188,9 +192,9 @@ class IpcModelLoader(native.IpcModelLoader):
         if target is not None:
             # A new loader may be paired with a model built under an older split.
             model, model_config = target
-            bias = getattr(model, "_hcu_ipc_attention_bias", cache_key.attention_bias)
-            if bias != cache_key.attention_bias:
-                raise CacheConfigMismatchError("attention_bias changed before IPC reload")
+            bias = getattr(model, "_hcu_ipc_linear_biases", cache_key.linear_biases)
+            if changed := changed_biases(bias, cache_key.linear_biases):
+                raise CacheConfigMismatchError(f"{changed} changed before IPC reload")
             layout = getattr(model, "_hcu_ipc_embedding_layout", cache_key.tie_word_embeddings)
             if layout != cache_key.tie_word_embeddings:
                 raise CacheConfigMismatchError("tie_word_embeddings changed before IPC reload")
@@ -201,13 +205,13 @@ class IpcModelLoader(native.IpcModelLoader):
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
-            _check_qkv_bias(model, state)
+            _check_linear_biases(model, state)
             _check_embedding_aliases(model, state, model_config)
         return state
 
     def _check_sources(self, model, model_config, key):
-        if attention_bias_layout(model_config) != key.attention_bias:
-            raise CacheConfigMismatchError("attention_bias changed before mapping or reload")
+        if changed := changed_biases(bias_layout(model_config), key.linear_biases):
+            raise CacheConfigMismatchError(f"{changed} changed before mapping or reload")
         if embedding_layout(model_config) != key.tie_word_embeddings:
             raise CacheConfigMismatchError("tie_word_embeddings changed before mapping or reload")
         if pp_layer_range(model_config, key.pp_rank, key.pp_size) != key.pp_layers:
@@ -231,7 +235,7 @@ class IpcModelLoader(native.IpcModelLoader):
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
             self._check_sources(model, self._mapping_config, self._cache_key)
-            _check_qkv_bias(model, state)
+            _check_linear_biases(model, state)
             _check_embedding_aliases(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:

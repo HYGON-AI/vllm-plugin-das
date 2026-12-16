@@ -94,17 +94,23 @@ def _resolve(tokens):
         tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK,
         torch.bfloat16, architecture=ARCHITECTURE,
     )
-    config = aiter_fp8.get_config(problem, use_shuffle=False, solution_type=None)
+    config = aiter_fp8.shared_config(problem, use_shuffle=False, solution_type=None)
     vendor = config.vendor_config
     if vendor.need_shuffle or vendor.need_shuffle_scale:
         raise ValueError("Qwen4 channel FP8 requires canonical AITER expert storage")
     return config
 
 
-def _resolve_bf16(tokens):
+def _shared_bf16(tokens):
     from aiter import moe as vendor
 
-    found, config = vendor.get_aiter_moe_config(
+    return aiter_fp8.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens)
+
+
+def _query_bf16(query, tokens):
+    from aiter import moe as vendor
+
+    found, config = query(
         tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK, 0,
         torch.bfloat16, vendor.MoeQuantType.W16A16, activation="silu", gated=True,
         spec_sol_type=vendor.MoeSolutionType.TRITON, use_shuffle=0,
@@ -253,10 +259,6 @@ class Qwen4AiterExpertsMixin:
     def _supports_current_device():
         return _is_gfx938()
 
-    def __init__(self, moe_config, quant_config):
-        super().__init__(moe_config, quant_config)
-        self.configs = {}
-
     def apply(
         self, output, hidden_states, w1, w2, topk_weights, topk_ids, activation,
         global_num_experts, expert_map, a1q_scale, a2_scale, workspace13, workspace2,
@@ -286,11 +288,10 @@ class Qwen4ChannelFp8Experts(Qwen4AiterExpertsMixin, AiterFp8ChannelExperts):
         self.prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        if tokens not in self.configs:
-            self.configs[tokens] = _resolve(tokens)
+        config = _resolve(tokens)
         aiter_fp8.run(
             hidden_states, topk_weights, topk_ids, self.prepared,
-            self.configs[tokens], output=output,
+            config, output=output,
         )
 
 
@@ -299,11 +300,10 @@ class Qwen4MtpBf16Experts(Qwen4AiterExpertsMixin, AiterUnquantizedExperts):
         from aiter import moe as vendor
 
         tokens = hidden_states.shape[0]
-        if tokens not in self.configs:
-            self.configs[tokens] = _resolve_bf16(tokens)
+        config = _shared_bf16(tokens)
         result = vendor.aiter_moe(
             hidden_states, w1, w2, topk_weights.to(torch.float32),
-            topk_ids.to(torch.int32), self.configs[tokens], activation="silu",
+            topk_ids.to(torch.int32), config, activation="silu",
             global_num_experts=EXPERTS, output_dtype=torch.bfloat16,
         )
         output.copy_(result)
@@ -333,9 +333,8 @@ class Qwen4MtpBf16Method(UnquantizedFusedMoEMethod):
             or not w1.is_contiguous() or not w2.is_contiguous()
         ):
             raise ValueError("Qwen4 MTP requires canonical BF16 expert tensors")
-        selected = _resolve_bf16(1)
+        selected = _shared_bf16(1)
         self._init_moe_kernel(layer)
-        self.moe_kernel.fused_experts.configs = {1: selected}
         logger.info_once(
             "Qwen4 MTP bound canonical BF16 tensors to AITER (%s)", selected.solution_type
         )
@@ -370,7 +369,6 @@ class Qwen4ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         )
         experts = self.moe_kernel.fused_experts
         experts.prepared = prepared
-        experts.configs = {1: selected}
         logger.info_once(
             "Qwen4 channel FP8 bound canonical CT tensors to AITER (%s, %s)",
             selected.provenance, selected.vendor_config.solution_type,

@@ -48,7 +48,7 @@ def _is_gfx938():
 
 
 def resolve_aiter_config(tokens):
-    config = aiter_fp8.get_config(
+    config = aiter_fp8.shared_config(
         replace(PROBLEM, tokens=tokens), use_shuffle=False, solution_type=None
     )
     if config.vendor_config.need_shuffle or config.vendor_config.need_shuffle_scale:
@@ -62,7 +62,6 @@ class Qwen3235BChannelFp8Experts(AiterFp8ChannelExperts):
     def __init__(self, moe_config, quant_config):
         super().__init__(moe_config, quant_config)
         self.prepared = None
-        self.configs = {}
 
     def apply(
         self, output, hidden_states, w1, w2, topk_weights, topk_ids, activation,
@@ -88,11 +87,10 @@ class Qwen3235BChannelFp8Experts(AiterFp8ChannelExperts):
         self.prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        if tokens not in self.configs:
-            self.configs[tokens] = resolve_aiter_config(tokens)
+        config = resolve_aiter_config(tokens)
         aiter_fp8.run(
             hidden_states, topk_weights, topk_ids, self.prepared,
-            self.configs[tokens], output=output,
+            config, output=output,
         )
 
 
@@ -157,7 +155,6 @@ class Qwen3235BChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         )
         experts = self.moe_kernel.fused_experts
         experts.prepared = prepared
-        experts.configs[1] = config
         logger.info_once(
             "Qwen3 235B TP4 channel FP8 bound canonical CT tensors to AITER (%s, %s)",
             config.provenance, config.vendor_config.solution_type,

@@ -24,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# Older producers ignore unknown key fields, including attention bias.
+# Older producers ignore unknown key fields, including linear bias switches.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v9"
+GET_STATE = "hcu_get_state_v10"
 RELEASE = "hcu_release_v1"
 
 
@@ -228,26 +228,35 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
-def attention_bias_layout(config) -> tuple[tuple[str, str, bool], ...]:
-    """Snapshot the QKV switches read by different Core model families."""
+def bias_layout(config) -> tuple[tuple[str, str, bool | None], ...]:
+    """Capture resolved switches, distinguishing missing, None and False."""
     hf = getattr(config, "hf_config", None)
     configs = (
         ("model", hf),
         ("text", getattr(config, "hf_text_config", None)),
         ("nested", getattr(hf, "text_config", None)),
+        ("vision", getattr(hf, "vision_config", None)),
     )
-    # Llama falls back to bias and lets explicit qkv_bias override it.
-    # A missing switch must remain distinct from an explicit false value.
-    names = ("attention_bias", "qkv_bias", "bias", "use_bias", "add_bias")
+    # Include aliases/properties as well as model-specific instance flags.
+    switches = {
+        "bias", "use_bias", "add_bias", "enable_bias", "linear_bias",
+        "attention_bias", "attn_bias", "qkv_bias", "use_qkv_bias", "add_qkv_bias",
+        "qkv_proj_bias", "projection_bias", "mlp_bias", "mlp_fc1_bias", "mlp_fc2_bias",
+    }
     missing = object()
     result = []
     for scope, cfg in configs:
-        for name in names:
-            value = (cfg.get(name, missing) if isinstance(cfg, dict)
-                     else getattr(cfg, name, missing))
-            if value is not missing:
-                result.append((scope, name, bool(value)))
+        fields = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", {})
+        names = switches.union(k for k in fields if isinstance(k, str) and k.endswith("_bias"))
+        for name in sorted(names):
+            value = cfg.get(name, missing) if isinstance(cfg, dict) else getattr(cfg, name, missing)
+            if value is None or isinstance(value, (bool, int, float, str)):
+                result.append((scope, name, None if value is None else bool(value)))
     return tuple(result)
+
+
+def changed_biases(left, right):
+    return sorted({name for _, name, _ in set(left).symmetric_difference(right)})
 
 
 def embedding_layout(config):
@@ -312,7 +321,7 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
-    attention_bias: tuple[tuple[str, str, bool], ...] = ()
+    linear_biases: tuple[tuple[str, str, bool | None], ...] = ()
     tie_word_embeddings: tuple[bool | None, bool | None, bool | None, bool] = (
         None, None, None, False,
     )
@@ -354,7 +363,7 @@ class WeightCacheKey(native.WeightCacheKey):
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
-            attention_bias=attention_bias_layout(model_config),
+            linear_biases=bias_layout(model_config),
             tie_word_embeddings=embedding_layout(model_config),
             pp_layers=pp_layer_range(model_config, key.pp_rank, key.pp_size),
             skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),

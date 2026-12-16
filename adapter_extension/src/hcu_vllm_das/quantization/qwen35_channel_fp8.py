@@ -60,7 +60,7 @@ def resolve_aiter_config(problem, tokens):
     # AITER's automatic query may select shuffled MOE_C despite use_shuffle=False.
     # Request the vendor's raw Triton solution for the A10B TP4 IPC profile.
     solution = "triton" if problem == _A10B else None
-    config = aiter_fp8.get_config(
+    config = aiter_fp8.shared_config(
         replace(problem, tokens=tokens), use_shuffle=False, solution_type=solution
     )
     if config.vendor_config.need_shuffle or config.vendor_config.need_shuffle_scale:
@@ -75,7 +75,6 @@ class Qwen35ChannelFp8Experts(AiterFp8ChannelExperts):
         super().__init__(moe_config, quant_config)
         self.problem = None
         self.prepared = None
-        self.configs = {}
 
     def apply(
         self, output, hidden_states, w1, w2, topk_weights, topk_ids, activation,
@@ -101,11 +100,10 @@ class Qwen35ChannelFp8Experts(AiterFp8ChannelExperts):
         self.prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        if tokens not in self.configs:
-            self.configs[tokens] = resolve_aiter_config(self.problem, tokens)
+        config = resolve_aiter_config(self.problem, tokens)
         aiter_fp8.run(
             hidden_states, topk_weights, topk_ids, self.prepared,
-            self.configs[tokens], output=output,
+            config, output=output,
         )
 
 
@@ -173,7 +171,6 @@ class Qwen35ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         experts = self.moe_kernel.fused_experts
         experts.problem = self.problem
         experts.prepared = prepared
-        experts.configs[1] = config
         logger.info_once(
             "Qwen3.5 channel FP8 bound canonical CT tensors to AITER (TP%d, E%d, H%d, I%d, %s, %s)",
             self.moe.moe_parallel_config.tp_size, self.problem.experts,

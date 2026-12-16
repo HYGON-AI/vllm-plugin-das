@@ -39,7 +39,7 @@ Each PP rank checks the total layer count and the local start and end
 indices calculated by Core. Equivalent splits share a key. A different
 range fails before tensor export, allowing disk fallback when configured.
 
-The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v9` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v10` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
 Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
@@ -48,11 +48,11 @@ producer leaves Core's auto selection in effect. A matching producer's
 format survives a stale cache or failed mapping. Failed construction
 restores the previous Attention and MoE registrations before any disk retry.
 
-The key includes attention_bias and the QKV bias switches on the model
-and text configurations. A mismatch prevents export. With fallback enabled
+The key includes linear bias switches (including `attention_bias`, `qkv_bias`
+and `mlp_bias`) on model, text and vision configurations. A mismatch prevents export. With fallback enabled
 the service loads its own configuration from disk. Before mapping or
-reloading, the consumer also checks bias presence on unquantized QKV
-layers. A failed reload leaves the existing parameters unchanged.
+reloading, the consumer also checks bias presence on unquantized vLLM
+linear layers and PyTorch `Linear` modules. A failed reload leaves the existing parameters unchanged.
 
 The key includes the resolved tie_word_embeddings flags on the model and
 text configs, along with Core's checkpoint-based untying decision. When

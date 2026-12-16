@@ -753,8 +753,8 @@ def test_reload_checks_original_embedding_layout(pair, tmp_path, monkeypatch, ca
 
 
 @pytest.fixture
-def qkv(pair, tmp_path, monkeypatch):
-    """Real Core QKV shard loading and forward with a CPU GEMM and TP=1."""
+def linear_ipc(pair, monkeypatch):
+    """Real Core linear layer loading and forward with a CPU GEMM and TP=1."""
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
 
@@ -765,13 +765,6 @@ def qkv(pair, tmp_path, monkeypatch):
         return torch.nn.functional.linear(x, weight, bias)
 
     monkeypatch.setattr(linear, "dispatch_unquantized_gemm", lambda backend: cpu_gemm)
-    path = tmp_path / "model.bin"
-    weights = {}
-    for i, shard in enumerate("qkv"):
-        weights[f"{shard}_proj.weight"] = torch.zeros(2, 2)
-        weights[f"{shard}_proj.bias"] = torch.arange(1., 3.) + i * 2
-    torch.save(weights, path)
-
     # The socket peers have independent configurations in production.
     start = pair.start
 
@@ -781,6 +774,38 @@ def qkv(pair, tmp_path, monkeypatch):
         return owner, client
 
     monkeypatch.setattr(pair, "start", start_pair)
+
+    def setup(create, load):
+        def disk(config):
+            model = create(config)
+            load(model, config)
+            return model
+
+        pair.loader.create_model = lambda runtime, config: create(config)
+        pair.loader.load_weights = load
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        for module in (ipc_loader, ipc_loader.native):
+            monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: create(kw["model_config"]))
+        monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+        monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: disk(pair.config))
+        monkeypatch.setattr(ipc_loader.IpcModelLoader, "_watch_daemon", lambda self: None)
+        monkeypatch.setattr(ipc_loader.IpcModelLoader, "_send_release", lambda self: None)
+        return disk
+
+    return setup
+
+
+@pytest.fixture
+def qkv(linear_ipc, tmp_path):
+    from vllm.model_executor.layers import linear
+
+    path = tmp_path / "model.bin"
+    weights = {}
+    for i, shard in enumerate("qkv"):
+        weights[f"{shard}_proj.weight"] = torch.zeros(2, 2)
+        weights[f"{shard}_proj.bias"] = torch.arange(1., 3.) + i * 2
+    torch.save(weights, path)
 
     def create(config):
         model = torch.nn.Module()
@@ -797,22 +822,100 @@ def qkv(pair, tmp_path, monkeypatch):
             shards.append((name.split(".")[-1], tensor))
         list(model.self_attn.qkv_proj.load_weights(shards))
 
-    def disk(config):
-        model = create(config)
-        load(model, config)
+    return linear_ipc(create, load)
+
+
+@pytest.fixture
+def mlp(linear_ipc, tmp_path):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+
+    path = tmp_path / "model.bin"
+    torch.save({
+        "gate_up_proj.weight": torch.zeros(4, 2),
+        "gate_up_proj.bias": torch.zeros(4),
+        "down_proj.weight": torch.zeros(2, 2),
+        "down_proj.bias": torch.tensor([3., 4.]),
+    }, path)
+
+    def create(config):
+        model = torch.nn.Module()
+        bias = config.hf_text_config.mlp_bias
+        model.gate_up_proj = MergedColumnParallelLinear(2, [2, 2], bias=bias, disable_tp=True)
+        model.down_proj = RowParallelLinear(2, 2, bias=bias, disable_tp=True)
         return model
 
-    pair.loader.create_model = lambda runtime, config: create(config)
-    pair.loader.load_weights = load
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
-    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: create(kw["model_config"]))
-    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
-    monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: disk(pair.config))
-    monkeypatch.setattr(ipc_loader.IpcModelLoader, "_watch_daemon", lambda self: None)
-    monkeypatch.setattr(ipc_loader.IpcModelLoader, "_send_release", lambda self: None)
-    return disk
+    def load(model, config):
+        for name, tensor in torch.load(path, weights_only=True).items():
+            layer, attr = name.split(".")
+            param = getattr(getattr(model, layer), attr)
+            if param is not None:
+                param.weight_loader(param, tensor)
+
+    return linear_ipc(create, load)
+
+
+def _mlp_output(model):
+    gate, up = model.gate_up_proj(torch.tensor([[1., 0.]]))[0].chunk(2, dim=-1)
+    return model.down_proj(torch.nn.functional.silu(gate) * up)[0]
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("producer", [False, True])
+@pytest.mark.parametrize("consumer", [False, True])
+def test_mlp_bias_layout(pair, mlp, monkeypatch, mode, fallback, producer, consumer):
+    pair.config.hf_text_config.mlp_bias = producer
+    owner, client = pair.start(mode=mode, fallback=fallback)
+    pair.config.hf_text_config.mlp_bias = consumer
+    exports = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda model: exports.append(model) or export(model))
+    if producer != consumer and not fallback:
+        with pytest.raises(CacheConfigMismatchError, match="mlp_bias"):
+            client.load_model(pair.runtime, pair.config)
+        assert not exports
+        return
+    model = client.load_model(pair.runtime, pair.config)
+    expected = _mlp_output(mlp(pair.config))
+    torch.testing.assert_close(expected, torch.tensor([[3., 4.]]) if consumer else torch.zeros(1, 2))
+    torch.testing.assert_close(_mlp_output(model), expected)
+    assert bool(exports) == (producer == consumer)
+    assert (client._cache_key == owner.cache_key) == (producer == consumer)
+    if producer == consumer:
+        client.load_weights(model, pair.config)
+        torch.testing.assert_close(_mlp_output(model), expected)
+
+
+@pytest.mark.parametrize("layer_name", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mlp_bias_entries_before_writes(pair, mlp, layer_name, enabled):
+    pair.config.hf_text_config.mlp_bias = enabled
+    owner, client = pair.start()
+    target = client.load_model(pair.runtime, pair.config)
+    with torch.no_grad():
+        target.gate_up_proj.weight.fill_(9)
+    before = copy.deepcopy(target.state_dict())
+    layer = getattr(owner.model, layer_name)
+    layer.bias = None if enabled else torch.nn.Parameter(torch.ones(layer.output_size))
+    with pytest.raises(CacheConfigMismatchError, match=layer_name):
+        client.load_weights(target, pair.config)
+    torch.testing.assert_close(target.state_dict(), before)
+    with pytest.raises(CacheConfigMismatchError, match=layer_name):
+        client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_mlp_bias_reload_change(pair, mlp, cached):
+    pair.config.hf_text_config.mlp_bias = True
+    _, client = pair.start()
+    model = client.load_model(pair.runtime, pair.config)
+    before = copy.deepcopy(model.state_dict())
+    pair.config.hf_text_config.mlp_bias = False
+    if not cached:
+        _, client = pair.start()
+    with pytest.raises(CacheConfigMismatchError, match="mlp_bias"):
+        client.load_weights(model, pair.config)
+    torch.testing.assert_close(model.state_dict(), before)
 
 
 @pytest.mark.parametrize("mode", ["copy", "zero_copy"])
@@ -851,9 +954,9 @@ def test_attention_bias_layout(pair, qkv, monkeypatch, mode, fallback, producer,
         assert client._cache_key is None
 
 
-@pytest.mark.parametrize("field", ["attention_bias", "qkv_bias", "bias"])
+@pytest.mark.parametrize("field", ["attention_bias", "qkv_bias", "bias", "mlp_bias", "mlp_fc1_bias", "out_proj_bias"])
 @pytest.mark.parametrize("source", ["hf_config", "text_config", "nested_dict"])
-def test_attention_bias_overrides(pair, qkv, field, source):
+def test_linear_bias_overrides(pair, qkv, field, source):
     pair.config.hf_text_config.attention_bias = True
     pair.config.hf_config.text_config = NS()
     config = pair.config.hf_config if source == "hf_config" else pair.config.hf_config.text_config
@@ -862,7 +965,7 @@ def test_attention_bias_overrides(pair, qkv, field, source):
         pair.config.hf_config.text_config = {field: False}
     else:
         setattr(config, field, False)
-    with pytest.raises(CacheConfigMismatchError, match="attention_bias"):
+    with pytest.raises(CacheConfigMismatchError, match=field):
         client.load_model(pair.runtime, pair.config)
 
 
@@ -933,7 +1036,7 @@ def test_attention_bias_inconsistent_entries(pair, qkv, bias):
 def test_attention_bias_rejects_legacy_protocol(pair, qkv, monkeypatch, legacy, fallback):
     pair.config.hf_text_config.attention_bias = True
     _, client = pair.start(fallback=fallback)
-    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v8")
+    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v9")
     if fallback:
         model = client.load_model(pair.runtime, pair.config)
         torch.testing.assert_close(model.state_dict(), qkv(pair.config).state_dict())
@@ -972,3 +1075,25 @@ def test_attention_bias_changed_before_mapping(pair, qkv, monkeypatch, fallback)
     else:
         with pytest.raises(CacheConfigMismatchError, match="attention_bias"):
             client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_vision_bias_missing_is_distinct(pair, qkv, flag):
+    pair.config.hf_text_config.attention_bias = False
+    pair.config.hf_config.vision_config = {"projector_bias": flag}
+    _, client = pair.start()
+    pair.config.hf_config.vision_config = {}
+    with pytest.raises(CacheConfigMismatchError, match="projector_bias"):
+        client.load_model(pair.runtime, pair.config)
+
+
+def test_linear_bias_alias_validation():
+    layer = torch.nn.Linear(2, 2)
+    state = NS(aliases={"bias": "shared.bias"}, entries={"shared.bias": NS(kind="param")})
+    ipc_loader._check_linear_biases(layer, state)
+    state.entries["bias"] = NS(kind="param")
+    with pytest.raises(CacheConfigMismatchError, match="bias"):
+        ipc_loader._check_linear_biases(layer, state)
+    state.entries.clear()
+    with pytest.raises(CacheConfigMismatchError, match="bias"):
+        ipc_loader._check_linear_biases(layer, state)

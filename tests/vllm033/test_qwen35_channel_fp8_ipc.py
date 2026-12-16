@@ -61,5 +61,5 @@ def test_queries_the_vendor_with_the_profile_layout(monkeypatch, problem, soluti
             vendor_config=SimpleNamespace(need_shuffle=False, need_shuffle_scale=False)
         )
 
-    monkeypatch.setattr(target.aiter_fp8, "get_config", query)
+    monkeypatch.setattr(target.aiter_fp8, "shared_config", query)
     target.resolve_aiter_config(problem, 512)
