@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use the existing HCU iHC providers for HY4-Flash's 4x3072 residuals."""
 
+import os
+
 import torch
 
 from vllm import envs
@@ -17,6 +19,10 @@ def _pre(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
          norm_eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     if x.shape[0] == 0:
         return _pre_fake(x, weight, scale, base, magnitude, hc_eps, norm_eps)
+    if os.environ.get("HCU_HY4_FLASH_TUNE_IHC_PRE") == "1":
+        from .ihc_pre_gfx938 import tuned_pre
+
+        return tuned_pre(x, weight, scale, base, magnitude, hc_eps, norm_eps)
     return triton_ihc_pre(x, weight, scale, base, magnitude, hc_eps, norm_eps)
 
 
