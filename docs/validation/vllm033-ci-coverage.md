@@ -60,6 +60,16 @@ fail the result gate. JUnit reports preserve each tier separately. The shared
 HCU registration assertion recognizes only files actually executed by this
 release runner; all other HCU files still require the legacy registry.
 
+Both device jobs check the installed Adapter before installing the Plugin.
+Run `python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter`
+with the image's system Python. This checks the Adapter RECORD and catalog
+without executing startup hooks. Release tests import `hcu_adapter.infra`
+directly, so legacy provider aliases alone cannot satisfy the runner.
+Missing operator contracts, replay, all-to-all or PCP modules indicate an
+incomplete image. Qualify a matching Adapter and sgl-kernel pair using the
+candidate image procedure below. The check neither replaces packages nor
+qualifies native libraries, Graph replay or model results.
+
 Installed-version and source-root discovery use a separate process with the
 same interpreter, sanitized environment and working directory as the tests.
 The probe queries metadata and the module spec without importing vLLM; both

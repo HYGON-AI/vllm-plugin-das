@@ -278,6 +278,8 @@ jobs:
           persist-credentials: false
       - name: Trust checked-out workspace for package metadata
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check installed Adapter interfaces before collection
+        run: python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter
       - name: Full v0.33 portable contracts (devices hidden)
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -314,6 +316,8 @@ jobs:
           persist-credentials: false
       - name: Trust checked-out workspace for package metadata
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check installed Adapter interfaces before collection
+        run: python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter
       - name: Installed gfx938 DeepGEMM and AITER INT8 Graph contracts
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

@@ -69,7 +69,8 @@ else:
             preamble = '\n'.join(name + ' = ' + repr(value) for name, value in dict(
                 SITE=str(site), SOURCE=str(source), GUARD=str(GUARD),
                 FOREIGN=str(foreign / 'foreign.py'), MODE=mode).items())
-            result = subprocess.run([sys.executable, '-S', '-B', '-c', preamble + script],
+            # -S alone still exposes a host Adapter via PYTHONPATH in DTK images.
+            result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', preamble + script],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
