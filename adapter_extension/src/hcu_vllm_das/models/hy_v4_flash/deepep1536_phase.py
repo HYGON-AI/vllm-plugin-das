@@ -133,6 +133,12 @@ def on_model_loaded(context):
 
     bind_runner(context.worker.model_runner, GPUModelRunner,
                 graph=ep_dfly_graph(context.vllm_config))
+    if os.environ.get('HCU_HY4_FLASH_PACKED_TOKEN_IDS') == '1':
+        from vllm.logger import init_logger
+        from .packed_ids import bind_packed_ids
+
+        enabled = bind_packed_ids(context.worker.model_runner)
+        init_logger(__name__).info_once('HY4 Flash D packed token staging enabled=%s', enabled)
 
 
 def prepare_runner_binding(config):
