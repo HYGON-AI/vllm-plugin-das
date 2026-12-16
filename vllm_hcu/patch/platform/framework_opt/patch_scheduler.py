@@ -172,6 +172,13 @@ def _install_mixed_admission(scheduler):
         # Upstream still schedules all running sequences first. It stops new
         # admissions at this count and handles preemption and cache hits itself.
         slots = _small_prompt_slots(self, pack, old - count)
+        observe = pack > 0 and (len(self.waiting) > 1 or self.skipped_waiting)
+        if observe:
+            from itertools import islice
+            sizes = ",".join(str(r.num_prompt_tokens) for r in islice(self.waiting, 3))
+            partial = sum(r.num_computed_tokens < r.num_prompt_tokens
+                          for r in self.running)
+            skipped = len(self.skipped_waiting)
         self.max_num_running_reqs = count + slots
         try:
             result = original(self, *args, **kwargs)
@@ -179,6 +186,9 @@ def _install_mixed_admission(scheduler):
             self.max_num_running_reqs = old
         n = getattr(self, "_hcu_admit_count", 0) + 1
         self._hcu_admit_count = n
+        if observe:
+            log.info("Prefill budget=%d head=%s partial=%d skipped=%d slots=%d new=%d",
+                     pack, sizes, partial, skipped, slots, len(result.scheduled_new_reqs))
         if slots > 1:
             packed = getattr(self, "_hcu_pack_count", 0) + 1
             self._hcu_pack_count = packed

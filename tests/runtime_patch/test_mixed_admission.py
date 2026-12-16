@@ -110,3 +110,17 @@ def test_pack_in_schedule(monkeypatch):
     s.schedule()
     assert s.seen == (31, 65536)
     assert s.max_num_running_reqs == 64
+
+
+@pytest.mark.parametrize('head,slots', [
+    ([10000, 20000, 4000], 2), ([23000, 23000], 1),
+    ([6000, 8000, 14000], 3), ([13000, 18000], 1),
+])
+def test_pack_30000(monkeypatch, head, slots):
+    monkeypatch.setenv('VLLM_HCU_MIXED_PACK_BUDGET', '30000')
+    s = scheduler(monkeypatch)
+    s.policy = NS(value='fcfs')
+    s.waiting = queued(head)
+    s.schedule()
+    assert s.seen == (29 + slots, 65536)
+    assert s.max_num_running_reqs == 64
