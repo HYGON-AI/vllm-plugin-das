@@ -216,6 +216,10 @@ def activate(context):
             prior = envs.environment_variables.get(FACTOR)
             if prior is not None and prior is not compile_factor:
                 raise RuntimeError('INT8 compile factor already has an owner')
+            precision = None
+            if detection.architecture == _MINIMAX_ARCHITECTURE:
+                precision = import_module('hcu_vllm_das.minimax_precision')
+                precision.preflight()
             from .moe.int8_experts import HcuAiterInt8Experts, convert_weights
             native = import_module('aiter')
             moe = import_module('aiter.moe')
@@ -223,8 +227,8 @@ def activate(context):
             # A public registration may mutate before raising. From this point
             # every failure is process-fatal, including optional discovery.
             committing = True
-            if detection.architecture == _MINIMAX_ARCHITECTURE:
-                import_module('hcu_vllm_das.minimax_precision').install()
+            if precision is not None:
+                precision.install()
             backend = registry.register_int8_moe_backend('aiter', HcuAiterInt8Experts, convert_weights)
             envs.environment_variables[FACTOR] = compile_factor
             _published = _Publication(os.getpid(), backend, identity, bindings, detection.architecture, chip_info, asm_dir)
