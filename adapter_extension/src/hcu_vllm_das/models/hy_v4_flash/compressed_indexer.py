@@ -38,6 +38,7 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from . import pcp_grouped_mqa
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
 )
@@ -109,6 +110,12 @@ class FlashCompressedIndexer(nn.Module):
         self._aiter_prefill_scorer = (
             resolve_aiter_prefill_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
+        )
+
+        self._pcp_g4 = (
+            is_hcu_platform() and not self.use_mx_scales
+            and self._lightop_prefill_scorer is None and self._aiter_prefill_scorer is None
+            and pcp_grouped_mqa.enabled(vllm_config, self.num_heads, self.ratio, self.group_budget)
         )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
@@ -210,21 +217,6 @@ class FlashCompressedIndexer(nn.Module):
             query, positions[..., :tokens], self.rope_dim, self.rope_parameters
         )
         quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
-        heads = 32 if self.num_heads <= 32 else 64
-        quant_q = F.pad(
-            quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128),
-            (0, 0, 0, heads - self.num_heads),
-        ).view(torch.float8_e4m3fn)
-        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
-        weights = weights * (self.num_heads**-0.5 * 128**-0.5)
-        weights = F.pad(
-            weights * scales_q.reshape(tokens, self.num_heads),
-            (0, heads - self.num_heads),
-        )
-        quant_q = quant_q[:, None]
-        mx_scales = None
-        if self.use_mx_scales:
-            mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
         score_max_seq_len = scoring_max_seq_len(self, max_seq_len)
         width = max(
             POOL_PAGE_SIZE,
@@ -232,6 +224,28 @@ class FlashCompressedIndexer(nn.Module):
         )
         if self.logits_budget < width:
             raise ValueError("IndexPool logits budget cannot hold a single scoring row")
+        use_g4 = (
+            getattr(self, "_pcp_g4", False)
+            and self._hcu_fullgraph_capture_bound is None
+            and self._hcu_fullgraph_scoring_bound is None
+            and pcp_grouped_mqa.admit(
+                context.cudagraph_runtime_mode, km, quant_q, cache, width, self.logits_budget
+            )
+        )
+        heads = 32 if self.num_heads <= 32 else 64
+        quant_q = quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128)
+        if not use_g4:
+            quant_q = F.pad(quant_q, (0, 0, 0, heads - self.num_heads))
+        quant_q = quant_q.view(torch.float8_e4m3fn)
+        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
+        weights = weights * (self.num_heads**-0.5 * 128**-0.5)
+        weights = weights * scales_q.reshape(tokens, self.num_heads)
+        if not use_g4:
+            weights = F.pad(weights, (0, heads - self.num_heads))
+        quant_q = quant_q[:, None]
+        mx_scales = None
+        if self.use_mx_scales:
+            mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
         chunk = max(1, self.logits_budget // width)
         scorer = self._lightop_prefill_scorer
         use_lightop = use_lightop_scorer(
@@ -267,9 +281,16 @@ class FlashCompressedIndexer(nn.Module):
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
-            lengths = bounds.clamp_min(1).int()[:, None].contiguous()
             table = score_table[owner[begin:end]]
-            if use_aiter:
+            if not use_g4:
+                lengths = bounds.clamp_min(1).int()[:, None].contiguous()
+            if use_g4:
+                logger.info_once("HYV4 PCP8 IndexPool H16 grouped MQA active")
+                logits = pcp_grouped_mqa.grouped_logits(
+                    quant_q[begin:end], cache, weights[begin:end], bounds,
+                    owner[begin:end], table, width,
+                )
+            elif use_aiter:
                 logits = aiter_scorer(
                     quant_q[begin:end], score_cache, weights[begin:end],
                     lengths.reshape(-1), table.contiguous(), width, clean_logits=True,
