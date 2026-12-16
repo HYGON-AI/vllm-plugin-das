@@ -46,6 +46,22 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
+def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None):
+    if name not in coverage:
+        return
+    indices = layer.shard_indices
+    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    if checkpoint_start is not None:
+        start = max(start, checkpoint_start)
+        end = min(end, checkpoint_start + rows)
+    if start >= end:
+        return
+    intervals = coverage[name]
+    if any(start < hi and lo < end for lo, hi in intervals):
+        raise ValueError(f"Row-scaled PLE checkpoint has overlapping {name} rows")
+    intervals.append((start, end))
+
+
 def _validate_row_intervals(layer, intervals):
     """Require checkpoint coverage, independently of Core's reload queue."""
     indices = layer.shard_indices
@@ -188,6 +204,20 @@ def from_quant_config(
                 return method
         return Qwen4ExpPLEFp8EmbeddingMethod()
     if embedding_dtype == "int8":
+        runtime = get_current_vllm_config_or_none()
+        if (getattr(getattr(runtime, "engram_config", None), "cpu_offload", False)
+                and isinstance(quant_config, CompressedTensorsConfig)):
+            from ..quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
+            from ..strict_preload.host_weights import is_exporting_host_weights
+
+            # Use the same shard checks and exact Core method as inferred
+            # INT8 for both shared allocation and the consumer's UVA views.
+            if isinstance(quant_config, Qwen4ChannelInt8Config) and (
+                is_exporting_host_weights()
+                or (runtime.load_config.load_format == "ipc_cache"
+                    and torch.get_default_device().type == "meta")
+            ):
+                return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
@@ -287,17 +317,7 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         # A table update is visible on every rank, including ranks that own
         # none of the supplied rows. Those ranks must reject missing shards.
         self._checkpoint_touched = True
-        indices = layer.shard_indices
-        start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
-        if checkpoint_start is not None:
-            start = max(start, checkpoint_start)
-            end = min(end, checkpoint_start + rows)
-        if start >= end:
-            return
-        intervals = self._checkpoint_rows[name]
-        if any(start < hi and lo < end for lo, hi in intervals):
-            raise ValueError(f"Row-scaled PLE checkpoint has overlapping {name} rows")
-        intervals.append((start, end))
+        record_row_interval(self._checkpoint_rows, layer, name, checkpoint_start, rows)
 
     def create_weights(
         self,

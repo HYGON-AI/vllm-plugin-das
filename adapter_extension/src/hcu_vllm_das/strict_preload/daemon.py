@@ -9,6 +9,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import torch
+from vllm.distributed import get_dp_group, model_parallel_is_initialized
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_cache import daemon as native
 from vllm.model_executor.model_loader.weight_cache.protocol import (
@@ -204,9 +205,23 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             return "skip_pp_tower"
         return None
 
+    def _ple_placement_mismatch(self):
+        key = self.cache_key
+        if (key.ple_config_hash is not None
+                and getattr(self.vllm_config.engram_config, "embedding_across_dp", False)
+                and model_parallel_is_initialized()):
+            dp = get_dp_group()
+            if dp.world_size != key.dp_size:
+                return "dp_size"
+            if dp.rank_in_group != key.dp_rank:
+                return "dp_rank"
+        return None
+
     def _check_load_layout(self):
         # Retries reuse the daemon's original key. Updating that key in place
         # would also change the contract for clients already using the daemon.
+        if changed := self._ple_placement_mismatch():
+            raise RuntimeError(f"IPC PLE {changed} changed; restart the daemon")
         if changed := self.cache_key.lookup_mismatch(self.model_config, self.vllm_config):
             raise RuntimeError(f"IPC {changed} changed; restart the daemon")
         if not self._quantization_matches():
@@ -307,6 +322,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             mismatched.append("rope_parameters_hash")
         if not mismatched and self.model is not None:
             if changed := self._tower_mismatch():
+                mismatched.append(changed)
+            if changed := self._ple_placement_mismatch():
                 mismatched.append(changed)
             if changed := key.lookup_mismatch(self.model_config, self.vllm_config):
                 mismatched.append(changed)

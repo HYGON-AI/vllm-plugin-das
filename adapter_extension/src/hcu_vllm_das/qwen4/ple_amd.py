@@ -5,6 +5,7 @@
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from math import isfinite
 
 import torch
@@ -21,6 +22,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.models.qwen4_exp.amd import ple_layer
+from vllm.models.qwen4_exp.common import ngram_embedding
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
@@ -35,12 +37,26 @@ logger = init_logger(__name__)
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
+def _shared_row_coverage(layer):
+    # The exact Core method used by IPC checks scale values but has no
+    # checkpoint ledger. Keep coverage local to the outer checkpoint load.
+    session = _PLE_CHECKPOINT_LOAD.get()
+    table = layer.ngram_embedding
+    if (session is None or not getattr(table, "_host_weight_producer", False)
+            or type(table.quant_method) is not ngram_embedding.Qwen4ExpPLEPerRowEmbeddingMethod):
+        return None
+    return session.setdefault(layer, {}).setdefault("rows", {"weight": [], "weight_scale": []})
+
+
 def _validate_checkpoint(model):
-    from .ple import validate_ple_checkpoint
+    from .ple import _validate_row_intervals, validate_ple_checkpoint
 
     validate_ple_checkpoint(model)
     for layer in model.modules():
         if isinstance(layer, HcuQwen4NGramEmbedding):
+            coverage = _shared_row_coverage(layer)
+            if coverage is not None:
+                _validate_row_intervals(layer.ngram_embedding, coverage)
             layer._complete_hash_buffer_reload()
 
 
@@ -309,6 +325,11 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
         record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
+        coverage = _shared_row_coverage(self)
+        if coverage is not None:
+            from .ple import record_row_interval
+
+            record_rows = partial(record_row_interval, coverage)
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
             get_layerwise_info(embedding).restore_device = torch.device("cpu")
 

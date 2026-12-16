@@ -32,6 +32,13 @@ The QSA index buffer, MTP scratch and DeepStack buffers belong to each engine.
 The optional pinned table provider targets AMD Qwen4Exp only. Core and
 the Qwen4 compatibility model resolve the same pinned allocator at model
 construction time. CPU-offloaded PLE tables require zero_copy mode.
+With Channel INT8, explicit and inferred INT8 tables use the same shard
+checks. The producer checks local coverage of both weights and row scales.
+The consumer maps the two host allocations and rebuilds both UVA views.
+
+When embedding_across_dp is enabled, TP and DP ranks jointly select the PLE
+vocabulary range. An existing model cannot change its DP size or rank on
+reload. Rebuild it on the new rank even if the local table shape matches.
 
 Use tests/vllm033/test_strict_preload.py and the Adapter MoE contract tests.
 Check the installed entry point, exact Core paths, both TP ranks, MTP draft,
@@ -120,10 +127,10 @@ for the same quantizer. Reload compares packed tensors directly.
 
 An IPC load and a successful disk fallback both record the model's logical
 vocabulary, attention geometry, linear biases, embedding sharing, resolved
-RoPE parameters, TP/PP placement, local layer range and multimodal tower
+RoPE parameters, TP/PP/DP placement, local layer range and multimodal tower
 layout. Reload rechecks the encoder TP mode, normalization parameters
 and PP tower placement after importing all tensors and before the first
-write. It checks live TP and PP groups whenever initialized. Standalone
+write. It checks live TP, PP and DP groups whenever initialized. Standalone
 reloads use the key for placement if groups are absent and for runner
 selection if no runtime is active. A disk fallback keeps no daemon key.
 A later loader compares its key

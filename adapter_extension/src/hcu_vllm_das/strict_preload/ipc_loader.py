@@ -179,6 +179,8 @@ class _ReloadLayout(NamedTuple):
     pp_rank: int
     tp_size: int
     tp_rank: int
+    dp_size: int
+    dp_rank: int
     multimodal_layout: tuple | None
     skip_pp_tower: bool
     ple_config_hash: str | None
@@ -196,11 +198,16 @@ class _ReloadLayout(NamedTuple):
         if standalone_key is not None and not model_parallel_is_initialized():
             pp_size, pp_rank = standalone_key.pp_size, standalone_key.pp_rank
             tp_size, tp_rank = standalone_key.tp_size, standalone_key.tp_rank
+            dp_size, dp_rank = standalone_key.dp_size, standalone_key.dp_rank
         else:
             pp = get_pp_group()
             pp_size, pp_rank = pp.world_size, pp.rank_in_group
             tp_size = get_tensor_model_parallel_world_size()
             tp_rank = get_tensor_model_parallel_rank()
+            # Across-DP PLE uses the joint DP x TP rank to select its rows.
+            # Equal local tensor shapes do not imply equal vocabulary ranges.
+            dp = get_dp_group()
+            dp_size, dp_rank = dp.world_size, dp.rank_in_group
         if runtime is None and standalone_key is not None:
             skip_tower = standalone_key.skip_pp_tower
             engram = standalone_key.engram_config_hash
@@ -210,7 +217,7 @@ class _ReloadLayout(NamedTuple):
         return cls(
             attention_layout(config), bias_layout(config), embedding_layout(config),
             pp_layer_range(config, pp_rank, pp_size), pp_size, pp_rank, tp_size, tp_rank,
-            mm, skip_tower, hash_ple_config(config), engram,
+            dp_size, dp_rank, mm, skip_tower, hash_ple_config(config), engram,
         )
 
     def check(self, other, *, operation="IPC reload"):

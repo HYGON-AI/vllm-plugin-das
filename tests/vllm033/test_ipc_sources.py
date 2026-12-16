@@ -40,10 +40,10 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 1)
     threads = []
 
-    def start(fmt="auto", fallback=False, mode="copy", rank=0, draft=False):
+    def start(fmt="auto", fallback=False, mode="copy", rank=0, draft=False, dp_rank=0):
         producer = NS(**vars(runtime))
         producer.load_config = LoadConfig(load_format=fmt)
-        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused", is_draft=draft)
+        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused", is_draft=draft, dp_rank=dp_rank)
         owner.model = owner.get_model()
         client = ipc_loader.IpcModelLoader(LoadConfig(
             load_format="ipc_cache",
@@ -3226,15 +3226,22 @@ def test_ple_lookup_engram(pair, ple_lookup, stage):
     assert torch.all(model.ngram_embedding.weight == 7)
 
 
-def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch):
-    """Real BF16 table, registry, daemon and memfd. Only pinning/UVA need a device."""
+@pytest.mark.parametrize("kind,defect", [("bf16", None)] + [
+    (kind, defect) for kind in ("explicit", "inferred")
+    for defect in (None, "missing_scheme", "mixed_scheme", "missing_rows", "missing_scale",
+                   "overlap", "consumer")
+])
+def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defect):
+    """Real BF16 and INT8 tables, registry, daemon and memfd. Only pinning/UVA need a device."""
     import gc
+    from compressed_tensors.quantization import QuantizationArgs
     from vllm import config
     from vllm.models.qwen4_exp.amd import ple_layer
     from vllm.models.qwen4_exp.common import ngram_embedding as embedding
     from vllm.utils import torch_utils
     from hcu_adapter.infra import hcu_config, registry
     from hcu_vllm_das.quantization import qwen4_channel_fp8 as fp8
+    from hcu_vllm_das.quantization import qwen4_channel_int8 as int8
     from hcu_vllm_das.qwen4 import ple, ple_amd
     from hcu_vllm_das.strict_preload import host_weights, model as storage
 
@@ -3252,7 +3259,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch):
     monkeypatch.setattr(embedding, "get_etp_group", lambda: group)
     monkeypatch.setattr(embedding, "is_uva_available", lambda: True)
     monkeypatch.setattr(ple_amd, "get_current_vllm_config", lambda: pair.runtime)
-    for module in (config, fp8):
+    for module in (config, fp8, int8, ple):
         monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: pair.runtime)
     for module in (torch_utils, fp8, embedding):
         monkeypatch.setattr(module, "get_accelerator_view_from_cpu_tensor", lambda t: t.detach())
@@ -3278,32 +3285,96 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch):
     vars(pair.config.hf_text_config).update(
         ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128, eos_token_id=2,
         ngram_vocab_size_base=31, make_ngram_vocab_size_divisible_by=8, split_ngram_parts=2)
-    quant = fp8.Qwen4ChannelFp8Config.__new__(fp8.Qwen4ChannelFp8Config)
-    monkeypatch.setattr(quant, "get_scheme_dict", lambda *a: None)
+    if kind == "bf16":
+        quant = fp8.Qwen4ChannelFp8Config.__new__(fp8.Qwen4ChannelFp8Config)
+        monkeypatch.setattr(quant, "get_scheme_dict", lambda *a: None)
+    else:
+        if kind == "explicit":
+            pair.config.hf_text_config.ple_embedding_dtype = "int8"
+        quant = int8.Qwen4ChannelInt8Config.__new__(int8.Qwen4ChannelInt8Config)
+        scheme = dict(
+            weights=QuantizationArgs(num_bits=8, type="int", strategy="channel", dynamic=False),
+            input_activations=QuantizationArgs(num_bits=8, type="int", strategy="token", dynamic=True),
+            format="int-quantized",
+        )
+
+        def scheme_for(layer, name):
+            if name.endswith(".shard_1"):
+                if defect == "missing_scheme" or (defect == "consumer" and phases):
+                    return None
+                if defect == "mixed_scheme":
+                    return dict(scheme, format="float-quantized")
+            return scheme
+
+        monkeypatch.setattr(quant, "get_scheme_dict", scheme_for)
+        if kind == "explicit":
+            # A normal disk load keeps the compatibility checkpoint ledger.
+            method = ple.from_quant_config(quant, "model.layers.0.ple.ple_embedding.ngram_embedding",
+                                           "int8", split_ngram_parts=2)
+            assert type(method) is ple.Qwen4ExpPLEPerRowEmbeddingMethod
     phases = []
 
     def create(cfg):
         storage.check_ple_owner()
         layer = ple_layer.Qwen4ExpNGramEmbedding(
-            cfg.hf_text_config, 4, 0, 8, "model.layers.0.ple.ple_embedding", "ple",
+            cfg.hf_text_config, 8, 0, 8, "model.layers.0.ple.ple_embedding", "ple",
             quant_config=quant, params_dtype=cfg.dtype)
         phases.append(layer.ngram_embedding.weight.device.type)
         return layer
 
     def process(layer, cfg, device):
         table = layer.ngram_embedding
-        assert isinstance(table.quant_method, fp8.Qwen4Bf16PleMethod)
+        expected = fp8.Qwen4Bf16PleMethod if kind == "bf16" else embedding.Qwen4ExpPLEPerRowEmbeddingMethod
+        assert type(table.quant_method) is expected
         table.quant_method.process_weights_after_loading(table)
 
-    linear_ipc(create, lambda m, cfg: m.ngram_embedding.weight.data.fill_(7))
+    def load(model, cfg):
+        if kind == "bf16":
+            model.ngram_embedding.weight.data.fill_(7)
+            return
+        shards = []
+        for index in range(2):
+            prefix = f"ngram_embedding.shard_{index}."
+            if not (index == 1 and defect == "missing_rows"):
+                shards.append((prefix + "weight", torch.full((36, 4), 7, dtype=torch.int8)))
+            if not (index == 1 and defect == "missing_scale"):
+                shards.append((prefix + "weight_scale", torch.full((36, 1), 0.5)))
+        if defect == "overlap":
+            shards.append(shards[0])
+        model.load_weights(shards)
+
+    linear_ipc(create, load)
     for module in (daemon.native, ipc_loader.native):
         monkeypatch.setattr(module, "process_weights_after_loading", process)
+    if defect not in (None, "consumer"):
+        reason = "uniform channelwise" if defect.endswith("scheme") else "missing"
+        if defect == "overlap":
+            reason = "overlapping"
+        with pytest.raises(ValueError, match=reason):
+            pair.start(mode="zero_copy")
+        gc.collect()
+        assert not registered
+        return
     owner, client = pair.start(mode="zero_copy")
+    if defect == "consumer":
+        with pytest.raises(ValueError, match="uniform channelwise"):
+            client.load_model(pair.runtime, pair.config)
+        owner.model = None
+        gc.collect()
+        assert not registered and client._cache_key is None
+        return
     source = owner.model.ngram_embedding
     assert source._host_weight_producer and host_weights.get_host_weight_handle(source.weight)
     target = client.load_model(pair.runtime, pair.config).ngram_embedding
     assert phases == ["cpu", "meta"]
-    assert target._host_weight_consumer and len(registered) == 2
+    assert target._host_weight_consumer and len(registered) == (2 if kind == "bf16" else 4)
+    if kind != "bf16":
+        assert host_weights.get_host_weight_handle(source.weight_scale)
+        assert target.weight.dtype == torch.int8 and target.weight_scale.shape == (72, 1)
+        assert target.quant_method._uva_weight_scale.data_ptr() == target.weight_scale.data_ptr()
+        assert torch.all(target.weight_scale == 0.5)
+        source.weight_scale.data[0, 0] = 0.25
+        assert target.quant_method._uva_weight_scale[0, 0].item() == 0.25
     assert target._uva_weight.data_ptr() == target.weight.data_ptr() != source.weight.data_ptr()
     assert torch.all(target.weight == 7)
     source.weight.data[0, 0] = 9
@@ -3436,4 +3507,138 @@ def test_tower_runner_drift_on_producer(pair, tables, monkeypatch, stage):
         owner, client = pair.start(fmt="pt", rank=1)
         owner.vllm_config.use_v2_model_runner = True
         with pytest.raises(CacheConfigMismatchError, match="skip_pp_tower"):
+            client.load_model(pair.runtime, pair.config)
+
+
+@pytest.fixture
+def dp_ple(pair, linear_ipc, tmp_path, monkeypatch):
+    from hcu_vllm_das.quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
+    from vllm.config.engram import EngramConfig
+    from vllm.models.qwen4_exp.amd import ple_layer
+    from vllm.models.qwen4_exp.common import ngram_embedding as embedding
+
+    torch.save({}, tmp_path / "model.bin")
+    cfg = pair.config
+    cfg.is_moe = True
+    cfg.dtype = torch.bfloat16
+    vars(cfg.hf_text_config).update(
+        ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128, eos_token_id=2,
+        ngram_vocab_size_base=31, make_ngram_vocab_size_divisible_by=8)
+    pair.runtime.engram_config = EngramConfig(cpu_offload=False, embedding_across_dp=True)
+    vars(pair.runtime.parallel_config).update(data_parallel_size=2, data_parallel_rank=0, nnodes=1)
+    group = NS(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(daemon.native, "replace", lambda obj, **kw: NS(**(vars(obj) | kw)))
+    monkeypatch.setattr(ipc_loader, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(ipc_loader, "get_dp_group", lambda: group)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
+    monkeypatch.setattr(embedding, "get_tp_group", lambda: NS(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(embedding, "get_etp_group", lambda: copy.copy(group))
+    monkeypatch.setattr(ple_layer, "get_current_vllm_config", lambda: pair.runtime)
+
+    def create(config):
+        quant = NS(get_embedding_method=lambda *a: Qwen4Bf16PleMethod())
+        return ple_layer.Qwen4ExpNGramEmbedding(
+            config.hf_text_config, 8, 0, 8, "ple", "ple", quant_config=quant, params_dtype=cfg.dtype)
+
+    def load(model, config):
+        table = model.ngram_embedding
+        rows = torch.arange(72, dtype=cfg.dtype).view(-1, 1).expand(72, 4)
+        table.weight_loader(table.weight, rows)
+
+    linear_ipc(create, load)
+    return group
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("origin", ["copy", "fallback"])
+@pytest.mark.parametrize("stage", ["same", "fresh", "cached", "rebuild", "size", "worker"])
+def test_dp_ple_reload(pair, dp_ple, monkeypatch, rank, origin, stage):
+    from hcu_adapter import model_load
+    from hcu_adapter.bridges import vllm_model_load as bridge
+    from hcu_vllm_das.strict_preload import activation
+
+    dp_ple.rank_in_group = rank
+    _, loader = pair.start(rank=rank, dp_rank=rank, fallback=origin == "fallback")
+    if origin == "fallback":
+        monkeypatch.setattr(loader, "_connect", _offline)
+    model = loader.load_model(pair.runtime, pair.config)
+    table = model.ngram_embedding
+    assert table.shard_indices.org_vocab_start_index == 36 * rank
+    assert table.weight.shape == (36, 4)
+    expected = torch.arange(36 * rank, 36 * (rank + 1), dtype=torch.bfloat16)
+    assert torch.equal(table.weight[:, 0], expected)
+    table.weight.data.fill_(-1)
+    if stage == "worker":
+        monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
+        bridge.register_model_mutation_guard(activation.ENTRY, activation._guard_shared_weights)
+        worker = NS(model_runner=NS(get_model=lambda: model), vllm_config=pair.runtime)
+        dp_ple.rank_in_group = 1 - rank
+        with pytest.raises(bridge.ModelMutationError, match="dp_rank"):
+            bridge.dispatch_model_mutation(worker, operation="reload_weights", role="target")
+        return
+    if stage == "fresh":
+        dp_ple.rank_in_group = 1 - rank
+    if origin == "fallback" or stage == "fresh":
+        active = dp_ple.rank_in_group
+        _, loader = pair.start(rank=active, dp_rank=active)
+        if stage in ("cached", "size"):
+            loader.load_weights(model, pair.config)
+            table.weight.data.fill_(-1)
+    if stage == "same":
+        loader.load_weights(model, pair.config)
+        assert torch.equal(table.weight[:, 0], expected)
+        return
+    if stage == "cached":
+        dp_ple.rank_in_group = 1 - rank
+    elif stage == "size":
+        dp_ple.world_size = 4
+    if stage == "rebuild":
+        rebuild = daemon.TensorEntry.rebuild
+
+        def drift(entry, index):
+            tensor = rebuild(entry, index)
+            dp_ple.rank_in_group = 1 - rank
+            return tensor
+
+        monkeypatch.setattr(daemon.TensorEntry, "rebuild", drift)
+    else:
+        monkeypatch.setattr(loader, "_request_state", lambda *a, **kw: pytest.fail("GET_STATE"))
+    with pytest.raises(CacheConfigMismatchError, match="dp_rank|dp_size"):
+        loader.load_weights(model, pair.config)
+    assert torch.all(table.weight == -1)
+
+
+@pytest.mark.parametrize("stage", ["retry", "export", "standalone", "mapping"])
+def test_dp_ple_placement(pair, dp_ple, monkeypatch, stage):
+    monkeypatch.setattr(daemon, "model_parallel_is_initialized", lambda: True)
+    producer = copy.copy(dp_ple)
+    monkeypatch.setattr(daemon, "get_dp_group", lambda: producer)
+    owner, client = pair.start()
+    if stage == "standalone":
+        model = client.load_model(pair.runtime, pair.config)
+        monkeypatch.setattr(ipc_loader, "model_parallel_is_initialized", lambda: False)
+        monkeypatch.setattr(ipc_loader, "get_dp_group", lambda: pytest.fail("no groups"))
+        monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: None)
+        model.ngram_embedding.weight.data.fill_(-1)
+        client.load_weights(model, pair.config)
+        assert model.ngram_embedding.weight[0, 0].item() == 0
+    elif stage == "mapping":
+        request = client._request_state
+
+        def drift(*args, **kw):
+            state = request(*args, **kw)
+            dp_ple.rank_in_group = 1
+            return state
+
+        monkeypatch.setattr(client, "_request_state", drift)
+        with pytest.raises(CacheConfigMismatchError, match="dp_rank"):
+            client.load_model(pair.runtime, pair.config)
+        assert client._cache_key is None
+    elif stage == "retry":
+        producer.world_size = 4
+        with pytest.raises(RuntimeError, match="dp_size"):
+            owner.get_model()
+    else:
+        producer.rank_in_group = 1
+        with pytest.raises(CacheConfigMismatchError, match="dp_rank"):
             client.load_model(pair.runtime, pair.config)
