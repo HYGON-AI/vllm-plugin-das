@@ -217,6 +217,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def __init__(self):
         super().__init__()
         self._bolt_gemm = select_bolt_gemm(current_platform)
+        self._vl_mlp = None
+        if os.getenv("VLLM_HCU_QWEN3_VL_MLP") == "1":
+            from . import qwen3_vl_mlp
+
+            if qwen3_vl_mlp.enabled():
+                self._vl_mlp = qwen3_vl_mlp
 
     def create_weights(
         self,
@@ -286,6 +292,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 else:
                     return torch.matmul(x, layer.weight) + bias
             else:
+                if self._vl_mlp is not None and self._vl_mlp.eligible(x, layer.weight):
+                    return self._vl_mlp.project(x, layer.weight)
                 return torch.matmul(x, layer.weight)
         else:
             return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)

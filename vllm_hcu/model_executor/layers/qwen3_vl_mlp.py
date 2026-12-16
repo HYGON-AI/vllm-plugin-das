@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in BF16 NN projections for Qwen3-VL-8B on gfx946."""
+
+import torch
+from vllm.config import get_current_vllm_config_or_none
+
+from vllm_hcu.platforms.hcu import on_gfx946
+
+# (K, N) -> rows: (block M, block N, block K, K partitions, warps)
+_TILES = {
+    (4096, 24576): {16: (16, 256, 64, 1, 4)},
+    (12288, 4096): {
+        16: (16, 64, 64, 4, 4),
+        64: (64, 64, 64, 4, 4),
+        256: (128, 256, 32, 6, 8),
+    },
+}
+
+
+def enabled() -> bool:
+    cfg = get_current_vllm_config_or_none()
+    return (
+        cfg is not None
+        and cfg.model_config is not None
+        and getattr(cfg.model_config.hf_config, "model_type", None) == "qwen3_vl"
+        and cfg.parallel_config.tensor_parallel_size == 1
+        and on_gfx946()
+    )
+
+
+def eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        x.ndim == 2
+        and not torch.is_grad_enabled()
+        and x.is_cuda
+        and x.device == weight.device
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and tuple(weight.shape) in _TILES
+    )
+
+
+@torch.library.custom_op("vllm_hcu::qwen3_vl_mlp", mutates_args=())
+def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Keep the row count dynamic when vLLM traces the model with fullgraph.
+    tile = _TILES.get(tuple(weight.shape), {}).get(x.shape[0])
+    if tile is None:
+        return torch.matmul(x, weight)
+
+    from boltops.gemm import gemm_a16w16
+
+    bm, bn, bk, split, warps = tile
+    config = dict(
+        BLOCK_SIZE_M=bm,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        NUM_KSPLIT=split,
+        SPLITK_BLOCK_SIZE=weight.shape[0] // split,
+        GROUP_SIZE_M=1,
+        num_warps=warps,
+        num_stages=2,
+        cache_modifier=".ca",
+    )
+    return gemm_a16w16(x, weight.t(), backend="triton", config=config)
+
+
+@project.register_fake
+def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[1]))
