@@ -38,6 +38,7 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from .indexpool_scored_prefix import resolve_scored_prefix, score_prefix
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
 )
@@ -134,6 +135,7 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
+        self._prefix_scorer = resolve_scored_prefix(vllm_config, self)
         self._lightop_prefill_scorer = (
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
@@ -275,6 +277,18 @@ class FlashCompressedIndexer(nn.Module):
             aiter_scorer, get_forward_context().cudagraph_runtime_mode, cache,
             km.block_table, tokens, width,
         )
+        if (self._prefix_scorer is not None and not use_aiter and not use_lightop
+                and km.pcp is not None and km.block_table.shape[0] == km.seq_lens.numel()
+                and context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)):
+            selected = score_prefix(
+                self._prefix_scorer, quant_q, cache, weights, km.block_table,
+                owner, upper, width, chunk,
+            )
+            if selected is not None:
+                logger.info_once("Flash P16 IndexPool prefix selector=%s stride=%d",
+                                 self._prefix_scorer[0], cache.stride(0))
+                output[:tokens].copy_(expand_groups(selected, logical, self.ratio, active=live))
+                return output
         if not use_aiter and tokens >= 2048:
             logger.debug_once(
                 "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",
