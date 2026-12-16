@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single native target buffer sized for both W4A8 LL passes.
 
-Keep the native cache entry and destructor. Owned complete-model entries record
-one native clean in each graph; unknown entries retain a clean per dispatch.
+Keep the native cache entry and destructor. For complete model entries,
+use a fixed signaling layout if DeepEP supports it. Otherwise capture a clean
+in each graph. Unknown entries retain a clean per dispatch.
 This transport policy is limited to single-node legacy IPC.
 """
 from __future__ import annotations
 
-from functools import lru_cache
 import logging
 import os
 import weakref
-
+from functools import lru_cache
 
 _MODEL_ENTRY_OWNERS = weakref.WeakKeyDictionary()
 
@@ -32,13 +32,27 @@ def validate_legacy_ipc(buffer_cls, world_size):
         raise ValueError('W4A8 shared LL does not support forced routes')
 
 
-def install_model_entry_reset(model, config, num_experts):
-    """Record layout initialization on every complete model invocation.
+def _pin_shared_layout(buffer, experts):
+    """Only rely on a fixed layout after confirming the native setting."""
+    get = "get_low_latency_layout_num_experts"
+    set_ = "set_low_latency_layout_num_experts"
+    runtime = getattr(buffer, "runtime", None)
+    if not all(callable(getattr(obj, name, None))
+               for obj in (buffer, runtime) for name in (get, set_)):
+        return False
+    if buffer.get_low_latency_layout_num_experts() != experts:
+        buffer.set_low_latency_layout_num_experts(experts)
+        if buffer.get_low_latency_layout_num_experts() != experts:
+            raise RuntimeError("DeepEP did not apply the shared LL layout")
+    return True
 
-    The clean is a GPU operation captured inside each full model graph. Never
-    infer the last GPU layout from Python state: graph replay skips Python.
-    Layers within one invocation finish dispatch/combine in the same layout.
-    Unsupported model geometry keeps the per-dispatch initialization policy.
+
+def install_model_entry_reset(model, config, num_experts):
+    """Initialize a fixed layout once, or clean on every model entry.
+
+    With fixed offsets, dispatch/combine clean the full shared signaling
+    span even on graph replay. Without that guarantee the clean must be
+    captured in every graph because replay does not execute Python.
     """
     from .dspark_backend import native_draft_ll_requested
     if not native_draft_ll_requested(config):
@@ -54,7 +68,10 @@ def install_model_entry_reset(model, config, num_experts):
         return False
     if num_experts not in (128, 384):
         raise ValueError("Unsupported model entry IPC expert count")
-    from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+    from vllm.model_executor.layers.fused_moe.all2all_utils import (
+        get_ep_all2all_manager,
+    )
+
     from .dspark_graph import token_capacity
     manager = get_ep_all2all_manager()
     capacity = token_capacity(config).query_rows
@@ -64,20 +81,29 @@ def install_model_entry_reset(model, config, num_experts):
     if previous is not None and previous() is not None:
         raise ValueError("Duplicate live model entry IPC reset owner")
     buffer = None
+    fixed = False
     kwargs = dict(max_num_tokens_per_dp_rank=capacity, token_hidden_size=5120,
                   num_ep_ranks=policy.world_size, num_global_experts=num_experts,
                   num_local_experts=num_experts // policy.world_size)
 
     def clean_at_entry(_module, _args):
-        nonlocal buffer
-        if buffer is None:
-            buffer = policy.get_handle(kwargs)
+        nonlocal buffer, fixed
+        if fixed:
+            return
+        first = buffer is None
+        handle = policy.get_handle(kwargs) if first else buffer
+        pinned = first and _pin_shared_layout(handle, hf.n_routed_experts)
+        layout = hf.n_routed_experts if pinned else num_experts
+        topk = (hf.num_experts_per_tok if layout == hf.n_routed_experts
+                else hf.dspark_num_experts_per_tok)
+        handle.clean_low_latency_buffer(capacity, hf.hidden_size, layout,
+                                        quant_group_size=0, num_topk=topk)
+        if first:
+            buffer, fixed = handle, pinned
             logging.getLogger("vllm." + __name__).info(
                 "HCU W4A8 model entry IPC clean executing: experts=%d "
-                "capacity=%d buffer_id=%d", num_experts, capacity, id(buffer))
-        buffer.clean_low_latency_buffer(capacity, 5120, num_experts,
-                                        quant_group_size=0,
-                                        num_topk=6 if num_experts == 384 else 3)
+                "capacity=%d buffer_id=%d pinned_layout=%s",
+                num_experts, capacity, id(buffer), fixed)
 
     model.register_forward_pre_hook(clean_at_entry)
     owners[num_experts] = weakref.ref(model)

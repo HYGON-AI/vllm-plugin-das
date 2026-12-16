@@ -4,7 +4,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-
 from hcu_vllm_das import dspark_graph, dspark_ll
 from vllm.distributed.device_communicators.all2all import DeepEPLLAll2AllManager
 
@@ -87,3 +86,87 @@ def test_shared_buffer_keeps_ownership_checks(field, value, error):
 def test_unshardable_experts_rejected():
     with pytest.raises(ValueError, match="evenly sharded"):
         dspark_ll.SharedIPCManager(manager(3), 256)
+
+
+@pytest.fixture
+def ipc_owner(monkeypatch):
+    import deep_ep
+    from hcu_vllm_das import dspark_backend
+    from vllm.model_executor.layers.fused_moe import all2all_utils
+
+    for name in ("is_ll_layered_opt_enabled", "is_ll_layered_develop_enabled"):
+        monkeypatch.setattr(deep_ep.Buffer, name, lambda _n: False)
+    native = manager(8)
+    runtime = NS(layout=0)
+    runtime.get_low_latency_layout_num_experts = lambda: runtime.layout
+    runtime.set_low_latency_layout_num_experts = lambda x: setattr(runtime, "layout", x)
+    buf = NS(
+        runtime=runtime,
+        set_low_latency_layout_num_experts=Mock(side_effect=runtime.set_low_latency_layout_num_experts),
+        get_low_latency_layout_num_experts=runtime.get_low_latency_layout_num_experts,
+        clean_low_latency_buffer=Mock(),
+    )
+    native.get_handle.return_value = buf
+    monkeypatch.setattr(dspark_backend, "native_draft_ll_requested", lambda _: True)
+    monkeypatch.setattr(dspark_graph, "token_capacity", lambda _: NS(query_rows=256))
+    monkeypatch.setattr(all2all_utils, "get_ep_all2all_manager", lambda: native)
+    cfg = config(8)
+    cfg.model_config.hf_text_config = NS(
+        hidden_size=5120, n_routed_experts=384, num_experts_per_tok=6,
+        dspark_n_routed_experts=128, dspark_num_experts_per_tok=3, num_hidden_layers=40)
+
+    def register(experts):
+        model = Mock()
+        assert dspark_ll.install_model_entry_reset(model, cfg, experts)
+        hook = model.register_forward_pre_hook.call_args.args[0]
+        return lambda: hook(model, ())
+
+    return register, native, buf
+
+
+@pytest.mark.parametrize("order", [(128, 384), (384, 128)])
+def test_target_and_draft_pin_one_shared_layout(ipc_owner, order):
+    register, native, buf = ipc_owner
+    a, b = map(register, order)
+    for _ in range(3):
+        a()
+        b()
+    assert native.get_handle.call_count == 2
+    buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
+    assert buf.clean_low_latency_buffer.call_count == 2
+    buf.clean_low_latency_buffer.assert_called_with(
+        256, 5120, 384, quant_group_size=0, num_topk=6)
+
+
+@pytest.mark.parametrize("wrapper", [True, False])
+@pytest.mark.parametrize("method", ["set", "get"])
+def test_partial_deepep_api_keeps_original_entry_clean(ipc_owner, wrapper, method):
+    register, native, buf = ipc_owner
+    delattr(buf if wrapper else buf.runtime, method + "_low_latency_layout_num_experts")
+    draft = register(128)
+    for _ in range(3):
+        draft()
+    native.get_handle.assert_called_once()
+    assert buf.runtime.layout == 0
+    assert buf.clean_low_latency_buffer.call_count == 3
+    buf.clean_low_latency_buffer.assert_called_with(
+        256, 5120, 128, quant_group_size=0, num_topk=3)
+
+
+@pytest.mark.parametrize("failure", ["ignored", "error", "clean"])
+def test_failed_setup_does_not_skip_the_initial_clean(ipc_owner, failure):
+    register, _, buf = ipc_owner
+    target = register(384)
+    if failure == "ignored":
+        buf.set_low_latency_layout_num_experts.side_effect = None
+    elif failure == "error":
+        buf.set_low_latency_layout_num_experts.side_effect = RuntimeError("DeepEP failed")
+    else:
+        buf.clean_low_latency_buffer.side_effect = RuntimeError("DeepEP failed")
+    with pytest.raises(RuntimeError, match="DeepEP"):
+        target()
+    buf.clean_low_latency_buffer.reset_mock(side_effect=True)
+    buf.set_low_latency_layout_num_experts.side_effect = buf.runtime.set_low_latency_layout_num_experts
+    target()
+    target()
+    buf.clean_low_latency_buffer.assert_called_once()
