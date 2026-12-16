@@ -346,8 +346,10 @@ def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
     # 2. get_prefiller_info retries empty /query map until valid engine_id arrives.
     async def run_bootstrap():
         attempts = {"query": 0}
+        timeouts = []
 
-        async def fake_get(url):
+        async def fake_get(url, timeout=None):
+            timeouts.append((url, timeout))
             resp = Mock()
             resp.raise_for_status = Mock()
             if url == "/health":
@@ -380,11 +382,14 @@ def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
             await proxy.get_prefiller_info(prefillers, ready)
         finally:
             asyncio.sleep = orig_sleep
-        return prefillers, ready.is_set(), attempts["query"]
+        return prefillers, ready.is_set(), attempts["query"], timeouts
 
-    prefillers, is_ready, query_attempts = asyncio.run(run_bootstrap())
+    prefillers, is_ready, query_attempts, timeouts = asyncio.run(run_bootstrap())
     assert is_ready is True
     assert query_attempts == 4
+    assert timeouts and all(
+        isinstance(t, (int, float)) and t > 0 for _, t in timeouts
+    )
     assert prefillers[0]["dp_size"] == 1
     assert prefillers[0]["dp_engine_id"] == {0: "eng-0"}
 
@@ -522,3 +527,150 @@ def test_stale_failed_recv_multi_peer_and_zero_count_bootstrap(monkeypatch, seco
     worker._handle_failed_recv(pull_metas_empty, ["req-notify-only"], "bootstrap failed")
     assert "req-notify-only" not in pull_metas_empty
     assert "req-notify-only" not in worker.finished_recving_reqs
+
+
+def test_proxy_cancels_pending_prefill_on_abort_but_keeps_early_decode_success():
+    proxy = _load_proxy_module()
+
+    async def run():
+        # 1. Client disconnects mid-stream -> pending prefill task is cancelled.
+        cancelled_disconnect = asyncio.Event()
+
+        async def hang_prefill_1():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled_disconnect.set()
+                raise
+
+        async def decode_1():
+            yield b"chunk-0"
+            await asyncio.sleep(10)
+
+        p1 = asyncio.create_task(hang_prefill_1())
+        s1 = proxy._stream_guarded_by_prefill(p1, decode_1(), "disconnect")
+        assert await anext(s1) == b"chunk-0"
+        await s1.aclose()
+        assert cancelled_disconnect.is_set()
+        assert p1.cancelled()
+
+        # 2. Decode stream raises -> pending prefill task is cancelled.
+        cancelled_err = asyncio.Event()
+
+        async def hang_prefill_2():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled_err.set()
+                raise
+
+        async def decode_2():
+            yield b"chunk-0"
+            raise RuntimeError("decode-boom")
+
+        p2 = asyncio.create_task(hang_prefill_2())
+        s2 = proxy._stream_guarded_by_prefill(p2, decode_2(), "decode-err")
+        assert await anext(s2) == b"chunk-0"
+        with pytest.raises(RuntimeError, match="decode-boom"):
+            await anext(s2)
+        assert cancelled_err.is_set()
+        assert p2.cancelled()
+
+        # 3. Decode finishes cleanly before prefill -> prefill stays alive.
+        finish_p3 = asyncio.Event()
+
+        async def slow_prefill_3():
+            await finish_p3.wait()
+
+        async def decode_3():
+            yield b"done"
+
+        p3 = asyncio.create_task(slow_prefill_3())
+        out = [
+            chunk
+            async for chunk in proxy._stream_guarded_by_prefill(
+                p3, decode_3(), "early-ok"
+            )
+        ]
+        assert out == [b"done"]
+        assert not p3.done()
+        finish_p3.set()
+        await p3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+def test_proxy_prefill_sanitizes_sampling_params_without_mutating_decode(endpoint):
+    proxy = _load_proxy_module()
+    sent = []
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    async def fake_post(url, json, headers):
+        sent.append((url, json, headers))
+        return FakeResp()
+
+    req_data = {
+        "model": "qwen4",
+        "prompt": "hello",
+        "max_tokens": 8,
+        "min_tokens": 4,
+        "stop": ["END"],
+        "stop_token_ids": [42],
+        "ignore_eos": False,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    original = dict(req_data)
+    client_info = {"client": SimpleNamespace(post=fake_post)}
+    asyncio.run(
+        proxy.send_request_to_service(client_info, 0, endpoint, req_data, "req-1")
+    )
+    assert req_data == original
+    assert len(sent) == 1
+    _, p_body, _ = sent[0]
+    assert p_body["max_tokens"] == 1
+    assert p_body["min_tokens"] == 1
+    assert p_body["ignore_eos"] is True
+    assert "stop" not in p_body
+    assert "stop_token_ids" not in p_body
+    assert "stream_options" not in p_body
+
+
+@pytest.mark.parametrize(
+    ("api", "payload"),
+    [
+        ("/v1/completions", {"prompt": "hi", "n": 2}),
+        ("/v1/chat/completions", {"messages": [], "n": 2}),
+        ("/v1/completions", {"prompt": "hi", "best_of": 2}),
+        ("/v1/completions", {"prompt": "hi", "n": 0}),
+        ("/v1/completions", {"prompt": ["a", "b"]}),
+        ("/v1/completions", {"prompt": [[1, 2], [3, 4]]}),
+    ],
+)
+def test_proxy_rejects_multi_request_fanout(api, payload):
+    proxy = _load_proxy_module()
+    with pytest.raises(proxy.HTTPException) as exc_info:
+        proxy._validate_single_request(api, payload)
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("api", "payload"),
+    [
+        ("/v1/completions", {"prompt": "hi", "n": 1}),
+        ("/v1/completions", {"prompt": [1, 2, 3]}),
+        ("/v1/completions", {"prompt": ["only-one"]}),
+        ("/v1/completions", {"prompt": [[1, 2, 3]]}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n": 1}),
+    ],
+)
+def test_proxy_allows_single_request(api, payload):
+    proxy = _load_proxy_module()
+    proxy._validate_single_request(api, payload)
