@@ -655,14 +655,22 @@ def test_proxy_prefill_sanitizes_sampling_params_without_mutating_decode(endpoin
         ("/v1/completions", {"prompt": "hi", "best_of": 2}),
         ("/v1/completions", {"prompt": "hi", "n": 0}),
         ("/v1/completions", {"prompt": ["a", "b"]}),
+        ("/v1/completions", {"prompt_embeds": ["e0", "e1"]}),
+        ("/v1/completions", {"prompt": "hi", "prompt_embeds": "e0"}),
+        ("/v1/completions", {"prompt": [1, 2], "prompt_embeds": ["e0"]}),
         ("/v1/completions", {"prompt": [[1, 2], [3, 4]]}),
     ],
 )
 def test_proxy_rejects_multi_request_fanout(api, payload):
     proxy = _load_proxy_module()
+    proxy.app.state.ready = asyncio.Event()
+    proxy.app.state.ready.set()
+    proxy.get_next_client = Mock()
+    request = SimpleNamespace(app=proxy.app, json=AsyncMock(return_value=payload))
     with pytest.raises(proxy.HTTPException) as exc_info:
-        proxy._validate_single_request(api, payload)
+        asyncio.run(proxy._handle_completions(api, request))
     assert exc_info.value.status_code == 400
+    proxy.get_next_client.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -670,6 +678,8 @@ def test_proxy_rejects_multi_request_fanout(api, payload):
     [
         ("/v1/completions", {"prompt": "hi", "n": 1}),
         ("/v1/completions", {"prompt": [1, 2, 3]}),
+        ("/v1/completions", {"prompt_embeds": "e0"}),
+        ("/v1/completions", {"prompt_embeds": ["e0"]}),
         ("/v1/completions", {"prompt": ["only-one"]}),
         ("/v1/completions", {"prompt": [[1, 2, 3]]}),
         ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n": 1}),
