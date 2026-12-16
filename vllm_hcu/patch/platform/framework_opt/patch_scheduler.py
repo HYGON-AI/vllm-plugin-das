@@ -157,6 +157,9 @@ def _install_mixed_admission(scheduler):
     if os.getenv("VLLM_HCU_MIXED_SINGLE_ADMIT", "0") != "1":
         return
     pack = int(os.getenv("VLLM_HCU_MIXED_PACK_BUDGET", "0"))
+    pages = int(os.getenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "0"))
+    if pages and not 12 <= pages <= 32:
+        raise ValueError("Expected a mixed step limit of 12 to 32 blocks")
     log = logging.getLogger("vllm.hcu.mixed_admission")
     original = scheduler.schedule
 
@@ -188,11 +191,30 @@ def _install_mixed_admission(scheduler):
             partial = sum(r.num_computed_tokens < r.num_prompt_tokens
                           for r in self.running)
             skipped = len(self.skipped_waiting)
+        # Limit the step only with active decodes and upstream chunking.
+        # Leave MM boundaries, cache checkpoints and queue order to vLLM.
+        limit = self.max_num_scheduled_tokens
+        cap = limit
+        if (pages and count >= 8 and not self.skipped_waiting
+                and getattr(self.scheduler_config, "enable_chunked_prefill", False)
+                and not getattr(self.scheduler_config, "disable_chunked_mm_input", False)
+                and getattr(self, _MAMBA_BLOCK_SIZE) == 1088
+                and sum(r.num_computed_tokens >= r.num_prompt_tokens
+                        for r in self.running) >= 8):
+            cap = min(limit, pages * 1088 + old)
+        self.max_num_scheduled_tokens = cap
         self.max_num_running_reqs = count + slots
         try:
             result = original(self, *args, **kwargs)
         finally:
             self.max_num_running_reqs = old
+            self.max_num_scheduled_tokens = limit
+        if cap < limit and result.total_num_scheduled_tokens >= cap - 1088:
+            hits = getattr(self, "_hcu_mixed_limit_hits", 0) + 1
+            self._hcu_mixed_limit_hits = hits
+            if hits < 4 or hits % 10 == 0:
+                log.info("Busy mixed limit=%d near_limit=%d actual=%d",
+                         cap, hits, result.total_num_scheduled_tokens)
         n = getattr(self, "_hcu_admit_count", 0) + 1
         self._hcu_admit_count = n
         if observe:

@@ -146,3 +146,34 @@ def test_replay_tail(monkeypatch):
     s = scheduler(monkeypatch)
     s.running.append(NS(num_computed_tokens=16000, num_prompt_tokens=16000, num_tokens=17001))
     assert patch._unfinished_prompt_tokens(s) == 1000
+
+
+@pytest.mark.parametrize("case", [
+    "limit", "few", "chunk_off", "protected_mm", "pending", "small", "raise",
+])
+def test_only_busy_mixed_limits(monkeypatch, case):
+    monkeypatch.setenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "20")
+    sched = scheduler(monkeypatch)
+    sched.scheduler_config = NS(enable_chunked_prefill=case != "chunk_off",
+                                disable_chunked_mm_input=case == "protected_mm")
+    if case == "few":
+        sched.running = sched.running[:7]
+    if case == "pending":
+        sched.skipped_waiting = [object()]
+    if case == "small":
+        sched.max_num_scheduled_tokens = 16384
+    old = sched.max_num_scheduled_tokens
+    if case == "raise":
+        with pytest.raises(RuntimeError):
+            sched.schedule(fail=True)
+    else:
+        sched.schedule()
+        assert sched.seen[1] == (20 * 1088 + 64 if case == "limit" else old)
+    assert sched.max_num_running_reqs == 64
+    assert sched.max_num_scheduled_tokens == old
+
+
+def test_invalid_mixed_limit(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "-1")
+    with pytest.raises(ValueError, match="mixed step limit"):
+        scheduler(monkeypatch)
