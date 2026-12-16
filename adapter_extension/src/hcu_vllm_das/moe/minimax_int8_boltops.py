@@ -9,7 +9,8 @@ import logging
 import os
 from pathlib import Path
 import sys
-from types import CodeType, MappingProxyType
+from types import CodeType, MappingProxyType, UnionType
+from typing import Union, get_args, get_origin
 
 import torch
 
@@ -117,18 +118,35 @@ def _guard_signature(function):
         inspect.Parameter(argument.name,
             inspect.Parameter.KEYWORD_ONLY if argument.kwarg_only
             else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            annotation=argument.type,
             default=argument.default_value if argument.has_default_value()
             else inspect.Parameter.empty)
         for argument in schema.arguments
     ])
 
 
+def _accepts_option(parameter, value, *, dispatcher):
+    annotation = parameter.annotation
+    if dispatcher:
+        optional = annotation.kind() == 'OptionalType'
+        if value is None:
+            return optional
+        scalar = annotation.getElementType() if optional else annotation
+        return scalar.kind() == ('BoolType' if isinstance(value, bool) else 'FloatType')
+    if annotation is inspect.Parameter.empty:
+        return value is not None or parameter.default is None
+    if get_origin(annotation) in (Union, UnionType):
+        return type(value) in get_args(annotation)
+    return annotation is type(value)
+
+
 def validate_abi(function):
     if not callable(function):
         raise RuntimeError('BoltOps fused_experts_impl is not callable')
     signature = inspect.signature(function)
-    if any(parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-           for parameter in signature.parameters.values()):
+    dispatcher = any(parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                     for parameter in signature.parameters.values())
+    if dispatcher:
         signature = _guard_signature(function)
     parameters = signature.parameters
     if not _ARGUMENTS.issubset(parameters) or not set(parameters).issubset(
@@ -140,8 +158,14 @@ def validate_abi(function):
         signature.bind(**dict.fromkeys(_ARGUMENTS))
     except TypeError as error:
         raise RuntimeError('BoltOps fused_experts_impl requires unsupported arguments') from error
-    return MappingProxyType({name: value for name, value in _OPTIONAL_ARGUMENTS.items()
-                             if name in parameters})
+    options = {}
+    for name, value in _OPTIONAL_ARGUMENTS.items():
+        if name not in parameters:
+            continue
+        if not _accepts_option(parameters[name], value, dispatcher=dispatcher):
+            raise RuntimeError(f'BoltOps fused_experts_impl has an unsupported type for {name}')
+        options[name] = value
+    return MappingProxyType(options)
 
 
 @dataclass(frozen=True)

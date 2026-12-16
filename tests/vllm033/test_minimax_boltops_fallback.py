@@ -263,6 +263,28 @@ def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
         owner.validate_abi(function)
 
 
+@pytest.mark.parametrize('annotation,default,accepted', [
+    (bool, True, False),
+    (bool | None, True, True),
+    (inspect.Parameter.empty, True, False),
+    (inspect.Parameter.empty, None, True),
+])
+def test_python_gating_option_requires_nullable_contract(annotation, default, accepted):
+    def kernel(**kwargs):
+        return kwargs
+
+    parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                  for name in sorted(owner._ARGUMENTS)]
+    parameters.append(inspect.Parameter('is_gated', inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                        default=default, annotation=annotation))
+    kernel.__signature__ = inspect.Signature(parameters)
+    if accepted:
+        assert owner.validate_abi(kernel)['is_gated'] is None
+    else:
+        with pytest.raises(RuntimeError, match='unsupported type for is_gated'):
+            owner.validate_abi(kernel)
+
+
 def test_missing_provider_is_not_silently_replaced(monkeypatch):
     def unavailable(name):
         raise ModuleNotFoundError(name)
@@ -315,12 +337,12 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
         monkeypatch, guarded_function):
     function = guarded_function
     schema = SimpleNamespace(name='boltops::fused_experts_impl', arguments=[
-        SimpleNamespace(name=name, kwarg_only=False, default_value=None,
+        SimpleNamespace(name=name, kwarg_only=False, default_value=None, type=None,
                         has_default_value=lambda: False) for name in sorted(owner._ARGUMENTS)])
     monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(
         fused_experts_impl=SimpleNamespace(default=SimpleNamespace(_schema=schema))))
     owner.validate_abi(function)
-    schema.arguments.append(SimpleNamespace(name='unknown', kwarg_only=False,
+    schema.arguments.append(SimpleNamespace(name='unknown', kwarg_only=False, type=None,
                             default_value=None, has_default_value=lambda: True))
     with pytest.raises(RuntimeError, match='unsupported ABI'):
         owner.validate_abi(function)
@@ -446,6 +468,48 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     assert torch.equal(hidden, original)
     assert output.shape == hidden.shape
     assert torch.equal(output, original * weights.sum(1, keepdim=True))
+
+
+@pytest.mark.parametrize('declaration,refused', [
+    ('bool is_gated=True', 'is_gated'),
+    ('float gemm1_limit=0.', 'gemm1_limit'),
+    ('float? gemm1_limit=None', None),
+    ('bool routed_scaling_factor=True', 'routed_scaling_factor'),
+])
+def test_dispatcher_checks_pinned_types_before_fallback(
+        monkeypatch, tmp_path, discovery, guarded_function, declaration, refused):
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    (root / '__init__.py').touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = ModuleType(owner._MODULE)
+    module.__file__ = str(root / 'kernel.py')
+    (root / 'kernel.py').touch()
+    module.fused_experts_impl = guarded_function
+    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    fields = ['Tensor hidden_states'] + [
+        'Any ' + name for name in sorted(owner._ARGUMENTS - {'hidden_states'})]
+    received = []
+
+    def kernel(hidden_states, *args, gemm1_limit=None):
+        received.append(args[len(fields) - 1] if len(args) >= len(fields) else gemm1_limit)
+        return hidden_states.clone()
+
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        library.define('fused_experts_impl(' + ', '.join([*fields, declaration]) + ') -> Tensor')
+        library.impl('fused_experts_impl', kernel, 'CPU')
+        if refused:
+            with pytest.raises(RuntimeError, match='unsupported type for ' + refused):
+                owner.prepare()
+            assert not received
+            return
+        prepared = owner.prepare()
+        hidden = torch.ones(2, 4)
+        output = dispatch._triton_fallback(hidden_states=hidden, w1=None, w2=None,
+            topk_weights=None, topk_ids=None, activation='silu', global_num_experts=256,
+            expert_map=None, quant_config=quant_config(), implementation=prepared)
+        assert received == [None]
+        assert torch.equal(output, hidden)
 
 
 def test_late_install_cannot_bypass_missing_identity(monkeypatch, tmp_path, discovery):
