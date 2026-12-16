@@ -78,6 +78,11 @@ on all workers for both profiles. This detects stale wheels or source overlays.
 
 ## Mooncake request routing
 
+The standalone `serve.sh` profiles above do not enable KV transfer. For a
+disaggregated deployment, configure `--kv-transfer-config` on each instance
+with `kv_connector` set to `MooncakeConnector`. Set `kv_role` to `kv_producer`
+on P and `kv_consumer` on D. Keep prefix caching disabled.
+
 Generate a fresh `transfer_id` for every P/D handoff, including a retry that
 starts a new prefill. Send the same ID to both endpoints. A preempted request
 that resumes on its original producer keeps its ID. A different request that
@@ -85,6 +90,10 @@ collides with an active ID waits for the previous owner's cleanup.
 
 Set `do_remote_decode` on the producer and `do_remote_prefill` on the consumer.
 Include `remote_engine_id` and `remote_bootstrap_addr` on the consumer.
+Keep the bootstrap address consistent for each producer engine. The consumer
+uses the live pull's address when a batch also contains an old cancellation.
+It caches worker topology by engine and bootstrap address. A cleanup-only
+query cannot populate that cache.
 Missing route fields or a role mismatch disable the transfer for that request.
 Local prefill on D then requires a sufficient token budget or chunked prefill.
 

@@ -241,6 +241,8 @@ def _validate_bootstrap_worker_topology(
             f"{sorted(pp_rank_sets)}"
         )
     pp_ranks = next(iter(pp_rank_sets), ())
+    if not pp_ranks:
+        raise ValueError("Mooncake bootstrap registered no PP workers")
     if pp_ranks != tuple(range(len(pp_ranks))):
         raise ValueError(
             "Mooncake bootstrap registered non-contiguous PP ranks: "
@@ -1856,8 +1858,10 @@ class MooncakeConnectorWorker:
             self.rpc_port,
         )
 
-        self._remote_agents: dict[EngineId, dict[int, dict[int, str]]] = {}
-        self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
+        # Cache the entire topology by its source. A late query for another
+        # endpoint must not replace the TP/PCP layout of a live transfer.
+        self._remote_agents: dict[tuple[EngineId, str], HCUEngineEntry] = {}
+        self._pending_bootstrap_queries: dict[tuple[EngineId, str, bool], asyncio.Task] = {}
         self.side_channel_port: int = 0  # we will bind it in register_kv_caches()
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -1987,8 +1991,6 @@ class MooncakeConnectorWorker:
         )
         logger.debug("Detected kv cache layout %s", self.kv_cache_layout)
 
-        self._tp_size: dict[EngineId, int] = {self.engine_id: self.tp_size}
-        self._remote_pcp_info: dict[EngineId, tuple[int, bool]] = {}
         self._layer_specs: dict[str, KVCacheSpec] = {}
         for group in kv_cache_config.kv_cache_groups:
             group_spec = group.kv_cache_spec
@@ -3298,64 +3300,24 @@ class MooncakeConnectorWorker:
             pull_metas,
         )
 
-    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
-        url = remote_bootstrap_addr + "/query"
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                data: dict = response.json()
-                for _, dp_entry in data.items():
-                    remote_engine_id = dp_entry["engine_id"]
-                    worker_addr = {
-                        int(tp_rank): {
-                            int(pp_rank): addr
-                            for pp_rank, addr in tp_entry.items()
-                        }
-                        for tp_rank, tp_entry in dp_entry["worker_addr"].items()
-                    }
-                    remote_pcp_size = int(dp_entry.get("pcp_size", 1) or 1)
-                    remote_layer_split = bool(
-                        dp_entry.get("enable_dsa_cache_layer_split", False)
-                    )
-                    num_virtual = len(worker_addr)
-                    _validate_bootstrap_worker_topology(
-                        worker_addr,
-                        remote_pcp_size,
-                        remote_layer_split,
-                    )
-                    self._remote_agents[remote_engine_id] = worker_addr
-                    self._remote_pcp_info[remote_engine_id] = (
-                        remote_pcp_size,
-                        remote_layer_split,
-                    )
-                    self._tp_size[remote_engine_id] = (
-                        num_virtual // remote_pcp_size
-                        if remote_layer_split
-                        else num_virtual
-                    )
-        except Exception as e:
-            logger.error(
-                "Failed to connect to bootstrap server %s: %s",
-                remote_bootstrap_addr,
-                e,
-            )
-
-        # Always notify others regardless of connection success or failure.
-        self._pending_bootstrap_queries[remote_bootstrap_addr].set()
-        del self._pending_bootstrap_queries[remote_bootstrap_addr]
+    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(remote_bootstrap_addr + "/query")
+            response.raise_for_status()
+            return response.json()
 
     def receive_kv(
         self,
-        remote_engine_id: EngineId,
+        agent: HCUEngineEntry,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
-            self._tp_size[remote_engine_id]
-        )
-        remote_pcp_size, remote_layer_split = self._remote_pcp_info.get(
-            remote_engine_id, (1, False)
-        )
+        remote_engine_id = agent.engine_id
+        remote_pcp_size = agent.pcp_size
+        remote_layer_split = agent.enable_dsa_cache_layer_split
+        tp_size = len(agent.worker_addr)
+        if remote_layer_split:
+            tp_size //= remote_pcp_size
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(tp_size)
         if remote_pcp_size > 1:
             if not remote_layer_split:
                 virtual_ranks = [
@@ -3372,7 +3334,7 @@ class MooncakeConnectorWorker:
         worker_addrs: list[str] = []
         selected_remote_pp: dict[int, list[int]] = {}
         for remote_tp_rank in virtual_ranks:
-            pp_to_addr = self._remote_agents[remote_engine_id][remote_tp_rank]
+            pp_to_addr = agent.worker_addr[remote_tp_rank]
             if self.pp_size == len(pp_to_addr) and self.pp_rank in pp_to_addr:
                 pp_ranks = [self.pp_rank]
             else:
@@ -3411,22 +3373,53 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
-        if remote_bootstrap_addr not in self._pending_bootstrap_queries:
-            self._pending_bootstrap_queries[remote_bootstrap_addr] = asyncio.Event()
-            await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
-        else:
-            await self._pending_bootstrap_queries[remote_bootstrap_addr].wait()
+        live = next((p for p in pull_metas.values() if any(p.local_block_ids)), None)
+        addr = (live or next(iter(pull_metas.values()))).remote_bootstrap_addr
+        key = (remote_engine_id, addr)
+        agent = self._remote_agents.get(key)
+        if agent is None:
+            # An earlier cleanup or another DP engine may have queried the
+            # endpoint while this engine was still registering its ranks.
+            query_key = (remote_engine_id, addr, live is not None)
+            query = self._pending_bootstrap_queries.get(query_key)
+            if query is None:
+                query = asyncio.create_task(self._connect_to_prefiller_bootstrap(addr))
+                self._pending_bootstrap_queries[query_key] = query
 
-        if remote_engine_id not in self._remote_agents:
-            self._fail_pull_metas(
-                pull_metas,
-                f"engine_id {remote_engine_id} not found at "
-                f"{remote_bootstrap_addr}",
-            )
-            return
+                def forget(done):
+                    self._pending_bootstrap_queries.pop(query_key, None)
+                    if not done.cancelled():
+                        # Observe failures even if every waiter was cancelled.
+                        done.exception()
 
-        self.receive_kv(remote_engine_id, pull_metas)
+                query.add_done_callback(forget)
+
+            # Cancelling one waiter must not cancel the shared HTTP request.
+            data = await asyncio.shield(query)
+            entries = [
+                entry for entry in data.values()
+                if isinstance(entry, dict) and entry.get("engine_id") == remote_engine_id
+            ]
+            if len(entries) != 1:
+                raise ValueError(
+                    f"Expected one entry for engine {remote_engine_id} at {addr}, "
+                    f"got {len(entries)}"
+                )
+            entry = entries[0]
+            workers = {
+                int(tp): {int(pp): endpoint for pp, endpoint in ranks.items()}
+                for tp, ranks in entry["worker_addr"].items()
+            }
+            pcp = int(entry.get("pcp_size", 1))
+            split = bool(entry.get("enable_dsa_cache_layer_split", False))
+            _validate_bootstrap_worker_topology(workers, pcp, split)
+            agent = HCUEngineEntry(remote_engine_id, workers, pcp, split)
+            # An abort can precede complete worker registration. Only a live
+            # request can populate the persistent cache for this engine.
+            if live is not None:
+                self._remote_agents[key] = agent
+
+        self.receive_kv(agent, pull_metas)
 
     async def _run_pull(self, operation, *args, cleanup_only=False):
         # These tasks run independently of the worker thread. Surface failures
@@ -3446,23 +3439,34 @@ class MooncakeConnectorWorker:
     ):
         if readiness is not None:
             await asyncio.get_running_loop().run_in_executor(None, readiness.synchronize)
-        for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if remote_engine_id not in self._remote_agents:
-                asyncio.create_task(
-                    self._run_pull(
-                        self.handle_new_engine_id, remote_engine_id, pull_metas,
-                        cleanup_only=not any(
-                            any(p.local_block_ids) for p in pull_metas.values()
-                        ),
-                    )
-                )
+        for engine, pulls in reqs_to_recv.items():
+            # A single live endpoint is authoritative for the entire engine
+            # batch. Never let a release-only record choose it by insertion order.
+            live_addrs = {
+                p.remote_bootstrap_addr for p in pulls.values() if any(p.local_block_ids)
+            }
+            if len(live_addrs) == 1:
+                batches = {next(iter(live_addrs)): pulls}
             else:
-                # A stale cleanup endpoint must not block another engine's
-                # transfers in the same scheduler step.
-                try:
-                    self.receive_kv(remote_engine_id, pull_metas)
-                except Exception as exc:
-                    self._fail_pull_metas(pull_metas, str(exc))
+                # Multiple live endpoints (or only cleanups) have no single
+                # authoritative route. Keep their payloads separate.
+                batches = {}
+                for rid, pull in pulls.items():
+                    batches.setdefault(pull.remote_bootstrap_addr, {})[rid] = pull
+            for addr, batch in batches.items():
+                agent = self._remote_agents.get((engine, addr))
+                if agent is None:
+                    asyncio.create_task(
+                        self._run_pull(
+                            self.handle_new_engine_id, engine, batch,
+                            cleanup_only=addr not in live_addrs,
+                        )
+                    )
+                else:
+                    try:
+                        self.receive_kv(agent, batch)
+                    except Exception as exc:
+                        self._fail_pull_metas(batch, str(exc))
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata, readiness=None):
         # The sender loop serializes metadata updates only until the first

@@ -381,14 +381,16 @@ def test_preallocation_abort_notification_survives_mixed_worker_batch(aux, monke
     manager, state, _, worker = make_manager(aux, False)
     worker._step5_aux = manager
     worker.is_kv_consumer = True
-    worker._remote_agents = {"producer": object()}
+    worker._remote_agents = {("producer", "bootstrap"): SimpleNamespace(engine_id="producer")}
     worker.receiver_loop = object()
-    cancelled = SimpleNamespace(d_req_id="cancelled", local_block_ids=blocks, num_prompt_tokens=0, dsa_aux={})
-    active = SimpleNamespace(d_req_id="active", local_block_ids=[[2]], num_prompt_tokens=8, dsa_aux={})
+    cancelled = SimpleNamespace(d_req_id="cancelled", local_block_ids=blocks, num_prompt_tokens=0,
+                                remote_bootstrap_addr="bootstrap", dsa_aux={})
+    active = SimpleNamespace(d_req_id="active", local_block_ids=[[2]], num_prompt_tokens=8,
+                             remote_bootstrap_addr="bootstrap", dsa_aux={})
     pulls = dict([("cancelled", cancelled), ("active", active)] if cancelled_first
                  else [("active", active), ("cancelled", cancelled)])
     dispatched = []
-    worker.receive_kv = lambda engine, batch: dispatched.append((engine, batch))
+    worker.receive_kv = lambda agent, batch: dispatched.append((agent.engine_id, batch))
     worker._start_load_kv = worker_type._start_load_kv.__get__(worker)
     worker._run_pull = worker_type._run_pull.__get__(worker)
     monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda coro, loop: asyncio.run(coro))
@@ -1084,9 +1086,10 @@ def test_receiver_waits_for_prior_compute_before_submitting_rdma():
     _,worker_type=connector_lifecycle_methods()
     events=[]
     event=SimpleNamespace(synchronize=lambda:events.append('compute-complete'))
-    worker=SimpleNamespace(_remote_agents={'producer':object()},
+    worker=SimpleNamespace(_remote_agents={('producer','bootstrap'):object()},
         receive_kv=lambda *args:events.append('receive'))
-    asyncio.run(worker_type._start_load_kv(worker,{'producer':{}},event))
+    pull = SimpleNamespace(remote_bootstrap_addr="bootstrap", local_block_ids=[[1]])
+    asyncio.run(worker_type._start_load_kv(worker,{'producer':{'d':pull}},event))
     assert events==['compute-complete','receive']
 
 

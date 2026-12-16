@@ -66,7 +66,6 @@ def _worker(
     worker._kv_load_error = None
     # object.__new__ skips MooncakeConnectorWorker.__init__.
     worker.dsa_layer_split_enabled = False
-    worker._remote_pcp_info = {}
     return worker
 
 
@@ -1516,8 +1515,9 @@ def receiver(mooncake):
 @pytest.mark.parametrize("stage", ["readiness", "bootstrap", "topology", "encoding"])
 def test_receive_setup_failure_reaches_worker_poll(mooncake, receiver, stage):
     worker = receiver
-    worker._tp_size = {"engine": 2}
-    worker._remote_agents = {"engine": {0: {0: "addr"}}}
+    worker._remote_agents = {
+        ("engine", "bootstrap"): mooncake.HCUEngineEntry("engine", {0: {0: "addr"}})
+    }
     worker._pending_bootstrap_queries = {}
     worker.transfer_topo.handshake_target_ranks = lambda size: [0]
     worker.receiver_loop = asyncio.new_event_loop()
@@ -1534,7 +1534,7 @@ def test_receive_setup_failure_reaches_worker_poll(mooncake, receiver, stage):
 
         worker._connect_to_prefiller_bootstrap = bootstrap
     elif stage == "topology":
-        worker._remote_agents["engine"][0] = {}
+        worker._remote_agents["engine", "bootstrap"].worker_addr[0] = {}
     else:
         worker._encoder = Mock()
         worker._encoder.encode.side_effect = ValueError("encoding failed")
@@ -1711,10 +1711,12 @@ def test_cleanup_failure_only_affects_unconfirmed_data(mooncake, receiver, monke
 
 @pytest.mark.parametrize("stage", ["bootstrap", "topology", "encoding"])
 def test_cleanup_setup_failure_does_not_block_another_engine(mooncake, receiver, stage):
-    receiver._remote_agents = {"active": {0: {0: "addr"}}}
-    receiver._tp_size = {"active": 2, "stale": 2}
+    receiver._remote_agents = {
+        ("active", "addr"): mooncake.HCUEngineEntry("active", {0: {0: "addr"}, 1: {0: "addr-1"}})
+    }
     if stage != "bootstrap":
-        receiver._remote_agents["stale"] = {} if stage == "topology" else {0: {0: "bad"}}
+        workers = {0: {}, 1: {}} if stage == "topology" else {0: {0: "bad"}, 1: {0: "bad-1"}}
+        receiver._remote_agents["stale", "addr"] = mooncake.HCUEngineEntry("stale", workers)
     receiver.handle_new_engine_id = AsyncMock(side_effect=RuntimeError("bootstrap"))
 
     async def receive(addr, pulls):
@@ -1735,6 +1737,285 @@ def test_cleanup_setup_failure_does_not_block_another_engine(mooncake, receiver,
         await asyncio.sleep(0)
         assert await receiver.fetch_finished_recving_reqs() == {"live"}
         assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def bootstrap_transport(mooncake, receiver, monkeypatch):
+    receiver._remote_agents = {}
+    receiver._pending_bootstrap_queries = {}
+    receiver.pp_size = 1
+    io = SimpleNamespace(queries=[], sends=[], gate=None, topology=None)
+
+    async def query(request):
+        io.queries.append(str(request.url))
+        if io.topology is not None:
+            return mooncake.httpx.Response(200, json=await io.topology(len(io.queries)))
+        if io.gate is not None:
+            io.started.set()
+            await io.gate.wait()
+        if request.url.host == "stale":
+            return mooncake.httpx.Response(503)
+        return mooncake.httpx.Response(200, json={"0": {
+            "engine_id": "remote",
+            "worker_addr": {
+                str(rank): {"0": f"tcp://{request.url.host}-{rank}"} for rank in (0, 1)
+            },
+        }})
+
+    client = mooncake.httpx.AsyncClient
+    monkeypatch.setattr(mooncake.httpx, "AsyncClient", lambda **kwargs: client(
+        transport=mooncake.httpx.MockTransport(query), **kwargs,
+    ))
+
+    def socket(ctx, addr, *args, **kwargs):
+        sock = AsyncMock()
+        sock.setsockopt = Mock()
+
+        async def send(data):
+            msg = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferMetadata)
+            io.sends.append((addr, msg.req_blocks))
+            sock.recv.return_value = msgspec.msgpack.encode(mooncake.MooncakeXferResponse(
+                mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=list(msg.req_blocks),
+            ))
+
+        sock.send = send
+        return nullcontext(sock)
+
+    monkeypatch.setattr(mooncake, "make_zmq_socket", socket)
+    return io
+
+
+async def _drain_bootstrap(receiver):
+    while pending := asyncio.all_tasks() - {asyncio.current_task()}:
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+    assert not receiver._pending_bootstrap_queries
+
+
+async def _load_first_batch(receiver, batch):
+    await receiver._start_load_kv(batch.reqs_to_recv)
+    await _drain_bootstrap(receiver)
+
+
+@pytest.mark.parametrize("cleanup_first", [True, False])
+@pytest.mark.parametrize("cleanup_addr,live_addr", [
+    ("stale", "good"), ("good", "good"), ("good", "stale"), ("stale", "stale"),
+    ("wrong", "good"),
+])
+def test_first_bootstrap_uses_live_request_route(
+    mooncake, receiver, bootstrap_transport, cleanup_first, cleanup_addr, live_addr,
+):
+    """On first contact an aborted request must not choose the live KV source."""
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1)
+    old, live = _pd_request(0), _pd_request(1)
+    old.kv_transfer_params["remote_bootstrap_addr"] = f"http://{cleanup_addr}"
+    live.kv_transfer_params["remote_bootstrap_addr"] = f"http://{live_addr}"
+    for req in ([old, live] if cleanup_first else [live, old]):
+        connector.on_new_request(req)
+        if req is old:
+            req.status = mooncake.RequestStatus.FINISHED_ABORTED
+            connector.request_finished_all_groups(req, ())
+        else:
+            assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+            _allocate_pd(connector, req, 1, 5)
+    batch = connector.build_connector_meta(SimpleNamespace(finished_req_ids={old.request_id}))
+    pulls = batch.reqs_to_recv["remote"]
+    assert not any(pulls[old.request_id].local_block_ids)
+    assert pulls[live.request_id].local_block_ids == [[2]]
+    queries, sends = bootstrap_transport.queries, bootstrap_transport.sends
+
+    async def run():
+        await _load_first_batch(receiver, batch)
+        assert queries == [f"http://{live_addr}/query"]
+        if live_addr == "stale":
+            assert not sends and not receiver.finished_recving_reqs
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="stale"):
+                    await receiver.fetch_finished_recving_reqs()
+        else:
+            assert await receiver.fetch_finished_recving_reqs() == {live.request_id}
+            assert not await receiver.fetch_finished_recving_reqs()
+            assert len(sends) == 1
+            addr, blocks = sends[0]
+            assert addr == "tcp://good-0"
+            assert blocks[live.request_id] == ("xfer-1", [[2]])
+            if cleanup_addr == live_addr:
+                assert blocks[old.request_id] == ("xfer-0", [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cleanup_host", ["stale", "old"])
+def test_cleanup_bootstrap_does_not_redirect_next_pull(
+    mooncake, receiver, bootstrap_transport, cleanup_host,
+):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1)
+    old, live = _pd_request(0), _pd_request(1)
+    old.kv_transfer_params["remote_bootstrap_addr"] = f"http://{cleanup_host}"
+    live.kv_transfer_params["remote_bootstrap_addr"] = "http://good"
+    queries, sends = bootstrap_transport.queries, bootstrap_transport.sends
+
+    async def run():
+        connector.on_new_request(old)
+        old.status = mooncake.RequestStatus.FINISHED_ABORTED
+        connector.request_finished_all_groups(old, ())
+        cleanup = connector.build_connector_meta(SimpleNamespace(finished_req_ids={old.request_id}))
+        await _load_first_batch(receiver, cleanup)
+        assert not await receiver.fetch_finished_recving_reqs()
+        if cleanup_host == "stale":
+            assert not sends
+        else:
+            assert sends == [("tcp://old-0", {old.request_id: ("xfer-0", [])})]
+            sends.clear()
+        connector.on_new_request(live)
+        assert connector.get_num_new_matched_tokens(live, 0) == (5, True)
+        _allocate_pd(connector, live, 1, 5)
+        active = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+        await _load_first_batch(receiver, active)
+        assert await receiver.fetch_finished_recving_reqs() == {live.request_id}
+        assert not await receiver.fetch_finished_recving_reqs()
+        assert queries == [f"http://{cleanup_host}/query", "http://good/query"]
+        assert sends == [("tcp://good-0", {live.request_id: ("xfer-1", [[2]])})]
+
+    asyncio.run(run())
+
+
+def _live_bootstrap_batch(mooncake, hosts):
+    connector = _pd_scheduler(mooncake, "kv_consumer", len(hosts))
+    for i, host in enumerate(hosts):
+        req = _pd_request(i)
+        req.kv_transfer_params["remote_bootstrap_addr"] = f"http://{host}"
+        connector.on_new_request(req)
+        assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+        _allocate_pd(connector, req, i, 5)
+    return connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+
+
+def test_same_engine_bootstrap_routes_each_live_pull_to_its_own_host(
+    mooncake, receiver, bootstrap_transport,
+):
+    batch = _live_bootstrap_batch(mooncake, ["a", "b"])
+
+    async def run():
+        await _load_first_batch(receiver, batch)
+        assert sorted(bootstrap_transport.queries) == ["http://a/query", "http://b/query"]
+        assert sorted(bootstrap_transport.sends) == [
+            ("tcp://a-0", {"req-0": ("xfer-0", [[1]])}),
+            ("tcp://b-0", {"req-1": ("xfer-1", [[2]])}),
+        ]
+        assert await receiver.fetch_finished_recving_reqs() == {"req-0", "req-1"}
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+def test_shared_bootstrap_survives_initiator_cancellation(mooncake, receiver, bootstrap_transport):
+    io = bootstrap_transport
+    pulls = _live_bootstrap_batch(mooncake, ["good", "good"]).reqs_to_recv["remote"]
+
+    async def run():
+        io.started, io.gate = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(receiver.handle_new_engine_id(
+            "remote", {"req-0": pulls["req-0"]},
+        ))
+        await asyncio.wait_for(io.started.wait(), timeout=5)
+        second = asyncio.create_task(receiver.handle_new_engine_id(
+            "remote", {"req-1": pulls["req-1"]},
+        ))
+        await asyncio.sleep(0)
+        first.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, timeout=5)
+        finally:
+            io.gate.set()
+        await asyncio.wait_for(second, timeout=5)
+        await _drain_bootstrap(receiver)
+        assert io.queries == ["http://good/query"]
+        assert io.sends == [("tcp://good-0", {"req-1": ("xfer-1", [[2]])})]
+        assert await receiver.fetch_finished_recving_reqs() == {"req-1"}
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_kind", ["cleanup", "other_engine"])
+def test_live_pull_does_not_join_an_older_partial_bootstrap(
+    mooncake, receiver, bootstrap_transport, first_kind,
+):
+    io = bootstrap_transport
+    receiver.transfer_topo.handshake_target_ranks = lambda size: list(range(size))
+    first_engine = "remote" if first_kind == "cleanup" else "other"
+    old = mooncake.PullReqMeta("old", "x", [] if first_kind == "cleanup" else [[3]],
+                              first_engine, "http://good")
+    live = _live_bootstrap_batch(mooncake, ["good"])
+
+    async def run():
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def topology(attempt):
+            # The first query saw TP0 only. The remaining workers have
+            # registered by the time the live transfer starts.
+            if attempt == 1:
+                started.set()
+                await resume.wait()
+            workers = {str(i): {"0": f"tcp://tp-{i}"} for i in range(1 if attempt == 1 else 4)}
+            return {
+                "0": {"engine_id": "remote", "worker_addr": workers},
+                "1": {"engine_id": "other", "worker_addr": {"0": {"0": "tcp://other"}}},
+            }
+
+        io.topology = topology
+        older = asyncio.create_task(receiver.handle_new_engine_id(first_engine, {"old": old}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        try:
+            await receiver._start_load_kv(live.reqs_to_recv)
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        await older
+        await _drain_bootstrap(receiver)
+        expected = {"req-0"} if first_kind == "cleanup" else {"old", "req-0"}
+        assert await receiver.fetch_finished_recving_reqs() == expected
+        assert sorted(addr for addr, blocks in io.sends if "req-0" in blocks) == [
+            f"tcp://tp-{i}" for i in range(4)
+        ]
+        io.sends.clear()
+        await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["good"]))
+        assert len(io.queries) == 2
+        assert len(io.sends) == 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", ["other", "target", "missing", "ambiguous", "empty_pp"])
+def test_bootstrap_validates_only_the_requested_engine(
+    mooncake, receiver, bootstrap_transport, invalid,
+):
+    io = bootstrap_transport
+
+    async def topology(attempt):
+        valid = {"0": {"0": "tcp://ready"}, "1": {"0": "tcp://ready-1"}}
+        partial = {"1": {"0": "tcp://starting"}}
+        target = {"0": {}} if invalid == "empty_pp" else valid
+        return {
+            "0": {"engine_id": "remote" if invalid == "ambiguous" else "other",
+                  "worker_addr": partial if invalid == "other" else valid},
+            "1": {"engine_id": "unrelated" if invalid == "missing" else "remote",
+                  "worker_addr": partial if invalid == "target" else target},
+        }
+
+    async def run():
+        io.topology = topology
+        await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["good"]))
+        if invalid == "other":
+            assert await receiver.fetch_finished_recving_reqs() == {"req-0"}
+            assert list(receiver._remote_agents) == [("remote", "http://good")]
+        else:
+            assert not io.sends and not receiver._remote_agents
+            with pytest.raises(RuntimeError, match="receive setup failed"):
+                await receiver.fetch_finished_recving_reqs()
 
     asyncio.run(run())
 
@@ -2143,13 +2424,10 @@ def test_receive_kv_selects_matching_remote_pp_workers(mooncake):
     worker = _worker(mooncake, blocks_first=True)
     worker.pp_size = 2
     worker.pp_rank = 1
-    worker._tp_size = {"engine": 2}
-    worker._remote_agents = {
-        "engine": {
-            0: {0: "tp0-pp0", 1: "tp0-pp1"},
-            1: {0: "tp1-pp0", 1: "tp1-pp1"},
-        }
-    }
+    agent = mooncake.HCUEngineEntry("engine", {
+        0: {0: "tp0-pp0", 1: "tp0-pp1"},
+        1: {0: "tp1-pp0", 1: "tp1-pp1"},
+    })
     worker.transfer_topo.handshake_target_ranks = lambda remote_tp_size: [0, 1]
     calls = []
 
@@ -2161,7 +2439,7 @@ def test_receive_kv_selects_matching_remote_pp_workers(mooncake):
     pull_metas = {"request": pull_meta}
 
     async def run():
-        worker.receive_kv("engine", pull_metas)
+        worker.receive_kv(agent, pull_metas)
         await asyncio.sleep(0)
 
     asyncio.run(run())
