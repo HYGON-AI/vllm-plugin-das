@@ -277,7 +277,7 @@ def run_role(mode,name,buckets,options,hold):
             rc=command(['/bin/bash',str(N/'trace.sh'),name,mode,str(path)],path/'trace.log',server,owner)
             say('Separate diagnostic profile',name,rc)
         if options.get('HY4_SEGMENTED_PROMPT')=='1':
-            log=path/'services/p16/server.log'
+            log=path/'services'/(name+'16')/'server.log'
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
             save(path/'segment_activation.json',verified=activated)
             say('Segmented encoder activated',activated)

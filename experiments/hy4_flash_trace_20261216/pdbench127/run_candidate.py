@@ -9,6 +9,7 @@ import controller as ct
 
 CHOICES={
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
+   'dsegment':('d','HY4_SEGMENTED_PROMPT','1'),
    'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
    'prender':('p','HY4_RENDER_THREADS','4'),
    'droute':('d','HY4_D_KEEP_AFFINITY','1'),
@@ -52,7 +53,8 @@ def inventory(fix=False,combined=False):
 
 
 def checked_stage(tag):
-    variants={'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
+    variants={'segment_dsegment_':'dsegment_stage',
+              'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
               'trial_pcompact_':'render_stage'}
     key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
@@ -87,7 +89,10 @@ def setup(choice,bucket):
         raise ValueError('compact is qualified only on long inputs')
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
     if flag=='HY4_SEGMENTED_PROMPT':
-        opts.update(segmented_env())
+        if role=='p':
+            opts.update(segmented_env())
+        else:
+            opts['TOKENIZERS_PARALLELISM']='false'
     elif role=='d' and choice in ('ddpshm','dpacked','dsplit'):
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     if role=='p':
