@@ -3,7 +3,7 @@
 from vllm.logger import init_logger
 from hcu_adapter.bridges.vllm_worker import Worker
 
-from .profile_worker import local_token_bound
+from .profile_worker import WORKER, local_token_bound
 from ..quantization.dsv41_channel_fp8 import _is_v41
 
 # vLLM configures a non-propagating handler on the ``vllm`` namespace only.
@@ -12,6 +12,14 @@ logger = init_logger(f"vllm.{__name__}")
 
 def uses_pcp_channel_fp8(config):
     """Whether this resolved config profiles rank-local PCP Channel-FP8 batches."""
+    from .. import dsv4_prefill
+
+    if dsv4_prefill.is_v4(config):
+        if config.parallel_config.worker_cls != WORKER:
+            return False
+        dsv4_prefill.check_health()
+        dsv4_prefill.validate(config)
+        return True
     cfg = config
     p = cfg.parallel_config
     pcp_size = p.prefill_context_parallel_size
@@ -27,6 +35,25 @@ def uses_pcp_channel_fp8(config):
     )
 
 
+def _tune_v4_zeroing(zeroer):
+    """Use wider stores per Core program without changing pages or masks."""
+    from vllm.v1.worker.utils import KVBlockZeroer
+
+    if type(zeroer) is not KVBlockZeroer:
+        return
+    meta = getattr(zeroer, "_meta", None)
+    if not isinstance(meta, tuple) or len(meta) != 6:
+        return
+    addresses, strides, sizes, chunks, width, segments = meta
+    if width != 1024 or chunks < 4:
+        return
+    # ceil(ceil(max_page/1024)/4) covers the same range. Core masks
+    # every last chunk against its own segment's actual page length.
+    zeroer._meta = (addresses, strides, sizes, (chunks + 3) // 4, 4096, segments)
+    logger.info_once("V4 Flash Core KV zeroing: %d segments, %d chunks of %d -> %d of 4096",
+                     segments, chunks, width, (chunks + 3) // 4)
+
+
 class HcuDSV41PcpWorker(Worker):
     def _uses_pcp_channel_fp8(self):
         return uses_pcp_channel_fp8(self.vllm_config)
@@ -34,6 +61,23 @@ class HcuDSV41PcpWorker(Worker):
     @property
     def randomize_dummy_inputs(self) -> bool:
         return super().randomize_dummy_inputs or self._uses_pcp_channel_fp8()
+
+    def initialize_from_config(self, kv_cache_config):
+        from .. import dsv4_prefill
+
+        if dsv4_prefill.is_v4(self.vllm_config):
+            from ..models.dsv4_attention import V4State
+
+            runner = self.model_runner
+            if not isinstance(runner.model_state, V4State) or runner.pcp_manager is None:
+                raise RuntimeError("V4 prefill requires the PCP-aware MRV2 model state")
+            runner.model_state.runner = runner
+        result = super().initialize_from_config(kv_cache_config)
+        if dsv4_prefill.is_v4(self.vllm_config):
+            import torch
+            if torch.cuda.get_device_properties(self.device).gcnArchName.startswith("gfx938"):
+                _tune_v4_zeroing(self.model_runner.kv_block_zeroer)
+        return result
 
     def determine_available_memory(self):
         runner = self.model_runner

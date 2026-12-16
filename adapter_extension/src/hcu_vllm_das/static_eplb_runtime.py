@@ -30,6 +30,7 @@ from types import MethodType
 
 import torch
 
+from . import dsv4_prefill
 from .static_eplb import StaticEplbPlan, load_static_eplb_plan
 from .static_eplb_dispatch import REPLICA_ORDER_BUILDERS
 from .pcp_weight_loading import pcp_load_error
@@ -236,7 +237,12 @@ def validate_config(cfg) -> bool:
         and is_hy4_static(cfg)
         and cfg.model_config.quantization in ('hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8')
     )
-    if cfg.kernel_config.moe_backend != 'deep_gemm' and not (v41_mega or hy4_mega):
+    v4_mega = (
+        cfg.kernel_config.moe_backend == 'deep_gemm_mega_moe'
+        and dsv4_prefill.is_v4(cfg)
+        and cfg.model_config.quantization == 'compressed-tensors'
+    )
+    if cfg.kernel_config.moe_backend != 'deep_gemm' and not (v41_mega or hy4_mega or v4_mega):
         errors.append('static EPLB requires the owned DeepGEMM expert path')
     if options.recording and p.enable_dbo:
         errors.append('calibration cannot attribute load across DBO ubatches')
@@ -270,6 +276,12 @@ def validate_config(cfg) -> bool:
         except ValueError as error:
             raise StaticEplbError(str(error)) from error
         require_extension_healthy('hy4-static-eplb')
+        return True
+    if dsv4_prefill.is_v4(cfg):
+        dsv4_prefill.validate(cfg)
+        dsv4_prefill.check_health()
+        if options.recording or options.num_redundant_experts != 16:
+            raise StaticEplbError("V4 Flash requires the deployed r16 placement")
         return True
     # The owned PCP target is the only reviewed placement owner; its own
     # validation raises for every unsupported topology.

@@ -34,6 +34,8 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_ct_w4a8": "hcu_vllm_das.ct_w4a8_activation:extension_spec",
         "das_hcu_v41_indexer": "hcu_vllm_das.v41_indexer_activation:extension_spec",
         "das_hcu_v41_pcp": "hcu_vllm_das.v41_pcp_activation:extension_spec",
+        "das_hcu_dsv4_prefill": "hcu_vllm_das.dsv4_prefill:extension_spec",
+        "das_hcu_dsv4_decode": "hcu_vllm_das.dsv4_decode:extension_spec",
         "das_hcu_fp4_packer": "hcu_vllm_das.fp4_packer:extension_spec",
         "das_hcu_step5_config": "hcu_vllm_das.step5_activation:extension_spec",
         "das_hcu_hyv4_flash_config": "hcu_vllm_das.hyv4_flash_config_activation:extension_spec",
@@ -176,6 +178,12 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         }
     }
     assert "hcu_vllm_das/dsv41_activation.py" in names
+    assert "hcu_vllm_das/dsv4_prefill.py" in names
+    assert "hcu_vllm_das/models/dsv4_attention.py" in names
+    assert "hcu_vllm_das/models/dsv4_prefill.py" in names
+    assert "hcu_vllm_das/dsv4_decode.py" in names
+    assert "hcu_vllm_das/models/dsv4_decode.py" in names
+    assert "hcu_vllm_das/moe/dsv4_auto.py" in names
     assert "hcu_vllm_das/hyv4_flash_config_activation.py" in names
     assert "hcu_vllm_das/hyv4_flash_model_activation.py" in names
     for module in ("model", "attention", "dfly", "dfly_compat", "quantization", "vl_model", "sparse_backend"):
