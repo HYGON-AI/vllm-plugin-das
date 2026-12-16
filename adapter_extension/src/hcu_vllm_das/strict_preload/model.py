@@ -54,6 +54,24 @@ def rollback_layout_on_error(model_config):
         raise
 
 
+@contextmanager
+def rollback_model_on_error(vllm_config, model_config):
+    """Restore layout and layer registrations together on any failed load."""
+    compilation = getattr(vllm_config, "compilation_config", None)
+    layers = getattr(compilation, "static_forward_context", {})
+    moe = getattr(compilation, "static_all_moe_layers", [])
+    previous_layers, previous_moe = layers.copy(), moe.copy()
+    try:
+        with rollback_layout_on_error(model_config):
+            yield
+    except BaseException:
+        # Preserve references held by the runner and previously loaded models.
+        layers.clear()
+        layers.update(previous_layers)
+        moe[:] = previous_moe
+        raise
+
+
 def _belongs_to(module, name):
     return any(cls.__name__ == name and cls.__module__.startswith("vllm.")
                for cls in type(module).__mro__)

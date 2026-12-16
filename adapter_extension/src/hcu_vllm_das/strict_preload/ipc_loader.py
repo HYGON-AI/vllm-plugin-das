@@ -23,7 +23,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 
 from .model import (
     local_tensors, prepare_ple, private_buffers, quant_method_id, restore_private_state,
-    rollback_layout_on_error,
+    rollback_model_on_error,
 )
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
@@ -210,23 +210,6 @@ def _preflight(model, state, model_config, *, initial):
     _check_tensor_layout(model, state, initial=initial)
 
 
-@contextmanager
-def _model_registration(config):
-    """Undo only this construction attempt before Core retries from disk."""
-    compilation = getattr(config, "compilation_config", None)
-    layers = getattr(compilation, "static_forward_context", {})
-    moe = getattr(compilation, "static_all_moe_layers", [])
-    previous_layers, previous_moe = layers.copy(), moe.copy()
-    try:
-        yield
-    except BaseException:
-        # Preserve references held by the runner and previously loaded models.
-        layers.clear()
-        layers.update(previous_layers)
-        moe[:] = previous_moe
-        raise
-
-
 class IpcModelLoader(native.IpcModelLoader):
     _generation = None
     _config = None
@@ -244,7 +227,7 @@ class IpcModelLoader(native.IpcModelLoader):
         # Mapping can fail after a successful fetch. A disk model must not
         # inherit a cached IPC identity for subsequent in-place reloads.
         self._cache_key = None
-        with rollback_layout_on_error(model_config), _model_registration(vllm_config):
+        with rollback_model_on_error(vllm_config, model_config):
             return super()._fallback_load(vllm_config, model_config, prefix)
 
     def load_model(self, vllm_config, model_config, prefix=""):
@@ -267,11 +250,7 @@ class IpcModelLoader(native.IpcModelLoader):
         self._generation = state.daemon_generation
         self._watch_socket = state.watch_socket
         try:
-            with (
-                rollback_layout_on_error(model_config),
-                _model_registration(vllm_config),
-                _isolated_rope_cache(),
-            ):
+            with rollback_model_on_error(vllm_config, model_config), _isolated_rope_cache():
                 prepare_ple(vllm_config, model_config)
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:

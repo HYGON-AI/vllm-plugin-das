@@ -45,8 +45,10 @@ Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
 and target/draft role. With fallback enabled, an unavailable or unrelated
 producer leaves Core's auto selection in effect. A matching producer's
-format survives a stale cache or failed mapping. Failed construction
-restores the previous Attention and MoE registrations before any disk retry.
+format survives a stale cache or failed mapping. Failed preload, IPC mapping
+or disk fallback restores the previous Attention and MoE registrations in
+place. A retry with the same compilation config can reuse the failed
+attempt's layer names without losing registrations from earlier models.
 
 The key also checks attention geometry, including query and KV head counts,
 head widths, output gating and ordered layer types. The Qwen3.5 output gate

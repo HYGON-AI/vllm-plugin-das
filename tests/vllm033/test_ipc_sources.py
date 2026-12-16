@@ -1743,21 +1743,93 @@ def test_cohere_retry_after_disk_failure(pair, cohere_draft, monkeypatch):
     assert model.layers[0].self_attn.sliding_window is None
 
 
-def test_cohere_retry_after_preload_failure(pair, cohere_draft, monkeypatch):
+@pytest.mark.parametrize("stage", ["construct", "checkpoint", "postprocess", "validate"])
+def test_cohere_retry_after_preload_failure(pair, cohere_draft, monkeypatch, stage):
+    from functools import partial
+
+    from vllm.model_executor.layers.attention import attention
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        register_layer_for_moe_forward_op,
+    )
+    from vllm.model_executor.models import commandr
+
+    # Keep the real Attention constructor and both Core registries. Only
+    # the backend is stubbed here, since no forward pass is needed.
+    runtime = pair.runtime
+    runtime.model_config.is_mm_prefix_lm = False
+    runtime.load_config = LoadConfig(load_format="auto")
+    compilation = runtime.compilation_config
+    prior = object()
+    layers = compilation.static_forward_context = {"existing": prior}
+    moe = compilation.static_all_moe_layers = ["existing"]
+    backend = NS(get_name=lambda: "TRITON_ATTN", supports_alibi_sqrt=lambda: False,
+                 get_impl_cls=lambda: lambda *a, **kw: NS(supports_quant_query_input=False))
+    monkeypatch.setattr(attention, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(commandr, "Attention", partial(attention.Attention, attn_backend=backend))
     original = pair.config.hf_config.layer_types
     cohere_draft.target.layer_types = ["sliding_attention"]
+    owner = daemon.WeightCacheDaemon(runtime, 0, 0, "unused", is_draft=True)
+    create = pair.loader.create_model
+
+    def build(config, model_config):
+        model = create(config, model_config)
+        model.layer_name = "experts"
+        register_layer_for_moe_forward_op(config, model)
+        return model
 
     def fail(*args):
-        raise RuntimeError("checkpoint failure")
+        assert "layers.1.self_attn.attn" in layers and moe == ["existing", "experts"]
+        raise RuntimeError("preload failure")
 
+    pair.loader.create_model = build
     with monkeypatch.context() as patch:
-        patch.setattr(pair.loader, "load_weights", fail)
-        with pytest.raises(RuntimeError, match="checkpoint failure"):
-            pair.start(draft=True)
-    assert pair.config.hf_config.layer_types is original
-    assert original == ["full_attention"]
-    owner, _ = pair.start(draft=True)
-    assert owner.model.config.layer_types == ["sliding_attention", "full_attention"]
+        if stage == "construct":
+            def incomplete(*args):
+                build(*args)
+                fail()
+
+            patch.setattr(pair.loader, "create_model", incomplete)
+        elif stage == "checkpoint":
+            patch.setattr(pair.loader, "load_weights", fail)
+        elif stage == "postprocess":
+            patch.setattr(daemon.native, "process_weights_after_loading", fail)
+        else:
+            patch.setattr(daemon, "hash_rope_parameters", fail)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="preload failure"):
+                owner.get_model()
+            assert pair.config.hf_config.layer_types is original
+            assert original == ["full_attention"]
+            assert layers == {"existing": prior}
+            assert moe == ["existing"]
+    model = owner.get_model()
+    assert compilation.static_forward_context is layers
+    assert compilation.static_all_moe_layers is moe
+    assert layers == {"existing": prior, "layers.1.self_attn.attn": model.layers[0].self_attn.attn,
+                      "experts": model}
+    assert moe == ["existing", "experts"]
+    assert model.config.layer_types == ["sliding_attention", "full_attention"]
+
+
+def test_preload_does_not_mask_real_moe_name_collision(pair, tmp_path):
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        register_layer_for_moe_forward_op,
+    )
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    prior = object()
+    layers, moe = {"existing": prior}, ["existing"]
+    pair.runtime.compilation_config = NS(static_forward_context=layers, static_all_moe_layers=moe)
+
+    def create(config, model_config):
+        for name in ("new", "existing"):
+            register_layer_for_moe_forward_op(config, NS(layer_name=name))
+
+    pair.loader.create_model = create
+    with pytest.raises(ValueError, match="Duplicate layer name: existing"):
+        pair.start()
+    assert layers == {"existing": prior}
+    assert moe == ["existing"]
 
 
 def test_layout_rollback_preserves_shared_containers():

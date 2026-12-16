@@ -17,7 +17,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
 
 from .host_weights import export_host_weights, get_host_weight_handle
-from .model import prepare_ple, private_buffers, quant_layout, rollback_layout_on_error
+from .model import prepare_ple, private_buffers, quant_layout, rollback_model_on_error
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
     attention_layout, bias_layout, changed_biases, defer_checkpoint, embedding_layout, hash_checkpoint,
@@ -183,7 +183,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         return model.eval()
 
     def get_model(self):
-        with rollback_layout_on_error(self.model_config):
+        with rollback_model_on_error(self.vllm_config, self.model_config):
             return self._load_and_validate_model()
 
     def _load_and_validate_model(self):
