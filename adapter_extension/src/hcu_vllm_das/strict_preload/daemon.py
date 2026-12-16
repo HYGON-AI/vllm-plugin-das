@@ -164,7 +164,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             with device:
                 model = loader.create_model(config, self.model_config)
             check_ipc_quant_support(model)
-            self._check_quantization()
+            self._check_load_layout()
             if self.cache_key.is_draft:
                 # EagleCohere prepends the target layer types during construction.
                 # Compare both the original request and the resolved draft layout.
@@ -194,14 +194,16 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         actual = QuantLayout.from_config(self.model_config, self.vllm_config.kernel_config)
         return actual == QuantLayout.from_key(self.cache_key)
 
-    def _check_quantization(self):
+    def _check_load_layout(self):
         # Retries reuse the daemon's original key. Updating that key in place
         # would also change the contract for clients already using the daemon.
+        if changed := self.cache_key.lookup_mismatch(self.model_config, self.vllm_config):
+            raise RuntimeError(f"IPC {changed} changed; restart the daemon")
         if not self._quantization_matches():
             raise RuntimeError("IPC quantization layout changed; restart the daemon")
 
     def _load_and_validate_model(self):
-        self._check_quantization()
+        self._check_load_layout()
         prepare_ple(self.vllm_config, self.model_config)
         with export_host_weights():
             model = self._load_model()
@@ -226,7 +228,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         primary = PrimarySource.from_model(model)
         if primary != self.cache_key.primary or self._checkpoint(primary) != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
-        self._check_quantization()
+        self._check_load_layout()
         if not packing_matches(model, self.model_config, processed=True):
             raise RuntimeError("Packed quantization layout differs from the daemon key")
         self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
@@ -294,6 +296,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 and hash_rope_parameters(self.model_config) != loaded_rope):
             mismatched.append("rope_parameters_hash")
         if not mismatched and self.model is not None:
+            if changed := key.lookup_mismatch(self.model_config, self.vllm_config):
+                mismatched.append(changed)
             if (not self._quantization_matches()
                     or not packing_matches(self.model, self.model_config, processed=True)):
                 mismatched.append("quantization")

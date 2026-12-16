@@ -392,6 +392,7 @@ def test_failed_model_construction_closes_received_descriptors(monkeypatch):
         descriptor = handle._fd
         state = WeightCacheState({"a": TensorEntry("param", host_weight=handle)}, {}, {}, "a")
         loader = ipc_loader.IpcModelLoader(LoadConfig(load_format="ipc_cache"))
+        loader._cache_key = _test_key()
         with pytest.raises(RuntimeError, match="model unavailable"):
             loader._build_model(None, None, "", state)
         with pytest.raises(OSError):

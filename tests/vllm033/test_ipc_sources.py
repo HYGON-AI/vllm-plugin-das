@@ -2925,7 +2925,7 @@ def test_disk_layout_drift_during_load(pair, tables, monkeypatch, field):
 
 
 @pytest.mark.parametrize("origin", ["copy", "fallback", "zero_copy"])
-@pytest.mark.parametrize("change", ["same", "vocab", "quant", "rope", "missing"])
+@pytest.mark.parametrize("change", ["same", "vocab", "quant", "rope", "missing", "eos", "seed"])
 def test_private_draft_update(pair, tables, monkeypatch, origin, change):
     from hcu_adapter import model_load
     from hcu_adapter.bridges import vllm_model_load as bridge
@@ -2934,6 +2934,9 @@ def test_private_draft_update(pair, tables, monkeypatch, origin, change):
     monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
     bridge.register_model_mutation_guard(activation.ENTRY, activation._guard_shared_weights)
     draft = pair.config
+    if change in ("eos", "seed"):
+        draft.hf_text_config.ple_layer_ids = [0]
+        draft.hf_text_config.eos_token_id = 2
     # The target is intentionally incompatible even in the success case.
     pair.runtime.model_config = copy.deepcopy(draft)
     pair.runtime.model_config.hf_text_config.vocab_size = 64
@@ -2952,6 +2955,10 @@ def test_private_draft_update(pair, tables, monkeypatch, origin, change):
         draft.quantization = "fp8"
     elif change == "rope":
         draft.hf_text_config.rope_parameters = {"rope_theta": 1234}
+    elif change == "eos":
+        draft.hf_text_config.eos_token_id = 0
+    elif change == "seed":
+        draft.hf_text_config.seed = 1235
     elif change == "missing":
         spec.draft_model_config = None
 
@@ -2963,7 +2970,7 @@ def test_private_draft_update(pair, tables, monkeypatch, origin, change):
         update()
         assert torch.all(model.embed_tokens.weight[127] == 0)
     else:
-        reason = "zero_copy" if origin == "zero_copy" else "attention_layout|quantization|RoPE|draft"
+        reason = "zero_copy" if origin == "zero_copy" else "attention_layout|quantization|RoPE|draft|ple_config_hash"
         with pytest.raises(bridge.ModelMutationError, match=reason):
             update()
         assert torch.all(model.embed_tokens.weight[127] == 2)
@@ -3076,3 +3083,142 @@ def test_postprocess_layout_drift(pair, tables, monkeypatch, mode, field):
         client.load_model(pair.runtime, pair.config)
     assert client._cache_key is None
     assert client._watch_socket is None
+
+
+@pytest.fixture
+def ple_lookup(pair, linear_ipc, monkeypatch, tmp_path):
+    # Use Core's real EOS attribute, multipliers and vocabulary layout.
+    # Only the backing table needs a CPU substitute for the TP device layer.
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    torch.save({}, tmp_path / "model.bin")
+    text = pair.config.hf_text_config
+    vars(text).update(ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128,
+                      eos_token_id=2, seed=1234, ngram_vocab_size_base=31,
+                      make_ngram_vocab_size_divisible_by=8)
+    monkeypatch.setattr(ple_layer, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ple_layer, "Qwen4ExpPLEDeviceEmbedding",
+                        lambda rows, dim, **kw: torch.nn.Embedding(rows, dim))
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
+
+    def create(cfg):
+        return ple_layer.Qwen4ExpNGramEmbedding(cfg.hf_text_config, 4, 0, 8, "ple", "ple")
+
+    def load(model, cfg):
+        model.ngram_embedding.weight.data.fill_(1)
+
+    linear_ipc(create, load)
+    return text
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("origin", ["fresh", "cached", "fallback"])
+@pytest.mark.parametrize("change", ["same", "eos", "rebuild"])
+def test_ple_lookup_reload(pair, ple_lookup, monkeypatch, mode, origin, change):
+    initial_mode = mode if origin == "cached" else "copy"
+    _, loader = pair.start(fallback=origin == "fallback", mode=initial_mode)
+    if origin == "fallback":
+        monkeypatch.setattr(loader, "_connect", _offline)
+    model = loader.load_model(pair.runtime, pair.config)
+    if origin == "cached" and mode == "zero_copy":
+        # Exercise the unchanged generation without modifying the shared table.
+        original = 1
+    else:
+        original = 7
+        model.ngram_embedding.weight.data.fill_(original)
+    if change == "eos":
+        ple_lookup.eos_token_id = 0
+    if origin != "cached":
+        _, loader = pair.start(mode=mode)
+    if change == "rebuild":
+        rebuild = daemon.TensorEntry.rebuild
+
+        def drift(entry, index):
+            result = rebuild(entry, index)
+            ple_lookup.seed = 1235
+            return result
+
+        monkeypatch.setattr(daemon.TensorEntry, "rebuild", drift)
+    if change == "same":
+        loader.load_weights(model, pair.config)
+        assert torch.all(model.ngram_embedding.weight == 1)
+    else:
+        with pytest.raises(CacheConfigMismatchError, match="ple_config_hash"):
+            loader.load_weights(model, pair.config)
+        assert model.eos_token_id == 2
+        assert torch.all(model.ngram_embedding.weight == original)
+
+
+@pytest.mark.parametrize("stage", ["same", "retry", "postprocess"])
+def test_ple_lookup_retry(pair, ple_lookup, monkeypatch, stage):
+    pair.runtime.load_config = LoadConfig(load_format="auto")
+    owner = daemon.WeightCacheDaemon(pair.runtime, 0, 0, "unused")
+    key = owner.cache_key
+
+    def fail(*args):
+        raise RuntimeError("read failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pair.loader, "load_weights", fail)
+        with pytest.raises(RuntimeError, match="read failed"):
+            owner.get_model()
+    if stage == "same":
+        assert owner.get_model().eos_token_id == 2
+        return
+    if stage == "retry":
+        ple_lookup.seed = 1235
+        monkeypatch.setattr(pair.loader, "create_model", lambda *a: pytest.fail("stale retry"))
+    else:
+        monkeypatch.setattr(daemon.native, "process_weights_after_loading",
+                            lambda *a: setattr(ple_lookup, "seed", 1235))
+    with pytest.raises(RuntimeError, match="ple_config_hash"):
+        owner.get_model()
+    assert owner.cache_key.ple_config_hash == key.ple_config_hash
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("stage", ["export", "response", "postprocess"])
+def test_ple_lookup_mapping(pair, ple_lookup, monkeypatch, mode, stage):
+    owner, client = pair.start(mode=mode)
+    if stage == "export":
+        owner.model_config.hf_text_config.seed = 1235
+    elif stage == "response":
+        request = client._request_state
+
+        def drift(*args, **kw):
+            state = request(*args, **kw)
+            ple_lookup.seed = 1235
+            return state
+
+        monkeypatch.setattr(client, "_request_state", drift)
+    else:
+        monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading",
+                            lambda *a: setattr(ple_lookup, "seed", 1235))
+    with pytest.raises(CacheConfigMismatchError, match="ple_config_hash"):
+        client.load_model(pair.runtime, pair.config)
+    assert client._cache_key is None
+    assert client._watch_socket is None
+
+
+def test_ple_lookup_external(pair, ple_lookup):
+    model = pair.loader.create_model(pair.runtime, pair.config)
+    model.ngram_embedding.weight.data.fill_(7)
+    ple_lookup.eos_token_id = 0
+    _, client = pair.start()
+    with pytest.raises(CacheConfigMismatchError, match="Missing original PLE"):
+        client.load_weights(model, pair.config)
+    assert torch.all(model.ngram_embedding.weight == 7)
+
+
+@pytest.mark.parametrize("stage", ["fresh", "cached", "export"])
+def test_ple_lookup_engram(pair, ple_lookup, stage):
+    owner, client = pair.start()
+    model = client.load_model(pair.runtime, pair.config)
+    model.ngram_embedding.weight.data.fill_(7)
+    runtime = owner.vllm_config if stage == "export" else pair.runtime
+    runtime.engram_config = NS(cpu_offload=False, compute_hash=lambda: "new-engram")
+    if stage == "fresh":
+        _, client = pair.start()
+    with pytest.raises(CacheConfigMismatchError, match="engram_config_hash"):
+        client.load_weights(model, pair.config)
+    assert torch.all(model.ngram_embedding.weight == 7)

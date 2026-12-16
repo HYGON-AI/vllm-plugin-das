@@ -23,6 +23,11 @@ together. Restart the owned producer on a fresh socket before changing
 versions. Omit this extension in fresh processes for the native loader.
 The generation and host FD protocol is private to the pair. File metadata,
 effective PLE layout and Engram configuration are part of the identity.
+Qwen4Exp binds EOS at construction and derives hash multipliers from the
+seed. Changing either requires a new daemon and a newly constructed model.
+A retry cannot publish a different lookup layout under the old key. IPC
+and disk fallback models retain the original lookup identity for reloads
+and Worker updates, even when the table shapes stay the same.
 The QSA index buffer, MTP scratch and DeepStack buffers belong to each engine.
 The optional pinned table provider targets AMD Qwen4Exp only.
 

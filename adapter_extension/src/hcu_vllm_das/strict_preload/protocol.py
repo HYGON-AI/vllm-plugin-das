@@ -37,9 +37,13 @@ class UnsupportedWeightCacheModeError(native.UnsupportedQuantForIPCError):
     """Permanent error. The native loader must never release a shared host table."""
 
 
+def hash_engram_config(engram_config) -> str | None:
+    return engram_config.compute_hash() if engram_config else None
+
+
 def hash_ple_config(model_config: ModelConfig) -> str | None:
     """Identify the effective Qwen4Exp PLE table and row layout."""
-    text_config = model_config.hf_text_config
+    text_config = getattr(model_config, "hf_text_config", None)
     if not getattr(text_config, "ple_layer_ids", None):
         return None
     fields = (
@@ -454,6 +458,18 @@ class WeightCacheKey(native.WeightCacheKey):
     primary: PrimarySource = PrimarySource()
     secondary_weights: tuple[tuple[SecondarySource, str], ...] = ()
 
+    def lookup_mismatch(self, model_config, runtime) -> str | None:
+        # EOS is a Python attribute while the hash multipliers are buffers.
+        # Tensor shape and dtype checks cannot establish lookup compatibility.
+        if hash_ple_config(model_config) != self.ple_config_hash:
+            return "ple_config_hash"
+        # Standalone reload can run outside a VllmConfig context.
+        if runtime is not None:
+            engram = getattr(runtime, "engram_config", None)
+            if hash_engram_config(engram) != self.engram_config_hash:
+                return "engram_config_hash"
+        return None
+
     @classmethod
     def extend(
         cls, key, model_config, engram_config, *, load_format="auto",
@@ -473,7 +489,7 @@ class WeightCacheKey(native.WeightCacheKey):
         layout = multimodal_layout(model_config)
         return cls(
             **fields,
-            engram_config_hash=engram_config.compute_hash() if engram_config else None,
+            engram_config_hash=hash_engram_config(engram_config),
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
             attention_layout=attention_layout(model_config),

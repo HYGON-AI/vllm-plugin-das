@@ -32,7 +32,8 @@ from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, QuantLayout, model_identity, quant_config_hash, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
-    close_entries, embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range, rotary_signature,
+    close_entries, embedding_layout, hash_checkpoint, hash_engram_config, hash_ple_config,
+    multimodal_layout, pp_layer_range, rotary_signature,
 )
 
 logger = init_logger(__name__)
@@ -180,6 +181,8 @@ class _ReloadLayout(NamedTuple):
     tp_rank: int
     multimodal_layout: tuple | None
     skip_pp_tower: bool
+    ple_config_hash: str | None
+    engram_config_hash: str | None
 
     @classmethod
     def from_key(cls, key):
@@ -195,6 +198,7 @@ class _ReloadLayout(NamedTuple):
             pp.world_size, pp.rank_in_group,
             get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank(),
             mm, bool(mm and pp.rank_in_group > 0 and runtime.use_v2_model_runner),
+            hash_ple_config(config), hash_engram_config(getattr(runtime, "engram_config", None)),
         )
 
     def check(self, other, *, operation="IPC reload"):
@@ -489,6 +493,7 @@ class IpcModelLoader(native.IpcModelLoader):
         release = False
         try:
             with rollback_model_on_error(vllm_config, model_config), _isolated_rope_cache():
+                self._check_lookup(model_config, self._cache_key)
                 prepare_ple(vllm_config, model_config)
                 self._check_mapping_quantization()
                 model = super()._build_model(vllm_config, model_config, prefix, state)
@@ -611,6 +616,8 @@ class IpcModelLoader(native.IpcModelLoader):
             layout = getattr(model, "_hcu_ipc_layout", None)
             if layout is not None:
                 layout.check(cache_key)
+            elif cache_key.ple_config_hash is not None:
+                raise CacheConfigMismatchError("Missing original PLE layout before IPC reload")
             elif hasattr(model, "_hcu_ipc_quant_layout"):
                 raise CacheConfigMismatchError("Missing original model layout before IPC reload")
         state = super()._state_for_key(cache_key, is_reload=is_reload)
@@ -620,7 +627,13 @@ class IpcModelLoader(native.IpcModelLoader):
             _preflight(model, state, model_config, initial=False)
         return state
 
+    def _check_lookup(self, model_config, key):
+        runtime = self._config or get_current_vllm_config_or_none()
+        if changed := key.lookup_mismatch(model_config, runtime):
+            raise CacheConfigMismatchError(f"{changed} changed before IPC mapping or reload")
+
     def _check_sources(self, model, model_config, key):
+        self._check_lookup(model_config, key)
         if attention_layout(model_config) != key.attention_layout:
             raise CacheConfigMismatchError("attention_layout changed before IPC mapping or reload")
         if changed := changed_biases(bias_layout(model_config), key.linear_biases):
