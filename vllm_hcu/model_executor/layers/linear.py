@@ -223,6 +223,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
             if qwen3_vl_mlp.enabled():
                 self._vl_mlp = qwen3_vl_mlp
+        self._vision_bias = os.getenv("VLLM_HCU_VISION_BIAS") == "1"
 
     def create_weights(
         self,
@@ -289,8 +290,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             if bias is not None:
                 if len(x.shape) == 2: 
                     return torch.addmm(bias, x, layer.weight)
-                else:
-                    return torch.matmul(x, layer.weight) + bias
+                if self._vision_bias:
+                    from vllm_hcu.ops.vision_bias import add_vision_bias
+
+                    return add_vision_bias(torch.matmul(x, layer.weight), bias)
+                return torch.matmul(x, layer.weight) + bias
             else:
                 if self._vl_mlp is not None and self._vl_mlp.eligible(x, layer.weight):
                     return self._vl_mlp.project(x, layer.weight)
