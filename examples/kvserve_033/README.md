@@ -18,9 +18,13 @@ Per layer, split each 256-D K and V head into two 128-D vectors, use BF16
 Hadamard with unit signs, then independently quantize each K or V token row
 using MixHQ4. The row cap is 1024, so a page uses 512 + 512 + 96 tokens.
 Each frame holds the P1 header, packed codes, BF16 minima and steps. The
-receiver verifies the size and headers before P1 decode. The Store worker
-serializes staging across send/receive threads; eight slabs need 51,255,424
-bytes of persistent device scratch, plus temporaries. The native Store still
+wire buffer includes a byte-for-byte copy of the index prefix so each slab
+uses a single contiguous transfer. The receiver checks lengths before launch and validates headers in the same
+kernel using only fixed offsets. The stream completes before the worker
+can publish results or reuse buffers. Each direction has its own stream,
+lock and 16-slab staging area (230,253,056 bytes combined plus two flags).
+A read with at least eight QSA slabs overlaps decoding the first 75% with
+loading the rest and any raw groups. The native Store still
 reports logical transfer lengths in some metrics. Use the tier summary's
 returned bytes and the KVServe page log to measure actual reads.
 
@@ -28,18 +32,17 @@ returned bytes and the KVServe page log to measure actual reads.
 
 Run from this Plugin checkout in a matching HCU vLLM 0.33 image with the
 Adapter, RDMA-capable Mooncake Store and the model already installed. The
-optional external operator build is pinned to the tested revision. The
+fused HIP implementation follows the [KVServe P0/P1 reference](https://github.com/Liuzedooong/kvserve-dcu-release/tree/1b32824c0b031c1085bd039894075bd7a677f25e).
+Build it separately for this optional connector. The
 scripts below run against a disposable local master and loopback dev server.
 
 ~~~bash
 export HIP_VISIBLE_DEVICES=2 CUDA_VISIBLE_DEVICES=2 PYTORCH_ROCM_ARCH=gfx936
 python -m pip install --no-deps --no-build-isolation ./adapter_extension
 work=$(mktemp -d)
-git clone https://github.com/Liuzedooong/kvserve-dcu-release.git "$work/kvserve"
-git -C "$work/kvserve" checkout --detach 1b32824c0b031c1085bd039894075bd7a677f25e
 export KVSERVE_DCU_NATIVE_DIR="$work/native"
-python "$work/kvserve/kvserve/operators/team/operators/build_runtime.py" --out "$KVSERVE_DCU_NATIVE_DIR"
-export PYTHONPATH="$work/kvserve/vllm-performance/src:${PYTHONPATH:-}"
+mkdir -p "$KVSERVE_DCU_NATIVE_DIR"
+hipcc -O3 -std=c++17 -shared -fPIC --offload-arch=gfx936 csrc/kvserve/mixhq4.hip -o "$KVSERVE_DCU_NATIVE_DIR/libq4.so"
 export MOONCAKE_CONFIG_PATH="$work/mem.json"
 cat > "$MOONCAKE_CONFIG_PATH" <<'JSON'
 {"mode":"embedded","metadata_server":"P2PHANDSHAKE","master_server_address":"127.0.0.1:49740","global_segment_size":4294967296,"local_buffer_size":1073741824,"protocol":"rdma","device_name":"","enable_offload":false}
@@ -78,11 +81,20 @@ From a second terminal in the checkout, after /health returns 200:
 
 ~~~bash
 python examples/kvserve_033/bench_store.py 49744  # use 49743 for control
+# Same running server and Store; insert 16 more prefixes and revisit all 24.
+python examples/kvserve_033/bench_store.py 49744 --rotate
 ~~~
 
 The client resets **only local** prefix cache on a dedicated test server.
 Seed 9120 is warmup. Seeds 9130 and 9140 measure BS1 and BS8 with independent
 16,384-token prompts, forced 128-token outputs and temperature zero. Compare
-cold, GPU hit and Store restore separately. Check the external token counter:
+cold, GPU hit and Store restore separately. Each measured seed runs eight
+Store restores after the cold and local GPU runs. Compare medians per batch
+size and report variation for the same workload. Check the external token counter:
 a local hit or recomputation is not evidence of a successful restore. Stop the
 test master after the final server exits (kill -TERM "$master_pid").
+
+The rotation is a separate capacity test, not a full-hit latency test.
+Discard its first two batches (inserts), then compare all six revisits,
+including misses. Check computed tokens, external hits and local hits per
+batch against the same 4 GiB Store budget.

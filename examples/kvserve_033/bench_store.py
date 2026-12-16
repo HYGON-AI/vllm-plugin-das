@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run only against the dedicated, loopback-only dev server in the recipe."""
 
+import argparse
 import concurrent.futures
 import hashlib
 import json
 import random
 import statistics
-import sys
 import time
 import urllib.request
 
-url = "http://127.0.0.1:" + sys.argv[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("port", type=int)
+parser.add_argument("--rotate", action="store_true", help="Follow up with 24 prefixes")
+args = parser.parse_args()
+url = f"http://127.0.0.1:{args.port}"
 model = "/model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -62,12 +66,21 @@ def generate(prompt):
     return start, first, last, hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:12]
 
 
-for batch, seed in [(1, 9120), (1, 9130), (8, 9140)]:
+if args.rotate:
+    # Seed 9140 was inserted by the primary benchmark. Insert the other
+    # two batches before measuring two complete cycles.
+    cases = [(8, seed) for seed in [9240, 9340] + [9140, 9240, 9340] * 2]
+else:
+    cases = [(1, 9120), (1, 9130), (8, 9140)]
+
+for batch, seed in cases:
     prompts = []
     for i in range(batch):
         rng = random.Random(seed + i)
         prompts.append([rng.randrange(128, 18000) for _ in range(16384)])
-    for stage in ("cold", "gpu", "store"):
+    repeats = 1 if seed == 9120 else 8
+    stages = ["rotate"] if args.rotate else ["cold", "gpu"] + ["store"] * repeats
+    for stage in stages:
         time.sleep(2)
         if stage != "gpu":
             with request("/reset_prefix_cache?reset_external=false", {}) as res:

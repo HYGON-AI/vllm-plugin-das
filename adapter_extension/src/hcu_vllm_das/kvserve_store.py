@@ -88,17 +88,29 @@ class _Layout:
                     f"Invalid Qwen4 BLNHC layer {i}: {cache.shape}, {cache.stride()}"
                 )
 
-    def pages(self, key, addresses, sizes):
-        # PoolKey ends in @group:<n>@<hash>. Pointers alone cannot identify QSA.
-        group = int(key.rsplit("@group:", 1)[1].split("@")[0])
-        if group != self.group:
-            return []
+    def is_qsa(self, key):
+        return int(key.rsplit("@group:", 1)[1].split("@")[0]) == self.group
+
+    def batches(self, keys):
+        start = used = 0
+        for i, key in enumerate(keys):
+            if self.is_qsa(key):
+                if used == MixHQ.capacity:
+                    yield slice(start, i)
+                    start, used = i, 0
+                used += 1
+        if start < len(keys):
+            yield slice(start, len(keys))
+
+    def slab_address(self, key, addresses, sizes):
+        if not self.is_qsa(key):
+            return None
         if len(addresses) != 1 or sizes != [self.stride]:
             raise ValueError("Expected one complete QSA slab")
         block, offset = divmod(addresses[0] - self.base, self.stride)
         if offset or not 0 <= block < self.blocks:
             raise ValueError("Misaligned or out-of-range KVServe block")
-        return [layer[block] for layer in self.layers]
+        return addresses[0]
 
 
 class _CompressedStore:
@@ -106,7 +118,6 @@ class _CompressedStore:
 
     def __init__(self, worker, caches):
         self.store = worker.store
-        self.lock = threading.Lock()
         self.layout = _Layout(worker, caches)
         self.device = self.layout.device
         if (
@@ -114,19 +125,9 @@ class _CompressedStore:
             != "gfx936"
         ):
             raise ValueError("KVServe native binaries require gfx936")
-        self.stream = torch.cuda.Stream(device=self.device)
-        with torch.cuda.stream(self.stream):
-            self.codec = MixHQ(1120, self.device)
-            self.buffers = torch.empty(
-                (8 * len(self.layout.layers), self.codec.size),
-                device=self.device,
-                dtype=torch.uint8,
-            )
-        if (
-            self.store.register_buffer(self.buffers.data_ptr(), self.buffers.nbytes)
-            != 0
-        ):
-            raise RuntimeError("Cannot register KVServe staging buffers")
+        # A cold put should never hold the decoder's staging lock.
+        self.send = _Channel(self.device, self.store)
+        self.recv = _Channel(self.device, self.store)
 
     def __getattr__(self, name):
         return getattr(self.store, name)
@@ -140,17 +141,17 @@ class _CompressedStore:
     def _transfer(self, keys, addrs, sizes, config):
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("KVServe batch lengths differ")
+        channel = self.recv if config is None else self.send
         with (
-            self.lock,
+            channel.lock,
             torch.inference_mode(),
             torch.cuda.device(self.device),
-            torch.cuda.stream(self.stream),
+            torch.cuda.stream(channel.stream),
         ):
             ids = getattr(config, "group_ids", None)
             results = []
             try:
-                for start in range(0, len(keys), 8):
-                    part = slice(start, start + 8)
+                for part in self.layout.batches(keys):
                     if ids:
                         config.group_ids = ids[part]
                     results.extend(
@@ -159,48 +160,32 @@ class _CompressedStore:
             finally:
                 if ids:
                     config.group_ids = ids
-                self.stream.synchronize()
+                channel.stream.synchronize()
             return results
 
     def _batch(self, keys, addrs, sizes, config):
+        channel = self.recv if config is None else self.send
         addresses = [list(row) for row in addrs]
         lengths = [list(row) for row in sizes]
-        pages = []
+        pages = {}
         for i, key in enumerate(keys):
-            block = self.layout.pages(key, addrs[i], sizes[i])
-            if block:
-                # Retain the original index buffer; encode only the dense suffix.
-                wires = self.buffers[len(pages) : len(pages) + len(block)]
-                addresses[i].append(wires.data_ptr())
-                lengths[i] = [self.layout.prefix, wires.nbytes]
-                pages.extend(
-                    (i, page, wire) for page, wire in zip(block, wires, strict=True)
-                )
+            page = self.layout.slab_address(key, addrs[i], sizes[i])
+            if page is not None:
+                wire = channel.base + len(pages) * MixHQ.size
+                addresses[i] = [wire]
+                lengths[i] = [MixHQ.size]
+                pages[i] = (page, wire)
         if config is not None:
-            for _, page, wire in pages:
-                self.codec.encode(page, wire, self.stream)
-            self.stream.synchronize()
+            channel.codec.run(list(pages.values()), True, channel.stream)
+            channel.stream.synchronize()
             status = self.store.batch_put_from_multi_buffers(
                 keys, addresses, lengths, config
             )
         else:
-            status = self.store.batch_get_into_multi_buffers(keys, addresses, lengths)
-            if len(status) != len(keys):
-                raise ValueError("Incomplete Mooncake result vector")
-            for i, received in enumerate(status):
-                if received >= 0 and received != sum(lengths[i]):
-                    status[i] = -1
-            valid = [(page, wire) for i, page, wire in pages if status[i] >= 0]
-            if valid:
-                self.codec.validate([w for _, w in valid])
-                for page, wire in valid:
-                    self.codec.decode(wire, page, self.stream)
-                # The next synchronous RDMA get can overwrite staging on a
-                # different stream. Finish all readers before reusing it.
-                self.stream.synchronize()
+            status = self._load(keys, addresses, lengths, pages)
         if pages:
             logger.info(
-                "KVServe %s pages=%d raw=%d wire=%d failed=%d",
+                "KVServe %s slabs=%d raw=%d wire=%d failed=%d",
                 "put" if config is not None else "get",
                 len(pages),
                 sum(map(sum, sizes)),
@@ -208,3 +193,56 @@ class _CompressedStore:
                 sum(s < 0 for s in status),
             )
         return status
+
+    def _load(self, keys, addresses, lengths, pages):
+        # While the device decodes the first slabs, RDMA fetches the tail
+        # and the raw state groups. Each slab has its own staging range.
+        channel = self.recv
+        order = list(range(len(keys)))
+        if len(pages) >= 8:
+            head = list(pages)[: (len(pages) * 3 + 3) // 4]
+            groups = [head, [i for i in order if i not in head]]
+        else:
+            groups = [order]
+        status = [-1] * len(keys)
+        if pages:
+            channel.codec.bad.zero_()
+        for indices in groups:
+            received = self.store.batch_get_into_multi_buffers(
+                [keys[i] for i in indices],
+                [addresses[i] for i in indices],
+                [lengths[i] for i in indices],
+            )
+            if len(received) != len(indices):
+                raise ValueError("Incomplete Mooncake result vector")
+            valid = []
+            for i, size in zip(indices, received, strict=True):
+                if size == sum(lengths[i]):
+                    status[i] = size
+                    if i in pages:
+                        valid.append(pages[i])
+                elif size < 0:
+                    status[i] = size
+            channel.codec.run(valid, False, channel.stream)
+        if pages:
+            # Also fences all readers before staging can be reused.
+            channel.codec.check()
+        return status
+
+
+class _Channel:
+    def __init__(self, device, store):
+        self.lock = threading.Lock()
+        self.stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(self.stream):
+            self.codec = MixHQ(device)
+            self.buffers = torch.empty(
+                (MixHQ.capacity, MixHQ.size), device=device, dtype=torch.uint8
+            )
+            # Materialize staging before exposing the allocation to RDMA.
+            self.buffers.zero_()
+            self.codec.bad.zero_()
+        self.stream.synchronize()
+        self.base = self.buffers.data_ptr()
+        if store.register_buffer(self.base, self.buffers.nbytes) != 0:
+            raise RuntimeError("Cannot register KVServe staging buffers")
