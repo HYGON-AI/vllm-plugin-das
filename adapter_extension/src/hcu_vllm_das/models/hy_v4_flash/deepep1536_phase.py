@@ -36,6 +36,20 @@ def is_active():
     return state['active']
 
 
+def _can_fuse_graph_mask(active, x, weights, ids):
+    import torch
+
+    return (
+        active.is_cuda and not torch.jit.is_tracing()
+        and x.ndim == 2 and x.shape[1] == 1536 and 0 < x.shape[0] <= 128
+        and weights.shape == (x.shape[0], 16) and ids.shape == weights.shape
+        and x.dtype == torch.bfloat16 and weights.dtype == torch.float32
+        and ids.dtype == torch.int64
+        and all(t.is_contiguous() and not t.requires_grad and not t.is_neg()
+                for t in (x, weights, ids))
+    )
+
+
 def mask_graph_inputs(active, x, weights, ids):
     """Replay reads one stable device scalar; no capture-time Python branch."""
     import torch
@@ -43,6 +57,11 @@ def mask_graph_inputs(active, x, weights, ids):
     if (active.shape != () or active.dtype != torch.bool
             or active.device != x.device or weights.device != x.device or ids.device != x.device):
         raise RuntimeError('Native1536 LL Graph mask must share its input device')
+    if (os.environ.get('HCU_HY4_FLASH_FUSED_DP_MASK') == '1'
+            and os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16') == '1'
+            and _can_fuse_graph_mask(active, x, weights, ids)):
+        from .fused_dp_mask import fused_dp_mask
+        return fused_dp_mask(active, x, weights, ids)
     return (torch.where(active, x, 0), torch.where(active, weights, 0),
             torch.where(active, ids, -1))
 
