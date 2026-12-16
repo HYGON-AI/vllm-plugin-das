@@ -77,7 +77,7 @@ def main():
     compile_root = ROOT / 'compile_cache'
     if opts.role == 'd' and opts.supernode16 and env.get('HY4_FLASH_D_CACHE_HOME'):
         cache_root = Path(env['HY4_FLASH_D_CACHE_HOME'])
-        if cache_root != Path('/model_copy/chenhw5/hy4_flash_pd_20261213/cache_v4'):
+        if cache_root != ROOT.parent / 'cc' or cache_root.resolve()!=cache_root:
             raise ValueError('Unexpected path for the local D16 cache')
         compile_root = cache_root / 'vllm_compile'
         # Keep large new compiler files off the nearly full /home Docker overlay.
@@ -222,6 +222,8 @@ def main():
             argv.extend([flag, *map(str, value)])
         elif value is not None:
             argv.extend([flag, str(value)])
+    from cold import evidence
+    evidence(opts.role,env,args,ROOT if opts.role=='p' else ROOT.parent)
     if opts.check_only:
         os.environ.update(env)
         from vllm.utils.argparse_utils import FlexibleArgumentParser

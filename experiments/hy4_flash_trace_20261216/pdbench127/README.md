@@ -5,11 +5,15 @@
 ## 运行和计分
 
 - 定时器 chenhw5-hy4-pdbench-20261216.timer 在北京时间 2026-12-16 23:55 触发，对应 UTC 15:55。瞬态系统定时器重启机器后需要重建。仅当 hy-smi、pod 和设备进程连续两次检查均为空闲时启动。占用冲突写日志并等待核实。只向核实过启动时间、进程关系、容器与命令的自有服务发停止信号。
-- 127 上控制目录为 /root/chenhw5-hy4-20261216，实验目录为 /model_copy/chenhw5_hy4_night_20261216。控制器日志 pdbench.log 在控制目录下。基线状态位于实验目录 baseline/p 和 baseline/d 的 status.json。P 完成两个桶再单独采集 trace，释放后切换 D。D 测完并抓取后继续在线。实验目录根的 STOP 为手动终止标志，baseline/d/NEXT 为交接至下一组的标志。
+- 127 上控制目录为 /root/chenhw5-hy4-20261216，实验目录为 /model_copy/chenhw5_hy4_night_20261216。控制器日志 pdbench.log 在控制目录下。基线状态位于实验目录 base256k/{p,d} 和 base1m/{p,d} 的 status.json。依次执行 P 256K、P 1M、D 256K、D 1M。每组独立启动和计时，完成后另发诊断负载采集 trace，再释放服务。最后一组 D 保持在线。实验目录根的 STOP 为手动终止标志，base1m/d/NEXT 为交接至下一组的标志。
 - 使用 hygon/Hy4-flash-Channel-INT4-w4a8。KV 为 fp8_ds_mla。P 为 TP1、PCP16、EP16、MegaMoE、40960。D 为 TP1、DP16、EP16、DeepEP LL，11 个序列，预填充预算从 72 改为 128，匹配传输容量。DFly5 模拟接受长度 4.5，目标 70%。两个端点各自提供独立推理，D 用本机 KV。服务内按完整 token 和缓存盐选取上一次副本，遇到拥塞或不适用的请求回到原路由，缓存命中由实际计数器计算。
 - [客户协议](https://github.com/compute-dev/ai_infra_perf_prepare/blob/bfdf8cc4a9285767e6a4526280424a48aaf9b113/inference_bench/pd_single/PROTOCOL.zh.md) 和[客户端](https://github.com/compute-dev/ai_infra_perf_prepare/blob/bfdf8cc4a9285767e6a4526280424a48aaf9b113/inference_bench/pd_single/kit/pdbench.py)固定到 bfdf8cc。client024 的 vLLM 0.24.0 使用 CPU 平台。双方指向公共 tokenizer 三文件，原 W4A8 模板仅在 reasoning_effort 的可选分支有差异。两桶各抽查 c1、c8_r2 和 replay200 的样本，渲染文本和 token ID 一致。profile 的长度是设计值，回报以实际日志为准。
 - 256K 和 1M 各自 prepare、doctor、run，并保存 result.json 和校验包。P 并发 1 到 8，D 为 1、2、4、6、8、10、12、16、20。每档两次，D 用原生选项 --stop-after-fail 0 跑完九档，避免按 6.67 ms 提前截断。D 预填后逐档重新访问。分母为实际占用 16 卡。P 以单卡输入和未命中输入 TPM 对照，D 以单卡输出 TPM 对照。
-- 客户原始成绩在 baseline/kit_*/out/{p,d}_only/result.json。report_internal.py 另列严格 TTFT < 7000 ms 和 TPOT ≤ 25 ms 下的参考档位。按内部调优保留编译缓存，C8 冷启动声明为 false，预计客户自检会失败。测试使用自量化权重与模拟接受率，不能作为原始 FP8 的正式送测数据。失败和未检查的项保留在报告中。
+- 客户原始成绩在 base*/kit_*/out/{p,d}_only/result.json。report_internal.py 另列严格 TTFT < 7000 ms 和 TPOT ≤ 25 ms 下的参考档位。每个角色每个桶在 cc 下使用全新编译缓存目录，已有目录会中止启动。冷启动声明核对 cold.json、实际编译路径和启动前文件列表。离线配置自检不声明冷启动和独占。测试使用自量化权重与模拟接受率，不能作为原始 FP8 的正式送测数据。失败和未检查的项保留在报告中。
+
+## 主机调度
+
+每组正式运行和诊断分别启动低优先级 CPU 采样器，按容器、服务父子关系、进程出生时间确定范围。只记录本次服务的主线程运行时间、可运行队列等待和采样时所在 CPU。常规间隔 500 ms，诊断阶段 25 ms。host_report.py 读取 *.host.csv。CPU 等待调度与设备等待、Gloo 阻塞分开解释，采样 CPU 变化仅为迁移次数的下界。
 
 ## 已有 trace 的重新分析
 
@@ -27,6 +31,8 @@ trace_recheck.csv 和 trace_gaps.json 的单位为毫秒，除注明调用次数
 
 ```bash
 python3 -B check_control.py
+python3 -B check_cold.py
+python3 -B check_candidates.py
 python3 -B inspect_trace.py "$T"
 python3 -B trace_gaps.py "$T"/{p256_v2,p1m_v2,d256_opt03c176,d1m_opt03c176,d256}/trace
 python3 -B sync_skew.py "$T"/{d256_opt03c176,d1m_opt03c176,d256}/trace

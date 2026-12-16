@@ -163,6 +163,28 @@ def healthy(proc, owner):
 
 
 def command(cmd, log, proc, owner):
+    with log.with_suffix('.host.log').open('xb') as hostlog:
+        monitor=None
+        try:
+            monitor=subprocess.Popen([sys.executable,'-Bu',str(N/'host_samples.py'),
+                                      str(log.with_suffix('.host.csv'))],
+                                      cwd=N,stdin=subprocess.DEVNULL,stdout=hostlog,
+                                      stderr=subprocess.STDOUT,start_new_session=True)
+        except OSError as e:
+            say('Optional scheduler counters unavailable',str(e))
+        try:
+            return measured_command(cmd, log, proc, owner)
+        finally:
+            if monitor is not None and monitor.poll() is None:
+                monitor.terminate()
+                try:
+                    monitor.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    monitor.kill()
+                    monitor.wait()
+
+
+def measured_command(cmd, log, proc, owner):
     say('Client', log)
     with log.open('xb') as out:
         p=subprocess.Popen(cmd,cwd=N,stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,
@@ -198,6 +220,7 @@ def measure(mode,name,bucket,path,proc,owner):
 
 
 def run_role(mode,name,buckets,options,hold):
+    require(len(buckets)==1, 'one cold start per profile')
     path=N/mode/name
     path.mkdir(parents=True,mode=0o700)
     save(path/'status.json',phase='waiting',options=options)
@@ -219,7 +242,7 @@ def run_role(mode,name,buckets,options,hold):
         wait_ready(server,path,name,args,cid,owner)
         say('Ready',mode,name)
         state=json.loads((path/'state.json').read_text())
-        declared=[v.replace('@INSTANCE@',str(path if name=='p' else path/'local_d'))
+        declared=[v.replace('@INSTANCE@',str(path if name=='p' else path/'local_d')).replace('@CC@',str(path/'cc'))
                   for v in json.loads((N/('checked_'+name+'.json')).read_text())]
         if name=='d':
             for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
@@ -282,8 +305,10 @@ def main():
         say('All scheduled stages returned',results)
 
 QUEUE=[
-    ('baseline','p',['256k','1m'],{},False),
-    ('baseline','d',['256k','1m'],{'HY4_D_BUDGET':'128','HY4_D_ROUTE':'1'},True),
+    ('base256k','p',['256k'],{},False),
+    ('base1m','p',['1m'],{},False),
+    ('base256k','d',['256k'],{'HY4_D_BUDGET':'128','HY4_D_ROUTE':'1'},False),
+    ('base1m','d',['1m'],{'HY4_D_BUDGET':'128','HY4_D_ROUTE':'1'},True),
 ]
 
 if __name__=='__main__':

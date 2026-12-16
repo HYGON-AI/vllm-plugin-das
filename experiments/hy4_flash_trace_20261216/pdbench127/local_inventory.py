@@ -6,9 +6,10 @@ n=Path('/model_copy/chenhw5_hy4_night_20261216')
 assert Path.cwd()==n and os.uname().nodename.split('.')[0]=='pod2c2'
 for role in 'pd':
     src=n/('checks/kit.'+role+'.'+sys.argv[1])
+    cc=src/'cc'
     if role=='d': src=src/'cli_check'
     args=json.loads((src/'cli_checks'/(role+'16')/'checked_argv.json').read_text())
-    args=[a.replace(str(src),'@INSTANCE@').replace('/cli_checks/','/services/') for a in args]
+    args=[a.replace(str(cc),'@CC@').replace(str(src),'@INSTANCE@').replace('/cli_checks/','/services/') for a in args]
     (n/('checked_'+role+'.json')).write_text(json.dumps(args,indent=2)+'\n')
 c='chenhw5_hy4_flash_d_20261213'
 def cmd(*args):return subprocess.check_output(args,text=True,timeout=45).strip()

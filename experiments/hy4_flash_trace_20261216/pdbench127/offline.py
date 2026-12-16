@@ -29,7 +29,7 @@ for b in ['256k','1m']:
             path.mkdir()
             chk=json.loads((n/('checked_'+role+'.json')).read_text())
             root=path if role=='p' else path/'local_d'
-            args=[s.replace('@INSTANCE@',str(root)) for s in chk]
+            args=[s.replace('@INSTANCE@',str(root)).replace('@CC@',str(path/'cc')) for s in chk]
             (path/'state.json').write_text(json.dumps(dict(role=role,phase='service_starting',argv=args,http_port=int(args[args.index('--port')+1]))))
             subprocess.run([sys.executable,'-I',str(n/'manifest.py'),b,role,'offline',str(work),str(path)],check=True)
             subprocess.run([sys.executable,'-I',kit,'validate-manifest','--profile','hy4-flash-'+b,str(work/'vendor_manifest.yaml')],check=True)

@@ -50,6 +50,12 @@ def main():
     base = load_baseline()
     root = a.run_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    from cold import OLD, allocate
+    cache = allocate("d",root)
+    current = base.REFERENCE["roles"]["d"]
+    current["argv"] = [v.replace(OLD,str(cache)) for v in current["argv"]]
+    current["environment"] = {k:v.replace(OLD,str(cache)) if isinstance(v,str) else v
+                              for k,v in current["environment"].items()}
     leaf = "cli_check" if a.check_only else "local_d"
     work = root / leaf
     if work.exists():

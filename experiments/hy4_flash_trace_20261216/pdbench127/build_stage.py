@@ -34,3 +34,23 @@ d=sub(d,'    return baseline',"""    sys.path.insert(0, str(Path(__file__).resol
         ref[ref.index(name)+1]=os.environ.get('HY4_D_BUDGET','128')
     return baseline""")
 (base/'d.py').write_text(d)
+p=sub(p, 'def run_p(run, check):',"""def run_p(run, check):
+    global CACHE
+    from cold import allocate
+    CACHE=allocate('p',run)""")
+p=sub(p,"CACHE = ROOT / 'p_cache'","CACHE = None")
+(base/'p.py').write_text(p)
+d=sub(d, '    leaf = "cli_check"', '''    from cold import OLD, allocate
+    cache = allocate("d",root)
+    current = base.REFERENCE["roles"]["d"]
+    current["argv"] = [v.replace(OLD,str(cache)) for v in current["argv"]]
+    current["environment"] = {k:v.replace(OLD,str(cache)) if isinstance(v,str) else v
+                              for k,v in current["environment"].items()}
+    leaf = "cli_check"''')
+(base/'d.py').write_text(d)
+serve=sub(serve, "cache_root != Path('/model_copy/chenhw5/hy4_flash_pd_20261213/cache_v4')", "cache_root != ROOT.parent / 'cc' or cache_root.resolve()!=cache_root")
+serve=sub(serve, '    if opts.check_only:\n        os.environ.update(env)',"""    from cold import evidence
+    evidence(opts.role,env,args,ROOT if opts.role=='p' else ROOT.parent)
+    if opts.check_only:
+        os.environ.update(env)""")
+(base/'serve_role.py').write_text(serve)

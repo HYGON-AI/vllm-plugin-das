@@ -31,7 +31,7 @@ def plan(key):
     dst=path.parent/key
     if key=='d':
         dst=dst/'local_d'
-    return [v.replace('@INSTANCE@',str(dst)) for v in json.loads((N/('checked_'+key+'.json')).read_text())]
+    return [v.replace('@INSTANCE@',str(dst)).replace('@CC@',str(path.parent/key/'cc')) for v in json.loads((N/('checked_'+key+'.json')).read_text())]
 p,d=plan('p'),plan('d')
 def arg(cmd,k):
     return cmd[cmd.index('--'+k)+1]
@@ -44,6 +44,22 @@ assert arg(p,'prefill-context-parallel-size')=='16' and arg(d,'data-parallel-siz
 assert arg(p,'moe-backend')=='deep_gemm_mega_moe'
 spec=json.loads(arg(d,'speculative-config'))
 assert spec['method']=='dfly' and spec['num_speculative_tokens']==5 and spec['synthetic_acceptance_length']==4.5
+def cold_status():
+    record=path/'cold.json'
+    if not record.is_file():
+        return False
+    meta=json.loads(record.read_text())
+    compile_root=json.loads(arg(state['argv'],'compilation-config'))['cache_dir']
+    assert meta['role']==role and meta['cache']==str(path/'cc')
+    assert meta['compile']==compile_root and path/'cc' in Path(compile_root).parents
+    assert all(path/'cc' in Path(child).parents for child in meta['env'].values())
+    if meta['preexisting_files']:
+        return False
+    previous=work/'cold-'+role+'.json'
+    with previous.open('x') as f:
+        json.dump(meta,f,indent=2)
+    return True
+cold=cold_status()
 hardware=json.loads((N/'hardware.json').read_text())
 manifest.update(hardware=hardware['host'],image=dict(ref=hardware['image']),run_id='hy4w4a8-'+experiment+'-'+bucket,
   precision=dict(weights='int4_w4a8',kv_cache='fp8_ds_mla',rationale='Team-provided Channel INT4 W4A8 weights are the specific deployment under study. The FP8 checkpoint is not evaluated. The public tokenizer is used on both sides.'),
@@ -53,11 +69,11 @@ manifest.update(hardware=hardware['host'],image=dict(ref=hardware['image']),run_
     '16 physical cards per role. TP1, P PCP16 EP16 and D DP16 EP16. serve.tp is the actual card denominator.',
     'The isolated 0.24.0 client uses the built-in CPU platform via a platform selection plugin on a non-CUDA host. Original kit and request bodies.',
     'D full-prompt affinity in local API process, native fallback. Per-role argv and runtime switches saved with the run.']),
-  attest=dict(cold_compile_cache_cleared=False,exclusive_machine=True))
+  attest=dict(cold_compile_cache_cleared=cold,exclusive_machine=experiment!='offline'))
 manifest['serve'].update(p_cmd=shlex.join(p),d_cmd=shlex.join(d),tp=16,max_model_len=327680,
     gpu_mem_util={side:float(arg(cmd,'gpu-memory-utilization')) for side,cmd in [('p',p),('d',d)]},
     prefix_caching=True,mtp_tokens=5,chunked_prefill=True,cudagraph='P and D differentiated, see commands',
-    other_optimizations=['internal experiment '+experiment,'P MegaMoE','D native DeepEP LL','op cache reused','DFly synthetic target 70%'])
+    other_optimizations=['internal experiment '+experiment,'P MegaMoE','D native DeepEP LL','new per-profile compile roots' if cold else 'cache unverified','DFly synthetic target 70%'])
 manifest['endpoints']=dict(cfg['endpoints'],hit_rate_source='metrics')
 for k,obj in [('run',cfg),('vendor_manifest',manifest)]:
     dest=work/(k+'.yaml')
@@ -65,5 +81,7 @@ for k,obj in [('run',cfg),('vendor_manifest',manifest)]:
         old=yaml.safe_load(dest.read_text())
         if old['serve'][role+'_cmd']!=manifest['serve'][role+'_cmd']:
             raise RuntimeError("Active command differs from earlier manifest")
+        if old!=obj:
+            raise RuntimeError('Manifest mismatch between role checks')
         continue
     dest.write_text(yaml.safe_dump(obj,allow_unicode=True,sort_keys=False))

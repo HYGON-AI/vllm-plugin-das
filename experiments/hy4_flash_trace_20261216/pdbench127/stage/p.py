@@ -25,7 +25,7 @@ REF_SHA = '70c96cf5361f726db8c22149c434b9dc588fff242678e791aeb6c25a79b1f5a1'
 MODEL_SHA = '1799c0d7856749442af751f6c8a2b1836af0c3f1b9ca7d1c4fa6f85ec93aa3ca'
 IP = '10.243.1.6'
 MAXLEN = 327680
-CACHE = ROOT / 'p_cache'
+CACHE = None
 FLAGS = dict(HCU_HY4_FLASH_FAST_TEXT_MROPE='1', HCU_HY4_FLASH_TUNE_IHC_PRE='1',
              HCU_HY4_FLASH_P_H32='1', VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL='1')
 
@@ -101,6 +101,9 @@ def save(path, obj):
 
 
 def run_p(run, check):
+    global CACHE
+    from cold import allocate
+    CACHE=allocate('p',run)
     require(Path('/.dockerenv').exists() and shutil.which('vllm'), 'use the existing 127 Flash container')
     ref = checked_reference()
     required = expected_argv(ref, run, check)

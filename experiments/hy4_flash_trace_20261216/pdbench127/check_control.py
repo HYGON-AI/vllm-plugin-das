@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 import controller as n
 from report_internal import assess
+import host_samples as hs
+from host_report import report
 from handover import free_cards
 from trace_gaps import intersect, union
 
@@ -102,15 +104,15 @@ class Checks(TestCase):
         self.mock(n.subprocess,'Popen',Mock(return_value=proc))
         def hold(seconds):
             events.append(('hold','d'))
-            (self.base/'baseline/d/NEXT').touch()
+            (self.base/'base1m/d/NEXT').touch()
         self.mock(n.time,'sleep',hold)
         n.main()
-        self.assertEqual(events,[(k,v) for role in 'pd' for k,v in
-            [('check',role),('start',role),(role,'256k'),(role,'1m'),('trace',role)]
-            + ([('hold','d')] if role=='d' else []) + [('stop',role),('free',role)]])
-        self.assertEqual(json.loads((self.base/'overview.json').read_text())['completed']['baseline_d']['1m']['failures'],['C8'])
+        self.assertEqual(events,[(k,v) for role in 'pd' for bucket in ('256k','1m') for k,v in
+            [('check',role),('start',role),(role,bucket),('trace',role)]
+            + ([('hold','d')] if role=='d' and bucket=='1m' else []) + [('stop',role),('free',role)]])
+        self.assertEqual(json.loads((self.base/'overview.json').read_text())['completed']['base1m_d']['1m']['failures'],['C8'])
         self.assertRaises(FileExistsError,n.main)
-        self.assertEqual(n.subprocess.Popen.call_count,2)
+        self.assertEqual(n.subprocess.Popen.call_count,4)
 
     def test_grades(self):
         raw=dict(profile='hy4-flash-256k',declared={'serve.tp':16,'hardware.gpu_count':16},
@@ -125,6 +127,27 @@ class Checks(TestCase):
         d=assess(dict(raw,role='d',tiers=[row(1,25),row(2,26),row(4,21)]))
         assert d['internal_eligible_point']['tier']==1 and d['kit_baseline'] is None
         assert d['failed_or_skipped']==['C8'] and d['kit_grade'] is False
+
+    def test_schedstat(self):
+        cid='b'*64
+        self.mock(hs,'PROC',self.base)
+        own=dict(container=cid,service=dict(pid=12,start='5'))
+        for pid in (12,13,14,15):
+            proc=self.base/str(pid)
+            proc.mkdir()
+            def write(key,value):
+                (proc/key).write_text(value)
+            write('cgroup','docker/'+(cid if pid!=15 else 'c'*64))
+            write('cmdline','VLLM::Worker_DP12_EP12')
+            write('stat',str(pid)+' (a b) S '+'0 '*18+'5 '+'0 '*16+'42')
+            write('schedstat','101 202 10')
+        self.mock(hs.subprocess,'check_output',lambda *a,**k:'PID PPID\n12 8\n13 12\n14 10\n15 12\n')
+        self.mock(hs.os,'sched_getaffinity',lambda pid:{42})
+        assert hs.workers(own)=={13:('5','VLLM::Worker_DP12_EP12',{42})}
+        p=self.base/'sample.csv'
+        p.write_text('mono_ns,pid,name,cpu,runtime_ns,rq_wait_ns,slices\n0,13,worker,4,0,0,1\n10000000,13,worker,2,2000000,5000000,2\n')
+        row=next(report(p))
+        assert row['run_ms']==2 and row['queue_wait_pct']==50 and row['changed_sample_cpu']==1
 
     def test_intervals(self):
         self.assertEqual(union([(1,3),(4,5),(2,4),(9,10)]),[(1,5),(9,10)])
