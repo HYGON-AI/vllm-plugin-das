@@ -120,6 +120,12 @@ def _install_hybrid_mamba_split_block_size(
     scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
+def _unfinished_prompt_tokens(scheduler):
+    return sum(max(0, max(r.num_prompt_tokens,
+                          getattr(r, "num_tokens", r.num_prompt_tokens) - 1)
+                   - r.num_computed_tokens) for r in scheduler.running)
+
+
 def _small_prompt_slots(scheduler, budget, free):
     """Estimate FCFS admission count, with no splitting or mutation of queued items."""
     from itertools import islice
@@ -127,9 +133,11 @@ def _small_prompt_slots(scheduler, budget, free):
     if (budget <= 0 or free < 2 or scheduler.skipped_waiting
             or getattr(getattr(scheduler, "policy", None), "value", None) != "fcfs"):
         return 1
-    if any(r.num_computed_tokens < r.num_prompt_tokens for r in scheduler.running):
-        return 1
-    allowed = total = 0
+    # Count pending prompt tails before admitting another queued prompt.
+    # Leave at least one slot available to upstream for progress even if the
+    # first prompt exceeds the batching budget; the token cap is unchanged.
+    total = _unfinished_prompt_tokens(scheduler)
+    allowed = 0
     for req in islice(scheduler.waiting, min(3, free)):
         if getattr(getattr(req, "status", None), "name", None) != "WAITING":
             break
@@ -175,6 +183,7 @@ def _install_mixed_admission(scheduler):
         observe = pack > 0 and (len(self.waiting) > 1 or self.skipped_waiting)
         if observe:
             from itertools import islice
+            pending = _unfinished_prompt_tokens(self)
             sizes = ",".join(str(r.num_prompt_tokens) for r in islice(self.waiting, 3))
             partial = sum(r.num_computed_tokens < r.num_prompt_tokens
                           for r in self.running)
@@ -187,8 +196,9 @@ def _install_mixed_admission(scheduler):
         n = getattr(self, "_hcu_admit_count", 0) + 1
         self._hcu_admit_count = n
         if observe:
-            log.info("Prefill budget=%d head=%s partial=%d skipped=%d slots=%d new=%d",
-                     pack, sizes, partial, skipped, slots, len(result.scheduled_new_reqs))
+            log.info("Prefill budget=%d head=%s partial=%d skipped=%d slots=%d new=%d tail=%d",
+                     pack, sizes, partial, skipped, slots, len(result.scheduled_new_reqs),
+                     pending)
         if slots > 1:
             packed = getattr(self, "_hcu_pack_count", 0) + 1
             self._hcu_pack_count = packed

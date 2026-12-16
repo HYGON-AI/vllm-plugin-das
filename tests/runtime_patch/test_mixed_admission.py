@@ -124,3 +124,25 @@ def test_pack_30000(monkeypatch, head, slots):
     s.schedule()
     assert s.seen == (29 + slots, 65536)
     assert s.max_num_running_reqs == 64
+
+
+@pytest.mark.parametrize("tails,slots", [
+    ([64], 3), ([1088, 1000], 2), ([4000, 6000], 2), ([4001, 6000], 1),
+])
+def test_tail_budget(monkeypatch, tails, slots):
+    monkeypatch.setenv('VLLM_HCU_MIXED_PACK_BUDGET', '30000')
+    s = scheduler(monkeypatch)
+    s.policy = NS(value='fcfs')
+    s.waiting = queued([10000, 10000, 9000])
+    for tail in tails:
+        s.running.append(NS(num_computed_tokens=16000, num_prompt_tokens=16000 + tail))
+    assert patch._unfinished_prompt_tokens(s) == sum(tails)
+    s.schedule()
+    assert s.seen == (29 + len(tails) + slots, 65536)
+    assert s.max_num_running_reqs == 64
+
+
+def test_replay_tail(monkeypatch):
+    s = scheduler(monkeypatch)
+    s.running.append(NS(num_computed_tokens=16000, num_prompt_tokens=16000, num_tokens=17001))
+    assert patch._unfinished_prompt_tokens(s) == 1000
