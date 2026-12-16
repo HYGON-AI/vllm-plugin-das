@@ -120,38 +120,45 @@ def _install_hybrid_mamba_split_block_size(
     scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
-def _install_mixed_budget(scheduler):
-    """Limit mixed steps only. Preserve configured memory and capture sizes."""
-    import os
-    pages = int(os.getenv("VLLM_HCU_MIXED_PREFILL_PAGES", "0"))
-    if pages <= 0:
-        return
+def _install_mixed_admission(scheduler):
+    """Bound new admissions while decoding without shrinking the token budget."""
     import logging
-    log = logging.getLogger("vllm.hcu.mixed_prefill")
+    import os
+
+    if os.getenv("VLLM_HCU_MIXED_SINGLE_ADMIT", "0") != "1":
+        return
+    log = logging.getLogger("vllm.hcu.mixed_admission")
     original = scheduler.schedule
 
     @functools.wraps(original)
     def schedule(self, *args, **kwargs):
-        size = getattr(self, _MAMBA_BLOCK_SIZE, None)
-        if not size or self.vllm_config.speculative_config is not None:
+        cfg = self.vllm_config
+        if (not getattr(self, _MAMBA_BLOCK_SIZE, None)
+                or cfg.speculative_config is not None
+                or cfg.parallel_config.pipeline_parallel_size != 1
+                or getattr(cfg, "kv_transfer_config", None) is not None
+                or self.num_waiting_for_streaming_input
+                or not self.running
+                or not (self.waiting or self.skipped_waiting)):
             return original(self, *args, **kwargs)
-        old = self.max_num_scheduled_tokens
-        cap = pages * size + self.max_num_running_reqs
-        if cap >= old or not any(r.num_computed_tokens >= r.num_prompt_tokens
-                                 for r in self.running):
+        old = self.max_num_running_reqs
+        count = len(self.running)
+        if count + 1 >= old or not any(
+            r.num_computed_tokens >= r.num_prompt_tokens for r in self.running
+        ):
             return original(self, *args, **kwargs)
-        self.max_num_scheduled_tokens = cap
+        # Upstream still schedules all running sequences first. It stops new
+        # admissions at this count and handles preemption and cache hits itself.
+        self.max_num_running_reqs = count + 1
         try:
             result = original(self, *args, **kwargs)
         finally:
-            self.max_num_scheduled_tokens = old
-        total = result.total_num_scheduled_tokens
-        if total > self.max_num_running_reqs:
-            count = getattr(self, "_hcu_mixed_steps", 0) + 1
-            self._hcu_mixed_steps = count
-            if count <= 4 or count % 100 == 0:
-                log.info("Mixed prefill step=%d cap=%d scheduled=%d requests=%d",
-                         count, cap, total, len(result.num_scheduled_tokens))
+            self.max_num_running_reqs = old
+        n = getattr(self, "_hcu_admit_count", 0) + 1
+        self._hcu_admit_count = n
+        if n < 4 or n % 100 == 0:
+            log.info("Mixed admission step=%d running=%d tokens=%d waiting=%d",
+                     n, count, result.total_num_scheduled_tokens, len(self.waiting))
         return result
 
     scheduler.schedule = schedule
@@ -208,7 +215,7 @@ def apply_to_module(module: ModuleType) -> bool:
         TARGETS[7],
         ("kv_cache_spec",),
     )
-    _install_mixed_budget(scheduler)
+    _install_mixed_admission(scheduler)
     _install_pp_spec_decode_cadence(scheduler)
     _install_hybrid_mamba_split_block_size(
         scheduler, mamba_spec_type, iter_layer_specs
