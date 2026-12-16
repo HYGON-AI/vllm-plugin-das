@@ -77,6 +77,27 @@ class _CompilationDouble:
 
 
 class PortableAttentionBoundaryContracts(unittest.TestCase):
+    def test_piecewise_gate_input_is_allocated_by_the_caller(self):
+        selector = _named(_tree().body, "_use_mla_return")
+        namespace = {"is_breakable_cudagraph_enabled": lambda: False}
+        exec(compile(ast.Module(body=[selector], type_ignores=[]),
+                     str(MODEL / "attention.py"), "exec"), namespace)
+        choose = namespace[selector.name]
+        cfg = NS(
+            additional_config=dict(hy4_flash_supernode16=True, hyv4_flash_attn_return=True),
+            kv_transfer_config=NS(kv_role="kv_producer"),
+            parallel_config=NS(enable_expert_parallel=True, prefill_context_parallel_size=16,
+                               tensor_parallel_size=1, pipeline_parallel_size=1,
+                               data_parallel_size=1, decode_context_parallel_size=1),
+        )
+        for piecewise in (True, False):
+            mode = NS(has_piecewise_cudagraphs=lambda: piecewise)
+            cfg.compilation_config = NS(cudagraph_mode=mode)
+            self.assertEqual(choose(cfg), not piecewise)
+        namespace["is_breakable_cudagraph_enabled"] = lambda: True
+        self.assertFalse(choose(cfg))
+
+
     def test_impl_and_fake_have_exact_mutating_void_signature(self):
         tree = _tree()
         for name in ("_flash_indexer_and_attn_impl", "_flash_indexer_and_attn_fake"):

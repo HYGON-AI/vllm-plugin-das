@@ -50,6 +50,14 @@ def _use_mla_return(config):
         raise ValueError("hyv4_flash_attn_return must be boolean")
     if not requested or is_breakable_cudagraph_enabled():
         return False
+    # In PIECEWISE mode the attention leaf runs outside the captured graph.
+    # A fresh return tensor cannot guarantee the address recorded by the
+    # captured gate in the following partition. Use the caller's graph-owned
+    # allocation for every shape; the split op is bound once per layer.
+    compilation = getattr(config, "compilation_config", None)
+    graph_mode = getattr(compilation, "cudagraph_mode", None)
+    if graph_mode is not None and graph_mode.has_piecewise_cudagraphs():
+        return False
     p = config.parallel_config
     return (
         opts.get("hy4_flash_supernode16") is True
