@@ -1,0 +1,6 @@
+{"bucket": "hy4-flash-256k", "index": 1, "nominal": 103680, "server_template": 103521, "block": 256, "residual_if_last_token_replayed": 97}
+{"bucket": "hy4-flash-256k", "index": 2, "nominal": 103680, "server_template": 103521, "block": 256, "residual_if_last_token_replayed": 97, "shared_with_first": 98846}
+{"bucket": "hy4-flash-256k", "index": 40, "nominal": 103680, "server_template": 103521, "block": 256, "residual_if_last_token_replayed": 97, "shared_with_first": 98846}
+{"bucket": "hy4-flash-1m", "index": 1, "nominal": 306688, "server_template": 306493, "block": 256, "residual_if_last_token_replayed": 61}
+{"bucket": "hy4-flash-1m", "index": 2, "nominal": 306688, "server_template": 306493, "block": 256, "residual_if_last_token_replayed": 61, "shared_with_first": 288812}
+{"bucket": "hy4-flash-1m", "index": 40, "nominal": 306688, "server_template": 306493, "block": 256, "residual_if_last_token_replayed": 61, "shared_with_first": 288812}
