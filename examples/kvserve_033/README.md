@@ -1,20 +1,30 @@
-# Qwen4 KVServe MixHQ4 on vLLM 0.33 (experimental)
+# KVServe MixHQ4 on vLLM 0.33 (experimental)
 
 This is a lossy **Mooncake Store** format, not a model weight format, an
 attention kernel, or a smaller GPU KV pool. Select it explicitly via Core's
 external connector API. No Core file edits, startup patches or default changes.
 Do not run the v0.28 patch scripts.
 
-Supported geometry: gfx936, one GPU, Qwen4-35B-A3B GPTQ W4A8, E5M2 main KV,
-BLNHC, 1120 tokens per block, 10 target QSA layers plus one MTP layer. The
+Admission uses the cache geometry, not a checkpoint name. Requires gfx936,
+one GPU and E5M2 device KV. Two layouts are supported:
+
+* Dense GQA/MHA: one group of full attention layers, tight LBHNC or LBNHC
+  pages, separate layer regions of equal size, K and V head sizes divisible by
+  128. No MLA, padding, split kernel blocks or aliased layers. Each contiguous
+  128 values uses its own BF16 Hadamard transform and 4-bit quantizer. Each
+  region has a 16-byte header followed by packed codes, minima and steps
+  (68 bytes per 128 values). The connector gathers regions into one registered
+  wire page per key in Core order; the page limit is 16 MiB. Qwen3-8B uses 36
+  regions: 4,718,592 bytes become 2,507,328. Staging is 32 wire pages in total.
+* Hybrid QSA (Qwen4-35B-A3B GPTQ W4A8): BLNHC, 1120 tokens per block, 10 target QSA layers plus one MTP layer. The
 Store layout is one shared allocation. Only the QSA group's dense suffix
 is compressed. The 788,480-byte index prefix, recurrent and PLE groups stay
 raw. Source and destination must use the same build, model and layout. Use a
 fresh master or a distinct cache_prefix per checkpoint revision. The connector
-prefixes the native Store namespace with kvserve-q4-e5m2-mixhq4-v1:.
+prefixes the native Store namespace with kvserve-e5m2-mixhq4-v2:.
 Do not mix it with direct MooncakeConnector wire compression or HiSparse.
 
-Per layer, split each 256-D K and V head into two 128-D vectors, use BF16
+For QSA, split each 256-D K and V head into two 128-D vectors, use BF16
 Hadamard with unit signs, then independently quantize each K or V token row
 using MixHQ4. The row cap is 1024, so a page uses 512 + 512 + 96 tokens.
 Each frame holds the P1 header, packed codes, BF16 minima and steps. The
@@ -76,6 +86,32 @@ vllm serve /model/Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors --host 127.0.0.1 --
   --max-num-batched-tokens 8192 --max-num-seqs 64 --safetensors-load-strategy eager \
   --engram-config '{"cpu_offload":true}' --num-gpu-blocks-override 2424
 ~~~
+
+Alternatively, for the dense GQA check, use the same setup, exports, port
+and connector above. Use a fresh master with global_segment_size=17179869184
+(16 GiB) for each accuracy run on either model.
+
+~~~bash
+vllm serve /model/Qwen3-8B --host 127.0.0.1 --port "$port" \
+  --enable-prefix-caching --kv-transfer-config "$config" --trust-remote-code \
+  --gpu-memory-utilization 0.84 --tensor-parallel-size 1 --max-model-len 12288 \
+  --kv-cache-dtype fp8_e5m2 --attention-backend FLASH_ATTN --block-size 64 \
+  --max-num-batched-tokens 8192 --max-num-seqs 64 --safetensors-load-strategy eager
+~~~
+
+Test prefix content, not just a successful transfer. This warms 64 independent
+IDs, resets local cache and asks for the exact ID at the beginning of each
+prefix. Report exact answers and exact-or-Markdown-bold answers separately.
+Check that **64** load summaries show success, zero failures and the
+expected external tokens (94,208 for Qwen3, 215,040 for Qwen4). Confirm zero
+local hits. Use the correct port for your server.
+
+~~~bash
+python examples/kvserve_033/check_recall.py 49744 --lines 134  # Qwen3-8B
+# For Qwen4 use --lines 370 instead.
+~~~
+
+## Qwen4 capacity and latency only
 
 From a second terminal in the checkout, after /health returns 200:
 

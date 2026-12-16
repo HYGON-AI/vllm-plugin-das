@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Qwen4 KVServe compression at the v0.33 Mooncake Store boundary."""
+"""Opt-in KVServe compression at the v0.33 Mooncake Store boundary."""
 
 import copy
+import itertools
 import logging
 import threading
 
@@ -19,18 +20,16 @@ class KVServeStoreConnector(MooncakeStoreConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         if (
             vllm_config.cache_config.cache_dtype != "fp8_e5m2"
-            or vllm_config.model_config.hf_config.model_type
-            not in ("qwen4_moe", "qwen4_exp")
             or vllm_config.parallel_config.world_size != 1
             or kv_cache_config.hisparse_host_num_blocks is not None
         ):
-            raise ValueError("KVServe requires Qwen4 E5M2 with one GPU and device KV")
+            raise ValueError("KVServe requires E5M2 with one GPU and device KV")
         # Core uses cache_prefix for lookup, replica checks and group lifetimes.
         # Clone both levels: other MultiConnector children must not inherit it.
         config = copy.copy(vllm_config)
         transfer = copy.copy(config.kv_transfer_config)
         extra = dict(transfer.kv_connector_extra_config)
-        extra["cache_prefix"] = "kvserve-q4-e5m2-mixhq4-v1:" + str(
+        extra["cache_prefix"] = "kvserve-e5m2-mixhq4-v2:" + str(
             extra.get("cache_prefix", "")
         )
         transfer.kv_connector_extra_config = extra
@@ -45,6 +44,10 @@ class KVServeStoreConnector(MooncakeStoreConnector):
 
 
 class _Layout:
+    region_size = 0
+
+    wire_size = MixHQ.size
+
     # BLNHC: 11 BF16 indexer segments followed by 10 target + 1 draft QSA
     # layers. Other groups reuse the slab with unrelated byte interpretations.
     prefix = 11 * 280 * 128 * 2
@@ -88,13 +91,13 @@ class _Layout:
                     f"Invalid Qwen4 BLNHC layer {i}: {cache.shape}, {cache.stride()}"
                 )
 
-    def is_qsa(self, key):
+    def matches(self, key):
         return int(key.rsplit("@group:", 1)[1].split("@")[0]) == self.group
 
     def batches(self, keys):
         start = used = 0
         for i, key in enumerate(keys):
-            if self.is_qsa(key):
+            if self.matches(key):
                 if used == MixHQ.capacity:
                     yield slice(start, i)
                     start, used = i, 0
@@ -103,7 +106,7 @@ class _Layout:
             yield slice(start, len(keys))
 
     def slab_address(self, key, addresses, sizes):
-        if not self.is_qsa(key):
+        if not self.matches(key):
             return None
         if len(addresses) != 1 or sizes != [self.stride]:
             raise ValueError("Expected one complete QSA slab")
@@ -113,12 +116,95 @@ class _Layout:
         return addresses[0]
 
 
+class _DenseLayout(_Layout):
+    """One homogeneous full-attention group, in Core registration order."""
+
+    group = 0
+
+    def __init__(self, worker, caches):
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        (group,) = worker._kv_cache_groups
+        names = set(group.layer_names)
+        spec = group.kv_cache_spec
+        specs = getattr(spec, "kv_cache_specs", None)
+        if not names or not names.issubset(caches):
+            raise ValueError("Missing KVServe dense layers")
+        self.blocks = worker.cache_config.num_gpu_blocks
+        self.device = caches[group.layer_names[0]].device
+        bases = []
+        for name, cache in caches.items():
+            if name not in names:
+                continue
+            layer = spec if specs is None else specs.get(name)
+            if type(layer) is not FullAttentionSpec or (
+                layer.tokens_per_state != 1
+                or layer.head_size % 128
+                or layer.head_size_v % 128
+                or layer.num_heads != layer.num_kv_heads
+                or layer.state_content_size_bytes != layer.head_size + layer.head_size_v
+                or layer.page_size_bytes != layer.unpadded_page_size_bytes
+                or layer.dtype not in (torch.uint8, torch.float8_e5m2)
+            ):
+                raise ValueError(f"Unsupported dense KVServe spec for {name}: {layer}")
+            h, n, c = layer.num_heads, layer.block_size, layer.state_content_size_bytes
+            size = h * n * c
+            if (
+                cache.shape != (self.blocks, h, n, c)
+                or cache.stride() not in ((size, n * c, c, 1), (size, c, h * c, 1))
+                or cache.device != self.device
+                or cache.device.type != "cuda"
+                or cache.dtype != torch.uint8
+                or (bases and size != self.region_size)
+            ):
+                raise ValueError(
+                    f"Unsupported dense KVServe layout {name}: {cache.shape}, {cache.stride()}, {cache.dtype}"
+                )
+            self.region_size = size
+            bases.append(cache.data_ptr())
+        self.bases = tuple(bases)
+        end = self.region_size * self.blocks
+        ordered = sorted(bases)
+        if any(b - a < end for a, b in itertools.pairwise(ordered)):
+            raise ValueError("Overlapping KVServe layer ranges")
+        self.wire_size = len(bases) * (16 + self.region_size // 128 * 68)
+        if self.wire_size > 16 * 1024**2:
+            raise ValueError("Dense KVServe page exceeds staging budget")
+        logger.info(
+            "KVServe dense regions=%d bytes/region=%d wire=%d",
+            len(bases),
+            self.region_size,
+            self.wire_size,
+        )
+
+    def slab_address(self, key, addresses, sizes):
+        if (
+            not self.matches(key)
+            or len(addresses) != len(self.bases)
+            or sizes != [self.region_size] * len(self.bases)
+        ):
+            raise ValueError("Expected a complete dense KVServe page")
+        offset = addresses[0] - self.bases[0]
+        block, remainder = divmod(offset, self.region_size)
+        if (
+            remainder
+            or not 0 <= block < self.blocks
+            or any(
+                addr != base + offset
+                for addr, base in zip(addresses, self.bases, strict=True)
+            )
+        ):
+            raise ValueError("Mismatched dense KVServe block or region order")
+        return tuple(addresses)
+
+
 class _CompressedStore:
-    """Only substitute buffers for the QSA group; Mamba can alias the same storage."""
+    """Only substitute buffers for validated attention pages; Mamba can alias the same storage."""
 
     def __init__(self, worker, caches):
         self.store = worker.store
-        self.layout = _Layout(worker, caches)
+        layout = _DenseLayout if len(worker._kv_cache_groups) == 1 else _Layout
+        self.layout = layout(worker, caches)
         self.device = self.layout.device
         if (
             torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
@@ -126,8 +212,8 @@ class _CompressedStore:
         ):
             raise ValueError("KVServe native binaries require gfx936")
         # A cold put should never hold the decoder's staging lock.
-        self.send = _Channel(self.device, self.store)
-        self.recv = _Channel(self.device, self.store)
+        self.send = _Channel(self.device, self.store, self.layout)
+        self.recv = _Channel(self.device, self.store, self.layout)
 
     def __getattr__(self, name):
         return getattr(self.store, name)
@@ -171,9 +257,9 @@ class _CompressedStore:
         for i, key in enumerate(keys):
             page = self.layout.slab_address(key, addrs[i], sizes[i])
             if page is not None:
-                wire = channel.base + len(pages) * MixHQ.size
+                wire = channel.base + len(pages) * self.layout.wire_size
                 addresses[i] = [wire]
-                lengths[i] = [MixHQ.size]
+                lengths[i] = [self.layout.wire_size]
                 pages[i] = (page, wire)
         if config is not None:
             channel.codec.run(list(pages.values()), True, channel.stream)
@@ -231,13 +317,13 @@ class _CompressedStore:
 
 
 class _Channel:
-    def __init__(self, device, store):
+    def __init__(self, device, store, layout):
         self.lock = threading.Lock()
         self.stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(self.stream):
-            self.codec = MixHQ(device)
+            self.codec = MixHQ(device, layout.region_size)
             self.buffers = torch.empty(
-                (MixHQ.capacity, MixHQ.size), device=device, dtype=torch.uint8
+                (MixHQ.capacity, layout.wire_size), device=device, dtype=torch.uint8
             )
             # Materialize staging before exposing the allocation to RDMA.
             self.buffers.zero_()

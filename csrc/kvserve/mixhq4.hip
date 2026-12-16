@@ -64,6 +64,57 @@ __device__ inline Byte e5m2(float x) {
     return (sign << 7) | bits;
 }
 
+// QSA shares a scale across four 128-value transforms; dense KV does not.
+template<bool Encode, bool Wide>
+__device__ inline void quantize(Byte* page, Byte* codes, BF* low, BF* scale) {
+    int tid = threadIdx.x;
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if constexpr (Encode) {
+            v[j] = __half2float(__ushort_as_half(unsigned(page[j * 32]) << 8));
+        } else {
+            int q = (codes[j * 16] >> ((tid & 1) * 4)) & 15;
+            v[j] = bf(bf(q * float(*scale)) + float(*low));
+        }
+    }
+    transform(v);
+    if constexpr (Encode) {
+        float lo = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
+        float hi = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+        __shared__ float mins[4], maxs[4];
+        #pragma unroll
+        for (int d = 16; d; d /= 2) {
+            lo = fminf(lo, __shfl_xor(lo, d, 32));
+            hi = fmaxf(hi, __shfl_xor(hi, d, 32));
+        }
+        if constexpr (Wide) {
+            if (tid % 32 == 0) {
+                mins[tid / 32] = lo;
+                maxs[tid / 32] = hi;
+            }
+            __syncthreads();
+            lo = fminf(fminf(mins[0], mins[1]), fminf(mins[2], mins[3]));
+            hi = fmaxf(fmaxf(maxs[0], maxs[1]), fmaxf(maxs[2], maxs[3]));
+        }
+        float s = bf(fmaxf(bf(hi - lo), bf(1e-5f)) / 14.0f);
+        if (!(tid % (Wide ? 128 : 32))) {
+            *low = BF(lo);
+            *scale = BF(s);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int q = min(15, max(0, __float2int_rn(bf(bf(v[j] - lo) / s))));
+            int other = __shfl_xor(q, 1, 32);
+            if (!(tid & 1)) codes[j * 16] = q | (other << 4);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) page[j * 32] = e5m2(v[j]);
+    }
+    return;
+}
+
 template<bool Encode>
 __global__ void codec(Batch batch, int* bad) {
     int slab = blockIdx.y;
@@ -100,51 +151,59 @@ __global__ void codec(Batch batch, int* bad) {
     auto* low = reinterpret_cast<BF*>(wire + 16 + n * 512) + row;
     auto* scale = low + 2 * n;
     Byte* codes = wire + 16 + row * 256 + col / 2;
-    float v[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    quantize<Encode, true>(page, codes, low, scale);
+}
+
+// Batch independent regions. Keep launch arguments below 4 KiB.
+constexpr int kRegions = 192;
+struct Regions {
+    Byte* pages[kRegions];
+    Byte* wires[kRegions];
+};
+
+template<bool Encode>
+__global__ void dense_codec(Regions batch, int groups, int* bad) {
+    int tid = threadIdx.x, col = tid % 32;
+    int row = blockIdx.x * 4 + tid / 32;
+    if (row >= groups) return;
+    Byte* page = batch.pages[blockIdx.y] + row * 128 + col;
+    Byte* wire = batch.wires[blockIdx.y];
+    if (!row && !col) {
+        auto* header = reinterpret_cast<uint32_t*>(wire);
         if constexpr (Encode) {
-            v[j] = __half2float(__ushort_as_half(unsigned(page[j * 32]) << 8));
-        } else {
-            int q = (codes[j * 16] >> ((col & 1) * 4)) & 15;
-            v[j] = bf(bf(q * float(*scale)) + float(*low));
+            header[0] = 0x01444B56;
+            header[1] = 4;
+            header[2] = groups;
+            header[3] = 128;
+        } else if (header[0] != 0x01444B56 || header[1] != 4 ||
+                   header[2] != groups || header[3] != 128) {
+            atomicExch(bad, 1);
         }
     }
-    transform(v);
-    if constexpr (Encode) {
-        float lo = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
-        float hi = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
-        __shared__ float mins[4], maxs[4];
-        #pragma unroll
-        for (int d = 16; d; d /= 2) {
-            lo = fminf(lo, __shfl_xor(lo, d, 32));
-            hi = fmaxf(hi, __shfl_xor(hi, d, 32));
-        }
-        if (tid % 32 == 0) {
-            mins[tid / 32] = lo;
-            maxs[tid / 32] = hi;
-        }
-        __syncthreads();
-        lo = fminf(fminf(mins[0], mins[1]), fminf(mins[2], mins[3]));
-        hi = fmaxf(fmaxf(maxs[0], maxs[1]), fmaxf(maxs[2], maxs[3]));
-        float s = bf(fmaxf(bf(hi - lo), bf(1e-5f)) / 14.0f);
-        if (!tid) {
-            *low = BF(lo);
-            *scale = BF(s);
-        }
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int q = min(15, max(0, __float2int_rn(bf(bf(v[j] - lo) / s))));
-            int other = __shfl_xor(q, 1, 32);
-            if (!(tid & 1)) codes[j * 16] = q | (other << 4);
-        }
-    } else {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) page[j * 32] = e5m2(v[j]);
-    }
-    return;
+    Byte* codes = wire + 16 + row * 64 + col / 2;
+    auto* low = reinterpret_cast<BF*>(wire + 16 + groups * 64) + row;
+    quantize<Encode, false>(page, codes, low, low + groups);
 }
 }  // namespace
+
+extern "C" int kvserve_dense_v1(Byte** pages, Byte** wires, int count, int encode,
+                                int* bad, hipStream_t stream, int groups) {
+    if (count <= 0 || groups <= 0 || groups > (1 << 23)) return hipErrorInvalidValue;
+    for (int start = 0; start < count; start += kRegions) {
+        Regions batch{};
+        int n = count - start < kRegions ? count - start : kRegions;
+        for (int i = 0; i < n; ++i) {
+            batch.pages[i] = pages[start + i];
+            batch.wires[i] = wires[start + i];
+        }
+        dim3 grid((groups + 3) / 4, n);
+        if (encode) dense_codec<true><<<grid, 128, 0, stream>>>(batch, groups, bad);
+        else dense_codec<false><<<grid, 128, 0, stream>>>(batch, groups, bad);
+        auto rc = hipGetLastError();
+        if (rc != hipSuccess) return rc;
+    }
+    return hipSuccess;
+}
 
 extern "C" int kvserve_q4_v1(Byte** pages, Byte** wires, int count, int encode,
                              int* bad, hipStream_t stream) {

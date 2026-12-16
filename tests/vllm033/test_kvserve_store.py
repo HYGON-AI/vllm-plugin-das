@@ -70,7 +70,7 @@ def test_prefix_isolated_and_no_global_mutation(mod):
     extra = {"cache_prefix": "tenant"}
     cfg = NS(
         cache_config=NS(cache_dtype="fp8_e5m2"),
-        model_config=NS(hf_config=NS(model_type="qwen4_moe")),
+        model_config=NS(hf_config=NS(model_type="unlisted_dense_model")),
         parallel_config=NS(world_size=1),
         kv_transfer_config=NS(kv_connector_extra_config=extra),
     )
@@ -89,7 +89,7 @@ def test_no_decode_for_misses_or_wrong_byte_counts(mod, received):
 
     proxy.layout = layout(mod)
     proxy.recv = NS(base=1234, stream=None, codec=Mock())
-    mod.MixHQ.size = 512
+    proxy.layout.wire_size = 512
 
     def get(keys, addresses, sizes):
         assert addresses == [[1234]] and sizes == [[512]]
@@ -112,7 +112,7 @@ def test_partial_miss_keeps_wire_offsets_and_raw_group(mod):
     proxy = object.__new__(mod._CompressedStore)
     proxy.layout = layout(mod)
     proxy.recv = NS(base=1024, stream=None, codec=Mock())
-    mod.MixHQ.size = 512
+    proxy.layout.wire_size = 512
     proxy.store = NS(batch_get_into_multi_buffers=lambda *_: [-1, 1024, 512])
     keys = [f"m@group:{g}@hash" for g in (1, 0, 1)]
     assert proxy._batch(keys, [[4096], [5120], [6144]], [[1024]] * 3, None) == [
@@ -128,7 +128,7 @@ def test_pipeline_does_not_reorder_status_or_reuse_inflight_staging(mod):
     proxy.layout = layout(mod)
     proxy.layout.blocks = 12
     proxy.recv = NS(base=1024, stream=None, codec=Mock())
-    mod.MixHQ.size = 512
+    proxy.layout.wire_size = 512
     batches = []
 
     def get(keys, addresses, sizes):
@@ -151,3 +151,87 @@ def test_pipeline_does_not_reorder_status_or_reuse_inflight_staging(mod):
     ]
     codec.bad.zero_.assert_called_once()
     codec.check.assert_called_once()
+
+
+class Full:
+    tokens_per_state = 1
+    head_size = head_size_v = 128
+    num_heads = num_kv_heads = 2
+    state_content_size_bytes = 256
+    block_size = 4
+    page_size_bytes = unpadded_page_size_bytes = 2048
+    dtype = "e5m2"
+
+
+def dense(mod, *, spec=None, stride=(2048, 1024, 256, 1), second=16384, wrapped=False):
+    mod.torch.uint8 = "byte"
+    mod.torch.float8_e5m2 = "e5m2"
+    layer = spec or Full()
+    group = NS(
+        layer_names=["a", "b"],
+        kv_cache_spec=NS(kv_cache_specs={"a": layer, "b": layer}) if wrapped else layer,
+    )
+    worker = NS(cache_config=NS(num_gpu_blocks=4), _kv_cache_groups=[group])
+
+    def cache(base):
+        return NS(
+            shape=(4, 2, 4, 256),
+            stride=lambda: stride,
+            data_ptr=lambda: base,
+            device=NS(type="cuda"),
+            dtype="byte",
+        )
+
+    with patch.dict(
+        "sys.modules", {"vllm.v1.kv_cache_interface": NS(FullAttentionSpec=Full)}
+    ):
+        return mod._DenseLayout(worker, {"b": cache(second), "a": cache(4096)})
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("stride", [(2048, 1024, 256, 1), (2048, 256, 512, 1)])
+def test_dense_store_uses_registration_order_and_all_layers(mod, wrapped, stride):
+    proxy = object.__new__(mod._CompressedStore)
+    proxy.layout = dense(mod, wrapped=wrapped, stride=stride)
+    proxy.send = NS(base=65536, stream=Mock(), codec=Mock())
+    proxy.store = Mock()
+    proxy.store.batch_put_from_multi_buffers.return_value = [0]
+    keys = ["other-model@group:0@hash"]
+    config = object()
+    assert proxy._batch(keys, [[18432, 6144]], [[2048, 2048]], config) == [0]
+    proxy.send.codec.run.assert_called_once_with(
+        [((18432, 6144), 65536)], True, proxy.send.stream
+    )
+    proxy.store.batch_put_from_multi_buffers.assert_called_once_with(
+        keys, [[65536]], [[2208]], config
+    )
+
+
+@pytest.mark.parametrize(
+    "addresses,sizes",
+    [
+        ([16384], [2048]),
+        ([4096, 16384], [2048, 2048]),
+        ([16384, 6144], [2048, 2048]),
+        ([24576, 12288], [2048, 2048]),
+        ([16384, 4096], [2048, 2000]),
+        ([16385, 4097], [2048, 2048]),
+    ],
+)
+def test_dense_rejects_incomplete_or_mixed_regions(mod, addresses, sizes):
+    with pytest.raises(ValueError):
+        dense(mod).slab_address("m@group:0@hash", addresses, sizes)
+
+
+def test_dense_rejects_padding_aliases_and_non_full_specs(mod):
+    class MLA(Full):
+        pass
+
+    with pytest.raises(ValueError, match="spec"):
+        dense(mod, spec=MLA())
+    with pytest.raises(ValueError, match="Overlapping"):
+        dense(mod, second=6144)
+    with pytest.raises(ValueError, match="layout"):
+        dense(mod, stride=(4096, 1024, 256, 1))
+    with pytest.raises(ValueError, match="complete"):
+        dense(mod).slab_address("m@group:1@hash", [16384, 4096], [2048, 2048])

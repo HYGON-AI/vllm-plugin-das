@@ -5,6 +5,7 @@ import uuid
 from types import SimpleNamespace as NS
 
 import torch
+from hcu_vllm_das._kvserve_mixhq import MixHQ
 from hcu_vllm_das.kvserve_store import _CompressedStore, _Layout
 from mooncake.store import MooncakeDistributedStore, ReplicateConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import worker as core
@@ -29,7 +30,11 @@ try:
     specs = {k: object.__new__(FullAttentionSpec) for k in caches}
     group = NS(layer_names=list(caches), kv_cache_spec=NS(kv_cache_specs=specs))
     proxy = _CompressedStore(
-        NS(store=store, cache_config=NS(num_gpu_blocks=36), _kv_cache_groups=[group]),
+        NS(
+            store=store,
+            cache_config=NS(num_gpu_blocks=36),
+            _kv_cache_groups=[group, NS(layer_names=[], kv_cache_spec=None)],
+        ),
         caches,
     )
     assert store.register_buffer(slab.data_ptr(), slab.nbytes) == 0
@@ -65,5 +70,42 @@ try:
         cosine = float(torch.nn.functional.cosine_similarity(a, b, dim=0))
         print(i, cosine, flush=True)
         assert cosine > 0.98
+    # Cross the 192-region HIP launch boundary, including one all-zero row.
+    stream = torch.cuda.current_stream()
+    codec = MixHQ("cuda", 512)
+    source = (
+        torch.randn((193, 512), device="cuda").to(torch.float8_e5m2).view(torch.uint8)
+    )
+    source[0].zero_()
+    target = torch.full_like(source, 91)
+    payload = torch.empty((193, 16 + 4 * 68), device="cuda", dtype=torch.uint8)
+
+    def transfer(rows, encode):
+        codec.bad.zero_()
+        codec.run(
+            [(tuple(row.data_ptr() for row in rows), payload.data_ptr())],
+            encode,
+            stream,
+        )
+        codec.check()
+
+    transfer(source, True)
+    transfer(target, False)
+    assert not target[0].any()
+    similarity = torch.nn.functional.cosine_similarity(
+        source[1:].view(torch.float8_e5m2).float(),
+        target[1:].view(torch.float8_e5m2).float(),
+        dim=1,
+    )
+    print("dense min cosine", similarity.min().item(), flush=True)
+    assert similarity.min() > 0.98
+    payload[-1, 0] = 0
+    try:
+        transfer(target, False)
+    except ValueError as exc:
+        assert "header" in str(exc)
+        print("dense bad header rejected", flush=True)
+    else:
+        raise AssertionError("Corrupt dense frame accepted")
 finally:
     store.close()

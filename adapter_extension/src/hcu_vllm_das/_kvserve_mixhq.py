@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-shape gfx936 KVServe codec. Each call processes up to 16 slabs."""
+"""Batched gfx936 KVServe codec. Each call processes up to 16 slabs."""
 
 import ctypes
 import os
@@ -12,13 +12,15 @@ class MixHQ:
     capacity = 16
     size = 788480 + 11 * (1120 * 520 + 3 * 16)
 
-    def __init__(self, device):
+    def __init__(self, device, region_size=0):
         root = os.environ.get("KVSERVE_DCU_NATIVE_DIR")
         if not root:
             raise ValueError(
                 "Set KVSERVE_DCU_NATIVE_DIR to the KVServe library directory"
             )
-        self.launch = ctypes.CDLL(str(Path(root).resolve() / "libq4.so")).kvserve_q4_v1
+        lib = ctypes.CDLL(str(Path(root).resolve() / "libq4.so"))
+        self.launch = lib.kvserve_dense_v1 if region_size else lib.kvserve_q4_v1
+        self.groups = region_size // 128
         ptr = ctypes.c_void_p
         self.launch.argtypes = [
             ctypes.POINTER(ptr),
@@ -28,12 +30,21 @@ class MixHQ:
             ptr,
             ptr,
         ]
+        if self.groups:
+            self.launch.argtypes += [ctypes.c_int]
         self.launch.restype = ctypes.c_int
         self.bad = torch.empty((), dtype=torch.int32, device=device)
 
     def run(self, pairs, encode, stream):
         if not pairs:
             return
+        if self.groups:
+            stride = 16 + self.groups * 68
+            pairs = [
+                (region, wire + i * stride)
+                for regions, wire in pairs
+                for i, region in enumerate(regions)
+            ]
         addresses = ctypes.c_void_p * len(pairs)
         rc = self.launch(
             addresses(*(p for p, _ in pairs)),
@@ -42,6 +53,7 @@ class MixHQ:
             encode,
             self.bad.data_ptr(),
             stream.cuda_stream,
+            *((self.groups,) if self.groups else ()),
         )
         if rc:
             raise RuntimeError(f"KVServe HIP launch failed: {rc}")
