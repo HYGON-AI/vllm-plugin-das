@@ -157,6 +157,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
         self._hcu_pcp_swa_k512 = False
+        self._hcu_p_h32 = self._hcu_d_h32 = self._hcu_d_swa_k512 = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -194,6 +195,9 @@ class FlashSparseImpl(CoreSinkImpl):
                     pcp and arch == "gfx938" and properties.multi_processor_count == 64
                     and self._allow_pcp_swa_k512(config)
                 )
+                if (arch == "gfx938" and properties.multi_processor_count == 64
+                        and fp8_fusions_enabled()):
+                    self._configure_supernode_fp8(config, pcp)
                 if (arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
                         and self.num_heads in self._hcu_small_head_counts):
                     self._hcu_query_concat_device = self._hcu_window_device
@@ -220,6 +224,36 @@ class FlashSparseImpl(CoreSinkImpl):
                 if (callable(fused_concat_and_store_mla_kv_cache)
                         and not isinstance(fused_concat_and_store_mla_kv_cache, Missing)):
                     self._hcu_query_concat_op = fused_concat_and_store_mla_kv_cache
+
+    def _configure_supernode_fp8(self, config, pcp):
+        # Resolve flags once at layer creation. Leave the existing decode,
+        # SWA and compressed paths unchanged in all other deployments.
+        p = config.parallel_config
+        extra = getattr(config, "additional_config", None) or {}
+        if not (
+            extra.get("hy4_flash_supernode16") is True
+            and p.enable_expert_parallel is True
+            and p.tensor_parallel_size == p.pipeline_parallel_size == 1
+            and p.decode_context_parallel_size == 1
+            and config.attention_config.hisparse_config is None
+            and self.kv_cache_dtype == "fp8_ds_mla"
+            and getattr(self._hcu_ops, "source", None) == "flash_mla.flash_mla_interface"
+        ):
+            return
+        role = getattr(config.kv_transfer_config, "kv_role", None)
+        if (pcp and role == "kv_producer" and p.prefill_context_parallel_size == 16
+                and p.data_parallel_size == 1 and config.speculative_config is None):
+            self._hcu_p_h32 = (self.num_heads == 32
+                               and os.environ.get("HCU_HY4_FLASH_P_H32") == "1")
+        spec = config.speculative_config
+        if (not pcp and role == "kv_consumer" and p.data_parallel_size == 16
+                and p.prefill_context_parallel_size == 1
+                and getattr(spec, "method", None) == "dfly"
+                and getattr(spec, "num_speculative_tokens", None) == 5):
+            self._hcu_d_h32 = (self.num_heads == 32
+                               and os.environ.get("HCU_HY4_FLASH_D_H32") == "1")
+            self._hcu_d_swa_k512 = (self.num_heads == 64
+                                    and os.environ.get("HCU_HY4_FLASH_D_SWA_K512") == "1")
 
     def _allow_pcp_swa_k512(self, config):
         extra = getattr(config, "additional_config", None) or {}
@@ -611,9 +645,10 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.stride(-1) == 1
         ):
             return False
-        if not getattr(self, "_hcu_pcp_swa_k512", False):
+        decode_window = (getattr(self, "_hcu_d_swa_k512", False) and q.shape[1] <= 128)
+        if not (getattr(self, "_hcu_pcp_swa_k512", False) or decode_window):
             return q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
-        # Do not admit small-head or grouped decode layouts on the P path.
+        # Only the original H64 window producer may take this K512 route.
         # KV pages may be interleaved with other layers. Require full,
         # aligned 64-row pages without flattening their backing storage.
         return (
@@ -629,6 +664,25 @@ class FlashSparseImpl(CoreSinkImpl):
         )
 
     def _use_fp8_small_heads(self, q, cache, indices):
+        # H32 is a separate K2048 path. Preserve DFly and other small-head
+        # layouts and keep the Core scheduler independent of the new geometry.
+        if ((getattr(self, "_hcu_p_h32", False) or getattr(self, "_hcu_d_h32", False))
+                and q.ndim == 4 and q.shape[2] == 32):
+            return (
+                self._hcu_small_head_device is not None
+                and q.device == self._hcu_small_head_device
+                and q.shape[0] == 1 and 0 < q.shape[1] <= (4096 if self._hcu_p_h32 else 128)
+                and q.shape[3] == 576 and q.dtype == torch.bfloat16
+                and q.stride(-1) == 1 and q.storage_offset() % 8 == 0
+                and self.fp8_decode_padded_heads == 64
+                and indices.device == q.device and indices.dtype == torch.int32
+                and indices.shape == (*q.shape[:2], 2048) and indices.is_contiguous()
+                and cache.device == q.device and cache.dtype == torch.uint8
+                and cache.ndim == 3 and cache.shape[0] > 0 and cache.shape[1:] == (64, 656)
+                and cache.stride(0) >= 64 * 656 and cache.stride(0) % (64 * 656) == 0
+                and cache.stride(1) == 656 and cache.stride(2) == 1
+                and cache.storage_offset() % 16 == 0
+            )
         # The public sparse API takes the real query head count. Qualification
         # covers the admitted gfx938/TP4 and gfx936/TP8 BF16 Q576 worker pairs;
         # other layouts retain Core's padding. No device/env probe during replay.
