@@ -22,7 +22,8 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 )
 
 from .model import (
-    prepare_ple, private_buffers, restore_private_state, rollback_layout_on_error,
+    local_tensors, prepare_ple, private_buffers, quant_method_id, restore_private_state,
+    rollback_layout_on_error,
 )
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
@@ -164,6 +165,51 @@ def _check_embedding_aliases(model, state, model_config, *, initial=False):
         raise CacheConfigMismatchError("IPC embedding and output head aliases differ")
 
 
+def _check_tensor_layout(model, state, *, initial):
+    """Preflight the entire local shard before Core registers or copies anything."""
+    entries, aliases = state.entries, state.aliases
+    expected = {}
+    canonical = {}
+    for name, module, tensor, layout in local_tensors(model):
+        expected[name] = layout
+        # Initial mapping can re-tie checkpoint weights, but it must not
+        # split one target across two sources. Reload uses deduplicated names.
+        source = aliases.get(name, name)
+        if canonical.setdefault(id(tensor), source if initial else name) != source:
+            raise CacheConfigMismatchError(f"IPC alias mismatch for {name}")
+
+    if initial and state.quant_changes:
+        # Packed layouts are allowed only for the same capable quantizer
+        # with identical constructor shapes. Reload already targets packed data.
+        modules = dict(model.named_modules(remove_duplicate=False))
+        for name, (before, after) in state.quant_changes.items():
+            module = modules.get(name.rpartition(".")[0])
+            method = quant_method_id(module)
+            original = (method, expected[name]) if name in expected else None
+            if (method is None or original != before
+                    or (after is not None and after[0] != method)):
+                raise CacheConfigMismatchError(f"IPC quantization layout mismatch for {name}")
+            if after is None:
+                expected.pop(name)
+            else:
+                expected[name] = after[1]
+
+    for name, layout in expected.items():
+        entry = entries.get(aliases.get(name, name))
+        if entry is None or entry.layout() != layout:
+            raise CacheConfigMismatchError(f"IPC tensor layout mismatch for {name}")
+    for name in chain(entries, aliases):
+        if name not in expected or (name in entries and name in aliases):
+            raise CacheConfigMismatchError(f"Unexpected IPC tensor {name}")
+
+
+def _preflight(model, state, model_config, *, initial):
+    _check_rotary_buffers(model, state, model_config)
+    _check_linear_layout(model, state)
+    _check_embedding_aliases(model, state, model_config, initial=initial)
+    _check_tensor_layout(model, state, initial=initial)
+
+
 @contextmanager
 def _model_registration(config):
     """Undo only this construction attempt before Core retries from disk."""
@@ -300,9 +346,7 @@ class IpcModelLoader(native.IpcModelLoader):
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
-            _check_rotary_buffers(model, state, model_config)
-            _check_linear_layout(model, state)
-            _check_embedding_aliases(model, state, model_config)
+            _preflight(model, state, model_config, initial=False)
         return state
 
     def _check_sources(self, model, model_config, key):
@@ -339,9 +383,7 @@ class IpcModelLoader(native.IpcModelLoader):
                     self._cache_key, attention_layout=state.loaded_attention_layout,
                 )
             self._check_sources(model, self._mapping_config, self._cache_key)
-            _check_rotary_buffers(model, state, self._mapping_config)
-            _check_linear_layout(model, state)
-            _check_embedding_aliases(model, state, self._mapping_config, initial=True)
+            _preflight(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
@@ -485,6 +527,7 @@ class IpcModelLoader(native.IpcModelLoader):
             daemon_generation=generation,
             loaded_rope_hash=response.get("loaded_rope_hash"),
             loaded_attention_layout=response.get("loaded_attention_layout"),
+            quant_changes=response.get("quant_changes"),
             watch_socket=watch,
         )
 

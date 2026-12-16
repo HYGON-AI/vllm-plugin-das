@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import struct
+from copy import copy
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -67,6 +68,8 @@ def _safetensors_shard_identity(path: str) -> tuple[tuple[int, ...], bytes]:
     with open(path, "rb") as f:
         identity = _checkpoint_file_identity(os.fstat(f.fileno()))
         size_bytes = f.read(8)
+        if len(size_bytes) != 8:
+            raise CacheConfigMismatchError(f"Invalid safetensors header in {path}")
         (header_len,) = struct.unpack("<Q", size_bytes)
         if header_len > identity[2] - len(size_bytes):
             raise CacheConfigMismatchError(f"Invalid safetensors header in {path}")
@@ -178,7 +181,7 @@ def hash_checkpoint(
 
     # The Core repo listing can be cached. Repeating its format rules using
     # a fresh glob can select different files when a directory is updated.
-    indices = {
+    indices = {} if load_format == "pt" or patterns is not None else {
         name: _index_identity(os.path.join(folder, name))
         for name in (SAFE_WEIGHTS_INDEX_NAME, "consolidated.safetensors.index.json")
     }
@@ -245,6 +248,8 @@ def config_scopes(config):
 def attention_layout(config) -> str:
     """Equal packed QKV widths do not imply equal head or rotary layouts."""
     fields = (
+        "vocab_size", "padded_vocab_size", "draft_vocab_size", "num_position_embeddings",
+        "image_size", "patch_size", "temporal_patch_size", "spatial_merge_size",
         "hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim",
         "num_heads", "num_kv_heads", "n_head", "n_head_kv", "n_embd", "head_size",
         "encoder_attention_heads", "decoder_attention_heads", "num_query_heads",
@@ -268,6 +273,9 @@ def attention_layout(config) -> str:
         "use_qk_norm", "qk_norm", "use_head_wise_attn_gate",
     )
     layout = {}
+    get_vocab_size = getattr(config, "get_vocab_size", None)
+    if get_vocab_size is not None:
+        layout["effective_vocab_size"] = get_vocab_size()
     for scope, cfg in config_scopes(config):
         if cfg is None:
             continue
@@ -378,6 +386,15 @@ def multimodal_layout(model_config: ModelConfig) -> tuple | None:
             disabled, normalize, norm)
 
 
+def defer_checkpoint(model_config):
+    """Let Core compute non-file fields without probing unselected shards."""
+    # The native key always hashes root safetensors for a local path. Use
+    # its non-directory branch until DefaultModelLoader selects the files.
+    view = copy(model_config)
+    view.model = ""
+    return view
+
+
 @dataclass(frozen=True)
 class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
@@ -442,7 +459,9 @@ class WeightCacheKey(native.WeightCacheKey):
         cls, model_config, *args, engram_config=None, load_format="auto",
         use_v2_model_runner=False, sources=(), primary=PrimarySource(), **kwargs,
     ):
-        key = native.WeightCacheKey.from_model_config(model_config, *args, **kwargs)
+        key = native.WeightCacheKey.from_model_config(
+            defer_checkpoint(model_config), *args, **kwargs
+        )
         return cls.extend(
             key, model_config, engram_config, load_format=load_format,
             use_v2_model_runner=use_v2_model_runner, sources=sources, primary=primary,
@@ -482,6 +501,22 @@ class TensorEntry(native.TensorEntry):
             self.cpu_tensor is None or self.cpu_tensor.shape == target.shape
         )
 
+    def layout(self):
+        """Check the actual rebuild arguments without opening an IPC handle."""
+        sources = (self.host_weight, self.cpu_tensor, self.ipc_args)
+        if sum(source is not None for source in sources) != 1:
+            raise CacheConfigMismatchError("Expected one IPC tensor storage")
+        if self.host_weight is not None:
+            return self.kind, self.host_weight.shape, self.host_weight.dtype
+        if self.cpu_tensor is not None:
+            shape, dtype = tuple(self.cpu_tensor.shape), self.cpu_tensor.dtype
+        else:
+            # torch.multiprocessing.reductions.rebuild_cuda_tensor
+            shape, dtype = tuple(self.ipc_args[1]), self.ipc_args[5]
+        if shape != self.tensor_shape:
+            raise CacheConfigMismatchError("Inconsistent IPC tensor shape")
+        return self.kind, shape, dtype
+
     def rebuild(self, device_index):
         if self.host_weight is not None:
             return self.host_weight.rebuild()
@@ -505,3 +540,5 @@ class WeightCacheState(NamedTuple):
     """A draft can inherit the target's layer order during construction."""
     loaded_rope_hash: str | None = None
     """Core's RoPE fingerprint after the producer constructed the model."""
+    quant_changes: dict | None = None
+    """Changed quantized tensors, from constructor to packed storage."""

@@ -493,8 +493,12 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(loader, "_connect", _serve_one(serve)[0])
     monkeypatch.setattr(TensorEntry, "rebuild", fail)
+    target = torch.nn.Module()
+    for name in ("a", "b"):
+        target.register_parameter(name, torch.nn.Parameter(torch.empty(1, dtype=torch.int8),
+                                                           requires_grad=False))
     with pytest.raises(ValueError, match="rebuild failed"):
-        loader.load_weights(torch.nn.Module(), SimpleNamespace(
+        loader.load_weights(target, SimpleNamespace(
             model="checkpoint", hf_text_config=SimpleNamespace(),
         ))
     assert len(seen) == 2 and all(handle._fd is None for handle in seen)

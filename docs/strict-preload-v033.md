@@ -74,7 +74,23 @@ text configs, along with Core's checkpoint-based untying decision. When
 the local stage contains one token embedding and one output head, the
 loader checks their alias relationship before mapping or reloading.
 
+The key also covers logical vocabulary sizes (including Core's effective
+size), vision position counts and patch geometry. The loader checks names,
+kinds, shapes and dtypes of all shared parameters and buffers before the
+first registration or reload write. Each rank compares its local tensors,
+including TP padding and any table present on only one PP stage. Private
+runtime buffers remain excluded.
+
+For quantizers that support preprocessed weights, the producer records
+the layout changes observed while loading and packing. Initial mapping
+checks both the consumer's original layout and the exported packed layout
+for the same quantizer. Reload compares packed tensors directly. Update and
+restart both ends together even though the state command remains v12.
+Different key inputs or missing packing metadata can prevent reuse.
+
 Primary files follow the model's own patterns and PT fallback policy.
+Both sides defer checkpoint hashing until selection, so explicit PT loading
+does not parse unrelated root safetensors or their index.
 For Cosmos3 and Cosmos3 Edge this includes transformer/ and vision_encoder/
 shards. The fingerprint uses relative paths to distinguish same-named files
 in different directories.

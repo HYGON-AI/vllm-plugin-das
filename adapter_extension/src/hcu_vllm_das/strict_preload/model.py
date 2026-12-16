@@ -65,6 +65,37 @@ def private_buffers(module):
     return getattr(module, "_ipc_cache_excluded_buffers", ())
 
 
+def local_tensors(model):
+    """Per-rank layouts, including tied names and non-persistent shared buffers."""
+    for prefix, module in model.named_modules(remove_duplicate=False):
+        private = private_buffers(module)
+        for kind, values in (("param", module._parameters), ("buffer", module._buffers)):
+            for leaf, tensor in values.items():
+                if tensor is None or (kind == "buffer" and leaf in private):
+                    continue
+                name = f"{prefix}.{leaf}" if prefix else leaf
+                yield name, module, tensor, (kind, tuple(tensor.shape), tensor.dtype)
+
+
+def quant_method_id(module):
+    method = getattr(module, "quant_method", None)
+    if not getattr(method, "supports_pre_processed_weights", False):
+        return None
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    cls = type(method)
+    if cls in (UnquantizedLinearMethod, UnquantizedEmbeddingMethod):
+        return None
+    return (cls.__module__, cls.__qualname__)
+
+
+def quant_layout(model):
+    """Record only metadata, never retain pre-pack tensor storage."""
+    return {name: (method, layout) for name, module, _, layout in local_tensors(model)
+            if (method := quant_method_id(module)) is not None}
+
+
 def restore_private_state(model, device):
     from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 

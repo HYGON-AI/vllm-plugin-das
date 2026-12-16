@@ -612,7 +612,12 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
                                fallback=mode == "fallback")
     pair.runtime.lora_config = None
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: torch.nn.Module())
+    def initialize(**kw):
+        model = torch.nn.Module()
+        model.w = torch.nn.Parameter(torch.empty(1))
+        return model
+
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", initialize)
     monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
     monkeypatch.setattr(client, "_watch_daemon", lambda: None)
     monkeypatch.setattr(client, "_send_release", lambda: None)
@@ -1780,3 +1785,254 @@ def test_layout_rollback_preserves_shared_containers():
     assert hf.rope_scaling is text["rope_parameters"] is rope
     assert rope == {"long_factor": [1, 2]}
     assert rope["long_factor"] is factors
+
+
+@pytest.fixture
+def tables(pair, tmp_path, linear_ipc):
+    cfg = pair.config
+    cfg.hf_config.vision_config = NS(num_position_embeddings=16)
+    cfg.hf_text_config.vocab_size = 128
+    cfg.get_vocab_size = lambda: 128
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.pt")
+
+    def create(config):
+        m = torch.nn.Module()
+        m.first = torch.nn.Parameter(torch.zeros(1))
+        m.visual = torch.nn.Module()
+        m.visual.pos_embed = torch.nn.Embedding(config.hf_config.vision_config.num_position_embeddings, 4)
+        size = config.hf_text_config.vocab_size
+        m.embed_tokens = torch.nn.Embedding(size, 4)
+        m.lm_head = torch.nn.Linear(4, size, bias=False)
+        m.register_buffer("lookup", torch.zeros(4), persistent=False)
+        return m
+
+    def load(model, config):
+        with torch.no_grad():
+            for p in model.parameters():
+                p.fill_(2)
+
+    return linear_ipc(create, load)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("field", ["vision", "vocab", "effective", "same"])
+def test_table_identity(pair, tables, monkeypatch, mode, fallback, field):
+    from vllm.model_executor.models.qwen3_vl import pos_embed_interpolate_native
+
+    cfg = pair.config
+    owner, client = pair.start(fmt="pt", mode=mode, fallback=fallback)
+    if field == "vision":
+        cfg.hf_config.vision_config.num_position_embeddings = 36
+    elif field == "vocab":
+        cfg.hf_text_config.vocab_size = 256
+    elif field == "effective":
+        # Different logical sizes can occupy the same padded local shard.
+        cfg.get_vocab_size = lambda: 127
+    exports = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda m: exports.append(m) or export(m))
+    if field != "same" and not fallback:
+        with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+            client.load_model(pair.runtime, cfg)
+    else:
+        model = client.load_model(pair.runtime, cfg)
+        side = 6 if field == "vision" else 4
+        result = pos_embed_interpolate_native(
+            model.visual.pos_embed.weight, 1, 4, 4, side, 2, torch.float32)
+        assert torch.all(result == 2)
+        size = cfg.hf_text_config.vocab_size
+        assert model.lm_head(model.embed_tokens(torch.tensor([size - 1]))).shape == (1, size)
+        assert (client._cache_key is not None) == (field == "same")
+    assert bool(exports) == (field == "same")
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("name", ["visual.pos_embed", "lm_head", "embed_tokens", "lookup"])
+def test_table_shape_atomic(pair, tables, monkeypatch, mode, cached, name):
+    owner, client = pair.start(fmt="pt", mode=mode)
+    model = client.load_model(pair.runtime, pair.config)
+    model.first.data.fill_(7)
+    if name == "lookup":
+        owner.model.lookup = torch.ones(5)
+    else:
+        owner.model.get_submodule(name).weight = torch.nn.Parameter(torch.ones(7, 4))
+    if not cached:
+        client._cache_key = None
+    with pytest.raises(CacheConfigMismatchError, match=name):
+        client.load_weights(model, pair.config)
+    assert model.first.item() == 7
+    with pytest.raises(CacheConfigMismatchError, match=name):
+        client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("unused", ["unused.safetensors", "model.safetensors.index.json"])
+def test_pt_ignores_unselected_files(pair, tables, tmp_path, draft, unused):
+    (tmp_path / unused).touch()
+    if draft:
+        pair.runtime.speculative_config = NS(draft_model_config=pair.config)
+    owner, client = pair.start(fmt="pt", draft=draft)
+    assert owner.model_config.model == str(tmp_path)
+    assert owner.vllm_config.model_config is pair.config
+    if draft:
+        assert owner.vllm_config.speculative_config.draft_model_config is pair.config
+    assert pair.config.model == str(tmp_path)
+    model = client.load_model(pair.runtime, pair.config)
+    assert model.first.item() == 2
+    client._cache_key = None
+    client.load_weights(model, pair.config)
+    assert client._cache_key == owner.cache_key
+    torch.save({"w": torch.zeros(2)}, tmp_path / "model.pt")
+    with pytest.raises(CacheConfigMismatchError, match="Checkpoint"):
+        client.load_weights(model, pair.config)
+
+
+@pytest.mark.parametrize("tp", [0, 1])
+@pytest.mark.parametrize("pp", [0, 1])
+def test_padded_tp_table_on_one_pp_stage(pair, tmp_path, linear_ipc, monkeypatch, tp, pp):
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import vocab_parallel_embedding as vocab
+
+    for module in (vocab, parameter, ipc_loader):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: NS(world_size=2, rank_in_group=pp))
+    pair.runtime.parallel_config.tensor_parallel_size = 2
+    pair.runtime.parallel_config.pipeline_parallel_size = 2
+    cfg = pair.config
+    cfg.hf_text_config.num_hidden_layers = 4
+    cfg.hf_text_config.vocab_size = 127
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    name = "lm_head" if pp else "embed_tokens"
+    cls = vocab.ParallelLMHead if pp else vocab.VocabParallelEmbedding
+
+    def create(config):
+        model = torch.nn.Module()
+        setattr(model, name, cls(config.hf_text_config.vocab_size, 4))
+        return model
+
+    def load(model, config):
+        getattr(model, name).weight.data.fill_(3)
+
+    linear_ipc(create, load)
+    owner, client = pair.start(rank=pp * 2 + tp)
+    model = client.load_model(pair.runtime, cfg)
+    weight = getattr(model, name).weight
+    assert weight.shape == (64, 4)
+    client.load_weights(model, cfg)
+    assert torch.all(weight == 3)
+    cfg.hf_text_config.vocab_size = 128
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+        client.load_model(pair.runtime, cfg)
+    cfg.hf_text_config.vocab_size = 127
+    getattr(owner.model, name).weight = torch.nn.Parameter(torch.zeros(32, 4))
+    with pytest.raises(CacheConfigMismatchError, match=name):
+        client.load_model(pair.runtime, cfg)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+def test_quant_shape_contract(pair, tmp_path, linear_ipc, monkeypatch, mode):
+    class Packed:
+        supports_pre_processed_weights = True
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    shape = (8, 4)
+
+    def create(config):
+        model = torch.nn.Module()
+        model.quant_method = Packed()
+        model.weight = torch.nn.Parameter(torch.empty(shape))
+        model.register_buffer("pre_scale", torch.empty(8))
+        return model
+
+    def load(model, config):
+        model.weight = torch.nn.Parameter(torch.ones(shape).t())
+        del model.pre_scale
+        model.register_buffer("packed_scale", torch.ones(8, 1))
+
+    linear_ipc(create, load)
+    # Mirror a preprocessed method dropping its consumed placeholder.
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading",
+                        lambda model, *a: delattr(model, "pre_scale"))
+    owner, client = pair.start(mode=mode)
+    model = client.load_model(pair.runtime, pair.config)
+    assert model.weight.shape == (4, 8)
+    assert model.packed_scale.shape == (8, 1)
+    client.load_weights(model, pair.config)
+    shape = (4, 8)
+    with pytest.raises(CacheConfigMismatchError, match="quantization layout"):
+        client.load_model(pair.runtime, pair.config)
+    shape = (8, 4)
+    owner.model.weight = torch.nn.Parameter(torch.ones(8, 4))
+    with pytest.raises(CacheConfigMismatchError, match="weight"):
+        client.load_model(pair.runtime, pair.config)
+    with pytest.raises(CacheConfigMismatchError, match="weight"):
+        client.load_weights(model, pair.config)
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "kind", "dtype", "split", "private"])
+def test_shared_layout_preflight(pair, tables, monkeypatch, fault):
+    owner, client = pair.start(fmt="pt")
+    model = client.load_model(pair.runtime, pair.config)
+    model.first.data.fill_(9)
+    if fault == "missing":
+        del owner.model.lookup
+    elif fault == "extra":
+        owner.model.register_buffer("extra", torch.zeros(2))
+    elif fault == "kind":
+        del owner.model.lookup
+        owner.model.lookup = torch.nn.Parameter(torch.ones(4))
+    elif fault == "dtype":
+        owner.model.lookup = owner.model.lookup.double()
+    elif fault == "split":
+        model.lm_head.weight = model.embed_tokens.weight
+    elif fault == "private":
+        model._ipc_cache_excluded_buffers = ("scratch",)
+        model.register_buffer("scratch", torch.ones(3))
+        client.load_weights(model, pair.config)
+        assert model.first.item() == 2
+        assert torch.all(model.scratch == 1)
+        return
+
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", lambda *a: pytest.fail("premature rebuild"))
+    with pytest.raises(CacheConfigMismatchError, match="lookup|extra|aliases"):
+        client.load_weights(model, pair.config)
+    assert model.first.item() == 9
+    if fault != "split":
+        with pytest.raises(CacheConfigMismatchError, match="lookup|extra"):
+            client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("field", ["vision", "text", "effective"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_table_reload_config_drift(pair, tables, field, cached):
+    owner, client = pair.start(fmt="pt")
+    model = client.load_model(pair.runtime, pair.config)
+    model.first.data.fill_(9)
+    if not cached:
+        client._cache_key = None
+    if field == "vision":
+        pair.config.hf_config.vision_config.num_position_embeddings = 36
+    elif field == "text":
+        pair.config.hf_text_config.vocab_size = 127
+    else:
+        pair.config.get_vocab_size = lambda: 127
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+        client.load_weights(model, pair.config)
+    assert model.first.item() == 9
+
+
+def test_device_rebuild_metadata_before_open():
+    from hcu_vllm_das.strict_preload.protocol import TensorEntry
+
+    args = (torch.Tensor, (8, 4), (4, 1), 0, None, torch.float16, 0)
+    entry = TensorEntry("param", ipc_args=args, tensor_shape=(8, 4))
+    assert entry.layout() == ("param", (8, 4), torch.float16)
+    entry.tensor_shape = (4, 8)
+    with pytest.raises(CacheConfigMismatchError, match="shape"):
+        entry.layout()
+    entry.cpu_tensor = torch.zeros(4, 8)
+    with pytest.raises(CacheConfigMismatchError, match="storage"):
+        entry.layout()

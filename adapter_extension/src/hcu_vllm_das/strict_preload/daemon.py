@@ -4,6 +4,7 @@
 import itertools
 import socket
 from collections.abc import Iterator
+from copy import copy
 from dataclasses import replace
 from uuid import uuid4
 
@@ -16,10 +17,10 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
 
 from .host_weights import export_host_weights, get_host_weight_handle
-from .model import prepare_ple, private_buffers, rollback_layout_on_error
+from .model import prepare_ple, private_buffers, quant_layout, rollback_layout_on_error
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
-    attention_layout, bias_layout, changed_biases, embedding_layout, hash_checkpoint,
+    attention_layout, bias_layout, changed_biases, defer_checkpoint, embedding_layout, hash_checkpoint,
     model_identity, multimodal_layout, pp_layer_range, rotary_signature,
     secondary_identity, secondary_sources,
 )
@@ -112,7 +113,22 @@ def exported_weight_bytes(model: torch.nn.Module | None) -> int:
 
 class WeightCacheDaemon(native.WeightCacheDaemon):
     def __init__(self, vllm_config, *args, **kwargs):
-        super().__init__(vllm_config, *args, **kwargs)
+        # Native __init__ fingerprints the checkpoint before create_model
+        # declares its selectors. Hide only the path in private config copies.
+        view = copy(vllm_config)
+        view.model_config = defer_checkpoint(vllm_config.model_config)
+        spec = getattr(vllm_config, "speculative_config", None)
+        if getattr(spec, "draft_model_config", None) is not None:
+            view.speculative_config = copy(spec)
+            view.speculative_config.draft_model_config = defer_checkpoint(spec.draft_model_config)
+        super().__init__(view, *args, **kwargs)
+        if self.vllm_config is view:
+            self.vllm_config = vllm_config
+        else:
+            # Core made a per-DP-rank config. Keep its parallel placement.
+            self.vllm_config.model_config = vllm_config.model_config
+            self.vllm_config.speculative_config = spec
+        self.model_config = spec.draft_model_config if self.is_draft else vllm_config.model_config
         self.generation = uuid4().hex
         self._checkpoint_model = self.model_config.model
         self.cache_key = WeightCacheKey.extend(
@@ -154,8 +170,16 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 self.cache_key, primary=primary, checkpoint=self._checkpoint(primary),
                 secondary_weights=self._secondary_identity(model),
             )
+            before = quant_layout(model)
             loader.load_weights(model, self.model_config)
             native.process_weights_after_loading(model, self.model_config, device)
+        # Only transformations observed during a successful load may differ
+        # from the meta layout. Never infer exceptions from a later export.
+        after = quant_layout(model)
+        self._quant_changes = {
+            name: (before.get(name), after.get(name)) for name in before.keys() | after.keys()
+            if before.get(name) != after.get(name)
+        }
         return model.eval()
 
     def get_model(self):
@@ -288,6 +312,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 "attrs": export_model_attrs(self.model),
                 "loaded_rope_hash": loaded_rope,
                 "loaded_attention_layout": resolved,
+                "quant_changes": ({} if request.get("is_reload")
+                                  else getattr(self, "_quant_changes", {})),
                 "gpu_uuid": gpu_uuid,
                 "daemon_generation": self.generation,
             },
