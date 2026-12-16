@@ -19,8 +19,8 @@ from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
-    embedding_layout, hash_checkpoint, model_identity, multimodal_layout, pp_layer_range,
-    secondary_identity, secondary_sources,
+    attention_bias_layout, embedding_layout, hash_checkpoint, model_identity,
+    multimodal_layout, pp_layer_range, secondary_identity, secondary_sources,
 )
 
 logger = init_logger(__name__)
@@ -160,6 +160,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if self._secondary_identity(model) != self.cache_key.secondary_weights:
             raise RuntimeError("Secondary weights changed during preload")
         key = self.cache_key
+        if attention_bias_layout(self.model_config) != key.attention_bias:
+            raise RuntimeError("attention_bias changed during preload")
         if embedding_layout(self.model_config) != key.tie_word_embeddings:
             raise RuntimeError("Embedding sharing changed during preload")
         if pp_layer_range(self.model_config, key.pp_rank, key.pp_size) != key.pp_layers:
@@ -215,6 +217,9 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             send_msg(conn, {"status": "error", "message": "Missing cache_key"})
             return
         mismatched = self.cache_key.mismatched_fields(client_key)
+        if ("attention_bias" not in mismatched
+                and attention_bias_layout(self.model_config) != self.cache_key.attention_bias):
+            mismatched.append("attention_bias")
         if (
             request.get("is_reload", False)
             and "rope_parameters_hash" in mismatched

@@ -24,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# Older producers ignore unknown key fields, including embedding sharing.
+# Older producers ignore unknown key fields, including attention bias.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v8"
+GET_STATE = "hcu_get_state_v9"
 RELEASE = "hcu_release_v1"
 
 
@@ -228,6 +228,28 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
+def attention_bias_layout(config) -> tuple[tuple[str, str, bool], ...]:
+    """Snapshot the QKV switches read by different Core model families."""
+    hf = getattr(config, "hf_config", None)
+    configs = (
+        ("model", hf),
+        ("text", getattr(config, "hf_text_config", None)),
+        ("nested", getattr(hf, "text_config", None)),
+    )
+    # Llama falls back to bias and lets explicit qkv_bias override it.
+    # A missing switch must remain distinct from an explicit false value.
+    names = ("attention_bias", "qkv_bias", "bias", "use_bias", "add_bias")
+    missing = object()
+    result = []
+    for scope, cfg in configs:
+        for name in names:
+            value = (cfg.get(name, missing) if isinstance(cfg, dict)
+                     else getattr(cfg, name, missing))
+            if value is not missing:
+                result.append((scope, name, bool(value)))
+    return tuple(result)
+
+
 def embedding_layout(config):
     """Use the resolved flags, after Core's checkpoint-based untying."""
     hf = getattr(config, "hf_config", None)
@@ -290,6 +312,7 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
+    attention_bias: tuple[tuple[str, str, bool], ...] = ()
     tie_word_embeddings: tuple[bool | None, bool | None, bool | None, bool] = (
         None, None, None, False,
     )
@@ -331,6 +354,7 @@ class WeightCacheKey(native.WeightCacheKey):
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
+            attention_bias=attention_bias_layout(model_config),
             tie_word_embeddings=embedding_layout(model_config),
             pp_layers=pp_layer_range(model_config, key.pp_rank, key.pp_size),
             skip_pp_tower=bool(layout and key.pp_rank > 0 and use_v2_model_runner),
