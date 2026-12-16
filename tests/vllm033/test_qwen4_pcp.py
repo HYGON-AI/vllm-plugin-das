@@ -1244,7 +1244,9 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(
     producer.kv_cache_config = SimpleNamespace(has_mamba_layers=True)
     producer.block_len_per_layer = producer.kv_block_len_per_layer = [2162688 // heads]
     producer._encoder = msgspec.msgpack.Encoder()
-    producer.transfer_topo = SimpleNamespace(handshake_target_ranks=lambda size: [0])
+    producer.transfer_topo = SimpleNamespace(
+        handshake_target_ranks=lambda size: [0], local_replicates_kv_cache=False
+    )
     producer.opaque_packed_storages = set()
     producer._send_blocks = Mock()
     consumer = _make_gdn_worker()
@@ -1284,7 +1286,6 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(
     bad = pull(other)
     invalid_cases = [
         (bad, f"{state} dtype mismatch"),
-        (bad, f"{state} dtype mismatch"),  # cached failure
         (pull(dtype, legacy=True), "dtype metadata"),
     ]
     if heads == 1:
@@ -1297,6 +1298,13 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(
         local, remote, err = producer._prepare_transfer_regions(good)
         assert err is None and len(local) == len(remote) == (13 if heads > 1 else 1)
         assert producer._lookup_peer_layout(compact) == (local, remote)
+        src, dst, error = producer._prepare_transfer_regions(invalid)
+        assert src == dst == [] and reason in error
+        assert producer._lookup_peer_layout(compact) is None
+
+        # Re-establish the ACK and exercise the actual send path, including
+        # failure cache hits, before any block can be scheduled for copying.
+        assert producer._prepare_transfer_regions(good)[2] is None
         invalid.req_blocks = {"req": ("transfer", [[0]])}
         sock = SimpleNamespace(send_multipart=AsyncMock())
         asyncio.run(producer.send_kv_to_decode(b"peer", sock, invalid))
