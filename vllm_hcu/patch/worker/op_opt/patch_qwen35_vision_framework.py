@@ -66,6 +66,53 @@ def _patch_positions(module: ModuleType) -> bool:
     return True
 
 
+def _can_inline_rope(block, attention_cls, x, cos, sin):
+    attn = block.attn
+    return (
+        type(attn) is attention_cls
+        and x.ndim == 3 and x.shape[1:] == (1, 1152)
+        and attn.num_attention_heads_per_partition == 16
+        and attn.hidden_size_per_attention_head == 72
+        and attn.apply_rotary_emb.is_neox_style
+        and not attn.apply_rotary_emb.enable_fp32_compute
+        and attn.apply_rotary_emb.apply_rotary_emb_flash_attn is not None
+        and getattr(getattr(attn.qkv, "weight", None), "dtype", None) == torch.bfloat16
+        and not attn._forward_hooks and not attn._forward_pre_hooks
+        and cos is not None and sin is not None
+        and cos.shape == sin.shape == (x.shape[0], 36)
+        and cos.dtype == sin.dtype and cos.dtype in (torch.float32, torch.bfloat16)
+        and cos.device == sin.device == x.device
+        and x.shape[0] <= 65535 * 8
+    )
+
+
+def _rope_qkv(y, cos, sin):
+    # The flash rotary implementation computes the two NeoX halves in FP32.
+    # Expose the strided Q/K view to Inductor without packing it before RoPE.
+    tokens = y.shape[0]
+    qkv = y.view(tokens, 1, 3, 16, 72)
+    a, b = qkv[:, :, :2].float().chunk(2, dim=-1)
+    c = cos.view(tokens, 1, 1, 1, 36).float()
+    s = sin.view(tokens, 1, 1, 1, 36).float()
+    rotated = torch.cat((a * c - b * s, a * s + b * c), dim=-1).to(y.dtype)
+    q, k = rotated.permute(2, 1, 0, 3, 4).contiguous().unbind(0)
+    return q, k, qkv[:, :, 2].transpose(0, 1)
+
+
+def _rope_block(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                max_seqlen, sequence_lengths):
+    attn = self.attn
+    y, _ = attn.qkv(self.norm1(x))
+    q, k, v = _rope_qkv(y, rotary_pos_emb_cos, rotary_pos_emb_sin)
+    context = attn.attn(
+        query=q, key=k, value=v, cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen, sequence_lengths=sequence_lengths,
+    )
+    projected, _ = attn.proj(context.transpose(0, 1).reshape_as(x).contiguous())
+    x = x + projected
+    return x + self.mlp(self.norm2(x))
+
+
 def _patch_block(module: ModuleType) -> bool:
     cls = require_class(module, "Qwen3_VisionBlock", TARGET_MODULE)
     marker = "_vllm_hcu_vision_compile_applied"
@@ -92,6 +139,16 @@ def _patch_block(module: ModuleType) -> bool:
     compiled = torch.compile(original, backend="inductor", fullgraph=True,
                              dynamic=True, options=options)
 
+    compiled_rope = None
+    if henvs.VLLM_HCU_VISION_INLINE_ROPE:
+        attention_cls = require_class(module, "Qwen2_5_VisionAttention", TARGET_MODULE)
+        require_exact_signature(attention_cls.forward, "Qwen2_5_VisionAttention.forward",
+                                positional=("self", "x", "cu_seqlens",
+                                            "rotary_pos_emb_cos", "rotary_pos_emb_sin",
+                                            "max_seqlen", "sequence_lengths"))
+        compiled_rope = torch.compile(_rope_block, backend="inductor", fullgraph=True,
+                                      dynamic=True, options=options)
+
     @functools.wraps(original)
     def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                 max_seqlen, sequence_lengths):
@@ -104,6 +161,10 @@ def _patch_block(module: ModuleType) -> bool:
             and not torch.cuda.is_current_stream_capturing()
         )
         fn = compiled if eligible else original
+        if eligible and compiled_rope is not None and _can_inline_rope(
+            self, attention_cls, x, rotary_pos_emb_cos, rotary_pos_emb_sin
+        ):
+            fn = compiled_rope
         return fn(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                   max_seqlen, sequence_lengths)
 

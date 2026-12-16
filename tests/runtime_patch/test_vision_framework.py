@@ -149,3 +149,54 @@ def test_block_compile_admission_is_cpu_portable(monkeypatch, case, expected, au
             assert compile_calls[0]["options"][key] is False
         else:
             assert key not in compile_calls[0]["options"]
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 130])
+@pytest.mark.parametrize("trig_dtype", [torch.float32, torch.bfloat16])
+def test_inline_rope_bf16(tokens, trig_dtype):
+    g = torch.Generator().manual_seed(792)
+    y = torch.randn(tokens, 1, 3456, generator=g).bfloat16()
+    phase = torch.randn(tokens, 36, generator=g)
+    cos, sin = (fn(phase).to(trig_dtype) for fn in (torch.cos, torch.sin))
+    q, k, v = patch._rope_qkv(y, cos, sin)
+    raw = y.view(tokens, 3, 16, 72)
+    for i, projected in enumerate((q, k)):
+        src = raw[:, i].float()
+        rotated = torch.cat((-src[..., 36:], src[..., :36]), dim=-1)
+        ref = (src * cos.float().repeat(1, 2)[:, None, :]
+               + rotated * sin.float().repeat(1, 2)[:, None, :])
+        assert projected.is_contiguous()
+        assert torch.equal(projected[0], ref.bfloat16())
+    assert torch.equal(v[0], raw[:, 2])
+    assert v.data_ptr() == raw[:, 2].data_ptr()
+
+
+def test_inline_rope_contract():
+    class Attention(torch.nn.Module):
+        num_attention_heads_per_partition = 16
+        hidden_size_per_attention_head = 72
+        qkv = SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16))
+        apply_rotary_emb = SimpleNamespace(is_neox_style=True,
+            enable_fp32_compute=False, apply_rotary_emb_flash_attn=object())
+    a = Attention()
+    block = SimpleNamespace(attn=a)
+    x = torch.empty(9, 1, 1152, dtype=torch.bfloat16)
+    cs = torch.empty(9, 36)
+    def valid(x=x, c=cs, s=cs):
+        return patch._can_inline_rope(block, Attention, x, c, s)
+    assert valid()
+    assert not valid(c=None)
+    assert not valid(s=cs[:, :18])
+    assert not valid(x=x.expand(9, 2, 1152))
+    assert not valid(x=x[:8])
+    a.apply_rotary_emb.is_neox_style = False
+    assert not valid()
+    a.apply_rotary_emb.is_neox_style = True
+    a.apply_rotary_emb.apply_rotary_emb_flash_attn = None
+    assert not valid()
+    a.apply_rotary_emb.apply_rotary_emb_flash_attn = object()
+    h = a.register_forward_hook(lambda *args: None)
+    assert not valid()
+    h.remove()
+    a.qkv = SimpleNamespace()
+    assert not valid()
