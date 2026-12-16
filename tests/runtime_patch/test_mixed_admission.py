@@ -23,7 +23,7 @@ def scheduler(monkeypatch, enable=True):
             if fail:
                 raise RuntimeError("test error")
             self.seen = (self.max_num_running_reqs, self.max_num_scheduled_tokens)
-            return NS(total_num_scheduled_tokens=23040 + len(self.running))
+            return NS(scheduled_new_reqs=[], total_num_scheduled_tokens=23040 + len(self.running))
 
     monkeypatch.setenv("VLLM_HCU_MIXED_SINGLE_ADMIT", str(int(enable)))
     patch._install_mixed_admission(Scheduler)
@@ -64,3 +64,49 @@ def test_bypass(monkeypatch, case):
         s.running = s.running[:1] * 64
     s.schedule()
     assert s.seen == (64, 65536)
+
+
+def queued(sizes):
+    return [NS(num_prompt_tokens=n, status=NS(name="WAITING")) for n in sizes]
+
+
+@pytest.mark.parametrize("sizes,free,want", [
+    ([18001, 300], 10, 1), ([9000, 9001, 1000], 10, 1),
+    ([8000, 10000, 1], 10, 2), ([5000, 5000, 4000, 4000], 8, 3),
+    ([4000, 4000, 4000], 2, 2), ([4000, 4000], 1, 1),
+    ([4000, 0, 8000], 5, 1), ([4000], 5, 1),
+])
+def test_pack_budget_and_fcfs(monkeypatch, sizes, free, want):
+    s = scheduler(monkeypatch)
+    s.policy = NS(value='fcfs')
+    s.waiting = queued(sizes)
+    before = s.waiting.copy()
+    assert patch._small_prompt_slots(s, 18000, free) == want
+    assert s.waiting == before
+
+
+@pytest.mark.parametrize("condition", ["priority", "skipped", "partial", "preempted", "off"])
+def test_pack_bypass(monkeypatch, condition):
+    s = scheduler(monkeypatch)
+    s.policy = NS(value='fcfs')
+    s.waiting = queued([4000, 6000, 6000])
+    if condition == 'priority':
+        s.policy.value = 'priority'
+    if condition == 'skipped':
+        s.skipped_waiting = queued([6000])
+    if condition == 'partial':
+        s.running.append(NS(num_computed_tokens=1, num_prompt_tokens=20000))
+    if condition == 'preempted':
+        s.waiting[1].status.name = 'PREEMPTED'
+    budget = 0 if condition == 'off' else 18000
+    assert patch._small_prompt_slots(s, budget, 8) == 1
+
+
+def test_pack_in_schedule(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_MIXED_PACK_BUDGET", "18000")
+    s = scheduler(monkeypatch)
+    s.policy = NS(value='fcfs')
+    s.waiting = queued([5000, 6000, 9000])
+    s.schedule()
+    assert s.seen == (31, 65536)
+    assert s.max_num_running_reqs == 64

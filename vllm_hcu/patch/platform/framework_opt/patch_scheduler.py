@@ -120,6 +120,27 @@ def _install_hybrid_mamba_split_block_size(
     scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
+def _small_prompt_slots(scheduler, budget, free):
+    """Estimate FCFS admission count, with no splitting or mutation of queued items."""
+    from itertools import islice
+
+    if (budget <= 0 or free < 2 or scheduler.skipped_waiting
+            or getattr(getattr(scheduler, "policy", None), "value", None) != "fcfs"):
+        return 1
+    if any(r.num_computed_tokens < r.num_prompt_tokens for r in scheduler.running):
+        return 1
+    allowed = total = 0
+    for req in islice(scheduler.waiting, min(3, free)):
+        if getattr(getattr(req, "status", None), "name", None) != "WAITING":
+            break
+        n = getattr(req, "num_prompt_tokens", 0)
+        if n <= 0 or total + n > budget:
+            break
+        total += n
+        allowed += 1
+    return max(1, allowed)
+
+
 def _install_mixed_admission(scheduler):
     """Bound new admissions while decoding without shrinking the token budget."""
     import logging
@@ -127,6 +148,7 @@ def _install_mixed_admission(scheduler):
 
     if os.getenv("VLLM_HCU_MIXED_SINGLE_ADMIT", "0") != "1":
         return
+    pack = int(os.getenv("VLLM_HCU_MIXED_PACK_BUDGET", "0"))
     log = logging.getLogger("vllm.hcu.mixed_admission")
     original = scheduler.schedule
 
@@ -149,13 +171,20 @@ def _install_mixed_admission(scheduler):
             return original(self, *args, **kwargs)
         # Upstream still schedules all running sequences first. It stops new
         # admissions at this count and handles preemption and cache hits itself.
-        self.max_num_running_reqs = count + 1
+        slots = _small_prompt_slots(self, pack, old - count)
+        self.max_num_running_reqs = count + slots
         try:
             result = original(self, *args, **kwargs)
         finally:
             self.max_num_running_reqs = old
         n = getattr(self, "_hcu_admit_count", 0) + 1
         self._hcu_admit_count = n
+        if slots > 1:
+            packed = getattr(self, "_hcu_pack_count", 0) + 1
+            self._hcu_pack_count = packed
+            log.info("Short prompt plan=%d slots=%d admitted=%d tokens=%d",
+                     packed, slots, len(result.scheduled_new_reqs),
+                     result.total_num_scheduled_tokens)
         if n < 4 or n % 100 == 0:
             log.info("Mixed admission step=%d running=%d tokens=%d waiting=%d",
                      n, count, result.total_num_scheduled_tokens, len(self.waiting))
