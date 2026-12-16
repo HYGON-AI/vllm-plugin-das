@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
@@ -473,6 +474,42 @@ def _attention_spec(mooncake, *, heads=1, block_size=2, head_size=2, **kwargs):
     )
 
 
+def test_sender_registration_failure_reaches_model_worker(mooncake):
+    worker = _worker(mooncake, blocks_first=True)
+    worker.is_kv_consumer = False
+    worker.is_kv_producer = True
+    worker.hostname = "localhost"
+    worker.async_zmq_ctx = Mock()
+    worker.register_worker_with_bootstrap = AsyncMock(
+        side_effect=RuntimeError("bootstrap rejected registration")
+    )
+    name = "model.layers.0.self_attn"
+    worker._layer_specs[name] = _attention_spec(mooncake)
+    worker._layer_group_indices[name] = 0
+    worker.sender_loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=worker.sender_loop.run_forever, daemon=True)
+    loop_thread.start()
+    failures = []
+
+    def register():
+        try:
+            worker.register_kv_caches({name: torch.zeros(2, 1, 2, 4, dtype=torch.float16)})
+        except Exception as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=register, daemon=True)
+    try:
+        thread.start()
+        thread.join(timeout=3)
+        assert not thread.is_alive(), "worker hung waiting for failed registration"
+        assert len(failures) == 1 and "bootstrap rejected" in str(failures[0])
+        worker.async_zmq_ctx.socket.return_value.close.assert_called_once()
+    finally:
+        worker.sender_loop.call_soon_threadsafe(worker.sender_loop.stop)
+        loop_thread.join(timeout=3)
+        worker.sender_loop.close()
+
+
 def test_registration_preserves_padded_stride_and_deduplicates_storage(mooncake):
     worker = _worker(mooncake, blocks_first=True)
     raw = torch.zeros(128, dtype=torch.float16)
@@ -571,6 +608,195 @@ def test_registration_rejects_view_outside_storage(mooncake, monkeypatch):
     )
     with pytest.raises(ValueError, match="exceeds its registered storage"):
         worker.register_kv_caches({name: cache})
+
+
+@pytest.fixture
+def sender(mooncake):
+    worker = _worker(mooncake, blocks_first=True, tp_size=1)
+    worker._has_mamba = worker._pcp_dummy_sender = False
+    worker.is_kv_producer, worker.is_kv_consumer = True, False
+    worker._kv_send_error = None
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+    )
+    worker.kv_caches_base_addr = [1000]
+    worker.block_len_per_layer = worker.kv_block_len_per_layer = [16]
+    worker.registered_layer_names = ["model.layers.0.self_attn"]
+    worker.registered_layer_indices = worker.registered_group_indices = [0]
+    worker.num_blocks_per_layer = [4]
+    worker.finished_sending_reqs = set()
+    worker.xfer_stats = Mock()
+    worker._sender_executor = None
+    worker._send_blocks = Mock(return_value=0)
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker._step5_aux = Mock()
+    worker._step5_aux.transfer_parameters.return_value = ([], [], [])
+    send = mooncake.SendBlockMeta("p", "x", [[1]], asyncio.Event())
+    send.ready.set()
+    worker.reqs_need_send = {"x": send}
+
+    async def transfer(rank=0, requests=None):
+        worker.sender_loop = asyncio.get_running_loop()
+        socket = AsyncMock()
+        meta = _metadata(
+            mooncake, remote_tp_rank=rank, req_blocks=requests or {"d": ("x", [[2]])},
+            kv_caches_base_addr=[2000], block_lens=[8], kv_block_lens=[8],
+            registered_layer_names=worker.registered_layer_names,
+            registered_layer_indices=[0], registered_group_indices=[0],
+            num_blocks_per_layer=[4],
+        )
+        await worker.send_kv_to_decode(b"id", socket, meta)
+        return msgspec.msgpack.decode(
+            socket.send_multipart.await_args.args[0][1], type=mooncake.MooncakeXferResponse
+        )
+
+    return worker, send, transfer
+
+
+def test_send_does_not_count_a_repeated_consumer_twice(sender):
+    worker, _, transfer = sender
+
+    async def run():
+        assert (await transfer()).ok_reqs == ["d"]
+        duplicate = await transfer()
+        assert not duplicate.ok_reqs
+        assert not worker.finished_sending_reqs
+        worker._step5_aux.release.assert_not_called()
+        assert (await transfer(1)).ok_reqs == ["d"]
+        assert worker.finished_sending_reqs == {"p"}
+        worker._step5_aux.release.assert_called_once_with("x")
+        assert worker._send_blocks.call_count == 2
+
+    asyncio.run(run())
+
+
+def test_duplicate_transfer_in_one_message_never_reaches_dma(sender):
+    worker, _, transfer = sender
+    response = asyncio.run(transfer(requests={"d": ("x", [[2]]), "e": ("x", [[3]])}))
+    assert not response.ok_reqs
+    worker._send_blocks.assert_not_called()
+    worker._step5_aux.release.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["planning", "engine"])
+def test_failed_send_does_not_pin_expired_snapshot(sender, stage):
+    worker, send, transfer = sender
+    if stage == "planning":
+        worker._build_transfer_params = AsyncMock(side_effect=RuntimeError(stage))
+    else:
+        worker._send_blocks.side_effect = RuntimeError(stage)
+
+    async def run():
+        with pytest.raises(RuntimeError, match=stage):
+            await transfer()
+        send.expire_time = 0
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        worker._step5_aux.release.assert_called_once_with("x")
+
+    asyncio.run(run())
+
+
+def test_cancelled_send_pins_source_until_executor_stops(sender):
+    worker, send, transfer = sender
+    started, resume = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert resume.wait(5)
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        task = asyncio.create_task(transfer())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            send.expire_time = 0
+            assert not await worker.fetch_finished_sending_reqs()
+            worker._step5_aux.release.assert_not_called()
+        finally:
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        async def wait_for_expiry():
+            while not await worker.fetch_finished_sending_reqs():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_expiry(), timeout=5)
+        worker._step5_aux.release.assert_called_once_with("x")
+
+    asyncio.run(run())
+
+
+def test_orphaned_decode_query_times_out_without_retaining_placeholder(
+    mooncake, sender, monkeypatch,
+):
+    worker, _, transfer = sender
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.01)
+    response = asyncio.run(transfer(requests={"early": ("missing", [[2]])}))
+    assert response.err_reqs == ["early"]
+    assert set(worker.reqs_need_send) == {"x"}
+
+
+def test_concurrent_same_rank_cannot_release_other_ranks_snapshot(sender):
+    worker, send, transfer = sender
+    started, resume = threading.Event(), threading.Event()
+
+    def write(*args):
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        first = asyncio.create_task(transfer(0))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert not (await transfer(0)).ok_reqs
+            assert (await transfer(1)).ok_reqs == ["d"]
+            send.expire_time = 0
+            assert not await worker.fetch_finished_sending_reqs()
+            worker._step5_aux.release.assert_not_called()
+        finally:
+            resume.set()
+            await first
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        worker._step5_aux.release.assert_called_once_with("x")
+
+    asyncio.run(run())
+
+
+def test_early_query_cleanup_preserves_other_waiters_and_producer(mooncake, sender):
+    worker, _, transfer = sender
+    requests = {"d": ("early", [[1]])}
+
+    async def run():
+        first = asyncio.create_task(transfer(0, requests))
+        second = asyncio.create_task(transfer(1, requests))
+        await asyncio.sleep(0)
+        early = worker.reqs_need_send["early"]
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert worker.reqs_need_send["early"] is early
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["producer"] = ("early", [])
+        await worker.record_send_reqs(meta)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        assert worker.reqs_need_send["early"] is early
+        meta.reqs_to_send["producer"] = ("early", [[1]])
+        await worker.record_send_reqs(meta)
+        for rank in (0, 1):
+            assert (await transfer(rank, requests)).ok_reqs == ["d"]
+        assert worker.finished_sending_reqs == {"producer"}
+
+    asyncio.run(run())
 
 
 def test_random_block_transfer_uses_stride_and_payload(mooncake):
