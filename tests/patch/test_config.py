@@ -65,6 +65,7 @@ def test_dict_vllm_config_uses_canonical_storage_path() -> None:
                 "glm53_pcp_mtp_sync": None,
                 "dp_int8_allgather": False,
                 "moe_backend": "auto",
+                "gemm_backend": "AUTO",
                 "hcu_flash_attn_mode": None,
                 "hcu_gdn_prefill_backend": None,
                 "expert_map_path": None,
