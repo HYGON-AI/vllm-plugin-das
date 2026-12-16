@@ -6,13 +6,14 @@ from dataclasses import replace
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.v1.worker.workspace import current_workspace_manager
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
 from ..dsv4_decode import ll_capacity
 from ..quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 from .channel_fp8_prepare import HcuChannelFP8HTPrepareAndFinalize
-from .channel_fp8_runtime import ChannelFP8ContiguousExperts, pack_channel_weights
+from .channel_fp8_runtime import (
+    ChannelFP8ContiguousExperts, pack_channel_weights, reserve_ht_workspace,
+)
 
 logger = init_logger("vllm." + __name__)
 
@@ -49,19 +50,6 @@ def _use_ll(ctx, buffer, moe):
         logger.info_once("V4 DeepEP auto selected HT (DP peak %d)", peak)
     ctx.additional_kwargs[key] = (layout, ll)
     return ll
-
-
-def _reserve_ht(experts, moe):
-    # A dummy batch can underrepresent expert skew. Before Core locks its
-    # workspace, request the existing provider's upper bound with no counts.
-    # Each rank may receive all DP tokens, each routed to up to top-k experts.
-    limit = moe.max_num_tokens * moe.dp_size
-    w13, w2, _ = experts.workspace_shapes(
-        limit, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
-        moe.experts_per_token, moe.num_experts, moe.num_local_experts,
-        None, moe.activation,
-    )
-    current_workspace_manager().get_simultaneous((w13, moe.in_dtype), (w2, moe.in_dtype))
 
 
 class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
@@ -108,7 +96,7 @@ class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         if self._ht_moe is not None and not self._reserved:
-            _reserve_ht(self._ht_kernel.fused_experts, self._ht_moe)
+            reserve_ht_workspace(self._ht_kernel.fused_experts, self._ht_moe)
             self._reserved = True
         buf = self.moe_kernel.prepare_finalize.buffer
         if _use_ll(get_forward_context(), buf, self.moe):
