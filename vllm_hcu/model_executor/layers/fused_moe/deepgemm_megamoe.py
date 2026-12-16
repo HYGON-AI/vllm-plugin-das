@@ -210,17 +210,34 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         local_rows = math.ceil(rows / self._tp_size)
         if local_rows > self._capacity:
             raise ValueError("MoE batch exceeds its initialized source-token capacity")
+        if x.shape[1] != self.moe.hidden_dim:
+            raise ValueError("MegaMoE input width must match the initialized hidden dimension")
+        if not (x.device == topk_ids.device == topk_weights.device == self._buffer.topk_idx.device):
+            raise ValueError("MegaMoE inputs and routing must reside on the local buffer device")
+        if topk_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("MegaMoE expert IDs must be int32 or int64")
+        if topk_weights.dtype not in (torch.bfloat16, torch.float32, torch.float16):
+            raise ValueError("MegaMoE routing weights must be BF16, FP32 or FP16")
         start = min(self._tp_rank * local_rows, rows)
         stop = min(start + local_rows, rows)
         valid = stop - start
+        # The HIP preprocess ABI takes raw pointers, no strides. Only pack
+        # this rank's slice. A contiguous BF16 view can still start between
+        # the kernel's 64-bit load boundaries.
+        local_x = x[start:stop].contiguous()
+        if local_x.storage_offset() % 4:
+            local_x = local_x.clone()
+        indices = topk_ids[start:stop].contiguous()
+        scores = topk_weights[start:stop]
+        if scores.dtype == torch.float16:
+            scores = scores.float()
         output = torch.empty((local_rows, x.shape[1]), dtype=x.dtype, device=x.device)
         # Decode publishes actual source counts; unused capacity is never read.
         # The original unified flow can inspect capacity rows, so clear its tail.
         if not self._buffer.decode:
             self._buffer.topk_idx[valid:].fill_(-1)
             self._buffer.topk_weights[valid:].zero_()
-        mega.mega_moe_preprocess(x[start:stop], topk_ids[start:stop], topk_weights[start:stop],
-                                 self._buffer, valid)
+        mega.mega_moe_preprocess(local_x, indices, scores.contiguous(), self._buffer, valid)
         mega.fp8_mega_moe(output[:valid], *self._weights, self._buffer,
                           activation_clamp=activation_clamp(self.moe, layer),
                           fast_math=True, tokens_all_ranks=-1)

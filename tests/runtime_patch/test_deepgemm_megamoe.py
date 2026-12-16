@@ -47,7 +47,9 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
     results, calls = [], []
     chunks = (rows + 3) // 4
     for rank in range(4):
-        method = adapter.DeepGemmMegaMoEMethod(NS(experts_per_token=2, activation="swiglustep"), None)
+        method = adapter.DeepGemmMegaMoEMethod(
+            NS(experts_per_token=2, activation="swiglustep", hidden_dim=8), None
+        )
         method._capacity, method._tp_size, method._tp_rank = 64, 4, rank
         method._weights = (object(), object())
         method._buffer = NS(decode=decode, topk_idx=torch.ones(64, 2, dtype=torch.int64),
@@ -74,6 +76,57 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
     torch.testing.assert_close(torch.cat(results)[:rows], x)
     if chunks * 4 > rows:
         assert (torch.cat(results)[rows:] == 0).all()
+
+
+@pytest.mark.parametrize("layout", ["dense", "strided", "offset", "fp16_router"])
+def test_preprocess_sees_dense_aligned_rows_and_typed_routes(adapter, monkeypatch, layout):
+    # Match the pinned HIP preprocess ABI: loads are linear, with no strides.
+    x = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    ids = torch.arange(8, dtype=torch.int32).reshape(4, 2)
+    weights = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    if layout == "strided":
+        x, ids, weights = [t.T.contiguous().T for t in (x, ids, weights)]
+    if layout == "offset":
+        x = torch.cat((x.new_zeros(1), x.flatten()))[1:].view_as(x)
+    if layout == "fp16_router":
+        weights = weights.half()
+    method = adapter.DeepGemmMegaMoEMethod(NS(experts_per_token=2, hidden_dim=8), None)
+    method._capacity, method._tp_size, method._tp_rank = 4, 1, 0
+    method._weights = (object(), object())
+    method._buffer = NS(decode=True, topk_idx=ids)
+
+    def preprocess(local, indices, scores, buffer, valid):
+        assert valid == 4
+        assert local.data_ptr() % 8 == 0
+        assert scores.dtype == torch.float32
+        for actual, expected in zip((local, indices, scores), (x, ids, weights.float())):
+            flat_read = actual.as_strided((actual.numel(),), (1,))
+            assert torch.equal(flat_read, expected.flatten())
+            if layout == "dense":
+                assert actual.data_ptr() == expected.data_ptr()
+
+    mega = NS(mega_moe_preprocess=preprocess, fp8_mega_moe=Mock())
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=mega))
+    method.apply(NS(), x, weights, ids)
+    mega.fp8_mega_moe.assert_called_once()
+
+
+def test_invalid_layout_fails_before_preprocess(adapter, monkeypatch):
+    method = adapter.DeepGemmMegaMoEMethod(NS(experts_per_token=2, hidden_dim=8), None)
+    method._capacity, method._tp_size, method._tp_rank = 2, 1, 0
+    ids = torch.zeros(2, 2, dtype=torch.int64)
+    weights = torch.ones(2, 2)
+    x = torch.zeros(2, 8, dtype=torch.bfloat16)
+    method._buffer = NS(decode=True, topk_idx=ids)
+    method._weights = (object(), object())
+    mega = Mock()
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=mega))
+    for args in [(x[:, :4], weights, ids), (x, weights, ids.short()),
+                 (x, weights.int(), ids), (x, weights.to("meta"), ids)]:
+        with pytest.raises(ValueError):
+            method.apply(NS(), *args)
+    mega.mega_moe_preprocess.assert_not_called()
+    mega.fp8_mega_moe.assert_not_called()
 
 
 def test_source_capacity_rejected_before_collective(adapter):

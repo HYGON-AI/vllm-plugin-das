@@ -203,7 +203,9 @@ def main():
     tp_group = groups[rank // 4]
     gather = IpcAllGather(tp_group, device, CAP * H * 2)
     method = DeepGemmMegaMoEMethod.__new__(DeepGemmMegaMoEMethod)
-    method.moe = SimpleNamespace(experts_per_token=K, activation='swiglustep', swiglu_limit=None)
+    method.moe = SimpleNamespace(
+        experts_per_token=K, hidden_dim=H, activation='swiglustep', swiglu_limit=None,
+    )
     method._buffer, method._weights, method._gather = buffer, packed, gather
     method._capacity, method._tp_size, method._tp_rank = CAP, 4, rank % 4
     for rows in (0, 5, 64):
