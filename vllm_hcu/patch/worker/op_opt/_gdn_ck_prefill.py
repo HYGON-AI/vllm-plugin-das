@@ -96,6 +96,13 @@ def _try_ck(p):
 def install(qwen):
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 
+    from vllm_hcu.platforms import envs as henvs
+
+    mixed_ck = getattr(henvs, "VLLM_HCU_GDN_MIXED_CK", False)
+    if mixed_ck:
+        from . import _gdn_mixed_ck
+        _gdn_mixed_ck.install(qwen)
+
     builder = GDNAttentionMetadataBuilder
     build = builder._build_chunk_metadata
     original = qwen.fla_chunk_gated_delta_rule
@@ -103,6 +110,8 @@ def install(qwen):
         @functools.wraps(build)
         def metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
             result = build(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device)
+            if mixed_ck:
+                _gdn_mixed_ck.tag(prefill_query_start_loc, prefill_query_start_loc_cpu, result[0])
             _tag_single(prefill_query_start_loc, prefill_query_start_loc_cpu, result[0])
             return result
 

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_CUSTOM_TOPK_TOPP_SAMPLER : bool = False
     VLLM_HCU_USE_CUSTOM_RMS_NORM : bool = False
     VLLM_HCU_USE_CUSTOM_AITER_FLA : bool = False
+    VLLM_HCU_GDN_MIXED_CK: bool = False
     VLLM_HCU_GDN_PREFILL_CK: bool = False
     VLLM_HCU_GDN_PREFILL_CONV: bool = False
     VLLM_HCU_GDN_DECODE_BACKEND: str = "hcu-aiter"
@@ -470,6 +471,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     # Select the GDN decode kernel provider: triton (vLLM FLA), hcu-boltops
     # or hcu-aiter (default). VLLM_HCU_USE_CUSTOM_OPS=0 forces hcu-boltops. On HCU the GDN
     # prefill provider is selected by --gdn-prefill-backend instead.
+    "VLLM_HCU_GDN_MIXED_CK": lambda: _environment_flag(
+        os.environ.get("VLLM_HCU_GDN_MIXED_CK", "False")
+    ),
     "VLLM_HCU_GDN_PREFILL_CK": lambda: _environment_flag(
         os.environ.get("VLLM_HCU_GDN_PREFILL_CK", "False")
     ),
