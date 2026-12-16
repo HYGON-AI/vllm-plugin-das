@@ -167,7 +167,8 @@ class Native1536LLExperts(HcuCTMaskedExperts):
         activated = _resize_cache(workspace2, (experts, total, 1536))
         deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc(
             (hidden_states, a1q_scale), (self.weights[0], self.w1_scale), gateup, counts, self.expected_m)
-        quantized, scales = activate_quantize(gateup, activated, counts)
+        # The next GEMM only consumes the quantized result and scales.
+        quantized, scales = activate_quantize(gateup, activated, counts, scratch_only=True)
         # For qualified D16 only, masked GEMM overwrites every live row and
         # DeepEP uses the dispatch handle to combine just those rows.
         if not self._skip_output_zero:
