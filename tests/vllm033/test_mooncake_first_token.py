@@ -397,7 +397,8 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
         return [
             chunk
             async for chunk in proxy_ft.stream_first_token(
-                prefill, 0, decode, "/v1/completions", req, "req-1"
+                prefill, 0, decode, "/v1/completions", req, "req-1",
+                max_model_len=128,
             )
         ]
 
@@ -501,7 +502,8 @@ def test_stream_first_token_max_tokens_one_releases_only_when_non_terminal(termi
         out = [
             chunk
             async for chunk in proxy_ft.stream_first_token(
-                prefill, 0, decode, "/v1/completions", req, "req-one"
+                prefill, 0, decode, "/v1/completions", req, "req-one",
+                max_model_len=128,
             )
         ]
         if proxy_ft._cleanup_tasks:
@@ -1038,7 +1040,8 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
         events = [
             ev
             async for ev in proxy_ft.stream_first_token(
-                prefill, 0, decode, "/v1/completions", req, "req-ack-test"
+                prefill, 0, decode, "/v1/completions", req, "req-ack-test",
+                max_model_len=128,
             )
         ]
         if proxy_ft._cleanup_tasks:
@@ -1283,7 +1286,8 @@ def test_forced_usage_propagated_from_producer_when_finishing_on_p(
         events = [
             ev
             async for ev in proxy_ft.stream_first_token(
-                prefill, 0, decode, "/v1/completions", req, "req-force-usage"
+                prefill, 0, decode, "/v1/completions", req, "req-force-usage",
+                max_model_len=128,
             )
         ]
         if proxy_ft._cleanup_tasks:

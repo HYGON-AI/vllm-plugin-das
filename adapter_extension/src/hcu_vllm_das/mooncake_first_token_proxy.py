@@ -180,7 +180,26 @@ def _sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
+class FirstTokenBudgetError(ValueError):
+    """The original output budget cannot be admitted by the target model."""
+
+
+def stream_first_token(
+    prefill, dp_rank, decode, endpoint, data, request_id, *, max_model_len
+):
+    # Validate synchronously, before StreamingResponse can commit HTTP 200
+    # or _prefill can replace the requested budget with one. Core clamps
+    # valid budgets to the remaining context after tokenization.
+    budget = data["max_tokens"]
+    if budget > max_model_len:
+        raise FirstTokenBudgetError(
+            f"max_tokens={budget} cannot be greater than "
+            f"max_model_len={max_model_len}. Please request fewer output tokens."
+        )
+    return _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id)
+
+
+async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
     decode = dict(decode, model=data.get("model"))
     prefill_task = asyncio.create_task(

@@ -186,3 +186,100 @@ def test_disconnect_closes_both_legs(proxy, disconnect_before_body):
             assert sent[1]["body"] == b"data: first\n\n"
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize("budget", [128, 129])
+def test_first_token_validates_original_budget(proxy, monkeypatch, terminal, budget):
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    posts = []
+    models = {"data": [{"id": "other", "max_model_len": 512},
+                       {"id": "qwen", "max_model_len": 128}]}
+    marker = {"version": 1, "token_id": 42, "prompt_tokens": 3}
+
+    async def prefill(req):
+        if req.method == "GET":
+            assert req.url.path == "/v1/models"
+            return httpx.Response(200, json=models)
+        posts.append("p")
+        assert json.loads(req.content)["max_tokens"] == 1
+        result = {
+            "id": "cmpl-p", "created": 0, "model": "qwen",
+            "choices": [{
+                "text": "Hi", "token_ids": [42], "prompt_token_ids": [1, 2, 3],
+                "finish_reason": "stop" if terminal else "length",
+            }],
+            "kv_transfer_params": {FIRST_TOKEN_KEY: dict(marker, terminal=terminal)},
+        }
+        return httpx.Response(200, json=result)
+
+    async def decode(req):
+        if req.method == "GET":
+            assert req.url.path == "/v1/models"
+            return httpx.Response(200, json=models)
+        posts.append("d")
+        assert json.loads(req.content)["max_tokens"] == 128
+        payload = {
+            FIRST_TOKEN_KEY: marker,
+            "choices": [{"index": 0, "text": "!", "finish_reason": "length"}],
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n")
+
+    async def run():
+        async with clients(proxy, prefill, decode) as client:
+            response = await client.post("/v1/completions", json={
+                "model": "qwen", "prompt": [1, 2, 3], "stream": True,
+                "max_tokens": budget, "stop_token_ids": [42] if terminal else [],
+            })
+            if budget > 128:
+                assert response.status_code == 400
+                assert response.json()["error"]["param"] == "max_tokens"
+                assert "choices" not in response.text and posts == []
+                return
+            assert response.status_code == 200
+            events = [line[6:] for line in response.text.splitlines() if line]
+            assert events[-1] == "[DONE]"
+            chunks = [json.loads(e) for e in events[:-1]]
+            assert chunks[0]["hcu_first_token"]["token_id"] == 42
+            assert chunks[-1]["choices"][0]["finish_reason"] == (
+                "stop" if terminal else "length"
+            )
+            assert posts == (["p"] if terminal else ["p", "d"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("decoder_limit", [None, 0, True, 256, "128"])
+def test_unknown_or_different_decoder_limit_uses_ordinary_pd(
+    proxy, monkeypatch, decoder_limit
+):
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+
+    async def backend(req):
+        if req.method == "GET":
+            limit = 128 if req.url.host == "p" else decoder_limit
+            if limit is None:
+                raise httpx.ReadTimeout("models unavailable")
+            return httpx.Response(200, json={"data": [{"id": "q", "max_model_len": limit}]})
+        data = json.loads(req.content)
+        assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+        if req.url.host == "p":
+            return httpx.Response(200, json={})
+        assert data["max_tokens"] == 8
+        return httpx.Response(400, json={"error": {"message": "decoder validation"}})
+
+    async def run():
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json={
+                "model": "q", "prompt": "hi", "stream": True, "max_tokens": 8,
+            })
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "decoder validation"
+
+    asyncio.run(run())

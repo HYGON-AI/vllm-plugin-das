@@ -50,7 +50,11 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
+from hcu_vllm_das.mooncake_first_token_proxy import (
+    FirstTokenBudgetError,
+    eligible,
+    stream_first_token,
+)
 
 
 _READINESS_PROBE_TIMEOUT_S = 5.0
@@ -561,6 +565,34 @@ class _PDResponse(StreamingResponse):
             await self.background()
 
 
+async def _model_limit(client_info: dict, model: str | None) -> int | None:
+    """Read the selected backend's effective context limit, including aliases."""
+    try:
+        response = await client_info["client"].get(
+            "/v1/models",
+            headers={"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"},
+            timeout=_READINESS_PROBE_TIMEOUT_S,
+        )
+        try:
+            response.raise_for_status()
+            payload = response.json()
+        finally:
+            await response.aclose()
+    except (httpx.HTTPError, ValueError):
+        return None
+    cards = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(cards, list):
+        return None
+    # An omitted model selects the first served model in Core.
+    for card in cards:
+        if not isinstance(card, dict) or not card.get("id"):
+            return None
+        if model is None or card["id"] == model:
+            limit = card.get("max_model_len")
+            return limit if type(limit) is int and limit > 0 else None
+    return None
+
+
 async def _handle_completions(api: str, request: Request):
     if not app.state.ready.is_set():
         raise HTTPException(status_code=503, detail="Service Unavailable")
@@ -575,17 +607,29 @@ async def _handle_completions(api: str, request: Request):
 
         decode_client_info = get_next_client(request.app, "decode")
         if eligible(api, req_data):
-            return StreamingResponse(
-                stream_first_token(
-                    prefill_client_info,
-                    prefill_dp_rank,
-                    decode_client_info,
-                    api,
-                    req_data,
-                    request_id,
-                ),
-                media_type="text/event-stream",
+            # Do not reuse a limit from another worker/model or an earlier
+            # deployment. Unknown or asymmetric limits require Core validation
+            # on the ordinary path before sending any choice.
+            model = req_data.get("model")
+            p_limit, d_limit = await asyncio.gather(
+                _model_limit(prefill_client_info, model),
+                _model_limit(decode_client_info, model),
             )
+            if d_limit is not None and p_limit == d_limit:
+                try:
+                    chunks = stream_first_token(
+                        prefill_client_info, prefill_dp_rank, decode_client_info,
+                        api, req_data, request_id, max_model_len=d_limit,
+                    )
+                except FirstTokenBudgetError as exc:
+                    return JSONResponse(
+                        {"error": {
+                            "message": str(exc), "type": "BadRequestError",
+                            "param": "max_tokens", "code": 400,
+                        }},
+                        status_code=400,
+                    )
+                return StreamingResponse(chunks, media_type="text/event-stream")
 
         async def generate_stream():
             # Start both legs inside the response lifetime so a cancelled
