@@ -64,16 +64,19 @@ class PackedExperts:
 class ReceivedExperts:
     """INT8 recv -> native scatter -> two HIPC GEMMs -> weighted gather.
 
-    counts are the *256-aligned* list returned by DeepEP expert_alignment=256,
+    counts are the aligned list returned by DeepEP dispatch,
     not the unpadded valid counts consumed by the legacy argsort implementation.
     The instance and weights are bound to one device and one CUDA stream.
     """
     alignment = 256
 
-    def __init__(self, weights: PackedExperts, *, mode=1006):
+    def __init__(self, weights: PackedExperts, *, mode=1006, alignment=256):
         from lightop import op
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
         from lightop.activation.swiglu_oai_int8_quant import swiglu_oai_int8_quant_contiguous
+        if alignment not in (128, 256) or (alignment == 128 and mode != 1006):
+            raise ValueError("128-row expert alignment requires HIPC mode 1006")
+        self.alignment = alignment
         self.e, self.h, self.i = weights.validate()
         if not hasattr(op, 'ep_scatter') or not hasattr(op, 'ep_gather'):
             raise RuntimeError('this LightOP build lacks native EP scatter/gather')
@@ -137,10 +140,10 @@ class ReceivedExperts:
             raise ValueError('received tensors must be contiguous on the weight GPU')
         if torch.cuda.current_stream(self.device).cuda_stream != self.stream:
             raise RuntimeError('workspace cannot be shared across CUDA streams')
-        if (len(counts) != self.e or any(type(n) is not int or n < 0 or n % 256 for n in counts)):
-            raise ValueError('DeepEP counts must be nonnegative integers aligned to 256')
+        if (len(counts) != self.e or any(type(n) is not int or n < 0 or n % self.alignment for n in counts)):
+            raise ValueError(f'DeepEP counts must be nonnegative integers aligned to {self.alignment}')
         padded = sum(counts)
-        if padded > rows*4 + self.e*255:
+        if padded > rows*4 + self.e*(self.alignment-1):
             raise ValueError('aligned counts exceed received route capacity')
         if rows == 0:
             return torch.empty((0, self.h), dtype=torch.bfloat16, device=self.device)
@@ -160,7 +163,7 @@ class ReceivedExperts:
         mid.fill_(-1)
         index.fill_(-1)
         self.op.ep_scatter(x, scale, ids, None, self._counts,
-                           q, qs, mid, index, self.e, 256)
+                           q, qs, mid, index, self.e, self.alignment)
         w = self.weights
         gateup, down = self._gateup[:padded], self._down[:padded]
         kwargs = {} if self.mode is None else {'config': {'MODE': self.mode}}
@@ -180,13 +183,16 @@ class AlignedMoE:
     return. This module is eager-only; no service or distributed group is created.
     """
     def __init__(self, group, weights: PackedExperts, *, num_sms=64,
-                 mode=1006, routed_scale=1.0, shared_fn=None, expert_factory=None):
+                 mode=1006, routed_scale=1.0, shared_fn=None, expert_factory=None, alignment=256):
         import deep_ep
         from lightop.quant import per_token_quant_int8
         from lightop.quant.int8 import _wide_int8
         if group.size() != 8 or num_sms not in (24, 64):
             raise ValueError('validated topology is intranode EP8 with 24 or 64 blocks')
-        self.experts = (ReceivedExperts(weights, mode=mode) if expert_factory is None
+        if expert_factory is not None and alignment != 256:
+            raise ValueError("custom expert factories require the default alignment")
+        self.alignment = alignment
+        self.experts = (ReceivedExperts(weights, mode=mode, alignment=alignment) if expert_factory is None
                         else expert_factory(weights))
         self.physical_experts = self.experts.e * 8
         self.device = self.experts.device
@@ -268,7 +274,7 @@ class AlignedMoE:
                 quantized, topk_idx=ids, topk_weights=route_weights,
                 num_tokens_per_rank=nr, num_tokens_per_rdma_rank=nrdma,
                 is_token_in_rank=mask, num_tokens_per_expert=ne,
-                expert_alignment=256, config=self.dispatch_config, async_finish=False)
+                expert_alignment=self.alignment, config=self.dispatch_config, async_finish=False)
             self.last_dispatch = {'aligned_counts': tuple(counts), 'recv_rows': rid.shape[0]}
             if not isinstance(recv, tuple) or len(recv) != 2:
                 raise RuntimeError('unverified DeepEP INT8 tuple receive ABI')

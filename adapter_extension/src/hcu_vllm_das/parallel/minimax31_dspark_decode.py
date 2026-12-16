@@ -20,19 +20,21 @@ class _KVProjectionView:
 
 
 class DSparkDecodeRuntime:
-    def __init__(self,draft,*,fake_zero_history=False):
+    def __init__(self, draft, *, requests=16, fake_zero_history=False):
+        if type(requests) is not int or requests <= 0 or requests > (2**31 - 1) // 4096:
+            raise ValueError("DSpark requests must fit the int32 KV indptr")
         if not fake_zero_history:raise ValueError('supply real context history before using this backend')
         if type(draft).__name__!='DSparkMiniMaxDraftModel' or len(draft.model.layers)!=5:
             raise ValueError('expected the actual five-layer MiniMax DSpark draft')
         from triton_tmp_dir.minimax31_dspark_attention import VerifyMLA,block_config
-        self.draft=draft;self.requests=16;self.width=7;self.window=4096
-        self.positions=torch.empty((112,),device='cuda',dtype=torch.int64)
-        self.kv_indices=torch.empty((16*4096,),device='cuda',dtype=torch.int32)
-        self.q_indptr=torch.arange(17,device='cuda',dtype=torch.int32)*7
-        self.kv_indptr=torch.arange(17,device='cuda',dtype=torch.int32)*4096
-        self.cache=torch.zeros((5,2,16*4096//64,64,4,128),device='cuda',dtype=torch.uint8).view(torch.float8_e4m3fn)
+        self.draft=draft;self.requests=requests;self.width=7;self.window=4096
+        self.positions=torch.empty((requests*self.width,),device='cuda',dtype=torch.int64)
+        self.kv_indices=torch.empty((requests*self.window,),device='cuda',dtype=torch.int32)
+        self.q_indptr=torch.arange(requests+1,device='cuda',dtype=torch.int32)*self.width
+        self.kv_indptr=torch.arange(requests+1,device='cuda',dtype=torch.int32)*self.window
+        self.cache=torch.zeros((5,2,requests*self.window//64,64,4,128),device='cuda',dtype=torch.uint8).view(torch.float8_e4m3fn)
         bh,bn,warps=block_config(128,16)
-        self.attention=VerifyMLA(16,64,128,128,7,block_h=bh,block_n=bn,num_warps=warps,kv_group_num=16)
+        self.attention=VerifyMLA(requests,64,128,128,self.width,block_h=bh,block_n=bn,num_warps=warps,kv_group_num=16)
         self.projections=[];self.bound=[];pending=[]
         for index,layer in enumerate(draft.model.layers):
             a=layer.self_attn
@@ -55,11 +57,13 @@ class DSparkDecodeRuntime:
 
     def prepare(self,prefix):
         from triton_tmp_dir.minimax31_hisparse_triton import prepare_dspark
+        if prefix.shape != (self.requests,):
+            raise ValueError("one prefix length per DSpark request is required")
         prepare_dspark(prefix,self.positions,self.kv_indices)
 
     def attend(self,a,index,positions,hidden):
-        if hidden.shape!=(112,6144) or positions.data_ptr()!=self.positions.data_ptr():
-            raise ValueError('DSpark requires stable B16/gamma7 metadata')
+        if hidden.shape!=(self.requests*self.width,6144) or positions.data_ptr()!=self.positions.data_ptr():
+            raise ValueError('DSpark requires stable request and gamma7 metadata')
         qkv,_=a.qkv_proj(hidden)
         q,k,v=qkv.split([8192,512,512],dim=-1)
         q=a.q_norm(q.reshape(-1,64,128)).reshape(-1,8192)
@@ -72,7 +76,10 @@ class DSparkDecodeRuntime:
 
     def update_context(self,aux_hidden,positions,accepted):
         from triton_tmp_dir.minimax31_hisparse_triton import store_dspark_context
-        if len(aux_hidden)!=5 or any(t.shape!=(128,6144) for t in aux_hidden):
+        rows = self.requests * (self.width + 1)
+        if positions.numel() != rows or accepted.numel() != self.requests:
+            raise ValueError("Verify8 context metadata does not match the DSpark batch")
+        if len(aux_hidden)!=5 or any(t.shape!=(rows,6144) for t in aux_hidden):
             raise ValueError('all five trained target auxiliary states are required')
         context=self.draft.model.fc(torch.cat(aux_hidden,dim=-1))
         normed=self.draft.model.hidden_norm(context)

@@ -18,6 +18,7 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
     def __init__(self, config, layer_param_names, *, row_major=False):
         super().__init__(config, layer_param_names)
         self._row_major = row_major
+        self._verify_solution = None
 
     def supports_shape(self, layer, shape, dtype, device, bias=None):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
@@ -70,6 +71,15 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
                 or scales.shape != (m, 1) or scales.dtype != torch.float32
                 or not scales.is_contiguous() or scales.device != q.device or q.device != w.device):
             raise RuntimeError("unexpected dynamic symmetric INT8 quantizer ABI")
+        if self._verify_solution is not None and not row_major:
+            from lightop.minimax31_decode_lt import project
+
+            width, solution = self._verify_solution
+            if (k != width or n != 6144 or dtype != torch.bfloat16
+                    or not self.supports_shape(layer, q.shape, dtype, q.device)):
+                raise ValueError("VERIFY projection changed after plan binding")
+            return project(None, w.t(), ws, q, scales, solution)
+
         if row_major and k in (3072, 6144):
             from .minimax31_w8a8_direct import scaled_mm_row_major
 
@@ -83,3 +93,45 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
                 or out.dtype != dtype or out.device != q.device):
             raise RuntimeError("unexpected VERIFY transposed Lt return ABI")
         return out.view(n, m).t()
+
+
+def bind_verify_plans(model, solutions, device, *, shared_stream=None):
+    """Opt into locally qualified M128 projection plans before graph capture.
+
+    All selected widths must exist on this consumer. Prepare every required
+    stream before publishing the plans to individual kernel instances.
+    """
+    if not solutions:
+        return 0
+    for width, solution in solutions.items():
+        if (type(width) is not int or width not in (6144, 8192)
+                or type(solution) is not int or not 0 <= solution < 2**31):
+            raise ValueError("Invalid VERIFY projection width or solution")
+    from lightop.minimax31_decode_lt import warmup
+
+    device = torch.device(device)
+    pending = {}
+    for layer in model.modules():
+        kernel = getattr(getattr(layer, "scheme", None), "kernel", None)
+        if not isinstance(kernel, VerifyTransposeInt8Kernel):
+            continue
+        k = layer.weight.shape[0]
+        if k not in solutions:
+            continue
+        if not kernel.supports_shape(layer, (128, k), torch.bfloat16, device, getattr(layer, "bias", None)):
+            raise ValueError("Invalid VERIFY weight layout")
+        if kernel in pending and pending[kernel][0] != k:
+            raise ValueError("Shared VERIFY kernel with conflicting widths")
+        pending[kernel] = (k, solutions[k])
+    if {k for k, _ in pending.values()} != set(solutions):
+        raise ValueError("No matching VERIFY kernel for selected projection")
+    if shared_stream is not None and shared_stream.device != device:
+        raise ValueError("VERIFY stream belongs to a different device")
+    streams = (None, shared_stream) if shared_stream is not None else (None,)
+    for stream in streams:
+        with torch.cuda.stream(stream):
+            for k, solution in solutions.items():
+                warmup(None, device, 6144, 128, k, solution)
+    for kernel, binding in pending.items():
+        kernel._verify_solution = binding
+    return len(pending)

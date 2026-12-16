@@ -37,9 +37,9 @@ def _gemma_rmsnorm_quant_kernel(
     tl.store(scale_ptr + row, amax / 127.0)
 
 
-def supports_gemma_quant(x, residual, weight):
+def supports_gemma_quant(x, residual, weight, *, verify_rows=None):
     return (
-        x.ndim == 2 and x.shape[0] in (64, 128)
+        x.ndim == 2 and (x.shape[0] in (64, 128) if verify_rows is None else x.shape[0] == verify_rows)
         and x.shape[1] == 6144 and x.is_cuda and x.dtype == torch.bfloat16
         and x.stride(1) == 1 and weight.shape == (6144,)
         and weight.device == x.device and weight.dtype == x.dtype and weight.is_contiguous()

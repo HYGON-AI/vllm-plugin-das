@@ -18,8 +18,16 @@ class Verify8Runtime:
                  layers=60,fake_zero_history=False,registration_lock=None,address_hint=None,
                  registration_chunk_bytes=4*1024**3,host_backing=None,
                  qkv_gemma_int8=False, qk_fp8=False, msa_selector="stock"):
-        if msa_selector not in ("stock", "fused", "tuned"):
+        if msa_selector not in ("stock", "fused", "tuned", "flash_mla"):
             raise ValueError("unknown offline MiniMax Verify8 MSA selector")
+        if msa_selector == "flash_mla":
+            if (os.environ.get("M31_VERIFY8_ATTN_IMPL") != "direct_spans"
+                    or os.environ.get("M31_FUSE_ATTN_OUTPUT_QUANT") != "1"):
+                raise ValueError("FlashMLA Verify8 requires direct spans and int8 output")
+            from flash_mla import cuda as flash_ops
+            if not (hasattr(flash_ops, "Verify8PageSelector")
+                    and hasattr(flash_ops, "msa128_verify8_spans_int8")):
+                raise RuntimeError("FlashMLA lacks Verify8 page selection or int8 span attention")
         if not fake_zero_history:
             raise ValueError('offline fake-PD backend requires explicit fake_zero_history; no implicit request history')
         if requests!=16 or layers!=60 or history_stride!=148608:
@@ -91,7 +99,9 @@ class Verify8Runtime:
         if msa_selector != "stock":
             args = (self.ends, self.packed_pages, self.unit, history_stride // 128)
             memory_mode = os.environ.get("M31_MSA_MEMORY_MODE")
-            if memory_mode is not None:
+            if msa_selector == "flash_mla":
+                self.msa_page_selector = flash_ops.Verify8PageSelector(*args)
+            elif memory_mode is not None:
                 if requests != 16 or msa_mode or memory_mode not in ("6","7","8","9"):
                     raise ValueError("memory-order MSA requires the isolated BS128 replay")
                 from m31_msa_memory_order import Verify8PageSelector
@@ -151,11 +161,15 @@ class Verify8Runtime:
                     "M31_VERIFY8_STITCHED_PAGING") == "1":
                 raise ValueError("wave_spans requires contiguous original BS128 scratch")
             import m31_hisparse_plan_spans
-            if span_impl == "direct_spans":
+            if msa_selector == "flash_mla":
+                self.original_span_attention = flash_ops.msa128_verify8_spans_int8
+            elif span_impl == "direct_spans":
                 if self.fuse_attn_output:
                     pipeline = os.environ.get("M31_ATTN_FULLPAGE_PIPELINE")
                     if pipeline == "k2v":
                         import m31_fullpage_k2v as span_attention
+                    elif pipeline == "k2_corrected":
+                        import m31_fullpage_k2_corrected as span_attention
                     elif pipeline == "k2":
                         import m31_fullpage_k2 as span_attention
                     elif os.environ.get("M31_ATTN_FULLPAGE") == "1":
@@ -169,7 +183,8 @@ class Verify8Runtime:
             else:
                 import m31_original_spans_attention as span_attention
             self.original_span_plan = m31_hisparse_plan_spans.plan_spans
-            self.original_span_attention = span_attention.decode
+            if msa_selector != "flash_mla":
+                self.original_span_attention = span_attention.decode
             self.original_spans = torch.empty((requests, 8, 4, 64),
                                               dtype=torch.int32, device=dev)
             for state in self.states:

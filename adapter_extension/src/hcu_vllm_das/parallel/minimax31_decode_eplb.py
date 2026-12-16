@@ -23,7 +23,7 @@ class DecodeEplb:
     """Collect logical routes in graph and migrate at an explicit step boundary."""
 
     @torch.inference_mode()
-    def __init__(self, model, ep, *, window, interval):
+    def __init__(self, model, ep, *, window, interval, placement_policy=None):
         from .minimax31_decode import PermutedDecodeExperts
         from vllm.distributed.eplb.eplb_communicator import TorchDistNcclEplbCommunicator
 
@@ -34,6 +34,7 @@ class DecodeEplb:
                         key=lambda layer: layer.decode_layer_id)
         if [layer.decode_layer_id for layer in layers] != list(range(3, 60)):
             raise ValueError("decode EPLB requires all 57 permuted MiniMax layers")
+        self.placement_policy = placement_policy
         self.ep = ep
         self.window = window
         self.interval = interval
@@ -127,7 +128,16 @@ class DecodeEplb:
         if (load.sum(dim=1) <= 0).any():
             raise RuntimeError("EPLB window did not collect every target MoE layer")
         old = self.placement
-        new = DefaultEplbPolicy.rebalance_experts(load, 128, 1, 1, 8, old_global_expert_indices=old)
+        # Offline replay can inject a measured placement at a step boundary.
+        new = None
+        if self.placement_policy is not None:
+            new = self.placement_policy(self.step_number)
+        if new is None:
+            new = DefaultEplbPolicy.rebalance_experts(
+                load, 128, 1, 1, 8, old_global_expert_indices=old
+            )
+        elif new.device != old.device or new.dtype != old.dtype or new.shape != old.shape:
+            raise ValueError("incompatible replay expert placement")
         if not torch.equal(new.sort(dim=1).values, torch.arange(128).expand_as(old)):
             raise RuntimeError("EPLB policy returned an invalid 128-slot mapping")
         moved = int((old.argsort(dim=1) // 16 != new.argsort(dim=1) // 16).sum())
@@ -164,10 +174,11 @@ class DecodeEplb:
         print("MINIMAX_DECODE_EPLB " + json.dumps(receipt), flush=True)
 
 
-def attach_decode_eplb(model, *, window=16, interval=96):
+def attach_decode_eplb(model, *, window=16, interval=96, placement_policy=None):
     from vllm.distributed.parallel_state import get_ep_group
 
-    state = DecodeEplb(model, get_ep_group(), window=window, interval=interval)
+    state = DecodeEplb(model, get_ep_group(), window=window, interval=interval,
+                       placement_policy=placement_policy)
     model._minimax31_decode_eplb = state
     print("MINIMAX_DECODE_EPLB_PRIVATE " + json.dumps({
         "rank": state.ep.rank_in_group, "window": window, "interval": interval,
