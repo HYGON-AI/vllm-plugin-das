@@ -133,6 +133,18 @@ def _hy4_ct_w4a8_config_provider():
     return HcuHY4CTW4A8Config
 
 
+def _dsv4_slimquant_config_provider():
+    from .quantization.dsv4_slimquant import HcuDSV4SlimQuantConfig
+
+    return HcuDSV4SlimQuantConfig
+
+
+def _dsv4_channel_fp8_config_provider():
+    from .quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config
+
+    return HcuDSV4ChannelFP8Config
+
+
 def _hy4_channel_fp8_config_provider():
     from .quantization.hy4_channel_fp8 import HcuHY4ChannelFP8Config
 
@@ -156,7 +168,8 @@ def _qualify_dspark_markov(context):
         return
     speculator = getattr(context.worker.model_runner, 'speculator', None)
     model = getattr(speculator, 'model', None)
-    if not getattr(model, '_hcu_markov_pointwise', False):
+    if not (getattr(model, '_hcu_markov_pointwise', False)
+            or getattr(model, '_hcu_markov_int8_fused', False)):
         return
     from .dspark_greedy_admission import qualify_markov
 
@@ -216,5 +229,12 @@ def bind_ct_w4a8() -> None:
     if callable(additional):
         additional('hcu_hy4_ct_w4a8', _hy4_ct_w4a8_config_provider)
         additional('hcu_hy4_channel_fp8', _hy4_channel_fp8_config_provider)
+        from importlib.util import find_spec
+
+        # Each model PR can be installed independently; providers stay lazy.
+        if find_spec('hcu_vllm_das.quantization.dsv4_slimquant') is not None:
+            additional('hcu_dsv4_slimquant_w4a8', _dsv4_slimquant_config_provider)
+        if find_spec('hcu_vllm_das.quantization.dsv4_channel_fp8') is not None:
+            additional('hcu_dsv4_channel_fp8', _dsv4_channel_fp8_config_provider)
     _bind_dsv41_megamoe_forward_pool()
     _bound.add("ct_w4a8")

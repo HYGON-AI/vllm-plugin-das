@@ -18,7 +18,7 @@ def _mode():
 
 
 def _owns_publication():
-    _, mode, module, cls, constructor = _state
+    _, mode, module, cls, constructor, _ = _state
     return not mode or (
         import_module("vllm.v1.engine.detokenizer") is module
         and module.FastIncrementalDetokenizer is cls
@@ -59,19 +59,25 @@ def activate(context):
     )
     if required and not mode:
         raise ValueError(f'ByteLevel provider requires {_FLAG}=1')
+    dsv4_decode = mode and (
+        'das_hcu_dsv4_decode' in context.requested_extensions
+        or 'dsv4-decode' in context.requested_capabilities
+    )
     if _state is not None:
+        if dsv4_decode != _state[5]:
+            raise ExtensionCommitError("ByteLevel decode scope changed; restart")
         _state = (os.getpid(), *_state[1:])
         return
     if not mode:
-        _state = (os.getpid(), False, None, None, None)
+        _state = (os.getpid(), False, None, None, None, False)
         return
     from .hy4_detokenizer import install
     module = import_module("vllm.v1.engine.detokenizer")
     cls = module.FastIncrementalDetokenizer
     original = cls.__init__
     try:
-        install(module)
-        _state = (os.getpid(), True, module, cls, cls.__init__)
+        install(module, dsv4_decode=dsv4_decode)
+        _state = (os.getpid(), True, module, cls, cls.__init__, dsv4_decode)
     except BaseException as error:
         if cls.__init__ is not original:
             raise ExtensionCommitError("ByteLevel publication failed; restart") from error
