@@ -23,7 +23,7 @@ def _time_events(function, prepare):
 
 
 @pytest.mark.hcu
-@pytest.mark.parametrize("rows,heads", [(1, 1), (8, 2), (128, 64), (4096, 64)])
+@pytest.mark.parametrize("rows,heads", [(1, 1), (8, 2), (128, 64), (257, 64), (4096, 64)])
 @torch.inference_mode()
 def test_inverse_rope_matches_core_eager_and_changed_input_graph(rows, heads, record_property):
     from hcu_vllm_das.inverse_rope_hcu import prepare_operator
@@ -181,3 +181,29 @@ def test_raw_native_modes_match_independent_oracles_and_graph(fuse_cosine, posit
         output.copy_(changed)
         graph.replay()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("fuse_cosine", [False, True])
+@torch.inference_mode()
+def test_packed_replay_and_fallback_preserve_surrounding_values(fuse_cosine):
+    from hcu_vllm_das.inverse_rope_hcu import load_operator
+
+    operator = load_operator()
+    rows = 257
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    cache = torch.randn(rows, 64, device="cuda", dtype=torch.float32)
+    source = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+    expected = source.clone()
+    # Int32 positions select the scalar path for the same input values.
+    operator(expected[..., -64:], positions.int(), cache, fuse_cosine=fuse_cosine)
+    for offset in (0, 1):
+        storage = torch.full(
+            (source.numel() + 2,), 19, device="cuda", dtype=torch.bfloat16
+        )
+        view = storage[offset:offset + source.numel()].view_as(source)
+        view.copy_(source)
+        operator(view[..., -64:], positions, cache, fuse_cosine=fuse_cosine)
+        torch.testing.assert_close(view, expected, atol=0, rtol=0)
+        assert (storage[:offset] == 19).all()
+        assert (storage[offset + source.numel():] == 19).all()
