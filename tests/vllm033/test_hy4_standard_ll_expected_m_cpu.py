@@ -93,19 +93,45 @@ def policy(monkeypatch):
 
 
 @pytest.mark.parametrize("capacity", [32, 64, 128, 256])
-def test_factory_changes_only_expert_instance_hint(monkeypatch, capacity):
+def test_factory_keeps_native_math_with_private_launch_hint(monkeypatch, capacity):
     owned = policy(monkeypatch)
     cfg, moe, quant, prepare = config(capacity)
+    from hcu_vllm_das.moe import hy4_native_activation
+    persistent_calls = []
+    def persistent(value, counts, *, limit):
+        persistent_calls.append((value, counts, limit))
+        return 'q', 's'
+    monkeypatch.setattr(hy4_native_activation, 'quantize', persistent)
     monkeypatch.setattr(owned, "get_current_vllm_config", lambda: cfg)
     monkeypatch.setattr(
         owned.HcuCTMaskedExperts,
         "__init__",
         lambda self, *a: setattr(self, "received", a),
     )
-    weights, ops = object(), object()
+    weights = object()
+    calls = []
+    def clamp(value, **kwargs):
+        calls.append((value, kwargs))
+        return 'q', 's'
+    ops = NS(clamp_quant_ep=clamp, gemm_masked=object())
     obj = owned.make_ll_experts(moe, quant, weights, ops, prepare)
     assert type(obj).__name__ == "NativeExpectedMMaskedExperts"
-    assert obj.received == (moe, quant, weights, ops, capacity, 16)
+    assert obj.received[:3] == (moe, quant, weights)
+    assert obj.received[4:] == (capacity, 16)
+    private = obj.received[3]
+    assert private is not ops and ops.clamp_quant_ep is clamp
+    assert private.gemm_masked is ops.gemm_masked
+    value, counts = object(), object()
+    for hint in (32, 128, 512, 1152):
+        assert private.clamp_quant_ep(
+            value, limit=10., mask_m=counts, expect_m=hint) == ('q', 's')
+        assert persistent_calls[-1] == (value, counts, 10.)
+        assert not calls
+        assert private.clamp_quant_ep(
+            value, limit=5., mask_m=counts, expect_m=hint) == ('q', 's')
+        assert calls[-1] == (value, dict(
+            limit=5., mask_m=counts, expect_m=min(hint, 128)))
+        calls.clear()
 
 
 @pytest.mark.parametrize(

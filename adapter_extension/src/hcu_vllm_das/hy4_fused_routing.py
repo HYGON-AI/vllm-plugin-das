@@ -29,7 +29,11 @@ def _requested():
 def _supported_config(cfg):
     model,p=cfg.model_config,cfg.parallel_config
     hf=model.hf_config
-    return (is_hy4(hf) and not model.is_multimodal_model
+    text_only = not model.is_multimodal_model
+    if not text_only:
+        from .models.hy4_standard.decode_graph import enabled as standard_graph_enabled
+        text_only = standard_graph_enabled(cfg)
+    return (is_hy4(hf) and text_only
         and model.dtype==torch.bfloat16 and cfg.lora_config is None
         and cfg.use_v2_model_runner and cfg.compilation_config.mode==0
         and (hf.hidden_size,hf.n_routed_experts,hf.num_experts_per_tok)==(6144,256,8)
