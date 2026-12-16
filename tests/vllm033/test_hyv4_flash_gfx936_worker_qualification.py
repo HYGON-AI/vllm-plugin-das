@@ -26,6 +26,8 @@ def postload_prefix():
                and n.name == 'HYV4FlashAiterW4A8Method')
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                   and n.name == 'process_weights_after_loading')
+    guard = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                 and n.name == '_check_graph_worker')
     # Execute the actual admission prefix up to Core's first postload call.
     boundary = next(i for i, n in enumerate(method.body)
                     if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
@@ -38,9 +40,10 @@ def postload_prefix():
     namespace = {'__package__': 'hy4_worker_fixture',
                  '_device_supported': lambda _: True,
                  'ReachedPrepare': ReachedPrepare}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), '<actual-postload>', 'exec'),
+    exec(compile(ast.Module(body=[guard, method], type_ignores=[]), '<actual-postload>', 'exec'),
          namespace)
-    return namespace[method.name], ReachedPrepare
+    owner = type('PostloadFixture', (SimpleNamespace,), {guard.name: namespace[guard.name]})
+    return namespace[method.name], ReachedPrepare, owner
 
 
 class WorkerQualificationTests(unittest.TestCase):
@@ -56,7 +59,7 @@ class WorkerQualificationTests(unittest.TestCase):
                 self.assertEqual(predicate(*triple), expected)
 
     def test_actual_postload_rejects_before_core_prepare(self):
-        method, reached = postload_prefix()
+        method, reached, owner = postload_prefix()
         runner = load_runner()
         package = ModuleType('hy4_worker_fixture')
         for tp, arch, cu, accepted in [
@@ -69,7 +72,7 @@ class WorkerQualificationTests(unittest.TestCase):
                                         multi_processor_count=cu)
                 torch = SimpleNamespace(cuda=SimpleNamespace(
                     get_device_properties=lambda _: props))
-                self_obj = SimpleNamespace(_weights_processed=False, _prepared=None,
+                self_obj = owner(_weights_processed=False, _prepared=None,
                                            _graph_admitted=True,
                                            moe=SimpleNamespace(moe_backend='aiter', tp_size=tp))
                 layer = SimpleNamespace(w13_weight_packed=SimpleNamespace(device='cuda:0'))
@@ -80,8 +83,8 @@ class WorkerQualificationTests(unittest.TestCase):
                         method(self_obj, layer)
 
     def test_eager_postload_does_not_query_graph_worker_properties(self):
-        method, reached = postload_prefix()
-        self_obj = SimpleNamespace(_weights_processed=False, _prepared=None,
+        method, reached, owner = postload_prefix()
+        self_obj = owner(_weights_processed=False, _prepared=None,
                                    _graph_admitted=False,
                                    moe=SimpleNamespace(moe_backend='aiter', tp_size=8))
         layer = SimpleNamespace(w13_weight_packed=SimpleNamespace(device='cuda:0'))

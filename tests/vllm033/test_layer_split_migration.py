@@ -119,13 +119,24 @@ def test_empty_rank_collectives_precede_official_query_filter(split, monkeypatch
     assert torch.count_nonzero(output) == 0
 
 
-def test_new_profile_worker_inherits_cache_localization():
+def test_new_profile_worker_delegates_cache_localization(split, monkeypatch):
     from hcu_adapter.bridges.vllm_worker import Worker
     from hcu_vllm_das.dsv41.worker import HcuDSV41PcpWorker
-    assert HcuDSV41PcpWorker.initialize_from_config is Worker.initialize_from_config
+    worker = object.__new__(HcuDSV41PcpWorker)
+    worker.vllm_config = split
+    calls = []
+    cache, result = object(), object()
+
+    def initialize(self, config):
+        calls.append((self, config))
+        return result
+
+    monkeypatch.setattr(Worker, "initialize_from_config", initialize)
+    assert worker.initialize_from_config(cache) is result
+    assert calls == [(worker, cache)]
 
 
-def test_replay_auto_and_official_deepgemm_are_admitted_but_megamoe_refuses(split, monkeypatch):
+def test_replay_admits_auto_official_deepgemm_and_pcp8_megamoe(split, monkeypatch):
     from compressed_tensors.quantization import QuantizationStrategy
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -155,5 +166,8 @@ def test_replay_auto_and_official_deepgemm_are_admitted_but_megamoe_refuses(spli
     from hcu_vllm_das.moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
     assert type(create_channel_fp8_moe_method(weights, inputs, moe)) is HcuDSV41DeepGemmMethod
     moe.moe_backend = 'deep_gemm_mega_moe'
-    with pytest.raises(ValueError, match='does not support SWA bounded replay'):
+    method = create_channel_fp8_moe_method(weights, inputs, moe)
+    assert type(method) is dsv41_megamoe.HcuDSV41MegaMoEMethod
+    parallel.ep_size = 4
+    with pytest.raises(ValueError, match='PCP8/EP8'):
         create_channel_fp8_moe_method(weights, inputs, moe)
