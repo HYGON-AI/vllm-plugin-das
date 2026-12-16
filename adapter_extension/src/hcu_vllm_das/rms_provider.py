@@ -11,12 +11,24 @@ from .extension import DasExtensionError
 
 _ACTION = "das-lightop-rms-provider"
 _lifecycle = ProcessLocalLifecycle(runtime_action=_ACTION, error_type=DasExtensionError)
-_provider = None
+_providers = {}
+_GEMMA_ACTION = "das-lightop-gemma-provider"
+_gemma_lifecycle = ProcessLocalLifecycle(
+    runtime_action=_GEMMA_ACTION, error_type=DasExtensionError)
+_GATED_ACTION = "das-lightop-gated-rms-provider"
+_gated_lifecycle = ProcessLocalLifecycle(
+    runtime_action=_GATED_ACTION, error_type=DasExtensionError)
 
 
-def get_provider(importer, validate):
+def get_provider(importer, validate, *, capability="rms"):
+    """Admit each API set independently; an earlier API cannot validate another."""
+    action, lifecycle = {
+        "rms": (_ACTION, _lifecycle),
+        "gemma": (_GEMMA_ACTION, _gemma_lifecycle),
+        "gated": (_GATED_ACTION, _gated_lifecycle),
+    }[capability]
+
     def resolve():
-        global _provider
         try:
             candidate = importer("lightop.norm")
         except Exception as error:
@@ -24,12 +36,15 @@ def get_provider(importer, validate):
                 f"cannot import required LightOp norm module: {error}"
             ) from error
         validate(candidate)
-        _provider = candidate
+        _providers[capability] = candidate
 
-    _lifecycle.run_once(_ACTION, resolve)
-    return _provider
+    check_provider_health()
+    lifecycle.run_once(action, resolve)
+    return _providers[capability]
 
 
 def check_provider_health() -> None:
     """Report prior resolution failures without loading or repairing a provider."""
     _lifecycle.require_runtime_healthy()
+    _gemma_lifecycle.require_runtime_healthy()
+    _gated_lifecycle.require_runtime_healthy()
