@@ -21,7 +21,7 @@ from .model import prepare_ple, private_buffers, quant_layout, rollback_model_on
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
     attention_layout, bias_layout, changed_biases, defer_checkpoint, embedding_layout, hash_checkpoint,
-    model_identity, multimodal_layout, pp_layer_range, rotary_signature,
+    close_entries, model_identity, multimodal_layout, pp_layer_range, rotary_signature,
     secondary_identity, secondary_sources,
 )
 
@@ -72,21 +72,24 @@ def export_entries(
             aliases[name] = canonical
             return
         canonical_by_id[id(tensor)] = name
-        entry = TensorEntry.from_tensor(tensor, kind)
+        entry = entries[name] = TensorEntry.from_tensor(tensor, kind)
         if kind == "buffer":
             prefix, _, leaf = name.rpartition(".")
             if "cos_sin_" in leaf:
                 entry.rotary_signature = rotary_signature(model.get_submodule(prefix))
-        entries[name] = entry
 
-    for name, param in model.named_parameters(remove_duplicate=False):
-        _add(name, param, "param")
-    # named_buffers includes non-persistent buffers (e.g. rotary embedding
-    # caches) that state_dict would miss.
-    for name, buffer in _cacheable_buffers(model):
-        if name in entries or name in aliases:
-            continue
-        _add(name, buffer, "buffer")
+    try:
+        for name, param in model.named_parameters(remove_duplicate=False):
+            _add(name, param, "param")
+        # named_buffers includes non-persistent buffers (e.g. rotary embedding
+        # caches) that state_dict would miss.
+        for name, buffer in _cacheable_buffers(model):
+            if name in entries or name in aliases:
+                continue
+            _add(name, buffer, "buffer")
+    except BaseException:
+        close_entries(entries)
+        raise
     return entries, aliases
 
 
@@ -303,21 +306,26 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             return
         gpu_uuid = get_current_device_uuid()
         entries, aliases = export_entries(self.model)
-        send_msg(
-            conn,
-            {
-                "status": "ok",
-                "entries": entries,
-                "aliases": aliases,
-                "attrs": export_model_attrs(self.model),
-                "loaded_rope_hash": loaded_rope,
-                "loaded_attention_layout": resolved,
-                "quant_changes": ({} if request.get("is_reload")
-                                  else getattr(self, "_quant_changes", {})),
-                "gpu_uuid": gpu_uuid,
-                "daemon_generation": self.generation,
-            },
-        )
+        try:
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "entries": entries,
+                    "aliases": aliases,
+                    "attrs": export_model_attrs(self.model),
+                    "loaded_rope_hash": loaded_rope,
+                    "loaded_attention_layout": resolved,
+                    "quant_changes": ({} if request.get("is_reload")
+                                      else getattr(self, "_quant_changes", {})),
+                    "gpu_uuid": gpu_uuid,
+                    "daemon_generation": self.generation,
+                },
+            )
+        except BaseException:
+            close_entries(entries)
+            raise
+        # Once the frame is sent, only the consumer may release its counters.
         for tensor in entries.values():
             if tensor.host_weight is not None:
                 tensor.host_weight.send(conn)

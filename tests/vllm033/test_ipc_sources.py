@@ -2108,3 +2108,197 @@ def test_device_rebuild_metadata_before_open():
     entry.cpu_tensor = torch.zeros(4, 8)
     with pytest.raises(CacheConfigMismatchError, match="storage"):
         entry.layout()
+
+
+def test_reload_interleaved_views():
+    storage = torch.empty(12)
+    # The spans intersect but the selected storage offsets are disjoint.
+    assert ipc_loader._writable_layout(storage.as_strided((3, 2), (2, 3)))
+    assert not ipc_loader._writable_layout(storage.as_strided((3, 2), (2, 4)))
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("fault", [
+    "expand", "meta", "overlap", "rebuild", "source_meta", "shared_view", "replace", "ok",
+])
+def test_reload_stages_all_sources(pair, tmp_path, monkeypatch, mode, cached, fault):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    pair.layer.first = torch.nn.Parameter(torch.ones(1))
+    pair.layer.register_buffer("last", torch.full((2, 2), 2.), persistent=False)
+    owner, client = pair.start(mode=mode)
+    if cached:
+        client._cache_key = owner.cache_key
+    target = torch.nn.Module()
+    target.first = torch.nn.Parameter(torch.full((1,), 7.))
+    last = torch.full((2, 2), 8.).t()
+    if fault == "meta":
+        last = last.to("meta")
+    elif fault == "expand":
+        last = last[:1].expand(2, 2)
+    elif fault == "overlap":
+        last = last.as_strided((2, 2), (1, 1))
+    elif fault == "shared_view":
+        last = torch.full((5,), 8.)[:4].view(2, 2)
+    target.register_buffer("last", last, persistent=False)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    rebuild = daemon.TensorEntry.rebuild
+
+    def open_tensor(entry, device):
+        if entry.kind == "buffer":
+            if fault == "rebuild":
+                raise RuntimeError("cannot open last")
+            if fault == "source_meta":
+                return torch.empty_like(last, device="meta")
+            if fault == "shared_view":
+                return last.as_strided((2, 2), (2, 1), 1)
+            if fault == "replace":
+                torch.save({"w": torch.ones(2)}, tmp_path / "new")
+                (tmp_path / "new").replace(tmp_path / "model.bin")
+        return rebuild(entry, device)
+
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", open_tensor)
+    if fault == "ok":
+        client.load_weights(target, pair.config)
+        assert target.first.item() == 1 and torch.all(last == 2)
+        return
+    with pytest.raises(RuntimeError if fault == "rebuild" else CacheConfigMismatchError,
+                       match="Checkpoint" if fault == "replace" else "last"):
+        client.load_weights(target, pair.config)
+    assert target.first.item() == 7
+    assert last.is_meta or torch.all(last == 8)
+    assert client._reload_entries is None
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fault", ["constructor", "layout", "reload", "uuid"])
+def test_rejected_device_entries_released_once(pair, tables, monkeypatch, mode, fault):
+    owner, client = pair.start(fmt="pt", mode=mode, fallback=True)
+    # Use PyTorch's reduction tuple with inert IDs and no actual device import.
+    events = []
+
+    def release(cls, handle, offset, *, device):
+        events.append(("counter", offset))
+
+    monkeypatch.setattr(torch.TypedStorage, "_release_ipc_counter", classmethod(release))
+    monkeypatch.setattr(client, "_send_release", lambda: events.append(("daemon", None)))
+    export = daemon.export_entries
+
+    def fake_device(model):
+        entries, aliases = export(model)
+        for i, entry in enumerate(entries.values()):
+            tensor, entry.cpu_tensor = entry.cpu_tensor, None
+            entry.ipc_args = (torch.Tensor, tensor.shape, tensor.stride(), 0,
+                              torch.TypedStorage, tensor.dtype, 0, b"storage", tensor.nbytes,
+                              0, False, b"counter", i, None, False)
+        return entries, aliases
+
+    def fail(*args, **kwargs):
+        raise CacheConfigMismatchError("before import")
+
+    monkeypatch.setattr(daemon, "export_entries", fake_device)
+    if fault == "constructor":
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", fail)
+    elif fault == "uuid":
+        monkeypatch.setattr(client, "_check_gpu_uuid", fail)
+    else:
+        owner.model.lookup = torch.ones(5)
+    if fault == "reload":
+        with pytest.raises(CacheConfigMismatchError, match="lookup"):
+            client.load_weights(tables(pair.config), pair.config)
+    else:
+        assert client.load_model(pair.runtime, pair.config).first.item() == 2
+    expected = [("counter", i) for i in range(5)]
+    if mode == "copy" and fault in ("constructor", "layout"):
+        expected.append(("daemon", None))
+    assert events == expected
+
+
+def _device_entry(offset):
+    from hcu_vllm_das.strict_preload.protocol import TensorEntry
+
+    args = (torch.Tensor, (1,), (1,), 0, torch.TypedStorage, torch.float32,
+            3, b"test-storage", 4, 0, False, b"test-counter", offset, None, False)
+    return TensorEntry("param", ipc_args=args, tensor_shape=(1,))
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("fault", ["view", "ok", "open"])
+def test_pytorch_device_transfer_ownership(monkeypatch, fault, cached):
+    # Run PyTorch's rebuild_cuda_tensor and real tensor-view creation on
+    # CPU storage. Stub only the device/storage calls and cache contents.
+    from torch.multiprocessing import reductions
+    from hcu_vllm_das.strict_preload.protocol import close_entries
+
+    events = []
+    value = torch.tensor([17.])
+    storage = value.untyped_storage()
+
+    def release(cls, handle, offset, *, device):
+        events.append(("release", offset, device))
+
+    def acquire(cls, device, handle, size, offset, counter, index, *args):
+        if fault == "open":
+            raise RuntimeError("cannot open")
+        events.append(("storage", index, device))
+        return storage
+
+    def fail_view(*args):
+        raise RuntimeError("invalid view")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: None)
+    monkeypatch.setattr(torch.TypedStorage, "_new_shared_cuda", classmethod(acquire))
+    monkeypatch.setattr(torch.TypedStorage, "_release_ipc_counter", classmethod(release))
+    monkeypatch.setattr(reductions, "shared_cache", {})
+    monkeypatch.setattr(reductions, "storage_from_cache",
+                        lambda cls, key: storage if cached else None)
+    entries = {"first": _device_entry(0), "unopened": _device_entry(1)}
+    if fault == "view":
+        monkeypatch.setattr(torch._utils, "_rebuild_tensor", fail_view)
+        with pytest.raises(RuntimeError, match="invalid view"):
+            entries["first"].rebuild(2)
+    elif fault == "open" and not cached:
+        with pytest.raises(RuntimeError, match="cannot open"):
+            entries["first"].rebuild(2)
+    else:
+        assert entries["first"].rebuild(2).item() == 17
+    close_entries(entries)
+    close_entries(entries)
+    first = ("release", 0, 2) if cached else ("storage", 0, 2)
+    if fault == "open" and not cached:
+        first = ("release", 0, 3)
+    assert events == [first, ("release", 1, 3)]
+
+
+@pytest.mark.parametrize("failure", ["export", "send", "sent"])
+def test_producer_owns_device_references_until_send(pair, tables, monkeypatch, failure):
+    owner, _ = pair.start(fmt="pt")
+    released = []
+    exported = []
+
+    def device_entry(cls, tensor, kind):
+        if failure == "export" and len(exported) == 2:
+            raise RuntimeError("failed export")
+        exported.append(tensor)
+        return _device_entry(len(exported) - 1)
+
+    def send(conn, response):
+        if failure == "send":
+            raise RuntimeError("failed send")
+
+    def release(cls, handle, offset, *, device):
+        released.append(offset)
+
+    monkeypatch.setattr(daemon.TensorEntry, "from_tensor", classmethod(device_entry))
+    monkeypatch.setattr(torch.TypedStorage, "_release_ipc_counter", classmethod(release))
+    monkeypatch.setattr(daemon, "send_msg", send)
+    request = {"cache_key": owner.cache_key, "mode": "copy"}
+    if failure == "sent":
+        owner._handle_get_state(None, request)
+        assert len(exported) == 5 and not released
+    else:
+        with pytest.raises(RuntimeError, match="failed " + failure):
+            owner._handle_get_state(None, request)
+        assert released == list(range(2 if failure == "export" else 5))

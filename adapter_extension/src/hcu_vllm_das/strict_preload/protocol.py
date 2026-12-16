@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Additional identity and descriptor fields for the HCU IPC pair."""
 import json
+import logging
 import os
 import socket
 import struct
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from torch.multiprocessing.reductions import rebuild_cuda_tensor
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import LoadConfig, ModelConfig
 from vllm.config.utils import normalize_value
@@ -520,7 +522,50 @@ class TensorEntry(native.TensorEntry):
     def rebuild(self, device_index):
         if self.host_weight is not None:
             return self.host_weight.rebuild()
-        return super().rebuild(device_index)
+        if self.ipc_args is None:
+            return super().rebuild(device_index)
+        args = list(self.ipc_args)
+        args[6] = device_index
+        if args[7] is not None and args[8]:
+            # Observe PyTorch's storage handoff, not just successful tensor
+            # construction: rebuilding a view can fail *after* that handoff.
+            args[4] = _StorageTransfer(self, args[4])
+        return rebuild_cuda_tensor(*args)
+
+    def close(self):
+        if self.host_weight is not None:
+            self.host_weight.close()
+        args, self.ipc_args = self.ipc_args, None
+        if args is not None and args[7] is not None and args[8]:
+            # Unopened reduction: return its single producer reference just
+            # as rebuild_cuda_tensor does on a storage-cache hit.
+            args[4]._release_ipc_counter(args[11], args[12], device=args[6])
+
+
+@dataclass
+class _StorageTransfer:
+    """Per-reduction hooks for the two ownership paths in rebuild_cuda_tensor."""
+
+    entry: TensorEntry
+    storage_cls: type
+
+    def _new_shared_cuda(self, *args):
+        storage = self.storage_cls._new_shared_cuda(*args)
+        self.entry.ipc_args = None  # storage's deleter now owns the reference
+        return storage
+
+    def _release_ipc_counter(self, *args, **kwargs):
+        self.storage_cls._release_ipc_counter(*args, **kwargs)
+        self.entry.ipc_args = None  # existing storage was reused
+
+
+def close_entries(entries):
+    """Drain every pending reference without masking the original error."""
+    for name, entry in entries.items():
+        try:
+            entry.close()
+        except Exception:
+            logging.getLogger(__name__).exception("Failed to close IPC tensor %s", name)
 
 
 class WeightCacheState(NamedTuple):

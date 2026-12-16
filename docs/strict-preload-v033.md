@@ -69,7 +69,19 @@ The key includes linear bias switches (including `attention_bias`, `qkv_bias`
 and `mlp_bias`) on model, text and vision configurations. A mismatch prevents export. With fallback enabled
 the service loads its own configuration from disk. Before mapping or
 reloading, the consumer also checks bias presence on unquantized vLLM
-linear layers and PyTorch `Linear` modules. A failed reload leaves the existing parameters unchanged.
+linear layers and PyTorch `Linear` modules.
+
+The producer owns each device IPC counter until it sends the state frame.
+The consumer returns unopened counters on rejection, including before a
+copy-mode release. Once PyTorch opens or reuses storage it handles that
+counter. The consumer closes unused host descriptors on the same paths.
+
+Reload rejects meta destinations and views whose strides cannot guarantee
+non-overlapping writes. It opens and validates all source mappings, then
+rechecks checkpoint identity before the first copy. These checks and import
+failures leave the target unchanged. Staging keeps mappings, without a full
+backup of the model. A device failure during the copy phase requires
+discarding the model and restarting the engine.
 
 The key includes the resolved tie_word_embeddings flags on the model and
 text configs, along with Core's checkpoint-based untying decision. When

@@ -29,7 +29,7 @@ from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
-    embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range, rotary_signature,
+    close_entries, embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range, rotary_signature,
 )
 
 logger = init_logger(__name__)
@@ -165,12 +165,40 @@ def _check_embedding_aliases(model, state, model_config, *, initial=False):
         raise CacheConfigMismatchError("IPC embedding and output head aliases differ")
 
 
+def _writable_layout(tensor):
+    if tensor.is_meta or tensor.layout != torch.strided:
+        return False
+    if not tensor.numel() or tensor.is_contiguous():
+        return True
+    # Allow transposes and ordinary sliced views. Each varying dimension
+    # must span disjoint blocks of the lower-stride dimensions.
+    axes = sorted((stride, size) for stride, size in zip(tensor.stride(), tensor.shape)
+                  if size > 1)
+    span = 1
+    for stride, size in axes:
+        if stride == 0:
+            return False
+        if stride < span:
+            # Small interleaved views may still be disjoint. Bound the
+            # fallback so checking a weight matrix never enumerates its rows.
+            if tensor.numel() > 4096:
+                return False
+            offsets = {0}
+            for step, count in axes:
+                offsets = {base + i * step for base in offsets for i in range(count)}
+            return len(offsets) == tensor.numel()
+        span += (size - 1) * stride
+    return True
+
+
 def _check_tensor_layout(model, state, *, initial):
     """Preflight the entire local shard before Core registers or copies anything."""
     entries, aliases = state.entries, state.aliases
     expected = {}
     canonical = {}
     for name, module, tensor, layout in local_tensors(model):
+        if not initial and not _writable_layout(tensor):
+            raise CacheConfigMismatchError(f"Unwritable IPC reload target {name}")
         expected[name] = layout
         # Initial mapping can re-tie checkpoint weights, but it must not
         # split one target across two sources. Reload uses deduplicated names.
@@ -249,6 +277,7 @@ class IpcModelLoader(native.IpcModelLoader):
         self._mapping_config = model_config
         self._generation = state.daemon_generation
         self._watch_socket = state.watch_socket
+        release = False
         try:
             with rollback_model_on_error(vllm_config, model_config), _isolated_rope_cache():
                 prepare_ple(vllm_config, model_config)
@@ -263,20 +292,18 @@ class IpcModelLoader(native.IpcModelLoader):
                     model._hcu_ipc_generation = self._generation
                 return model
         except CacheConfigMismatchError:
-            # Core releases a fetched copy for generic failures only.
-            if self.fallback and self.mode == "copy":
-                self._send_release()
+            # Return pending references before asking the daemon to free
+            # its model. Native Core handles other copy-mode failures.
+            release = self.fallback and self.mode == "copy"
             raise
         finally:
             self._mapping_config = None
+            close_entries(state.entries)
+            if release:
+                self._send_release()
             if self._watch_socket is not None:
                 self._watch_socket.close()
                 self._watch_socket = None
-            # Failure before _apply_entries can retain the traceback and all
-            # of its unconsumed PLE descriptors until much later.
-            for entry in state.entries.values():
-                if entry.host_weight is not None:
-                    entry.host_weight.close()
 
     def load_weights(self, model, model_config):
         # A reload may use a fresh loader. Never copy a replacement daemon's
@@ -293,16 +320,57 @@ class IpcModelLoader(native.IpcModelLoader):
                     raise CacheConfigMismatchError("PP tower layout changed before IPC reload")
         self._generation = getattr(model, "_hcu_ipc_generation", None)
         self._reload_target = (model, model_config)
+        original_key = self._cache_key
         try:
-            return super().load_weights(model, model_config)
+            self._reload_weights(model, model_config)
+        except BaseException:
+            self._cache_key = original_key
+            raise
         finally:
             self._generation = None
             self._reload_target = None
             if self._reload_entries is not None:
-                for entry in self._reload_entries.values():
-                    if entry.host_weight is not None:
-                        entry.host_weight.close()
+                close_entries(self._reload_entries)
                 self._reload_entries = None
+
+    def _reload_weights(self, model, model_config):
+        # Core streams rebuild/copy pairs. Stage the mappings (not clones)
+        # so an import failure cannot leave a partially refreshed model.
+        device_index = torch.accelerator.current_device_index()
+        if self._cache_key is None:
+            runtime = get_current_vllm_config()
+            state = self._fetch_entries(
+                model_config, runtime.cache_config, runtime.parallel_config,
+                runtime.kernel_config, is_reload=True,
+            )
+        else:
+            state = self._state_for_key(self._cache_key, is_reload=True)
+        targets = dict(model.named_parameters(remove_duplicate=False))
+        targets.update(model.named_buffers(remove_duplicate=False))
+        staged = []
+        try:
+            for name, entry in state.entries.items():
+                target = targets[name]
+                source = entry.rebuild(device_index)
+                if (source.is_meta or source.layout != torch.strided
+                        or source.shape != target.shape or source.dtype != target.dtype):
+                    raise CacheConfigMismatchError(f"Invalid IPC reload source {name}")
+                if target.untyped_storage() is source.untyped_storage():
+                    # A zero-copy refresh can reopen the very same storage.
+                    if (target.stride() != source.stride()
+                            or target.storage_offset() != source.storage_offset()):
+                        raise CacheConfigMismatchError(f"Conflicting IPC reload views for {name}")
+                    continue
+                staged.append((target, source))
+            # A slow device import can outlive the selected checkpoint.
+            self._check_sources(model, model_config, self._cache_key)
+            with torch.inference_mode():
+                for target, source in staged:
+                    target.copy_(source)
+        finally:
+            # A retained exception traceback must not pin the opened sources.
+            source = None
+            staged.clear()
 
     def _state_for_key(self, cache_key, *, is_reload=False):
         target = self._reload_target if is_reload else None
@@ -321,7 +389,6 @@ class IpcModelLoader(native.IpcModelLoader):
             if getattr(model, "_hcu_ipc_pp_layers", cache_key.pp_layers) != cache_key.pp_layers:
                 raise CacheConfigMismatchError("PP layer range changed before IPC reload")
         state = super()._state_for_key(cache_key, is_reload=is_reload)
-        # Both native reload paths copy entries directly after this call.
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
@@ -472,30 +539,30 @@ class IpcModelLoader(native.IpcModelLoader):
                 raise WeightCacheUnavailableError(
                     f"Weight cache daemon error: {response.get('message')}"
                 )
-            generation = response.get("daemon_generation")
-            if not isinstance(generation, str) or not generation:
-                raise CacheConfigMismatchError(
-                    "Weight cache daemon did not identify the exported generation"
-                )
-            if is_reload and self._generation is not None and generation != self._generation:
-                raise CacheConfigMismatchError("IPC reload changed daemon generation")
-            self._check_gpu_uuid(response.get("gpu_uuid"))
-            entries = response["entries"]
-            if self.mode == "copy" and any(
-                entry.host_weight is not None for entry in entries.values()
-            ):
-                raise UnsupportedWeightCacheModeError(
-                    "Pinned host weights require zero_copy IPC mode"
-                )
+            entries = response.get("entries", {})
             try:
+                generation = response.get("daemon_generation")
+                if not isinstance(generation, str) or not generation:
+                    raise CacheConfigMismatchError(
+                        "Weight cache daemon did not identify the exported generation"
+                    )
+                if is_reload and self._generation is not None and generation != self._generation:
+                    raise CacheConfigMismatchError("IPC reload changed daemon generation")
+                self._check_gpu_uuid(response.get("gpu_uuid"))
+                if "entries" not in response:
+                    raise CacheConfigMismatchError("Missing IPC tensor entries")
+                if self.mode == "copy" and any(
+                    entry.host_weight is not None for entry in entries.values()
+                ):
+                    raise UnsupportedWeightCacheModeError(
+                        "Pinned host weights require zero_copy IPC mode"
+                    )
                 for tensor in entries.values():
                     if tensor.host_weight is not None:
                         tensor.host_weight.receive(conn)
                 watch = conn.dup() if self.mode == "zero_copy" and not is_reload else None
             except BaseException:
-                for tensor in entries.values():
-                    if tensor.host_weight is not None:
-                        tensor.host_weight.close()
+                close_entries(entries)
                 raise
         if is_reload:
             self._reload_entries = entries
