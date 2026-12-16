@@ -228,7 +228,7 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
-def _config_scopes(config):
+def config_scopes(config):
     hf = getattr(config, "hf_config", None)
 
     def nested(name):
@@ -268,7 +268,7 @@ def attention_layout(config) -> str:
         "use_qk_norm", "qk_norm", "use_head_wise_attn_gate",
     )
     layout = {}
-    for scope, cfg in _config_scopes(config):
+    for scope, cfg in config_scopes(config):
         if cfg is None:
             continue
         values = {}
@@ -307,7 +307,7 @@ def bias_layout(config) -> tuple[tuple[str, str, bool | None], ...]:
     }
     missing = object()
     result = []
-    for scope, cfg in _config_scopes(config):
+    for scope, cfg in config_scopes(config):
         fields = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", {})
         names = switches.union(k for k in fields if isinstance(k, str) and k.endswith("_bias"))
         for name in sorted(names):

@@ -52,7 +52,10 @@ The key also checks attention geometry, including query and KV head counts,
 head widths, output gating and ordered layer types. The Qwen3.5 output gate
 defaults to enabled. A change in Gemma3 layer order can swap local and global
 RoPE tables of identical shape. Draft models that inherit the target layer
-order must also agree after construction.
+order must also agree after construction. Failed attempts restore the original
+layer lists and RoPE settings before retrying. This ensures Cohere EAGLE
+prepends the target layers only once on disk fallback. Successful IPC loads
+keep the resolved layout for reload checks.
 
 Before mapping or reloading, the consumer checks unquantized QKV projection
 shapes and compares Core's post-construction RoPE fingerprint, per-layer

@@ -1577,9 +1577,206 @@ def test_draft_inherited_layer_types(pair, qkv, monkeypatch, same):
         prefix[:] = ["full_attention"]
         with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
             client.load_model(pair.runtime, pair.config)
+        assert text.layer_types == ["full_attention"]
         return
     model = client.load_model(pair.runtime, pair.config)
     client.load_weights(model, pair.config)
     text.layer_types.reverse()
     with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
         client.load_weights(model, pair.config)
+
+
+@pytest.fixture
+def cohere_draft(pair, tmp_path, linear_ipc, rotary, monkeypatch):
+    from transformers import Cohere2Config
+    from vllm.config import CompilationMode, get_current_vllm_config
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.models import cohere_eagle, commandr
+    from vllm.transformers_utils.configs.eagle import EAGLEConfig
+
+    # Keep the real EAGLE prefix construction, absolute indices, projection
+    # and RoPE. Return the Q sent to the backend so rotation is observable.
+    class Query(torch.nn.Module):
+        def forward(self, q, k, v):
+            return q
+
+    class Output(torch.nn.Module):
+        def forward(self, x):
+            return x, None
+
+    def unused(*args, **kwargs):
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(commandr, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(commandr, "Attention", lambda *a, **kw: Query())
+    monkeypatch.setattr(commandr, "RowParallelLinear", lambda *a, **kw: Output())
+    monkeypatch.setattr(commandr, "CohereMLP", unused)
+    monkeypatch.setattr(commandr, "select_norm_impl", lambda cfg: (unused, 1e-6))
+    for name in ("VocabParallelEmbedding", "ReplicatedLinear", "LayerNorm"):
+        monkeypatch.setattr(cohere_eagle, name, unused)
+    monkeypatch.setattr(cohere_eagle, "get_draft_quant_config", lambda runtime: None)
+
+    text = Cohere2Config(
+        architectures=["CohereForCausalLM"], vocab_size=16, hidden_size=16,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=8, max_position_embeddings=128, layer_types=["full_attention"],
+        sliding_window=64, intermediate_size=32,
+    )
+    draft = pair.config
+    draft.hf_config = EAGLEConfig(model=text)
+    draft.hf_text_config = text
+    target = NS(layer_types=["full_attention"])
+    pair.runtime.model_config = NS(hf_text_config=target, dtype=torch.float32, is_moe=False)
+    pair.runtime.speculative_config = NS(draft_model_config=draft)
+    pair.runtime.compilation_config = copy.copy(get_current_vllm_config().compilation_config)
+    pair.runtime.compilation_config.mode = CompilationMode.NONE
+    path = tmp_path / "model.bin"
+    torch.save(torch.ones(32, 16) / 16, path)
+
+    def create(config):
+        runtime = copy.copy(pair.runtime)
+        runtime.speculative_config = NS(draft_model_config=config)
+        return cohere_eagle.CohereEagleModel(vllm_config=runtime, start_layer_id=1)
+
+    def load(model, config):
+        param = model.layers[0].self_attn.qkv_proj.weight
+        param.weight_loader(param, torch.load(path, weights_only=True))
+
+    disk = linear_ipc(create, load)
+
+    def start(**kwargs):
+        # The daemon and engine must not share mutable HF configuration.
+        pair.runtime.speculative_config = NS(draft_model_config=copy.deepcopy(draft))
+        owner, client = pair.start(draft=True, **kwargs)
+        pair.runtime.speculative_config = NS(draft_model_config=draft)
+        rotary._ROPE_DICT.clear()
+        return owner, client
+
+    def run(model):
+        attn = model.layers[0].self_attn
+        return attn(torch.tensor([0, 23]), torch.ones(2, 16))
+
+    return NS(start=start, disk=disk, target=target, run=run)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("failure", ["layout", "qkv", "constructor", "postprocess", None])
+def test_cohere_draft_retry(pair, cohere_draft, monkeypatch, mode, fallback, failure):
+    case = cohere_draft
+    draft = pair.config
+    original = draft.hf_config.layer_types
+    if failure != "layout":
+        case.target.layer_types = ["sliding_attention"]
+    owner, client = case.start(mode=mode, fallback=fallback)
+    case.target.layer_types = ["sliding_attention"]
+    reference = case.disk(copy.deepcopy(draft))
+    if failure == "qkv":
+        proj = owner.model.layers[0].self_attn.qkv_proj
+        proj.weight = torch.nn.Parameter(torch.ones(48, 16))
+    if failure == "constructor":
+        initialize = ipc_loader.native.initialize_model
+
+        def fail(**kwargs):
+            initialize(**kwargs)
+            raise RuntimeError("constructor failure")
+
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", fail)
+    if failure == "postprocess":
+        def fail(*args):
+            raise RuntimeError("postprocess failure")
+
+        monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", fail)
+
+    if failure and not fallback:
+        expected = {
+            "layout": "attention_layout", "qkv": "qkv_proj.weight",
+            "constructor": "constructor failure", "postprocess": "postprocess failure",
+        }
+        error = CacheConfigMismatchError if failure in ("layout", "qkv") else RuntimeError
+        with pytest.raises(error, match=expected[failure]):
+            client.load_model(pair.runtime, draft)
+        assert draft.hf_config.layer_types is original
+        assert original == ["full_attention"]
+        model = case.disk(draft)
+    else:
+        model = client.load_model(pair.runtime, draft)
+        assert (client._cache_key is not None) == (failure is None)
+        if failure is None:
+            client.load_weights(model, draft)
+
+    assert draft.hf_config.layer_types == reference.config.layer_types == [
+        "sliding_attention", "full_attention",
+    ]
+    assert draft.hf_text_config.layer_types == ["full_attention"]
+    assert case.target.layer_types == ["sliding_attention"]
+    assert model.layers[0].self_attn.sliding_window is None
+    torch.testing.assert_close(case.run(model), case.run(reference))
+
+
+def test_cohere_retry_after_disk_failure(pair, cohere_draft, monkeypatch):
+    draft = pair.config
+    original = draft.hf_config.layer_types
+    _, client = cohere_draft.start(fallback=True)
+    cohere_draft.target.layer_types = ["sliding_attention"]
+    disk = DefaultModelLoader.load_model
+
+    def fail(*args, **kwargs):
+        disk(*args, **kwargs)
+        raise RuntimeError("disk failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DefaultModelLoader, "load_model", fail)
+        with pytest.raises(RuntimeError, match="disk failure"):
+            client.load_model(pair.runtime, draft)
+    assert draft.hf_config.layer_types is original
+    assert original == ["full_attention"]
+    model = client.load_model(pair.runtime, draft)
+    assert model.config.layer_types == ["sliding_attention", "full_attention"]
+    assert model.layers[0].self_attn.sliding_window is None
+
+
+def test_cohere_retry_after_preload_failure(pair, cohere_draft, monkeypatch):
+    original = pair.config.hf_config.layer_types
+    cohere_draft.target.layer_types = ["sliding_attention"]
+
+    def fail(*args):
+        raise RuntimeError("checkpoint failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pair.loader, "load_weights", fail)
+        with pytest.raises(RuntimeError, match="checkpoint failure"):
+            pair.start(draft=True)
+    assert pair.config.hf_config.layer_types is original
+    assert original == ["full_attention"]
+    owner, _ = pair.start(draft=True)
+    assert owner.model.config.layer_types == ["sliding_attention", "full_attention"]
+
+
+def test_layout_rollback_preserves_shared_containers():
+    from hcu_vllm_das.strict_preload.model import rollback_layout_on_error
+
+    layers = ["full_attention"]
+    factors = [1, 2]
+    rope = {"long_factor": factors}
+    text = {"layer_types": layers, "rope_parameters": rope}
+    hf = NS(text_config=text, layer_types=layers, rope_scaling=rope)
+    config = NS(hf_config=hf, hf_text_config=text)
+    with pytest.raises(RuntimeError, match="construction failure"):
+        with rollback_layout_on_error(config):
+            layers.insert(0, "sliding_attention")
+            hf.layer_types = []
+            text["mtp_layer_types"] = []
+            del hf.rope_scaling
+            factors.reverse()
+            rope.clear()
+            rope["theta"] = 10000
+            raise RuntimeError("construction failure")
+    assert hf.layer_types is text["layer_types"] is layers
+    assert layers == ["full_attention"]
+    assert "mtp_layer_types" not in text
+    assert hf.rope_scaling is text["rope_parameters"] is rope
+    assert rope == {"long_factor": [1, 2]}
+    assert rope["long_factor"] is factors

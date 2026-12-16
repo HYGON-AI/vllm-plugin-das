@@ -1,10 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model-local storage for strict IPC. No changes to the Core model files."""
 import threading
+from contextlib import contextmanager
 
 import torch
 
 from .host_weights import allocate_host_weight, is_exporting_host_weights
+
+
+@contextmanager
+def rollback_layout_on_error(model_config):
+    """Undo constructor edits before a failed attempt can be retried."""
+    from .protocol import config_scopes
+
+    # Cohere EAGLE replaces hf_config.layer_types, which need not be the
+    # text config's list. Other constructors edit nested RoPE data in place.
+    fields = ("layer_types", "mlp_layer_types", "mtp_layer_types",
+              "mtp_mlp_layer_types", "rope_parameters", "rope_scaling")
+    owners, containers = {}, {}
+
+    def remember(value):
+        if not isinstance(value, (dict, list)) or id(value) in containers:
+            return
+        containers[id(value)] = (value, value.copy())
+        for child in value.values() if isinstance(value, dict) else value:
+            remember(child)
+
+    for _, cfg in config_scopes(model_config):
+        attrs = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", None)
+        if attrs is None or id(attrs) in owners:
+            continue
+        saved = {name: attrs[name] for name in fields if name in attrs}
+        owners[id(attrs)] = (attrs, saved)
+        for value in saved.values():
+            remember(value)
+    try:
+        yield
+    except BaseException:
+        # Preserve aliases held by the runner, other configs and HF wrappers.
+        for value, saved in containers.values():
+            if isinstance(value, list):
+                value[:] = saved
+            else:
+                for key in value.keys() - saved.keys():
+                    del value[key]
+                value.update(saved)
+        for attrs, saved in owners.values():
+            for name in fields:
+                if name in saved:
+                    attrs[name] = saved[name]
+                else:
+                    attrs.pop(name, None)
+        raise
 
 
 def _belongs_to(module, name):

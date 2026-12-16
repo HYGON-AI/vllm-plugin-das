@@ -21,7 +21,9 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
     CacheConfigMismatchError, WeightCacheUnavailableError, hash_rope_parameters, recv_msg, send_msg,
 )
 
-from .model import prepare_ple, private_buffers, restore_private_state
+from .model import (
+    prepare_ple, private_buffers, restore_private_state, rollback_layout_on_error,
+)
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
@@ -196,7 +198,8 @@ class IpcModelLoader(native.IpcModelLoader):
         # Mapping can fail after a successful fetch. A disk model must not
         # inherit a cached IPC identity for subsequent in-place reloads.
         self._cache_key = None
-        return super()._fallback_load(vllm_config, model_config, prefix)
+        with rollback_layout_on_error(model_config), _model_registration(vllm_config):
+            return super()._fallback_load(vllm_config, model_config, prefix)
 
     def load_model(self, vllm_config, model_config, prefix=""):
         self._cache_key = None
@@ -218,7 +221,11 @@ class IpcModelLoader(native.IpcModelLoader):
         self._generation = state.daemon_generation
         self._watch_socket = state.watch_socket
         try:
-            with _model_registration(vllm_config), _isolated_rope_cache():
+            with (
+                rollback_layout_on_error(model_config),
+                _model_registration(vllm_config),
+                _isolated_rope_cache(),
+            ):
                 prepare_ple(vllm_config, model_config)
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
