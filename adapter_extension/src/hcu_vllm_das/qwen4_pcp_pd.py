@@ -31,8 +31,8 @@ from .qwen4_pcp_config import qwen4_gdn_head_size
 
 logger = logging.getLogger(f"vllm.{__name__}")
 
-# (conv_shape, conv_element_bytes, ssm_shape, ssm_element_bytes)
-GDNLayout = tuple[list[int], int, list[int], int]
+# (conv_shape, conv_element_bytes, ssm_shape, ssm_element_bytes, conv_dtype, ssm_dtype)
+GDNLayout = tuple[list[int], int, list[int], int, str, str]
 
 _PATCH_MARKER = "_hcu_qwen4_pcp_mooncake_patched"
 _REMOTE_PCP_SIZE: ContextVar[int] = ContextVar(
@@ -67,8 +67,14 @@ def gdn_transfer_segments(
         for size in (source_size, destination_size)
     ):
         raise ValueError("Qwen4 GDN channels do not divide across PCP ranks")
-    sc, sc_bytes, ss, ss_bytes = source
-    dc, dc_bytes, ds, ds_bytes = destination
+    if len(source) != 6 or len(destination) != 6:
+        raise ValueError("Qwen4 GDN transfer requires conv and SSM dtype metadata")
+    sc, sc_bytes, ss, ss_bytes, sc_dtype, ss_dtype = source
+    dc, dc_bytes, ds, ds_bytes, dc_dtype, ds_dtype = destination
+    if not sc_dtype or sc_dtype != dc_dtype:
+        raise ValueError(f"Qwen4 GDN conv dtype mismatch: {sc_dtype} vs {dc_dtype}")
+    if not ss_dtype or ss_dtype != ds_dtype:
+        raise ValueError(f"Qwen4 GDN SSM dtype mismatch: {ss_dtype} vs {ds_dtype}")
     if (
         len(sc) != 2
         or len(dc) != 2
@@ -197,31 +203,14 @@ def _validate_bootstrap_worker_topology(
         raise ValueError("Mooncake bootstrap returned an invalid worker address")
 
 
-def _gdn_layouts_cache_key(layouts: dict[str, Any] | None) -> tuple:
-    """Canonical hashable key for per-layer GDN conv/SSM shapes and element sizes."""
-    if not layouts:
-        return ()
-    items = []
-    for layer_name in sorted(layouts):
-        layout = layouts[layer_name]
-        if isinstance(layout, (list, tuple)) and len(layout) == 4:
-            conv_shape, conv_bytes, ssm_shape, ssm_bytes = layout
-            items.append(
-                (
-                    layer_name,
-                    tuple(conv_shape)
-                    if isinstance(conv_shape, (list, tuple))
-                    else conv_shape,
-                    conv_bytes,
-                    tuple(ssm_shape)
-                    if isinstance(ssm_shape, (list, tuple))
-                    else ssm_shape,
-                    ssm_bytes,
-                )
-            )
-        else:
-            items.append((layer_name, repr(layout)))
-    return tuple(items)
+def _gdn_layouts_cache_key(layouts: dict[str, GDNLayout] | None) -> tuple:
+    """Include both dtype names: BF16 and FP16 have the same element size."""
+    return tuple(
+        (name, tuple(conv), cb, tuple(ssm), sb, conv_dtype, ssm_dtype)
+        for name, (conv, cb, ssm, sb, conv_dtype, ssm_dtype) in sorted(
+            (layouts or {}).items()
+        )
+    )
 
 
 def _build_qwen4_head_transfer_regions(
@@ -241,7 +230,7 @@ def _build_qwen4_head_transfer_regions(
     source_rank = int(getattr(worker, "pcp_rank", 0)) if source_size > 1 else 0
     dest_rank = int(getattr(meta, "qwen4_gdn_head_rank", 0)) if dest_size > 1 else 0
     source_layouts: dict[str, GDNLayout] = getattr(worker, "_qwen4_gdn_layouts", {})
-    dest_layouts: dict[str, GDNLayout] = getattr(meta, "qwen4_gdn_layouts", {}) or {}
+    dest_layouts: dict[str, GDNLayout] = getattr(meta, "qwen4_gdn_layouts_v2", {}) or {}
     hf_cfg = worker.model_config.hf_text_config
     keys = int(hf_cfg.linear_num_key_heads) * int(hf_cfg.linear_key_head_dim)
     values = int(hf_cfg.linear_num_value_heads) * int(hf_cfg.linear_value_head_dim)
@@ -257,7 +246,10 @@ def _build_qwen4_head_transfer_regions(
                 destinations.append(remote)
             continue
         if source is None or destination is None:
-            raise ValueError("Qwen4 PCP GDN transfer requires P/D state layouts")
+            raise ValueError(
+                "Qwen4 PCP GDN transfer requires P/D state layouts with conv "
+                f"and SSM dtype metadata for {local.layer_name}; upgrade both peers"
+            )
         for layout, region in ((source, local), (destination, remote)):
             content_bytes = prod(layout[0]) * layout[1] + prod(layout[2]) * layout[3]
             if content_bytes > region.kv_block_len:
@@ -423,9 +415,9 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         qwen4_gdn_head_size: int = 1
         qwen4_gdn_head_rank: int = 0
         remote_pcp_size: int = 1
-        qwen4_gdn_layouts: dict[str, tuple[list[int], int, list[int], int]] = (
-            msgspec.field(default_factory=dict)
-        )
+        # Use a distinct field so an older producer also sees a missing
+        # layout and rejects head resharding instead of trusting byte sizes.
+        qwen4_gdn_layouts_v2: dict[str, GDNLayout] = msgspec.field(default_factory=dict)
 
     mc_mod.MooncakeXferMetadata = Qwen4PCPMooncakeXferMetadata
 
@@ -545,7 +537,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             if isinstance(layer_spec, MambaSpec) and not getattr(
                 layer_spec, "tp_replicated", False
             ):
-                if len(layer_spec.shapes) != 2:
+                if len(layer_spec.shapes) != 2 or len(layer_spec.dtypes) != 2:
                     raise ValueError(
                         "Qwen4 PD expects conv and recurrent GDN states"
                     )
@@ -554,6 +546,8 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                     layer_spec.dtypes[0].itemsize,
                     list(layer_spec.shapes[1]),
                     layer_spec.dtypes[1].itemsize,
+                    str(layer_spec.dtypes[0]),
+                    str(layer_spec.dtypes[1]),
                 )
         return orig_register_kv(self, kv_caches)
 
@@ -676,7 +670,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             base_meta.qwen4_gdn_head_size = head_size
             base_meta.qwen4_gdn_head_rank = head_rank
             base_meta.remote_pcp_size = remote_pcp_size
-            base_meta.qwen4_gdn_layouts = layouts
+            base_meta.qwen4_gdn_layouts_v2 = layouts
             return base_meta
         fields = {
             name: getattr(base_meta, name)
@@ -687,7 +681,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             qwen4_gdn_head_size=head_size,
             qwen4_gdn_head_rank=head_rank,
             remote_pcp_size=remote_pcp_size,
-            qwen4_gdn_layouts=layouts,
+            qwen4_gdn_layouts_v2=layouts,
         )
 
     @wraps(orig_send_kv_to_decode)
@@ -741,8 +735,13 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             source_size,
             dest_size,
             int(getattr(meta, "qwen4_gdn_head_rank", 0)),
-            _gdn_layouts_cache_key(getattr(meta, "qwen4_gdn_layouts", None)),
+            _gdn_layouts_cache_key(getattr(self, "_qwen4_gdn_layouts", None)),
+            _gdn_layouts_cache_key(getattr(meta, "qwen4_gdn_layouts_v2", None)),
         )
+        # A full layout supersedes any earlier ACK for the same peer/id.
+        # Only a successful validation may enable subsequent compact pulls.
+        if meta.layout_id:
+            self._layout_by_peer.pop(self._peer_layout_key(meta), None)
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
             if cached[2] is None:

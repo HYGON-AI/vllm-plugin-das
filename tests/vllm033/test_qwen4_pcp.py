@@ -159,13 +159,14 @@ def test_qwen4_pcp_config_rejections(overrides, match, monkeypatch):
         qwen4_pcp_config.validate_qwen4_pcp(cfg)
 
 
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim_first", [False, True])
 @pytest.mark.parametrize(
     ("source_size", "dest_size"),
     [(2, 2), (4, 4), (4, 1), (4, 2), (2, 4), (1, 4)],
 )
 def test_gdn_transfer_segments_reconstructs_full_page(
-    dim_first, source_size, dest_size
+    dim_first, source_size, dest_size, ssm_dtype
 ):
     key_channels = 2048
     value_channels = 4096
@@ -178,7 +179,7 @@ def test_gdn_transfer_segments_reconstructs_full_page(
     full_k = torch.randn((window, key_channels), generator=rng, dtype=torch.bfloat16)
     full_v = torch.randn((window, value_channels), generator=rng, dtype=torch.bfloat16)
     full_ssm = torch.randn(
-        (head_v, head_dim, head_dim), generator=rng, dtype=torch.float32
+        (head_v, head_dim, head_dim), generator=rng, dtype=ssm_dtype
     )
 
     def pack_rank_page(world, rank):
@@ -195,7 +196,10 @@ def test_gdn_transfer_segments_reconstructs_full_page(
         conv_bytes = conv.view(torch.uint8).reshape(-1)
         ssm_bytes = ssm.view(torch.uint8).reshape(-1)
         page = torch.cat((conv_bytes, ssm_bytes), dim=0)
-        layout = (list(conv.shape), conv.element_size(), list(ssm.shape), ssm.element_size())
+        layout = (
+            list(conv.shape), conv.element_size(), list(ssm.shape), ssm.element_size(),
+            str(conv.dtype), str(ssm.dtype),
+        )
         return page, layout
 
     src_pages = [pack_rank_page(source_size, r) for r in range(source_size)]
@@ -224,14 +228,14 @@ def test_gdn_transfer_segments_reconstructs_full_page(
 
 def test_gdn_transfer_segments_rejects_mismatches():
     # Window mismatch (MTP difference between P and D).
-    src = ([3, 2048], 2, [8, 128, 128], 4)
-    dst = ([6, 8192], 2, [32, 128, 128], 4)
+    src = ([3, 2048], 2, [8, 128, 128], 4, "torch.bfloat16", "torch.float32")
+    dst = ([6, 8192], 2, [32, 128, 128], 4, "torch.bfloat16", "torch.float32")
     with pytest.raises(ValueError, match="conv windows differ"):
         qwen4_pcp_pd.gdn_transfer_segments(src, dst, 4, 0, 1, 0, 2048, 4096)
 
     # Conv orientation mismatch.
-    src_df = ([2048, 4], 2, [8, 128, 128], 4)
-    dst_wf = ([4, 8192], 2, [32, 128, 128], 4)
+    src_df = ([2048, 4], 2, [8, 128, 128], 4, "torch.bfloat16", "torch.float32")
+    dst_wf = ([4, 8192], 2, [32, 128, 128], 4, "torch.bfloat16", "torch.float32")
     with pytest.raises(ValueError, match="matching conv state layouts"):
         qwen4_pcp_pd.gdn_transfer_segments(src_df, dst_wf, 4, 0, 1, 0, 2048, 4096)
 
@@ -252,8 +256,8 @@ def test_mooncake_qwen4_head_transfer_regions_handles_padded_pages():
         linear_num_value_heads=32,
         linear_value_head_dim=128,
     )
-    src_gdn = ([4, 2048], 2, [8, 128, 128], 4)
-    dst_gdn = ([4, 8192], 2, [32, 128, 128], 4)
+    src_gdn = ([4, 2048], 2, [8, 128, 128], 4, "torch.bfloat16", "torch.float32")
+    dst_gdn = ([4, 8192], 2, [32, 128, 128], 4, "torch.bfloat16", "torch.float32")
     src_content = 4 * 2048 * 2 + 8 * 128 * 128 * 4
     dst_content = 4 * 8192 * 2 + 32 * 128 * 128 * 4
 
@@ -269,7 +273,7 @@ def test_mooncake_qwen4_head_transfer_regions_handles_padded_pages():
         remote_tp_size=1,
         qwen4_gdn_head_size=1,
         qwen4_gdn_head_rank=0,
-        qwen4_gdn_layouts={"layer.1.gdn": dst_gdn},
+        qwen4_gdn_layouts_v2={"layer.1.gdn": dst_gdn},
     )
 
     # Rank 0 sends replicated QSA + its GDN head slice.
@@ -1098,8 +1102,9 @@ def test_mooncake_pcp_bootstrap_rejects_conflicting_worker_addr(
     assert query["0"]["worker_addr"][str(tp_rank)]["0"] == "tcp://10.0.0.1:5000"
 
 
-@pytest.mark.parametrize("compat_first", [True, False])
-def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
+def _make_gdn_worker():
+    from collections import OrderedDict
+
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
         mooncake_connector,
     )
@@ -1112,7 +1117,7 @@ def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
     worker.pcp_rank = 0
     worker._qwen4_gdn_head_size = 2
     worker._qwen4_gdn_layouts = {
-        "layer.0": ([4, 4096], 2, [16, 128, 128], 4),
+        "layer.0": ([4, 4096], 2, [16, 128, 128], 4, "torch.bfloat16", "torch.float32"),
     }
     worker.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(
@@ -1131,6 +1136,17 @@ def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
     worker.region_shared_groups = [(0,)]
     worker.region_row_offsets = [0]
     worker._prepared_transfer_regions = {}
+    worker._layout_by_peer = OrderedDict()
+    return worker
+
+
+@pytest.mark.parametrize("compat_first", [True, False])
+def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector,
+    )
+
+    worker = _make_gdn_worker()
     remembered = []
     worker._remember_peer_layout = lambda meta, prepared: remembered.append(
         (getattr(meta, "layout_id", 0), prepared[2])
@@ -1157,7 +1173,11 @@ def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
             layout_id=layout_id,
             qwen4_gdn_head_size=1,
             qwen4_gdn_head_rank=0,
-            qwen4_gdn_layouts={"layer.0": (conv_shape, 2, [32, 128, 128], 4)},
+            qwen4_gdn_layouts_v2={
+                "layer.0": (
+                    conv_shape, 2, [32, 128, 128], 4, "torch.bfloat16", "torch.float32"
+                )
+            },
         )
 
     compat_meta = _make_meta([4, 8192], 1)
@@ -1187,3 +1207,78 @@ def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
     local3, remote3, err3 = worker._prepare_transfer_regions(compat_legacy)
     assert err3 is None and len(local3) == 13 and len(remote3) == 13
     assert len(worker._prepared_transfer_regions) == 2
+
+
+@pytest.mark.parametrize("state", ["conv", "SSM"])
+@pytest.mark.parametrize("dtype,other", [("bfloat16", "float16"), ("float16", "bfloat16")])
+def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(state, dtype, other):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    import msgspec
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector as mc,
+    )
+
+    producer = _make_gdn_worker()
+    producer._encoder = msgspec.msgpack.Encoder()
+    producer.transfer_topo = SimpleNamespace(handshake_target_ranks=lambda size: [0])
+    producer.opaque_packed_storages = set()
+    producer._send_blocks = Mock()
+    consumer = _make_gdn_worker()
+    consumer._qwen4_gdn_head_size = 1
+    consumer.hostname = "127.0.0.1"
+    consumer.rpc_port = 5000
+    consumer.tp_rank = 0
+    consumer._kv_layout_id = 17
+    consumer.kv_caches_base_addr = [0x200000]
+    consumer.block_len_per_layer = consumer.kv_block_len_per_layer = [2162688]
+
+    def layouts(size, name):
+        conv = name if state == "conv" else "bfloat16"
+        ssm = name if state == "SSM" else "bfloat16"
+        return {
+            "layer.0": (
+                [4, 8192 // size], 2, [32 // size, 128, 128], 2,
+                f"torch.{conv}", f"torch.{ssm}",
+            )
+        }
+
+    def pull(name, *, legacy=False):
+        consumer._qwen4_gdn_layouts = layouts(1, name)
+        meta = consumer._build_pull_metadata({}, include_layout=True)
+        wire = msgspec.msgpack.encode(meta)
+        if legacy:
+            fields = msgspec.msgpack.decode(wire)
+            typed = fields.pop("qwen4_gdn_layouts_v2")
+            fields["qwen4_gdn_layouts"] = {"layer.0": typed["layer.0"][:4]}
+            wire = msgspec.msgpack.encode(fields)
+        return msgspec.msgpack.decode(wire, type=type(meta))
+
+    producer._qwen4_gdn_layouts = layouts(2, dtype)
+    compact = consumer._build_pull_metadata({}, include_layout=False)
+    good = pull(dtype)
+    bad = pull(other)
+    for invalid, reason in [
+        (bad, f"{state} dtype mismatch"),
+        (bad, f"{state} dtype mismatch"),  # cached failure
+        (pull(dtype, legacy=True), "dtype metadata"),
+    ]:
+        local, remote, err = producer._prepare_transfer_regions(good)
+        assert err is None and len(local) == len(remote) == 13
+        assert producer._lookup_peer_layout(compact) == (local, remote)
+        invalid.req_blocks = {"req": ("transfer", [[0]])}
+        sock = SimpleNamespace(send_multipart=AsyncMock())
+        asyncio.run(producer.send_kv_to_decode(b"peer", sock, invalid))
+        sock.send_multipart.assert_awaited_once()
+        _, raw = sock.send_multipart.await_args.args[0]
+        response = msgspec.msgpack.decode(raw, type=mc.MooncakeXferResponse)
+        assert response.status == mc.MooncakeXferResponseStatus.ERROR
+        assert reason in response.err_msg
+        producer._send_blocks.assert_not_called()
+        assert producer._lookup_peer_layout(compact) is None
+
+    # Same remote metadata, but the local state dtype changed.
+    producer._qwen4_gdn_layouts = layouts(2, other)
+    local, remote, err = producer._prepare_transfer_regions(good)
+    assert local == remote == [] and f"{state} dtype mismatch" in err
