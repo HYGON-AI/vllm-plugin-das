@@ -121,6 +121,8 @@ def _bind_hip_vocab_head(method, prefix):
                 return out if bias is None else out + bias
         return original(layer, x, bias)
 
+    apply._hcu_sglang_hip_vocab_head = True
+    method._hcu_sglang_hip_vocab_head = True
     method.apply = apply
 
 

@@ -98,6 +98,20 @@ def install(target_models, qsa_layer):
     def gather_target(self, scheduler_output, dummy_run):
         result = gather(self, scheduler_output, dummy_run)
         state, _ = result
+        # Profiling and FULL capture also execute the resolver. Start the
+        # counters at the first scheduled batch, including draft QSA layers.
+        # MRV2 kernel warmup also submits non-dummy batches before capture.
+        if (not dummy_run and not getattr(self, "_hcu_qsa_checked", False)
+                and getattr(getattr(self, "cudagraph_manager", None), "graphs", None)):
+            config = getattr(self, "vllm_config", None)
+            options = getattr(config, "additional_config", None) or {}
+            if "hcu_qwen4_hisparse" in options:
+                for layer in self.compilation_config.static_forward_context.values():
+                    if isinstance(layer, qsa_layer):
+                        host = getattr(layer.impl, "_hcu_hisparse", None)
+                        if host is not None:
+                            host.begin_serving(layer.layer_name)
+            self._hcu_qsa_checked = True
         if dummy_run or not isinstance(state, BatchReqState) or not state.has_prefill:
             return result
         compilation = getattr(self, "compilation_config", None)

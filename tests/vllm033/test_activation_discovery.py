@@ -116,3 +116,34 @@ def test_hy4_capability_waits_for_ct_registration(monkeypatch, registration_enab
     else:
         with pytest.raises(RequiredExtensionError, match='hy4-ct-w4a8'):
             activate_extensions(context, entry_points=points)
+
+
+@pytest.mark.parametrize('mixed,fp8', [(True, False), (False, True), (True, True), (False, False)])
+def test_ct_binding_keeps_optional_v4_configs_and_shared_pool(monkeypatch, mixed, fp8):
+    from importlib import util
+    from types import SimpleNamespace
+    from hcu_vllm_das import _seams
+
+    providers, pool, base = {}, [], []
+    registration = SimpleNamespace(
+        set_config_provider=base.append,
+        set_additional_config_provider=lambda name, factory: providers.setdefault(name, factory),
+    )
+    monkeypatch.setattr(_seams, '_bound', set())
+    monkeypatch.setattr(_seams, '_bindings', lambda: {'ct_w4a8_registration': registration})
+    monkeypatch.setattr(_seams, 'require_adapter_seams', lambda: None)
+    monkeypatch.setattr(_seams, '_bind_dsv41_megamoe_forward_pool', lambda: pool.append('shared'))
+    availability = {'hcu_vllm_das.quantization.dsv4_slimquant': mixed,
+                    'hcu_vllm_das.quantization.dsv4_channel_fp8': fp8}
+    monkeypatch.setattr(util, 'find_spec', lambda name: object() if availability[name] else None)
+    _seams.bind_ct_w4a8()
+    _seams.bind_ct_w4a8()
+    assert base == [_seams._ct_w4a8_config_provider]
+    assert pool == ['shared']
+    expected = {'hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8'}
+    if mixed:
+        expected.add('hcu_dsv4_slimquant_w4a8')
+    if fp8:
+        expected.add('hcu_dsv4_channel_fp8')
+    assert set(providers) == expected
+    assert all(callable(factory) for factory in providers.values())
