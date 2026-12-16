@@ -43,6 +43,12 @@ after conversion to the destination dtype, including rows owned by peers.
 Missing or duplicate rows and invalid scales reject the update before any
 staged PLE table is replayed. Disk and rank-specific loads check local rows.
 
+The broadcast also stages the optional hash multipliers, per-head vocabulary
+sizes and offsets. Core receives them only after all PLE tables pass validation.
+Omitted buffers retain their previous values. The Worker keeps the original
+values of supplied hash buffers until finish succeeds and restores them on
+abort. This does not provide general rollback of model weights after replay.
+
 When embedding_across_dp is enabled, TP and DP ranks jointly select the PLE
 vocabulary range. An existing model cannot change its DP size or rank on
 reload. Rebuild it on the new rank even if the local table shape matches.

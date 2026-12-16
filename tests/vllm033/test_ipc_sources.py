@@ -3246,6 +3246,12 @@ def _ple_shards(tmp_path, kind, defect):
     return [] if defect == "empty" else shards
 
 
+def _ple_multipliers(layer, seed):
+    return torch.tensor(layer._make_layer_multipliers(
+        ngram_size=3, unigram_vocab_size=128, seed=seed, ple_dense_layer_id=0,
+    ))
+
+
 def _ple_table(kind, rank, padding=0):
     from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEPerRowEmbeddingMethod
     from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
@@ -3256,7 +3262,12 @@ def _ple_table(kind, rank, padding=0):
     layer = HcuQwen4NGramEmbedding.__new__(HcuQwen4NGramEmbedding)
     torch.nn.Module.__init__(layer)
     layer.split_ngram_parts = 2
-    layer.layer_multipliers = layer.ngram_heads_offsets = layer.ngram_heads_vocab_sizes = torch.zeros(1)
+    sizes, offsets, _ = layer._make_vocab_layout(
+        ngram_vocab_size_base=31, ngram_heads=2, ple_dense_layer_id=0,
+    )
+    layer.register_buffer("layer_multipliers", _ple_multipliers(layer, 1234))
+    layer.register_buffer("ngram_heads_vocab_sizes", torch.tensor(sizes))
+    layer.register_buffer("ngram_heads_offsets", torch.tensor(offsets))
     table = layer.ngram_embedding = PLEVocabParallelEmbedding.__new__(PLEVocabParallelEmbedding)
     torch.nn.Module.__init__(table)
     table.org_vocab_size = 72
@@ -3449,11 +3460,7 @@ def test_ple_worker_transfer(linear_ipc, monkeypatch, tmp_path, kind, rank, spli
     assert not hasattr(model, "_hcu_ple_update_state")
 
 
-@pytest.mark.parametrize("kind", ["bf16", "inferred", "explicit"])
-@pytest.mark.parametrize("rank", [None, 0, 1])
-@pytest.mark.parametrize("whole", [False, True])
-def test_ple_worker_tables(linear_ipc, monkeypatch, tmp_path, kind, rank, whole):
-    """A rejected broadcast must leave both tables intact through abort and retry."""
+def _ple_tables(kind, rank, tmp_path):
     from vllm.model_executor.models.utils import AutoWeightsLoader
     from hcu_vllm_das.qwen4.ple_amd import ple_checkpoint_loading
 
@@ -3464,12 +3471,20 @@ def test_ple_worker_tables(linear_ipc, monkeypatch, tmp_path, kind, rank, whole)
 
     model = Tables()
     shards = _ple_shards(tmp_path, kind, None)
-    originals = []
     for name in ("first", "second"):
         layer = _ple_table(kind, rank)
         model.add_module(name, layer)
         layer.load_weights(shards)
-        originals.extend(layer.ngram_embedding.parameters())
+    return model, shards
+
+
+@pytest.mark.parametrize("kind", ["bf16", "inferred", "explicit"])
+@pytest.mark.parametrize("rank", [None, 0, 1])
+@pytest.mark.parametrize("whole", [False, True])
+def test_ple_worker_tables(linear_ipc, monkeypatch, tmp_path, kind, rank, whole):
+    """A rejected broadcast must leave both tables intact through abort and retry."""
+    model, shards = _ple_tables(kind, rank, tmp_path)
+    originals = list(model.parameters())
     before = [p.detach().clone() for p in originals]
     worker, send = _ple_worker(model, monkeypatch)
     updated = [(name, value + (2 if name.endswith(".weight") else 0.25))
@@ -3531,6 +3546,113 @@ def test_ple_worker_tables(linear_ipc, monkeypatch, tmp_path, kind, rank, whole)
         assert torch.all(table.weight == expected[:, None])
         if kind != "bf16":
             assert torch.all(table.weight_scale == 0.75)
+
+
+@pytest.mark.parametrize("kind", ["bf16", "inferred", "explicit"])
+@pytest.mark.parametrize("rank", [None, 0, 1])
+@pytest.mark.parametrize("all_buffers", [False, True])
+def test_ple_worker_hash_buffers(linear_ipc, monkeypatch, tmp_path, kind, rank, all_buffers):
+    model, shards = _ple_tables(kind, rank, tmp_path)
+    worker, send = _ple_worker(model, monkeypatch)
+    # During layerwise loading the module may expose meta placeholders.
+    # Retain the actual tensors used by the running engine.
+    live = dict(model.named_buffers())
+    before = {key: buf.clone() for key, buf in live.items()}
+    params = [(p, p.detach().clone()) for p in model.parameters()]
+
+    def bigram_row():
+        # Core ple_ngram_ids, current token 5 and preceding token 3.
+        m = live["first.layer_multipliers"]
+        size = live["first.ngram_heads_vocab_sizes"][0]
+        offset = live["first.ngram_heads_offsets"][0]
+        return (offset + ((5 * m[0]) ^ (3 * m[1])) % size).item()
+
+    def check_original():
+        assert bigram_row() == 13
+        for name, value in before.items():
+            assert torch.equal(live[name], value)
+            if not worker._weight_update_active:
+                assert model.get_buffer(name) is live[name]
+
+    changes = [("first.layer_multipliers", _ple_multipliers(model.first, 1235))]
+    if all_buffers:
+        changes.extend([
+            ("first.ngram_heads_vocab_sizes", torch.tensor([31, 35])),
+            ("first.ngram_heads_offsets", torch.tensor([0, 32])),
+        ])
+    first = [("first." + name, value + 1) for name, value in shards]
+    second = [("second." + name, value + 1) for name, value in shards]
+    if kind == "bf16":
+        invalid = [(name, value) for name, value in second if "shard_0" in name]
+    else:
+        invalid = [(name, value.clone()) for name, value in second]
+        dict(invalid)["second.ngram_embedding.shard_1.weight_scale"][0] = 0
+
+    worker.start_weight_update()
+    send(first + changes)
+    send(invalid)
+    check_original()
+    with pytest.raises(ValueError, match="missing|invalid row scales"):
+        worker.finish_weight_update()
+    check_original()
+    assert all(torch.equal(p, old) for p, old in params)
+
+    # A valid retry omitting the optional buffers must keep the old hash.
+    worker.start_weight_update()
+    send(first + second)
+    worker.finish_weight_update()
+    check_original()
+    assert all(torch.equal(p, old + 1) for p, old in params)
+
+    # Hash-only updates can span calls. Omitted buffers keep their values.
+    worker.start_weight_update()
+    for entry in changes:
+        send([entry])
+    check_original()
+    worker.finish_weight_update()
+    assert bigram_row() == 30
+    for name, value in (before | dict(changes)).items():
+        assert model.get_buffer(name) is live[name]
+        assert torch.equal(live[name], value)
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "shape", "finish"])
+def test_ple_worker_hash_abort(linear_ipc, monkeypatch, tmp_path, failure):
+    model = _ple_table("inferred", None)
+    model.load_weights(_ple_shards(tmp_path, "inferred", None))
+    worker, send = _ple_worker(model, monkeypatch)
+    live = dict(model.named_buffers())
+    before = {name: value.clone() for name, value in live.items()}
+    changes = [(name, value + 1) for name, value in before.items()]
+    worker.start_weight_update()
+    send(changes[:2] if failure == "shape" else changes)
+    if failure == "finish":
+        engine = worker.weight_transfer_engine
+        finish = engine.finish_weight_update
+
+        def fail_after_finalize():
+            finish()
+            raise RuntimeError("late failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "finish_weight_update", fail_after_finalize)
+            with pytest.raises(RuntimeError, match="late failure"):
+                worker.finish_weight_update()
+    elif failure == "duplicate":
+        with pytest.raises(ValueError, match="Duplicate"):
+            send(changes[:1])
+    else:
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            send([(changes[2][0], changes[2][1][:1])])
+    assert not worker._weight_update_active
+    for name, value in before.items():
+        assert model.get_buffer(name) is live[name]
+        assert torch.equal(live[name], value)
+    worker.start_weight_update()
+    send(changes)
+    worker.finish_weight_update()
+    for name, value in changes:
+        assert torch.equal(live[name], value)
 
 
 @pytest.mark.parametrize("kind", ["bf16", "inferred", "explicit"])

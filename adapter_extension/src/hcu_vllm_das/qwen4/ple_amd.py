@@ -67,9 +67,11 @@ def _validate_checkpoint(model):
     session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
     broadcast = session.get("broadcast", False)
     completed = []
+    embeddings = []
     for layer in model.modules():
         if not isinstance(layer, HcuQwen4NGramEmbedding):
             continue
+        embeddings.append(layer)
         table = layer.ngram_embedding
         names = _checkpoint_row_names(table.quant_method, broadcast=broadcast)
         if names:
@@ -95,13 +97,19 @@ def _validate_checkpoint(model):
                 completed.append(layer)
                 if broadcast:
                     session.setdefault("padding", []).append((table, names))
-        layer._complete_hash_buffer_reload()
     # Core can write back as soon as one rank has all its rows. Replay
     # staged local slices only after checking every touched broadcast table.
     for layer in completed:
         for param, value, start in session.get(layer, {}).pop("pending", ()):
             param.weight_loader(param, value, checkpoint_start=start)
         layer.ngram_embedding._hcu_ple_rows_loaded = True
+    # Hash-only updates may have no entries in completed. Both a full set
+    # and filling in omitted buffers can trigger immediate Core writeback.
+    for layer in embeddings:
+        pending = session.get(layer, {}).pop("pending_buffers", {})
+        if pending:
+            layer._replay_hash_buffers(pending, session.setdefault("hash_undo", []))
+        layer._complete_hash_buffer_reload()
 
 
 def ple_weight_update(model, action):
@@ -123,6 +131,10 @@ def ple_weight_update(model, action):
             try:
                 if action == "abort":
                     restore_pending_reload(model)
+                    # Core may have already finalized a layer before a later
+                    # loader or the Worker finish hook failed.
+                    for buffer, old in model._hcu_ple_update_state.get("hash_undo", ()):
+                        default_weight_loader(buffer, old)
                 elif action == "end":
                     _clear_broadcast_padding(model._hcu_ple_update_state)
             finally:
@@ -342,6 +354,15 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         with ple_checkpoint_loading(self):
             return self._load_weights(weights)
 
+    def _replay_hash_buffers(self, pending, undo):
+        kernel = get_layerwise_info(self).kernel_tensors
+        for name, value in pending.items():
+            buffer = self.get_buffer(name)
+            live = kernel[1][name] if kernel is not None else buffer
+            undo.append((live, live.detach().clone()))
+            loader = getattr(buffer, "weight_loader", default_weight_loader)
+            loader(buffer, value)
+
     def _complete_hash_buffer_reload(self):
         """Keep optional, omitted buffers out of uninitialized staging storage."""
         info = get_layerwise_info(self)
@@ -405,8 +426,13 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                         f"Shape mismatch for {name}: expected "
                         f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
                     )
-                weight_loader = getattr(buffer, "weight_loader", default_weight_loader)
-                weight_loader(buffer, loaded_weight)
+                if broadcast:
+                    # The packed transport can reuse this storage immediately.
+                    pending = load_state.setdefault("pending_buffers", {})
+                    pending[name] = loaded_weight.detach().clone()
+                else:
+                    loader = getattr(buffer, "weight_loader", default_weight_loader)
+                    loader(buffer, loaded_weight)
                 loaded.add(name)
                 continue
             if name.startswith(shard_prefix):
