@@ -418,6 +418,10 @@ async def stream_service_response(
             yield chunk
 
 
+# With a full cache hit on D, the P task can outlive the response.
+_prefill_tasks: set[asyncio.Task] = set()
+
+
 def _report_prefill_failure(task: asyncio.Task, request_id: str) -> None:
     """Make every prefill failure visible, whoever notices it first.
 
@@ -428,12 +432,14 @@ def _report_prefill_failure(task: asyncio.Task, request_id: str) -> None:
     """
 
     def _report(done: asyncio.Task) -> None:
+        _prefill_tasks.discard(done)
         if done.cancelled():
             return
         exc = done.exception()
         if exc is not None:
             print(f"Prefill leg failed for request {request_id}: {exc!r}", flush=True)
 
+    _prefill_tasks.add(task)
     task.add_done_callback(_report)
 
 

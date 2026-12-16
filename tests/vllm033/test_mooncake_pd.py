@@ -586,6 +586,7 @@ def test_proxy_cancels_pending_prefill_on_abort_but_keeps_early_decode_success()
             yield b"done"
 
         p3 = asyncio.create_task(slow_prefill_3())
+        proxy._report_prefill_failure(p3, "early-ok")
         out = [
             chunk
             async for chunk in proxy._stream_guarded_by_prefill(
@@ -594,8 +595,10 @@ def test_proxy_cancels_pending_prefill_on_abort_but_keeps_early_decode_success()
         ]
         assert out == [b"done"]
         assert not p3.done()
+        assert proxy._prefill_tasks == {p3}
         finish_p3.set()
         await p3
+        assert not proxy._prefill_tasks
 
     asyncio.run(run())
 
