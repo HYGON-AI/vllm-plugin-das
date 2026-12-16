@@ -146,9 +146,10 @@ def test_proxy_eligibility_matrix(monkeypatch):
 
 
 class _FakeResponse:
-    def __init__(self, json_body=None, lines=None, status=200):
+    def __init__(self, json_body=None, lines=None, chunks=None, status=200):
         self._json = json_body
         self._lines = lines or []
+        self._chunks = chunks
         self.status_code = status
         self.closed = False
 
@@ -162,6 +163,14 @@ class _FakeResponse:
     async def aiter_lines(self):
         for line in self._lines:
             yield line
+
+    async def aiter_bytes(self):
+        if self._chunks is not None:
+            for chunk in self._chunks:
+                yield chunk
+            return
+        for line in self._lines:
+            yield (line + "\n").encode("utf-8")
 
     async def aclose(self):
         self.closed = True
@@ -413,6 +422,107 @@ def test_stream_first_token_max_tokens_one_releases_only_when_non_terminal(termi
             "version": 1,
             "release_only": True,
         }
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("chunk_size", [1, 3, 17, 4096])
+def test_stream_first_token_preserves_unicode_line_separators_across_chunks(
+    newline, chunk_size
+):
+    """Unescaped U+2028/U+2029/U+0085 inside JSON strings must not split SSE frames."""
+    prompt_ids = [10, 20, 30]
+    first_tid = 248046
+    tricky_text = "alpha\u2028beta\u2029gamma\u0085delta\u4e2d"
+
+    def p_post(endpoint, body, headers):
+        return _FakeResponse(
+            json_body={
+                "id": "cmpl-uni",
+                "created": 12345,
+                "model": "qwen4-",
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": "start",
+                        "finish_reason": "length",
+                        "prompt_token_ids": prompt_ids,
+                        "token_ids": [first_tid],
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 1,
+                    "total_tokens": 4,
+                },
+                "kv_transfer_params": {
+                    ft.FIRST_TOKEN_KEY: {
+                        "version": 1,
+                        "prompt_tokens": 3,
+                        "token_id": first_tid,
+                        "terminal": False,
+                    }
+                },
+            }
+        )
+
+    def d_stream(endpoint, body, headers):
+        d_chunk = {
+            "id": "cmpl-d-uni",
+            "created": 99999,
+            "model": "qwen4-",
+            "object": "text_completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "text": tricky_text,
+                    "finish_reason": "stop",
+                    "prompt_token_ids": prompt_ids,
+                    "token_ids": [99],
+                }
+            ],
+            ft.FIRST_TOKEN_KEY: {
+                "version": 1,
+                "token_id": first_tid,
+                "prompt_tokens": 3,
+            },
+        }
+        payload = json.dumps(d_chunk, ensure_ascii=False)
+        raw = (
+            f"data: {payload}{newline}{newline}"
+            f"data: [DONE]{newline}{newline}"
+        ).encode("utf-8")
+        chunks = [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)]
+        return _FakeResponse(chunks=chunks)
+
+    p_client = _FakeClient(post_handler=p_post)
+    d_client = _FakeClient(stream_handler=d_stream)
+    prefill = {
+        "client": p_client,
+        "bootstrap_addr": "10.0.0.1:18998",
+        "dp_engine_id": {0: "eng-p0"},
+    }
+    decode = {"client": d_client}
+    req = {
+        "model": "qwen4-",
+        "prompt": "hello",
+        "stream": True,
+        "max_tokens": 8,
+    }
+
+    async def collect():
+        return [
+            chunk
+            async for chunk in proxy_ft.stream_first_token(
+                prefill, 0, decode, "/v1/completions", req, "req-uni"
+            )
+        ]
+
+    events = asyncio.run(collect())
+    assert events[-1] == "data: [DONE]\n\n"
+    payloads = [json.loads(e[6:]) for e in events[:-1]]
+    assert len(payloads) == 2
+    assert "error" not in payloads[1]
+    assert payloads[1]["choices"][0]["text"] == tricky_text
 
 
 # ---------------------------------------------------------------------------

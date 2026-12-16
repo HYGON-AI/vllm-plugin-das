@@ -170,6 +170,55 @@ def _sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
+async def _iter_sse_lines(response):
+    """Split SSE lines on CRLF/LF/CR only, avoiding str.splitlines() truncation.
+
+    httpx.Response.aiter_lines() delegates to LineDecoder -> str.splitlines(),
+    which also splits on Unicode line separators (U+2028, U+2029, U+0085, etc.)
+    that are valid unescaped characters inside UTF-8 JSON strings emitted with
+    ensure_ascii=False.
+    """
+    aiter_bytes = getattr(response, "aiter_bytes", None)
+    if aiter_bytes is None:
+        async for line in response.aiter_lines():
+            yield line
+        return
+
+    buf = bytearray()
+    pending_cr = False
+    async for chunk in aiter_bytes():
+        if not chunk:
+            continue
+        if pending_cr:
+            if chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+            pending_cr = False
+        start = 0
+        n = len(chunk)
+        while start < n:
+            lf = chunk.find(b"\n", start)
+            cr = chunk.find(b"\r", start)
+            if lf == -1 and cr == -1:
+                buf.extend(chunk[start:])
+                break
+            if cr != -1 and (lf == -1 or cr < lf):
+                buf.extend(chunk[start:cr])
+                yield bytes(buf).decode("utf-8")
+                buf.clear()
+                if cr + 1 < n:
+                    start = cr + 2 if chunk[cr + 1] == 10 else cr + 1
+                else:
+                    pending_cr = True
+                    start = n
+            else:
+                buf.extend(chunk[start:lf])
+                yield bytes(buf).decode("utf-8")
+                buf.clear()
+                start = lf + 1
+    if buf:
+        yield bytes(buf).decode("utf-8")
+
+
 async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
     decode = dict(decode, model=data.get("model"))
@@ -251,15 +300,26 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             response.raise_for_status()
             decode_owns_transfer = True
             decoder_acknowledged = False
-            # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
-            async for line in response.aiter_lines():
+            # Split SSE frames strictly on CRLF/LF/CR over raw bytes so legal
+            # unescaped Unicode line separators (e.g. U+2028/U+2029/U+0085) in
+            # JSON strings are never split by httpx.LineDecoder/str.splitlines().
+            async for line in _iter_sse_lines(response):
                 if not line.startswith("data: "):
                     continue
                 payload = line[6:]
                 if payload == "[DONE]":
                     yield "data: [DONE]\n\n"
                     return
-                chunk = json.loads(payload)
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError:
+                    logger.error(
+                        "Invalid SSE JSON from decoder for %s (len=%d, preview=%r)",
+                        request_id,
+                        len(payload),
+                        payload[:256],
+                    )
+                    raise
                 if "error" not in chunk:
                     if not decoder_acknowledged and chunk.get("choices"):
                         ack = chunk.pop(FIRST_TOKEN_KEY, None)
