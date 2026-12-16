@@ -479,6 +479,23 @@ def test_pcp_hook_preserves_standalone_normal_backend(
                           hook.standard.DeepGemmMegaMoEMethod)
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])
+def test_prefill_only_hook_preserves_standalone_normal_backend(
+    monkeypatch, megamoe_hook, model_type,
+):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = model_type
+    hook.config.kv_transfer_config = NS(kv_role="kv_producer")
+    monkeypatch.setenv("MEGAMOE_HCU_BACKEND", "ll")
+    select = hook.owner._get_quant_method
+    method = select(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
+    assert method._backend(1) == "normal"
+    hook.config.kv_transfer_config.kv_role = "kv_consumer"
+    assert isinstance(select(hook.owner.layer_name, hook.quant, hook.moe),
+                      hook.standard.DeepGemmMegaMoEMethod)
+
+
 def test_runner_avoids_duplicate_collectives_for_megamoe():
     # Load the real small runner methods without importing accelerator ops.
     import ast

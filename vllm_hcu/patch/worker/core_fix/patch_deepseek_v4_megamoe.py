@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Select the opt-in MegaMoE method before fallback kernel construction.
 
-On HCU, Channel-FP8 uses the public deepgemm.mega API outside PCP. The
-standalone adapter handles supported PCP and INT4 configurations.
+On HCU, Channel-FP8 decode uses the public deepgemm.mega API outside PCP.
+The standalone adapter handles supported producers, PCP and INT4 configurations.
 """
 
 from __future__ import annotations
@@ -58,7 +58,8 @@ def apply_to_module(module: ModuleType) -> bool:
             # vLLM's own deep_gemm_mega_moe path is NVIDIA-only.
             raise ValueError(
                 f"moe_backend={MEGA_MOE_BACKEND!r} on HCU supports "
-                "Channel-FP8 outside PCP or supported standalone DeepSeek-V4 configurations"
+                "Channel-FP8 decode outside PCP or supported standalone "
+                "DeepSeek-V4 configurations"
             )
         return original(self, prefix, quant_config, moe_config)
 

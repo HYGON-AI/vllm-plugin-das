@@ -5,7 +5,9 @@ experts then use `deepgemm.mega` through `deepgemm_megamoe.py`. The adapter does
 not inspect the model name and does not pass private kernel/layout arguments.
 Other CLI backends retain their existing method selection. The existing
 standalone adapter continues to handle INT4 and supported DeepSeek-V4/DSpark
-PCP deployments. For example, Channel-FP8 with PCP8/DP1/TP1/EP8 in eager mode
+PCP and producer-only deployments. A dedicated `kv_producer` keeps the
+standalone normal kernel even at PCP1. For example, Channel-FP8 with
+PCP8/DP1/TP1/EP8 in eager mode
 uses the standalone normal path. Its topology and quantization checks still apply.
 
 This is an optional **single-node D-instance** path in PR #504. Existing P/D,

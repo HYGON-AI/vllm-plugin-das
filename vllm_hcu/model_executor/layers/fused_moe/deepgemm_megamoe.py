@@ -30,9 +30,11 @@ def select_method(layer, quant_config, moe):
         "compressed-tensors", "slimquant_compressed_tensors_marlin",
     ):
         return None
-    # PCP uses the standalone adapter's rank-local inputs and normal mode.
-    # Let that selector validate the model, topology and quantization once.
-    if moe.pcp_size > 1:
+    # Keep dedicated prefill instances on the standalone adapter's normal
+    # kernel even with PCP=1. The decode adapter has no force_normal option.
+    config = get_current_vllm_config()
+    transfer = getattr(config, "kv_transfer_config", None)
+    if moe.pcp_size > 1 or getattr(transfer, "kv_role", None) == "kv_producer":
         return None
     from compressed_tensors.quantization import QuantizationStrategy
     from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
@@ -51,7 +53,6 @@ def select_method(layer, quant_config, moe):
             and activations.dynamic and weights.symmetric and activations.symmetric
             and not weights.dynamic):
         raise ValueError("deepgemm.mega requires symmetric Channel-FP8/dynamic-token FP8")
-    config = get_current_vllm_config()
     # Packed weights and scales outlive parameter storage transitions.
     if weight_offloading_enabled(config):
         raise ValueError("deepgemm.mega does not support model weight offloading")
