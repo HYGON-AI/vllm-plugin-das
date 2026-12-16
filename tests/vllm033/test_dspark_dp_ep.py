@@ -91,16 +91,22 @@ def test_unshardable_experts_rejected():
 @pytest.fixture
 def ipc_owner(monkeypatch):
     import deep_ep
+    import torch
     from hcu_vllm_das import dspark_backend
     from vllm.model_executor.layers.fused_moe import all2all_utils
 
     for name in ("is_ll_layered_opt_enabled", "is_ll_layered_develop_enabled"):
         monkeypatch.setattr(deep_ep.Buffer, name, lambda _n: False)
     native = manager(8)
+    native.cpu_group = object()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
     runtime = NS(layout=0)
     runtime.get_low_latency_layout_num_experts = lambda: runtime.layout
     runtime.set_low_latency_layout_num_experts = lambda x: setattr(runtime, "layout", x)
-    buf = NS(
+    buf = Mock(
+        num_rdma_bytes=4096,
+        get_low_latency_rdma_size_hint=Mock(return_value=4096),
         runtime=runtime,
         set_low_latency_layout_num_experts=Mock(side_effect=runtime.set_low_latency_layout_num_experts),
         get_low_latency_layout_num_experts=runtime.get_low_latency_layout_num_experts,
@@ -115,7 +121,8 @@ def ipc_owner(monkeypatch):
         hidden_size=5120, n_routed_experts=384, num_experts_per_tok=6,
         dspark_n_routed_experts=128, dspark_num_experts_per_tok=3, num_hidden_layers=40)
 
-    def register(experts):
+    def register(experts, *, model_type="deepseek_v41"):
+        cfg.model_config.hf_config.model_type = model_type
         model = Mock()
         assert dspark_ll.install_model_entry_reset(model, cfg, experts)
         hook = model.register_forward_pre_hook.call_args.args[0]
@@ -170,3 +177,152 @@ def test_failed_setup_does_not_skip_the_initial_clean(ipc_owner, failure):
     target()
     target()
     buf.clean_low_latency_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_non_ep8_keeps_per_entry_reset(ipc_owner, width):
+    register, native, buf = ipc_owner
+    native.world_size = native.dp_world_size = width
+    target, draft = register(384), register(128)
+    for _ in range(2):
+        target()
+        draft()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [
+        384, 128, 384, 128,
+    ]
+
+
+def test_capture_first_keeps_both_entries_on_original_layout(ipc_owner, monkeypatch):
+    import torch
+
+    register, _, buf = ipc_owner
+    target, draft = register(384), register(128)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    draft()
+    # The draft graph now addresses the 128-expert layout. A later eager
+    # target must not silently change those offsets for future replays.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    target()
+    draft()
+    target()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [
+        128, 384, 128, 384,
+    ]
+
+
+def test_shared_layout_does_not_overwrite_another_owner(ipc_owner):
+    register, _, buf = ipc_owner
+    buf.runtime.layout = 512
+    with pytest.raises(RuntimeError, match="layout"):
+        register(384)()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_disagreeing_wrapper_cannot_skip_clean(ipc_owner):
+    register, _, buf = ipc_owner
+    buf.get_low_latency_layout_num_experts = lambda: 384
+    with pytest.raises(RuntimeError, match="layout"):
+        register(128)()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["capacity", "peer", "no_runtime"])
+def test_whole_group_falls_back_for_incompatible_buffer(ipc_owner, reason):
+    import torch
+
+    register, native, buf = ipc_owner
+    vote = torch.distributed.all_reduce
+    if reason == "capacity":
+        buf.num_rdma_bytes -= 1
+    elif reason == "no_runtime":
+        del buf.runtime
+    else:
+        vote.side_effect = lambda flag, **kwargs: flag.zero_()
+    target, draft = register(384), register(128)
+    target()
+    draft()
+    target()
+    draft()
+    assert vote.call_count == 1
+    assert vote.call_args.kwargs["group"] is native.cpu_group
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [
+        384, 128, 384, 128,
+    ]
+
+
+def test_peer_readback_failure_stops_before_device_barrier(ipc_owner):
+    import torch
+
+    register, _, buf = ipc_owner
+    vote = torch.distributed.all_reduce
+
+    def fail_on_readback(flag, **_):
+        if vote.call_count == 2:
+            flag.fill_(-1)
+
+    vote.side_effect = fail_on_readback
+    with pytest.raises(RuntimeError, match="EP rank"):
+        register(384)()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_warmed_graph_does_not_repeat_setup_or_clean(ipc_owner, monkeypatch):
+    import torch
+
+    register, _, buf = ipc_owner
+    target, draft = register(384), register(128)
+    target()
+    draft()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    for _ in range(3):
+        draft()
+        target()
+    assert torch.distributed.all_reduce.call_count == 2
+    assert buf.clean_low_latency_buffer.call_count == 2
+    buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
+
+
+def test_other_model_with_matching_expert_counts_retains_resets(ipc_owner):
+    register, _, buf = ipc_owner
+    target = register(384, model_type="deepseek_v4")
+    target()
+    target()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    assert buf.clean_low_latency_buffer.call_count == 2
+
+
+def test_existing_compatible_layout_is_verified_without_repinning(ipc_owner):
+    register, _, buf = ipc_owner
+    buf.runtime.layout = 384
+    draft = register(128)
+    draft()
+    draft()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_called_once_with(
+        256, 5120, 384, quant_group_size=0, num_topk=6)
+
+
+def test_reusing_live_buffer_with_different_capacity_is_rejected(ipc_owner):
+    register, native, buf = ipc_owner
+    register(384)()
+    with pytest.raises(RuntimeError, match="geometry"):
+        dspark_ll._pin_shared_layout(buf, 384, 512, native.cpu_group)
+    buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
+    buf.clean_low_latency_buffer.assert_called_once()
+
+
+def test_layout_cache_does_not_own_the_native_buffer(ipc_owner):
+    import gc
+    import weakref
+
+    _, native, buf = ipc_owner
+    other = Mock(wraps=buf, num_rdma_bytes=buf.num_rdma_bytes)
+    assert dspark_ll._pin_shared_layout(other, 384, 256, native.cpu_group)
+    ref = weakref.ref(other)
+    del other
+    gc.collect()
+    assert ref() is None

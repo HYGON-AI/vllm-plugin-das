@@ -14,6 +14,9 @@ import weakref
 from functools import lru_cache
 
 _MODEL_ENTRY_OWNERS = weakref.WeakKeyDictionary()
+# A captured graph keeps the original offsets, even when its Python entry
+# hook is never called again. Keep the decision for the native buffer's life.
+_SHARED_LAYOUTS = weakref.WeakKeyDictionary()
 
 
 def validate_legacy_ipc(buffer_cls, world_size):
@@ -32,18 +35,68 @@ def validate_legacy_ipc(buffer_cls, world_size):
         raise ValueError('W4A8 shared LL does not support forced routes')
 
 
-def _pin_shared_layout(buffer, experts):
-    """Only rely on a fixed layout after confirming the native setting."""
-    get = "get_low_latency_layout_num_experts"
-    set_ = "set_low_latency_layout_num_experts"
+def _agree_on_layout(group, check):
+    """Keep all ranks out of DeepEP's device barrier if one rank fails setup."""
+    import torch
+
+    error = None
+    try:
+        status = int(check())
+    except Exception as exc:
+        # Publish the failure before re-raising. Otherwise peers could enter
+        # clean_low_latency_buffer while this rank exits the model.
+        error, status = exc, -1
+    vote = torch.tensor(status, dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
+    consensus = vote.item()
+    if consensus < 0:
+        raise RuntimeError("DeepEP shared LL layout setup failed on an EP rank") from error
+    return bool(consensus)
+
+
+def _pin_shared_layout(buffer, experts, capacity, group):
+    """Negotiate once on the EP CPU group, before either model records a graph."""
+    import torch
+
+    if buffer in _SHARED_LAYOUTS:
+        previous = _SHARED_LAYOUTS[buffer]
+        if previous is None:
+            return False
+        if previous != (capacity, experts):
+            raise RuntimeError("DeepEP shared LL geometry changed on a live buffer")
+        return True
+
     runtime = getattr(buffer, "runtime", None)
-    if not all(callable(getattr(obj, name, None))
-               for obj in (buffer, runtime) for name in (get, set_)):
+
+    def supported():
+        # A clean recorded during capture may never run. Keep both graphs
+        # on their original layouts if the first invocation skipped warmup.
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        methods = ("get_low_latency_layout_num_experts",
+                   "set_low_latency_layout_num_experts")
+        if not all(callable(getattr(obj, name, None))
+                   for obj in (buffer, runtime) for name in methods):
+            return False
+        required = buffer.get_low_latency_rdma_size_hint(capacity, 5120, 8, experts)
+        return buffer.num_rdma_bytes >= required
+
+    def pin():
+        current = runtime.get_low_latency_layout_num_experts()
+        if (current not in (0, experts)
+                or buffer.get_low_latency_layout_num_experts() != current):
+            raise RuntimeError("Conflicting DeepEP shared LL layout")
+        if current == 0:
+            buffer.set_low_latency_layout_num_experts(experts)
+        return (runtime.get_low_latency_layout_num_experts() == experts
+                and buffer.get_low_latency_layout_num_experts() == experts)
+
+    if not _agree_on_layout(group, supported):
+        _SHARED_LAYOUTS[buffer] = None
         return False
-    if buffer.get_low_latency_layout_num_experts() != experts:
-        buffer.set_low_latency_layout_num_experts(experts)
-        if buffer.get_low_latency_layout_num_experts() != experts:
-            raise RuntimeError("DeepEP did not apply the shared LL layout")
+    if not _agree_on_layout(group, pin):
+        raise RuntimeError("DeepEP did not apply the shared LL layout on every EP rank")
+    _SHARED_LAYOUTS[buffer] = (capacity, experts)
     return True
 
 
@@ -76,6 +129,11 @@ def install_model_entry_reset(model, config, num_experts):
     manager = get_ep_all2all_manager()
     capacity = token_capacity(config).query_rows
     policy = SharedIPCManager(manager, capacity)
+    pin = (policy.world_size == 8
+           and getattr(getattr(mc, "hf_config", None), "model_type", None) == "deepseek_v41")
+    shared_experts = max(hf.n_routed_experts, hf.dspark_n_routed_experts)
+    entry_topk = (hf.num_experts_per_tok if num_experts == hf.n_routed_experts
+                  else hf.dspark_num_experts_per_tok)
     owners = _MODEL_ENTRY_OWNERS.setdefault(manager, {})
     previous = owners.get(num_experts)
     if previous is not None and previous() is not None:
@@ -92,10 +150,10 @@ def install_model_entry_reset(model, config, num_experts):
             return
         first = buffer is None
         handle = policy.get_handle(kwargs) if first else buffer
-        pinned = first and _pin_shared_layout(handle, hf.n_routed_experts)
-        layout = hf.n_routed_experts if pinned else num_experts
-        topk = (hf.num_experts_per_tok if layout == hf.n_routed_experts
-                else hf.dspark_num_experts_per_tok)
+        pinned = first and pin and _pin_shared_layout(
+            handle, shared_experts, capacity, manager.cpu_group)
+        layout = shared_experts if pinned else num_experts
+        topk = hf.num_experts_per_tok if pinned else entry_topk
         handle.clean_low_latency_buffer(capacity, hf.hidden_size, layout,
                                         quant_group_size=0, num_topk=topk)
         if first:
