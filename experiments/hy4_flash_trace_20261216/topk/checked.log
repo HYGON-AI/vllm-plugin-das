@@ -1,0 +1,48 @@
+ENV /usr/local/lib/python3.12/site-packages/hcu_adapter/kernels/indexer_topk_lightop.py 2.13.0 64 {'cases': '18:81920:77312,60:81920:26496', 'dist': 'normal,positive,narrow,quantized,zeros', 'variants': '4096:4:1,2048:4:2,1024:4:4,4096:8:4', 'loops': 6, 'reps': 7}
+file trial1.log sum d13d98694821fd30df8cbf00946ce4d01781ffc8d260b46d4a4776812573d3b9 checks 10 2 warnings ['[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch', 'Warning: Resource leak detected by SharedSignalPool, 76 Signals leaked.']
+Case (18, 81920, 77312)
+normal {'orig': 365.277, 'prep_4096_4_1': 48.346, 'all_4096_4_1': 364.708, 'prep_2048_4_2': 37.698, 'all_2048_4_2': 353.117, 'prep_1024_4_4': 30.16, 'all_1024_4_4': 346.513, 'prep_4096_8_4': 38.657, 'all_4096_8_4': 354.851, 'native': 289.633}
+positive {'orig': 249.847, 'prep_4096_4_1': 48.373, 'all_4096_4_1': 249.571, 'prep_2048_4_2': 37.377, 'all_2048_4_2': 238.247, 'prep_1024_4_4': 30.213, 'all_1024_4_4': 231.412, 'prep_4096_8_4': 38.551, 'all_4096_8_4': 240.292, 'native': 179.048}
+narrow {'orig': 429.321, 'prep_4096_4_1': 48.373, 'all_4096_4_1': 429.739, 'prep_2048_4_2': 37.644, 'all_2048_4_2': 416.743, 'prep_1024_4_4': 30.213, 'all_1024_4_4': 411.17, 'prep_4096_8_4': 38.471, 'all_4096_8_4': 420.637, 'native': 355.268}
+quantized {'orig': 138.923, 'prep_4096_4_1': 48.346, 'all_4096_4_1': 138.852, 'prep_2048_4_2': 37.564, 'all_2048_4_2': 127.981, 'prep_1024_4_4': 30.169, 'all_1024_4_4': 120.248, 'prep_4096_8_4': 38.782, 'all_4096_8_4': 128.177, 'native': 71.111}
+zeros {'orig': 114.852, 'prep_4096_4_1': 48.355, 'all_4096_4_1': 114.532, 'prep_2048_4_2': 37.795, 'all_2048_4_2': 102.941, 'prep_1024_4_4': 30.222, 'all_1024_4_4': 96.07, 'prep_4096_8_4': 38.551, 'all_4096_8_4': 104.381, 'native': 47.155}
+Equal weighted duration {'orig': 259.644, 'prep_4096_4_1': 48.3586, 'all_4096_4_1': 259.4804, 'prep_2048_4_2': 37.6156, 'all_2048_4_2': 247.8058, 'prep_1024_4_4': 30.1954, 'all_1024_4_4': 241.0826, 'prep_4096_8_4': 38.6024, 'all_4096_8_4': 249.6676, 'native': 188.443}
+all_4096_4_1 save min/mean/max us -0.418 0.164 0.569 percent based on equally weighted means 0.06
+all_2048_4_2 save min/mean/max us 10.942 11.838 12.578 percent based on equally weighted means 4.56
+all_1024_4_4 save min/mean/max us 18.151 18.561 18.782 percent based on equally weighted means 7.15
+all_4096_8_4 save min/mean/max us 8.684 9.976 10.746 percent based on equally weighted means 3.84
+Case (60, 81920, 26496)
+normal {'orig': 109.626, 'prep_4096_4_1': 36.915, 'all_4096_4_1': 110.008, 'prep_2048_4_2': 35.324, 'all_2048_4_2': 108.586, 'prep_1024_4_4': 31.102, 'all_1024_4_4': 103.59, 'prep_4096_8_4': 36.018, 'all_4096_8_4': 107.439, 'native': 58.604}
+positive {'orig': 111.493, 'prep_4096_4_1': 36.969, 'all_4096_4_1': 112.052, 'prep_2048_4_2': 35.2, 'all_2048_4_2': 110.061, 'prep_1024_4_4': 31.013, 'all_1024_4_4': 105.377, 'prep_4096_8_4': 36.231, 'all_4096_8_4': 109.573, 'native': 60.16}
+narrow {'orig': 184.71, 'prep_4096_4_1': 36.933, 'all_4096_4_1': 184.923, 'prep_2048_4_2': 35.564, 'all_2048_4_2': 182.879, 'prep_1024_4_4': 31.058, 'all_1024_4_4': 178.585, 'prep_4096_8_4': 36.249, 'all_4096_8_4': 183.154, 'native': 130.435}
+quantized {'orig': 118.408, 'prep_4096_4_1': 36.951, 'all_4096_4_1': 118.23, 'prep_2048_4_2': 35.546, 'all_2048_4_2': 116.87, 'prep_1024_4_4': 30.995, 'all_1024_4_4': 112.657, 'prep_4096_8_4': 36.16, 'all_4096_8_4': 117.261, 'native': 66.417}
+zeros {'orig': 113.599, 'prep_4096_4_1': 36.951, 'all_4096_4_1': 114.026, 'prep_2048_4_2': 35.226, 'all_2048_4_2': 112.479, 'prep_1024_4_4': 31.022, 'all_1024_4_4': 107.813, 'prep_4096_8_4': 36.142, 'all_4096_8_4': 111.777, 'native': 62.426}
+Equal weighted duration {'orig': 127.5672, 'prep_4096_4_1': 36.9438, 'all_4096_4_1': 127.8478, 'prep_2048_4_2': 35.372, 'all_2048_4_2': 126.175, 'prep_1024_4_4': 31.038, 'all_1024_4_4': 121.6044, 'prep_4096_8_4': 36.16, 'all_4096_8_4': 125.8408, 'native': 75.6084}
+all_4096_4_1 save min/mean/max us -0.559 -0.281 0.178 percent based on equally weighted means -0.22
+all_2048_4_2 save min/mean/max us 1.04 1.392 1.831 percent based on equally weighted means 1.09
+all_1024_4_4 save min/mean/max us 5.751 5.963 6.125 percent based on equally weighted means 4.67
+all_4096_8_4 save min/mean/max us 1.147 1.726 2.187 percent based on equally weighted means 1.35
+ENV /usr/local/lib/python3.12/site-packages/hcu_adapter/kernels/indexer_topk_lightop.py 2.13.0 64 {'cases': '18:81920:77312,60:81920:26496', 'dist': 'normal,positive,quantized', 'variants': '4096:4:1,2048:4:2,1024:4:4,4096:8:4', 'loops': 6, 'reps': 7}
+file pipeline1.log sum a578e19cf4478251f5a4d3c895330b7c3f66807f66ca0c91dc942f56b9b1db79 checks 14 0 warnings ['[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch', 'Warning: Resource leak detected by SharedSignalPool, 76 Signals leaked.']
+Case (18, 81920, 77312)
+normal {'mask_plus_select': 382.388, 'direct_select': 362.602, 'fuse_1024_4': 339.1, 'fuse_2048_4': 341.1, 'fuse_4096_4': 341.046, 'fuse_4096_8': 340.38}
+positive {'mask_plus_select': 271.02, 'direct_select': 250.229, 'fuse_1024_4': 233.251, 'fuse_2048_4': 233.1, 'fuse_4096_4': 236.807, 'fuse_4096_8': 234.985}
+quantized {'mask_plus_select': 362.246, 'direct_select': 341.873, 'fuse_1024_4': 322.833, 'fuse_2048_4': 323.464, 'fuse_4096_4': 325.5, 'fuse_4096_8': 323.855}
+padded {'mask_plus_select': 138.017, 'direct_select': 121.03, 'fuse_1024_4': 95.519, 'fuse_2048_4': 95.261, 'fuse_4096_4': 95.706, 'fuse_4096_8': 95.128}
+Equal weighted duration {'mask_plus_select': 288.4177, 'direct_select': 268.9335, 'fuse_1024_4': 247.6758, 'fuse_2048_4': 248.2312, 'fuse_4096_4': 249.7647, 'fuse_4096_8': 248.587}
+direct_select save min/mean/max us 16.987 19.484 20.791 percent based on equally weighted means 6.76
+fuse_1024_4 save min/mean/max us 37.769 40.742 43.288 percent based on equally weighted means 14.13
+fuse_2048_4 save min/mean/max us 37.92 40.186 42.756 percent based on equally weighted means 13.93
+fuse_4096_4 save min/mean/max us 34.213 38.653 42.311 percent based on equally weighted means 13.4
+fuse_4096_8 save min/mean/max us 36.035 39.831 42.889 percent based on equally weighted means 13.81
+Case (60, 81920, 26496)
+normal {'mask_plus_select': 143.786, 'direct_select': 110.79, 'fuse_1024_4': 107.679, 'fuse_2048_4': 114.612, 'fuse_4096_4': 121.466, 'fuse_4096_8': 116.559}
+positive {'mask_plus_select': 144.994, 'direct_select': 112.07, 'fuse_1024_4': 108.959, 'fuse_2048_4': 115.821, 'fuse_4096_4': 122.497, 'fuse_4096_8': 117.626}
+quantized {'mask_plus_select': 153.003, 'direct_select': 119.955, 'fuse_1024_4': 117.11, 'fuse_2048_4': 123.786, 'fuse_4096_4': 130.888, 'fuse_4096_8': 125.741}
+padded {'mask_plus_select': 132.595, 'direct_select': 104.773, 'fuse_1024_4': 92.497, 'fuse_2048_4': 96.337, 'fuse_4096_4': 100.604, 'fuse_4096_8': 99.146}
+Equal weighted duration {'mask_plus_select': 143.5945, 'direct_select': 111.897, 'fuse_1024_4': 106.5613, 'fuse_2048_4': 112.639, 'fuse_4096_4': 118.8637, 'fuse_4096_8': 114.768}
+direct_select save min/mean/max us 27.822 31.697 33.048 percent based on equally weighted means 22.07
+fuse_1024_4 save min/mean/max us 35.893 37.033 40.098 percent based on equally weighted means 25.79
+fuse_2048_4 save min/mean/max us 29.173 30.955 36.258 percent based on equally weighted means 21.56
+fuse_4096_4 save min/mean/max us 22.115 24.731 31.991 percent based on equally weighted means 17.22
+fuse_4096_8 save min/mean/max us 27.227 28.826 33.449 percent based on equally weighted means 20.07
