@@ -3456,3 +3456,62 @@ def test_wrong_exact_module_name_fails_before_mutation():
     wrong = _module("vllm.wrong")
     with pytest.raises(RuntimeError, match="expected module"):
         adapter.apply_to_module(wrong)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "small", "capture", "spec", "dtype", "state", "padded", "align", "arch"],
+)
+def test_gdn_prefill_conv_contract(monkeypatch, case):
+    """Exercise all dispatch predicates on CPU, including the null-page mapping."""
+    patch = _adapter("patch_gdn_causal_conv1d")
+
+    class FakeDevice(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
+    calls = []
+
+    def backend(x, w, bias, **kwargs):
+        calls.append(kwargs)
+        return x
+
+    monkeypatch.setattr(
+        patch, "_prefill_backend", lambda _: None if case == "arch" else backend
+    )
+    n = 4095 if case == "small" else 8192
+    m = SimpleNamespace(
+        num_prefills=1, num_decodes=2, num_decode_tokens=2,
+        num_spec_decodes=int(case == "spec"), num_actual_tokens=n,
+        num_prefill_tokens=n - 2,
+    )
+    ids = torch.tensor([[1, 0], [0, 0], [4, 0]], dtype=torch.int32)[:, 0]
+    x = torch.empty(n, 12288, dtype=torch.bfloat16)[:, :8192].t().as_subclass(FakeDevice)
+    p = dict(
+        metadata=m, x=x,
+        weight=torch.empty(8192, 4, dtype=torch.float32 if case == "dtype" else torch.bfloat16),
+        conv_states=torch.empty(5, 3, 8192, dtype=torch.bfloat16).transpose(1, 2),
+        query_start_loc=torch.tensor([0, 1, 2, n], dtype=torch.int32),
+        cache_indices=ids, has_initial_state=torch.tensor([True, False, False]),
+    )
+    if case == "state":
+        p["conv_states"] = p["conv_states"].contiguous()
+    if case == "padded":
+        m.num_decodes += 1
+    if case == "align":
+        p["block_idx_last_scheduled_token"] = ids
+
+    result = patch._try_prefill(p)
+    if case != "valid":
+        assert result is None and not calls
+        return
+    assert result is x and len(calls) == 1
+    args = calls[0]
+    assert args["initial_states"] is p["conv_states"]
+    assert args["seq_lens_cpu"] == [n - 2]
+    assert args["cache_indices"].tolist() == [1, -1, 4]
+    assert args["cache_indices"].is_contiguous()
+    assert ids.tolist() == [1, 0, 4]
+    assert args["pad_slot_id"] == -1
