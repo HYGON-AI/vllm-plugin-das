@@ -58,6 +58,10 @@ class HcuDSV4ChannelFP8Config(CompressedTensorsConfig):
         groups = hf_quant_cfg.get("config_groups")
         if not isinstance(groups, dict):
             return None
+        from .. import dsv4_decode, dsv4_prefill
+
+        if dsv4_prefill.is_active() or dsv4_decode.is_active():
+            return None
         for group in groups.values():
             if not isinstance(group, dict):
                 continue
