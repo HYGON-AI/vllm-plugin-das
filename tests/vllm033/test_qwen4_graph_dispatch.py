@@ -512,3 +512,24 @@ def test_capture_rejects_missing_noninteger_or_long_decode_width(call_reader, wi
     CudaGraphManager.capture(manager, lambda desc, warmup: lambda mode:
                              seen.append(call_reader(max_seq=32768)))
     assert seen == [8, 8]
+
+
+def test_hisparse_live_counters_ignore_dummy_run(worker_seams):
+    layer = object.__new__(provider.qsa.Qwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    host = Mock()
+    layer.impl = SimpleNamespace(_hcu_hisparse=host)
+    layer.layer_name = "qsa"
+    runner = SimpleNamespace(
+        original_state=(None, None),
+        vllm_config=SimpleNamespace(additional_config={"hcu_qwen4_hisparse": {}}),
+        compilation_config=SimpleNamespace(static_forward_context={"qsa": layer}),
+    )
+    GPUModelRunner.gather_batch_req_state(runner, object(), True)
+    runner.cudagraph_manager = SimpleNamespace(graphs={})
+    GPUModelRunner.gather_batch_req_state(runner, object(), False)
+    host.begin_serving.assert_not_called()
+    runner.cudagraph_manager.graphs[1] = object()
+    for _ in range(2):
+        GPUModelRunner.gather_batch_req_state(runner, object(), False)
+    host.begin_serving.assert_called_once_with("qsa")

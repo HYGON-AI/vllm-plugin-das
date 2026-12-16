@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.entry-points."hcu_adapter.extensions"]
+das_hcu_dsv4_slimquant = "hcu_vllm_das.dsv4_slimquant_activation:extension_spec"
 das_hcu = "hcu_vllm_das.extension:extension_spec"
 das_hcu_glm4_nn = "hcu_vllm_das.glm4_nn:extension_spec"
 das_hcu_flash = "hcu_vllm_das.flash_activation:extension_spec"
@@ -29,6 +30,8 @@ das_hcu_dsv41 = "hcu_vllm_das.dsv41_activation:extension_spec"
 das_hcu_ct_w4a8 = "hcu_vllm_das.ct_w4a8_activation:extension_spec"
 das_hcu_v41_indexer = "hcu_vllm_das.v41_indexer_activation:extension_spec"
 das_hcu_v41_pcp = "hcu_vllm_das.v41_pcp_activation:extension_spec"
+das_hcu_dsv4_prefill = "hcu_vllm_das.dsv4_prefill:extension_spec"
+das_hcu_dsv4_decode = "hcu_vllm_das.dsv4_decode:extension_spec"
 das_hcu_fp4_packer = "hcu_vllm_das.fp4_packer:extension_spec"
 das_hcu_step5_config = "hcu_vllm_das.step5_activation:extension_spec"
 das_hcu_hyv4_flash_config = "hcu_vllm_das.hyv4_flash_config_activation:extension_spec"
