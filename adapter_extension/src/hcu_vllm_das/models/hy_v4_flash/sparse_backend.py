@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.models.hy_v4.nvidia.flashmla_sparse import (
     HYV4FlashMLASparseBackend as CoreSinkBackend,
@@ -23,7 +24,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from ...environment import fp8_fusions_enabled
+from ...environment import _flag, fp8_fusions_enabled
 from .compact_prefill import compact_prefill_offsets
 from .hisparse_fp8_prefill import get_compact_prefill_gather as _get_compact_prefill_gather
 from .hisparse_fp8_prefill import hisparse_fp8_prefill_scope
@@ -132,6 +133,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Qualify the current worker device once, outside compilation/capture.
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
+        self._hcu_d4_window = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -177,6 +179,25 @@ class FlashSparseImpl(CoreSinkImpl):
                 # the owned BF16 copy without enabling real-head MLA kernels.
                 self._hcu_query_concat_device = torch.device("cuda", device)
                 self._hcu_query_concat_heads = (16, 32, 64)
+                # Keep this separate from _qualified_worker_tuple, which also
+                # controls graph banks and paths unrelated to sliding windows.
+                if (parallel.tensor_parallel_size == 2
+                        and getattr(parallel, "data_parallel_size", None) == 2
+                        and parallel.pipeline_parallel_size == 1
+                        and not parallel.enable_expert_parallel
+                        and self.num_heads == 32 and fp8_fusions_enabled()
+                        and _flag("HCU_HY4_FLASH_D4_SWA_H32", default=False)
+                        and not envs.VLLM_BATCH_INVARIANT):
+                    from .tp_dp_dfly_graph import enabled as dfly_graph_enabled
+                    from .tp_dp_graph import native_pd_consumer_requested
+
+                    config = get_current_vllm_config()
+                    if (config.attention_config.hisparse_config is None
+                            and native_pd_consumer_requested(config)
+                            and dfly_graph_enabled(config)
+                            and not getattr(config.speculative_config, "enable_adaptive_verification", False)):
+                        self._hcu_window_device = self._hcu_query_concat_device
+                        self._hcu_d4_window = True
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -546,10 +567,20 @@ class FlashSparseImpl(CoreSinkImpl):
                 or type(owner.window) is not int or owner.window != 512):
             return False
         source = owner.topk_indices_buffer
+        if getattr(self, "_hcu_d4_window", False):
+            # Only these local FULL-graph shapes have passed the device
+            # replay comparison. Small queries change the split-K reduction.
+            if (q.ndim != 4 or q.shape[0] != 1 or q.shape[1] not in (48, 96)
+                    or cache.ndim != 3 or cache.shape[1:] != (64, 656)
+                    or not cache.is_contiguous()):
+                return False
+            heads = (32,)
+        else:
+            heads = getattr(self, "_hcu_small_head_counts", (8, 16))
         return (
             q.device == self._hcu_window_device
             and self._qualified_sparse_fp8_query_batch(q)
-            and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
+            and q.shape[2] in heads
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64
@@ -609,6 +640,9 @@ class FlashSparseImpl(CoreSinkImpl):
         use_small_heads = self._use_fp8_small_heads(
             q, kv_c_and_k_pe_cache, topk_indices
         )
+        if use_window_prefix and getattr(self, "_hcu_d4_window", False):
+            # Never change the shared H64 scheduler or DFly's compressed K2176.
+            use_small_heads = True
         heads = q.shape[2]
         padded = heads if use_small_heads else self.fp8_decode_padded_heads
         sinks = self._sinks_for_query(q, 2, padded)
