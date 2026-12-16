@@ -15,3 +15,10 @@ python3 -B check_pair.py --cpu-rne
 python3 -B compile_pair.py
 python3 -B check_pair.py --gpu
 ```
+
+## 词表投影微基准
+
+127 的模型索引显示 lm_head.weight 为 BF16 [120832, 3072]，占 742391808 字节，每个 DP 副本独立计算，服务输出分数为 FP32。probe_head.py 比较现有 torch.mm、先补行到 16 再裁切、六档 Triton BF16 输入/FP32 输出。每次按原始词表顺序保留全部 FP32 分数。只对不同的 tile 做比较，不合并五次有依赖的调用。
+
+- 无参数模式仅离线编译，六档都产生了 gfx938 的 HSACO。compiled_head.jsonl 中 bytes 是编译产物字节数。
+- 在隔离的单卡空闲窗口运行 python3 -B probe_head.py --gpu-model /model_copy/Hy4-flash-Channel-INT4-w4a8。从本地权重读取真实词表，输入使用合成隐藏状态。输出包含不同分数数目、最大绝对差、ArgMax 差异、矩阵乘和包含选词的时间中位数。不同的规约顺序可能带来数值误差，不能仅凭计时替换线上算子。

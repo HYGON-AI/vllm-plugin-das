@@ -1,0 +1,6 @@
+{"tile": [32, 64, 1], "name": "_draft_scores", "shared": 6144, "bytes": 7728}
+{"tile": [32, 128, 1], "name": "_draft_scores", "shared": 12288, "bytes": 9040}
+{"tile": [64, 64, 2], "name": "_draft_scores", "shared": 10240, "bytes": 7848}
+{"tile": [64, 128, 2], "name": "_draft_scores", "shared": 20480, "bytes": 8552}
+{"tile": [128, 64, 4], "name": "_draft_scores", "shared": 18432, "bytes": 7848}
+{"tile": [128, 128, 4], "name": "_draft_scores", "shared": 36864, "bytes": 8392}
