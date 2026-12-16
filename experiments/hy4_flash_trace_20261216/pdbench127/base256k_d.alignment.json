@@ -1,0 +1,41 @@
+{
+  "capture": "base256k_d",
+  "layers": 41,
+  "ranks": 16,
+  "end_skew_limit_us": 200,
+  "boundary_rank_counts": [
+    16,
+    16,
+    16,
+    16,
+    16
+  ],
+  "boundary_missing": [
+    [],
+    [],
+    [],
+    [],
+    []
+  ],
+  "aligned_steps": 5,
+  "intervals_per_rank": 4,
+  "mean_per_step_ms": {
+    "BF16-fill": 0.0181,
+    "MLA": 1.8696,
+    "MQA": 0.2518,
+    "RCCL": 1.2622,
+    "active": 53.7366,
+    "combine": 4.7434,
+    "compare": 0.5265,
+    "copy": 0.8919,
+    "dispatch": 2.323,
+    "gaps1ms": 17.4068,
+    "gloo_overlap_ms": 16.8232,
+    "ihc1": 0.6088,
+    "ihc2": 0.4303,
+    "other": 36.0016,
+    "other-fill": 1.1758,
+    "other_vector": 3.7759,
+    "span": 80.7323
+  }
+}

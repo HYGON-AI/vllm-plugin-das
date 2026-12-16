@@ -79,9 +79,13 @@ r=sheet('逐轮记录','客户端正式测量与服务端计数','客户端行�
 c=sheet('检查项','客户原始结果与对外限制','保留自检失败和警告。耗时超过工具阈值的档位另见并发扫描。W4A8 自量化权重，DFly5 模拟接受率目标 70%。全套结果不能代替客户公开 FP8 权重的正式提交。',
     '分桶|角色|试验|正式成功|失败|原工具选档|自检|详细记录',
     [10,9,23,14,11,15,14,80],[None]*3+[num,num,None,None,None])
-o=sheet('算子与空隙','计分结束后的独立 Torch Profiler 采样','每列为 16 张卡累计耗时的每卡平均值，单位为毫秒。各流可能重叠，不能相加估算提速。空隙以设备活动并集统计。Gloo 列表示与空隙重叠的时间，含等其他副本的时间。',
+o=sheet('算子与空隙','计分后的原始采样窗口  |  单 D 比较请看「D 同步窗口」','每列为 16 张卡累计耗时的每卡平均值，单位为毫秒。采样启停不同步会放大 Gloo 重叠和空隙，特别是 1M 单 D。各流可能重叠，不能相加。',
     '分桶|角色|试验|窗口|空隙 ≥1ms|重合 Gloo|MLA|MQA|MegaMoE|dispatch|combine|iHC 1|iHC 2|BF16 填充|复制',
     [10,9,23,14,16,16,13,13,15,13,13,12,12,15,13],[None]*3+[dec]*12)
+z=sheet('D 同步窗口','单 D  |  16 卡均有记录的完整步间隔，每步平均 ms',
+    '按每步第 41 次 DeepEP combine 结束时间对齐，跨卡偏差上限 0.2 ms。只取连续且 16 卡齐全的区间。样本很短，仅用于定位。Gloo 与长空隙重叠，不能直接视为通信耗时。',
+    '分桶|角色|试验|共同区间数|每步 ms|设备活动|空隙 ≥1ms|重合 Gloo|MLA|MQA|dispatch|combine|iHC 1|iHC 2|BF16 填充|复制',
+    [10,9,23,15,14,14,16,16,12,12,14,14,12,12,14,13],[None]*3+[num]+[dec]*12)
 a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。P 为 PCP16、EP16、MegaMoE，D 为 DP16、EP16、DeepEP LL、DFly5。P、D 分时独立运行。仅用 127。计分口径以实际使用的 16 卡归一化，TP 为 1。',
     '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
 labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
@@ -137,6 +141,14 @@ for path in sorted(root.glob('*/result.json')):
         m=j['mean_per_device_ms_or_calls']
         row(o,ids+[m['span'],m['gaps1ms'],j['gaps']['gloo_overlap_ms']]+[m.get(k) for k in
             ['MLA','MQA','MegaMoE','dispatch','combine','ihc1','ihc2','BF16-fill','copy']])
+    if not p and (folder/'alignment.json').is_file():
+        alignment=json.loads((folder/'alignment.json').read_text())
+        assert alignment['ranks']==16 and alignment['end_skew_limit_us']==200
+        vals=alignment['mean_per_step_ms']
+        row(z,ids+[alignment['intervals_per_rank']]+[vals.get(k) for k in [
+            'span','active','gaps1ms','gloo_overlap_ms','MLA','MQA','dispatch','combine',
+            'ihc1','ihc2','BF16-fill','copy']])
+        row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
     row(a,ids+['工具原始结果',source+'/result.json'],height=34)
     row(a,ids+['单测时间',result['created_at']],height=32)
 if (root/'incomplete_base256k_p').exists():
