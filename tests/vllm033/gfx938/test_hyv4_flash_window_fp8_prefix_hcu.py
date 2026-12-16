@@ -72,6 +72,7 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
         # production MLAImpl.do_kv_cache_update, never by random uint8 values.
         blocks, page, row_bytes = 64, 64, 656
         cache = torch.zeros((blocks, page, row_bytes), dtype=torch.uint8, device=device)
+        read_cache = cache
         kv_c = torch.randn((blocks * page, 512), dtype=torch.bfloat16, device=device) * .25
         k_pe = torch.randn((blocks * page, 64), dtype=torch.bfloat16, device=device) * .125
         slots = torch.arange(blocks * page, dtype=torch.int64, device=device)
@@ -79,6 +80,8 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
 
         def encode_cache():
             ops.concat_and_cache_mla(kv_c, k_pe, cache, slots, 'fp8_ds_mla', scale, False)
+            if read_cache is not cache:
+                read_cache.copy_(cache)
             torch.cuda.synchronize(device)
             rows = cache.view(-1, row_bytes)
             stored_scales = rows[:, 512:528].contiguous().view(torch.float32)
@@ -101,7 +104,8 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
         logical_blocks = math.ceil((max_logical + 1) / page)
         block_table = ((torch.arange(logical_blocks, device=device, dtype=torch.int32)
                         * 17 + 3) % blocks).unsqueeze(0).contiguous()
-        boundaries = [max_logical, 0, 1, 510, 511, 512, 513, 1023, 2047, 4095, -1]
+        boundaries = [max_logical, 0, 1, 510, 511, 512, 513, 1023, 2047, 4095, -1,
+                      79050, 85000]
 
         def make_physical(T, shift=0):
             positions = torch.tensor([boundaries[(i + shift) % len(boundaries)]
@@ -147,9 +151,20 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     'same_posinf_mask': bool(torch.equal(torch.isposinf(a), torch.isposinf(b))),
                     'same_neginf_mask': bool(torch.equal(torch.isneginf(a), torch.isneginf(b)))}
 
-        for T in (1, 6, 63, 64, 65, 192, 384, 768, 8192):
-            for real_heads in (16, 8):
+        padded_cases = (1, 6, 63, 64, 65, 192, 384, 768, 8192)
+        # The five larger sizes are rank 0's actual PCP16 prefill rows.
+        native_cases = (1, 65, 1763, 2072, 2082, 2198, 2225)
+        for T in sorted(set(padded_cases + native_cases)):
+            heads = (16, 8) if T in padded_cases else ()
+            for real_heads in heads + ((64,) if T in native_cases else ()):
                 physical, live, owner = make_physical(T)
+                read_cache = cache
+                if real_heads == 64 and T == 65:
+                    # Test interleaved, nonzero-offset pages with the same
+                    # native encoding. Do not rely on a strided cache writer.
+                    read_cache = torch.empty((2*blocks, page, row_bytes),
+                                             dtype=cache.dtype, device=device)[1::2]
+                    read_cache.copy_(cache)
                 q_real = torch.randn((1, T, real_heads, 576), dtype=torch.bfloat16, device=device) * .125
                 q = F.pad(q_real, (0, 0, 0, 64 - real_heads))
                 sinks = torch.full((64,), float('-inf'), dtype=torch.float32, device=device)
@@ -177,6 +192,8 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     before = scheduler.have_initialized
                     if width == 512:
                         assert not before and scheduler is not metadata.scheduler_metadata
+                        if real_heads == 64:
+                            assert kwargs['indices'].stride() == (T * 512, 512, 1)
                         fresh_call_count += 1
                     result = vendor.flash_mla_with_kvcache(**kwargs)
                     assert scheduler.have_initialized and scheduler.config.topk == width
@@ -195,6 +212,8 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     # Keep this window-prefix probe on Core's H64 padding path;
                     # the real constructor initializes this optional fusion state.
                     impl._hcu_small_head_device = None
+                    impl.num_heads = real_heads
+                    impl._hcu_pcp_swa_k512 = real_heads == 64 and width == 512
                     impl._indexer = owner if width == 512 else None
                     impl._topk_indices_buffer = source
                     impl.fp8_decode_padded_heads = 64
@@ -203,9 +222,12 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     impls[width] = impl
 
                 def call(width, use_metadata=True):
-                    return impls[width]._fp8_flash_mla_kernel(
-                        q[:, :, :real_heads], cache, physical,
+                    before = fresh_call_count
+                    result = impls[width]._fp8_flash_mla_kernel(
+                        q[:, :, :real_heads], read_cache, physical,
                         metadata if use_metadata else None)
+                    assert fresh_call_count == before + int(width == 512)
+                    return result
 
                 def oracle(output, label):
                     # CPU float64 reference of the SAME native-encoded cache.
@@ -269,15 +291,16 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                             'inactive_native_finite': [bool(torch.isfinite(x[0][:, ~live]).all())
                                                        for x in (left, right)]}
 
+                original_physical, original_source = physical.clone(), source.clone()
                 baseline = call(2048); again = call(2048)
                 repeatability = compare(baseline, again)
                 narrow = call(512)
                 initial = compare(baseline, narrow)
                 compare(baseline, call(512, use_metadata=False))
                 assert metadata.scheduler_metadata.config.topk == 2048
-                original_physical = physical.clone()
                 call(512); call(2048); call(512)
                 assert torch.equal(physical, original_physical)
+                assert torch.equal(source, original_source)
                 assert metadata.scheduler_metadata.config.topk == 2048
                 oracles = [oracle(baseline, 'eager2048-initial'), oracle(narrow, 'eager512-initial')]
                 graphs, captured, kept = {}, {}, {}
@@ -323,6 +346,9 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                     for width in (2048, 512):
                         graphs[width].replay()
                     torch.cuda.synchronize(device)
+                    assert torch.equal(physical, changed)
+                    assert torch.equal(source, original_source)
+                    assert metadata.scheduler_metadata.config.topk == 2048
                     replay_evidence.append(compare(captured[2048], captured[512]))
                     for kept_width, opposite in ((2048,512),(512,2048)):
                         snap = tuple(x.clone() for x in captured[kept_width])
@@ -374,7 +400,8 @@ def test_production_window_prefix_native_replay(tmp_path, monkeypatch):
                         begin.record(); graphs[width].replay(); end.record(); end.synchronize()
                         timing[width].append(begin.elapsed_time(end))
                 record = {'T': T, 'actual_heads': real_heads, 'q_shape': list(q.shape),
-                          'cache_shape': list(cache.shape), 'indices_shape_2048': list(physical.shape),
+                          'cache_shape': list(read_cache.shape), 'cache_stride': list(read_cache.stride()),
+                          'indices_shape_2048': list(physical.shape),
                           'indices_512_view_stride': list(physical[..., :512].stride()),
                           'baseline_repeatability': repeatability, 'width_comparison': initial,
                           'changed_input_graph_replays': replay_evidence,

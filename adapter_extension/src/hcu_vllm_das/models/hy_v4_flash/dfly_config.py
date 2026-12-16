@@ -134,6 +134,8 @@ def derive_flash_dfly_config(target_config):
     draft.rope_parameters = deepcopy(ropes[0])
     draft.engram_layer_ids = None
     draft.routed_expert_hidden_size = None
+    draft.flash_deepep_native1536 = False
+    draft.flash_deepep_ht = False
     draft.sandwich_norm = True
     draft.dsa_skip_attn_post_norm = False
     draft.layer_types = [SPARSE_ATTENTION] * draft.num_hidden_layers
@@ -172,6 +174,8 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             raise ValueError("HCU DFly requires a standard HYV4 or HYV4 Flash target")
         if target.dtype != torch.bfloat16:
             raise ValueError("DFly requires bfloat16 compute")
+        from .ep_dfly_graph import requested as ep_dfly_graph_requested
+        ep_graph = ep_dfly_graph_requested(target, parallel)
         if family == "hy_v4":
             from ..hy4_standard.decode_graph import requested
             decode_graph = requested(target, parallel)
@@ -183,12 +187,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                         and parallel.prefill_context_parallel_size == 16)
             validate_standard_dfly_parallel(parallel, enforce_eager=target.enforce_eager,
                 allow_pcp_producer=producer, allow_decode_graph=decode_graph)
-        else:
+        elif not ep_graph:
             for name in ("data_parallel_size", "pipeline_parallel_size",
                          "prefill_context_parallel_size", "decode_context_parallel_size"):
                 if getattr(parallel, name) != 1:
                     raise ValueError(f"HCU v0.33 DFly requires {name}=1")
-        if family == "hy_v4_flash" and target.supports_multimodal_inputs:
+        if family == "hy_v4_flash" and target.supports_multimodal_inputs and not ep_graph:
             mm = target.multimodal_config
             if (parallel.tensor_parallel_size != 4
                     or target.enforce_eager
@@ -203,6 +207,13 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                     "HYV4 Flash multimodal DFly requires TP4, single-image "
                     "W4A8 and a non-eager DFly5 draft"
                 )
+        from .ep_dfly_graph import eager_draft_requested
+        ep_draft_eager = eager_draft_requested() if ep_graph else False
+        if ep_graph and ((self.enforce_eager is True) != ep_draft_eager
+                         or self.num_speculative_tokens != 5
+                         or target.multimodal_config is None
+                         or target.multimodal_config.language_model_only is not True):
+            raise ValueError('Flash EP DFly requires a language-only target and explicitly selected DFly5 execution')
         # None inherits the target policy; an explicitly eager draft is still
         # useful with target graphs. Never force target graphs off for DFly.
         draft_eager = (target.enforce_eager if self.enforce_eager is None
@@ -238,8 +249,13 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             raise ValueError("DFly requires 1..16 speculative tokens")
         self.num_speculative_tokens = n
         if self.rejection_sample_method == "synthetic":
-            if family != "hy_v4" or parallel.prefill_context_parallel_size != 1:
-                raise ValueError("Unsupported DFly synthetic mode: requires standard HY4 DP16 decode")
+            standard_decode = family == "hy_v4" and parallel.prefill_context_parallel_size == 1
+            flash_decode = family == "hy_v4_flash" and ep_graph
+            if not (standard_decode or flash_decode):
+                raise ValueError(
+                    "Unsupported DFly synthetic mode: requires standard HY4 DP16 decode "
+                    "or the Flash DP8/EP8 decode role"
+                )
             self.synthetic_acceptance_rates = self._resolve_synthetic_acceptance_rates(
                 n, self.synthetic_acceptance_rates, self.synthetic_acceptance_length)
             self.synthetic_acceptance_length = None
@@ -308,7 +324,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         )
         self.draft_parallel_config = self.create_draft_parallel_config(
             parallel, parallel.tensor_parallel_size, self.draft_model_config)
-        if family == "hy_v4" and parallel.data_parallel_size > 1:
+        if ep_graph or (family == "hy_v4" and parallel.data_parallel_size > 1):
             from .dfly_topology import make_rank_local_draft_parallel
             self.draft_parallel_config = make_rank_local_draft_parallel(parallel)
         elif family == "hy_v4" and parallel.prefill_context_parallel_size == 16:

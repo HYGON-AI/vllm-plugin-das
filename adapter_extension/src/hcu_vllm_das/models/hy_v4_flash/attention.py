@@ -8,7 +8,10 @@ from weakref import ref
 import torch
 from torch import nn
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    eager_break_during_capture,
+    is_breakable_cudagraph_enabled,
+)
 from vllm.config import CompilationMode
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -36,6 +39,37 @@ from .swa import (
 
 
 _FLASH_ATTENTION_OP = "vllm::hcu_hyv4_flash_indexer_and_attn"
+_FLASH_RETURN_OP = "vllm::hcu_hyv4_flash_indexer_and_attn_return"
+
+
+def _use_mla_return(config):
+    # Breakable replay needs an output address allocated by the caller.
+    opts = getattr(config, "additional_config", None) or {}
+    requested = opts.get("hyv4_flash_attn_return", False)
+    if type(requested) is not bool:
+        raise ValueError("hyv4_flash_attn_return must be boolean")
+    if not requested or is_breakable_cudagraph_enabled():
+        return False
+    p = config.parallel_config
+    return (
+        opts.get("hy4_flash_supernode16") is True
+        and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
+        and p.enable_expert_parallel
+        and p.prefill_context_parallel_size == 16
+        and p.tensor_parallel_size == p.pipeline_parallel_size == 1
+        and p.data_parallel_size == p.decode_context_parallel_size == 1
+    )
+
+
+def _flash_attention_owner(layer_name):
+    # Resolve the actual per-engine layer at execution time, not while Dynamo
+    # profiles with attn_metadata=None.
+    layer = get_forward_context().no_compile_layers[layer_name]
+    owner_ref = getattr(layer, "_hcu_flash_attention_owner", None)
+    owner = owner_ref() if owner_ref is not None else None
+    if owner is None or owner.mla_attn is not layer:
+        raise RuntimeError("Flash attention leaf has no live matching owner")
+    return owner
 
 
 def _flash_indexer_and_attn_impl(
@@ -48,14 +82,7 @@ def _flash_indexer_and_attn_impl(
     out: torch.Tensor,
     layer_name: str,
 ) -> None:
-    # Resolve the actual per-engine layer at execution time, not while Dynamo
-    # profiles with attn_metadata=None. Keep index production, DFly snapshots,
-    # event publication and their MLA consumer in one ordered opaque leaf.
-    layer = get_forward_context().no_compile_layers[layer_name]
-    owner_ref = getattr(layer, "_hcu_flash_attention_owner", None)
-    owner = owner_ref() if owner_ref is not None else None
-    if owner is None or owner.mla_attn is not layer:
-        raise RuntimeError("Flash attention leaf has no live matching owner")
+    owner = _flash_attention_owner(layer_name)
     owner._indexer_and_attn(
         hidden_states, q_c, positions, q, kv_c_normed, k_pe, out
     )
@@ -76,7 +103,42 @@ def _flash_indexer_and_attn_fake(
     return None
 
 
+def _flash_return_impl(
+    hidden_states: torch.Tensor,
+    q_c: torch.Tensor,
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    kv_c_normed: torch.Tensor,
+    k_pe: torch.Tensor,
+    width: int,
+    layer_name: str,
+) -> torch.Tensor:
+    # Core 0.33 allocates a fresh dense tensor in both MLA forward paths.
+    # Preserve all padded rows and the old copy_'s destination dtype.
+    owner = _flash_attention_owner(layer_name)
+    result = owner._compute_indexed_attention(
+        hidden_states, q_c, positions, q, kv_c_normed, k_pe,
+        (hidden_states.shape[0], width),
+    )
+    return result.to(hidden_states)
+
+
+def _flash_return_fake(
+    hidden_states: torch.Tensor,
+    q_c: torch.Tensor,
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    kv_c_normed: torch.Tensor,
+    k_pe: torch.Tensor,
+    width: int,
+    layer_name: str,
+) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], width))
+
+
 class HYV4FlashAttention(HYV4MLAAttention):
+    # DFly uses its own constructor and always keeps the in-place boundary.
+    _return_mla_output = False
     q_a_layernorm: RMSNorm
     q_b_proj: ColumnParallelLinear
     kv_a_proj_with_mqa: ReplicatedLinear
@@ -238,6 +300,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
             else None
         )
+        self._return_mla_output = _use_mla_return(vllm_config)
         self._bind_attention_compile_boundary(vllm_config)
 
     def _bind_attention_compile_boundary(self, vllm_config):
@@ -254,12 +317,20 @@ class HYV4FlashAttention(HYV4MLAAttention):
                 data_parallel_size=parallel.data_parallel_size,
             )
         splitting_ops = list(compilation.splitting_ops)
-        if _FLASH_ATTENTION_OP not in splitting_ops:
-            compilation.splitting_ops = [*splitting_ops, _FLASH_ATTENTION_OP]
+        op = (_FLASH_RETURN_OP if getattr(self, "_return_mla_output", False)
+              else _FLASH_ATTENTION_OP)
+        if op not in splitting_ops:
+            compilation.splitting_ops = [*splitting_ops, op]
 
     @eager_break_during_capture
     def _indexer_and_attn(self, hidden_states, q_c, positions, q, kv_c_normed,
                           k_pe, out):
+        out.copy_(self._compute_indexed_attention(
+            hidden_states, q_c, positions, q, kv_c_normed, k_pe, out.shape
+        ))
+
+    def _compute_indexed_attention(self, hidden_states, q_c, positions, q,
+                                   kv_c_normed, k_pe, output_shape):
         # Core's sparse index group remaps on a side stream. Publish this
         # stream's logical indices before that consumer can read the shared
         # buffer, including when externally supplied top-k skips the indexer.
@@ -275,7 +346,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
                 )
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()
-        out.copy_(self.mla_attn(q, kv_c_normed, k_pe, output_shape=out.shape))
+        return self.mla_attn(q, kv_c_normed, k_pe, output_shape=output_shape)
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
@@ -302,15 +373,22 @@ class HYV4FlashAttention(HYV4MLAAttention):
             )
         if llama_4_scaling is not None:
             q *= llama_4_scaling
-        out = torch.empty(
-            (hidden_states.shape[0], self.num_local_heads * self.v_head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        torch.ops.vllm.hcu_hyv4_flash_indexer_and_attn(
-            hidden_states, q_c, positions, q, kv_c, k_pe, out,
-            self.mla_attn.layer_name,
-        )
+        width = self.num_local_heads * self.v_head_dim
+        if self._return_mla_output:
+            out = torch.ops.vllm.hcu_hyv4_flash_indexer_and_attn_return(
+                hidden_states, q_c, positions, q, kv_c, k_pe, width,
+                self.mla_attn.layer_name,
+            )
+        else:
+            out = torch.empty(
+                (hidden_states.shape[0], width),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            torch.ops.vllm.hcu_hyv4_flash_indexer_and_attn(
+                hidden_states, q_c, positions, q, kv_c, k_pe, out,
+                self.mla_attn.layer_name,
+            )
         out = self.o_proj(out * torch.sigmoid(self.linear_gate(hidden_states)[0]))[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
@@ -323,4 +401,10 @@ direct_register_custom_op(
     op_func=_flash_indexer_and_attn_impl,
     mutates_args=["out"],
     fake_impl=_flash_indexer_and_attn_fake,
+)
+direct_register_custom_op(
+    op_name="hcu_hyv4_flash_indexer_and_attn_return",
+    op_func=_flash_return_impl,
+    mutates_args=[],
+    fake_impl=_flash_return_fake,
 )

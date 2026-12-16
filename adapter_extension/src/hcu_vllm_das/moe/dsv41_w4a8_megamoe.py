@@ -6,7 +6,6 @@ from inspect import signature
 
 import torch
 
-from hcu_adapter.bridges.vllm_dsv41.replay import trim_replay_moe_padding
 
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -156,6 +155,8 @@ class _W4A8MegaTile(MegaExperts):
 class W4A8MegaExperts(_W4A8MegaTile):
     short_tile = None
     descriptorless_extent = 0
+    short_tile_cls = _W4A8MegaTile
+    trim_v41_replay_padding = True
 
     def run(self, output, x, ids, weights):
         # Core pads PCP inputs to the largest rank. Profile/replay may carry a
@@ -172,7 +173,9 @@ class W4A8MegaExperts(_W4A8MegaTile):
             extent = self.descriptorless_extent
         if extent < x.shape[0]:
             raise ValueError("PCP batch descriptor is smaller than the W4A8 input")
-        if context is not None and desc is not None:
+        if self.trim_v41_replay_padding and context is not None and desc is not None:
+            from hcu_adapter.bridges.vllm_dsv41.replay import trim_replay_moe_padding
+
             output, x, ids, weights = trim_replay_moe_padding(context, output, x, ids, weights)
         if (desc is not None and self.short_tile is not None
                 and extent <= self.short_tile.buffer.num_max_tokens_per_rank):
@@ -353,7 +356,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             # serve replay. Other configurations retain their short workspace.
             if 0 < self.short_capacity < self.buffer_capacity:
                 with _layer_buffer(ep, self.mega, w1.device, self.moe, self.short_capacity, "w4a8") as short:
-                    tile = _W4A8MegaTile(
+                    tile = experts.short_tile_cls(
                         self.moe, quant, short, (p1, s1), (p2, s2), self.mega, hang_fix=self.hang_fix,
                     )
                     if not getattr(short, "_hcu_workspace_ready", False):

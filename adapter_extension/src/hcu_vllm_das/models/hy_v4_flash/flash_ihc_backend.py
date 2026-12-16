@@ -72,6 +72,8 @@ def make_flash_hc_layer(config, layer_idx, *, prefix):
     if (getattr(config, "enable_ihc", False) and config.hidden_size == 3072
             and config.hc_mult == 4 and not envs.VLLM_BATCH_INVARIANT
             and is_hcu_platform() and torch.cuda.is_available()
-            and torch.cuda.get_device_properties().gcnArchName.split(":")[0] == "gfx936"):
+            and ((torch.cuda.get_device_properties().gcnArchName.split(":")[0],
+                  torch.cuda.get_device_properties().multi_processor_count)
+                 in (("gfx936", 80), ("gfx938", 64)))):
         layer = _FlashHCLayer
     return layer(config, layer_idx, prefix=prefix)

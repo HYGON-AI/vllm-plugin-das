@@ -73,6 +73,7 @@ direct_register_custom_op(
     op_name="hcu_hyv4_flash_engram_hashes",
     op_func=_flash_engram_hashes_impl,
     mutates_args=["output"],
+    dispatch_key="CUDA",  # HCU and NVIDIA both dispatch here, never on CPU.
     fake_impl=_flash_engram_hashes_fake,
 )
 
@@ -279,7 +280,8 @@ class FlashNgramHashState(NgramHashState):
 
 
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload):
+    def __init__(self, sizes, dim, dtype, cpu_offload, *, shared=None,
+                 ep_head=None):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
@@ -287,10 +289,21 @@ class FlashEmbedding(nn.Module):
         )
         self.vocab_start = sum(sizes[: self.head_start])
         self.vocab_end = sum(sizes[: self.head_end])
+        # Only storage is partitioned. The projection below consumes all heads.
+        self.ep_head = ep_head
+        if ep_head is not None:
+            if (self.tp_size != 1 or len(sizes) != 16 or not 0 <= ep_head < 16
+                    or dim != 96 or shared is not None or cpu_offload or dtype is not None):
+                raise ValueError("EP16 Engram requires 16 BF16 heads of width 96 and TP1")
+            self.vocab_start = sum(sizes[:ep_head])
+            self.vocab_end = self.vocab_start + sizes[ep_head]
         self.num_embeddings = sum(sizes)
         self.n_hash_cols = len(sizes)
         self.dim = dim
         self.cpu_offload = cpu_offload
+        self._shared = shared
+        if shared is not None and (not cpu_offload or self.tp_size != 1 or dtype is not None):
+            raise ValueError("Shared Flash Engram requires real checkpoint loading, CPU offload and TP1")
         if cpu_offload and not is_uva_available():
             raise RuntimeError("Flash Engram CPU offload requires UVA")
         rows = self.vocab_end - self.vocab_start
@@ -310,8 +323,20 @@ class FlashEmbedding(nn.Module):
             self.embedding.weight_scale_inv = nn.Parameter(
                 torch.empty(rows, dtype=torch.bfloat16, **storage), requires_grad=False
             )
+        loader = self._load_shard
+        if shared is not None:
+            owner = ref(self)
+
+            def loader(parameter, value):
+                module = owner()
+                if module is None:
+                    raise RuntimeError("Shared Flash Engram loader has no live owner")
+                module._load_shard(parameter, value)
+
         for parameter in self.embedding.parameters():
-            set_weight_attrs(parameter, {"weight_loader": self._load_shard})
+            # A UVA view retains its CPU Parameter; a bound loader would retain
+            # this module and its cached UVA view, preventing storage release.
+            set_weight_attrs(parameter, {"weight_loader": loader})
         self._uva_weight = None
         self._uva_scale = None
         logger.info(
@@ -323,6 +348,8 @@ class FlashEmbedding(nn.Module):
         )
 
     def load_weight(self, leaf, value):
+        if (self._shared is not None or self.ep_head is not None) and leaf != "weight":
+            raise ValueError("This Flash Engram layout accepts BF16 weights without row scales")
         if leaf == "weight_scale_inv" and self.embedding.weight_scale_inv is None:
             self.embedding.weight_scale_inv = nn.Parameter(
                 self.embedding.weight.new_empty(0, dtype=torch.bfloat16),
@@ -345,6 +372,11 @@ class FlashEmbedding(nn.Module):
             raise ValueError(
                 f"Invalid Engram table: {tuple(value.shape)}/{value.dtype}"
             )
+        if self.ep_head is not None:
+            if not is_weight or value.dtype != torch.bfloat16 or parameter.numel():
+                raise ValueError("EP16 Engram requires a single BF16 checkpoint weight")
+            if parameter.device.type != "cuda" or value.device.type != "cpu":
+                raise ValueError("EP16 Engram requires CPU checkpoint and accelerator target")
         if parameter.numel() and parameter.dtype != value.dtype:
             raise ValueError("Engram table dtype changed during weight reload")
         if is_weight:
@@ -355,14 +387,22 @@ class FlashEmbedding(nn.Module):
                 raise ValueError("BF16 Engram table must not have FP8 row scales")
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
-        if parameter.numel() == 0:
+        if self._shared is not None:
+            from .shared_engram import attach_registered
+
+            if not is_weight or value.dtype != torch.bfloat16 or parameter.numel():
+                raise ValueError("Shared Flash Engram supports one immutable BF16 weight load")
+            spec, layer_id = self._shared
+            parameter.data = attach_registered(spec, layer_id, value)
+        elif parameter.numel() == 0:
             parameter.data = torch.empty(
                 (self.vocab_end - self.vocab_start, *expected[1:]),
                 dtype=value.dtype,
                 device=parameter.device,
                 pin_memory=self.cpu_offload,
             )
-        default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
+        if self._shared is None:
+            default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
         if is_weight:
             self.fp8 = value.dtype == torch.float8_e4m3fn
         if is_weight and self.fp8 and self.embedding.weight_scale_inv is None:
@@ -398,6 +438,8 @@ class FlashEmbedding(nn.Module):
         lookup_rows(view, indices, out, self.vocab_start, self.vocab_end)
 
     def forward(self, hashes):
+        if self.ep_head is not None:
+            raise RuntimeError("EP16 Engram lookups must be exchanged before the layer loop")
         indices = hashes[:, self.head_start : self.head_end].long().contiguous()
         shape = (*indices.shape, self.dim)
         rows = torch.empty(
@@ -416,7 +458,7 @@ class FlashEmbedding(nn.Module):
 
 
 class FlashEngram(nn.Module):
-    def __init__(self, vllm_config, layout, layer_id, prefix):
+    def __init__(self, vllm_config, layout, layer_id, prefix, *, ep_head=None):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         index = layout.layer_ids.index(layer_id)
@@ -430,8 +472,13 @@ class FlashEngram(nn.Module):
             dtype = (
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
+        from .shared_engram import configured_spec
+
+        shared = configured_spec(vllm_config, cpu_offload)
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, cpu_offload
+            sizes, layout.head_dim, dtype, cpu_offload,
+            shared=(shared, layer_id) if shared is not None else None,
+            ep_head=ep_head,
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = (
@@ -477,8 +524,8 @@ class FlashEngram(nn.Module):
             parameter, value if self.rank == 0 else torch.zeros_like(value)
         )
 
-    def forward(self, hidden, hashes):
-        rows = self.multi_head_embedding(hashes)
+    def forward(self, hidden, hashes, ep_rows=None):
+        rows = self.multi_head_embedding(hashes) if ep_rows is None else ep_rows.float()
         eps = torch.finfo(torch.float32).eps
         gamma = torch.stack(
             [norm.weight for norm in self.lookup_per_head_norms]

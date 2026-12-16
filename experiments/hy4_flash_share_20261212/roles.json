@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "snapshot_date": "2026-12-12",
+  "default_tree": "p-megamoe",
+  "roles": {
+    "p-megamoe": {
+      "commit": "c2d859ac139bc82f7fe86ad3304826bc3c8c9d17",
+      "topology": "P: TP1 PCP8 DP1 PP1 EP8, single node, 8 GPUs",
+      "status": "Native PD and HE32 32/32; both workloads at C1/C8/C32 measured. Not uniformly faster.",
+      "hf_text_config": {"flash_deepep_ht": true, "flash_deepep_native1536": false},
+      "environment": {
+        "HCU_HY4_FLASH_EXPERIMENTAL_PCP": "1",
+        "HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH": "1",
+        "HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT": "1",
+        "HCU_HY4_FLASH_EXPERIMENTAL_MEGAMOE": "1",
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
+        "VLLM_DISABLE_COMPILE_CACHE": "1",
+        "W4A8_BM": "64",
+        "W4A8_L1_LAYOUT": "tile256",
+        "W4A8_L1_NGROUP": "1",
+        "W4A8_HANG_FIX": "1",
+        "DG_MEGA_PEER_MEMORY": "ipc",
+        "DG_SF_DIV16_OFF": "0"
+      },
+      "arguments": {
+        "tensor_parallel_size": 1, "prefill_context_parallel_size": 8,
+        "data_parallel_size": 1, "data_parallel_size_local": 1,
+        "enable_expert_parallel": true,
+        "all2all_backend": "deepep_high_throughput", "moe_backend": "deep_gemm_mega_moe",
+        "max_num_seqs": 16, "max_num_batched_tokens": 8192, "max_num_scheduled_tokens": 8192,
+        "compilation_config": {
+          "mode": 3, "cudagraph_mode": "PIECEWISE", "custom_ops": ["none"],
+          "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64],
+          "inductor_compile_config": {"benchmark_combo_kernel": false}
+        },
+        "additional_config": {"hyv4_flash_engram_cpu_offload": true, "hy4_flash_pcp": true, "hy4_flash_pcp_ep_ht": true, "hy4_flash_megamoe": true}
+      },
+      "shared_engram_owner_required": true,
+      "kv_role": "kv_producer",
+      "kv_connector_module_path": "hcu_vllm_das.hy4_pcp_mooncake"
+    },
+    "d-dp8-ep8": {
+      "commit": "767d8e21519923f81f61473d6133375d4e8d6690",
+      "topology": "D14: TP1 DP8 EP8 PP1, single node, 8 GPUs",
+      "status": "Native PD, HE32 32/32 and both workloads at C1/C8/C32 measured; not the current best D.",
+      "hf_text_config": {"flash_deepep_native1536": true, "flash_deepep_ht": false},
+      "environment": {"HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY": "1", "HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY": "1", "VLLM_DISABLE_COMPILE_CACHE": "1"},
+      "arguments": {
+        "tensor_parallel_size": 1, "data_parallel_size": 8, "data_parallel_size_local": 8,
+        "enable_expert_parallel": true,
+        "all2all_backend": "deepep_low_latency", "moe_backend": "deep_gemm",
+        "max_num_seqs": 8, "max_num_batched_tokens": 64, "max_num_scheduled_tokens": 64,
+        "compilation_config": {"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64], "inductor_compile_config": {"benchmark_combo_kernel": false}},
+        "additional_config": {"hyv4_flash_engram_cpu_offload": true, "hy4_flash_ll_capacity": 64}
+      },
+      "shared_engram_owner_required": true,
+      "kv_role": "kv_consumer",
+      "speculative_config": {"method": "dfly", "num_speculative_tokens": 5, "enforce_eager": false, "kv_cache_dtype": "fp8_ds_mla"}
+    },
+    "d-tp2-dp4-ep8": {
+      "commit": "531dffd063bdef5895f2f4372e7bc845f6462409",
+      "topology": "D07: TP2 DP4 EP8 PP1, single node, 8 GPUs",
+      "status": "Corrected LL-budget version: native PD, HE32 32/32 and six performance points measured.",
+      "hf_text_config": {"flash_deepep_native1536": true, "flash_deepep_ht": false},
+      "environment": {"HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY": "1", "HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY": "1", "HCU_HY4_FLASH_EXPERIMENTAL_MIXED_EP_DFLY": "1", "VLLM_DISABLE_COMPILE_CACHE": "1"},
+      "arguments": {
+        "tensor_parallel_size": 2, "data_parallel_size": 4, "data_parallel_size_local": 4,
+        "enable_expert_parallel": true,
+        "all2all_backend": "deepep_low_latency", "moe_backend": "deep_gemm",
+        "max_num_seqs": 16, "max_num_batched_tokens": 96, "max_num_scheduled_tokens": 96,
+        "compilation_config": {"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96], "inductor_compile_config": {"benchmark_combo_kernel": false}},
+        "additional_config": {"hyv4_flash_engram_cpu_offload": true, "hy4_flash_ll_capacity": 384}
+      },
+      "shared_engram_owner_required": false,
+      "kv_role": "kv_consumer",
+      "speculative_config": {"method": "dfly", "num_speculative_tokens": 5, "enforce_eager": false, "kv_cache_dtype": "fp8_ds_mla"}
+    },
+    "d-tp4-dp2": {
+      "commit": "3b96beeb2cccb3286c119d649e34694aedba18cd",
+      "topology": "D09: TP4 DP2 PP1, no EP, single node, 8 GPUs",
+      "status": "Measured reference and current D choice; preserve native Graph and DFly. Optional latent reduction disabled."
+    },
+    "p-tp2-dp4-ep8": {
+      "commit": "ffec41ee94103016c088835291d9946650f1a855",
+      "topology": "P03: TP2 DP4 EP8 PP1, high throughput, single node, 8 GPUs",
+      "status": "Repaired stable graph output; native PD and HE32 32/32 passed. New-node full performance comparison still running.",
+      "hf_text_config": {"flash_deepep_ht": true, "flash_deepep_native1536": false},
+      "environment": {"HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH": "1", "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"},
+      "arguments": {
+        "tensor_parallel_size": 2, "data_parallel_size": 4, "data_parallel_size_local": 4,
+        "enable_expert_parallel": true,
+        "all2all_backend": "deepep_high_throughput", "moe_backend": "deep_gemm",
+        "max_num_seqs": 16, "max_num_batched_tokens": 8192, "max_num_scheduled_tokens": 8192,
+        "compilation_config": {"mode": 3, "cudagraph_mode": "PIECEWISE", "custom_ops": ["none"], "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64, 128, 256, 384], "inductor_compile_config": {"benchmark_combo_kernel": false}},
+        "additional_config": {"hyv4_flash_engram_cpu_offload": true}
+      },
+      "shared_engram_owner_required": false,
+      "kv_role": "kv_producer"
+    },
+    "p-pcp-noep": {
+      "commit": "7ce382c07a97a0f302051de2cf3d1c5690ac6e16",
+      "topology": "P: TP1 PCP8 or TP4 PCP2, DP1 PP1, no EP, single node, 8 GPUs",
+      "status": "Native PD, HE32 and six full workload points measured for each topology. AITER MoE; choose one topology explicitly."
+    }
+  }
+}

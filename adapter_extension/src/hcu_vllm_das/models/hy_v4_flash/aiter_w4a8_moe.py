@@ -164,6 +164,12 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         experts = layer.w13_weight_packed.shape[0]
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
+        # Core gathers PCP rows before this method and reduce-scatters after it.
+        # Its scheduler cap describes one shard, not the gathered expert input.
+        self._max_num_tokens = self.moe.max_num_tokens
+        if (self.moe.pcp_size > 1
+                and not self.moe.moe_parallel_config.use_all2all_kernels):
+            self._max_num_tokens *= self.moe.pcp_size
         self._api, self._experts, self._configs = api, experts, {}
         if raw_offload:
             ok, self._vendor_config = api.config(
@@ -175,7 +181,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 raise RuntimeError('AITER has no W4A8 configuration for these experts')
         else:
             self._vendor_config = self._config_for_tokens(1)
-            self._config_for_tokens(self.moe.max_num_tokens)
+            self._config_for_tokens(self._max_num_tokens)
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
         w2 = ct_to_aiter_packed(packed_byte_view(layer.w2_weight_packed))
         if raw_offload:
@@ -185,7 +191,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
                 dtype=torch.bfloat16, topk=self.moe.experts_per_token,
                 activation='silu', quant_dtype_a=torch.int8, backend='auto',
-                max_num_tokens=self.moe.max_num_tokens,
+                max_num_tokens=self._max_num_tokens,
             )
         else:
             w1, w2 = api.prepare(w1.view(torch.int8), w2.view(torch.int8),
@@ -245,13 +251,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise RuntimeError('AITER W4A8 raw offload parameter schema/device changed')
         if x.dtype != torch.bfloat16 or not _device_supported(x):
             raise ValueError('AITER W4A8 requires gfx938 or gfx936 BF16 activations')
-        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self.moe.max_num_tokens
+        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self._max_num_tokens
                 or topk_ids.shape != topk_weights.shape or topk_ids.ndim != 2
                 or topk_ids.shape != (x.shape[0], self.moe.experts_per_token)
                 or topk_ids.dtype not in (torch.int32, torch.int64)
                 or topk_weights.dtype != torch.float32
                 or topk_ids.device != x.device or topk_weights.device != x.device):
-            raise ValueError('Invalid AITER W4A8 activation/router shape, dtype or capacity')
+            raise ValueError(
+                'Invalid AITER W4A8 activation/router shape, dtype or capacity: '
+                f'x={tuple(x.shape)} {x.dtype} {x.device}, '
+                f'ids={tuple(topk_ids.shape)} {topk_ids.dtype} {topk_ids.device}, '
+                f'weights={tuple(topk_weights.shape)} {topk_weights.dtype} {topk_weights.device}, '
+                f'capacity={self._max_num_tokens}, pcp_size={self.moe.pcp_size}')
         if torch.cuda.is_current_stream_capturing() and not self._graph_admitted:
             raise RuntimeError('Eager AITER W4A8 configuration cannot capture a Graph')
         if x.shape[0] == 0:
@@ -259,13 +270,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         experts = layer.w13_weight_packed.shape[0]
         torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
                             'AITER W4A8 expert ID out of range')
-        valid = topk_ids >= 0
-        active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
         # Core Graph padding may contain -1 routes, NaN weights/activations.
         # Mask both operands before multiplication and keep all padding on GPU.
-        values = torch.where(active, x, 0)
-        weights = torch.where(valid, topk_weights, 0)
-        ids = _unique_padded_route_ids(topk_ids)
+        if not raw_offload and x.is_cuda and self.hidden == 1536 and self.moe.experts_per_token == 16:
+            from .w4a8_route_prepare import prepare_native_w4a8_routes
+
+            values, weights, ids, active = prepare_native_w4a8_routes(x, topk_weights, topk_ids)
+        else:
+            valid = topk_ids >= 0
+            active = (valid & (topk_weights != 0)).any(dim=1, keepdim=True)
+            values = torch.where(active, x, 0)
+            weights = torch.where(valid, topk_weights, 0)
+            ids = _unique_padded_route_ids(topk_ids)
         if raw_offload:
             native_weights = (packed_byte_view(layer.w13_weight_packed),
                               packed_byte_view(layer.w2_weight_packed))

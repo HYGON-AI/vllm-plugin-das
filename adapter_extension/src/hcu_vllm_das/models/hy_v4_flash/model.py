@@ -38,13 +38,28 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config = vllm_config.model_config.hf_text_config
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
+    from .deepep1536_runtime import requested, validate_config
+
+    native_ll = requested(vllm_config.model_config)
+    from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+
+    native_ht = ht_requested(vllm_config.model_config)
+    from .pcp_runtime import enabled as pcp_enabled, require_core_contract
+
+    pcp = pcp_enabled(vllm_config)
+    if pcp:
+        require_core_contract()
+    if native_ht:
+        validate_ht(vllm_config)
+    if native_ll:
+        validate_config(vllm_config)
     for field in (
         "data_parallel_size",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
-        if getattr(parallel, field) != 1:
+        if getattr(parallel, field) != 1 and not (native_ll or native_ht or pcp):
             raise ValueError(f"HYV4 Flash requires {field}=1; only TP+EP is supported")
     if parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("HYV4 Flash does not support EPLB or dual batch overlap")
@@ -58,7 +73,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash requires the V2 model runner")
     hisparse = _admits_hisparse_graph(vllm_config)
-    if ((vllm_config.kv_transfer_config is not None and not hisparse)
+    from .pd_runtime import experimental_pd_enabled
+
+    experimental_pd = experimental_pd_enabled(vllm_config)
+    if ((vllm_config.kv_transfer_config is not None and not hisparse and not experimental_pd)
             or vllm_config.lora_config is not None):
         raise ValueError("HYV4 Flash does not support KV transfer or LoRA")
     if vllm_config.attention_config.hisparse_config is not None and not hisparse:
@@ -229,6 +247,20 @@ class HYV4FlashModel(HYV4ModelWithFactories):
         )
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash = None
+        self.engram_ep_slots = 0
+        ep_head = None
+        if "hyv4_flash_engram_ep16" in (vllm_config.additional_config or {}):
+            from .engram_ep16 import ep16_options, prepare_rows
+
+            self.engram_ep_slots = ep16_options(vllm_config)
+            if self.engram_ep_slots:
+                from vllm.distributed import get_ep_group
+
+                ep = get_ep_group()
+                if ep.world_size != 16 or len(self.config.engram_layer_ids or ()) != 4:
+                    raise ValueError("Flash Engram requires four tables and an EP16 group")
+                ep_head = ep.rank_in_group
+                self._prepare_ep_rows = prepare_rows
         if self.config.engram_layer_ids:
             from .engram import FlashEngram, FlashNgramHashState
 
@@ -244,6 +276,7 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                     self.engram_hash.layout,
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                    ep_head=ep_head,
                 )
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.engram_hash is not None else 0
@@ -295,10 +328,21 @@ class HYV4FlashModel(HYV4ModelWithFactories):
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
         }
+        ep_rows = None
+        if self.engram_ep_slots:
+            embeddings = [
+                self.layers[i - 1].engram_layer.multi_head_embedding
+                for i in self.config.engram_layer_ids
+            ]
+            ep_rows = self._prepare_ep_rows(hashes, embeddings, self.engram_ep_slots)
         for index, layer in enumerate(self.layers):
             if index in hash_indices:
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
-                hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
+                h = hash_indices[index]
+                if ep_rows is None:
+                    hidden = layer.engram_layer(hidden, hashes[h])
+                else:
+                    hidden = layer.engram_layer(hidden, hashes[h], ep_rows[h])
             hidden, _ = layer(positions, hidden, None)
         return self.norm(self.hc_head(hidden))
 
@@ -495,9 +539,9 @@ class HYV4FlashForCausalLM(HYV4ForCausalLMWithFactories):
 
     @staticmethod
     def get_model_state_cls():
-        from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+        from .model_state import HYV4FlashModelState
 
-        return DeepseekV41ModelState
+        return HYV4FlashModelState
 
     def forward(
         self,

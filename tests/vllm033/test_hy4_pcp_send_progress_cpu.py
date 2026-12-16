@@ -118,9 +118,36 @@ def envelope(obj, key, *, ready):
     )
 
 
-def test_ready_transfer_progresses_when_all_native_dispatchers_wait_for_other_prompts():
+def make_flash_worker(monkeypatch):
+    from test_hyv4_flash_pcp_runtime import configuration
+
+    cfg = configuration(tp=1, pcp=8)
+    cfg.model_config.hf_config = cfg.model_config.hf_text_config
+    cfg.kv_transfer_config = NS(
+        kv_connector="MooncakeConnector",
+        kv_connector_module_path="hcu_vllm_das.hy4_pcp_mooncake",
+        kv_role="kv_producer",
+    )
+    monkeypatch.setenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP", "1")
+    monkeypatch.setenv("HCU_HY4_FLASH_EXPERIMENTAL_PD", "1")
+    monkeypatch.delenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT", raising=False)
+    monkeypatch.setattr(owned, "get_pcp_group", lambda: NS(world_size=8, rank_in_group=0))
+
+    def initialize(self, *args):
+        # Keep the real constructor's policy; replace only device/wire leaves.
+        for key, value in vars(make_worker()).items():
+            if key not in ("_native_entered", "_ready_sends_enabled", "_canonical_pcp_sender"):
+                setattr(self, key, value)
+
+    monkeypatch.setattr(owned, "_init_native", initialize)
+    monkeypatch.setattr(native.MooncakeConnectorWorker, "shutdown", lambda _: None)
+    return owned.HY4PCPMooncakeWorker(cfg, "flash", NS())
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_ready_transfer_progresses_when_all_native_dispatchers_wait_for_other_prompts(monkeypatch, flash):
     async def replay():
-        obj = make_worker()
+        obj = make_flash_worker(monkeypatch) if flash else make_worker()
         responses = []
         ack = asyncio.Event()
 
@@ -161,6 +188,7 @@ def test_ready_transfer_progresses_when_all_native_dispatchers_wait_for_other_pr
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            obj._native_entered = False
 
     asyncio.run(replay())
 

@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Explicit bounded HT trials with unchanged dense TP ownership."""
+
+
+def requested(model):
+    value = getattr(getattr(model, 'hf_text_config', None), 'flash_deepep_ht', False)
+    if type(value) is not bool:
+        raise ValueError('flash_deepep_ht must be a boolean')
+    return value
+
+
+def validate_config(config):
+    from .pcp_ep_ht_runtime import requested as pcp_requested, validate_config as validate_pcp
+
+    if pcp_requested(config):
+        validate_pcp(config, require_splitting=True)
+        return
+    from .pd_runtime import parallel_pd_enabled
+    from .deepep1536_runtime import requested as ll_requested
+    from .quantization import _validate_aiter_w4a8_weight_residency
+    from .ht_prefill_graph import requested as graph_requested, validate_config as validate_graph
+
+    model, p = config.model_config, config.parallel_config
+    if not requested(model) or ll_requested(model):
+        raise ValueError('Flash HT requires an exclusive explicit flash_deepep_ht=true')
+    if ((p.tensor_parallel_size, p.data_parallel_size) not in ((2, 2), (2, 4))
+            or not 0 <= p.data_parallel_rank < p.data_parallel_size
+            or not p.enable_expert_parallel or p.all2all_backend != 'deepep_high_throughput'
+            or any(getattr(p, field) != 1 for field in (
+                'pipeline_parallel_size', 'prefill_context_parallel_size', 'decode_context_parallel_size'))
+            or any(getattr(p, field, False) for field in (
+                'enable_dbo', 'enable_eplb', 'enable_elastic_ep',
+                'enable_fault_tolerance', 'use_ubatching'))
+            or p.eplb_config.num_redundant_experts != 0):
+        raise ValueError('Flash HT requires TP2DP2EP4 or TP2DP4EP8 without PP/CP/SP/EPLB/DBO')
+    graph = graph_requested(config)
+    if graph:
+        validate_graph(config, require_splitting=True)
+    if ((not model.enforce_eager and not graph) or not config.use_v2_model_runner
+            or model.hf_text_config.model_type != 'hy_v4_flash'
+            or model.quantization != 'compressed-tensors' or config.kernel_config.moe_backend != 'deep_gemm'
+            or config.speculative_config is not None
+            or (config.kv_transfer_config is not None and not parallel_pd_enabled(config))
+            or config.lora_config is not None or config.attention_config.hisparse_config is not None
+            or (model.multimodal_config is not None and not model.multimodal_config.language_model_only)
+            or _validate_aiter_w4a8_weight_residency(config)):
+        raise ValueError('Flash HT requires eager or explicitly admitted producer Graph W4A8 and native MRV2')
+    for field in ('max_num_batched_tokens', 'max_num_scheduled_tokens'):
+        value = getattr(config.scheduler_config, field)
+        if type(value) is not int or not 1 <= value <= 8192:
+            raise ValueError('Flash HT token budgets must be explicit integers <=8192')
+
+
+def validate_moe(config, moe):
+    import torch
+    from .megamoe_runtime import selected_backend
+
+    validate_config(config)
+    p, actual = config.parallel_config, moe.moe_parallel_config
+    ranks = p.tensor_parallel_size * p.data_parallel_size * p.prefill_context_parallel_size
+    if ((actual.tp_size, actual.dp_size, actual.ep_size, actual.pcp_size)
+            != (1, p.data_parallel_size, ranks, p.prefill_context_parallel_size)
+            or not actual.use_ep or actual.enable_eplb or actual.is_sequence_parallel
+            or actual.all2all_backend != 'deepep_high_throughput'
+            or not 0 <= actual.ep_rank < ranks
+            or (moe.num_experts, moe.num_logical_experts, moe.num_local_experts,
+                moe.hidden_dim, moe.intermediate_size, moe.experts_per_token) != (512, 512, 512 // ranks, 1536, 1536, 16)
+            or moe.moe_backend != selected_backend(config) or moe.in_dtype != torch.bfloat16
+            or moe.activation.value != 'silu' or not moe.is_act_and_mul or moe.has_bias
+            or moe.is_lora_enabled or moe.swiglu_limit != 10
+            or moe.swiglu_alpha not in (None, 1.) or moe.swiglu_beta not in (None, 0.)
+            or moe.apply_router_weight_on_input
+            or moe.max_num_tokens != config.scheduler_config.max_num_batched_tokens):
+        raise ValueError('Flash HT experts must preserve the full latent1536 CT geometry and EP membership')
+    if p.prefill_context_parallel_size > 1 and (
+            actual.tp_rank != 0 or actual.dp_rank != 0 or actual.pcp_rank != actual.ep_rank):
+        raise ValueError('Flash PCP HT expert ranks must match the eight PCP token owners')
+
+
+def make_quant_config(source, config):
+    from .deepep_ht_w4a8_moe import FlashDeepEPHTConfig
+    from .megamoe_runtime import requested as mega_requested
+
+    validate_config(config)
+    cls = FlashDeepEPHTConfig
+    if mega_requested(config):
+        from .megamoe_w4a8 import FlashMegaMoEConfig
+
+        cls = FlashMegaMoEConfig
+    result = cls.for_moe(source)
+    result._runtime_config = config
+    return result

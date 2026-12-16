@@ -185,6 +185,23 @@ _validate_channel_w4a8_config = validate_channel_w4a8_config
 
 def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
     """Admission only: ordinary TP; not an assertion of distributed acceptance."""
+    from .deepep1536_runtime import requested, validate_config
+    from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+    from .pcp_runtime import enabled as pcp_enabled
+
+    if pcp_enabled(vllm_config):
+        if enable_eplb:
+            raise ValueError("Flash PCP does not support EPLB")
+        return
+
+    if ht_requested(vllm_config.model_config):
+        if enable_eplb:
+            raise ValueError('Flash HT does not support EPLB')
+        validate_ht(vllm_config)
+        return
+    if requested(vllm_config.model_config):
+        validate_config(vllm_config, enable_eplb=enable_eplb)
+        return
     p = vllm_config.parallel_config
     if (
         p.enable_expert_parallel
@@ -224,6 +241,8 @@ def _admits_image_prefix_graph(cfg, *, breakable):
         else "HYV4FlashVLForConditionalGeneration"
     )
     spec = cfg.speculative_config
+    from .pd_runtime import experimental_pd_enabled
+
     return (
         model.architectures == [arch]
         and cfg.use_v2_model_runner
@@ -239,7 +258,7 @@ def _admits_image_prefix_graph(cfg, *, breakable):
             and not spec.enforce_eager
             and spec.kv_cache_dtype in (None, "fp8_ds_mla")
         ))
-        and cfg.kv_transfer_config is None
+        and (cfg.kv_transfer_config is None or experimental_pd_enabled(cfg))
         and cfg.attention_config.hisparse_config is None
         and cfg.cache_config.cache_dtype == "fp8_ds_mla"
         and cfg.cache_config.enable_prefix_caching is True
@@ -256,6 +275,11 @@ def validate_w4a8_execution(vllm_config):
     lane uses the native decoder Graph manager and the normal encoder path.
     """
     validate_flash_quant_parallelism(vllm_config)
+    from .pcp_runtime import enabled as pcp_enabled
+    from .deepep_ht_runtime import requested as ht_requested
+
+    if pcp_enabled(vllm_config) and not ht_requested(vllm_config.model_config):
+        return True
     if vllm_config.model_config.enforce_eager:
         return False
     from vllm.compilation.breakable_cudagraph import (
@@ -264,6 +288,20 @@ def validate_w4a8_execution(vllm_config):
     from .fullgraph_runner import is_qualified_config
 
     breakable = is_breakable_cudagraph_enabled()
+    from .ht_prefill_graph import requested as ht_graph_requested, validate_config as validate_ht_graph
+
+    if ht_graph_requested(vllm_config):
+        validate_ht_graph(vllm_config, require_splitting=True, breakable=breakable)
+        from .ht_graph_cache import install_compat, check_health
+
+        install_compat()
+        check_health()
+        return True
+    from .ep_dfly_graph import enabled as ep_dfly_graph
+    if ep_dfly_graph(vllm_config):
+        if breakable:
+            raise ValueError('Flash EP DFly trial uses the native non-breakable Graph manager')
+        return True
     if not (is_qualified_config(vllm_config, breakable=breakable)
             or _admits_image_prefix_graph(vllm_config, breakable=breakable)):
         raise NotImplementedError(
@@ -355,8 +393,24 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         raise NotImplementedError(
             "Flash requires real Core FP8 or compressed-tensors config"
         )
+    from .deepep_ht_runtime import requested as ht_requested, make_quant_config as make_ht_config
+
+    if ht_requested(current.model_config) and family != 'channel_w4a8':
+        raise ValueError('Flash HT requires serialized channel INT4/token INT8 weights')
     if family == "channel_w4a8":
         from .runtime import is_hcu_platform
+        from .deepep1536_runtime import requested, make_quant_config
+        if ht_requested(current.model_config):
+            if backend != 'disabled' or not is_hcu_platform():
+                raise ValueError('Flash HT requires the ordinary HCU checkpoint recipe')
+            validate_w4a8_execution(current)
+            return make_ht_config(quant_config, current) if for_moe else quant_config
+
+        if requested(current.model_config):
+            if backend != 'disabled' or not is_hcu_platform():
+                raise ValueError('Native1536 LL requires the ordinary HCU checkpoint recipe')
+            validate_w4a8_execution(current)
+            return make_quant_config(quant_config, current) if for_moe else quant_config
 
         aiter_requested = (
             getattr(getattr(current, "kernel_config", None), "moe_backend", "auto")

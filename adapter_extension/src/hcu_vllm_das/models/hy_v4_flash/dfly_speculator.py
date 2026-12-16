@@ -171,14 +171,23 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
         self._hy4_pd_role = None
+        self._flash_pd = False
         from ..hy4_standard.decode_graph import enabled as standard_decode_graph
         self._allows_graph_target = standard_decode_graph(vllm_config)
+        from .ep_dfly_graph import enabled as ep_dfly_graph
+        self._flash_ep_graph = ep_dfly_graph(vllm_config)
         if not hisparse and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
         ):
-            from ..hy4_standard.pd_policy import classify_standard_hy4_role
-            self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
+            if spec.target_model_config.hf_text_config.model_type == "hy_v4_flash":
+                from .pd_runtime import experimental_pd_enabled
+                if not experimental_pd_enabled(vllm_config):
+                    raise ValueError("Flash DFly PD requires explicit experimental admission")
+                self._flash_pd = True
+            else:
+                from ..hy4_standard.pd_policy import classify_standard_hy4_role
+                self._hy4_pd_role = classify_standard_hy4_role(vllm_config)
         if (
             vllm_config.lora_config is not None
             or vllm_config.parallel_config.use_ubatching
@@ -210,7 +219,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if self._hy4_pd_role == "producer":
             from ..hy4_standard.pcp_draft import make_producer_draft_parallel
             config.parallel_config = make_producer_draft_parallel(vllm_config.parallel_config)
-        if self._hy4_pd_role is not None:
+        if self._hy4_pd_role is not None or self._flash_pd:
             # The connector belongs to the actual target runner. Dense draft
             # construction and metadata must never acquire a second PD owner.
             config.kv_transfer_config = None
@@ -277,7 +286,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             )
         context = (
             set_current_vllm_config(config)
-            if self._hy4_pd_role is not None else nullcontext()
+            if self._hy4_pd_role is not None or self._flash_pd else nullcontext()
         )
         with scope, context:
             draft = get_model(
@@ -348,7 +357,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     ) -> None:
         context = (
             set_current_vllm_config(self._draft_vllm_config)
-            if self._hy4_pd_role is not None else nullcontext()
+            if self._hy4_pd_role is not None or self._flash_pd else nullcontext()
         )
         with context:
             super().set_attn(
@@ -738,10 +747,15 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 num_speculative_tokens = 0
         batch = self.max_num_reqs if dummy_run and is_profile else input_batch.num_reqs
         from .dfly_topology import validate_rank_local_dfly_step
-        validate_rank_local_dfly_step(
-            self.dp_size, self.dp_rank, dp_sync_state,
-            local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
-            allow_graph_target=getattr(self, "_allows_graph_target", False))
+        if getattr(self, '_flash_ep_graph', False):
+            from .ep_dfly_graph import validate_step
+            validate_step(self.dp_size, self.dp_rank, dp_sync_state,
+                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run)
+        else:
+            validate_rank_local_dfly_step(
+                self.dp_size, self.dp_rank, dp_sync_state,
+                local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+                allow_graph_target=getattr(self, "_allows_graph_target", False))
         query_width = self.num_query_per_req
         count = batch * query_width
         if batch > self.max_num_reqs or count > self.max_num_tokens:

@@ -88,6 +88,25 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             if type(latent) is not int or latent <= 0:
                 raise ValueError("routed_expert_hidden_size must be a positive integer")
             parallel = get_current_vllm_config().parallel_config
+            from .deepep1536_runtime import requested, validate_config
+
+            current = get_current_vllm_config()
+            native_ll = requested(current.model_config)
+            from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+
+            native_ht = ht_requested(current.model_config)
+            from .pcp_runtime import enabled as pcp_enabled
+
+            pcp = pcp_enabled(current)
+            if native_ht:
+                if enable_eplb:
+                    raise ValueError("Flash HT does not support EPLB")
+                validate_ht(current)
+            if native_ll:
+                validate_config(current, enable_eplb=enable_eplb)
+                from .deepep1536_phase import prepare_runner_binding
+
+                prepare_runner_binding(current)
             if (
                 parallel.enable_expert_parallel
                 or parallel.enable_elastic_ep
@@ -98,7 +117,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.enable_eplb
                 or enable_eplb
                 or parallel.eplb_config.num_redundant_experts != 0
-            ):
+            ) and not (native_ll or native_ht or pcp):
                 raise NotImplementedError(
                     "Core033 Flash latent MoE currently requires ordinary TP "
                     "(no EP/DP/PCP/DCP/SP/EPLB)"
@@ -186,8 +205,15 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 e_score_correction_bias=self.expert_bias,
                 shared_experts=None,
                 reduce_results=True,
+                # Keep replicated TP token rows; Core's SP eligibility hint
+                # does not select this model's expert activation layout.
+                is_sequence_parallel=False,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
             )
+            if (config.hidden_size, config.num_experts, config.num_experts_per_tok) == (3072, 512, 16):
+                from hcu_vllm_das.models.hy_v4_flash.fused_routing import bind_native_fused_router
+
+                bind_native_fused_router(self.experts.router, quant_config)
         # W4A8's eager reference combines router slots in deterministic score
         # order. This is an instance-local Core router, not a global patch.
         if getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference":

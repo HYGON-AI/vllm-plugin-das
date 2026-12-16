@@ -3,6 +3,7 @@
 """HCU kernel leaves on the actual Core033 sink-aware sparse MLA backend."""
 
 from dataclasses import dataclass
+import os
 
 import torch
 import torch.nn.functional as F
@@ -60,6 +61,22 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._hcu_pcp_bf16_prefill = (
+            os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_PCP_BF16_PREFILL') == '1'
+        )
+        if self._hcu_pcp_bf16_prefill:
+            from .pcp_runtime import enabled, require_worker
+
+            if (not is_hcu_platform() or not enabled(vllm_config)
+                    or vllm_config.parallel_config.decode_context_parallel_size != 1
+                    or vllm_config.cache_config.cache_dtype != 'fp8_ds_mla'):
+                raise ValueError('BF16 PCP prefill requires the admitted HCU PCP producer and FP8 DS MLA cache')
+            require_worker(device)
+            # Core already supports replicated PCP global KV writes and its
+            # separate FP8-cache prefill path. Upconvert into Core's workspace
+            # and run the sink-aware prefill kernel; keep decode on FP8.
+            self.fp8_use_mixed_batch = False
+            logger.info_once('HYV4 Flash PCP uses separate BF16 prefill / FP8 decode')
         self._use_compact_prefill = False
         if (
             self.fp8_use_mixed_batch and is_hcu_platform()
@@ -121,9 +138,16 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
 class FlashSparseImpl(CoreSinkImpl):
     def __init__(self, *args, **kwargs):
-        parallel = get_current_vllm_config().parallel_config
+        config = get_current_vllm_config()
+        parallel = config.parallel_config
+        from .pcp_runtime import enabled, require_core_contract, require_worker
+
+        pcp = enabled(config)
+        if pcp:
+            require_core_contract()
+            require_worker(torch.cuda.current_device())
         if (
-            parallel.prefill_context_parallel_size != 1
+            (parallel.prefill_context_parallel_size != 1 and not pcp)
             or parallel.decode_context_parallel_size != 1
         ):
             raise NotImplementedError("HYV4 Flash sparse attention requires PCP=DCP=1")
@@ -132,6 +156,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Qualify the current worker device once, outside compilation/capture.
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
+        self._hcu_pcp_swa_k512 = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -139,6 +164,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_fp8_grouped_batch = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
+        self._hcu_query_concat_heads = self._hcu_small_head_counts
         if self._hcu_ops is not None and torch.cuda.is_available():
             device = torch.cuda.current_device()
             properties = torch.cuda.get_device_properties(device)
@@ -162,11 +188,26 @@ class FlashSparseImpl(CoreSinkImpl):
                     (4, 8) if arch == "gfx936" and parallel.tensor_parallel_size == 8
                     else (8, 16))
                 self._hcu_window_device = torch.device("cuda", device)
+                # This is independent of small-head dispatch. P's SWA layers
+                # have 64 real heads; its 32-head DSA layers stay at K2048.
+                self._hcu_pcp_swa_k512 = (
+                    pcp and arch == "gfx938" and properties.multi_processor_count == 64
+                    and self._allow_pcp_swa_k512(config)
+                )
                 if (arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
                         and self.num_heads in self._hcu_small_head_counts):
                     self._hcu_query_concat_device = self._hcu_window_device
                 if fp8_fusions_enabled():
                     self._hcu_small_head_device = self._hcu_window_device
+            self._hcu_query_concat_heads = self._hcu_small_head_counts
+            if (arch == "gfx936" and properties.multi_processor_count == 80
+                    and parallel.tensor_parallel_size in (1, 2)
+                    and self.kv_cache_dtype == "fp8_ds_mla"
+                    and self.num_heads in (16, 32, 64)):
+                # Core's concat leaf leaves this HCU output unwritten. Reuse
+                # the owned BF16 copy without enabling real-head MLA kernels.
+                self._hcu_query_concat_device = torch.device("cuda", device)
+                self._hcu_query_concat_heads = (16, 32, 64)
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -179,6 +220,24 @@ class FlashSparseImpl(CoreSinkImpl):
                 if (callable(fused_concat_and_store_mla_kv_cache)
                         and not isinstance(fused_concat_and_store_mla_kv_cache, Missing)):
                     self._hcu_query_concat_op = fused_concat_and_store_mla_kv_cache
+
+    def _allow_pcp_swa_k512(self, config):
+        extra = getattr(config, "additional_config", None) or {}
+        if extra.get("hyv4_flash_swa_k512", False) is not True:
+            return False
+        p = config.parallel_config
+        return (
+            extra.get("hy4_flash_supernode16") is True
+            and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
+            and p.tensor_parallel_size == p.pipeline_parallel_size == 1
+            and p.data_parallel_size == p.decode_context_parallel_size == 1
+            and p.prefill_context_parallel_size == 16
+            and p.enable_expert_parallel is True
+            and config.speculative_config is None
+            and config.attention_config.hisparse_config is None
+            and self.num_heads == 64 and self.kv_cache_dtype == "fp8_ds_mla"
+            and getattr(self._hcu_ops, "source", None) == "flash_mla.flash_mla_interface"
+        )
 
     def _install_hisparse_hook(self):
         # Core prepares the handle and selects write_target BEFORE calling our
@@ -351,7 +410,7 @@ class FlashSparseImpl(CoreSinkImpl):
         if not (
             nope.ndim == 3 and rope.ndim == 3
             and nope.shape[:2] == rope.shape[:2]
-            and nope.shape[1] == self.num_heads and self.num_heads in self._hcu_small_head_counts
+            and nope.shape[1] == self.num_heads and self.num_heads in self._hcu_query_concat_heads
             and nope.shape[2] == 512 and rope.shape[2] == 64
             and nope.dtype == rope.dtype == torch.bfloat16
             and nope.device == rope.device == device
@@ -536,21 +595,37 @@ class FlashSparseImpl(CoreSinkImpl):
                 or type(owner.window) is not int or owner.window != 512):
             return False
         source = owner.topk_indices_buffer
-        return (
+        if not (
             q.device == self._hcu_window_device
             and self._qualified_sparse_fp8_query_batch(q)
-            and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64
             and cache.device == q.device and cache.dtype == torch.uint8
             and cache.ndim == 3 and cache.shape[-1] == 656
-            and source.ndim == 2 and source.shape[-1] == 2048
+            and source is not None and source.ndim == 2 and source.shape[-1] == 2048
             and source.dtype == torch.int32 and source.device == q.device
             and indices.ndim == 3
             and indices.shape == (*q.shape[:2], 2048)
             and indices.dtype == torch.int32 and indices.device == q.device
             and indices.stride(-1) == 1
+        ):
+            return False
+        if not getattr(self, "_hcu_pcp_swa_k512", False):
+            return q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
+        # Do not admit small-head or grouped decode layouts on the P path.
+        # KV pages may be interleaved with other layers. Require full,
+        # aligned 64-row pages without flattening their backing storage.
+        return (
+            q.shape[0] == 1 and q.shape[2] == 64
+            and q.is_contiguous() and q.storage_offset() % 8 == 0
+            and source.shape[0] >= q.shape[1] and source.is_contiguous()
+            and indices.is_contiguous()
+            and cache.shape[0] > 0 and cache.shape[1] == 64
+            and cache.stride(0) >= 64 * 656
+            and cache.stride(0) % (64 * 656) == 0
+            and cache.stride(1) == 656 and cache.stride(2) == 1
+            and cache.storage_offset() % 16 == 0
         )
 
     def _use_fp8_small_heads(self, q, cache, indices):
@@ -627,6 +702,12 @@ class FlashSparseImpl(CoreSinkImpl):
             topk_indices = topk_indices[..., :512]
             if kernel_metadata is not None and not use_small_heads:
                 scheduler, _ = self._hcu_ops.get_metadata()
+        # The vendor may reorder indices. Keep even singleton-row slices
+        # private with dense K512 strides, including during graph capture.
+        private_indices = (
+            topk_indices.clone(memory_format=torch.contiguous_format)
+            if use_window_prefix and heads == 64 else topk_indices.clone()
+        )
         result, lse = self._hcu_ops.with_kvcache(
             q=q,
             k_cache=kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(-2),
@@ -636,7 +717,7 @@ class FlashSparseImpl(CoreSinkImpl):
             tile_scheduler_metadata=scheduler,
             softmax_scale=self.softmax_scale,
             is_fp8_kvcache=True,
-            indices=topk_indices.clone(),
+            indices=private_indices,
             attn_sink=sinks,
         )
         return result[:, :, :heads], lse[:, :heads]
@@ -649,7 +730,7 @@ class FlashSparseKernelBackend(CoreSinkBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):

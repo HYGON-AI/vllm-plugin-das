@@ -45,7 +45,8 @@ _ABI = {
     'vllm.v1.attention.backends.utils': 'cdaacd4b63f0e0d215db8b261ed320f33ef351d2bd8dc1934e2d758d11981c5c',
     'vllm.v1.worker.utils': '8577c2dc843834984a56b36c0f7c9763c1bf16504e4ac0eb0eab3ba77716fca0',
     'vllm.v1.worker.gpu.attn_utils': 'bcf208ac8151fe4790c00d7691a9a5734d1e8b4f3e8ba866fcc5550544487826',
-    'hcu_vllm_das.models.hy_v4_flash.indexpool_cache': '6d7c30392c79080db9fe43f191e679a3b68e9677488f4e6296e144eb77d92c87',
+    # PCP global writes plus the current v0.33 IndexPool admission changes.
+    'hcu_vllm_das.models.hy_v4_flash.indexpool_cache': 'a76269b02587fc9070aed20b0f34fd91eb49a5a4b16cb0d32c2cacb317a2cd3b',
     'vllm.v1.hisparse.coordinator': '02253de971df732fb6219b832fc5d09d2af5587934d68c904a02eafd0c9c75ab',
     'vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker': '60db48ec478e7fb1da067ad6da0d875a3d580646a911f375eb6d71e9ee42530a',
 }
@@ -618,7 +619,11 @@ def install_compat() -> bool:
                 digest = hashlib.sha256(ast.dump(ast.parse(inspect.getsource(mod)),
                     include_attributes=False).encode()).hexdigest()
                 if digest != expected:
-                    raise RuntimeError(f"HiSparse planner reviewed Core ABI changed: {name}")
+                    from .pcp_runtime import reviewed_planner_abi, require_core_contract
+
+                    if not reviewed_planner_abi(name, digest):
+                        raise RuntimeError(f"HiSparse planner reviewed Core ABI changed: {name}")
+                    require_core_contract()
                 modules.append(mod)
                 members.extend(_members(mod))
             module, planning, layout, runtime = modules[:4]

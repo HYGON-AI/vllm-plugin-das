@@ -58,6 +58,7 @@ def _binder():
     cls = _named(_tree().body, "HYV4FlashAttention")
     method = deepcopy(_named(cls.body, "_bind_attention_compile_boundary"))
     namespace = {"ref": weakref.ref, "_FLASH_ATTENTION_OP": OP,
+                 "_FLASH_RETURN_OP": OP + "_return",
                  "CompilationMode": NS(VLLM_COMPILE=3)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[method],
                 type_ignores=[])), str(MODEL / "attention.py"), "exec"), namespace)
@@ -108,7 +109,8 @@ class PortableAttentionBoundaryContracts(unittest.TestCase):
         self.assertEqual(ast.literal_eval(constant.value), OP)
 
     def test_impl_resolves_current_context_layer_and_owner_inside_leaf(self):
-        fn = _named(_tree().body, "_flash_indexer_and_attn_impl")
+        tree = _tree()
+        fn = _named(tree.body, "_flash_attention_owner")
         self.assertEqual(len(_calls(fn, "get_forward_context")), 1)
         lookups = [n for n in ast.walk(fn) if isinstance(n, ast.Subscript)
                    and ast.unparse(n) ==
@@ -117,7 +119,12 @@ class PortableAttentionBoundaryContracts(unittest.TestCase):
         self.assertTrue(any(isinstance(n, ast.Constant)
                             and n.value == "_hcu_flash_attention_owner"
                             for n in ast.walk(fn)))
-        delegate, = _calls(fn, "owner._indexer_and_attn")
+        for name in ("_flash_indexer_and_attn_impl", "_flash_return_impl"):
+            impl = _named(tree.body, name)
+            resolve, = _calls(impl, "_flash_attention_owner")
+            self.assertEqual(ast.unparse(resolve.args[0]), "layer_name")
+        delegate, = _calls(_named(tree.body, "_flash_indexer_and_attn_impl"),
+                           "owner._indexer_and_attn")
         self.assertEqual([ast.unparse(a) for a in delegate.args], ARGS[:-1])
         self.assertFalse(delegate.keywords)
         self.assertEqual(len(_calls(fn, "owner_ref")), 1)
@@ -177,7 +184,7 @@ class PortableAttentionBoundaryContracts(unittest.TestCase):
 
     def test_indexer_snapshot_event_and_consumer_stay_in_order_inside_leaf(self):
         cls = _named(_tree().body, "HYV4FlashAttention")
-        leaf = _named(cls.body, "_indexer_and_attn")
+        leaf = _named(cls.body, "_compute_indexed_attention")
         indexer, = _calls(leaf, "self.indexer")
         snapshot, = _calls(leaf, "self.topk_snapshot[:num_rows].copy_")
         event, = _calls(leaf, "self.mla_attn.impl.record_logical_topk_ready")
@@ -185,8 +192,13 @@ class PortableAttentionBoundaryContracts(unittest.TestCase):
         self.assertLess(indexer.lineno, snapshot.lineno)
         self.assertLess(snapshot.lineno, event.lineno)
         self.assertLess(event.lineno, consumer.lineno)
-        copy_out, = _calls(leaf, "out.copy_")
-        self.assertIs(copy_out.args[0], consumer)
+        self.assertIs(leaf.body[-1].value, consumer)
+        legacy = _named(cls.body, "_indexer_and_attn")
+        copy_out, = _calls(legacy, "out.copy_")
+        self.assertEqual(ast.unparse(copy_out.args[0].func), "self._compute_indexed_attention")
+        fast = _named(_tree().body, "_flash_return_impl")
+        self.assertEqual(len(_calls(fast, "owner._compute_indexed_attention")), 1)
+        self.assertFalse(_calls(fast, "out.copy_"))
         forward = _named(cls.body, "forward")
         for node in ast.walk(forward):
             if isinstance(node, ast.Attribute):
@@ -291,11 +303,16 @@ def _native_cpu_child():
     assert [a.name for a in schema.arguments] == ARGS, schema
     assert not schema.returns, schema
     assert [a.name for a in schema.arguments if a.alias_info and a.alias_info.is_write] == ["out"]
-    assert not torch._C._dispatch_has_kernel_for_dispatch_key(OP, "CPU")
-    # Never register a replacement namespace or monkeypatch Core/platform globals.
-    # This real production op alone gets a CPU kernel, only in this short-lived child.
+    # In device-less images Core may already have selected CPU dispatch.
+    # Add missing CPU kernels only in this short-lived child.
+    from vllm.platforms import current_platform
     cpu_library = torch.library.Library("vllm", "IMPL", "CPU")
-    cpu_library.impl(OP_NAME, attention._flash_indexer_and_attn_impl)
+    for suffix, fn in [("", attention._flash_indexer_and_attn_impl),
+                       ("_return", attention._flash_return_impl)]:
+        if torch._C._dispatch_has_kernel_for_dispatch_key(OP + suffix, "CPU"):
+            assert current_platform.dispatch_key == "CPU"
+        else:
+            cpu_library.impl(OP_NAME + suffix, fn)
     assert torch._C._dispatch_has_kernel_for_dispatch_key(OP, "Meta")
 
     layer_name = "cpu_contract.attn"
@@ -412,6 +429,7 @@ def _native_cpu_child():
             assert "no live matching owner" in str(error), str(error)
         else:
             raise AssertionError("expired weak owner was accepted")
+    _check_return_leaf(attention, torch)
     assert not torch.cuda.is_initialized()
     print("ATTENTION_CPU_RESULT=" + json.dumps({
         "torch": torch.__version__, "core": vllm.__version__,
@@ -422,6 +440,109 @@ def _native_cpu_child():
         "fake_context_reads": 0, "cuda_initialized": torch.cuda.is_initialized(),
         "scope": "real Torch/Core op; context and arithmetic owner are doubles; NOT GPU acceptance",
     }))
+
+
+def _check_return_leaf(attention, torch):
+    """Use the real index/snapshot publisher and a stand-in for Core MLA."""
+    from unittest.mock import patch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    config = NS(
+        additional_config=dict(hy4_flash_supernode16=True, hyv4_flash_attn_return=True),
+        kv_transfer_config=NS(kv_role="kv_producer"),
+        parallel_config=NS(enable_expert_parallel=True, prefill_context_parallel_size=16,
+                           tensor_parallel_size=1, pipeline_parallel_size=1,
+                           data_parallel_size=1, decode_context_parallel_size=1),
+    )
+    with patch.object(attention, "is_breakable_cudagraph_enabled", return_value=False):
+        assert attention._use_mla_return(config)
+        assert not attention._use_mla_return(NS(additional_config={}))
+        with patch.object(config.kv_transfer_config, "kv_role", "kv_consumer"):
+            assert not attention._use_mla_return(config)
+        with patch.object(config.parallel_config, "prefill_context_parallel_size", 8):
+            assert not attention._use_mla_return(config)
+    with patch.object(attention, "is_breakable_cudagraph_enabled", return_value=True):
+        assert not attention._use_mla_return(config)
+    op = getattr(torch.ops.vllm, OP_NAME + "_return").default
+    legacy = getattr(torch.ops.vllm, OP_NAME).default
+    assert len(op._schema.returns) == 1
+    assert not any(arg.alias_info for arg in op._schema.arguments)
+    layer_name = "opaque.attn"
+    events = []
+    ctx = NS(no_compile_layers={}, attn_metadata=None)
+
+    class MLADouble:
+        def __init__(self, bias):
+            self.impl = NS(record_logical_topk_ready=lambda: events.append("ready"))
+            self.bias = bias
+
+        def __call__(self, q, kv, k_pe, output_shape):
+            events.append("mla")
+            self.output = q.new_zeros(output_shape)
+            if ctx.attn_metadata:
+                self.output[:-1] = q.flatten(1)[:-1] + self.bias
+            return self.output
+
+    def bind_owner(bias):
+        cls = attention.HYV4FlashAttention
+        owner = cls.__new__(cls)
+        torch.nn.Module.__init__(owner)
+        owner.mla_attn = MLADouble(bias)
+        owner.is_sparse, owner.skip_topk = True, False
+        owner.indexer_rope_emb = None
+        owner.topk_indices_buffer = torch.zeros(12, 2, dtype=torch.int32)
+        owner.topk_snapshot = torch.full_like(owner.topk_indices_buffer, -1)
+        def index(*args):
+            events.append("index")
+            owner.topk_indices_buffer.fill_(bias)
+        owner.indexer = index
+        owner._return_mla_output = True
+        compile_cfg = _CompilationDouble(attention.CompilationMode.VLLM_COMPILE, [])
+        owner._bind_attention_compile_boundary(NS(compilation_config=compile_cfg))
+        assert compile_cfg.splitting_ops == [OP + "_return"]
+        ctx.no_compile_layers[layer_name] = owner.mla_attn
+        return owner
+
+    def invoke(h, qc, pos, q, kv, k_pe):
+        return op(h, qc, pos, q, kv, k_pe, 8, layer_name)
+
+    def sample(n):
+        return [torch.ones(n, 10), torch.ones(n, 3), torch.arange(n),
+                torch.randn(n, 2, 4), torch.ones(n, 3), torch.ones(n, 1, 2)]
+
+    inputs = sample(5)
+    with patch.object(attention, "get_forward_context", side_effect=AssertionError):
+        with FakeTensorMode() as mode:
+            fake = invoke(*(mode.from_tensor(x) for x in inputs))
+            assert fake.shape == (5, 8) and fake.is_contiguous()
+        graph = make_fx(invoke, tracing_mode="fake")(*inputs)
+        assert [n.target for n in graph.graph.nodes if n.op == "call_function"] == [op]
+
+    compiled = torch.compile(invoke, dynamic=True, backend="eager", fullgraph=True)
+    with patch.object(attention, "get_forward_context", return_value=ctx):
+        for n, bias, skip, convert in [(5, 1, False, False), (5, 3, False, False),
+                                        (9, 7, True, False), (4, 9, False, True)]:
+            owner = bind_owner(bias)
+            owner.skip_topk = skip
+            inputs = sample(n)
+            if convert:
+                inputs[0] = inputs[0].bfloat16()
+            expected = inputs[0].new_empty((n, 8))
+            events.clear()
+            legacy(*inputs, expected, layer_name)
+            order = ["ready", "mla"] if skip else ["index", "ready", "mla"]
+            assert events == order
+            events.clear()
+            owner.topk_snapshot.fill_(-1)
+            result = compiled(*inputs)
+            assert events == order
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            assert (result.data_ptr() == owner.mla_attn.output.data_ptr()) == (not convert)
+            assert all(result.data_ptr() != t.data_ptr() for t in inputs)
+            assert (owner.topk_snapshot[:n] == (-1 if skip else bias)).all()
+            assert (owner.topk_snapshot[n:] == -1).all()
+            ctx.attn_metadata = {"live": True}
 
 
 if __name__ == "__main__":

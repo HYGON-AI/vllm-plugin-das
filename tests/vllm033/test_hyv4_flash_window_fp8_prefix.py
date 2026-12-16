@@ -148,11 +148,17 @@ def setup(monkeypatch):
     swa = ModuleType(package+'.swa'); swa.FlashWindowIndexer = WindowProducer
     monkeypatch.setitem(sys.modules, package, parent)
     monkeypatch.setitem(sys.modules, package+'.swa', swa)
-    runner_name = package + '.fullgraph_runner'
-    spec = spec_from_file_location(runner_name, source.with_name('fullgraph_runner.py'))
-    runner = module_from_spec(spec)
-    spec.loader.exec_module(runner)
-    monkeypatch.setitem(sys.modules, runner_name, runner)
+    # The optional gfx936 query-concat provider probes real hardware on
+    # import. Exercise its normal absence in this window-dispatch double.
+    monkeypatch.setitem(sys.modules, 'lightop.kvcache', None)
+    # Use the actual PCP admission check in the isolated control package.
+    # The TP4 configuration below has no PCP opt-in.
+    for dependency in ('fullgraph_runner', 'pcp_runtime'):
+        name = package + '.' + dependency
+        spec = spec_from_file_location(name, source.with_name(dependency + '.py'))
+        module = module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
 
     def pad(t, values):
         assert values[:3] == (0,0,0)
@@ -195,6 +201,7 @@ def test_only_window_metadata_forces_fp8_mixed_on_hisparse():
     class CoreBuilder:
         def __init__(self, _spec, _layers, config, _device):
             self.use_hisparse = config.hisparse
+            self._hcu_pcp_bf16_prefill = False
             self.fp8_use_mixed_batch = False
 
     ns = {'CompactPrefillMetadataBuilder':CoreBuilder, 'is_hcu_platform':lambda:False,
@@ -345,3 +352,138 @@ def test_non_hcu_keeps_inherited_leaf(setup):
     values=setup.make(); values[0]._hcu_ops=None
     assert invoke(values)==('core-output','core-lse')
     assert not setup.provider.calls
+
+
+@pytest.fixture
+def pcp64(setup, monkeypatch):
+    """Exercise the actual constructor after the independently tested PCP checks."""
+    config = NS(
+        additional_config={"hyv4_flash_swa_k512": True, "hy4_flash_supernode16": True},
+        parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=16,
+                           enable_expert_parallel=True, data_parallel_size=1,
+                           pipeline_parallel_size=1, decode_context_parallel_size=1),
+        kv_transfer_config=NS(kv_role="kv_producer"),
+        attention_config=setup.attention,
+        speculative_config=None,
+    )
+    pcp = sys.modules[setup.namespace["__package__"] + ".pcp_runtime"]
+    monkeypatch.setattr(pcp, "enabled", lambda cfg: cfg is config)
+    monkeypatch.setattr(pcp, "require_worker", lambda device: None)
+    monkeypatch.setattr(pcp, "require_core_contract", lambda: None)
+    setup.namespace["get_current_vllm_config"] = lambda: config
+    setup.namespace["fp8_fusions_enabled"] = lambda: True
+    setup.provider.source = "flash_mla.flash_mla_interface"
+    setup.config = config
+    return setup
+
+
+def test_real64_default_preserves_full_width(setup):
+    values = setup.make(heads=64)
+    assert not values[0]._hcu_pcp_swa_k512
+    invoke(values)
+    call = setup.provider.calls[-1]
+    assert call["indices"].shape[-1] == 2048
+    assert call["tile_scheduler_metadata"] is values[-1].scheduler_metadata
+
+
+def test_real64_pcp_admission(pcp64, monkeypatch):
+    impl = pcp64.make(heads=64)[0]
+    cfg = pcp64.config
+    assert impl._hcu_pcp_swa_k512
+    assert impl._hcu_small_head_counts == (8, 16)
+    assert not pcp64.make(heads=32)[0]._hcu_pcp_swa_k512
+    for key, value in (("hyv4_flash_swa_k512", False), ("hyv4_flash_swa_k512", 1),
+                       ("hy4_flash_supernode16", False)):
+        with monkeypatch.context() as patch:
+            patch.setitem(cfg.additional_config, key, value)
+            assert not impl._allow_pcp_swa_k512(cfg)
+    for obj, key, value in (
+        (cfg.kv_transfer_config, "kv_role", "kv_consumer"),
+        (cfg.parallel_config, "tensor_parallel_size", 2),
+        (cfg.parallel_config, "prefill_context_parallel_size", 8),
+        (cfg.parallel_config, "data_parallel_size", 16),
+        (cfg.parallel_config, "pipeline_parallel_size", 2),
+        (cfg.parallel_config, "decode_context_parallel_size", 2),
+        (cfg.parallel_config, "enable_expert_parallel", False),
+        (cfg, "speculative_config", NS(method="dfly")),
+        (cfg.attention_config, "hisparse_config", NS()),
+        (impl, "kv_cache_dtype", "fp8"),
+        (pcp64.provider, "source", "other-provider"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not impl._allow_pcp_swa_k512(cfg)
+    pcp64.cuda.current = 0  # gfx936
+    assert not pcp64.make(heads=64)[0]._hcu_pcp_swa_k512
+    pcp64.cuda.current = 2
+    pcp64.namespace["is_hcu_platform"] = lambda: False
+    assert not pcp64.make(heads=64)[0]._hcu_pcp_swa_k512
+
+
+@pytest.mark.parametrize("rows", [1, 7])
+def test_real64_pcp_private_dense_indices_and_scheduler(pcp64, rows):
+    # Use actual CPU storage and a vendor double that mutates the indices.
+    import torch
+
+    impl, _, _, _, meta = pcp64.make(heads=64)
+    reads = list(pcp64.cuda.property_reads)
+    pcp64.namespace["torch"] = torch
+    impl._hcu_window_device = impl._hcu_small_head_device = torch.device("cpu")
+    q = torch.zeros((1, rows, 64, 576), dtype=torch.bfloat16)
+    cache = torch.empty((5, 64, 656), dtype=torch.uint8)[1::2]
+    logical = torch.full((rows + 1, 2048), -1, dtype=torch.int32)
+    physical = torch.full((1, rows, 2048), -1, dtype=torch.int32)
+    values = torch.arange(512, dtype=torch.int32)
+    logical[:rows, :512] = values + 79050
+    physical[..., :512] = values
+    owner = impl._indexer
+    owner.topk_indices_buffer = logical
+    before_logical, before_physical = logical.clone(), physical.clone()
+    original = pcp64.provider.with_kvcache
+
+    def vendor(**kwargs):
+        out = original(**kwargs)
+        indices = kwargs["indices"]
+        assert indices.untyped_storage().data_ptr() != physical.untyped_storage().data_ptr()
+        assert indices.untyped_storage().data_ptr() != logical.untyped_storage().data_ptr()
+        assert torch.equal(indices, before_physical[..., :indices.shape[-1]])
+        if indices.shape[-1] == 512:
+            assert indices.stride() == (rows * 512, 512, 1)
+        indices.fill_(73)
+        return out
+
+    pcp64.provider.with_kvcache = vendor
+    for metadata in (meta, None, meta):
+        assert not impl._use_fp8_small_heads(q, cache, physical)
+        invoke((impl, q, cache, physical, metadata))
+        call = pcp64.provider.calls[-1]
+        assert call["q"] is q and call["attn_sink"].shape == (64,)
+        assert call["indices"].shape == (1, rows, 512)
+        assert call["tile_scheduler_metadata"] is not meta.scheduler_metadata
+        assert call["tile_scheduler_metadata"] is pcp64.provider.fresh[-1]
+        assert call["block_table"] is (None if metadata is None else meta.dummy_block_table)
+        assert call["cache_seqlens"] is (None if metadata is None else meta.cache_lens)
+    assert len({id(x) for x in pcp64.provider.fresh}) == 3
+    assert meta.scheduler_metadata.config.topk == 2048
+    assert torch.equal(logical, before_logical) and torch.equal(physical, before_physical)
+    assert reads == pcp64.cuda.property_reads
+
+    # Reject malformed or non-page-aligned layouts and a replaced producer.
+    assert not impl._use_window_fp8_prefix(q, cache[:, :32], physical)
+    assert not impl._use_window_fp8_prefix(q, cache[:0], physical)
+    misaligned = torch.empty(64*656+1, dtype=torch.uint8)[1:].view(1, 64, 656)
+    assert not impl._use_window_fp8_prefix(q, misaligned, physical)
+    unaligned_q = torch.empty(q.numel()+1, dtype=q.dtype)[1:].view(q.shape)
+    assert not impl._use_window_fp8_prefix(unaligned_q, cache, physical)
+    assert not impl._use_window_fp8_prefix(q.expand(2, -1, -1, -1), cache, physical)
+    assert not impl._use_window_fp8_prefix(q[:, :, :32], cache, physical)
+    assert not impl._use_window_fp8_prefix(q[:, :, :16], cache, physical)
+    assert not impl._use_window_fp8_prefix(q, cache, physical[..., :512])
+    owner.topk_indices_buffer = logical[:rows-1]
+    assert not impl._use_window_fp8_prefix(q, cache, physical)
+    owner.topk_indices_buffer = logical
+    impl._indexer = NS(topk_indices_buffer=logical)
+    invoke((impl, q, cache, physical, meta))
+    assert pcp64.provider.calls[-1]["indices"].shape == (1, rows, 2048)
+    assert pcp64.provider.calls[-1]["tile_scheduler_metadata"] is meta.scheduler_metadata
+    assert torch.equal(physical, before_physical)

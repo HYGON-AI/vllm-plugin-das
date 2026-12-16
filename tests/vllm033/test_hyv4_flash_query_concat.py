@@ -163,6 +163,28 @@ class QueryConcatTests(unittest.TestCase):
                 self.assertEqual(obj.seen[1:], ('cache', 'metadata', 'layer'))
                 self.assertEqual([op for op, _ in calls], ['native'])
 
+    def test_tp1_tp2_copy_keeps_unqualified_mla_kernels_disabled(self):
+        for tp, heads in ((1, 32), (1, 64), (2, 16), (2, 32)):
+            for rows in (0, 1, 33):
+                with self.subTest(tp=tp, heads=heads, rows=rows), harness(tp=tp) as (Impl, buffers, calls, _):
+                    obj = Impl(num_heads=heads)
+                    buffers[0] = Tensor((64, heads, 576))
+                    result = obj.forward_mqa(query(rows, heads), 'cache', 'metadata', 'layer')
+                    self.assertIs(result.owner, buffers[0])
+                    self.assertEqual(result.shape, (rows, heads, 576))
+                    self.assertIsNone(obj._hcu_small_head_device)
+                    self.assertIsNone(obj._hcu_window_device)
+                    self.assertEqual(len(calls), int(rows > 0))
+
+    def test_tp2_copy_rejects_other_cu_and_cache_formats(self):
+        for cu, cache in ((64, 'fp8_ds_mla'), (80, 'auto')):
+            with self.subTest(cu=cu, cache=cache), harness(tp=2, cu=cu) as (Impl, buffers, calls, _):
+                obj = Impl(num_heads=32, kv_cache_dtype=cache)
+                buffers[0] = Tensor((16, 32, 576))
+                q = query(2, 32)
+                self.assertIs(obj.forward_mqa(q, None, None, None), q)
+                self.assertEqual(calls, [])
+
     def test_unsupported_devices_keep_original_tuple(self):
         for tp, arch, cu in ((4, 'gfx938', 64), (8, 'gfx938', 80),
                              (4, 'gfx936', 80), (8, 'gfx936', 64), (8, 'other', 80)):

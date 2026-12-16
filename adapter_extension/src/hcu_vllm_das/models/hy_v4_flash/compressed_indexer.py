@@ -36,20 +36,55 @@ from .indexpool_ops import (
     unpruned_indices,
     write_pool,
 )
-from .indexpool_prepare import prepare_groups, write_tails
+from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
+)
+from .long_prefill_mqa_aiter import (
+    compact_prefill_pages, resolve_aiter_prefill_scorer, use_aiter_prefill_scorer,
 )
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
 
+def _check_dynamic_indexpool(config):
+    """Catch a worker that picked up the stock adapter before graph warmup."""
+    opts = getattr(config, "additional_config", None) or {}
+    if not opts.get("hyv4_flash_dynamic_indexpool", False):
+        return
+    p = config.parallel_config
+    if (opts["hyv4_flash_dynamic_indexpool"] is not True
+            or opts.get("hy4_flash_supernode16") is not True
+            or not is_hcu_platform() or not p.enable_expert_parallel
+            or p.prefill_context_parallel_size != 16
+            or (p.tensor_parallel_size, p.data_parallel_size,
+                p.pipeline_parallel_size, p.decode_context_parallel_size) != (1, 1, 1, 1)
+            or getattr(config.kv_transfer_config, "kv_role", None) != "kv_producer"):
+        raise ValueError("Dynamic IndexPool requires the HCU PCP16/EP16 producer")
+    from hcu_adapter.kernels._paged_mqa_mask_triton import _owned_logits_mask
+    from hcu_adapter.kernels.indexer_topk_lightop import (
+        _indexpool_top511_output, _topk_live_scores,
+    )
+
+    for kernel, dynamic in (
+        (_owned_logits_mask, {"WIDTH", "S0"}),
+        (_topk_live_scores, {"WIDTH", "PITCH", "XROW"}),
+        (_indexpool_top511_output, {"WIDTH", "XROW"}),
+    ):
+        if (not dynamic.issubset(kernel.do_not_specialize or ())
+                or not dynamic.issubset(kernel.do_not_specialize_on_alignment or ())
+                or any(kernel.arg_names[i] in dynamic for i in kernel.constexprs)):
+            raise RuntimeError("IndexPool runtime scalar kernels missing in P worker")
+    logger.info_once("Flash P16 IndexPool runtime width and row strides verified")
+
+
 class FlashCompressedIndexer(nn.Module):
     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
         super().__init__()
         validate_indexpool_parallelism(vllm_config)
+        _check_dynamic_indexpool(vllm_config)
         self._paged_metadata, self._paged_logits = get_paged_mqa_provider()
         self.use_mx_scales = not is_hcu_platform() and mqa_logits_use_mx_scales()
         self.ratio = config.compressed_indexer_compress_ratio
@@ -103,6 +138,10 @@ class FlashCompressedIndexer(nn.Module):
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
         )
+        self._aiter_prefill_scorer = (
+            resolve_aiter_prefill_scorer(vllm_config, self.num_heads, self.ratio)
+            if is_hcu_platform() and not self.use_mx_scales else None
+        )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -120,30 +159,35 @@ class FlashCompressedIndexer(nn.Module):
         ):
             raise TypeError("IndexPool cache metadata has an incompatible type")
         tokens = km.num_actual_tokens
-        if tokens == 0 or km.seq_lens.numel() == 0:
+        if km.write_metadata is None and (tokens == 0 or km.seq_lens.numel() == 0):
             return output
         keys = self.token_key_norm(
             self.token_key_projection(hidden_states)[0]
         ).bfloat16()
         cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
+        write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
+        cache_keys, cache_positions = keys, positions
+        if km.pcp is not None:
+            from vllm.v1.attention.ops.pcp import pcp_causal_gather
+
+            cache_keys = pcp_causal_gather(keys, km.pcp)
+            cache_positions = pcp_causal_gather(
+                positions.movedim(-1, 0), km.pcp
+            ).movedim(0, -1)
         (
             raw,
             group_positions,
             group_owner,
             groups,
             group_live,
-            owner,
-            logical,
-            upper,
-            live,
-        ) = prepare_groups(
-            keys,
-            positions,
+        ) = prepare_pool_groups(
+            cache_keys,
+            cache_positions,
             tail,
-            tm.block_table,
-            km.query_start_loc,
-            km.seq_lens,
-            tokens,
+            write_tm.block_table,
+            write_km.query_start_loc,
+            write_km.seq_lens,
+            write_km.num_actual_tokens,
             self.ratio,
         )
         if raw.shape[0]:
@@ -160,10 +204,16 @@ class FlashCompressedIndexer(nn.Module):
             if self.use_mx_scales:
                 scales = (scales.view(torch.int32) >> 23) * 0x01010101
             write_pool(
-                cache, km.block_table, group_owner, groups, group_live, quant, scales
+                cache, write_km.block_table, group_owner, groups, group_live, quant, scales
             )
         write_tails(
-            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+            cache_keys, cache_positions, tail, write_tm.block_table,
+            write_km.query_start_loc, write_km.seq_lens,
+        )
+        if tokens == 0:
+            return output
+        owner, logical, upper, live = prepare_query_metadata(
+            km.query_start_loc, km.seq_lens, tokens, self.ratio
         )
         # With no group pruning the sorted group expansion is exactly the
         # causal range [0, position]. Keep ALL cache writes above this branch:
@@ -220,6 +270,24 @@ class FlashCompressedIndexer(nn.Module):
             scorer, get_forward_context().cudagraph_runtime_mode, cache,
             km.block_table, tokens, width,
         )
+        aiter_scorer = self._aiter_prefill_scorer
+        use_aiter = use_aiter_prefill_scorer(
+            aiter_scorer, get_forward_context().cudagraph_runtime_mode, cache,
+            km.block_table, tokens, width,
+        )
+        if not use_aiter and tokens >= 2048:
+            logger.debug_once(
+                "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",
+                get_forward_context().cudagraph_runtime_mode, tokens, width,
+                cache.stride(), aiter_scorer is not None,
+            )
+        score_table = km.block_table
+        if use_aiter:
+            score_cache, score_table = compact_prefill_pages(cache, score_table, width)
+            logger.info_once(
+                "HYV4 long prefill uses AITER paged MQA (page stride=%d, tokens=%d, width=%d)",
+                cache.stride(0), tokens, width,
+            )
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
             # Core shares the IndexPool metadata across the layers of this group.
@@ -232,8 +300,13 @@ class FlashCompressedIndexer(nn.Module):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = bounds.clamp_min(1).int()[:, None].contiguous()
-            table = km.block_table[owner[begin:end]]
-            if use_lightop:
+            table = score_table[owner[begin:end]]
+            if use_aiter:
+                logits = aiter_scorer(
+                    quant_q[begin:end], score_cache, weights[begin:end],
+                    lengths.reshape(-1), table.contiguous(), width, clean_logits=True,
+                )
+            elif use_lightop:
                 logits = scorer(quant_q[begin:end], cache.unsqueeze(2), weights[begin:end],
                                 lengths, table, width, schedules,
                                 (*schedule_prefix, begin, end))

@@ -17,6 +17,7 @@ import pytest
     "discovery", "versions", "roundtrip-text", "roundtrip-vl", "roundtrip-flat",
     "geometry", "foreign-first", "foreign-second", "drift-first", "drift-second",
     "class-drift", "partial-second", "idempotence", "spawn", "fork",
+    "mla-text", "mla-vl", "mla-disabled", "arch-foreign", "arch-drift",
 ])
 def test_installed_hyv4_flash_config(case):
     script = str(Path(__file__).resolve())
@@ -45,12 +46,17 @@ def _entry_point():
 
 
 def _activate():
-    from hcu_adapter.extensions import ExtensionContext, ExtensionStatus, activate_extensions
-    reports = activate_extensions(
-        ExtensionContext("0.5.22", "0.33.0+flash.config.test",
-            requested_capabilities={"hyv4-flash-config"}),
-        entry_points=[_entry_point()],
+    from hcu_adapter.extensions import (
+        ExtensionContext, ExtensionStatus, RequiredExtensionError, activate_extensions,
     )
+    try:
+        reports = activate_extensions(
+            ExtensionContext("0.5.22", "0.33.0+flash.config.test",
+                requested_capabilities={"hyv4-flash-config"}),
+            entry_points=[_entry_point()],
+        )
+    except RequiredExtensionError as error:
+        raise AssertionError(error.reports) from error
     assert len(reports) == 1 and reports[0].status is ExtensionStatus.ACTIVE
     assert reports[0].capabilities == {"hyv4-flash-config"}
 
@@ -101,6 +107,18 @@ def _scenario(case):
     from vllm.model_executor.models.registry import ModelRegistry
     registry_before = dict(ModelRegistry.models)
     keys = ("hy_v4_flash", "hy_v4_flash_vl")
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        MODEL_ARCH_CONFIG_CONVERTORS, ModelArchConfigConvertorBase,
+    )
+    converters_before = dict(MODEL_ARCH_CONFIG_CONVERTORS)
+    if case == "arch-foreign":
+        MODEL_ARCH_CONFIG_CONVERTORS[keys[1]] = ModelArchConfigConvertorBase
+        with pytest.raises(owner.FlashConfigError, match="converter owner"):
+            owner.activate(context)
+        assert all(key not in CONFIG_MAPPING for key in keys)
+        assert keys[0] not in MODEL_ARCH_CONFIG_CONVERTORS
+        assert MODEL_ARCH_CONFIG_CONVERTORS[keys[1]] is ModelArchConfigConvertorBase
+        return
     if case.startswith("foreign"):
         key = keys[case.endswith("second")]
         foreign = type("Foreign", (PreTrainedConfig,), {"model_type": key})
@@ -136,6 +154,43 @@ def _scenario(case):
     assert all(CONFIG_MAPPING[key] is cls for key, cls in zip(keys, classes))
     assert HYV4Config.model_type == "hy_v4"
     assert ModelRegistry.models == registry_before  # Metadata capability only.
+    assert all(MODEL_ARCH_CONFIG_CONVERTORS[key] is value
+               for key, value in converters_before.items())
+    if case == "arch-drift":
+        MODEL_ARCH_CONFIG_CONVERTORS[keys[0]] = ModelArchConfigConvertorBase
+        with pytest.raises(ExtensionCommitError):
+            owner.check_health()
+        with pytest.raises(ExtensionCommitError):
+            owner.activate(context)
+        assert MODEL_ARCH_CONFIG_CONVERTORS[keys[0]] is ModelArchConfigConvertorBase
+        return
+    if case.startswith("mla-"):
+        from types import SimpleNamespace
+        from vllm.config import ModelConfig
+        from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+
+        text = HYV4FlashConfig(**_tiny(), use_mla=case != "mla-disabled")
+        hf = HYV4FlashVLConfig(text_config=text) if case == "mla-vl" else text
+        converter = MODEL_ARCH_CONFIG_CONVERTORS[hf.model_type](hf, text)
+        architecture = converter.convert(supports_multimodal=case == "mla-vl")
+        model = object.__new__(ModelConfig)
+        model.hf_config, model.hf_text_config = hf, text
+        model.model_arch_config = architecture
+        model._model_info = SimpleNamespace(architecture="HYV4FlashForCausalLM")
+        model.runner = "auto"
+        # The real ModelConfig property and transfer planner must see the same
+        # replication as the latent caches, while keeping logical HF heads.
+        expected = case != "mla-disabled"
+        assert model.use_mla is expected
+        assert model.get_num_kv_heads(SimpleNamespace(tensor_parallel_size=2)) == (
+            1 if expected else architecture.total_num_kv_heads // 2)
+        topology = TransferTopology(tp_rank=0, tp_size=2, block_size=64,
+            engine_id="flash-test", is_mla=model.use_mla, is_mamba=False,
+            total_num_kv_heads=model.get_total_num_kv_heads(), attn_backends=[])
+        assert topology.local_replicates_kv_cache is expected
+        assert text.model_type == keys[0]
+        owner.check_health()
+        return
     if case.startswith("drift"):
         key = keys[case.endswith("second")]
         foreign = type("Foreign", (PreTrainedConfig,), {"model_type": key})

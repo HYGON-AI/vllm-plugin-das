@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engine-owned pool pages and speculative tail rings for Flash IndexPool."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 from math import lcm
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -17,11 +19,19 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
 
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.pcp import PCPTokenMapping
+
 POOL_PAGE_SIZE = 64
 
 
 def validate_indexpool_parallelism(vllm_config):
-    """Only unsharded request-local pool/tail metadata is implemented."""
+    """PCP needs global writes and local queries from the companion builder."""
+    from .pcp_runtime import enabled, require_core_contract
+
+    if enabled(vllm_config):
+        require_core_contract()
+        return
     parallel = vllm_config.parallel_config
     if (
         parallel.prefill_context_parallel_size != 1
@@ -37,15 +47,45 @@ class IndexPoolMetadata:
     block_table: torch.Tensor
     num_actual_tokens: int
     max_seq_len: int
+    write_metadata: "IndexPoolMetadata | None" = None
+    pcp: "PCPTokenMapping | None" = None
 
 
 class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
     _cudagraph_support = AttentionCGSupport.ALWAYS
+    uses_pcp_global_write_builder: ClassVar[bool] = True
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        validate_indexpool_parallelism(vllm_config)
+    def __init__(
+        self, kv_cache_spec, layer_names, vllm_config, device, *,
+        global_max_num_seqs=None, create_write_builder=True,
+    ):
+        admission_config = vllm_config
+        if global_max_num_seqs is not None:
+            # Core doubles only the local DualChunkSwap metadata row bound.
+            # Admit the original producer request limit, while retaining the
+            # doubled allocation bound below and in the parent constructor.
+            if (vllm_config.parallel_config.prefill_context_parallel_size <= 1
+                    or type(global_max_num_seqs) is not int
+                    or global_max_num_seqs < 1
+                    or vllm_config.scheduler_config.max_num_seqs != 2 * global_max_num_seqs):
+                raise ValueError("Invalid PCP local/global metadata request bounds")
+            admission_config = copy(vllm_config)
+            admission_config.scheduler_config = copy(vllm_config.scheduler_config)
+            admission_config.scheduler_config.max_num_seqs = global_max_num_seqs
+        validate_indexpool_parallelism(admission_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.max_model_len = vllm_config.model_config.max_model_len
+        self.pcp_write_metadata_builder = None
+        if (create_write_builder
+                and vllm_config.parallel_config.prefill_context_parallel_size > 1):
+            write_config = copy(vllm_config)
+            write_config.scheduler_config = copy(vllm_config.scheduler_config)
+            if global_max_num_seqs is not None:
+                write_config.scheduler_config.max_num_seqs = global_max_num_seqs
+            self.pcp_write_metadata_builder = IndexPoolMetadataBuilder(
+                kv_cache_spec, layer_names, write_config, device,
+                create_write_builder=False,
+            )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         cm = common_attn_metadata
@@ -94,7 +134,7 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):
@@ -117,7 +157,7 @@ class IndexPoolTailBackend(KpoolTailBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):

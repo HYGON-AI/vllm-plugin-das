@@ -7,6 +7,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from .sparse_backend import CompactPrefillMetadataBuilder, FlashSparseKernelBackend
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
@@ -46,7 +47,8 @@ class FlashSparseMetadataBuilder(CompactPrefillMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # SWA owns device pages. DSA with host backing must keep Core's
         # separate prefill/decode metadata so it resolves the hot view first.
-        if self._window_owned_kv or not self.use_hisparse:
+        if (not self._hcu_pcp_bf16_prefill
+                and (self._window_owned_kv or not self.use_hisparse)):
             self.fp8_use_mixed_batch = True
         self._hcu_ops = get_flashmla_ops() if is_hcu_platform() else None
         self._hcu_hisparse_fp8_metadata = None
@@ -86,7 +88,7 @@ class FlashSparseBackend(FlashSparseKernelBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):
@@ -112,6 +114,23 @@ def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Te
     return torch.where(live, indices, -1).int()
 
 
+def _fused_swa_enabled(config):
+    extra = getattr(config, "additional_config", None) or {}
+    if extra.get("hyv4_flash_fused_swa", False) is not True:
+        return False
+    parallel = config.parallel_config
+    return (
+        is_hcu_platform()
+        and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
+        and parallel.tensor_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 16
+        and parallel.enable_expert_parallel is True
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+    )
+
+
 class FlashWindowIndexer(nn.Module):
     def __init__(self, window: int, topk_indices_buffer, attention_prefix: str):
         super().__init__()
@@ -120,6 +139,11 @@ class FlashWindowIndexer(nn.Module):
         self.attention_prefix = attention_prefix
         if topk_indices_buffer.shape[1] < window:
             raise ValueError("SWA index width must cover its causal window")
+        self._fill_window = None
+        if _fused_swa_enabled(get_current_vllm_config_or_none()):
+            from .fused_swa import try_fill_window_indices
+
+            self._fill_window = try_fill_window_indices
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -131,6 +155,13 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
+        # Only publish this layer's original output slice. Other indexers
+        # own the same storage between layers, so regenerate it each time.
+        if self._fill_window is not None and self._fill_window(
+            output, meta.query_start_loc, meta.seq_lens, meta.num_actual_tokens,
+            self.window,
+        ):
+            return output
         rows = torch.arange(output.shape[0], device=output.device)
         starts = meta.query_start_loc
         requests = torch.searchsorted(starts[1:], rows, right=True)

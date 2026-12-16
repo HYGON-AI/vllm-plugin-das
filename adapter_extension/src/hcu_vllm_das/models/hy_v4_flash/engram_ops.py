@@ -11,6 +11,7 @@ path, not evidence for UVA, GPU hashing, or graph capture correctness.
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
 def get_engram_cpu_offload(storage, *, additional_config=None) -> bool:
@@ -38,7 +39,8 @@ def _lookup_rows_kernel(
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    index = tl.load(ids_ptr + row)
+    # Even INT32 row IDs can address tables larger than 2 GiB.
+    index = tl.load(ids_ptr + row).to(tl.int64)
     valid = (index >= vocab_start) & (index < vocab_end)
     local = tl.where(valid, index - vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
@@ -47,6 +49,38 @@ def _lookup_rows_kernel(
         mask=(offsets < row_bytes) & valid, other=0,
     )
     tl.store(output_ptr + row * row_bytes + offsets, values, mask=offsets < row_bytes)
+
+
+def _lookup_rows_gpu(
+    weight: torch.Tensor, indices: torch.Tensor, output: torch.Tensor,
+    vocab_start: int, vocab_end: int,
+) -> None:
+    row_bytes = weight.element_size() * (weight.shape[1] if weight.ndim == 2 else 1)
+    _lookup_rows_kernel[(indices.numel(),)](
+        weight.view(torch.uint8), indices, output.view(torch.uint8),
+        row_bytes, vocab_start, vocab_end,
+        BLOCK_D=triton.next_power_of_2(row_bytes),
+    )
+
+
+def _lookup_rows_fake(
+    weight: torch.Tensor, indices: torch.Tensor, output: torch.Tensor,
+    vocab_start: int, vocab_end: int,
+) -> None:
+    return None
+
+
+# A UVA table can be tens of GiB. Keep Inductor from materializing a GPU
+# copy of the entire table as an example input for Triton autotuning.
+direct_register_custom_op(
+    op_name="hcu_hyv4_flash_engram_lookup_rows",
+    op_func=_lookup_rows_gpu,
+    mutates_args=["output"],
+    # Standalone torchrun can import this before vLLM detects the platform.
+    # HIP tensors use PyTorch's CUDA dispatch key. CPU rows use lookup_rows below.
+    dispatch_key="CUDA",
+    fake_impl=_lookup_rows_fake,
+)
 
 
 def lookup_rows(weight, indices, output, vocab_start, vocab_end):
@@ -77,8 +111,6 @@ def lookup_rows(weight, indices, output, vocab_start, vocab_end):
         return
     if weight.device != indices.device:
         raise ValueError("Engram GPU lookup requires a device table or an UVA view")
-    _lookup_rows_kernel[(indices.numel(),)](
-        weight.view(torch.uint8), indices, output.view(torch.uint8),
-        row_bytes, vocab_start, vocab_end,
-        BLOCK_D=triton.next_power_of_2(row_bytes),
+    torch.ops.vllm.hcu_hyv4_flash_engram_lookup_rows(
+        weight, indices, output, vocab_start, vocab_end,
     )

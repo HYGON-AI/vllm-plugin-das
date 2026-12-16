@@ -13,7 +13,9 @@ def validate(config, *, admit_hisparse=False):
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
               and n.name == "validate_runtime")
     calls = []
-    namespace = {"VllmConfig": object, "torch": NS(bfloat16="bf16"),
+    namespace = {"__name__": "hcu_vllm_das.models.hy_v4_flash.runtime_admission_test",
+                 "__package__": "hcu_vllm_das.models.hy_v4_flash",
+                 "VllmConfig": object, "torch": NS(bfloat16="bf16"),
                  "is_hcu_platform": lambda: True,
                  "_admits_hisparse_graph": lambda cfg: admit_hisparse,
                  "_check_quantization": lambda *a: calls.append(a)}

@@ -289,7 +289,10 @@ class _Harness:
         inject(
             "vllm.config",
             get_current_vllm_config=lambda: SimpleNamespace(
-                parallel_config=self.parallel, lora_config=None
+                parallel_config=self.parallel, lora_config=None, additional_config={},
+                model_config=SimpleNamespace(hf_text_config=SimpleNamespace(
+                    flash_deepep_native1536=False, flash_deepep_ht=False,
+                )),
             ),
         )
         # Core constructs this group across TP even when expert parallel is off.
@@ -332,13 +335,17 @@ class _Harness:
         inject("vllm.model_executor.layers.quantization.fp8", Fp8Config=Fp8Config)
         inject("vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
                CompressedTensorsConfig=CompressedTensorsConfig)
-        self.quantization = _load(monkeypatch,
-            "hcu_vllm_das.models.hy_v4_flash.quantization",
-            ACTIVE.with_name("quantization.py"))
+        # Source-load in the real package namespace so the runtime admission
+        # predicates run unchanged, including imports relative to core_moe.
+        package = "hcu_vllm_das.models.hy_v4_flash"
+        inject(package)
+        sys.modules[package].__path__ = [str(ACTIVE.parent)]
+        self.quantization = _load(monkeypatch, package + ".quantization",
+                                  ACTIVE.with_name("quantization.py"))
 
         inject("vllm.models.hy_v4.nvidia")
         self.core = _load(monkeypatch, "vllm.models.hy_v4.nvidia.moe", CORE_MOE)
-        self.active = _load(monkeypatch, "_flash_active_moe_under_test", ACTIVE)
+        self.active = _load(monkeypatch, package + ".core_moe", ACTIVE)
 
     def reduce(self, x, branch):
         if self.tp > 1:
@@ -634,14 +641,16 @@ def test_dense_flash_ffn_norm_and_reduction(monkeypatch):
 
 def test_production_imports_only_core_and_no_registration():
     tree = ast.parse(ACTIVE.read_text(encoding="utf-8"))
-    imports = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
-    ]
-    assert all(
-        module.startswith(("vllm.", "torch", "transformers",
-                           "hcu_vllm_das.models.hy_v4_flash.quantization",
-                           "hcu_vllm_das.models.hy_v4_flash.router")) for module in imports
-    )
+    local = {"deepep1536_runtime", "deepep1536_phase", "deepep_ht_runtime", "pcp_runtime"}
+    absolute = {"hcu_vllm_das.models.hy_v4_flash." + name for name in (
+        "quantization", "router", "router_blaslt", "fused_routing",
+    )}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                assert node.level == 1 and node.module in local
+            else:
+                assert node.module.startswith(("vllm.", "torch", "transformers")) or node.module in absolute
     text = ACTIVE.read_text(encoding="utf-8")
     for forbidden in (
         "vllm_hcu",
