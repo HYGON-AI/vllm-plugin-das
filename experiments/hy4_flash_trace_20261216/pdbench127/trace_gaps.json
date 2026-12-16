@@ -1,0 +1,137 @@
+[
+  {
+    "case": "p256_v2",
+    "ranks": 16,
+    "long_ms": 1233.807,
+    "gpu_step_ms": 134.942,
+    "outside_gpu_step_ms": 1098.865,
+    "max_ms": 872.64,
+    "apply_pair_ms": 64.835,
+    "copy_pair_ms": 983.909,
+    "cpu_overlap_ms": 166.549,
+    "gloo_overlap_ms": 0.0,
+    "sync_overlap_ms": 0.402,
+    "recorded_cpu_overlap_ms": 16.847,
+    "all_ranks_gap_ms": 1113.589,
+    "steps": {
+      "1(4609)_generation_0(0)": 32,
+      "9(40960)_generation_0(0)": 16,
+      "8(32784)_generation_0(0)": 16,
+      "0(0)_generation_0(0)": 16
+    },
+    "largest_pairs_us": {
+      "Memcpy DtoH -> Memcpy HtoD": 15742542.712890625,
+      "_post_update_kernel -> Memcpy HtoD": 1551525.21484375,
+      "_apply_write_kernel -> _apply_write_kernel": 1037355.6748046875,
+      "_combine_sampled_and_draft_tokens_kernel -> Memcpy HtoD": 534808.326171875,
+      "Memcpy HtoD -> Memcpy HtoD": 208946.03125,
+      "Memcpy DtoH -> _post_update_kernel": 177594.97265625
+    }
+  },
+  {
+    "case": "p1m_v2",
+    "ranks": 16,
+    "long_ms": 875.39,
+    "gpu_step_ms": 335.036,
+    "outside_gpu_step_ms": 540.354,
+    "max_ms": 161.645,
+    "apply_pair_ms": 169.179,
+    "copy_pair_ms": 540.354,
+    "cpu_overlap_ms": 387.749,
+    "gloo_overlap_ms": 0.0,
+    "sync_overlap_ms": 1.047,
+    "recorded_cpu_overlap_ms": 39.525,
+    "all_ranks_gap_ms": 552.105,
+    "steps": {
+      "4(40960)_generation_0(0)": 48,
+      "3(40960)_generation_0(0)": 32
+    },
+    "largest_pairs_us": {
+      "Memcpy DtoH -> Memcpy HtoD": 8645665.775390625,
+      "_apply_write_kernel -> _apply_write_kernel": 2706863.73828125,
+      "Memcpy HtoD -> void at::native::elementwise_kernel_manual_unroll": 882497.638671875,
+      "Memcpy HtoD -> Memcpy HtoD": 659565.9599609375,
+      "_apply_write_kernel -> Memcpy HtoD": 375678.7392578125,
+      "void at::native::elementwise_kernel_manual_unroll -> Memcpy HtoD": 340632.564453125
+    }
+  },
+  {
+    "case": "d256_opt03c176",
+    "ranks": 16,
+    "long_ms": 100.243,
+    "gpu_step_ms": 97.943,
+    "outside_gpu_step_ms": 2.3,
+    "max_ms": 25.113,
+    "apply_pair_ms": 0.0,
+    "copy_pair_ms": 0.0,
+    "cpu_overlap_ms": 97.943,
+    "gloo_overlap_ms": 88.305,
+    "sync_overlap_ms": 0.079,
+    "recorded_cpu_overlap_ms": 5.895,
+    "all_ranks_gap_ms": 18.118,
+    "steps": {
+      "0(0)_generation_11(66)": 80
+    },
+    "largest_pairs_us": {
+      "other-fill -> other-fill": 1206617.853515625,
+      "_apply_write_kernel -> other-fill": 354396.7490234375,
+      "void vllm::dynamic_scaled_int8_quant_kernel -> Cijk_Alik_Bljk_I8BS_MT128x128x64_TT8_8_WG16_16_1_M": 12275.462890625,
+      "_token_request_mapping_kernel -> void at::native::elementwise_kernel_manual_unroll": 7920.583984375,
+      "void vllm::dynamic_scaled_int8_quant_kernel -> Cijk_Alik_Bljk_I8BS_MT96x64x128_TT6_4_WG16_16_1_MF": 7683.5517578125,
+      "other-fill -> Memcpy HtoD": 4357.4072265625
+    }
+  },
+  {
+    "case": "d1m_opt03c176",
+    "ranks": 16,
+    "long_ms": 69.313,
+    "gpu_step_ms": 69.18,
+    "outside_gpu_step_ms": 0.133,
+    "max_ms": 52.531,
+    "apply_pair_ms": 2.982,
+    "copy_pair_ms": 0.0,
+    "cpu_overlap_ms": 69.18,
+    "gloo_overlap_ms": 62.362,
+    "sync_overlap_ms": 0.009,
+    "recorded_cpu_overlap_ms": 1.709,
+    "all_ranks_gap_ms": 16.656,
+    "steps": {
+      "0(0)_generation_11(66)": 76,
+      "1(6)_generation_10(60)": 4
+    },
+    "largest_pairs_us": {
+      "other-fill -> other-fill": 856878.0615234375,
+      "_apply_write_kernel -> other-fill": 187172.873046875,
+      "_apply_write_kernel -> _apply_write_kernel": 47708.7861328125,
+      "_token_request_mapping_kernel -> _prepare_rope_positions_kernel": 9994.6513671875,
+      "other-fill -> Memcpy HtoD": 5127.1630859375,
+      "void vllm::ConcatMLAQKernel -> sparse_mla_index_remap_kernel": 2124.146484375
+    }
+  },
+  {
+    "case": "d256",
+    "ranks": 16,
+    "long_ms": 107.41,
+    "gpu_step_ms": 106.32,
+    "outside_gpu_step_ms": 1.09,
+    "max_ms": 27.209,
+    "apply_pair_ms": 0.0,
+    "copy_pair_ms": 0.0,
+    "cpu_overlap_ms": 106.32,
+    "gloo_overlap_ms": 97.018,
+    "sync_overlap_ms": 0.079,
+    "recorded_cpu_overlap_ms": 5.287,
+    "all_ranks_gap_ms": 22.048,
+    "steps": {
+      "0(0)_generation_10(60)": 80
+    },
+    "largest_pairs_us": {
+      "other-fill -> other-fill": 1513136.7216796875,
+      "_apply_write_kernel -> other-fill": 182030.20703125,
+      "void vllm::dynamic_scaled_int8_quant_kernel -> Cijk_Alik_Bljk_I8BS_MT128x128x64_TT8_8_WG16_16_1_M": 8652.8994140625,
+      "void vllm::dynamic_scaled_int8_quant_kernel -> Cijk_Alik_Bljk_I8BS_MT96x32x128_TT6_2_WG16_16_1_MF": 5953.0791015625,
+      "other-fill -> Memcpy HtoD": 2512.4638671875,
+      "_token_request_mapping_kernel -> _prepare_rope_positions_kernel": 1912.7861328125
+    }
+  }
+]

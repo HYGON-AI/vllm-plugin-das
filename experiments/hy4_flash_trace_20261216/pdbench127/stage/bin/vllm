@@ -1,0 +1,26 @@
+#!/usr/local/bin/python3.12
+"""Opt-in single-API routing hint. The client and model sampler are unchanged."""
+import hashlib
+import sys
+from pathlib import Path
+
+def install():
+    import vllm.v1.engine.core_client as core
+    from local_route import LocalRoute
+    if hashlib.sha256(Path(core.__file__).read_bytes()).hexdigest() != 'a94b13d205356e052d4447a1ba8dccd87f5925da0aad9d288c05ee4145eb418a':
+        raise RuntimeError("Recheck affinity against this core")
+    cls = core.DPLBAsyncMPClient
+    native = cls.__init__
+    def patched_init(client,*args,**kwargs):
+        native(client,*args,**kwargs)
+        if len(client.core_engines) == 16 and client.client_count == 1:
+            client.get_core_engine_for_request = LocalRoute(client)
+            print('HY4 local full-prompt affinity enabled DP16',flush=True)
+    cls.__init__ = patched_init
+
+if __name__ == '__main__':
+    if sys.argv[1]!='serve' or sys.argv[sys.argv.index('--port')+1]!='29430':
+        raise RuntimeError('This entry is for the scheduled DP16 decoder only')
+    from vllm.entrypoints.cli.main import main
+    install()
+    sys.exit(main())

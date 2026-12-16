@@ -1,0 +1,33 @@
+# HY4-Flash 独立角色实验，2026-12-16 夜间
+
+本次在 pod2c2 这一台 16 卡机器上串行运行 P、D。基线服务代码来自 f23d076，候选方案在实验分支中单独保存。没有改动原始权重、客户请求体或计分代码。
+
+## 运行和计分
+
+- 定时器 chenhw5-hy4-pdbench-20261216.timer 在北京时间 2026-12-16 23:55 触发，对应 UTC 15:55。瞬态系统定时器重启机器后需要重建。仅当 hy-smi、pod 和设备进程连续两次检查均为空闲时启动。占用冲突写日志并等待核实。只向核实过启动时间、进程关系、容器与命令的自有服务发停止信号。
+- 127 上控制目录为 /root/chenhw5-hy4-20261216，实验目录为 /model_copy/chenhw5_hy4_night_20261216。控制器日志 pdbench.log 在控制目录下。基线状态位于实验目录 baseline/p 和 baseline/d 的 status.json。P 完成两个桶再单独采集 trace，释放后切换 D。D 测完并抓取后继续在线。实验目录根的 STOP 为手动终止标志，baseline/d/NEXT 为交接至下一组的标志。
+- 使用 hygon/Hy4-flash-Channel-INT4-w4a8。KV 为 fp8_ds_mla。P 为 TP1、PCP16、EP16、MegaMoE、40960。D 为 TP1、DP16、EP16、DeepEP LL，11 个序列，预填充预算从 72 改为 128，匹配传输容量。DFly5 模拟接受长度 4.5，目标 70%。两个端点各自提供独立推理，D 用本机 KV。服务内按完整 token 和缓存盐选取上一次副本，遇到拥塞或不适用的请求回到原路由，缓存命中由实际计数器计算。
+- [客户协议](https://github.com/compute-dev/ai_infra_perf_prepare/blob/bfdf8cc4a9285767e6a4526280424a48aaf9b113/inference_bench/pd_single/PROTOCOL.zh.md) 和[客户端](https://github.com/compute-dev/ai_infra_perf_prepare/blob/bfdf8cc4a9285767e6a4526280424a48aaf9b113/inference_bench/pd_single/kit/pdbench.py)固定到 bfdf8cc。client024 的 vLLM 0.24.0 使用 CPU 平台。双方指向公共 tokenizer 三文件，原 W4A8 模板仅在 reasoning_effort 的可选分支有差异。两桶各抽查 c1、c8_r2 和 replay200 的样本，渲染文本和 token ID 一致。profile 的长度是设计值，回报以实际日志为准。
+- 256K 和 1M 各自 prepare、doctor、run，并保存 result.json 和校验包。P 并发 1 到 8，D 为 1、2、4、6、8、10、12、16、20。每档两次，D 用原生选项 --stop-after-fail 0 跑完九档，避免按 6.67 ms 提前截断。D 预填后逐档重新访问。分母为实际占用 16 卡。P 以单卡输入和未命中输入 TPM 对照，D 以单卡输出 TPM 对照。
+- 客户原始成绩在 baseline/kit_*/out/{p,d}_only/result.json。report_internal.py 另列严格 TTFT < 7000 ms 和 TPOT ≤ 25 ms 下的参考档位。按内部调优保留编译缓存，C8 冷启动声明为 false，预计客户自检会失败。测试使用自量化权重与模拟接受率，不能作为原始 FP8 的正式送测数据。失败和未检查的项保留在报告中。
+
+## 已有 trace 的重新分析
+
+trace_recheck.csv 和 trace_gaps.json 的单位为毫秒，除注明调用次数和微秒字段外，均取采集窗口内每卡累计值的均值。设备事件跨 stream 合并后统计大于等于 1 ms 的空隙。多条流的算子时间可能重叠，不能相加推算提速。旧采样来自先前内部负载，与新客户工具的档位不同。
+
+- 旧 joint_d 的 DP0 全窗口，MLA 为 62.57 ms，BF16 Fill 为 42.82 ms。后续 256K 单 D 的 d256 与 d256_opt03c176 中，BF16 Fill 从 39.51 降到 0.17 ms，MLA 从 83.39 降到 53.02 ms。两次的步长分别为每卡 60、66 行，不能当成等形状单算子对比。
+- P 的 256K 和 1M 窗口中，GPU 执行标注之外的长空隙分别为 1098.87 和 540.35 ms。256K 有一次约 873 ms 的空隙，跨过一次空调度。两次相邻写入内核之间的空隙合计分别为 64.84 和 169.18 ms。需区分 CPU 整理长 token 与请求到达间隔。1M 还需复核长序列 MQA 的输入形状。
+- D 256K 优化后 5 步中，长空隙平均 100.24 ms，与 Gloo 重叠 88.30 ms。sync_skew.csv 按同机 16 卡的第一段 Gloo 到最后一段 Gloo 对齐，第 2 至 5 步最早和最晚到达相差 25.77 至 27.33 ms，最后一张卡到达后全组收尾约 3.49 至 4.07 ms。等待和传输可能重叠。优先检查晚到原因，再评估同机元数据通信。该结果受 profiler 和主机负载影响。
+
+## 参考和复查
+
+[vLLM AMD IndexPool](https://github.com/vllm-project/vllm/blob/39507ffb479aedcf22969054ac34ab4a63722d37/vllm/models/hy_v4_flash/amd/indexpool_prepare.py) 将运行时大小排除在专门化之外。[SGLang iHC](https://github.com/sgl-project/sglang/blob/2abe3d0679338ca2ce81f722ad8ec0580c2093c2/python/sglang/kernels/ops/layernorm/hy4_ihc_single_pass.py) 区分小批次和大批次，具体实现受硬件限制。采用本机实测的 iHC 分档。[HYGON d7b61c](https://github.com/HYGON-AI/vllm-plugin-das/commit/d7b61c514ddf3be407d6f02fe775b37eea20a745) 的 D576 MLS 路径和本次 Flash 的 paged FP8 路径有差异，详见上一级目录 mls/README.md。
+
+分析脚本依赖已有的 16 卡原始压缩文件，测试控制器时不调用设备。部署脚本仅适用于本次预备完成的专用目录，依赖原项目中的服务脚本和校验记录。
+
+```bash
+python3 -B check_control.py
+python3 -B inspect_trace.py "$T"
+python3 -B trace_gaps.py "$T"/{p256_v2,p1m_v2,d256_opt03c176,d1m_opt03c176,d256}/trace
+python3 -B sync_skew.py "$T"/{d256_opt03c176,d1m_opt03c176,d256}/trace
+```

@@ -1,0 +1,148 @@
+def terminate_client(proc):
+    # Start the client in its own session. Never signal a Docker, login or system group.
+    if proc.poll() is None:
+        require(os.getpgid(proc.pid)==proc.pid, 'unexpected client group')
+        os.killpg(proc.pid,signal.SIGTERM)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            if proc.poll() is None and os.getpgid(proc.pid)==proc.pid:
+                os.killpg(proc.pid,signal.SIGKILL)
+            proc.wait(timeout=20)
+
+
+def healthy(proc, owner):
+    checkpoint()
+    require(proc.poll() is None and all(matches(owner[key]) for key in ('wrapper','service')),
+            'owned service exited or changed')
+
+
+def command(cmd, log, proc, owner):
+    say('Client', log)
+    with log.open('xb') as out:
+        p=subprocess.Popen(cmd,cwd=N,stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,
+                           start_new_session=True)
+        try:
+            while p.poll() is None:
+                healthy(proc,owner)
+                time.sleep(4)
+        finally:
+            terminate_client(p)
+    return p.returncode
+
+
+def measure(mode,name,bucket,path,proc,owner):
+    healthy(proc,owner)
+    work=path.parent/('kit_'+bucket)
+    work.mkdir(exist_ok=True)
+    save(path/'status.json',phase='pdbench',role=name,bucket=bucket)
+    cmd=['/bin/bash',str(N/'client.sh'),bucket,name,mode,str(work),str(path)]
+    rc=command(cmd,path/(bucket+'.log'),proc,owner)
+    summary=work/'out'/(name+'_only')/'result.json'
+    if not summary.is_file():
+        say('No result file',name,bucket,rc)
+        return {'client_exit':rc,'complete':False}
+    r=json.loads(summary.read_text())
+    require(r['role']==name and r['profile']=='hy4-flash-'+bucket, 'wrong bucket or role')
+    data=dict(client_exit=rc,complete=True,kit_grade=r.get('submission_grade'),
+              internal_only=True,baseline=r.get('baseline_metrics'),
+              failures=[k['id'] for k in r['checks'] if k['status']!='PASS'],
+              tier_count=len(r['tiers']))
+    say('Result',name,bucket,data)
+    return data
+
+
+def run_role(mode,name,buckets,options,hold):
+    path=N/mode/name
+    path.mkdir(parents=True,mode=0o700)
+    save(path/'status.json',phase='waiting',options=options)
+    wait_free(name)
+    cid=check_config()
+    checkpoint()
+    args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
+    env=[]
+    for key,val in options.items():
+        require(key in {'HY4_D_BUDGET','HY4_D_ROUTE','HY4_P_VARIANT','HY4_D_VARIANT'},'unexpected switch')
+        env.extend(['-e',key+'='+val])
+    save(path/'status.json',phase='starting',options=options)
+    say('Launching',mode,name,options)
+    with (path/'wrapper.log').open('xb') as log:
+        server=subprocess.Popen([DOCKER,'exec',*env,cid,'python3','-Bu',*args],
+                        stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+    owner={}; results={}
+    try:
+        wait_ready(server,path,name,args,cid,owner)
+        say('Ready',mode,name)
+        state=json.loads((path/'state.json').read_text())
+        declared=[v.replace('@INSTANCE@',str(path if name=='p' else path/'local_d'))
+                  for v in json.loads((N/('checked_'+name+'.json')).read_text())]
+        if name=='d':
+            for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
+                declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
+        require(state['argv']==declared, 'unexpected active command')
+        for bucket in buckets:
+            results[bucket]=measure(mode,name,bucket,path,server,owner)
+            save(path/'progress.json',results=results,options=options)
+            if results[bucket].get('client_exit') not in (0,1):
+                say('Check logs before next stage',name,bucket)
+                if not is_ready(URL[name]):
+                    raise RuntimeError('endpoint no longer ready')
+        if results and any(v['complete'] for v in results.values()):
+            healthy(server,owner)
+            rc=command(['/bin/bash',str(N/'trace.sh'),name,mode,str(path)],path/'trace.log',server,owner)
+            say('Separate diagnostic profile',name,rc)
+        if hold:
+            save(path/'status.json',phase='ready_for_next_experiment',results=results)
+            say('Awaiting next authorized experiment or stop with current service online')
+            while not (path/'NEXT').exists():
+                healthy(server,owner)
+                time.sleep(8)
+    finally:
+        if owner:
+            stop(owner)
+        elif server.poll() is None:
+            terminate_owned(cid,args)
+        require(server.wait(timeout=170) is not None,'launcher still active')
+        idle=verify_release('kit_after_'+name,cid)
+        save(path/'status.json',phase='released',results=results,idle16=idle)
+    return results
+
+
+def main():
+    signal.signal(signal.SIGTERM,cancel_session)
+    signal.signal(signal.SIGINT,cancel_session)
+    check_config()
+    if sys.argv[1:]==['check']:
+        say('Checked configuration only. Starts',START.isoformat(),'end on user stop')
+        return
+    require(sys.argv[1:]==['run'],'invalid action')
+    checkpoint()
+    with (HERE/'kit.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with (N/'started').open('x') as f:
+            f.write(now().isoformat()+'\n')
+        results={}
+        for mode,name,buckets,options,hold in QUEUE:
+            checkpoint()
+            key=mode+'_'+name
+            try:
+                results[key]=run_role(mode,name,buckets,options,hold)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                traceback.print_exc()
+                results[key]=dict(error=str(exc))
+                say('Failed stage',key,'see logs. Next launch requires new occupancy checks.')
+            save(N/'overview.json',completed=results,internal_only=True)
+        say('All scheduled stages returned',results)
+
+QUEUE=[
+    ('baseline','p',['256k','1m'],{},False),
+    ('baseline','d',['256k','1m'],{'HY4_D_BUDGET':'128','HY4_D_ROUTE':'1'},True),
+]
+
+if __name__=='__main__':
+    try:
+        main()
+    except InterruptedError as e:
+        say('Stopped',repr(e))

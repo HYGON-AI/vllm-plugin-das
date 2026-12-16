@@ -1,0 +1,17 @@
+{
+  "report_internal.py": "81acebf756ec136b101e45dfa41f8419e2de626584fe7a02f0905137ff1d80d6",
+  "client_env.sh": "e45b3f2699338c1f3f838f28edea5356ff004d4dbbf35b18f2b2e37814a5eab2",
+  "client.sh": "f8a677eb4d47b3fed1082118b216e43601331e913121647859ed38ac3656c522",
+  "manifest.py": "f65cb1e89d0781f40500d7b47fbe8ecee437275da1bfef2af3b78c0e8504e9b3",
+  "trace_only.py": "d65a980832b2de6a101337297bf62c56236f4f0944685617f2330bac32f3a876",
+  "trace.sh": "9f0c29b424b1dc4e5708bb7492548641367ed347bfeb1c98ce0187dcbf5aabb8",
+  "stage/serve_role.py": "aeefc6eaec565c2f410a08e65768559fe030b1e81e5b045a85c1f798749c8e96",
+  "stage/p.py": "15d4b0e13cb68d32d8298973d9f4ef73012c557785b9c7e94b9ecb7c2e354f6b",
+  "stage/d.py": "30ea0ba8e3f27239492d6045201f869db126c9a783b9663233eea03e15040445",
+  "stage/bin/local_route.py": "55738aca75b6129d035b42b7fb30b3e69d594109f24d9f8c67020c47b83a8f84",
+  "stage/bin/vllm": "1763c6e32486fda31ed8d8e4311ed5b0e54745ba6c7479dd1026a98354a8e97c",
+  "ref_tokenizer/tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
+  "ref_tokenizer/tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
+  "ref_tokenizer/chat_template.jinja": "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35",
+  "repo/inference_bench/pd_single/kit/pdbench.py": "e0d4c7108a9abc2e845373bc30f6d61757b09f08f6d44059ffa292990a14a672"
+}

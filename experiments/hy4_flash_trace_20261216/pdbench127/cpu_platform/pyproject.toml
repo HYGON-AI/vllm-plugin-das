@@ -1,0 +1,13 @@
+[build-system]
+requires=["setuptools>=68", "wheel"]
+build-backend="setuptools.build_meta"
+
+[project]
+name="chenhw5-cpu-client-platform"
+version="1.0.0"
+
+[project.entry-points."vllm.platform_plugins"]
+chenhw5_cpu_client="chenhw5_cpu_client:detect"
+
+[tool.setuptools]
+py-modules=["chenhw5_cpu_client"]

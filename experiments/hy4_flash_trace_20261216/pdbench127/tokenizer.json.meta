@@ -1,0 +1,36 @@
+{
+  "sha256": {
+    "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
+    "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
+    "chat_template.jinja": "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35"
+  },
+  "fingerprint": "a5683020379e",
+  "profiles": {
+    "hy4-flash-256k": {
+      "input_mean": 103680,
+      "prefix_tokens": 98960,
+      "suffix_tokens": 4720,
+      "d_output_len": 848,
+      "ttft_slo_ms": 7000.0,
+      "tpot_slo_ms": 6.67,
+      "expected_tokenizer_fp": "a5683020379e",
+      "design_hit": 0.9544753086419753,
+      "matches": true
+    },
+    "hy4-flash-1m": {
+      "input_mean": 306688,
+      "prefix_tokens": 288912,
+      "suffix_tokens": 17776,
+      "d_output_len": 524,
+      "ttft_slo_ms": 7000.0,
+      "tpot_slo_ms": 6.67,
+      "expected_tokenizer_fp": "a5683020379e",
+      "design_hit": 0.9420388146911519,
+      "matches": true
+    }
+  },
+  "tiers": {
+    "p": "1 2 3 4 5 6 7 8",
+    "d": "1 2 4 6 8 10 12 16 20"
+  }
+}

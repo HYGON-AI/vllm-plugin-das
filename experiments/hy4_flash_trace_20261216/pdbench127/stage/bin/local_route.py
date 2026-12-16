@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline candidate for one fixed DP16 client. No hooks installed on import."""
+
+from array import array
+from collections import OrderedDict
+from hashlib import blake2b
+
+
+def prompt_key(req):
+    """Hash all text tokens and salt. Never hold prompt text or KV pages."""
+    ids = req.prompt_token_ids
+    if (req.resumable or req.data_parallel_rank is not None
+            or req.mm_features or req.prompt_embeds is not None
+            or req.lora_request is not None or req.pooling_params is not None
+            or not ids or len(ids) < 512):
+        return None
+    digest = blake2b(digest_size=16)
+    salt = b'0' if req.cache_salt is None else b'1' + req.cache_salt.encode()
+    digest.update(len(salt).to_bytes(8, 'little'))
+    digest.update(salt)
+    digest.update(array('I', ids))
+    return digest.digest()
+
+
+class LocalRoute:
+    """Per-client routing hint. vLLM still owns queueing, KV checks and cancellation."""
+
+    def __init__(self, client, limit=4096, max_active=11):
+        if len(client.core_engines) != 16 or client.client_count != 1:
+            raise ValueError('Expected one API client with 16 local engines')
+        if limit < 1 or max_active < 1:
+            raise ValueError('Invalid route limits')
+        self.client = client
+        self.engines = tuple(client.core_engines)
+        self.pick = client.get_core_engine_for_request
+        self.routes = OrderedDict()
+        self.limit = limit
+        self.max_active = max_active
+
+    def __call__(self, req):
+        c = self.client
+        if (tuple(c.core_engines) != self.engines or c.client_count != 1
+                or len(c.lb_engines) != 16):
+            self.routes.clear()
+            return self.pick(req)
+        if req.request_id in c.reqs_in_flight or req.request_id in c.streaming_reqs:
+            return self.pick(req)
+        key = prompt_key(req)
+        if key is None:
+            return self.pick(req)
+        rank = self.routes.get(key)
+        if rank is not None:
+            waiting, running, pressure = c.lb_engines[rank]
+            if (not waiting and pressure < 0.95
+                    and max(running, c.engine_inflight[self.engines[rank]]) < self.max_active):
+                self.routes.move_to_end(key)
+                # Reuse the existing explicit-rank API only for this synchronous
+                # decision. Do not forward a modified request or bypass Core.
+                req.data_parallel_rank = rank
+                try:
+                    return self.pick(req)
+                finally:
+                    req.data_parallel_rank = None
+        chosen = self.pick(req)
+        self.routes[key] = self.engines.index(chosen)
+        self.routes.move_to_end(key)
+        if len(self.routes) > self.limit:
+            self.routes.popitem(last=False)
+        return chosen

@@ -1,0 +1,36 @@
+"""Build pinned variants of private launchers without editing the user's working tree."""
+import hashlib
+from pathlib import Path
+import sys
+project=Path('/home/chenhw5/hy4_project/hy4_flash_pd_20261213')
+src=Path(__file__).resolve().parent.parent/'night127'
+base=Path(__file__).resolve().parent/'stage'
+dest='/model_copy/chenhw5_hy4_night_20261216'
+def sub(s,a,b):
+    assert s.count(a)==1, a
+    return s.replace(a,b)
+serve=(project/'serve_role.py').read_text()
+assert hashlib.sha256(serve.encode()).hexdigest()=='6355822b1d26b57d3191e4cf1568cdd38358c1f146a13d88ae03d07935661a5e'
+serve=sub(serve,'args.update(model=model, tokenizer=model,',f"args.update(model=model, tokenizer='{dest}/ref_tokenizer',")
+serve=sub(serve,"    # Roles in separate processes",'''    if opts.role=='d':
+        budget=int(os.environ.get('HY4_D_BUDGET','128'))
+        if budget not in (72,128) or args['additional_config']['hy4_flash_ll_capacity']!=128:
+            raise ValueError('Requires 128-slot LL transport')
+        args['max_num_scheduled_tokens']=args['max_num_batched_tokens']=budget
+        if os.environ.get('HY4_D_ROUTE','1')=='1':
+            env['PATH'] = str(Path(__file__).parent/'bin')+':'+env['PATH']
+    # Roles in separate processes''')
+(base/'serve_role.py').write_text(serve)
+p=(src/'p/launch.py').read_text()
+p=sub(p,"('--tokenizer', MODEL)", "('--tokenizer', ROOT/'ref_tokenizer')")
+p=sub(p,'    import serve_role','    sys.path.insert(0, str(Path(__file__).resolve().parent))\n    import serve_role')
+(base/'p.py').write_text(p)
+d=(src/'d/launch.py').read_text()
+d=sub(d,'    return baseline',"""    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import serve_role
+    ref = baseline.REFERENCE['roles']['d']['argv']
+    ref[ref.index('--tokenizer')+1]=str(Path(__file__).resolve().parents[1]/'ref_tokenizer')
+    for name in ('--max-num-batched-tokens', '--max-num-scheduled-tokens'):
+        ref[ref.index(name)+1]=os.environ.get('HY4_D_BUDGET','128')
+    return baseline""")
+(base/'d.py').write_text(d)
