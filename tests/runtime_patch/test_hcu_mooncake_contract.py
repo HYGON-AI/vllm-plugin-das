@@ -2059,6 +2059,52 @@ def test_first_live_bootstrap_waits_for_complete_producer_topology(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("before", ["empty", "other_dp"])
+@pytest.mark.parametrize("outcome", ["registered", "timeout", "cleanup"])
+def test_bootstrap_before_target_dp_first_registration(
+    mooncake, receiver, bootstrap_transport, monkeypatch, before, outcome,
+):
+    io = bootstrap_transport
+    if outcome == "timeout":
+        monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.02)
+
+    async def topology(attempt):
+        entries = {}
+        if before == "other_dp":
+            entries["0"] = dict(engine_id="other", tp_size=1, pp_size=1,
+                                worker_addr={"0": {"0": "tcp://other"}})
+        if attempt > 1 and outcome != "timeout":
+            host = "cleanup" if outcome == "cleanup" and attempt == 2 else "live"
+            entries["1"] = dict(engine_id="remote", tp_size=2, pp_size=1,
+                                worker_addr={str(i): {"0": f"tcp://{host}-{i}"} for i in range(2)})
+        return entries
+
+    async def run():
+        io.topology = topology
+        if outcome == "cleanup":
+            release = mooncake.PullReqMeta("old", "retired", [], "remote", "http://good")
+            await receiver._start_load_kv({"remote": {"old": release}})
+            await _drain_bootstrap(receiver)
+            assert io.sends == [("tcp://cleanup-0", {"old": ("retired", [])})]
+            assert not receiver._remote_agents and not await receiver.fetch_finished_recving_reqs()
+            io.sends.clear()
+        await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["good"]))
+        if outcome == "timeout":
+            assert not io.sends and not receiver._remote_agents
+            assert not receiver.finished_recving_reqs
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="incomplete"):
+                    await receiver.fetch_finished_recving_reqs()
+        else:
+            assert len(io.queries) == (3 if outcome == "cleanup" else 2)
+            assert io.sends == [("tcp://live-0", {"req-0": ("xfer-0", [[1]])})]
+            assert await receiver.fetch_finished_recving_reqs() == {"req-0"}
+            assert not await receiver.fetch_finished_recving_reqs()
+            assert set(receiver._remote_agents) == {("remote", "http://good")}
+
+    asyncio.run(run())
+
+
 def test_incomplete_live_bootstrap_timeout_never_dispatches_partial_kv(
     mooncake, receiver, bootstrap_transport, monkeypatch,
 ):

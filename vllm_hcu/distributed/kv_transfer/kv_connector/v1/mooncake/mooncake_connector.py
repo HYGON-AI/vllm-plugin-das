@@ -3423,8 +3423,11 @@ class MooncakeConnectorWorker:
         """Wait for the requested DP engine, independently of its peers."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-        delay = 0.05
+        delay = 0.0
         while True:
+            if delay:
+                await asyncio.sleep(min(delay, max(0, deadline - loop.time())))
+            delay = min(1.0, delay * 2) if delay else 0.05
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise TimeoutError(f"Mooncake registration incomplete for {engine} at {addr}")
@@ -3440,6 +3443,17 @@ class MooncakeConnectorWorker:
                 entry for entry in data.values()
                 if isinstance(entry, dict) and entry.get("engine_id") == engine
             ]
+            # A running bootstrap service can answer before this DP
+            # engine's *first* worker has registered. Treat that the same
+            # as a partial registration. A populated legacy directory has
+            # no registration state, so preserve its missing-engine error.
+            if not entries and (
+                not data or any(
+                    isinstance(item, dict) and "tp_size" in item and "pp_size" in item
+                    for item in data.values()
+                )
+            ):
+                continue
             if len(entries) != 1:
                 raise ValueError(
                     f"Expected one entry for engine {engine} at {addr}, got {len(entries)}"
@@ -3459,8 +3473,6 @@ class MooncakeConnectorWorker:
             )
             if agent.registration_complete():
                 break
-            await asyncio.sleep(min(delay, max(0, deadline - loop.time())))
-            delay = min(1.0, delay * 2)
 
         _validate_bootstrap_worker_topology(
             workers, agent.pcp_size, agent.enable_dsa_cache_layer_split
