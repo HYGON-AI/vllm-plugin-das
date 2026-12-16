@@ -229,6 +229,19 @@ def test_disagreeing_wrapper_cannot_skip_clean(ipc_owner):
     buf.clean_low_latency_buffer.assert_not_called()
 
 
+def _peer_vote(*, capacity=256, can_pin=False, can_fallback=True, capturing=False):
+    """Reduce the local eligibility vote with one differing EP peer."""
+    import torch
+
+    def reduce(local, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        peer = local.new_tensor([can_pin, capacity, -capacity,
+                                 can_fallback and not capturing, can_fallback and capturing])
+        torch.minimum(local, peer, out=local)
+
+    return reduce
+
+
 @pytest.mark.parametrize("reason", ["capacity", "peer", "no_runtime"])
 def test_whole_group_falls_back_for_incompatible_buffer(ipc_owner, reason):
     import torch
@@ -240,7 +253,7 @@ def test_whole_group_falls_back_for_incompatible_buffer(ipc_owner, reason):
     elif reason == "no_runtime":
         del buf.runtime
     else:
-        vote.side_effect = lambda flag, **kwargs: flag.zero_()
+        vote.side_effect = _peer_vote()
     target, draft = register(384), register(128)
     target()
     draft()
@@ -252,6 +265,127 @@ def test_whole_group_falls_back_for_incompatible_buffer(ipc_owner, reason):
     assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [
         384, 128, 384, 128,
     ]
+
+
+@pytest.mark.parametrize("other_capacity", [128, 512])
+@pytest.mark.parametrize("mode", ["fixed", "legacy", "capture"])
+def test_peer_capacity_mismatch_stops_before_setter_or_clean(
+        ipc_owner, monkeypatch, other_capacity, mode):
+    import torch
+
+    register, _, buf = ipc_owner
+    if mode == "legacy":
+        del buf.runtime.set_low_latency_layout_num_experts
+    if mode == "capture":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    torch.distributed.all_reduce.side_effect = _peer_vote(
+        capacity=other_capacity, can_pin=mode == "fixed", capturing=mode == "capture")
+    with pytest.raises(RuntimeError, match="capacity"):
+        register(128)()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_mixed_capture_cannot_enter_clean(ipc_owner):
+    import torch
+
+    register, _, buf = ipc_owner
+    torch.distributed.all_reduce.side_effect = _peer_vote(capturing=True)
+    with pytest.raises(RuntimeError, match="layout"):
+        register(384)()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("retry", ["capture", "missing_api"])
+def test_partial_pin_cannot_fall_back_on_retry(ipc_owner, monkeypatch, retry):
+    import torch
+
+    register, _, buf = ipc_owner
+    target, draft = register(384), register(128)
+    vote = torch.distributed.all_reduce
+
+    def reject_peer(flag, **_):
+        if vote.call_count == 2:
+            flag.zero_()
+
+    vote.side_effect = reject_peer
+    with pytest.raises(RuntimeError, match="DeepEP"):
+        target()
+    assert buf.runtime.layout == 384
+    with monkeypatch.context() as mp:
+        if retry == "capture":
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        else:
+            # Lost readback must not make a partially pinned buffer look new.
+            mp.delattr(buf, "get_low_latency_layout_num_experts")
+            mp.delattr(buf.runtime, "get_low_latency_layout_num_experts")
+        with pytest.raises(RuntimeError, match="layout"):
+            draft()
+    buf.clean_low_latency_buffer.assert_not_called()
+    # A fresh eager vote and readback can recover the same native buffer.
+    for _ in range(2):
+        draft()
+        target()
+    assert vote.call_count == 5
+    buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
+    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [384, 384]
+
+
+@pytest.mark.parametrize("side", ["wrapper", "runtime", "peer"])
+def test_fallback_rejects_any_preexisting_layout(ipc_owner, side):
+    import torch
+
+    register, _, buf = ipc_owner
+    if side == "peer":
+        torch.distributed.all_reduce.side_effect = _peer_vote(can_fallback=False)
+    else:
+        buf.runtime.layout = 384
+        delattr(buf if side == "runtime" else buf.runtime,
+                "get_low_latency_layout_num_experts")
+    with pytest.raises(RuntimeError, match="layout"):
+        register(128)()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_new_wrapper_on_legacy_runtime_falls_back(ipc_owner):
+    register, _, buf = ipc_owner
+    del buf.runtime.get_low_latency_layout_num_experts
+    del buf.runtime.set_low_latency_layout_num_experts
+    buf.get_low_latency_layout_num_experts = (
+        lambda: buf.runtime.get_low_latency_layout_num_experts())
+    draft = register(128)
+    draft()
+    draft()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    assert buf.clean_low_latency_buffer.call_count == 2
+
+
+def test_unrelated_getter_error_stops_before_mutation(ipc_owner):
+    register, _, buf = ipc_owner
+    del buf.runtime.get_low_latency_layout_num_experts
+    buf.get_low_latency_layout_num_experts = lambda: buf.runtime.broken_property
+    with pytest.raises(RuntimeError, match="EP rank"):
+        register(384)()
+    buf.set_low_latency_layout_num_experts.assert_not_called()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_rejected_existing_layout_survives_loss_of_readback(ipc_owner, monkeypatch):
+    import torch
+
+    register, _, buf = ipc_owner
+    draft = register(128)
+    buf.runtime.layout = 384
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="layout"):
+        draft()
+    del buf.get_low_latency_layout_num_experts
+    del buf.runtime.get_low_latency_layout_num_experts
+    with pytest.raises(RuntimeError, match="layout"):
+        draft()
+    buf.clean_low_latency_buffer.assert_not_called()
 
 
 def test_peer_readback_failure_stops_before_device_barrier(ipc_owner):
@@ -306,12 +440,15 @@ def test_existing_compatible_layout_is_verified_without_repinning(ipc_owner):
         256, 5120, 384, quant_group_size=0, num_topk=6)
 
 
-def test_reusing_live_buffer_with_different_capacity_is_rejected(ipc_owner):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reusing_live_buffer_with_different_capacity_is_rejected(ipc_owner, legacy):
     register, native, buf = ipc_owner
+    if legacy:
+        buf.num_rdma_bytes -= 1
     register(384)()
     with pytest.raises(RuntimeError, match="geometry"):
         dspark_ll._pin_shared_layout(buf, 384, 512, native.cpu_group)
-    buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
+    assert buf.set_low_latency_layout_num_experts.call_count == int(not legacy)
     buf.clean_low_latency_buffer.assert_called_once()
 
 

@@ -12,6 +12,14 @@ import logging
 import os
 import weakref
 from functools import lru_cache
+from typing import NamedTuple
+
+
+class _LayoutDecision(NamedTuple):
+    geometry: tuple[int, int]
+    # None means the native state may have changed without group confirmation.
+    pinned: bool | None
+
 
 _MODEL_ENTRY_OWNERS = weakref.WeakKeyDictionary()
 # A captured graph keeps the original offsets, even when its Python entry
@@ -35,53 +43,92 @@ def validate_legacy_ipc(buffer_cls, world_size):
         raise ValueError('W4A8 shared LL does not support forced routes')
 
 
-def _agree_on_layout(group, check):
-    """Keep all ranks out of DeepEP's device barrier if one rank fails setup."""
+def _agree_on_layout(group, check, *, capacity=None):
+    """Vote on eligibility and geometry before mutation, then on readback."""
     import torch
 
     error = None
     try:
-        status = int(check())
+        if capacity is None:
+            fields = [int(check())]
+        else:
+            can_pin, can_fallback, capturing = check()
+            # A single MIN also yields max(capacity) via -min(-capacity).
+            # Even the original entry clean needs identical offsets on all ranks.
+            # All peers must either record the clean or execute it immediately.
+            fields = [int(can_pin), capacity, -capacity,
+                      int(can_fallback and not capturing), int(can_fallback and capturing)]
+        vote = torch.tensor(fields, dtype=torch.int64, device="cpu")
     except Exception as exc:
-        # Publish the failure before re-raising. Otherwise peers could enter
-        # clean_low_latency_buffer while this rank exits the model.
-        error, status = exc, -1
-    vote = torch.tensor(status, dtype=torch.int32, device="cpu")
+        # Publish the failure with the same collective shape as our peers.
+        error = exc
+        vote = torch.full((1 if capacity is None else 5,), -1,
+                          dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
-    consensus = vote.item()
-    if consensus < 0:
+    status, *details = vote.tolist()
+    if status < 0:
         raise RuntimeError("DeepEP shared LL layout setup failed on an EP rank") from error
-    return bool(consensus)
+    if capacity is not None:
+        smallest, neg_largest, eager, captured = details
+        if smallest != -neg_largest:
+            raise RuntimeError(
+                "DeepEP shared LL token capacity differs across EP ranks: "
+                f"min={smallest}, max={-neg_largest}")
+        if not (status or eager or captured):
+            raise RuntimeError(
+                "Unsafe DeepEP shared LL layout fallback. Retry eager setup or rebuild the buffer.")
+    return bool(status)
+
+
+def _layout_readbacks(buffer, runtime):
+    """Check each available view, including when only one side has the API."""
+    method = "get_low_latency_layout_num_experts"
+    native = getattr(runtime, method, None)
+    wrapper = getattr(buffer, method, None)
+    values = [native()] if callable(native) else []
+    if callable(wrapper):
+        try:
+            values.append(wrapper())
+        except AttributeError as exc:
+            # A new Python wrapper may delegate to a symbol absent from an
+            # older binary. Do not swallow unrelated failures in the getter.
+            if callable(native) or exc.obj is not runtime or exc.name != method:
+                raise
+    return values
 
 
 def _pin_shared_layout(buffer, experts, capacity, group):
     """Negotiate once on the EP CPU group, before either model records a graph."""
     import torch
 
-    if buffer in _SHARED_LAYOUTS:
-        previous = _SHARED_LAYOUTS[buffer]
-        if previous is None:
-            return False
-        if previous != (capacity, experts):
+    geometry = (capacity, experts)
+    previous = _SHARED_LAYOUTS.get(buffer)
+    if previous is not None and previous.pinned is not None:
+        if previous.geometry != geometry:
             raise RuntimeError("DeepEP shared LL geometry changed on a live buffer")
-        return True
-
-    runtime = getattr(buffer, "runtime", None)
+        return previous.pinned
 
     def supported():
-        # A clean recorded during capture may never run. Keep both graphs
-        # on their original layouts if the first invocation skipped warmup.
-        if torch.cuda.is_current_stream_capturing():
-            return False
-        methods = ("get_low_latency_layout_num_experts",
-                   "set_low_latency_layout_num_experts")
-        if not all(callable(getattr(obj, name, None))
-                   for obj in (buffer, runtime) for name in methods):
-            return False
-        required = buffer.get_low_latency_rdma_size_hint(capacity, 5120, 8, experts)
-        return buffer.num_rdma_bytes >= required
+        if previous is not None and previous.geometry != geometry:
+            raise RuntimeError("DeepEP shared LL geometry changed during retry")
+        # A pre-pinned native buffer cannot safely use the per-model offsets,
+        # even if capture or an incomplete API prevents us from pinning it.
+        runtime = getattr(buffer, "runtime", None)
+        layouts = _layout_readbacks(buffer, runtime)
+        if len(set(layouts)) > 1 or any(value not in (0, experts) for value in layouts):
+            raise RuntimeError("Conflicting DeepEP shared LL layout")
+        can_fallback = previous is None and not any(layouts)
+        capturing = torch.cuda.is_current_stream_capturing()
+        can_pin = (not capturing and len(layouts) == 2
+                   and all(callable(getattr(obj, "set_low_latency_layout_num_experts", None))
+                           for obj in (buffer, runtime)))
+        if can_pin:
+            required = buffer.get_low_latency_rdma_size_hint(capacity, 5120, 8, experts)
+            can_pin = buffer.num_rdma_bytes >= required
+        return can_pin, can_fallback, capturing
 
     def pin():
+        runtime = buffer.runtime
         current = runtime.get_low_latency_layout_num_experts()
         if (current not in (0, experts)
                 or buffer.get_low_latency_layout_num_experts() != current):
@@ -91,13 +138,15 @@ def _pin_shared_layout(buffer, experts, capacity, group):
         return (runtime.get_low_latency_layout_num_experts() == experts
                 and buffer.get_low_latency_layout_num_experts() == experts)
 
-    if not _agree_on_layout(group, supported):
-        _SHARED_LAYOUTS[buffer] = None
-        return False
-    if not _agree_on_layout(group, pin):
+    # A failed read or a partially successful setter leaves the native layout
+    # unverified. Only a full eager retry can clear this state on a live buffer.
+    if previous is None:
+        _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, None)
+    fixed = _agree_on_layout(group, supported, capacity=capacity)
+    if fixed and not _agree_on_layout(group, pin):
         raise RuntimeError("DeepEP did not apply the shared LL layout on every EP rank")
-    _SHARED_LAYOUTS[buffer] = (capacity, experts)
-    return True
+    _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, fixed)
+    return fixed
 
 
 def install_model_entry_reset(model, config, num_experts):
