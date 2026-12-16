@@ -115,3 +115,16 @@ d_meters.py 读取单 D 客户端保存的 server_metrics 前后快照与对应�
 graph_policy.py 从已核对的 eager 草稿入口中只移除 --eager-dfly-draft。这样恢复服务的 DFly 草稿图配置，原目标模型图保持开启。build_dgraph_stage.py 在独立目录 graph_stage 生成入口，校验清单 graph_stage.json。对照保持 DP16、EP16、DeepEP LL、目标 70% 和 DFly5 不变。新 D 入口都使用运行时 IndexPool 宽度。只有在明确选择 dgraph 的独立冷启动时启用。
 
 127 的 checks/graph_d_cli/cli_check/cli_checks/d16/checked_config_summary.json 配置检查通过。主模型与草稿的 enforce_eager 均为 false，命令逐项核对，差异为草稿策略和独立编译路径。检查结束时运行时报告 SharedSignalPool 警告，既有的 --check-only 也出现同一警告。此项仅验证参数可用，实际图捕获、GPU 稳定性和性能待测。
+
+## 单 D 第一次遇到相同前缀、不同后缀的请求
+
+这版 vLLM 的 CacheConfig.prefix_cache_retention_interval 默认为 0。第一次只保存滑窗回放所需的尾部。第一次换后缀时，完整注意力组可能命中较长前缀，滑窗组没有这段前缀的检查点，协调器取各组共同可用的长度。这一轮填充时才额外保留共享边界。再换后缀时就可以使用这个边界。256K 灌缓存时，02:50:40 共命中 206848 个 token，到 02:51:41 已有 503296 个，相差 3 × 98816。滚动计数只表示服务端观察值。
+
+check_retention.py 在 127 容器读每桶回放集第 1、17、33 条，按聊天模板分词，在无容量限制的模拟页池里直接运行已安装的 SlidingWindowManager.reachable_block_mask 和 find_longest_cache_hit。模拟没有检查内存压力或淘汰。retention_cpu.jsonl 包含原始结果。256K 三条实际共享 98846 个 token，1M 三条实际共享 288812 个 token。分块 256，滑窗 512。
+
+| 桶 | 首次换后缀，默认 | 首次换后缀，每 8192 一次 | 再次换后缀，两种配置 | 同请求回放，两种配置 |
+|---|---:|---:|---:|---:|
+| 256K | 0 | 98304 | 98816 | 103424 |
+| 1M | 0 | 286720 | 288768 | 306432 |
+
+只在独立试验 dretain 中添加 --prefix-cache-retention-interval 8192。原有两组的启动命令和客户请求保持不变。该参数的主要预期是缩短灌缓存时间，还需检查正式回放的实际命中、抢占与 C5。它会使用更多滑窗页，CPU 计算结果不代表实际增益。

@@ -1,0 +1,6 @@
+{"bucket": "256k", "lengths": [103521, 103521, 103521], "shared": 98846, "checkpoint_interval": 0, "replay_hit": 103424, "first_sibling_hit": 0, "next_sibling_hit": 98816, "retained_blocks": 4}
+{"bucket": "256k", "lengths": [103521, 103521, 103521], "shared": 98846, "checkpoint_interval": 8192, "replay_hit": 103424, "first_sibling_hit": 98304, "next_sibling_hit": 98816, "retained_blocks": 28}
+{"bucket": "256k", "lengths": [103521, 103521, 103521], "shared": 98846, "checkpoint_interval": 16384, "replay_hit": 103424, "first_sibling_hit": 98304, "next_sibling_hit": 98816, "retained_blocks": 16}
+{"bucket": "1m", "lengths": [306493, 306493, 306492], "shared": 288812, "checkpoint_interval": 0, "replay_hit": 306432, "first_sibling_hit": 0, "next_sibling_hit": 288768, "retained_blocks": 4}
+{"bucket": "1m", "lengths": [306493, 306493, 306492], "shared": 288812, "checkpoint_interval": 8192, "replay_hit": 306432, "first_sibling_hit": 286720, "next_sibling_hit": 288768, "retained_blocks": 78}
+{"bucket": "1m", "lengths": [306493, 306493, 306492], "shared": 288812, "checkpoint_interval": 16384, "replay_hit": 306432, "first_sibling_hit": 278528, "next_sibling_hit": 288768, "retained_blocks": 40}

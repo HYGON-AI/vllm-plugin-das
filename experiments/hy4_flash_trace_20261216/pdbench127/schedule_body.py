@@ -84,7 +84,7 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
-    if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_')):
+    if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_')):
         from run_candidate import setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         r,expected=setup(mode.split('_')[1],buckets[0])
@@ -117,6 +117,8 @@ def run_role(mode,name,buckets,options,hold):
         if options.get('HY4_D_GRAPH_TRIAL')=='1':
             from graph_policy import graph_argv
             declared=graph_argv(declared)
+        if options.get('HY4_D_PERIODIC_SWA')=='8192':
+            declared.extend(['--prefix-cache-retention-interval','8192'])
         require(state['argv']==declared, 'unexpected active command')
         for bucket in buckets:
             results[bucket]=measure(mode,name,bucket,path,server,owner)
