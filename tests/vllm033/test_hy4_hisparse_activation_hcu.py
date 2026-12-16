@@ -8,19 +8,24 @@ import pytest
 
 
 @pytest.mark.hcu
-@pytest.mark.parametrize('partner,capability', [
-    ('das_hcu_hy4_dfly', 'hy4-dfly'),
-    ('das_hcu_hyv4_flash_model', 'hyv4-flash-model'),
+@pytest.mark.parametrize('partner,capability,trigger', [
+    ('das_hcu_hy4_dfly', 'hy4-dfly', 'explicit'),
+    ('das_hcu_hyv4_flash_model', 'hyv4-flash-model', 'explicit'),
+    ('das_hcu_hyv4_flash_model', None, 'from_dict'),
+    ('das_hcu_hyv4_flash_model', None, 'restore'),
 ])
 @pytest.mark.parametrize('by_name', [False, True])
-def test_hisparse_after_dfly_publication(partner, capability, by_name):
+def test_hisparse_after_dfly_publication(partner, capability, trigger, by_name):
     env = os.environ.copy()
     env.pop('HCU_VLLM_HY4_HISPARSE', None)
-    env['HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS'] = (
-        'das_hcu_hy4_hisparse,' + partner if by_name else '')
-    env['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES'] = (
-        '' if by_name else 'hy4-hisparse,' + capability)
-    subprocess.run([sys.executable, __file__, partner], env=env, check=True, timeout=120)
+    extensions = ['das_hcu_hy4_hisparse']
+    capabilities = ['hy4-hisparse']
+    if trigger == 'explicit':
+        extensions.append(partner)
+        capabilities.append(capability)
+    env['HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS'] = ','.join(extensions) if by_name else ''
+    env['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES'] = '' if by_name else ','.join(capabilities)
+    subprocess.run([sys.executable, __file__, partner, trigger], env=env, check=True, timeout=120)
 
 
 if __name__ == '__main__':
@@ -40,11 +45,23 @@ if __name__ == '__main__':
         '0.5.22', '0.33.0',
         requested_extensions=required('HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS'),
         requested_capabilities=required('HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES'))
-    for _ in range(2):
+    trigger = sys.argv[2]
+    for attempt in range(2):
         checks = []
         activate_extensions(context, entry_points=points,
                             health_check_sink=lambda report, check: checks.append(check))
         assert len(checks) == len(names)
+        if attempt == 0 and trigger != 'explicit':
+            from hcu_vllm_das import hyv4_flash_model_activation as flash
+            from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig
+
+            assert flash._publication is None
+            if trigger == 'from_dict':
+                HYV4FlashConfig.from_dict({})
+            else:
+                import pickle
+                pickle.loads(pickle.dumps(HYV4FlashConfig()))
+            assert flash._publication is not None
         for check in checks:
             check()
         assert dfly_compat.install_compat() is False

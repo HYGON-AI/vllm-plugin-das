@@ -9,10 +9,13 @@ def activate(context):
         and "das_hcu_hy4_hisparse" not in context.requested_extensions
     ):
         return
-    from .models.hy_v4_flash import hisparse_config_compat, hisparse_planner_compat
+    from .models.hy_v4_flash import dfly_compat, hisparse_config_compat, hisparse_planner_compat
     from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
 
     ensure_hisparse_ops()
+    # Flash can stay dormant until config parsing or worker restore. Publish
+    # its DFly KV wrappers before the planner records their identities.
+    dfly_compat.install_compat()
     hisparse_planner_compat.install_compat()
     hisparse_config_compat.install_compat()
 
