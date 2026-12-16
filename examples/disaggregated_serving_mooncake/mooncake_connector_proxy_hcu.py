@@ -43,12 +43,12 @@ import itertools
 import os
 import urllib
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
@@ -375,10 +375,10 @@ async def send_request_to_service(
     response = await client_info["client"].post(
         endpoint, json=req_data, headers=headers
     )
-    response.raise_for_status()
-
-    # CRITICAL: Release connection back to pool
-    await response.aclose()
+    try:
+        response.raise_for_status()
+    finally:
+        await response.aclose()
 
 
 async def stream_service_response(
@@ -388,6 +388,7 @@ async def stream_service_response(
     endpoint: str,
     req_data: dict,
     request_id: str,
+    downstream: StreamingResponse,
 ):
     """
     Asynchronously stream response from a service using a client from the pool.
@@ -408,7 +409,15 @@ async def stream_service_response(
     async with decode_client_info["client"].stream(
         "POST", endpoint, json=req_data, headers=headers
     ) as response:
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError:
+            # The error body is unavailable after the stream context exits.
+            await response.aread()
+            raise
+        downstream.status_code = response.status_code
+        if content_type := response.headers.get("content-type"):
+            downstream.headers["content-type"] = content_type
         async for chunk in response.aiter_bytes():
             yield chunk
 
@@ -430,6 +439,10 @@ def _report_prefill_failure(task: asyncio.Task, request_id: str) -> None:
             print(f"Prefill leg failed for request {request_id}: {exc!r}", flush=True)
 
     task.add_done_callback(_report)
+
+
+class _PrefillError(RuntimeError):
+    pass
 
 
 async def _stream_guarded_by_prefill(
@@ -461,10 +474,10 @@ async def _stream_guarded_by_prefill(
                 )
             if prefill_task.done():
                 if prefill_task.cancelled():
-                    raise RuntimeError(f"prefill leg cancelled for request {request_id}")
+                    raise _PrefillError(f"prefill leg cancelled for request {request_id}")
                 prefill_exc = prefill_task.exception()
                 if prefill_exc is not None:
-                    raise RuntimeError(
+                    raise _PrefillError(
                         f"prefill leg failed for request {request_id}: "
                         f"{prefill_exc!r}"
                     ) from prefill_exc
@@ -489,6 +502,65 @@ async def _stream_guarded_by_prefill(
                 await prefill_task
 
 
+class _PDResponse(StreamingResponse):
+    """Wait for a guarded first byte before committing the downstream status."""
+
+    async def _relay(self, scope, receive, send):
+        async with aclosing(self.body_iterator) as chunks:
+            try:
+                first = await anext(chunks, None)
+            except (httpx.HTTPError, _PrefillError) as exc:
+                cause = exc.__cause__ if isinstance(exc, _PrefillError) else exc
+                if isinstance(cause, httpx.HTTPStatusError):
+                    upstream = cause.response
+                    error = Response(
+                        upstream.content,
+                        status_code=upstream.status_code,
+                        headers={
+                            "content-type": upstream.headers.get(
+                                "content-type", "application/json"
+                            )
+                        },
+                    )
+                else:
+                    error = JSONResponse(
+                        {"error": {"message": "Mooncake upstream request failed"}},
+                        status_code=502,
+                    )
+                await error(scope, receive, send)
+                return
+
+            await send({
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            })
+            if first is not None:
+                await send({"type": "http.response.body", "body": first, "more_body": True})
+            async for chunk in chunks:
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b""})
+
+    async def __call__(self, scope, receive, send):
+        # Even on ASGI 2.4, a disconnect while waiting for KV may precede
+        # the first send by minutes. Always observe it and close both legs.
+        relay = asyncio.create_task(self._relay(scope, receive, send))
+        listener = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait(
+                {relay, listener}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        finally:
+            for task in (relay, listener):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(relay, listener, return_exceptions=True)
+        if self.background is not None:
+            await self.background()
+
+
 async def _handle_completions(api: str, request: Request):
     if not app.state.ready.is_set():
         raise HTTPException(status_code=503, detail="Service Unavailable")
@@ -501,8 +573,8 @@ async def _handle_completions(api: str, request: Request):
         # Get the next prefill client in round-robin fashion
         prefill_client_info, prefill_dp_rank = get_next_client(request.app, "prefill")
 
+        decode_client_info = get_next_client(request.app, "decode")
         if eligible(api, req_data):
-            decode_client_info = get_next_client(request.app, "decode")
             return StreamingResponse(
                 stream_first_token(
                     prefill_client_info,
@@ -515,35 +587,29 @@ async def _handle_completions(api: str, request: Request):
                 media_type="text/event-stream",
             )
 
-        # Send request to prefill service. Fire-and-forget on purpose (it must
-        # overlap with the decode leg), but the task is handed to
-        # _stream_guarded_by_prefill() so a failure cannot go unnoticed.
-        prefill_task = asyncio.create_task(
-            send_request_to_service(
-                prefill_client_info, prefill_dp_rank, api, req_data, request_id
-            )
-        )
-        _report_prefill_failure(prefill_task, request_id)
-
-        decode_client_info = get_next_client(request.app, "decode")
-
-        # Stream response from decode service
         async def generate_stream():
-            async for chunk in _stream_guarded_by_prefill(
-                prefill_task,
-                stream_service_response(
-                    prefill_client_info,
-                    prefill_dp_rank,
-                    decode_client_info,
-                    api,
-                    req_data,
-                    request_id=request_id,
-                ),
-                request_id,
-            ):
-                yield chunk
+            # Start both legs inside the response lifetime so a cancelled
+            # request cannot leave an unowned prefill POST behind.
+            prefill_task = asyncio.create_task(
+                send_request_to_service(
+                    prefill_client_info, prefill_dp_rank, api, req_data, request_id
+                )
+            )
+            _report_prefill_failure(prefill_task, request_id)
+            decode = stream_service_response(
+                prefill_client_info, prefill_dp_rank, decode_client_info,
+                api, req_data, request_id, response,
+            )
+            guarded = _stream_guarded_by_prefill(prefill_task, decode, request_id)
+            async with aclosing(guarded):
+                async for chunk in guarded:
+                    yield chunk
 
-        return StreamingResponse(generate_stream(), media_type="application/json")
+        response = _PDResponse(
+            generate_stream(),
+            media_type="text/event-stream" if req_data.get("stream") else "application/json",
+        )
+        return response
 
     except HTTPException:
         raise

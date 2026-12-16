@@ -248,6 +248,7 @@ class _FakeResponse:
         self._json = json_body
         self._lines = lines or []
         self.status_code = status
+        self.headers = {}
         self.closed = False
 
     def raise_for_status(self):
