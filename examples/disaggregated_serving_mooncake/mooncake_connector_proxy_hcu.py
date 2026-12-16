@@ -28,6 +28,12 @@ vLLM 本体不做改动，所有修复在本副本中实现。
 4. 诊断 ``print()`` 全部加 ``flush=True``：经 ``tee`` 落盘时 stdout 是块
    缓冲的，否则故障现场要等缓冲区满才可见。配合启动脚本的 ``python3 -u``。
 
+5. ``--timeout-keep-alive``（默认 ``65`` 秒）：uvicorn 默认的 5 秒
+   keep-alive 短于常见客户端连接池超时（如 ``aiohttp`` 默认 15 秒），
+   在多阶段压测或短间隔复用连接时容易让客户端写入已被对端关闭的半开连接，
+   触发 ``ClientOSError`` / ``ServerDisconnectedError``。提高服务端默认
+   keep-alive 超时并支持通过命令行参数覆盖。
+
 注意：proxy 启动时会缓存各 P 的 engine_id，**P 重启后必须重启本 proxy**。
 另外起栈前务必确认目标端口没有残留的旧实例前端——vLLM 的 API server 用
 SO_REUSEPORT，残留前端会与新实例一起被内核分发连接，且照常回 /health 200
@@ -181,12 +187,25 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-def parse_args():
+DEFAULT_TIMEOUT_KEEP_ALIVE = 65
+
+
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--port", type=int, default=8000)
     # Always use 127.0.0.1 as localhost binds to IPv6 which is blocked on CI
     parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument(
+        "--timeout-keep-alive",
+        type=int,
+        default=DEFAULT_TIMEOUT_KEEP_ALIVE,
+        help=(
+            "Close idle HTTP keep-alive connections after this many seconds "
+            "(default: 65, exceeding common client pool timeouts such as "
+            "aiohttp's 15s default to avoid stale-connection write errors)."
+        ),
+    )
 
     # For prefiller instances
     parser.add_argument(
@@ -214,11 +233,21 @@ def parse_args():
         help="Decode server URL. Can be specified multiple times.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.timeout_keep_alive < 0:
+        parser.error("--timeout-keep-alive must be non-negative")
     args.prefill = _parse_prefill_urls(args.prefill_raw)
     args.decode = _parse_decode_urls(args.decode_raw)
 
     return args
+
+
+def uvicorn_run_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "host": args.host,
+        "port": args.port,
+        "timeout_keep_alive": args.timeout_keep_alive,
+    }
 
 
 # From sglang router_args.py
@@ -511,4 +540,4 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    uvicorn.run(app, **uvicorn_run_kwargs(global_args))

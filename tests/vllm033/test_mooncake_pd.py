@@ -362,3 +362,36 @@ def test_extension_activation_respects_master_kill_switch(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
     assert applied == [True]
+
+
+def test_proxy_keep_alive_default_and_override():
+    proxy = _load_proxy_module()
+
+    default_args = proxy.parse_args(
+        ["--prefill", "http://127.0.0.1:8010", "18990", "--decode", "http://127.0.0.1:8011"]
+    )
+    assert default_args.timeout_keep_alive == proxy.DEFAULT_TIMEOUT_KEEP_ALIVE
+    assert default_args.timeout_keep_alive == 65
+    assert proxy.uvicorn_run_kwargs(default_args) == {
+        "host": "127.0.0.1",
+        "port": 8000,
+        "timeout_keep_alive": 65,
+    }
+
+    custom_args = proxy.parse_args(
+        [
+            "--host", "0.0.0.0",
+            "--port", "9645",
+            "--timeout-keep-alive", "120",
+            "--prefill", "http://127.0.0.1:8010",
+            "--decode", "http://127.0.0.1:8011",
+        ]
+    )
+    assert proxy.uvicorn_run_kwargs(custom_args) == {
+        "host": "0.0.0.0",
+        "port": 9645,
+        "timeout_keep_alive": 120,
+    }
+
+    with pytest.raises(SystemExit):
+        proxy.parse_args(["--timeout-keep-alive", "-1"])
