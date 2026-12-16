@@ -119,19 +119,22 @@ _LAYERS = (
 )
 
 
-def preflight():
+def conflicting_layer() -> str | None:
     from vllm.model_executor.custom_op import op_registry_oot
 
     for original, replacement in _LAYERS:
         owner = op_registry_oot.get(original.__name__)
         if owner is not None and owner is not replacement:
-            raise RuntimeError(f'MiniMax reduction layer already owned: {original.__name__}')
+            return original.__name__
+    return None
 
 
 def install():
     from vllm.model_executor.custom_op import op_registry_oot
 
-    preflight()
+    conflict = conflicting_layer()
+    if conflict is not None:
+        raise RuntimeError(f'MiniMax reduction layer already owned: {conflict}')
     for original, replacement in _LAYERS:
         if original.__name__ not in op_registry_oot:
             original.register_oot(replacement)

@@ -566,7 +566,10 @@ comparison also fails. Keep this candidate unqualified for release.
 MiniMax uses the original BF16 TP reductions by default. For cold/warm prefix
 consistency, opt in with `--hf-overrides '{"minimax_int8_fp32_reduce":true}'`.
 This promotes only qualified attention/MoE reductions to FP32, independently of
-the BoltOps fallback, retaining BF16 outputs. Only gfx936 installs these layers;
+the BoltOps fallback, retaining BF16 outputs. On gfx936, if another extension
+owns either `RowParallelLinear` or `MoERunner`, both MiniMax overrides are skipped
+and AITER INT8 remains available. Requesting FP32 on a qualified MiniMax AITER
+deployment then fails at expert construction and names the conflicting layer.
 gfx938 keeps Core's original row and MoE classes so V4.1 shared-expert and
 WO-B fusion remain eligible. It does not disable prefix caching,
 Graph or E5M2 KV. With FP32 enabled, the December 14 run passed the prefix,

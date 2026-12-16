@@ -244,6 +244,31 @@ def test_provider_failure_propagates_without_core_retry(monkeypatch):
             expert_map=None, quant_config=quant_config(), implementation=broken)
 
 
+@pytest.mark.parametrize('fp32', [False, True])
+def test_conflicting_oot_owner_only_blocks_fp32(monkeypatch, fp32):
+    from vllm import config as core_config
+    from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
+    from hcu_vllm_das import int8_activation, minimax_precision
+
+    hf = SimpleNamespace(model_type='minimax_m2', minimax_int8_boltops_fallback=False)
+    monkeypatch.setattr(core_config, 'get_current_vllm_config', lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf)))
+    monkeypatch.setattr(int8_experts, '_require_active', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda *args: 'gfx936')
+    monkeypatch.setattr(int8_activation, '_published', SimpleNamespace(
+        minimax_conflict='MoERunner'))
+    monkeypatch.setattr(minimax_precision, 'enabled', lambda: fp32)
+    quant = int8_w8a8_moe_quant_config(
+        w1_scale=torch.empty((32, 3072, 1), device='meta'),
+        w2_scale=torch.empty((32, 3072, 1), device='meta'),
+        a1_scale=None, a2_scale=None, per_act_token_quant=True)
+    if fp32:
+        with pytest.raises(RuntimeError, match='minimax_int8_fp32_reduce.*MoERunner'):
+            int8_experts.HcuAiterInt8Experts(target_config(), quant)
+    else:
+        assert int8_experts.HcuAiterInt8Experts(target_config(), quant)._triton_fallback is None
+
+
 def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
     parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
                   for name in sorted(owner._ARGUMENTS)]
@@ -267,6 +292,12 @@ def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
     (bool, True, False),
     ('bool', True, False),
     ('Optional[Unknown]', None, False),
+    ('Union[bool, None]', True, True),
+    ('typing.Union[None,bool]', True, True),
+    ('Union[bool, float]', True, False),
+    ('Union[bool, None, float]', True, False),
+    ('Union[Unknown, None]', None, False),
+    ('Union[get_type(), None]', None, False),
     ('get_type()', None, False),
     (bool | None, True, True),
     (inspect.Parameter.empty, True, False),
@@ -426,7 +457,7 @@ def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path,
         construct()
 
 
-@pytest.mark.parametrize('guarded', [False, True, 'deferred'])
+@pytest.mark.parametrize('guarded', [False, True, 'deferred', 'union'])
 def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path, discovery,
                                                          guarded_function, guarded):
     root = tmp_path / 'boltops'
@@ -440,7 +471,7 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
 
     def kernel(hidden_states, topk_weights, inplace=True, no_combine=True,
                routed_scaling_factor=2.0, is_gated=True, gemm1_limit=1.0, **kwargs):
-        if guarded == 'deferred':
+        if isinstance(guarded, str):
             assert is_gated is None and gemm1_limit is None
         if inplace:
             hidden_states.zero_()
@@ -462,10 +493,13 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
         annotations = {'inplace': 'bool', 'no_combine': 'bool',
                        'routed_scaling_factor': 'float', 'is_gated': 'bool | None',
                        'gemm1_limit': 'Optional[float]'}
-        if guarded == 'deferred':
+        if guarded == 'union':
+            annotations.update(is_gated='Union[None, bool]',
+                               gemm1_limit='typing.Union[float, None]')
+        if isinstance(guarded, str):
             kernel.__annotations__ = annotations
-        options = annotations if guarded == 'deferred' else ('inplace', 'no_combine',
-                                                             'routed_scaling_factor')
+        options = annotations if isinstance(guarded, str) else (
+            'inplace', 'no_combine', 'routed_scaling_factor')
         kernel.__signature__ = inspect.Signature(parameters + [
             inspect.signature(kernel).parameters[name] for name in options])
         module.fused_experts_impl = kernel

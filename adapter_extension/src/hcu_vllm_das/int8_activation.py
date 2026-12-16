@@ -39,6 +39,7 @@ class _Publication:
     architecture: str
     chip_info: object
     asm_dir: bytes
+    minimax_conflict: str | None
 
 
 def _after_fork():
@@ -72,7 +73,8 @@ def require_published():
             if any(getattr(module, name) is not function
                    for module, name, function in _published.bindings):
                 _fatal()
-            if _published.architecture == _MINIMAX_ARCHITECTURE:
+            if (_published.architecture == _MINIMAX_ARCHITECTURE
+                    and _published.minimax_conflict is None):
                 import_module('hcu_vllm_das.minimax_precision').check_health()
             if (sys.modules.get(_CHIP_INFO) is not _published.chip_info
                     or _published.chip_info.get_gfx() != _published.architecture):
@@ -92,13 +94,30 @@ def check_health():
     require_published()
 
 
+def check_minimax_fp32_request():
+    """Check the model's opt-in after discovery, before constructing its experts."""
+    from .minimax_precision import enabled
+
+    # enabled() validates the model, topology and published provider.
+    if not enabled():
+        return
+    with _lock:
+        conflict = _published.minimax_conflict
+    if conflict is not None:
+        raise RuntimeError(
+            'minimax_int8_fp32_reduce requires both MiniMax reduction layers; '
+            f'{conflict} is already owned by another extension'
+        )
+
+
 def compile_factor():
     require_published()
     try:
         _published.identity.validate()
     except BaseException as error:
         _fatal(error)
-    return 'int8-asm-v1:' + _published.architecture + ':' + _published.identity.digest
+    factor = 'int8-asm-v1:' + _published.architecture + ':' + _published.identity.digest
+    return factor if _published.minimax_conflict is None else factor + ':no-minimax-oot'
 
 
 def _asm_objects(root):
@@ -217,9 +236,12 @@ def activate(context):
             if prior is not None and prior is not compile_factor:
                 raise RuntimeError('INT8 compile factor already has an owner')
             precision = None
+            minimax_conflict = None
             if detection.architecture == _MINIMAX_ARCHITECTURE:
                 precision = import_module('hcu_vllm_das.minimax_precision')
-                precision.preflight()
+                # The AITER backend also serves models that need neither override.
+                # Decide before registration and never install only one of the pair.
+                minimax_conflict = precision.conflicting_layer()
             from .moe.int8_experts import HcuAiterInt8Experts, convert_weights
             native = import_module('aiter')
             moe = import_module('aiter.moe')
@@ -227,11 +249,13 @@ def activate(context):
             # A public registration may mutate before raising. From this point
             # every failure is process-fatal, including optional discovery.
             committing = True
-            if precision is not None:
+            if precision is not None and minimax_conflict is None:
                 precision.install()
             backend = registry.register_int8_moe_backend('aiter', HcuAiterInt8Experts, convert_weights)
             envs.environment_variables[FACTOR] = compile_factor
-            _published = _Publication(os.getpid(), backend, identity, bindings, detection.architecture, chip_info, asm_dir)
+            _published = _Publication(os.getpid(), backend, identity, bindings,
+                                      detection.architecture, chip_info, asm_dir,
+                                      minimax_conflict)
             check_health()
         except BaseException as error:
             if (committing or required or not isinstance(error, Exception)

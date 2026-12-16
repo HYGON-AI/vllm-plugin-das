@@ -127,6 +127,12 @@ def _guard_signature(function):
 
 def _deferred_option_type(annotation):
     # Never evaluate vendor annotations or import their forward references.
+    if annotation.startswith(('Union[', 'typing.Union[')) and annotation.endswith(']'):
+        members = [part.strip() for part in annotation.split('[', 1)[1][:-1].split(',')]
+        if len(members) != 2 or members.count('None') != 1:
+            return None
+        members.remove('None')
+        annotation = f'Optional[{members[0]}]'
     for name, scalar in (('bool', bool), ('float', float),
                          ('Tensor', torch.Tensor), ('torch.Tensor', torch.Tensor),
                          ('torch.dtype', torch.dtype)):

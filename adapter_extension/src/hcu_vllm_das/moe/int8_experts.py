@@ -125,10 +125,12 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
 
         if minimax_int8_boltops.target_geometry(moe_config, published_architecture):
             from vllm.config import get_current_vllm_config
+            from ..int8_activation import check_minimax_fp32_request
 
             vllm_config = get_current_vllm_config()
             model_config = vllm_config.model_config
             hf_config = getattr(model_config, 'hf_config', None)
+            check_minimax_fp32_request()
             if (minimax_int8_boltops.enabled_for_model(hf_config)
                     and vllm_config.parallel_config.expert_placement_strategy == 'linear'):
                 self._triton_fallback = minimax_int8_boltops.prepare()

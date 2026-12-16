@@ -146,21 +146,24 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
              patch.object(torch.cuda, "get_device_properties", forbidden):
             if case in {"RowParallelLinear", "MoERunner"}:
                 from vllm.model_executor.custom_op import op_registry_oot
+                from hcu_vllm_das import minimax_precision as precision
 
                 op_registry_oot[case] = object()
                 before = op_registry_oot.copy()
-                if activation == "automatic":
-                    reports = discover()
-                    failed = next(report for report in reports if report.entry_point_name == point.name)
-                    assert failed.status is ExtensionStatus.FAILED
-                    assert f"already owned: {case}" in failed.reason
-                    assert calls == ["later"] and owner._unavailable and not owner._failure
-                else:
-                    with pytest.raises(ExtensionCommitError):
-                        discover()
-                    assert not calls and owner._failure
+                reports = discover()
+                assert all(r.status is ExtensionStatus.ACTIVE for r in reports)
+                assert calls == ["prepare", "register", "later"]
+                assert registry.get_int8_moe_backend("aiter") is not None
+                assert owner.compile_factor().endswith(":no-minimax-oot")
+                with patch.object(precision, "enabled", return_value=False):
+                    owner.check_minimax_fp32_request()
+                with patch.object(precision, "enabled", return_value=True):
+                    with pytest.raises(RuntimeError, match=f"minimax_int8_fp32_reduce.*{case}"):
+                        owner.check_minimax_fp32_request()
+                owner.activate(context)
+                owner.check_health()
+                assert not owner._failure and not owner._unavailable
                 assert op_registry_oot == before
-                assert registry.get_int8_moe_backend("aiter") is None
             elif case == "partial-oot":
                 from hcu_vllm_das import minimax_precision as precision
                 from vllm.model_executor.custom_op import op_registry_oot
@@ -306,9 +309,9 @@ def test_optional_preparation_failure_keeps_other_backends_available(architectur
 
 
 @pytest.mark.parametrize("layer", ["RowParallelLinear", "MoERunner"])
-@pytest.mark.parametrize("activation", ["automatic", "required"])
-def test_minimax_oot_conflict_before_publication(layer, activation):
-    assert _run(layer, activation=activation, architecture="gfx936")["register_calls"] == 0
+@pytest.mark.parametrize("activation", ["automatic", "required", "extension"])
+def test_minimax_oot_conflict_preserves_int8_backend(layer, activation):
+    assert _run(layer, activation=activation, architecture="gfx936")["register_calls"] == 1
 
 
 def test_partial_minimax_oot_registration_is_fatal_even_when_optional():
