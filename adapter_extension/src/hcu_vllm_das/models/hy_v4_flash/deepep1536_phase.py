@@ -66,7 +66,7 @@ def mask_graph_inputs(active, x, weights, ids):
             torch.where(active, ids, -1))
 
 
-def bind_runner(runner, native_class, *, graph=False):
+def bind_runner(runner, native_class, *, graph=False, config=None):
     previous = getattr(runner, '_hy4_native1536_phase_binding', None)
     if previous is not None:
         pid, execute, prepare = previous
@@ -98,6 +98,10 @@ def bind_runner(runner, native_class, *, graph=False):
         for method in methods:
             method._active_mask = mask
         runner._hy4_native1536_graph_mask = mask
+
+    if config is not None and os.environ.get('HCU_HY4_FLASH_DP_METADATA_SHM') == '1':
+        from .flash_dp_metadata import compose
+        native_execute = compose(runner, native_execute, config)
 
     @wraps(native_execute)
     def execute(this, *args, **kwargs):
@@ -132,7 +136,7 @@ def on_model_loaded(context):
     from .ep_dfly_graph import enabled as ep_dfly_graph
 
     bind_runner(context.worker.model_runner, GPUModelRunner,
-                graph=ep_dfly_graph(context.vllm_config))
+                graph=ep_dfly_graph(context.vllm_config), config=context.vllm_config)
     if os.environ.get('HCU_HY4_FLASH_PACKED_TOKEN_IDS') == '1':
         from vllm.logger import init_logger
         from .packed_ids import bind_packed_ids

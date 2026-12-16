@@ -7,6 +7,8 @@ separate hidden-space TP reduction. Neither replicated up nor the final sum
 performs another collective. No legacy runner or transform hooks are used.
 """
 
+import os
+
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -98,6 +100,9 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             from .pcp_runtime import enabled as pcp_enabled
 
             pcp = pcp_enabled(current)
+            if pcp and os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') == '1':
+                from .packed_ids import prepare_prefill
+                prepare_prefill(current)
             if native_ht:
                 if enable_eplb:
                     raise ValueError("Flash HT does not support EPLB")

@@ -31,3 +31,9 @@ python3 -B inspect_trace.py "$T"
 python3 -B trace_gaps.py "$T"/{p256_v2,p1m_v2,d256_opt03c176,d1m_opt03c176,d256}/trace
 python3 -B sync_skew.py "$T"/{d256_opt03c176,d1m_opt03c176,d256}/trace
 ```
+
+## 单独启用的候选
+
+- HCU_HY4_FLASH_P_PACKED_IDS=1 仅在 PCP16、TP1、DP1 的 Flash 文本预填充中选择。沿用原 UVA 池和写入顺序，只将足够长的合法 token 列表压成 int32 再复制。其他类型、负数或不支持的缓冲池走原逻辑。普通 CPU 上使用 127 的 Core 方法和模拟缓冲池，8 × 105985 的中位数为 15.44 和 7.91 ms，2 × 309249 为 10.79 和 5.36 ms。需实际服务对比。
+- HCU_HY4_FLASH_DP_METADATA_SHM=1 在 D 的原有 native1536 执行函数内部使用 Adapter 现有共享内存传输，仅替换一个同机 7 × 16 的 CPU int32 SUM，保留全部调度字段和空行掩码。启动协商不通过时统一使用原生路径。传输异常由 Adapter 终止本轮。关闭开关后重启即可回退。127 的 CPU 动态库在匿名映射上通过 16 线程、64 轮、每轮 112 个 int32 的结果校验，尚未验证多进程与 GPU 组合。
+- 上述开关在第一轮基线中均关闭。以新采样的实际形状判断是否测试单项。用 check_candidates.py 验证启停和隔离条件，check_transport.py 接受 Adapter 的 features/cpu_metadata.py 文件路径。服务端试验需同时核实日志和新 trace。
