@@ -36,6 +36,17 @@ def _fused_dispatch_enabled(config):
     )
 
 
+def _skip_ll_output_zero(fused_dispatch, capacity, ranks):
+    value = os.environ.get('HCU_HY4_FLASH_LL_SKIP_OUTPUT_ZERO', '0')
+    if value not in ('0', '1'):
+        raise ValueError('HCU_HY4_FLASH_LL_SKIP_OUTPUT_ZERO must be 0 or 1')
+    if value == '0':
+        return False
+    if not (fused_dispatch and ranks == 16 and capacity == 128):
+        raise ValueError('Skipping LL output init requires D16 fused dispatch and capacity 128')
+    return True
+
+
 class FlashDeepEP1536Config(HYV4FlashW4A8Config):
     @classmethod
     def with_transport(cls, source, buffer, *, capacity=64):
@@ -122,10 +133,11 @@ class Native1536LLPrepare(DeepEPLLPrepareAndFinalize):
 
 
 class Native1536LLExperts(HcuCTMaskedExperts):
-    def __init__(self, moe, quant, weights, capacity, ranks):
+    def __init__(self, moe, quant, weights, capacity, ranks, *, skip_output_zero=False):
         mk.FusedMoEExpertsModular.__init__(self, moe, quant,
                                           max_num_tokens=capacity, num_dispatchers=ranks)
         self.weights = weights
+        self._skip_output_zero = skip_output_zero
         self.expected_m = (int(os.environ.get('HCU_HY4_FLASH_LL_GEMM_HINT', '64'))
                            if os.environ.get('HCU_HY4_FLASH_NATIVE_LL_OPTIMIZATIONS') == '1' else 16)
         if self.expected_m not in (16, 32, 64, 128):
@@ -156,7 +168,10 @@ class Native1536LLExperts(HcuCTMaskedExperts):
         deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc(
             (hidden_states, a1q_scale), (self.weights[0], self.w1_scale), gateup, counts, self.expected_m)
         quantized, scales = activate_quantize(gateup, activated, counts)
-        output.zero_()
+        # For qualified D16 only, masked GEMM overwrites every live row and
+        # DeepEP uses the dispatch handle to combine just those rows.
+        if not self._skip_output_zero:
+            output.zero_()
         deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc(
             (quantized, scales), (self.weights[1], self.w2_scale), output, counts, self.expected_m)
 
@@ -191,6 +206,10 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
             raise ValueError('Flash LL transport must match the intranode expert partition')
         self._buffer, self._capacity, self._ranks, self._local = buffer, capacity, ranks, local
         self._fused_dispatch = ranks == 16 and _fused_dispatch_enabled(get_current_vllm_config_or_none())
+        self._skip_output_zero = _skip_ll_output_zero(self._fused_dispatch, capacity, ranks)
+        if self._skip_output_zero:
+            from vllm.logger import init_logger
+            init_logger(__name__).info_once('Flash native1536 LL skipping expert output zero on D16')
         self._packed, self._loaded, self._failed = None, set(), False
 
     @property
@@ -269,7 +288,8 @@ class FlashDeepEP1536Method(FusedMoEMethodBase):
                 prepare = Native1536LLPrepare(self._buffer, self._capacity, self._ranks,
                                               fused_dispatch=self._fused_dispatch)
                 experts = Native1536LLExperts(self.moe, self.get_fused_moe_quant_config(layer),
-                                              self._packed.weights, self._capacity, self._ranks)
+                                              self._packed.weights, self._capacity, self._ranks,
+                                              skip_output_zero=self._skip_output_zero)
                 self.moe_kernel = mk.FusedMoEKernel(prepare, experts)
         except BaseException:
             self._failed = True
