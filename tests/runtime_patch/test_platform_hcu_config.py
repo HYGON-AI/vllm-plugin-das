@@ -334,10 +334,6 @@ def _make_arg_utils_module() -> ModuleType:
     return module
 
 
-def _child_sidecar(payload: object, queue: multiprocessing.Queue) -> None:
-    queue.put(get_hcu_config(payload).to_dict())
-
-
 def test_hcu_platform_supports_multiple_kv_caches_per_layer_index() -> None:
     from vllm_hcu.platforms.hcu import HCUPlatform
 
@@ -3075,22 +3071,21 @@ def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> Non
 
 def test_sidecar_changes_upstream_hash_and_crosses_serialization_boundaries() -> None:
     disabled = {"hcu": HcuFeatureConfig().to_dict()}
-    enabled = {"hcu": HcuFeatureConfig(enable_custom_sp=True).to_dict()}
+    enabled = {"hcu": HcuFeatureConfig(
+        enable_custom_sp=True, vision_rope=True, vision_bias=True, qwen3_vl_mlp=True
+    ).to_dict()}
     assert _vllm_hash(disabled) != _vllm_hash(enabled)
 
     assert json.loads(json.dumps(enabled)) == enabled
     assert pickle.loads(pickle.dumps(enabled)) == enabled
 
     context = multiprocessing.get_context("spawn")
-    queue = context.Queue()
-    process = context.Process(
-        target=_child_sidecar,
-        args=(SimpleNamespace(additional_config=enabled), queue),
-    )
-    process.start()
-    process.join(timeout=30)
-    assert process.exitcode == 0
-    assert queue.get(timeout=5) == enabled["hcu"]
+    # Spawn the config reader directly. A target defined in this test module
+    # also imports the entire vLLM runtime before it can deserialize the config.
+    payload = SimpleNamespace(additional_config=enabled)
+    with context.Pool(1) as pool:
+        result = pool.apply_async(get_hcu_config, (payload,))
+        assert result.get(timeout=30).to_dict() == enabled["hcu"]
 
 
 @pytest.mark.parametrize(
