@@ -107,8 +107,7 @@ class HYV4StandardModel(native.HYV4Model):
             raise ValueError("Standard HY4 VL/DFly does not admit HiSparse")
         constructor = (
             _BOUND_TUNED_MODEL_INIT
-            if (vllm_config.model_config.enforce_eager
-                and hy4_ihc_launch.selected(vllm_config))
+            if hy4_ihc_launch.selected(vllm_config)
             else _BOUND_MODEL_INIT
         )
         constructor(self, vllm_config=vllm_config, prefix=prefix)

@@ -76,6 +76,65 @@ assert callable(module.extension_spec().activate)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize('requested', [
+    {'requested_capabilities': {'hy4-hisparse'}},
+    {'requested_extensions': {'das_hcu_hy4_hisparse'}},
+])
+def test_installed_hy4_hisparse_activation(monkeypatch, requested):
+    from importlib.metadata import distribution
+
+    from hcu_adapter.extensions import ExtensionContext, activate_extensions
+    from hcu_adapter.kernels import hisparse
+    from hcu_vllm_das import hy4_hisparse
+    from hcu_vllm_das.models.hy_v4_flash import (
+        dfly_compat, hisparse_config_compat, hisparse_planner_compat,
+    )
+
+    points = distribution('hcu-vllm-das-plugin').entry_points.select(
+        group='hcu_adapter.extensions', name='das_hcu_hy4_hisparse')
+    monkeypatch.setattr(hy4_hisparse, '_active', False)
+    calls = []
+    monkeypatch.setattr(hisparse, 'ensure_hisparse_ops', lambda: calls.append('ops'))
+    monkeypatch.setattr(dfly_compat, 'install_compat', lambda: calls.append('dfly'))
+    monkeypatch.setattr(hisparse_planner_compat, 'install_compat', lambda: calls.append('planner'))
+    monkeypatch.setattr(hisparse_config_compat, 'install_compat', lambda: calls.append('config'))
+    context = ExtensionContext('0.5.22', '0.33.0', **requested)
+    activate_extensions(context, entry_points=points)
+    assert calls == ['ops', 'dfly', 'planner', 'config']
+
+
+def test_shared_planner_does_not_imply_explicit_hisparse_activation(monkeypatch):
+    from hcu_adapter.extensions import ExtensionContext
+    from hcu_adapter.kernels import hisparse
+    from hcu_vllm_das import hy4_hisparse
+    from hcu_vllm_das.models.hy_v4_flash import (
+        dfly_compat, hisparse_config_compat, hisparse_planner_compat,
+    )
+
+    def fail_config():
+        raise RuntimeError('config failed')
+
+    monkeypatch.setattr(hy4_hisparse, '_active', False)
+    monkeypatch.setattr(hisparse_planner_compat, '_state', object())
+    monkeypatch.setattr(hisparse, 'ensure_hisparse_ops', lambda: None)
+    monkeypatch.setattr(dfly_compat, 'install_compat', lambda: None)
+    monkeypatch.setattr(hisparse_planner_compat, 'install_compat', lambda: None)
+    monkeypatch.setattr(hisparse_config_compat, 'install_compat', fail_config)
+    checks = []
+    monkeypatch.setattr(dfly_compat, 'check_health', lambda: checks.append('dfly'))
+    monkeypatch.setattr(hisparse_planner_compat, 'check_health', lambda: checks.append('planner'))
+    monkeypatch.setattr(hisparse_config_compat, 'check_health', lambda: checks.append('config'))
+    hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0'))
+    hy4_hisparse.check_health()
+    assert checks == ['planner', 'config']
+    checks.clear()
+    with pytest.raises(RuntimeError, match='config failed'):
+        hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0',
+                                              requested_capabilities={'hy4-hisparse'}))
+    hy4_hisparse.check_health()
+    assert checks == ['planner', 'config']
+
+
 @pytest.mark.parametrize('registration_enabled', [True, False])
 def test_hy4_capability_waits_for_ct_registration(monkeypatch, registration_enabled):
     """Use the real dispatcher and declared priorities; isolate registry I/O."""
