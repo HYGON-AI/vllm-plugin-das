@@ -35,3 +35,22 @@ def test_native_bytes_scales_changed_graph_counts(capacity, amplitude, stride):
             assert torch.equal(output[expert, :count], reference[expert, :count])
             assert torch.equal(scales[expert, :count], reference_scales[expert, :count])
             assert bool(torch.isfinite(scales[expert, :count]).all())
+
+
+@pytest.mark.parametrize('per_rank', [2048, 2049])
+@torch.inference_mode()
+def test_native_activation_int32_offset_boundary(per_rank):
+    if not torch.cuda.is_available():
+        pytest.skip('HCU GPU required')
+    capacity = 16 * per_rank
+    value = torch.empty(16, capacity, 4096, device='cuda', dtype=torch.bfloat16)
+    value[-1].normal_()
+    counts = torch.zeros(16, device='cuda', dtype=torch.int32)
+    counts[-1] = capacity
+    output, scales = quantize(value, counts, limit=10.)
+
+    # Rebase the last expert so the same rows fit in signed 32-bit offsets.
+    reference, reference_scales = quantize(
+        value[-1].view(16, per_rank, 4096), torch.full_like(counts, per_rank), limit=10.)
+    assert torch.equal(output[-1], reference.view(capacity, 2048))
+    assert torch.equal(scales[-1], reference_scales.view(capacity, 1))

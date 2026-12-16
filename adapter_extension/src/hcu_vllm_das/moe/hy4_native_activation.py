@@ -13,15 +13,18 @@ def _quantize(X, Q, S, COUNTS, T: tl.constexpr, COUNT_STRIDE: tl.constexpr,
     row = tl.program_id(1)
     end = tl.load(COUNTS + expert * COUNT_STRIDE)
     cols = tl.arange(0, 2048)
+    # The input spans more than 2**31 elements when T > 32768.
+    base = expert.to(tl.int64) * T
     while row < end:
-        offset = (expert * T + row) * 4096
+        index = base + row
+        offset = index * 4096
         value = _value(tl.load(X + offset + cols),
                        tl.load(X + offset + 2048 + cols))
         amax = tl.maximum(tl.max(tl.abs(value), 0), 1.e-10)
         scale = tl.div_rn(amax, 127.)
         inverse = tl.div_rn(127., amax)
-        tl.store(Q + (expert * T + row) * 2048 + cols, _int8_rne(value, inverse))
-        tl.store(S + expert * T + row, scale)
+        tl.store(Q + index * 2048 + cols, _int8_rne(value, inverse))
+        tl.store(S + index, scale)
         row += PARALLEL
 
 

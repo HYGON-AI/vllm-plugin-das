@@ -8,8 +8,9 @@ from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops
 
 
 @pytest.mark.parametrize('amplitude', [1., 5.])
+@pytest.mark.parametrize('limit', [10., 5.])
 @torch.inference_mode()
-def test_native_activation_hint_graph_matches_vendor(amplitude):
+def test_native_activation_hint_graph_matches_vendor(amplitude, limit):
     if not torch.cuda.is_available():
         pytest.skip('HCU GPU required')
     torch.cuda.set_device(0)
@@ -23,7 +24,7 @@ def test_native_activation_hint_graph_matches_vendor(amplitude):
     private = native_activation_ops(native)
 
     def run():
-        return private.clamp_quant_ep(value, limit=10., mask_m=counts, expect_m=1152)
+        return private.clamp_quant_ep(value, limit=limit, mask_m=counts, expect_m=1152)
 
     for _ in range(3):
         run()
@@ -39,7 +40,7 @@ def test_native_activation_hint_graph_matches_vendor(amplitude):
         scale.fill_(float('nan'))
         graph.replay()
         reference, reference_scale = native.clamp_quant_ep(
-            value, limit=10., mask_m=counts, expect_m=1152)
+            value, limit=limit, mask_m=counts, expect_m=1152)
         scale_rows = scale.reshape(16, 1152, -1)
         reference_rows = reference_scale.reshape(16, 1152, -1)
         for expert, count in enumerate(counts.tolist()):
