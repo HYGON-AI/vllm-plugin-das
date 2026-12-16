@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import weakref
@@ -1175,6 +1176,11 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Worker Side Methods
     ############################################################
+    def shutdown(self) -> None:
+        worker = getattr(self, "connector_worker", None)
+        if worker is not None:
+            worker.shutdown()
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -1841,6 +1847,9 @@ class MooncakeConnectorWorker:
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
     ):
+        self._shutdown_lock = threading.RLock()
+        self._closing = False
+        self._sender_local = threading.local()
         if vllm_config.parallel_config.decode_context_parallel_size != 1:
             raise NotImplementedError(
                 "HCU Mooncake P/D requires decode_context_parallel_size=1."
@@ -2101,24 +2110,49 @@ class MooncakeConnectorWorker:
             self.block_size = kernel_block_size
 
     def __del__(self):
-        if hasattr(self, "async_zmq_ctx"):
-            self.shutdown()
+        # Threading and asyncio may already have been cleared by Python.
+        # Normal teardown goes through MooncakeConnector.shutdown().
+        if getattr(self, "_closing", True) or sys is None or sys.is_finalizing():
+            return
+        self.shutdown()
 
     def shutdown(self):
-        """Cleanup background threads on destruction."""
-        self.async_zmq_ctx.term()
-        if not self.is_kv_consumer:
-            self._sender_executor.shutdown(wait=False)
-            if self.sender_loop.is_running():
-                self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
-                self._sender_listener_t.join()
-            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
-                self, "bootstrap_server"
-            ):
+        """Close private I/O loops and their sockets before terminating ZMQ."""
+        threads = (
+            (getattr(self, "_sender_listener_t", None), getattr(self, "sender_loop", None)),
+            (getattr(self, "_mooncake_receiver_t", None), getattr(self, "receiver_loop", None)),
+        )
+        if (
+            any(thread is threading.current_thread() for thread, _ in threads)
+            or getattr(self._sender_local, "active", False)
+        ):
+            # A listener or executor callback must never wait for its own join.
+            if not self._closing:
+                threading.Thread(target=self.shutdown, daemon=True).start()
+            return
+        with self._shutdown_lock:
+            if self._closing:
+                return
+            self._closing = True
+            # Cancelling a Python task cannot interrupt a synchronous DMA.
+            # Keep the sender loop available for its unpin callbacks until
+            # all executor writes have returned, even during partial startup.
+            if hasattr(self, "_sender_executor"):
+                self._sender_executor.shutdown(wait=True)
+            for thread, loop in threads:
+                if thread is None or loop is None or loop.is_closed():
+                    continue
+                if thread.is_alive():
+                    loop.call_soon_threadsafe(loop.stop)
+                elif not loop.is_running():
+                    loop.close()
+            for thread, _ in threads:
+                if thread is not None and thread.is_alive():
+                    thread.join()
+            if hasattr(self, "async_zmq_ctx"):
+                self.async_zmq_ctx.term()
+            if hasattr(self, "bootstrap_server"):
                 self.bootstrap_server.shutdown()
-        if not self.is_kv_producer and self.receiver_loop.is_running():
-            self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
-            self._mooncake_receiver_t.join()
 
     async def register_worker_with_bootstrap(self):
         if self._pcp_dummy_sender:
@@ -2890,6 +2924,7 @@ class MooncakeConnectorWorker:
         """ThreadPoolExecutor initializer — binds each pool thread to the
         correct CUDA device.  CUDA device selection is thread-local, so
         without this, NVLink transfers fail for TP ranks > 0."""
+        self._sender_local.active = True
         current_platform.set_device(self.device_id)
 
     def _send_blocks(
@@ -3760,8 +3795,26 @@ def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
 
 
 def _async_loop(loop: asyncio.AbstractEventLoop):
+    """Run one private Mooncake loop, never the model runner's event loop."""
     asyncio.set_event_loop(loop)
-    loop.run_forever()
+
+    async def drain():
+        # Includes shielded bootstrap queries and pull tasks detached from
+        # their original model step. Each worker owns its own thread and loop.
+        pending = asyncio.all_tasks(loop) - {asyncio.current_task()}
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await loop.shutdown_asyncgens()
+        await loop.shutdown_default_executor()
+
+    try:
+        loop.run_forever()
+    finally:
+        try:
+            loop.run_until_complete(drain())
+        finally:
+            loop.close()
 
 
 def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
