@@ -40,6 +40,40 @@ _REMOTE_PCP_SIZE: ContextVar[int] = ContextVar(
 )
 
 
+def _validate_gdn_dtypes(source: GDNLayout, destination: GDNLayout) -> None:
+    if len(source) != 6 or len(destination) != 6:
+        raise ValueError("Qwen4 GDN transfer requires conv and SSM dtype metadata")
+    for state, index in (("conv", 4), ("SSM", 5)):
+        src, dst = source[index], destination[index]
+        if not src or src != dst:
+            raise ValueError(f"Qwen4 GDN {state} dtype mismatch: {src} vs {dst}")
+
+
+def _validate_unsharded_gdn_layouts(worker: Any, meta: Any) -> None:
+    """Validate whole GDN pages before Core can coalesce or reuse regions."""
+    sources = getattr(worker, "_qwen4_gdn_layouts", {})
+    destinations = getattr(meta, "qwen4_gdn_layouts_v2", {})
+    names = sources.keys() | destinations.keys()
+    if worker.pp_size != meta.remote_pp_size:
+        # As in Core's alignment, only common layers transfer across PP shards.
+        names.intersection_update(worker.registered_layer_names)
+        names.intersection_update(meta.registered_layer_names)
+    for name in names:
+        source = sources.get(name)
+        dest = destinations.get(name)
+        if source is None or dest is None:
+            raise ValueError(
+                f"Qwen4 PCP GDN transfer requires conv and SSM dtype metadata "
+                f"for {name}; upgrade both peers"
+            )
+        _validate_gdn_dtypes(source, dest)
+        if source[:4] != dest[:4]:
+            raise ValueError(
+                f"Qwen4 PCP GDN shape or element size mismatch for {name}: "
+                f"{source[:4]} vs {dest[:4]}"
+            )
+
+
 def gdn_transfer_segments(
     source: GDNLayout,
     destination: GDNLayout,
@@ -67,14 +101,9 @@ def gdn_transfer_segments(
         for size in (source_size, destination_size)
     ):
         raise ValueError("Qwen4 GDN channels do not divide across PCP ranks")
-    if len(source) != 6 or len(destination) != 6:
-        raise ValueError("Qwen4 GDN transfer requires conv and SSM dtype metadata")
-    sc, sc_bytes, ss, ss_bytes, sc_dtype, ss_dtype = source
-    dc, dc_bytes, ds, ds_bytes, dc_dtype, ds_dtype = destination
-    if not sc_dtype or sc_dtype != dc_dtype:
-        raise ValueError(f"Qwen4 GDN conv dtype mismatch: {sc_dtype} vs {dc_dtype}")
-    if not ss_dtype or ss_dtype != ds_dtype:
-        raise ValueError(f"Qwen4 GDN SSM dtype mismatch: {ss_dtype} vs {ds_dtype}")
+    _validate_gdn_dtypes(source, destination)
+    sc, sc_bytes, ss, ss_bytes = source[:4]
+    dc, dc_bytes, ds, ds_bytes = destination[:4]
     if (
         len(sc) != 2
         or len(dc) != 2
@@ -707,6 +736,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     def peer_layout_key(self, meta):
         return (
             *orig_peer_layout_key(self, meta),
+            int(getattr(meta, "remote_pcp_size", 1)),
             int(getattr(meta, "qwen4_gdn_head_size", 1)),
             int(getattr(meta, "qwen4_gdn_head_rank", 0)),
         )
@@ -715,7 +745,26 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     def prepare_transfer_regions(self, meta):
         source_size = int(getattr(self, "_qwen4_gdn_head_size", 1))
         dest_size = int(getattr(meta, "qwen4_gdn_head_size", 1))
-        if source_size == 1 and dest_size == 1:
+        sharded = source_size != 1 or dest_size != 1
+        if not sharded:
+            # Replicated and prefix-scan PCP still transfer complete GDN
+            # pages, even though both head partition counts are one.
+            pcp = max(getattr(self, "pcp_size", 1), getattr(meta, "remote_pcp_size", 1))
+            has_gdn = getattr(self, "_qwen4_gdn_layouts", None) or getattr(
+                meta, "qwen4_gdn_layouts_v2", None
+            )
+            if pcp <= 1 or not has_gdn:
+                return orig_prepare_regions(self, meta)
+
+        # A full layout supersedes any earlier ACK for the same peer/id.
+        # Only a successful validation may enable subsequent compact pulls.
+        if meta.layout_id:
+            self._layout_by_peer.pop(self._peer_layout_key(meta), None)
+        if not sharded:
+            try:
+                _validate_unsharded_gdn_layouts(self, meta)
+            except ValueError as exc:
+                return [], [], str(exc)
             return orig_prepare_regions(self, meta)
 
         cache_key = (
@@ -738,10 +787,6 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             _gdn_layouts_cache_key(getattr(self, "_qwen4_gdn_layouts", None)),
             _gdn_layouts_cache_key(getattr(meta, "qwen4_gdn_layouts_v2", None)),
         )
-        # A full layout supersedes any earlier ACK for the same peer/id.
-        # Only a successful validation may enable subsequent compact pulls.
-        if meta.layout_id:
-            self._layout_by_peer.pop(self._peer_layout_key(meta), None)
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
             if cached[2] is None:

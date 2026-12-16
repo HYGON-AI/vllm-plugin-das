@@ -1211,7 +1211,20 @@ def test_mooncake_pcp_transfer_region_cache_isolates_gdn_layouts(compat_first):
 
 @pytest.mark.parametrize("state", ["conv", "SSM"])
 @pytest.mark.parametrize("dtype,other", [("bfloat16", "float16"), ("float16", "bfloat16")])
-def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(state, dtype, other):
+@pytest.mark.parametrize(
+    "mode,p_pcp,d_pcp",
+    [
+        ("head", 2, 1),
+        ("prefix_scan", 2, 1),
+        ("replicated", 2, 1),
+        ("prefix_scan", 1, 2),
+        ("replicated", 1, 2),
+        ("replicated", 2, 2),
+    ],
+)
+def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(
+    state, dtype, other, mode, p_pcp, d_pcp, monkeypatch
+):
     import asyncio
     from unittest.mock import AsyncMock, Mock
 
@@ -1220,12 +1233,22 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(state, dtype, other):
         mooncake_connector as mc,
     )
 
+    monkeypatch.delenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", raising=False)
+    config = _make_config(pcp=p_pcp, additional_config={"qwen4_pcp_gdn_mode": mode})
     producer = _make_gdn_worker()
+    producer.pcp_size = p_pcp
+    producer.model_config = config.model_config
+    heads = qwen4_pcp_config.qwen4_gdn_head_size(config)
+    producer._qwen4_gdn_head_size = heads
+    producer.use_mla = False
+    producer.kv_cache_config = SimpleNamespace(has_mamba_layers=True)
+    producer.block_len_per_layer = producer.kv_block_len_per_layer = [2162688 // heads]
     producer._encoder = msgspec.msgpack.Encoder()
     producer.transfer_topo = SimpleNamespace(handshake_target_ranks=lambda size: [0])
     producer.opaque_packed_storages = set()
     producer._send_blocks = Mock()
     consumer = _make_gdn_worker()
+    consumer.pcp_size = d_pcp
     consumer._qwen4_gdn_head_size = 1
     consumer.hostname = "127.0.0.1"
     consumer.rpc_port = 5000
@@ -1255,17 +1278,24 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(state, dtype, other):
             wire = msgspec.msgpack.encode(fields)
         return msgspec.msgpack.decode(wire, type=type(meta))
 
-    producer._qwen4_gdn_layouts = layouts(2, dtype)
+    producer._qwen4_gdn_layouts = layouts(heads, dtype)
     compact = consumer._build_pull_metadata({}, include_layout=False)
     good = pull(dtype)
     bad = pull(other)
-    for invalid, reason in [
+    invalid_cases = [
         (bad, f"{state} dtype mismatch"),
         (bad, f"{state} dtype mismatch"),  # cached failure
         (pull(dtype, legacy=True), "dtype metadata"),
-    ]:
+    ]
+    if heads == 1:
+        # Shape changes with identical byte counts bypass length-only checks.
+        wrong_shape = pull(dtype)
+        layout = wrong_shape.qwen4_gdn_layouts_v2["layer.0"]
+        layout[0 if state == "conv" else 2].reverse()
+        invalid_cases.append((wrong_shape, "shape"))
+    for invalid, reason in invalid_cases:
         local, remote, err = producer._prepare_transfer_regions(good)
-        assert err is None and len(local) == len(remote) == 13
+        assert err is None and len(local) == len(remote) == (13 if heads > 1 else 1)
         assert producer._lookup_peer_layout(compact) == (local, remote)
         invalid.req_blocks = {"req": ("transfer", [[0]])}
         sock = SimpleNamespace(send_multipart=AsyncMock())
@@ -1279,6 +1309,16 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(state, dtype, other):
         assert producer._lookup_peer_layout(compact) is None
 
     # Same remote metadata, but the local state dtype changed.
-    producer._qwen4_gdn_layouts = layouts(2, other)
+    producer._qwen4_gdn_layouts = layouts(heads, other)
     local, remote, err = producer._prepare_transfer_regions(good)
     assert local == remote == [] and f"{state} dtype mismatch" in err
+
+    if heads == 1:
+        # Ordinary PCP1 -> PCP1 continues to use the unmodified Core policy.
+        producer.pcp_size = 1
+        consumer.pcp_size = 1
+        ordinary = pull(dtype)
+        local, remote, err = producer._prepare_transfer_regions(ordinary)
+        assert err is None and len(local) == len(remote) == 1
+        if d_pcp > 1:
+            assert producer._lookup_peer_layout(compact) is None
