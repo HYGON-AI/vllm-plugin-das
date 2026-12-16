@@ -262,9 +262,9 @@ jobs:
     runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.gfx936_runner) }}
     permissions:
       contents: read
-    # Portable startup plus cold provider components and the remaining native
-    # matrix exceeded 45 minutes in run 44107339682; keep every test gate.
-    timeout-minutes: 75
+    # Run 49800917680 needed 16 min for a cold image, 35 min for portable
+    # and 33 min for device tests on retry. Keep both suites and all gates.
+    timeout-minutes: 100
     container:
       image: ${{ needs.resolve-device-image.outputs.image }}
       credentials:

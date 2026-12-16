@@ -253,7 +253,7 @@ class ImagePolicyTests(unittest.TestCase):
             self.assertNotIn('volumes:', container)
             for forbidden in ['/dev/kfd', '/dev/dri', '--shm-size', '--privileged', '/opt/hyhal:', 'docker ']:
                 self.assertNotIn(forbidden, block)
-            expected_timeout = 75 if arch == 'gfx936' else 45
+            expected_timeout = 100 if arch == 'gfx936' else 45
             self.assertIn('timeout-minutes: ' + str(expected_timeout), block)
 
     def test_pr_code_jobs_do_not_persist_checkout_credentials(self):
