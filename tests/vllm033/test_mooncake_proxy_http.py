@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""ASGI regression tests for the ordinary Mooncake HTTP proxy."""
+"""ASGI regression tests for the Mooncake HTTP proxy."""
 
 import asyncio
 import importlib.util
@@ -283,3 +283,148 @@ def test_unknown_or_different_decoder_limit_uses_ordinary_pd(
         assert response.json()["error"]["message"] == "decoder validation"
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def first_token(proxy, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    return {"model": "q", "prompt": "hi", "stream": True, "max_tokens": 2}
+
+
+def models():
+    return httpx.Response(200, json={"data": [{"id": "q", "max_model_len": 128}]})
+
+
+@pytest.mark.parametrize("status", [400, 422, 503, 200, None])
+def test_first_token_prefill_error_before_headers(proxy, first_token, status):
+    from hcu_vllm_das import mooncake_first_token_proxy as bridge
+
+    async def run():
+        first_token["max_tokens"] = 1
+        content = '{"error":{"message":"上下文超限"}}'.encode()
+        posts = []
+
+        async def prefill(req):
+            if req.method == "GET":
+                return models()
+            posts.append(json.loads(req.content))
+            if status is None:
+                raise httpx.ReadError("private backend details", request=req)
+            return httpx.Response(
+                status, content=content, headers={"content-type": "application/problem+json"}
+            )
+
+        async def decode(req):
+            if req.method == "GET":
+                return models()
+            posts.append(json.loads(req.content))
+            return httpx.Response(200)
+
+        async with clients(proxy, prefill, decode) as client:
+            response = await client.post("/v1/completions", json=first_token)
+            await asyncio.gather(*bridge._cleanup_tasks)
+        assert posts[0]["max_tokens"] == 1 and posts[0]["return_token_ids"]
+        if status in (None, 200):
+            assert response.status_code == 502
+            assert "private" not in response.json()["error"]["message"]
+        else:
+            assert response.status_code == status
+            assert response.content == content
+            assert response.headers["content-type"] == "application/problem+json"
+        if status in (400, 422):
+            assert len(posts) == 1
+        else:
+            # A transport or server failure can leave P holding a transfer.
+            assert len(posts) == 2
+            assert posts[1]["kv_transfer_params"][bridge.FIRST_TOKEN_KEY]["release_only"]
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize(
+    "phase", ["prefill", "sending_first", "before_ack", "after_ack", "decode_error"]
+)
+def test_first_token_response_lifetime(proxy, first_token, phase):
+    from hcu_vllm_das import mooncake_first_token_proxy as bridge
+
+    async def run():
+        disconnect = asyncio.Event()
+        finish_p = asyncio.Event()
+        sent, releases = [], []
+        marker = {"version": 1, "token_id": 7, "prompt_tokens": 2}
+        key = bridge.FIRST_TOKEN_KEY
+
+        class WaitingBody(Body):
+            async def __aiter__(self):
+                if phase == "after_ack":
+                    ack = {key: marker, "choices": [{"index": 0, "text": "好"}]}
+                    yield f"data: {json.dumps(ack)}\n\n".encode()
+                disconnect.set()
+                await asyncio.Event().wait()
+
+        body = WaitingBody([])
+
+        async def prefill(req):
+            if req.method == "GET":
+                return models()
+            if phase == "prefill":
+                disconnect.set()
+                await finish_p.wait()
+            return httpx.Response(200, json={
+                "id": "cmpl-p", "model": "q", "created": 1,
+                "choices": [{"text": "你", "prompt_token_ids": [3, 4], "token_ids": [7]}],
+                "kv_transfer_params": {key: marker},
+            })
+
+        async def decode(req):
+            if req.method == "GET":
+                return models()
+            params = json.loads(req.content)["kv_transfer_params"]
+            if params[key].get("release_only"):
+                releases.append(params["transfer_id"])
+                return httpx.Response(200)
+            if phase == "decode_error":
+                return httpx.Response(503)
+            return httpx.Response(200, stream=body)
+
+        async def receive():
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+            if phase == "sending_first" and message.get("body"):
+                disconnect.set()
+                await asyncio.Event().wait()
+
+        async with clients(proxy, prefill, decode):
+            request = proxy.Request({"type": "http", "app": proxy.app})
+            request._body = json.dumps(first_token).encode()
+            response = await proxy.handle_completions(request)
+            try:
+                await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+            finally:
+                finish_p.set()
+                await asyncio.gather(*bridge._cleanup_tasks)
+
+        assert len(releases) == (0 if phase == "after_ack" else 1)
+        if phase == "prefill":
+            assert not sent
+            return
+        assert sent[0]["status"] == 200
+        assert dict(sent[0]["headers"])[b"content-type"].startswith(b"text/event-stream")
+        data = [msg["body"] for msg in sent[1:] if msg["body"]]
+        assert json.loads(data[0][6:])["choices"][0]["text"] == "你"
+        if phase == "sending_first":
+            assert len(data) == 1 and not body.closed
+        elif phase == "decode_error":
+            assert json.loads(data[1][6:])["error"]["code"] == 500
+            assert data[2] == b"data: [DONE]\n\n"
+        else:
+            assert body.closed
+            assert len(data) == (2 if phase == "after_ack" else 1)
+            if phase == "after_ack":
+                assert json.loads(data[1][6:])["choices"][0]["text"] == "好"
+
+    asyncio.run(asyncio.wait_for(run(), 3))

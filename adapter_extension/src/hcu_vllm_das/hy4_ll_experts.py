@@ -120,6 +120,22 @@ def _standard_target_supported(cfg, moe, quant, prepare):
     )
 
 
+def native_activation_ops(ops):
+    from .moe.hy4_native_activation import quantize
+
+    def clamp_quant_ep(value, *, limit, mask_m, expect_m):
+        if limit == 10.:
+            return quantize(value, mask_m, limit=limit)
+        # Retain vendor quantization math and GPU row counts. This changes only
+        # launch scheduling; hot experts may exceed the CPU hint.
+        return ops.clamp_quant_ep(
+            value, limit=limit, mask_m=mask_m, expect_m=min(expect_m, 128))
+
+    result = copy(ops)
+    result.clamp_quant_ep = clamp_quant_ep
+    return result
+
+
 class NativeExpectedMMaskedExperts(HcuCTMaskedExperts):
     """Change only the native CPU scheduling hint; preserve activation math."""
 
@@ -140,10 +156,11 @@ def make_ll_experts(moe, quant, weights, ops, prepare):
         return HcuCTMaskedExperts(moe, quant, weights, ops, capacity, dispatchers)
     cfg = get_current_vllm_config()
     if _standard_target_supported(cfg, moe, quant, prepare):
-        logger.info_once('Standard HY4 LL native expected-M floor64 enabled; '
-                         'device counts, capacity and activation unchanged')
+        logger.info_once('Standard HY4 LL native expected-M floor64, '
+                         'native activation persistent128 at clamp10, hint128 otherwise; '
+                         'native math and device counts unchanged')
         return NativeExpectedMMaskedExperts(
-            moe, quant, weights, ops, capacity, dispatchers)
+            moe, quant, weights, native_activation_ops(ops), capacity, dispatchers)
     if not _supported(cfg, moe, quant, prepare):
         return HcuCTMaskedExperts(moe, quant, weights, ops, capacity, dispatchers)
     private_ops = tuned_ops(ops)
