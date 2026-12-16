@@ -117,12 +117,22 @@ RoPE parameters, TP/PP placement, local layer range and multimodal tower
 layout. A disk fallback keeps no daemon key. A later loader compares its key
 with the model snapshot even if TP padding hides a vocabulary change.
 The Plugin also checks the snapshot through the Adapter's pre-mutation
-callback before target updates that bypass the IPC loader.
+callback before updates that bypass the IPC loader. It checks a private
+target against its model config and a private draft against the Worker's
+draft_model_config before Core retargets the transfer engine. Missing draft
+configuration or a layout mismatch prevents transfer. The shared storage
+and shared LM head safeguards still run first.
 
 The daemon validates the original quantization key on every construction
 attempt, after construction and processing, and before exporting handles.
-The consumer rechecks the key after receiving state and during mapping.
-MiniMax W4A8 also checks the resolved expert backend and processed row order.
+The consumer checks the key after receiving state and the resolved quantizer
+before and after tensor import. After Core postprocessing it checks the key,
+packed layout, model geometry and resolved RoPE again. For MiniMax W4A8
+this includes the selected expert backend and the processed row order.
+Only then does it release a successful copy or start the zero-copy watcher.
+A rejected mapping closes its socket without starting a watcher. A rejected
+copy releases the daemon once if it falls back to disk, after cleaning up
+the received entries. With fallback disabled, the cache remains available.
 Restart the daemon if its quantization configuration changes.
 
 Models built by this loader, including disk fallbacks, retain the original

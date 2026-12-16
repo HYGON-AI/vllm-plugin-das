@@ -58,10 +58,18 @@ def _guard_shared_weights(context):
             "Cannot update shared zero_copy IPC weights in place. "
             "Use copy mode or load a private model from disk."
         )
-    if context.role == "target" and hasattr(model, "_hcu_ipc_quant_layout"):
+    if hasattr(model, "_hcu_ipc_layout") or hasattr(model, "_hcu_ipc_quant_layout"):
         from .ipc_loader import check_worker_layout
 
-        check_worker_layout(model, worker.vllm_config)
+        # Match Core's _set_draft_weight_update_target. The transfer engine
+        # still points at the target when the Adapter invokes this guard.
+        if context.role == "draft":
+            config = getattr(speculative, "draft_model_config", None)
+            if config is None:
+                raise RuntimeError("Missing draft model config before IPC weight update")
+        else:
+            config = worker.vllm_config.model_config
+        check_worker_layout(model, worker.vllm_config, config)
 
 
 def check_health():

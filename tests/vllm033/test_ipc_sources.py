@@ -682,6 +682,7 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
         with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
             start("target")
     else:
+        worker.speculative_config = NS(draft_model_config=copy.deepcopy(pair.config))
         start("draft")
 
 
@@ -2507,13 +2508,18 @@ def minimax_ipc(pair, tmp_path, linear_ipc, monkeypatch):
     def process(layer, *args, **kwargs):
         layer.quant_method.process_weights_after_loading(layer)
 
+    send_release = ipc_loader.IpcModelLoader._send_release
+    watch_daemon = ipc_loader.IpcModelLoader._watch_daemon
     linear_ipc(create, load)
     for module in (daemon.native, ipc_loader.native):
         monkeypatch.setattr(module, "process_weights_after_loading", process)
 
-    def start(backend):
+    def start(backend, *, lifecycle=False, **kwargs):
+        if lifecycle:
+            monkeypatch.setattr(ipc_loader.IpcModelLoader, "_send_release", send_release)
+            monkeypatch.setattr(ipc_loader.IpcModelLoader, "_watch_daemon", watch_daemon)
         pair.config.hf_config.quantization_config = {"hcu_minimax_routed_backend": backend}
-        return pair.start()
+        return pair.start(**kwargs)
 
     return start
 
@@ -2916,3 +2922,157 @@ def test_disk_layout_drift_during_load(pair, tables, monkeypatch, field):
     with pytest.raises(CacheConfigMismatchError, match="attention_layout|quantization"):
         client.load_model(pair.runtime, pair.config)
     assert client._cache_key is None
+
+
+@pytest.mark.parametrize("origin", ["copy", "fallback", "zero_copy"])
+@pytest.mark.parametrize("change", ["same", "vocab", "quant", "rope", "missing"])
+def test_private_draft_update(pair, tables, monkeypatch, origin, change):
+    from hcu_adapter import model_load
+    from hcu_adapter.bridges import vllm_model_load as bridge
+    from hcu_vllm_das.strict_preload import activation
+
+    monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
+    bridge.register_model_mutation_guard(activation.ENTRY, activation._guard_shared_weights)
+    draft = pair.config
+    # The target is intentionally incompatible even in the success case.
+    pair.runtime.model_config = copy.deepcopy(draft)
+    pair.runtime.model_config.hf_text_config.vocab_size = 64
+    spec = pair.runtime.speculative_config = NS(draft_model_config=draft)
+    _, client = pair.start(fmt="pt", draft=True, fallback=origin == "fallback",
+                           mode="zero_copy" if origin == "zero_copy" else "copy")
+    if origin == "fallback":
+        monkeypatch.setattr(client, "_connect", _offline)
+    model = client.load_model(pair.runtime, draft)
+    worker = NS(model_runner=NS(get_model=lambda: torch.nn.Module(),
+                               get_draft_model=lambda: model),
+                speculative_config=spec, vllm_config=pair.runtime)
+    if change == "vocab":
+        draft.hf_text_config.vocab_size = 127
+    elif change == "quant":
+        draft.quantization = "fp8"
+    elif change == "rope":
+        draft.hf_text_config.rope_parameters = {"rope_theta": 1234}
+    elif change == "missing":
+        spec.draft_model_config = None
+
+    def update():
+        bridge.dispatch_model_mutation(worker, operation="start_weight_update", role="draft")
+        model.embed_tokens.weight.data[127].zero_()
+
+    if origin != "zero_copy" and change == "same":
+        update()
+        assert torch.all(model.embed_tokens.weight[127] == 0)
+    else:
+        reason = "zero_copy" if origin == "zero_copy" else "attention_layout|quantization|RoPE|draft"
+        with pytest.raises(bridge.ModelMutationError, match=reason):
+            update()
+        assert torch.all(model.embed_tokens.weight[127] == 2)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("stage", [
+    "ok", "rebuild_method", "rebuild_config", "post_method", "post_config", "post_marker",
+])
+def test_mapping_commit(pair, minimax_ipc, monkeypatch, mode, fallback, stage):
+    owner, client = minimax_ipc("deepgemm_hipc_v1", mode=mode, fallback=fallback, lifecycle=True)
+    events = []
+    cfg = pair.config
+    init = ipc_loader.native.initialize_model
+    rebuild = daemon.TensorEntry.rebuild
+    process = ipc_loader.native.process_weights_after_loading
+    disk = DefaultModelLoader.load_model
+    release = owner._handle_release
+    mapped = []
+
+    def create(**kwargs):
+        mapped.append(init(**kwargs))
+        return mapped[-1]
+
+    def change(model, phase):
+        if stage == phase + "_method":
+            model.quant_method.quant_config.routed_backend = "bolt"
+        elif stage == phase + "_config":
+            cfg.hf_config.quantization_config["hcu_minimax_routed_backend"] = "bolt"
+        elif stage == phase + "_marker":
+            model._minimax31_expert_layout = "wrong"
+
+    opened = 0
+
+    def last(entry, index):
+        nonlocal opened
+        result = rebuild(entry, index)
+        opened += 1
+        if opened == 4:
+            change(mapped[0], "rebuild")
+        return result
+
+    def finish(model, *args):
+        events.append("post")
+        process(model, *args)
+        change(model, "post")
+
+    def retry(*args, **kwargs):
+        events.append("disk")
+        model = disk(*args, **kwargs)
+        process(model)
+        return model
+
+    def released(conn):
+        events.append("release")
+        release(conn)
+
+    def watch(conn, socket_path):
+        events.append("watch")
+        conn.close()
+        watched.set()
+
+    watched = threading.Event()
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", create)
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", last)
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", finish)
+    monkeypatch.setattr(DefaultModelLoader, "load_model", retry)
+    monkeypatch.setattr(owner, "_handle_release", released)
+    monkeypatch.setattr(client, "_resolve_socket_path", lambda: "/unused")
+    monkeypatch.setattr(client, "_wait_for_daemon_exit", watch)
+    if not fallback and stage != "ok":
+        with pytest.raises(CacheConfigMismatchError, match="quantization"):
+            client.load_model(pair.runtime, cfg)
+    else:
+        result = client.load_model(pair.runtime, cfg)
+        assert (result is mapped[0]) == (stage == "ok")
+        if stage != "ok":
+            assert not hasattr(result, "_hcu_ipc_generation")
+            expected = [1, 5, 2, 6, 3, 7, 4, 8] if stage.endswith("_config") else list(range(1, 9))
+            assert result.w13_weight_scale.flatten().tolist() == expected
+    expected_events = [] if stage.startswith("rebuild") else ["post"]
+    if mode == "copy" and (stage == "ok" or fallback):
+        expected_events.append("release")
+    if mode == "zero_copy" and stage == "ok":
+        assert watched.wait(5)
+        expected_events.append("watch")
+    if fallback and stage != "ok":
+        expected_events.append("disk")
+    assert events == expected_events
+    assert (client._cache_key is not None) == (stage == "ok")
+    assert client._watch_socket is None and not client.daemon_lost.is_set()
+    owner._prune_watchers()
+    assert not owner._watchers
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("field", ["vocab", "rope"])
+def test_postprocess_layout_drift(pair, tables, monkeypatch, mode, field):
+    _, client = pair.start(fmt="pt", mode=mode)
+
+    def drift(model, config, device):
+        if field == "vocab":
+            config.hf_text_config.vocab_size = 127
+        else:
+            config.hf_text_config.rope_parameters = {"rope_theta": 42}
+
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", drift)
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout|RoPE"):
+        client.load_model(pair.runtime, pair.config)
+    assert client._cache_key is None
+    assert client._watch_socket is None

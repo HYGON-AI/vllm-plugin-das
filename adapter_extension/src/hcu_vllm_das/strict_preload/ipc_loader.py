@@ -207,6 +207,11 @@ class _ReloadLayout(NamedTuple):
                 name = "PP layer range"
             raise CacheConfigMismatchError(f"{name} changed before {operation}")
 
+    def check_resolved(self, config, runtime, rope, *, operation):
+        self.check(self.from_config(config, runtime), operation=operation)
+        if rope != hash_rope_parameters(config):
+            raise CacheConfigMismatchError(f"RoPE parameters changed before {operation}")
+
 
 def _remember_layout(model, layout, quant, rope):
     model._hcu_ipc_layout = layout
@@ -214,16 +219,15 @@ def _remember_layout(model, layout, quant, rope):
     model._hcu_ipc_rope_hash = rope
 
 
-def check_worker_layout(model, runtime):
+def check_worker_layout(model, runtime, config):
     # Core's iterator-based updates bypass IpcModelLoader.load_weights.
     layout = getattr(model, "_hcu_ipc_layout", None)
     if layout is None:
         raise CacheConfigMismatchError("Missing original model layout before weight update")
-    config = runtime.model_config
-    layout.check(_ReloadLayout.from_config(config, runtime), operation="weight update")
-    if model._hcu_ipc_rope_hash != hash_rope_parameters(config):
-        raise CacheConfigMismatchError("RoPE parameters changed before weight update")
-    if (model._hcu_ipc_quant_layout != QuantLayout.from_config(config, runtime.kernel_config)
+    layout.check_resolved(config, runtime, getattr(model, "_hcu_ipc_rope_hash", None),
+                          operation="weight update")
+    original = getattr(model, "_hcu_ipc_quant_layout", None)
+    if (original != QuantLayout.from_config(config, runtime.kernel_config)
             or not packing_matches(model, config, processed=True)):
         raise CacheConfigMismatchError("quantization layout changed before weight update")
 
@@ -488,12 +492,21 @@ class IpcModelLoader(native.IpcModelLoader):
                 prepare_ple(vllm_config, model_config)
                 self._check_mapping_quantization()
                 model = super()._build_model(vllm_config, model_config, prefix, state)
-                if self._cache_key is not None:
-                    key = self._cache_key
-                    _remember_layout(model, _ReloadLayout.from_key(key),
-                                     QuantLayout.from_key(key), state.loaded_rope_hash)
+                # Core has now run quantizer postprocessing and materialized
+                # remaining buffers. Only a validated model may own the watch
+                # socket or acknowledge a successful copy to the daemon.
+                self._check_mapping_quantization(model, processed=True)
+                key = self._cache_key
+                layout = _ReloadLayout.from_key(key)
+                layout.check_resolved(model_config, vllm_config, state.loaded_rope_hash,
+                                      operation="IPC mapping completion")
+                _remember_layout(model, layout, QuantLayout.from_key(key), state.loaded_rope_hash)
+                self._mapping_config = None
                 if self.mode == "zero_copy":
                     model._hcu_ipc_generation = self._generation
+                    self._watch_daemon()
+                else:
+                    release = True
                 return model
         except CacheConfigMismatchError:
             # Return pending references before asking the daemon to free
@@ -632,16 +645,16 @@ class IpcModelLoader(native.IpcModelLoader):
         if key.secondary_weights != actual:
             raise CacheConfigMismatchError("Secondary weights changed before IPC mapping or reload")
 
-    def _check_mapping_quantization(self):
+    def _check_mapping_quantization(self, model=None, *, processed=False):
         actual = QuantLayout.from_config(self._mapping_config, self._config.kernel_config)
         if actual != QuantLayout.from_key(self._cache_key):
-            raise CacheConfigMismatchError("IPC quantization layout changed before mapping")
+            raise CacheConfigMismatchError("IPC quantization layout changed during mapping")
+        if model is not None and not packing_matches(model, self._mapping_config, processed=processed):
+            raise CacheConfigMismatchError("IPC quantization packing differs during mapping")
 
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
-            self._check_mapping_quantization()
-            if not packing_matches(model, self._mapping_config, processed=False):
-                raise CacheConfigMismatchError("IPC quantization packing differs before mapping")
+            self._check_mapping_quantization(model)
             if self._cache_key.is_draft:
                 if not state.loaded_attention_layout:
                     raise CacheConfigMismatchError("Missing resolved draft attention_layout")
@@ -652,7 +665,7 @@ class IpcModelLoader(native.IpcModelLoader):
             _preflight(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
         if self._mapping_config is not None and self._cache_key is not None:
-            self._check_mapping_quantization()
+            self._check_mapping_quantization(model)
         if self._config is not None:
             device = self.load_config.device or self._config.device_config.device
             restore_private_state(model, torch.device(torch.device(device).type, device_index))
@@ -800,6 +813,9 @@ class IpcModelLoader(native.IpcModelLoader):
         )
 
     def _send_release(self) -> None:
+        # Core calls this inside _build_model, before our final preflight.
+        if self._mapping_config is not None:
+            return
         daemon_generation = self._generation
         if daemon_generation is None:
             return
@@ -816,6 +832,9 @@ class IpcModelLoader(native.IpcModelLoader):
 
     def _watch_daemon(self) -> threading.Thread | None:
         """Observe exactly the producer that exported this engine's weights."""
+        # Keep the socket local until _build_model accepts the model.
+        if self._mapping_config is not None:
+            return None
         conn = self._watch_socket
         if conn is None:
             raise CacheConfigMismatchError("Missing zero-copy owner connection")
