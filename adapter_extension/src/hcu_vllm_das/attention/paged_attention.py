@@ -48,27 +48,43 @@ def _cache_arch(device: torch.device) -> str:
     return getattr(properties, "gcnArchName", "").split(":")[0]
 
 
-def _unsupported_e5m2_direct_decode(arguments: dict[str, Any]) -> bool:
+def _unsupported_fp8_direct_decode(arguments: dict[str, Any]) -> bool:
     key, value = arguments["k"], arguments["v"]
     page_axis = 2 if arguments.get("layout") == "bhsd" else 1
-    # Match the vendor's single-token direct-PA geometry. Its E5M2 kernel
-    # only qualifies gfx928/gfx936; other geometries retain vendor routing.
+    # Match the vendor's single-token direct-PA geometry. The two cache
+    # formats have different native targets. Keep other geometries unchanged.
     if (
         key.device.type != "cuda"
-        or key.dtype != torch.float8_e5m2
-        or value.dtype != torch.float8_e5m2
+        or key.dtype not in (torch.float8_e5m2, torch.float8_e4m3fn)
+        or value.dtype != key.dtype
         or key.shape[page_axis] != 64
         or arguments["q"].shape[-1] != key.shape[-1]
         or key.shape[-1] != value.shape[-1]
     ):
         return False
-    return _cache_arch(key.device) not in ("gfx928", "gfx936")
+    targets = (("gfx928", "gfx936") if key.dtype == torch.float8_e5m2
+               else ("gfx92a", "gfx938"))
+    return _cache_arch(key.device) not in targets
 
 
 def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    # The Plugin bumps rectangular short-prefill's upper bound before this
-    # seam. Restrict normalization to ordinary single-token paged decode.
-    if kwargs.get("block_table") is None or kwargs.get("max_seqlen_q") != 1:
+    if kwargs.get("block_table") is None:
+        return vendor(**kwargs)
+    max_q = kwargs.get("max_seqlen_q")
+    if max_q != 1:
+        # The vendor's 64-token E5M2 gather promotes Q/K/V to BF16 but
+        # leaves the caller's FP16 output unchanged. Gather the original
+        # bytes into query precision after run_e5m2_attention handles scales.
+        query = kwargs.get("q")
+        page_axis = 2 if kwargs.get("layout") == "bhsd" else 1
+        if (
+            max_q is not None and max_q > 1
+            and isinstance(query, torch.Tensor) and query.dtype == torch.float16
+            and kwargs["k"].dtype == kwargs["v"].dtype == torch.float8_e5m2
+            and kwargs["k"].shape[page_axis] == 64
+            and query.shape[-1] == kwargs["k"].shape[-1] == kwargs["v"].shape[-1]
+        ):
+            return _run_gathered_fallback(vendor, kwargs)
         return vendor(**kwargs)
     arguments = dict(kwargs)
     key, kratio = _page_view(arguments["k"])
@@ -78,11 +94,11 @@ def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> A
     if (
         kratio is None
         or exceeds_vendor_int32_span(key, value)
-        or _unsupported_e5m2_direct_decode(kwargs)
+        or _unsupported_fp8_direct_decode(kwargs)
     ):
         # A subpage padding gap cannot be represented by integer PA page IDs,
         # and virtual pages double the addressable span for fused K/V storage.
-        # Unsupported native E5M2 decode also uses this qualified consumer.
+        # Unsupported native FP8 decode also uses this qualified consumer.
         # The oversized cases must stay off vendor signed-32-bit indexing. The
         # stride-aware consumer keeps the *original* strided pages, so it takes
         # the un-remapped cache and block table.
