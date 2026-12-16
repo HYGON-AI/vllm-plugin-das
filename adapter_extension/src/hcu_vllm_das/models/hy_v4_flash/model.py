@@ -37,6 +37,9 @@ _EXPERT_WEIGHT = re.compile(
 def validate_runtime(vllm_config: VllmConfig) -> None:
     config = vllm_config.model_config.hf_text_config
     config.validate_flash_config()
+    from .flash_static import validate_static
+
+    validate_static(vllm_config)
     parallel = vllm_config.parallel_config
     from .deepep1536_runtime import requested, validate_config
 
@@ -241,6 +244,17 @@ class HYV4FlashModel(HYV4ModelWithFactories):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        from .flash_static import placement_for
+
+        # The target loader receives backbone-relative checkpoint names, even
+        # under the VL wrapper. DFly has its own model and loader.
+        self._flash_expert_rows: dict[str, tuple[int, ...]] = {}
+        for layer in self.layers:
+            if getattr(layer, "block_type", None) != "moe":
+                continue
+            row = placement_for(vllm_config, layer.layer_idx)
+            if row is not None:
+                self._flash_expert_rows[f"layers.{layer.layer_idx}.mlp.experts"] = row
         self.dfly_enabled = (
             vllm_config.speculative_config is not None
             and vllm_config.speculative_config.method == "dfly"
@@ -355,6 +369,7 @@ class HYV4FlashModel(HYV4ModelWithFactories):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         parameters = dict(self.named_parameters())
         loaded: set[str] = set()
+        placements = getattr(self, "_flash_expert_rows", {})
         for name, value in weights:
             engram = re.fullmatch(r"layers\.(\d+)\.engram_layer\.(.+)", name)
             if engram is not None:
@@ -392,6 +407,7 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 if target not in parameters:
                     raise ValueError(f"Unknown Flash expert weight: {name}")
                 parameter = parameters[target]
+                placement = placements.get(prefix)
                 if expert_id is None:
                     # Shape metadata is [experts, 2], unlike rank-3 payloads
                     # and channel scales. Preserve each expert's size pair.
@@ -410,7 +426,10 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 for index in expert_ids:
                     if not 0 <= index < self.config.num_experts:
                         raise ValueError(f"Expert index out of range: {name}")
+                    # Packed checkpoint tensors are indexed by logical ID.
+                    # Core's EP owner check and our shard audit use physical IDs.
                     tensor = value[index] if expert_id is None else value
+                    physical_id = index if placement is None else placement[index]
                     if suffix == "_shape":
                         if len(shards) != 1:
                             raise ValueError(
@@ -432,11 +451,11 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                             piece,
                             target,
                             shard_id=shard,
-                            expert_id=index,
+                            expert_id=physical_id,
                             return_success=True,
                         )
                         if success:
-                            self._record_part(target, (index, shard))
+                            self._record_part(target, (physical_id, shard))
                             loaded.add(target)
                 continue
             if name.endswith((".hc_fn", ".hc_head_fn")):

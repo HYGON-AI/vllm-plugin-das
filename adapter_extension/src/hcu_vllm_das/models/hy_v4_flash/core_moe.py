@@ -214,6 +214,13 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 from hcu_vllm_das.models.hy_v4_flash.fused_routing import bind_native_fused_router
 
                 bind_native_fused_router(self.experts.router, quant_config)
+                if native_ht or native_ll:
+                    from .flash_static_routing import bind_static_routing
+
+                    bind_static_routing(
+                        self.experts, current, prefix, self.expert_bias.device,
+                        decoder=native_ll,
+                    )
         # W4A8's eager reference combines router slots in deterministic score
         # order. This is an instance-local Core router, not a global patch.
         if getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference":
