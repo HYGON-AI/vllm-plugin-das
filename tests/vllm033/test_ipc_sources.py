@@ -40,13 +40,14 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 1)
     threads = []
 
-    def start(fmt="auto", fallback=False, mode="copy", rank=0):
+    def start(fmt="auto", fallback=False, mode="copy", rank=0, draft=False):
         producer = NS(**vars(runtime))
         producer.load_config = LoadConfig(load_format=fmt)
-        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused")
+        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused", is_draft=draft)
         owner.model = owner.get_model()
         client = ipc_loader.IpcModelLoader(LoadConfig(
-            load_format="ipc_cache", model_loader_extra_config={"mode": mode, "fallback": fallback}
+            load_format="ipc_cache",
+            model_loader_extra_config={"mode": mode, "fallback": fallback, "is_draft": draft},
         ))
 
         runtime.load_config = client.load_config
@@ -1036,7 +1037,7 @@ def test_attention_bias_inconsistent_entries(pair, qkv, bias):
 def test_attention_bias_rejects_legacy_protocol(pair, qkv, monkeypatch, legacy, fallback):
     pair.config.hf_text_config.attention_bias = True
     _, client = pair.start(fallback=fallback)
-    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v10")
+    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v11")
     if fallback:
         model = client.load_model(pair.runtime, pair.config)
         torch.testing.assert_close(model.state_dict(), qkv(pair.config).state_dict())
@@ -1090,13 +1091,13 @@ def test_vision_bias_missing_is_distinct(pair, qkv, flag):
 def test_linear_bias_alias_validation():
     layer = torch.nn.Linear(2, 2)
     state = NS(aliases={"bias": "shared.bias"}, entries={"shared.bias": NS(kind="param")})
-    ipc_loader._check_linear_biases(layer, state)
+    ipc_loader._check_linear_layout(layer, state)
     state.entries["bias"] = NS(kind="param")
     with pytest.raises(CacheConfigMismatchError, match="bias"):
-        ipc_loader._check_linear_biases(layer, state)
+        ipc_loader._check_linear_layout(layer, state)
     state.entries.clear()
     with pytest.raises(CacheConfigMismatchError, match="bias"):
-        ipc_loader._check_linear_biases(layer, state)
+        ipc_loader._check_linear_layout(layer, state)
 
 
 @pytest.fixture
@@ -1389,3 +1390,196 @@ def test_rope_table_aliases_must_agree(pair, rotary):
     source.second = copy.deepcopy(source.first)
     with pytest.raises(CacheConfigMismatchError, match="RoPE"):
         check()
+
+
+@pytest.fixture(params=["qwen35", "gemma3"])
+def attention_pair(request, pair, linear_ipc, rotary, tmp_path, monkeypatch):
+    """Real Core QKV projections and rotary math, without the attention backend."""
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.models import gemma3, qwen3_next
+
+    qwen = request.param == "qwen35"
+    family = qwen3_next if qwen else gemma3
+    monkeypatch.setattr(family, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(family, "Attention", lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(family, "RowParallelLinear", lambda *a, **kw: torch.nn.Identity())
+    norm = "Qwen3NextRMSNorm" if qwen else "GemmaRMSNorm"
+    monkeypatch.setattr(family, norm, lambda *a, **kw: torch.nn.Identity())
+
+    text = pair.config.hf_text_config
+    text.hidden_size, text.num_attention_heads, text.num_key_value_heads = 16, 2, 1
+    text.head_dim, text.max_position_embeddings, text.rms_norm_eps = 8, 128, 1e-6
+    text.attention_bias, text.sliding_window, text.query_pre_attn_scalar = False, 64, 8
+    text.rope_parameters = {} if qwen else {
+        "sliding_attention": {"rope_theta": 10000},
+        "full_attention": {"rope_theta": 1000000},
+    }
+    path = tmp_path / "model.bin"
+    torch.save({k: torch.linspace(0, 1, n * 16).reshape(n, 16)
+                for k, n in zip("qkv", (32, 8, 8))}, path)
+
+    def select(option):
+        if qwen:
+            text.attn_output_gate = option
+        else:
+            order = ["sliding_attention", "full_attention"]
+            text.layer_types = order if option else order[::-1]
+
+    def create(config):
+        cfg = config.hf_text_config
+        if qwen:
+            return qwen3_next.Qwen3NextAttention(cfg, prefix="layers.0.self_attn")
+        return torch.nn.ModuleList([
+            gemma3.Gemma3Attention(cfg, 16, 2, 1, 8, 128, prefix=f"layers.{i}.self_attn")
+            for i in range(2)
+        ])
+
+    def load(model, config):
+        weights = torch.load(path, weights_only=True)
+        for layer in ([model] if qwen else model):
+            param = layer.qkv_proj.weight
+            for shard, data in weights.items():
+                param.weight_loader(param, data, shard)
+
+    disk = linear_ipc(create, load)
+
+    def start(**kwargs):
+        owner, client = pair.start(**kwargs)
+        rotary._ROPE_DICT.clear()
+        return owner, client
+
+    def forward(model):
+        positions = torch.tensor([0, 23])
+        if qwen:
+            qkv = model.qkv_proj(torch.ones(2, 16))[0]
+            return model._project_qkv_gate(qkv, positions)
+        return tuple(layer.rotary_emb.forward_native(
+            positions, torch.ones(2, 16), torch.ones(2, 8),
+        )[0] for layer in model)
+
+    return NS(qwen=qwen, select=select, start=start, disk=disk, forward=forward)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("producer", [False, True])
+@pytest.mark.parametrize("consumer", [False, True])
+def test_attention_routing(pair, attention_pair, monkeypatch, mode, fallback, producer, consumer):
+    case = attention_pair
+    case.select(producer)
+    owner, client = case.start(mode=mode, fallback=fallback)
+    case.select(consumer)
+    exports = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda model: exports.append(model) or export(model))
+    if producer != consumer and not fallback:
+        with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+            client.load_model(pair.runtime, pair.config)
+        assert not exports
+        return
+    model = client.load_model(pair.runtime, pair.config)
+    reference = case.forward(case.disk(pair.config))
+    torch.testing.assert_close(case.forward(model), reference)
+    assert bool(exports) == (producer == consumer)
+    assert (client._cache_key == owner.cache_key) == (producer == consumer)
+    if producer == consumer:
+        client.load_weights(model, pair.config)
+        torch.testing.assert_close(case.forward(model), reference)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("change", ["cached", "fresh", "during", "module"])
+def test_attention_routing_reload_is_atomic(pair, attention_pair, monkeypatch, mode, change):
+    case = attention_pair
+    case.select(True)
+    owner, client = case.start(mode=mode)
+    model = client.load_model(pair.runtime, pair.config)
+    if change == "module":
+        # Even a matching config must not authorize incompatible actual tensors.
+        if case.qwen:
+            owner.model.qkv_proj.weight = torch.nn.Parameter(torch.ones(32, 16))
+        else:
+            a, b = owner.model
+            a.rotary_emb, b.rotary_emb = b.rotary_emb, a.rotary_emb
+        with pytest.raises(CacheConfigMismatchError, match="qkv_proj.weight|RoPE"):
+            client.load_model(pair.runtime, pair.config)
+    elif change == "during":
+        handle = owner._handle_get_state
+
+        def respond(conn, request):
+            case.select(False)
+            handle(conn, request)
+
+        monkeypatch.setattr(owner, "_handle_get_state", respond)
+    else:
+        case.select(False)
+        if change == "fresh":
+            _, client = case.start(mode=mode)
+
+    tensors = [*model.parameters(), *model.buffers()]
+    with torch.no_grad():
+        for tensor in tensors:
+            tensor.fill_(7)
+    before = [tensor.detach().clone() for tensor in tensors]
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout|qkv_proj.weight|RoPE"):
+        client.load_weights(model, pair.config)
+    torch.testing.assert_close([*model.parameters(), *model.buffers()], before)
+
+
+@pytest.mark.parametrize("scope", ["text", "nested", "model", "vision"])
+def test_attention_routing_defaults_and_order(pair, scope):
+    from hcu_vllm_das.strict_preload.protocol import attention_layout
+
+    config = pair.config
+    values = {}
+    if scope == "text":
+        config.hf_text_config = values
+    elif scope == "model":
+        config.hf_config = values
+    else:
+        setattr(config.hf_config, "text_config" if scope == "nested" else "vision_config", values)
+    missing = attention_layout(config)
+    values["attn_output_gate"] = True
+    assert attention_layout(config) == missing
+    values["attn_output_gate"] = False
+    assert attention_layout(config) != missing
+    for field in ("layer_types", "mtp_layer_types", "mlp_layer_types", "sliding_windows",
+                  "hybrid_layer_ids", "partial_rotary_factors"):
+        values[field] = [1, 2, 1, 2]
+        prior = attention_layout(config)
+        values[field].reverse()
+        assert attention_layout(config) != prior
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_draft_inherited_layer_types(pair, qkv, monkeypatch, same):
+    # Mirror EagleCohere's use of absolute layer indices in a small CPU model.
+    text = pair.config.hf_text_config
+    text.attention_bias = False
+    text.layer_types = ["full_attention"]
+    pair.runtime.speculative_config = NS(draft_model_config=pair.config)
+    create = pair.loader.create_model
+    prefix = ["sliding_attention"]
+
+    def inherit(runtime, config):
+        cfg = config.hf_text_config
+        cfg.layer_types = prefix + cfg.layer_types
+        return create(runtime, config)
+
+    pair.loader.create_model = inherit
+    monkeypatch.setattr(ipc_loader.native, "initialize_model",
+                        lambda **kw: inherit(pair.runtime, kw["model_config"]))
+    _, client = pair.start(draft=True)
+    text.layer_types = ["full_attention"]
+    if not same:
+        prefix[:] = ["full_attention"]
+        with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+            client.load_model(pair.runtime, pair.config)
+        return
+    model = client.load_model(pair.runtime, pair.config)
+    client.load_weights(model, pair.config)
+    text.layer_types.reverse()
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+        client.load_weights(model, pair.config)

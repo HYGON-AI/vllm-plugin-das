@@ -20,7 +20,8 @@ from .model import prepare_ple, private_buffers
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
     attention_layout, bias_layout, changed_biases, embedding_layout, hash_checkpoint,
-    model_identity, multimodal_layout, pp_layer_range, secondary_identity, secondary_sources,
+    model_identity, multimodal_layout, pp_layer_range, rotary_signature,
+    secondary_identity, secondary_sources,
 )
 
 logger = init_logger(__name__)
@@ -70,7 +71,12 @@ def export_entries(
             aliases[name] = canonical
             return
         canonical_by_id[id(tensor)] = name
-        entries[name] = TensorEntry.from_tensor(tensor, kind)
+        entry = TensorEntry.from_tensor(tensor, kind)
+        if kind == "buffer":
+            prefix, _, leaf = name.rpartition(".")
+            if "cos_sin_" in leaf:
+                entry.rotary_signature = rotary_signature(model.get_submodule(prefix))
+        entries[name] = entry
 
     for name, param in model.named_parameters(remove_duplicate=False):
         _add(name, param, "param")
@@ -139,6 +145,10 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             with device:
                 model = loader.create_model(config, self.model_config)
             check_ipc_quant_support(model)
+            if self.cache_key.is_draft:
+                # EagleCohere prepends the target layer types during construction.
+                # Compare both the original request and the resolved draft layout.
+                self._draft_layout = attention_layout(self.model_config)
             primary = PrimarySource.from_model(model)
             self.cache_key = replace(
                 self.cache_key, primary=primary, checkpoint=self._checkpoint(primary),
@@ -160,7 +170,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if self._secondary_identity(model) != self.cache_key.secondary_weights:
             raise RuntimeError("Secondary weights changed during preload")
         key = self.cache_key
-        if attention_layout(self.model_config) != key.attention_layout:
+        if attention_layout(self.model_config) != getattr(self, "_draft_layout", key.attention_layout):
             raise RuntimeError("attention_layout changed during preload")
         if changed := changed_biases(bias_layout(self.model_config), key.linear_biases):
             raise RuntimeError(f"{changed} changed during preload")
@@ -219,9 +229,13 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if not isinstance(client_key, WeightCacheKey):
             send_msg(conn, {"status": "error", "message": "Missing cache_key"})
             return
-        mismatched = self.cache_key.mismatched_fields(client_key)
+        key = self.cache_key
+        resolved = getattr(self, "_draft_layout", key.attention_layout)
+        if key.is_draft and request.get("is_reload"):
+            key = replace(key, attention_layout=resolved)
+        mismatched = key.mismatched_fields(client_key)
         if ("attention_layout" not in mismatched
-                and attention_layout(self.model_config) != self.cache_key.attention_layout):
+                and attention_layout(self.model_config) != resolved):
             mismatched.append("attention_layout")
         current = (client_key.linear_biases if "linear_biases" in mismatched
                    else bias_layout(self.model_config))
@@ -269,6 +283,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 "aliases": aliases,
                 "attrs": export_model_attrs(self.model),
                 "loaded_rope_hash": loaded_rope,
+                "loaded_attention_layout": resolved,
                 "gpu_uuid": gpu_uuid,
                 "daemon_generation": self.generation,
             },

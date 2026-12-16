@@ -39,7 +39,7 @@ Each PP rank checks the total layer count and the local start and end
 indices calculated by Core. Equivalent splits share a key. A different
 range fails before tensor export, allowing disk fallback when configured.
 
-The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v11` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v12` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
 Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
@@ -49,9 +49,14 @@ format survives a stale cache or failed mapping. Failed construction
 restores the previous Attention and MoE registrations before any disk retry.
 
 The key also checks attention geometry, including query and KV head counts,
-head widths and rotary dimensions. A packed QKV shape alone cannot distinguish
-these layouts. Before mapping or reloading, the consumer compares Core's
-post-construction RoPE fingerprint, non-persistent table shapes and aliases.
+head widths, output gating and ordered layer types. The Qwen3.5 output gate
+defaults to enabled. A change in Gemma3 layer order can swap local and global
+RoPE tables of identical shape. Draft models that inherit the target layer
+order must also agree after construction.
+
+Before mapping or reloading, the consumer checks unquantized QKV projection
+shapes and compares Core's post-construction RoPE fingerprint, per-layer
+rotary parameters, non-persistent table shapes and aliases.
 IPC construction uses a private RoPE cache so a failed attempt cannot leave
 meta tensors for a disk retry or overwrite tables owned by an existing model.
 

@@ -26,7 +26,7 @@ from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
-    embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range,
+    embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range, rotary_signature,
 )
 
 logger = init_logger(__name__)
@@ -95,8 +95,8 @@ def _check_rotary_buffers(model, state, model_config):
             entry = state.entries.get(canonical)
             if (entry is None or entry.kind != "buffer"
                     or (name in state.aliases and name in state.entries)
-                    or entry.buffer_shape != tuple(buf.shape)
-                    or (entry.cpu_tensor is not None and entry.cpu_tensor.shape != buf.shape)):
+                    or not entry.matches_shape(buf)
+                    or ("cos_sin_" in leaf and entry.rotary_signature != rotary_signature(module))):
                 raise CacheConfigMismatchError(f"IPC RoPE buffer mismatch for {name}")
     for name, buf in expected.items():
         if name in state.aliases and expected.get(state.aliases[name]) is not buf:
@@ -106,9 +106,11 @@ def _check_rotary_buffers(model, state, model_config):
             raise CacheConfigMismatchError(f"Unexpected IPC RoPE buffer {name}")
 
 
-def _check_linear_biases(model, state):
+def _check_linear_layout(model, state):
     """Core can register an extra bias or materialize a missing meta parameter."""
-    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+    from vllm.model_executor.layers.linear import (
+        LinearBase, QKVParallelLinear, UnquantizedLinearMethod,
+    )
 
     for prefix, layer in model.named_modules(remove_duplicate=False):
         plain = isinstance(layer, LinearBase) and isinstance(
@@ -116,18 +118,23 @@ def _check_linear_biases(model, state):
         )
         if not plain and not isinstance(layer, torch.nn.Linear):
             continue
-        name = f"{prefix}.bias" if prefix else "bias"
-        canonical = state.aliases.get(name, name)
-        entry = state.entries.get(canonical)
-        if getattr(layer, "bias", None) is None:
-            valid = name not in state.entries and name not in state.aliases
-        else:
-            valid = (
-                entry is not None and entry.kind == "param"
-                and not (name in state.aliases and name in state.entries)
-            )
-        if not valid:
-            raise CacheConfigMismatchError(f"IPC linear bias mismatch for {name}")
+        # Core can replace parameters by name even if their shapes differ.
+        # Quantized projections may use a post-processed storage layout.
+        qkv = plain and isinstance(layer, QKVParallelLinear)
+        for leaf in (("weight", "bias") if qkv else ("bias",)):
+            name = f"{prefix}.{leaf}" if prefix else leaf
+            target = getattr(layer, leaf, None)
+            entry = state.entries.get(state.aliases.get(name, name))
+            if target is None:
+                valid = name not in state.entries and name not in state.aliases
+            else:
+                valid = (
+                    entry is not None and entry.kind == "param"
+                    and not (name in state.aliases and name in state.entries)
+                    and (not qkv or entry.matches_shape(target))
+                )
+            if not valid:
+                raise CacheConfigMismatchError(f"IPC linear parameter mismatch for {name}")
 
 
 def _check_embedding_aliases(model, state, model_config, *, initial=False):
@@ -287,7 +294,7 @@ class IpcModelLoader(native.IpcModelLoader):
         if target is not None:
             self._check_sources(model, model_config, cache_key)
             _check_rotary_buffers(model, state, model_config)
-            _check_linear_biases(model, state)
+            _check_linear_layout(model, state)
             _check_embedding_aliases(model, state, model_config)
         return state
 
@@ -318,9 +325,15 @@ class IpcModelLoader(native.IpcModelLoader):
 
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
+            if self._cache_key.is_draft:
+                if not state.loaded_attention_layout:
+                    raise CacheConfigMismatchError("Missing resolved draft attention_layout")
+                self._cache_key = replace(
+                    self._cache_key, attention_layout=state.loaded_attention_layout,
+                )
             self._check_sources(model, self._mapping_config, self._cache_key)
             _check_rotary_buffers(model, state, self._mapping_config)
-            _check_linear_biases(model, state)
+            _check_linear_layout(model, state)
             _check_embedding_aliases(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
         if self._config is not None:
@@ -464,6 +477,7 @@ class IpcModelLoader(native.IpcModelLoader):
             attrs=response.get("attrs", {}),
             daemon_generation=generation,
             loaded_rope_hash=response.get("loaded_rope_hash"),
+            loaded_attention_layout=response.get("loaded_attention_layout"),
             watch_socket=watch,
         )
 

@@ -24,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# Older producers ignore unknown key fields, including attention geometry.
+# Older producers ignore unknown key fields, including layer routing.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v11"
+GET_STATE = "hcu_get_state_v12"
 RELEASE = "hcu_release_v1"
 
 
@@ -258,12 +258,26 @@ def attention_layout(config) -> str:
         "linear_value_head_dim", "global_head_dim", "num_global_key_value_heads",
         "dual_chunk_attention_config", "max_position_embeddings", "mrope_positions_factor",
         "rotary_emb_interleaved", "rope_local_theta", "layer_rope_theta", "no_rope_layers",
+        "partial_rotary_factors", "rotary_emb_dim", "attn_rotary_emb",
+        # Order is significant even when all projection and table sizes match.
+        "layer_types", "mlp_layer_types", "mtp_layer_types", "mtp_mlp_layer_types",
+        "hybrid_layer_pattern", "hybrid_layer_ids", "hybrid_override_pattern",
+        "mtp_hybrid_override_pattern", "full_attention_interval", "attention_type",
+        "sliding_window", "sliding_windows", "sliding_window_size", "sliding_window_pattern",
+        "interleaved_sliding_window", "mtp_sliding_windows", "qk_normalization",
+        "use_qk_norm", "qk_norm", "use_head_wise_attn_gate",
     )
     layout = {}
     for scope, cfg in _config_scopes(config):
         if cfg is None:
             continue
         values = {}
+        # Qwen3NextAttention doubles Q width by default. Omit that default
+        # from the fingerprint so missing and explicit True are equivalent.
+        gate = (cfg.get("attn_output_gate", True) if isinstance(cfg, dict)
+                else getattr(cfg, "attn_output_gate", True))
+        if gate is not True:
+            values["attn_output_gate"] = gate
         # Core hashes text rope_parameters (including rotary dimensions)
         # separately because constructors can normalize them in place.
         names = fields + ("rope_parameters",) if scope == "vision" else fields
@@ -435,11 +449,23 @@ class WeightCacheKey(native.WeightCacheKey):
         )
 
 
+def rotary_signature(module) -> tuple:
+    """Identify the actual table selected by a layer, without reading device data."""
+    cls = type(module)
+    # Distinct layers can select different theta values from the same config.
+    fields = ("head_size", "rotary_dim", "base", "is_neox_style", "scaling_factor",
+              "mrope_section", "mrope_interleaved", "mrope_positions_factor")
+    return (cls.__module__, cls.__qualname__, *(
+        normalize_value(getattr(module, field, None)) for field in fields
+    ))
+
+
 @dataclass
 class TensorEntry(native.TensorEntry):
     host_weight: HostWeightHandle | None = None
-    # Validate device buffers before rebuilding a single IPC handle.
-    buffer_shape: tuple[int, ...] | None = None
+    # Validate layouts before rebuilding a single device handle.
+    tensor_shape: tuple[int, ...] | None = None
+    rotary_signature: tuple | None = None
 
     @classmethod
     def from_tensor(cls, tensor, kind):
@@ -448,9 +474,13 @@ class TensorEntry(native.TensorEntry):
             if handle is not None:
                 return cls(kind=kind, host_weight=handle)
         entry = super().from_tensor(tensor, kind)
-        if kind == "buffer":
-            entry.buffer_shape = tuple(tensor.shape)
+        entry.tensor_shape = tuple(tensor.shape)
         return entry
+
+    def matches_shape(self, target):
+        return self.tensor_shape == tuple(target.shape) and (
+            self.cpu_tensor is None or self.cpu_tensor.shape == target.shape
+        )
 
     def rebuild(self, device_index):
         if self.host_weight is not None:
@@ -471,5 +501,7 @@ class WeightCacheState(NamedTuple):
     """Identity binding subsequent control requests to the exporting daemon."""
     watch_socket: socket.socket | None = None
     """Local duplicate of the original state connection, never serialized."""
+    loaded_attention_layout: str | None = None
+    """A draft can inherit the target's layer order during construction."""
     loaded_rope_hash: str | None = None
     """Core's RoPE fingerprint after the producer constructed the model."""
