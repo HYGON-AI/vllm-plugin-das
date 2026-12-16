@@ -84,11 +84,15 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
-    if mode.startswith(('trial_', 'render_', 'segment_')):
+    if mode.startswith(('trial_', 'render_', 'segment_', 'fix_')):
         from run_candidate import setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         r,expected=setup(mode.split('_')[1],buckets[0])
         require(r==name and options==expected, 'unverified trial environment')
+        if name=='p':
+            require(options.get('HY4_P_STORAGE_FIX')=='1', 'P trial must use the storage fix')
+            save(path/'adapter.json',reference='f23d076',patch='f610f2e2',source=options['PYTHONPATH'].split(':')[0],
+                 description='PCP16 caller-owned attention output for piecewise graph replay')
     else:
         require(set(options) <= {'HY4_D_BUDGET','HY4_D_ROUTE'},'unexpected switch')
     for key,val in options.items():

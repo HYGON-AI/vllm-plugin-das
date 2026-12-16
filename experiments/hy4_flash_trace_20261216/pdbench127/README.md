@@ -72,3 +72,12 @@ tokenizer.json 的第一层隔离每组一至三个数字。选择数字后紧�
 - parallel_chat.py 使用有界 8 线程池，禁用嵌套 Rayon。在原有聊天模板渲染结束后处理完整的文本，所有请求独立。check_chat.py 验证两个桶各十条长请求、串并行一致性和回退条件。check_vllm_chat.py 经过容器内的 vLLM 模板入口检查另一个并发的两条样本。chat_cpu.jsonl、chat_vllm_checks.txt 保存原始记录。所有这些耗时是离线 CPU 对照。
 - segment_bin 目录下包含 parallel_encode.py、parallel_chat.py 和名为 vllm 的 segment_vllm 可执行入口，哈希见 segment_bin.json。psegment 只有单 P 实验启用，运行前重新核对可执行入口，基线、D 和用户目录中的主代码都不变。
 - paired_stats.py 只读已完成的 16 份 trace，写到独立 trace_check 目录。按卡均值报告，各 kernel 时间可能重叠。统计空隙时取各流时间区间的并集。
+
+## 256K 单 P 短尾批次修复
+
+12 月 17 日 01:30，原基线完成并发 1 至 6 共 960 条。并发 7 预热期间，两个进程报 VMFault，客户端失去连接，后续未产生完整 result.json，不能把前六档当整组基线。原始记录在 base256k/p/services/p16/server.log，客户脚本和客户端未改动。
+
+- 调度记录有两条输入 103572、已缓存 103424 的请求，各剩 148 token。KV 占用约 4.47%，无抢占。
+- 两个进程的第一份驱动记录都出现 triton_poi_fused_dynamic_scaled_int8_quant_mul_sigmoid_0。编译缓存显示该段读取 attention 的输出，计算 out 乘 sigmoid(gate)。两份记录均显示第二个指针没有对应的分配记录。元素总量 524288 等于 32 行乘 16384 列，符合分段图补齐后的规模。工作进程异常发生在客户端零成功导致工具报除零之前。
+- 直接返回的注意力输出来自图外的动态分配，分段回放的后续消费者要求输入位置保持不变。f610f2e2 在此模式切回由调用方分配的原路径，保留原本的 MLA 和 MegaMoE。尚需完整回放检查稳定性。修复没有把握解决所有可能的 VMFault。
+- make_fix.sh 将 f23d076 与该修复组合，校验实际加载模块，127 上 12 项 CPU 合同测试结果见 attention_cpu_tests.txt。pfix 使用原参数单独测试。此后的 P 参数实验都保留这个修复，ppacked 和 pcompact 另通过 make_combined.sh 保留已隔离的实验代码。D 的加载方式不变。

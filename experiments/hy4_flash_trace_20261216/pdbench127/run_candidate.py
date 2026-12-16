@@ -8,6 +8,7 @@ import signal
 import controller as ct
 
 CHOICES={
+   'pfix':('p','HY4_P_STORAGE_FIX','1'),
    'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
    'prender':('p','HY4_RENDER_THREADS','4'),
    'drender':('d','HY4_RENDER_THREADS','4'),
@@ -20,11 +21,21 @@ CHOICES={
 PIN='5eb297653303930683f4d430ddf24cc816a1820b1fb26f198908746ac7756006'
 
 
-def inventory():
-    root=ct.N/'variants'/'trace2f183ee'
+FIX_PIN='03f7cde13ce859eb2422a352c0371247f51fb8d79226d42b0b589e968f599226'
+
+
+COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
+
+
+def inventory(fix=False,combined=False):
+    root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
+    pin=FIX_PIN if fix else PIN
+    if combined:
+        root=ct.N/'variants'/'p_trace_fix_20261217'
+        pin=COMBINED_PIN
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
-    ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==PIN,'unknown adapter inventory')
+    ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
     data=json.loads(files.read_text())
     for f,s in data.items():
         item=root/f
@@ -70,8 +81,12 @@ def setup(choice,bucket):
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
     if flag=='HY4_SEGMENTED_PROMPT':
         opts.update(segmented_env())
-    elif flag!='HY4_RENDER_THREADS':
+    elif role=='d' and flag!='HY4_RENDER_THREADS':
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+    if role=='p':
+        combined=choice in ('pcompact','ppacked')
+        opts['PYTHONPATH']=str(inventory(fix=True,combined=combined))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+        opts['HY4_P_STORAGE_FIX']='1'
     if choice=='pcompact':
         opts['HY4_COMPACT_TRIAL']='1'
     if role=='d':
@@ -88,6 +103,8 @@ def main():
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
     prefix='segment_' if 'HY4_SEGMENTED_PROMPT' in opts else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    if args.choice=='pfix':
+        prefix='fix_'
     tag=prefix+args.choice+'_'+args.bucket
     checked_stage(tag)
     ct.say('Candidate',tag,opts)
@@ -96,7 +113,15 @@ def main():
     signal.signal(signal.SIGINT,ct.cancel_session)
     ct.checkpoint()
     ref=ct.N/('base'+args.bucket)/role/'progress.json'
-    ct.require(json.loads(ref.read_text())['results'][args.bucket]['complete'],'no baseline')
+    if args.choice=='pfix' and args.bucket=='256k':
+        ct.require(ref.is_file() and not json.loads(ref.read_text())['results'][args.bucket]['complete'],
+                   'expected the failed first scan')
+        ct.require('KERNEL VMFault' in (ref.parent/'services/p16/server.log').read_text(errors='ignore'),
+                   'unexpected failure')
+    else:
+        if role=='p' and args.bucket=='256k':
+            ref=ct.N/'fix_pfix_256k/p/progress.json'
+        ct.require(json.loads(ref.read_text())['results'][args.bucket]['complete'],'no baseline')
     with (ct.HERE/'kit.lock').open('a') as lock:
         ct.fcntl.flock(lock,ct.fcntl.LOCK_EX|ct.fcntl.LOCK_NB)
         ct.checkpoint()

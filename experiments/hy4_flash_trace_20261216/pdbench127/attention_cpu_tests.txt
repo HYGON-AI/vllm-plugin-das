@@ -1,0 +1,18 @@
+test_real_production_op_fake_fullgraph_and_live_metadata_in_isolated_cpu_child (__main__.NativeAttentionBoundaryContracts.test_real_production_op_fake_fullgraph_and_live_metadata_in_isolated_cpu_child) ... ATTENTION_CPU_RESULT={"torch": "2.13.0", "core": "0.33.0", "production_module": "/model_copy/chenhw5_hy4_night_20261216/variants/attn_f610f2e2/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/attention.py", "schema": "vllm::hcu_hyv4_flash_indexer_and_attn(Tensor hidden_states, Tensor q_c, Tensor positions, Tensor q, Tensor kv_c_normed, Tensor k_pe, Tensor(a6!) out, str layer_name) -> ()", "graphs": 1, "runtime_calls": 4, "effective_splitting_ops": ["vllm::unified_attention_with_output", "vllm::unified_mla_attention_with_output", "vllm::mamba_mixer2", "vllm::mamba_mixer", "vllm::short_conv", "vllm::qwen4_exp_ple_short_conv", "vllm::qwen4_exp_qsa_with_output", "vllm::qwen4_exp_qsa_prepare_with_output", "vllm::linear_attention", "vllm::qwen_gdn_attention_core", "vllm::qwen_gdn_attention_core_fused_norm_packed", "vllm::gdn_attention_core_xpu", "vllm::olmo_hybrid_gdn_full_forward", "vllm::sparse_attn_indexer", "vllm::rocm_aiter_sparse_attn_indexer", "vllm::deepseek_v4_attention", "vllm::hpc_rope_norm_forward", "vllm::unified_kv_cache_update", "vllm::unified_mla_kv_cache_update", "vllm::hcu_hyv4_flash_indexer_and_attn"], "cudagraph_mode": "FULL_AND_PIECEWISE", "fake_context_reads": 0, "cuda_initialized": false, "scope": "real Torch/Core op; context and arithmetic owner are doubles; NOT GPU acceptance"}
+ok
+test_binder_does_not_change_non_compile_modes_and_owner_is_weak (__main__.PortableAttentionBoundaryContracts.test_binder_does_not_change_non_compile_modes_and_owner_is_weak) ... ok
+test_binder_materializes_core_defaults_before_appending (__main__.PortableAttentionBoundaryContracts.test_binder_materializes_core_defaults_before_appending) ... ok
+test_binder_preserves_explicit_splits_and_is_idempotent (__main__.PortableAttentionBoundaryContracts.test_binder_preserves_explicit_splits_and_is_idempotent) ... ok
+test_both_initializers_bind_after_mla_child_construction (__main__.PortableAttentionBoundaryContracts.test_both_initializers_bind_after_mla_child_construction) ... ok
+test_fake_has_no_context_events_or_tensor_effects (__main__.PortableAttentionBoundaryContracts.test_fake_has_no_context_events_or_tensor_effects) ... ok
+test_forward_calls_opaque_leaf_without_inline_metadata_or_events (__main__.PortableAttentionBoundaryContracts.test_forward_calls_opaque_leaf_without_inline_metadata_or_events) ... ok
+test_impl_and_fake_have_exact_mutating_void_signature (__main__.PortableAttentionBoundaryContracts.test_impl_and_fake_have_exact_mutating_void_signature) ... ok
+test_impl_resolves_current_context_layer_and_owner_inside_leaf (__main__.PortableAttentionBoundaryContracts.test_impl_resolves_current_context_layer_and_owner_inside_leaf) ... ok
+test_indexer_snapshot_event_and_consumer_stay_in_order_inside_leaf (__main__.PortableAttentionBoundaryContracts.test_indexer_snapshot_event_and_consumer_stay_in_order_inside_leaf) ... ok
+test_piecewise_gate_input_is_allocated_by_the_caller (__main__.PortableAttentionBoundaryContracts.test_piecewise_gate_input_is_allocated_by_the_caller) ... ok
+test_registration_is_production_op_with_only_out_mutable (__main__.PortableAttentionBoundaryContracts.test_registration_is_production_op_with_only_out_mutable) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 26.586s
+
+OK
