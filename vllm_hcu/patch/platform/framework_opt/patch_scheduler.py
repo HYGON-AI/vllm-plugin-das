@@ -37,6 +37,11 @@ def _install_pp_spec_decode_cadence(scheduler: type) -> None:
 
     @functools.wraps(original)
     def _update_after_schedule(self, scheduler_output):
+        # Both Core and AsyncScheduler account for the final verification
+        # width here. Adjust it before either advances its request counters.
+        prepare_imports = getattr(self, "_hcu_step5_prepare_imports", None)
+        if prepare_imports is not None:
+            prepare_imports(scheduler_output)
         original(self, scheduler_output)
         if not (
             self.use_v2_model_runner

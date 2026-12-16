@@ -1123,8 +1123,17 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _bind_step5_kv_admission(self, scheduler) -> None:
         state = self.connector_scheduler
-        if state is not None and state._needs_step5_aux and state.is_kv_consumer:
+        if state is None or not state._needs_step5_aux:
+            return
+        if state.is_kv_consumer:
             state._decode_scheduler = weakref.proxy(scheduler)
+            if (
+                getattr(scheduler, "use_v2_model_runner", False)
+                and scheduler.num_prefill_lookahead > 1
+            ):
+                scheduler._hcu_step5_prepare_imports = state._limit_imported_drafts
+        if state._is_hma_required:
+            state._retain_step5_replay_window(scheduler)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -1315,6 +1324,7 @@ class MooncakeConnectorScheduler:
             self._request_transfers: dict[ReqId, tuple[EngineId, TransferId]] = {}
             self._decode_scheduler = None
             self._import_headroom: dict[ReqId, int] = {}
+            self._draft_history: dict[ReqId, int] = {}
         self.block_size = vllm_config.cache_config.block_size
 
         assert vllm_config.kv_transfer_config
@@ -1359,6 +1369,71 @@ class MooncakeConnectorScheduler:
             cdiv(n_tokens, block_size) + 1 if n_tokens else 0
             for n_tokens, block_size in sw_sizes_tokens
         ]
+
+    def _limit_imported_drafts(self, output: SchedulerOutput) -> None:
+        """Verify only as many drafts as local MTP history can replay."""
+        history = self._draft_history
+        for rid in output.finished_req_ids:
+            history.pop(rid, None)
+        for rid in output.preempted_req_ids or ():
+            history.pop(rid, None)
+        for req in output.scheduled_new_reqs:
+            if req.req_id in self._imports:
+                # Mooncake transfers KV, not the drafter's previous inputs.
+                history[req.req_id] = 0
+        if not history:
+            return
+
+        drafts = output.scheduled_spec_decode_tokens
+        for rid, count in output.num_scheduled_tokens.items():
+            if rid not in history:
+                continue
+            tokens = drafts.get(rid, ())
+            real = count - len(tokens)
+            # If all K proposals are rejected, multi-module MTP reads K-1
+            # cached input rows. The first step has no local proposals.
+            available = history[rid]
+            keep = min(len(tokens), available + 1) if available else 0
+            if keep < len(tokens):
+                if keep:
+                    # AsyncScheduler can share a placeholder list across requests.
+                    drafts[rid] = tokens[:keep]
+                else:
+                    del drafts[rid]
+                output.num_scheduled_tokens[rid] = real + keep
+                output.total_num_scheduled_tokens -= len(tokens) - keep
+            # The draft cache is rewritten from this step's query only.
+            # A later short batch can reduce the valid history again.
+            history[rid] = real + max(0, keep - 1)
+
+    def _retain_step5_replay_window(self, scheduler) -> None:
+        """Retain the earliest attended page through prompt handoff."""
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+        for index, manager in enumerate(managers):
+            if not isinstance(manager, SlidingWindowManager):
+                continue
+            spec = manager.kv_cache_spec
+            page = manager.block_size
+            # Core prunes at N but restarts D at N-1. Keep the draft
+            # re-prefill margin as well. P does not know D's draft depth,
+            # so preserve one boundary page even without a local drafter.
+            extra = spec.extra_retained_tokens + 1
+            if self.is_kv_producer:
+                extra = max(extra, page)
+            manager.extra_retained_tokens = extra
+            if manager._max_admission_blocks_per_request is not None:
+                retained = replace(spec, extra_retained_tokens=extra)
+                manager._max_admission_blocks_per_request = (
+                    retained.max_admission_blocks_per_request(
+                        max_in_flight_tokens=self.vllm_config.max_in_flight_tokens,
+                        max_model_len=scheduler.max_model_len,
+                    )
+                )
+            # The retained interval can start at the last slot of a page.
+            width = manager.sliding_window - 1 + extra
+            self.blocks_per_sw[index] = cdiv(width + page - 1, page)
 
     def get_sw_clipped_blocks(
         self,
@@ -2739,6 +2814,16 @@ class MooncakeConnectorWorker:
                 elif n_local > n_remote:
                     # Partial prefix cache hit: just read uncomputed blocks.
                     local_group = local_group[-n_remote:] if n_remote > 0 else []
+                if (
+                    getattr(self, "_step5_pd", False)
+                    and isinstance(group_specs[group_index].kv_cache_spec, SlidingWindowSpec)
+                    and NULL_BLOCK_ID in local_group
+                ):
+                    # An older producer or incompatible retention policy can
+                    # leave a placeholder at the front of the requested suffix.
+                    err_msg = "Step5 sliding-window transfer requires a released KV page"
+                    has_block_error = True
+                    break
                 local_block_ids_by_group.append(local_group)
                 remote_block_ids_by_group.append(remote_group)
 
