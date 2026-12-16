@@ -368,6 +368,112 @@ def test_draft_linear_override(monkeypatch):
         assert (layer.scheme.args["input_quant"] is None) == (stage == 2)
 
 
+def _draft_with_overrides(monkeypatch, targets, *, reverse=False, ignore=()):
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    cfg = _linear_quant_config(monkeypatch, list(ignore))
+    base = cfg.quant_config.target_scheme_map["Linear"]
+    override = dict(base, input_activations=None)
+    rules = {"re:.*": base, **dict.fromkeys(targets, override)}
+    cfg.quant_config.target_scheme_map = dict(reversed(rules.items())) if reverse else rules
+    return dec._config(cfg, draft=True).quant_config
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("prefix,targets", [
+    ("draft.model.layers.45.attn.wq_b", ["model.mtp.2.attn.wq_b"]),
+    ("draft.model.layers.45.attn.wq_b", ["mtp.2.attn.wq_b"]),
+    ("draft.model.layers.45.attn.wq_b", ["draft.model.layers.45.attn.wq_b"]),
+    ("model.main_proj", ["mtp.0.main_proj"]),
+    ("model.layers.43.ffn.shared_experts.down_proj", ["model.mtp.0.ffn.shared_experts.w2"]),
+    ("model.layers.45.attn.fused_wqa_wkv", ["mtp.2.attn.wq_a", "model.mtp.2.attn.wkv"]),
+    ("model.layers.44.ffn.shared_experts.gate_up_proj",
+     ["mtp.1.ffn.shared_experts.w1", "mtp.1.ffn.shared_experts.w3"]),
+])
+def test_draft_exact_before_regex(monkeypatch, prefix, targets, reverse):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    draft = _draft_with_overrides(monkeypatch, targets, reverse=reverse)
+    original = list(draft.target_scheme_map)
+    for name in (prefix, "model.layers.43.attn.wq_b", prefix):
+        layer = object.__new__(ColumnParallelLinear)
+        draft.get_quant_method(layer, name)
+        assert (layer.scheme.args["input_quant"] is None) == (name == prefix)
+    assert list(draft.target_scheme_map) == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("targets", [
+    ["model.mtp.2.attn.wq_a"],
+    ["mtp.2.attn.wkv"],
+])
+def test_draft_regex_cannot_mask_partial_shard(monkeypatch, reverse, targets):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    draft = _draft_with_overrides(monkeypatch, targets, reverse=reverse)
+    with pytest.raises(ValueError, match="shards"):
+        draft.get_quant_method(object.__new__(MergedColumnParallelLinear),
+                               "draft.model.layers.45.attn.fused_wqa_wkv")
+
+
+def test_draft_shard_exclusions_across_aliases(monkeypatch):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear, UnquantizedLinearMethod
+
+    draft = _draft_with_overrides(monkeypatch, ["model.mtp.2.attn.fused_wqa_wkv"],
+                                  ignore=["mtp.2.attn.wq_a", "model.mtp.2.attn.wkv"])
+    method = draft.get_quant_method(object.__new__(MergedColumnParallelLinear),
+                                    "model.layers.45.attn.fused_wqa_wkv")
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+@pytest.mark.parametrize("other", ["model.mtp.2.attn.wq_b", "model.layers.45.attn.wq_b"])
+def test_draft_conflicting_exact_aliases(monkeypatch, other):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    draft = _draft_with_overrides(monkeypatch, ["mtp.2.attn.wq_b"])
+    draft.target_scheme_map[other] = draft.target_scheme_map["re:.*"]
+    with pytest.raises(ValueError, match="Conflicting"):
+        draft.get_quant_method(object.__new__(ColumnParallelLinear), "model.layers.45.attn.wq_b")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("alias", ["mtp.2", "model.mtp.2", "model.layers.45"])
+def test_draft_expert_exact_before_regex(monkeypatch, reverse, alias):
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    name = f"{alias}.ffn.experts.7.w2"
+    draft = _draft_with_overrides(monkeypatch, [name], reverse=reverse)
+    layer = object.__new__(dec.RoutedExperts)
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = "w1", "w3", "w2"
+    layer.moe_config = NS(num_logical_experts=8)
+    monkeypatch.setattr(dec, "create_channel_fp8_moe_method", lambda *a: pytest.fail("unsafe scheme"))
+    with pytest.raises(ValueError, match="Channel-FP8") as exc:
+        draft.get_quant_method(layer, "model.layers.45.ffn.experts")
+    assert name in str(exc.value)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_draft_regex_ambiguity_and_ignore(monkeypatch, reverse):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
+
+    raw = "mtp.2.attn.wq_b"
+    prefix = "model.layers.45.attn.wq_b"
+    draft = _draft_with_overrides(monkeypatch, [r"re:^mtp\.2\.attn\.wq_b$"], reverse=reverse)
+    with pytest.raises(ValueError, match="Conflicting"):
+        draft.get_quant_method(object.__new__(ColumnParallelLinear), prefix)
+    # Equivalent exact aliases outrank both regexes, even with an implicit format.
+    rules = draft.target_scheme_map
+    rules[raw] = dict(rules["re:.*"], input_activations=None)
+    rules[f"model.{raw}"] = dict(rules[raw], format=draft.quant_format)
+    layer = object.__new__(ColumnParallelLinear)
+    draft.get_quant_method(layer, prefix)
+    assert layer.scheme.args["input_quant"] is None
+    assert layer.scheme.args["layer_name"] == prefix
+    draft.ignore = [prefix]
+    method = draft.get_quant_method(object.__new__(ColumnParallelLinear), prefix)
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
 def test_draft_and_target_use_private_decoder():
     from hcu_vllm_das.models import dsv4_decode as dec
 

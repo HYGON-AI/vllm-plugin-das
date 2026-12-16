@@ -14,8 +14,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm
     scaled_mm_kernel,
     triton_scaled_mm,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
-from vllm.model_executor.layers.quantization.utils.config_utils import find_matching_patterns
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
 from vllm.models.deepseek_v4.amd import dspark, rocm
 from vllm.models.deepseek_v4.amd import model as core
@@ -29,8 +27,8 @@ from ..hy4_constructor import bind_constructor
 from ..quantization.channel_fp8_moe import create_channel_fp8_moe_method
 from .dsv4_attention import _Indexer, _forward_mqa, _prefill
 from .dsv4_prefill import (
-    CompressedTensorsConfig, RoutedExperts, V4Gate, _expert_quant_args, _quant_prefixes,
-    _SplitProjection,
+    CompressedTensorsConfig, RoutedExperts, V4Gate, _expert_quant_args, _projection_scheme,
+    _quant_prefixes, _SplitProjection,
 )
 
 
@@ -49,40 +47,48 @@ def _draft_checkpoint_prefix(prefix, config):
     return f"mtp.{stage}.{suffix}"
 
 
-def _draft_linear_prefix(quant, layer, prefix, checkpoint):
+def _draft_linear_config(quant, layer, prefix, checkpoint):
+    # Import after CompressedTensorsConfig to avoid Core's transform import cycle.
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear import (
+        get_layer_partition_names,
+    )
+
     names = _quant_prefixes(prefix, checkpoint)
     if checkpoint.endswith(".shared_experts.down_proj"):
         raw = checkpoint.removesuffix("down_proj") + "w2"
         names += (raw, f"model.{raw}")
-    packed = quant.packed_modules_mapping
-    for name in names:
-        if should_ignore_layer(name, quant.ignore, packed):
-            return name
-    for name in names:
-        matches = find_matching_patterns(name, quant.target_scheme_map, packed)
-        if not any(matches):
-            continue
-        if len(matches) > 1:
-            base, _, module = name.rpartition(".")
-            scheme = quant.get_scheme_dict(layer, name)
-            for shard in packed[module]:
-                if quant.get_scheme_dict(layer, f"{base}.{shard}") != scheme:
-                    raise ValueError(f"Different DSpark quantization schemes for shards of {name}")
-        return name
-    return prefix
+
+    # A match on a fused name also applies to each shard. Resolve each shard
+    # separately so a broad regex cannot hide an override on just one weight.
+    partitions = [get_layer_partition_names(name, quant.packed_modules_mapping)
+                  for name in names]
+    schemes = [
+        _projection_scheme(quant, layer, tuple(dict.fromkeys(names + shards)))[1]
+        for shards in zip(*partitions, strict=True)
+    ]
+    if any(scheme != schemes[0] for scheme in schemes[1:]):
+        raise ValueError(f"Different DSpark quantization schemes for shards of {prefix}")
+
+    # Keep the real constructor prefix for Core's transform and kernel setup.
+    # A second lookup in the original map could select a different rule.
+    local = copy(quant)
+    local.ignore = []
+    local.target_scheme_map = {} if schemes[0] is None else {prefix: schemes[0]}
+    return local
 
 
 def _method(self, layer, prefix, *, draft=False):
     checkpoint = None
+    quant = self
     if draft and isinstance(layer, (LinearBase, RoutedExperts)):
         if isinstance(layer, RoutedExperts) and not prefix.endswith(".ffn.experts"):
             raise ValueError(f"Unexpected DSpark expert prefix: {prefix}")
         spec = get_current_vllm_config().speculative_config
         checkpoint = _draft_checkpoint_prefix(prefix, spec.draft_model_config.hf_config)
         if isinstance(layer, LinearBase):
-            prefix = _draft_linear_prefix(self, layer, prefix, checkpoint)
+            quant = _draft_linear_config(self, layer, prefix, checkpoint)
     if not isinstance(layer, RoutedExperts):
-        return CompressedTensorsConfig.get_quant_method(self, layer, prefix)
+        return CompressedTensorsConfig.get_quant_method(quant, layer, prefix)
     cfg = get_current_vllm_config()
     w, a = _expert_quant_args(self, layer, prefix, checkpoint=checkpoint)
     if scope.use_auto(cfg):

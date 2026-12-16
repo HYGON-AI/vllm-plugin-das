@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """V4 Flash PCP8. Keep native model, hash router, weight loop and MRV2 sampling."""
 from copy import copy
-from itertools import product
 from types import MethodType
 
 import torch
@@ -11,6 +10,8 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+from vllm.model_executor.layers.quantization.utils.config_utils import is_equal_or_regex_match
 from vllm.models.deepseek_v4.amd import model as core
 from vllm.models.deepseek_v41.amd.model import DeepseekV4MixtureOfExperts
 
@@ -49,29 +50,60 @@ def _quant_prefixes(prefix, checkpoint):
     return prefix, checkpoint, f"model.{checkpoint}"
 
 
+def _projection_scheme(config, layer, names):
+    """Resolve all names of one logical projection before Core picks a method."""
+    for name in names:
+        if should_ignore_layer(name, config.ignore):
+            return name, None
+
+    # CT prioritizes exact names over regexes, then falls back to the module
+    # class. Conflicting schemes at the same priority must not
+    # make the result depend on alias order or config group order.
+    targets = config.target_scheme_map
+    matches = [(name, name) for name in names if name in targets]
+    if not matches:
+        matches = [(name, rule) for rule in targets if rule.startswith("re:")
+                   for name in names if is_equal_or_regex_match(name, rule)]
+    if not matches:
+        return names[-1], config.get_scheme_dict(layer, names[-1])
+
+    def scheme(rule):
+        value = targets[rule]
+        if value.get("format") is None:
+            return dict(value, format=config.quant_format)
+        return value
+
+    name, rule = matches[0]
+    selected = scheme(rule)
+    for _, other in matches[1:]:
+        if scheme(other) != selected:
+            raise ValueError(f"Conflicting quantization rules for {name}: {rule} and {other}")
+    return name, selected
+
+
 def _expert_quant_args(config, layer, prefix, *, checkpoint=None):
     # Follow Core's CompressedTensorsMoEMethod projection matching. Both
     # target expansion and format resolution mutate the scheme map.
     local = copy(config)
     local.target_scheme_map = {k: v.copy() for k, v in config.target_scheme_map.items()}
     local._add_fused_moe_to_target_scheme_map()
-    # Core's V4 and DSpark loaders use w1/w3/w2 even when the fused
-    # layer advertises gate/up/down_proj. Check rules under both names.
-    projections = dict.fromkeys((
-        layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
-        "w1", "w3", "w2",
-    ))
-    # The checkpoint has logical experts only, independent of EP rank and
-    # the extra physical slots reserved by static EPLB.
+    # Group the loader's and the checkpoint's names by logical projection.
+    # Physical EPLB slots do not introduce additional checkpoint weights.
+    projections = (
+        dict.fromkeys((layer.ckpt_gate_proj_name, "w1")),
+        dict.fromkeys((layer.ckpt_up_proj_name, "w3")),
+        dict.fromkeys((layer.ckpt_down_proj_name, "w2")),
+    )
     scheme = None
     prefixes = _quant_prefixes(prefix, checkpoint)
-    for base, expert, projection in product(
-            prefixes, range(layer.moe_config.num_logical_experts), projections):
-        name = f"{base}.{expert}.{projection}"
-        current = local.get_scheme_dict(layer, name)
-        if current is None or (scheme is not None and current != scheme):
-            raise ValueError(f"{name} does not share the fused Channel-FP8 scheme")
-        scheme = current
+    for expert in range(layer.moe_config.num_logical_experts):
+        for aliases in projections:
+            names = tuple(f"{base}.{expert}.{part}" for base in prefixes
+                          for part in aliases)
+            name, current = _projection_scheme(local, layer, names)
+            if current is None or (scheme is not None and current != scheme):
+                raise ValueError(f"{name} does not share the fused Channel-FP8 scheme")
+            scheme = current
     if scheme is None:
         raise ValueError(f"{prefix} requires at least one logical Channel-FP8 expert")
     w, a = scheme.get("weights"), scheme.get("input_activations")
