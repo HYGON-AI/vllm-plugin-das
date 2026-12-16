@@ -32,6 +32,28 @@ def test_auto_rejects_weight_updates_before_mutation(operation):
     validate_model_weight_update(layer, operation=operation)
 
 
+@pytest.mark.parametrize("missing", ["validator", "inplace", "quant_method"])
+def test_auto_requires_core_preflight_before_packing(monkeypatch, missing):
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload import inplace, utils
+    from hcu_vllm_das.moe import deepep_auto
+    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
+
+    owner, name = {
+        "validator": (utils, "validate_model_weight_update"),
+        "inplace": (inplace, "validate_model_weight_update"),
+        "quant_method": (QuantizeMethodBase, "validate_weight_update"),
+    }[missing]
+    monkeypatch.delattr(owner, name)
+    method = object.__new__(HcuDSV41ChannelFP8MoEMethod)
+    method._backend_mode = "auto"
+    method._packed = None
+    with patch.object(deepep_auto, "build_auto_kernel") as build:
+        with pytest.raises(RuntimeError, match="weight update preflight"):
+            method.process_weights_after_loading(None)
+        build.assert_not_called()
+
+
 @pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.33.0"])
 def test_activation_rejects_foreign_release_before_publication(monkeypatch, version):
     from hcu_vllm_das import dsv4_activation

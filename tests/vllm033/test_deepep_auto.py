@@ -368,6 +368,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     from hcu_vllm_das.moe import channel_fp8_prepare, channel_fp8_runtime
     from vllm.model_executor.layers.fused_moe import modular_kernel
     from vllm.model_executor import utils as core_utils
+    from vllm.v1.worker.workspace import WorkspaceManager
     from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 
     parallel = FusedMoEParallelConfig(
@@ -377,7 +378,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     )
     moe = FusedMoEConfig(
         num_experts=256, experts_per_token=6, hidden_dim=4096,
-        intermediate_size=2048, num_local_experts=32, num_logical_experts=256,
+        intermediate_size=2048, num_local_experts=32, num_logical_experts=256, max_num_tokens=8192,
         activation=MoEActivation.SILU, device="cpu", routing_method=None,
         moe_parallel_config=parallel, in_dtype=torch.bfloat16, moe_backend="deep_gemm",
     )
@@ -390,7 +391,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
         ), offload_config=SimpleNamespace(
             uva=SimpleNamespace(cpu_offload_gb=0),
             prefetch=SimpleNamespace(offload_group_size=0),
-        ), scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=8192),
+        ), scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=8192),
         speculative_config=None if tokens is None else SimpleNamespace(num_speculative_tokens=tokens),
     )
     layer = SimpleNamespace(
@@ -402,7 +403,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
         w2_weight_scale=torch.full((1, 64, 1), 3.0),
         swiglu_limit=10.0, _expert_routing_tables=lambda: None,
     )
-    method = SimpleNamespace(_config=config, moe=moe)
+    method = SimpleNamespace(_config=config, moe=moe, _backend_mode="auto", _packed=None)
     method.get_fused_moe_quant_config = lambda target: (
         HcuDSV41ChannelFP8MoEMethod.get_fused_moe_quant_config(method, target)
     )
@@ -432,8 +433,18 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     monkeypatch.setattr(core_utils, "replace_parameter", setattr)
     monkeypatch.setattr(candidate, "ChannelFP8AutoKernel", lambda *args, **kwargs: args)
     monkeypatch.setattr(modular_kernel, "FusedMoEKernel", lambda prepare, expert: expert)
-    candidate.build_auto_kernel(method, layer)
-    assert method.moe_kernel[4] == 32 * (1 + (tokens or 0))
+    workspace = WorkspaceManager(torch.device("meta"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(channel_fp8_runtime, "current_workspace_manager", lambda: workspace)
+    HcuDSV41ChannelFP8MoEMethod.process_weights_after_loading(method, layer)
+    assert method.moe_kernel[4] == 64 * (1 + (tokens or 0))
+    assert workspace._current_workspaces[0].numel() == 6272 * 1024**2
+    workspace.lock()
+    counts = torch.tensor([65536] * 6 + [0] * 26)
+    w13, w2, _ = method.moe_kernel[0].workspace_shapes(
+        65536, 4096, 4096, 6, 256, 32, SimpleNamespace(expert_num_tokens_cpu=counts), moe.activation,
+    )
+    workspace.get_simultaneous((w13, moe.in_dtype), (w2, moe.in_dtype))
     for expert in method.moe_kernel[:2]:
         quant = expert.quant_config
         _check_quant_config(quant)

@@ -125,7 +125,7 @@ def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
     monkeypatch.setattr(base, "__init__", init)
     monkeypatch.setattr(base, "process_weights_after_loading", lambda *a: events.append("pack"))
     monkeypatch.setattr(base, "apply", lambda *a: events.append("ll"))
-    monkeypatch.setattr(auto, "_reserve_ht", lambda *a: pytest.fail("draft reserved HT"))
+    monkeypatch.setattr(auto, "reserve_ht_workspace", lambda *a: pytest.fail("draft reserved HT"))
     moe = NS(max_num_tokens=8192, hidden_dim=4096, num_experts=256, experts_per_token=6)
     method = auto.V4AutoMethod(None, None, moe, draft=True)
     method.process_weights_after_loading(None)
@@ -144,17 +144,17 @@ def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
 
 def test_ifb_ht_workspace_covers_skewed_routing(monkeypatch):
     import torch
-    from hcu_vllm_das.moe import dsv4_auto as auto
+    from hcu_vllm_das.moe import channel_fp8_runtime as runtime
 
     reservations = []
-    monkeypatch.setattr(auto, "current_workspace_manager",
+    monkeypatch.setattr(runtime, "current_workspace_manager",
                         lambda: NS(get_simultaneous=lambda *a: reservations.append(a)))
     moe = NS(max_num_tokens=8192, dp_size=8, experts_per_token=6,
              intermediate_size_per_partition=2048, hidden_dim=4096,
              num_experts=256, num_local_experts=32, in_dtype=torch.bfloat16,
              activation=None)
-    experts = object.__new__(auto.ChannelFP8ContiguousExperts)
-    auto._reserve_ht(experts, moe)
+    experts = object.__new__(runtime.ChannelFP8ContiguousExperts)
+    runtime.reserve_ht_workspace(experts, moe)
     ((rows, width), dtype), second = reservations[0]
     assert dtype == torch.bfloat16 and width == 4096
     assert second == reservations[0][0]

@@ -11,6 +11,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeig
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticChannelSym
 from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import current_workspace_manager
 
 
 class ChannelFP8RuntimeError(RuntimeError):
@@ -154,6 +155,17 @@ def compute_aligned_M(M, num_topk, local_num_experts, alignment, expert_tokens_m
         return int((((counts_cpu.to(torch.int64) + alignment - 1) // alignment) * alignment).sum())
     bound = M * num_topk + min(M * num_topk, local_num_experts) * (alignment - 1)
     return (bound + alignment - 1) // alignment * alignment
+
+
+def reserve_ht_workspace(experts, moe):
+    """Reserve the per-rank routing upper bound before Core locks the workspace."""
+    limit = moe.max_num_tokens * moe.dp_size
+    w13, w2, _ = experts.workspace_shapes(
+        limit, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
+        moe.experts_per_token, moe.num_experts, moe.num_local_experts,
+        None, moe.activation,
+    )
+    current_workspace_manager().get_simultaneous((w13, moe.in_dtype), (w2, moe.in_dtype))
 
 
 class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):

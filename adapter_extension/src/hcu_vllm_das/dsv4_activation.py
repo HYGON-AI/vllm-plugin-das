@@ -31,7 +31,7 @@ def identity():
         "dsv4_activation.py",
         "quantization/dsv4_channel_fp8.py", "quantization/dsv4_scale_loader.py",
         "quantization/channel_fp8_moe.py", "moe/deepep_auto.py",
-        "moe/channel_fp8_runtime.py", "moe/channel_fp8_prepare.py",
+        "moe/channel_fp8_runtime.py", "moe/channel_fp8_prepare.py", "moe/packed_reload.py",
         "dspark_agrs.py", "dspark_graph.py",
         "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py",
         "dsv4_registration.py", "models/dsv4_dispatch.py", "dsv4_breakable.py",

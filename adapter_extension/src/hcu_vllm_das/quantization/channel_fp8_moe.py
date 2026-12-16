@@ -75,7 +75,9 @@ class HcuDSV41ChannelFP8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
                                       layer.w13_weight_scale, layer.w2_weight_scale)
                 return
             from ..moe.deepep_auto import build_auto_kernel
+            from ..moe.packed_reload import require_update_preflight
 
+            require_update_preflight()
             build_auto_kernel(self, layer)
             return
         layout = "masked" if self._backend_mode == "ll" else "contiguous"

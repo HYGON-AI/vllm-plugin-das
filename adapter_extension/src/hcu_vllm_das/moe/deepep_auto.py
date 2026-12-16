@@ -217,6 +217,7 @@ def build_auto_kernel(method, layer):
         replace_parameter(layer, name, tensor)
     method.moe_quant_config = method.get_fused_moe_quant_config(layer)
     ht_experts = runtime.ChannelFP8ContiguousExperts(ht_moe, method.moe_quant_config)
+    runtime.reserve_ht_workspace(ht_experts, ht_moe)
     ll_quant = FusedMoEQuantConfig.make(
         quant.quant_dtype, w1_scale=ll_packed.s1, w2_scale=ll_packed.s2,
         per_act_token_quant=True, per_out_ch_quant=True, is_scale_swizzled=False,
