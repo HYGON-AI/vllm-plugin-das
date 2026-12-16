@@ -198,6 +198,7 @@ class FlashSparseImpl(CoreSinkImpl):
                             and not getattr(config.speculative_config, "enable_adaptive_verification", False)):
                         self._hcu_window_device = self._hcu_query_concat_device
                         self._hcu_d4_window = True
+                        self._hcu_d4_capture_rows = set()
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -683,6 +684,10 @@ class FlashSparseImpl(CoreSinkImpl):
             indices=topk_indices.clone(),
             attn_sink=sinks,
         )
+        if (use_window_prefix and getattr(self, "_hcu_d4_window", False)
+                and torch.cuda.is_current_stream_capturing()):
+            # Worker inspection reads this after capture, never on replay.
+            self._hcu_d4_capture_rows.add(q.shape[1])
         return result[:, :, :heads], lse[:, :heads]
 
 

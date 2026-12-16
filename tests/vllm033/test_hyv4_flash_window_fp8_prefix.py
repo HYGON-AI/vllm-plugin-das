@@ -351,6 +351,7 @@ def test_non_hcu_keeps_inherited_leaf(setup):
 
 def d4_window(setup, monkeypatch, *, flag=True, consumer=True, dfly=True, adaptive=False, invariant=False):
     setup.cuda.current = 0
+    setup.cuda.is_current_stream_capturing = lambda: True
     device = Device('cuda', 0)
     ns = setup.namespace
     for name, fn in [
@@ -382,6 +383,7 @@ def test_d4_window_shape_and_ownership(setup, monkeypatch, t):
     assert out.shape == (1, t, 32, 512) and lse.shape == (1, 32, t)
     call = setup.provider.calls[-1]
     use = t in (48, 96)
+    assert obj._hcu_d4_capture_rows == ({t} if use else set())
     assert call['q'].shape[2] == (32 if use else 64)
     assert call['indices'].shape[2] == (512 if use else 2048)
     assert (call['tile_scheduler_metadata'] is metadata.scheduler_metadata) == (not use)
@@ -414,3 +416,4 @@ def test_d4_preserves_compressed_and_draft(setup, monkeypatch, heads, width):
     invoke((obj, q, cache, indices, None))
     call = setup.provider.calls[-1]
     assert call['q'].shape[2] == 64 and call['indices'].shape[2] == width
+    assert not obj._hcu_d4_capture_rows
