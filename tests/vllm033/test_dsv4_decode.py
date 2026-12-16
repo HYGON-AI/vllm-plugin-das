@@ -257,7 +257,8 @@ def _draft_quant_config(monkeypatch, ignore):
 
 @pytest.mark.parametrize("stage", [0, 1, 2])
 @pytest.mark.parametrize("rule", ["ignore", "regex", "override", "uniform"])
-def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
+@pytest.mark.parametrize("mapped", [False, True], ids=["checkpoint", "core_mapped"])
+def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule, mapped):
     import re
     from hcu_vllm_das.models import dsv4_decode as dec
 
@@ -276,13 +277,23 @@ def test_draft_expert_checkpoint_schemes(monkeypatch, stage, rule):
     elif rule != "uniform":
         quant.ignore = [raw if rule == "ignore" else f"re:^{re.escape(raw)}$"]
 
+    expected = raw
+    if mapped:
+        mapper = dec.HcuV4DecodeForCausalLM.hf_to_vllm_mapper.get_rename_mapper()
+        quant.apply_vllm_mapper(mapper)
+        expected = f"model.{raw}"
+        if rule == "override":
+            assert expected in quant.target_scheme_map
+        elif rule != "uniform":
+            assert quant.ignore == [expected if rule == "ignore" else f"re:^{re.escape(expected)}$"]
+
     target = dec._config(cfg).quant_config
     draft = dec._config(cfg, draft=True).quant_config
     assert target.get_quant_method(layer, "model.layers.2.ffn.experts")[-1] == "model.layers.2.ffn.experts"
     if rule == "uniform":
         assert draft.get_quant_method(layer, prefix)[-1] == prefix
     else:
-        with pytest.raises(ValueError, match=re.escape(raw)):
+        with pytest.raises(ValueError, match=re.escape(expected)):
             draft.get_quant_method(layer, prefix)
 
 

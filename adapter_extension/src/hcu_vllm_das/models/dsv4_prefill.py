@@ -42,6 +42,13 @@ class V4DeepGemm(_FlashShape, HcuDSV41DeepGemmMethod):
         return False
 
 
+def _quant_prefixes(prefix, checkpoint):
+    # Core can rename DSpark mtp.* rules to model.mtp.* before construction.
+    if checkpoint is None:
+        return (prefix,)
+    return prefix, checkpoint, f"model.{checkpoint}"
+
+
 def _expert_quant_args(config, layer, prefix, *, checkpoint=None):
     # Follow Core's CompressedTensorsMoEMethod projection matching. Both
     # target expansion and format resolution mutate the scheme map.
@@ -57,7 +64,7 @@ def _expert_quant_args(config, layer, prefix, *, checkpoint=None):
     # The checkpoint has logical experts only, independent of EP rank and
     # the extra physical slots reserved by static EPLB.
     scheme = None
-    prefixes = (prefix,) if checkpoint is None else (prefix, checkpoint)
+    prefixes = _quant_prefixes(prefix, checkpoint)
     for base, expert, projection in product(
             prefixes, range(layer.moe_config.num_logical_experts), projections):
         name = f"{base}.{expert}.{projection}"

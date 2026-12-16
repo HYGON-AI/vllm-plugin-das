@@ -29,7 +29,8 @@ from ..hy4_constructor import bind_constructor
 from ..quantization.channel_fp8_moe import create_channel_fp8_moe_method
 from .dsv4_attention import _Indexer, _forward_mqa, _prefill
 from .dsv4_prefill import (
-    CompressedTensorsConfig, RoutedExperts, V4Gate, _expert_quant_args, _SplitProjection,
+    CompressedTensorsConfig, RoutedExperts, V4Gate, _expert_quant_args, _quant_prefixes,
+    _SplitProjection,
 )
 
 
@@ -49,9 +50,7 @@ def _draft_checkpoint_prefix(prefix, config):
 
 
 def _draft_linear_prefix(quant, layer, prefix, checkpoint):
-    # Core may rename mtp.* to model.mtp.*. Preserve runtime rules and
-    # let Core perform regex and packed-projection matching in each namespace.
-    names = (prefix, checkpoint, f"model.{checkpoint}")
+    names = _quant_prefixes(prefix, checkpoint)
     if checkpoint.endswith(".shared_experts.down_proj"):
         raw = checkpoint.removesuffix("down_proj") + "w2"
         names += (raw, f"model.{raw}")
