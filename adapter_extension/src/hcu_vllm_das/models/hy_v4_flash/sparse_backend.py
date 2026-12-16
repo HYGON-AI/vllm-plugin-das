@@ -23,7 +23,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from ...environment import fp8_fusions_enabled
+from ...environment import _flag, custom_ops_enabled, fp8_fusions_enabled
 from .compact_prefill import compact_prefill_offsets
 from .hisparse_fp8_prefill import get_compact_prefill_gather as _get_compact_prefill_gather
 from .hisparse_fp8_prefill import hisparse_fp8_prefill_scope
@@ -139,6 +139,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Qualify the current worker device once, outside compilation/capture.
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
+        self._hcu_pcp_window = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -152,6 +153,19 @@ class FlashSparseImpl(CoreSinkImpl):
             properties = torch.cuda.get_device_properties(device)
             arch = properties.gcnArchName.split(":")[0]
             self._hcu_fp8_ds_mla_writer = arch == "gfx936"
+            # Only the SWA producer fills the first 512 columns, with -1 in
+            # the remaining 1536. Do not change the compressed indexer ABI.
+            if (pcp and arch == "gfx936" and properties.multi_processor_count == 80
+                    and parallel.tensor_parallel_size == 1
+                    and parallel.prefill_context_parallel_size == 8
+                    and parallel.enable_expert_parallel
+                    and self.num_heads == 64 and self.kv_cache_dtype == "fp8_ds_mla"
+                    and config.attention_config.hisparse_config is None
+                    and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
+                    and custom_ops_enabled()
+                    and _flag("HCU_HY4_FLASH_PCP_SWA512", default=False)):
+                self._hcu_window_device = torch.device("cuda", device)
+                self._hcu_pcp_window = True
             qualified_worker = arch == "gfx938"
             if arch == "gfx936":
                 from .fullgraph_runner import _qualified_worker_tuple
@@ -553,10 +567,19 @@ class FlashSparseImpl(CoreSinkImpl):
                 or type(owner.window) is not int or owner.window != 512):
             return False
         source = owner.topk_indices_buffer
+        if getattr(self, "_hcu_pcp_window", False):
+            if (not self._qualified_sparse_fp8_query_batch(q)
+                    or q.shape[0] != 1 or q.shape[1] > 1024
+                    or cache.ndim != 3 or cache.shape[1:] != (64, 656)
+                    or not cache.is_contiguous()):
+                return False
+            heads = (64,)
+        else:
+            heads = getattr(self, "_hcu_small_head_counts", (8, 16))
         return (
             q.device == self._hcu_window_device
             and self._qualified_sparse_fp8_query_batch(q)
-            and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
+            and q.shape[2] in heads
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64

@@ -148,6 +148,11 @@ def setup(monkeypatch):
     swa = ModuleType(package+'.swa'); swa.FlashWindowIndexer = WindowProducer
     monkeypatch.setitem(sys.modules, package, parent)
     monkeypatch.setitem(sys.modules, package+'.swa', swa)
+    pcp = ModuleType(package + '.pcp_runtime')
+    pcp.enabled = lambda config: config.parallel_config.prefill_context_parallel_size > 1
+    pcp.require_core_contract = lambda: None
+    pcp.require_worker = lambda device: None
+    monkeypatch.setitem(sys.modules, pcp.__name__, pcp)
     runner_name = package + '.fullgraph_runner'
     spec = spec_from_file_location(runner_name, source.with_name('fullgraph_runner.py'))
     runner = module_from_spec(spec)
@@ -177,7 +182,7 @@ def setup(monkeypatch):
         indices = Tensor((1,384,2048),'int32')
         metadata = NS(scheduler_metadata=Scheduler(2048),dummy_block_table=object(),cache_lens=object())
         return obj,q,cache,indices,metadata
-    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace,attention=attention)
+    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace,attention=attention,parallel=parallel)
 
 
 def invoke(values):
@@ -343,3 +348,39 @@ def test_non_hcu_keeps_inherited_leaf(setup):
     values=setup.make(); values[0]._hcu_ops=None
     assert invoke(values)==('core-output','core-lse')
     assert not setup.provider.calls
+
+
+@pytest.mark.parametrize('case', ['valid', 'small', 'default', 'master_off', 'd_model',
+                                  'hisparse', 'ep_off', 'pcp4', 'compressed',
+                                  'padded', 'too_many_rows', 'different_owner'])
+def test_pcp8_h64_swa_has_own_scheduler(setup, case):
+    parallel = setup.parallel
+    parallel.tensor_parallel_size = 1
+    parallel.prefill_context_parallel_size = 4 if case == 'pcp4' else 8
+    parallel.enable_expert_parallel = case != 'ep_off'
+    setup.cuda.current = 0
+    cfg = NS(parallel_config=parallel,
+             kv_transfer_config=NS(kv_role='kv_consumer' if case == 'd_model' else 'kv_producer'),
+             attention_config=NS(hisparse_config={} if case == 'hisparse' else None))
+    setup.namespace.update(get_current_vllm_config=lambda: cfg, custom_ops_enabled=lambda: case != 'master_off',
+                           _flag=lambda name, default: name == 'HCU_HY4_FLASH_PCP_SWA512' and case != 'default')
+    dev = Device('cuda', 0)
+    owner = WindowProducer(window=511 if case == 'different_owner' else 512, device=dev)
+    heads = 32 if case == 'compressed' else 64
+    t = 1025 if case == 'too_many_rows' else 128 if case == 'small' else 1024
+    obj, _, _, _, meta = setup.make(owner, heads)
+    if case == 'compressed':
+        obj._indexer = NS(topk_indices_buffer=owner.topk_indices_buffer)
+    q = Tensor((1, t, heads, 576), device=dev)
+    cache = Tensor((4096, 64, 656), 'uint8', dev)
+    if case == 'padded':
+        cache.is_contiguous = lambda: False
+    indices = Tensor((1, t, 2048), 'int32', dev)
+    narrow = case in ('valid', 'small')
+    assert not obj._use_fp8_small_heads(q, cache, indices)
+    invoke((obj, q, cache, indices, meta))
+    call = setup.provider.calls[-1]
+    assert call['indices'].shape[-1] == (512 if narrow else 2048)
+    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == narrow
+    assert meta.scheduler_metadata.config.topk == 2048
+    assert indices.shape[-1] == 2048
