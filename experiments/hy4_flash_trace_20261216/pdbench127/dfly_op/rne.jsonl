@@ -1,0 +1,4 @@
+{"batch": 1, "device": "cpu", "cpu_rne": true, "differing": 0, "count": 49152, "max_abs": 0.0}
+{"batch": 2, "device": "cpu", "cpu_rne": true, "differing": 0, "count": 98304, "max_abs": 0.0}
+{"batch": 5, "device": "cpu", "cpu_rne": true, "differing": 0, "count": 245760, "max_abs": 0.0}
+{"batch": 11, "device": "cpu", "cpu_rne": true, "differing": 0, "count": 540672, "max_abs": 0.0}

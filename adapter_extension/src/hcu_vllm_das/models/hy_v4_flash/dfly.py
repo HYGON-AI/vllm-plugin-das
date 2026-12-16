@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterable, Iterator
 from copy import copy, deepcopy
 from itertools import chain
@@ -143,6 +144,11 @@ class HYV4DFlyHiddenCorrection(nn.Module):
         super().__init__()
         d = config.hidden_size
         intermediate = config.hidden_correction_intermediate_size
+        self._pair_norm = (
+            os.environ.get("HCU_HY4_FLASH_DFLY_PAIR_NORM") == "1"
+            and d == 3072 and is_hcu_platform()
+            and get_tensor_model_parallel_world_size() == 1
+        )
         self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -164,9 +170,20 @@ class HYV4DFlyHiddenCorrection(nn.Module):
     def forward(
         self, hidden: torch.Tensor, previous_embed: torch.Tensor
     ) -> torch.Tensor:
-        combined = torch.cat(
-            (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
-        )
+        combined = None
+        if self._pair_norm and not torch.compiler.is_compiling():
+            from . import dfly_rms_pair
+            if dfly_rms_pair.supported(
+                hidden, previous_embed, self.hidden_norm, self.embed_norm
+            ):
+                combined = dfly_rms_pair.launch(
+                    hidden, previous_embed, self.hidden_norm.weight,
+                    self.embed_norm.weight, self.hidden_norm.variance_epsilon,
+                )
+        if combined is None:
+            combined = torch.cat(
+                (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
+            )
         gate_up, _ = self.gate_up_proj(combined)
         delta, _ = self.down_proj(self.act(gate_up))
         return hidden + delta

@@ -1,0 +1,16 @@
+{
+  "trace": "torch_d_256k_9e7a65b0_dp0_pp0_tp0_dcp0_ep0_rank0.1797451820449375018.pt.trace.json.gz",
+  "counts": {
+    "target": 5,
+    "draft": 25,
+    "pair_norm_cat": 25,
+    "pair_launches": 425
+  },
+  "cumulative_ms": {
+    "target": 3.9726,
+    "draft": 19.5022,
+    "argmax": 1.6889,
+    "pair_norm_cat": 2.6636
+  },
+  "repeated_target_and_five": true
+}
