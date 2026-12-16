@@ -59,6 +59,20 @@ def _scenario_supported(architecture, drift="value"):
             # no private capability/entry-point requirement enables this owner.
             context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0')
             owner.activate(context)
+            from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+            from vllm.model_executor.layers.linear import RowParallelLinear
+
+            row = RowParallelLinear.__new__(RowParallelLinear)
+            runner = MoERunner.__new__(MoERunner)
+            if architecture == 'gfx938':
+                assert type(row) is RowParallelLinear
+                assert row.forward.__func__ is RowParallelLinear.forward
+                assert type(runner) is MoERunner
+            else:
+                from hcu_vllm_das import minimax_precision
+
+                assert type(row) is minimax_precision.HcuMiniMaxRowParallelLinear
+                assert type(runner) is minimax_precision.HcuMiniMaxMoERunner
             registered = get_int8_moe_backend('aiter')
             assert registered is not None
             selected, cls = oracle.select_int8_moe_backend(config)

@@ -565,7 +565,9 @@ The historical complete candidate scores 150/164 HumanEval versus the fresh v0.2
 comparison also fails. Keep this candidate unqualified for release.
 The December 14 repair isolates batch-shape-dependent BF16 TP all-reduce
 rounding and promotes only qualified attention/MoE reductions to FP32 through
-public OOT layers, retaining BF16 outputs. It does not disable prefix caching,
+public OOT layers, retaining BF16 outputs. Only gfx936 installs these layers;
+gfx938 keeps Core's original row and MoE classes so V4.1 shared-expert and
+WO-B fusion remain eligible. It does not disable prefix caching,
 Graph or E5M2 KV. The original-command prefix/concurrency/context gates now pass,
 but fresh HumanEval scores148/164 (90.2439%), below the previous150/164 and
 baseline152/164. Keep this repaired candidate unqualified for accuracy/release;

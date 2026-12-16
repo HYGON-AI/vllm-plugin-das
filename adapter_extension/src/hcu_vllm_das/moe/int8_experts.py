@@ -119,6 +119,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             raise ValueError('INT8 ASM requires symmetric weights/dynamic activations without bias')
         super().__init__(moe_config, quant_config)
         self._triton_fallback = None
+        if published_architecture != 'gfx936':
+            return
         from . import minimax_int8_boltops
 
         if minimax_int8_boltops.target_geometry(moe_config, published_architecture):
