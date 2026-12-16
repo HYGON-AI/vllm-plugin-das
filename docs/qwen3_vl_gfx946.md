@@ -13,16 +13,37 @@ vllm-hcu-qwen3-vl serve /data1/models/Qwen3-VL-8B-Instruct \
 ```
 
 The three optional switches enable packed vision RoPE, vision projection bias
-and shape-specific BoltOps MLP dispatch independently. Omit them for table-only
-testing. Use ordinary `vllm serve` to skip the launcher.
+and shape-specific BoltOps MLP dispatch independently. The fused RoPE takes
+priority for supported inputs on HIP, including when FlashAttention rotary
+is installed. If the BoltOps GEMM interface is unavailable, the MLP uses
+`torch.matmul` and logs one warning per process.
+
+Set `VLLM_HCU_USE_CUSTOM_OPS=0` to disable all three operators. The private
+rocBLAS profile is independent. Use ordinary `vllm serve` to skip it.
 
 The launcher prepares a private rocBLAS directory before importing vLLM.
-It checks the gfx946 kernel file and both stock table hashes in
+It verifies SHA-256 digests of the gfx946 HSACO and both stock tables in
 `/opt/dtk/lib/rocblas/library_gpu8`. Missing or unknown profiles use system
 defaults. An existing `ROCBLAS_TENSILE_LIBPATH` takes precedence. A generated
 table that fails verification aborts startup.
 
-The 34 BF16 NN mappings affect matching GEMMs throughout the server and its
-workers. The launcher does not detect the model or the active GPU. Use it
-only for the configuration above. It leaves the installed files untouched
-and removes the temporary directory on normal exit.
+The 34 BF16 NN mappings are pinned to the measured `safe8` profile, including
+the gate/up projection at (M, N, K) = (24576, 256, 4096). They affect matching
+GEMMs throughout the server and its workers. The launcher does not
+detect the model or the active GPU. Use it only for this configuration.
+The launcher leaves installed files untouched and removes its temporary
+directory on normal exit.
+
+## Check AOT isolation
+
+Set `VLLM_USE_AOT_COMPILE=1`, `VLLM_HCU_USE_CUSTOM_OPS=1` and a fresh
+`VLLM_CACHE_ROOT`. Keep this directory for three successive launches with
+the same model, server flags and launcher. Set all three operator switches
+to `0`, then `1`, then `0`. Send an image request and stop the server between
+launches. Check `$VLLM_CACHE_ROOT/torch_compile_cache/torch_aot_compile` for
+two distinct graph keys. The last launch should log a direct AOT load from
+the first key. The per-switch tests also exercise the master-off cases.
+
+```bash
+python3 -m pytest -q tests/runtime_patch/test_platform_hcu_config.py -k qwen3_vl_switch
+```
