@@ -1,0 +1,2 @@
+{"role": "p", "probe": {"ok": true, "detail": "usage complete (prompt_tokens=24); asked for 8 output tokens, got 8"}, "metrics_present": ["prefix_cache_hits_total", "prefix_cache_queries_total", "num_preemptions_total"]}
+{"role": "d", "probe": {"ok": true, "detail": "usage complete (prompt_tokens=24); asked for 8 output tokens, got 8"}, "metrics_present": ["prefix_cache_hits_total", "prefix_cache_queries_total", "spec_decode_num_draft_tokens_total", "spec_decode_num_accepted_tokens_total", "num_preemptions_total"]}
