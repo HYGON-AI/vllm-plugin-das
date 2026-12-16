@@ -2649,3 +2649,60 @@ def test_reload_interleaved_columns(monkeypatch):
     ipc_loader._record_region(regions, "source", matrix[1:, 0], write=False)
     with pytest.raises(CacheConfigMismatchError, match="storage overlap"):
         ipc_loader._check_reload_regions(regions)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("change", [
+    "none", "fresh", "cached", "during_import", "runtime", "checkpoint", "compression", "backend",
+])
+def test_external_reload_quant_layout(pair, tmp_path, linear_ipc, monkeypatch, mode, change):
+    torch.save({}, tmp_path / "model.bin")
+    linear_ipc(lambda cfg: torch.nn.Linear(2, 2), lambda layer, cfg: layer.weight.data.fill_(1))
+    # Standalone reloads have no active runtime. Only the backend case needs one.
+    runtime = pair.runtime if change == "backend" else None
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: runtime)
+    _, client = pair.start(mode=mode)
+    target = torch.nn.Linear(2, 2)
+    client.load_weights(target, pair.config)
+    assert torch.all(target.weight == 1)
+    assert not hasattr(target, "_hcu_ipc_quant_layout")
+    for param in target.parameters():
+        param.data.fill_(7)
+
+    if change == "none":
+        client.load_weights(target, pair.config)
+        assert torch.all(target.weight == 1)
+        return
+    if change in ("fresh", "cached"):
+        pair.config.quantization = "fp8"
+        if change == "fresh":
+            _, client = pair.start(mode=mode)
+    elif change == "runtime":
+        pair.config.quantization_config = {"runtime": True}
+    elif change == "checkpoint":
+        pair.config.hf_config.quantization_config = {"ignore": ["qkv_proj"]}
+    elif change == "compression":
+        pair.config.hf_config.compression_config = {"ignore": ["qkv_proj"]}
+    elif change == "backend":
+        pair.runtime.kernel_config.linear_backend_per_quant = {"fp8": "aiter"}
+    else:
+        rebuild = daemon.TensorEntry.rebuild
+        opened = []
+
+        def switch_after_last(entry, index):
+            tensor = rebuild(entry, index)
+            opened.append(entry)
+            if len(opened) == 2:
+                pair.config.quantization = "fp8"
+            return tensor
+
+        monkeypatch.setattr(daemon.TensorEntry, "rebuild", switch_after_last)
+
+    key = client._cache_key
+    with pytest.raises(CacheConfigMismatchError, match="quantization"):
+        client.load_weights(target, pair.config)
+    if change == "during_import":
+        assert len(opened) == 2
+    assert all(torch.all(param == 7) for param in target.parameters())
+    assert client._cache_key is key
+    assert client._reload_entries is None

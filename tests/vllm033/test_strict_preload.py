@@ -362,7 +362,10 @@ def test_reload_refuses_new_owner_even_with_fresh_loader(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(loader, "_connect", _serve_one(reply)[0])
     with pytest.raises(CacheConfigMismatchError, match="generation"):
-        loader.load_weights(model, SimpleNamespace(model="checkpoint"))
+        loader.load_weights(model, SimpleNamespace(
+            model="checkpoint", hf_config=SimpleNamespace(),
+            quantization=None, quantization_config=None,
+        ))
     assert loader._generation is None
 
 
@@ -499,7 +502,8 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
                                                            requires_grad=False))
     with pytest.raises(ValueError, match="rebuild failed"):
         loader.load_weights(target, SimpleNamespace(
-            model="checkpoint", hf_text_config=SimpleNamespace(),
+            model="checkpoint", hf_text_config=SimpleNamespace(), hf_config=SimpleNamespace(),
+            quantization=None, quantization_config=None,
         ))
     assert len(seen) == 2 and all(handle._fd is None for handle in seen)
     assert loader._reload_entries is None

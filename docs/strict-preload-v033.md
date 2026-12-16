@@ -117,7 +117,11 @@ MoE backend, linear backend and per-quantization overrides. Fresh and reused
 loaders compare that snapshot with the requested key and live config before
 GET_STATE and again before the first write. A standalone reload without an
 active vLLM context uses the cached kernel settings. A quantized target
-without a snapshot requires a new model load. For example, switching MiniMax
+without a snapshot requires a new model load. An external target without a
+snapshot is eligible only when the key and caller both specify no quantization.
+The loader still checks the effective quantization hash and active backends
+against the request key before fetching and before writing.
+For example, switching MiniMax
 M3.1 W4A8 from HIPC split rows to Bolt interleaved rows requires rebuilding
 the model even when all tensor names, shapes and dtypes are identical.
 These checks are local to the consumer. The wire command remains v12.

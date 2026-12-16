@@ -174,14 +174,14 @@ def _check_quant_layout(model, model_config, key):
     requested = QuantLayout.from_key(key)
     original = getattr(model, "_hcu_ipc_quant_layout", None)
     if original is None:
-        if key.quantization is not None or hasattr(model, "_hcu_ipc_pp_layers"):
+        if (key.quantization is not None or model_config.quantization is not None
+                or hasattr(model, "_hcu_ipc_pp_layers")):
             raise CacheConfigMismatchError("Missing target quantization layout for IPC reload")
-        return  # Unquantized external model without an IPC snapshot.
-    if original != requested:
+    elif original != requested:
         raise CacheConfigMismatchError("Target quantization layout differs from IPC reload key")
 
-    # A reused loader can still have the original key while its caller's
-    # config has changed. Standalone reload need not have a runtime context.
+    # Even for external models without a snapshot, a reused loader's key
+    # must match the live settings. Standalone reload may lack a context.
     runtime = get_current_vllm_config_or_none()
     if runtime is not None:
         live = QuantLayout.from_config(model_config, runtime.kernel_config)
@@ -190,7 +190,7 @@ def _check_quant_layout(model, model_config, key):
             quantization=model_config.quantization,
             quant_config_hash=quant_config_hash(model_config),
         )
-    if live != original:
+    if live != requested:
         raise CacheConfigMismatchError("Active quantization layout changed during IPC reload")
 
 
