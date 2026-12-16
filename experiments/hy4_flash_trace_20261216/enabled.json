@@ -1,0 +1,35 @@
+{
+  "baseline": {
+    "commit": "367554d",
+    "p": [],
+    "d": []
+  },
+  "opt01": {
+    "commit": "c96fb96",
+    "p": [
+      "HCU_HY4_FLASH_FAST_TEXT_MROPE=1"
+    ],
+    "d": [
+      "HCU_HY4_FLASH_FAST_TEXT_MROPE=1",
+      "HCU_HY4_FLASH_LL_SKIP_OUTPUT_ZERO=1"
+    ]
+  },
+  "opt02": {
+    "commit": "fd3a3a0",
+    "p": [
+      "HCU_HY4_FLASH_FAST_TEXT_MROPE=1",
+      "HCU_HY4_FLASH_TUNE_IHC_PRE=1",
+      "HCU_HY4_FLASH_P_H32=1"
+    ],
+    "d": [
+      "HCU_HY4_FLASH_FAST_TEXT_MROPE=1",
+      "HCU_HY4_FLASH_TUNE_IHC_PRE=1",
+      "HCU_HY4_FLASH_LL_SKIP_OUTPUT_ZERO=1",
+      "HCU_HY4_FLASH_D_H32=1",
+      "HCU_HY4_FLASH_D_SWA_K512=1",
+      "HCU_HY4_FLASH_D_FUSED_SWA=1",
+      "HCU_HY4_FLASH_FUSED_DP_MASK=1",
+      "HCU_HY4_FLASH_LL_FLAT_ACTIVATION=1"
+    ]
+  }
+}
