@@ -120,6 +120,43 @@ def _install_hybrid_mamba_split_block_size(
     scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
+def _install_mixed_budget(scheduler):
+    """Limit mixed steps only. Preserve configured memory and capture sizes."""
+    import os
+    pages = int(os.getenv("VLLM_HCU_MIXED_PREFILL_PAGES", "0"))
+    if pages <= 0:
+        return
+    import logging
+    log = logging.getLogger("vllm.hcu.mixed_prefill")
+    original = scheduler.schedule
+
+    @functools.wraps(original)
+    def schedule(self, *args, **kwargs):
+        size = getattr(self, _MAMBA_BLOCK_SIZE, None)
+        if not size or self.vllm_config.speculative_config is not None:
+            return original(self, *args, **kwargs)
+        old = self.max_num_scheduled_tokens
+        cap = pages * size + self.max_num_running_reqs
+        if cap >= old or not any(r.num_computed_tokens >= r.num_prompt_tokens
+                                 for r in self.running):
+            return original(self, *args, **kwargs)
+        self.max_num_scheduled_tokens = cap
+        try:
+            result = original(self, *args, **kwargs)
+        finally:
+            self.max_num_scheduled_tokens = old
+        total = result.total_num_scheduled_tokens
+        if total > self.max_num_running_reqs:
+            count = getattr(self, "_hcu_mixed_steps", 0) + 1
+            self._hcu_mixed_steps = count
+            if count <= 4 or count % 100 == 0:
+                log.info("Mixed prefill step=%d cap=%d scheduled=%d requests=%d",
+                         count, cap, total, len(result.num_scheduled_tokens))
+        return result
+
+    scheduler.schedule = schedule
+
+
 def apply_to_module(module: ModuleType) -> bool:
     target = load_exact_module(TARGET_MODULE, module)
     scheduler = require_class(target, "Scheduler", TARGETS[0])
@@ -171,6 +208,7 @@ def apply_to_module(module: ModuleType) -> bool:
         TARGETS[7],
         ("kv_cache_spec",),
     )
+    _install_mixed_budget(scheduler)
     _install_pp_spec_decode_cadence(scheduler)
     _install_hybrid_mamba_split_block_size(
         scheduler, mamba_spec_type, iter_layer_specs

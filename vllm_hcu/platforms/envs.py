@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE: bool = False
+    VLLM_HCU_VISION_FLAT_QKV: bool = False
+    VLLM_HCU_VISION_FLAT_PROJ: bool = False
+    VLLM_HCU_VISION_FC1_ONLY: bool = False
     VLLM_USE_NN : bool = False
     VLLM_HCU_VISION_POS_EMBED_REUSE: bool = False
     VLLM_HCU_VISION_COMPILE_BLOCK: bool = False
@@ -338,6 +342,10 @@ def resolve_hcu_flash_attn_mode(explicit_mode: Optional[str]) -> str:
     return "varlen"
 
 hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE": lambda: _environment_flag(os.environ.get("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "False")),
+    "VLLM_HCU_VISION_FLAT_QKV": lambda: _environment_flag(os.environ.get("VLLM_HCU_VISION_FLAT_QKV", "False")),
+    "VLLM_HCU_VISION_FLAT_PROJ": lambda: _environment_flag(os.environ.get("VLLM_HCU_VISION_FLAT_PROJ", "False")),
+    "VLLM_HCU_VISION_FC1_ONLY": lambda: _environment_flag(os.environ.get("VLLM_HCU_VISION_FC1_ONLY", "False")),
     "VLLM_HCU_VISION_POS_EMBED_REUSE": lambda: _environment_flag(
         os.environ.get("VLLM_HCU_VISION_POS_EMBED_REUSE", "False")
     ),

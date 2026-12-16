@@ -41,6 +41,9 @@ def _is_gfx936_device(device_index: int | None) -> bool:
     except Exception:
         return False
     return "gfx936" in getattr(props, "gcnArchName", "")
+_PREFILL_WORKSPACE = getattr(
+    hcu_envs, "VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", False
+)
 
 
 def _flash_attn_layout() -> str:
@@ -700,6 +703,12 @@ def run_paged_attention(
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
     # Match the vendor's 64-token direct-PA admission, including uniform MTP.
     if not _uses_direct_paged_attention(kwargs):
+        if _PREFILL_WORKSPACE:
+            from .contiguous_prefill_workspace import try_contiguous_prefill
+
+            result = try_contiguous_prefill(kwargs)
+            if result is not NotImplemented:
+                return result
         return vendor(**kwargs)
 
     arguments = dict(kwargs)

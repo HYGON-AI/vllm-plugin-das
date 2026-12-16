@@ -100,17 +100,24 @@ def _rope_qkv(y, cos, sin):
 
 
 def _rope_block(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
-                max_seqlen, sequence_lengths, *, flat=False):
+                max_seqlen, sequence_lengths, *, flat=False, flatq=False,
+                flatp=False, fc1_only=False):
     attn = self.attn
-    y, _ = attn.qkv(self.norm1(x))
+    n = self.norm1(x)
+    y, _ = attn.qkv(n.reshape(-1, 1152) if flatq else n)
+    y = y.view(x.shape[0], 1, -1)
     q, k, v = _rope_qkv(y, rotary_pos_emb_cos, rotary_pos_emb_sin)
     context = attn.attn(
         query=q, key=k, value=v, cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen, sequence_lengths=sequence_lengths,
     )
-    projected, _ = attn.proj(context.transpose(0, 1).reshape_as(x).contiguous())
-    x = x + projected
+    context = context.transpose(0, 1).reshape_as(x).contiguous()
+    projected, _ = attn.proj(context.reshape(-1, 1152) if flatp else context)
+    x = x + projected.view_as(x)
     normed = self.norm2(x)
+    if fc1_only:
+        u = self.mlp.act_fn(self.mlp.linear_fc1(normed.view(-1, 1152)))
+        return x + self.mlp.linear_fc2(u[:, None, :])
     if flat:
         return x + self.mlp(normed.view(-1, 1152)).view_as(x)
     return x + self.mlp(normed)
@@ -150,8 +157,13 @@ def _patch_block(module: ModuleType) -> bool:
                                             "rotary_pos_emb_cos", "rotary_pos_emb_sin",
                                             "max_seqlen", "sequence_lengths"))
         flat = henvs.VLLM_HCU_VISION_FLAT_MLP
+        flatq = henvs.VLLM_HCU_VISION_FLAT_QKV
+        flatp = henvs.VLLM_HCU_VISION_FLAT_PROJ
+        fc1_only = henvs.VLLM_HCU_VISION_FC1_ONLY
+
         def specialized(block, x, cu, c, s, longest, lengths):
-            return _rope_block(block, x, cu, c, s, longest, lengths, flat=flat)
+            return _rope_block(block, x, cu, c, s, longest, lengths, flat=flat,
+                               flatq=flatq, flatp=flatp, fc1_only=fc1_only)
         rope_options = dict(options)
         if henvs.VLLM_HCU_VISION_COORD:
             rope_options["coordinate_descent_tuning"] = True
