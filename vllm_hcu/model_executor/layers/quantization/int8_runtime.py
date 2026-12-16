@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import functools
+import logging
+import os
+
 import torch
 
 
@@ -11,11 +15,57 @@ class HcuInt8LinearError(RuntimeError):
     """The explicitly enabled HCU INT8 kernel cannot execute safely."""
 
 
+_USE_LONG_AITER = os.getenv("VLLM_HCU_PREFILL_AITER_INT8", "0") == "1"
+
+
+@functools.lru_cache(maxsize=8)
+def _prefill_device(index: int) -> bool:
+    props = torch.cuda.get_device_properties(index)
+    arch = getattr(props, "gcnArchName", "").split(":")[0]
+    return arch == "gfx936"
+
+
+def _can_use_long_quant(x: torch.Tensor) -> bool:
+    return (
+        _USE_LONG_AITER
+        # Avoid AITER's short-input HIP branch, which has different
+        # rounding of some row scales. Preserve any explicit vendor overrides.
+        and os.getenv("AITER_PTQ_I8_BACKEND", "auto") == "auto"
+        and os.getenv("AITER_PTQ_I8_HIP_MAX_ELEMS", "25000000") == "25000000"
+        and x.ndim == 2
+        and x.shape[1] in (2048, 4096)
+        and 16384 <= x.shape[0] <= 30000
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.is_contiguous()
+        and not x.requires_grad
+        and x.device.index == torch.cuda.current_device()
+        and _prefill_device(x.device.index)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _long_quantizer():
+    try:
+        from aiter.fused_moe_c import per_token_quant_int8
+    except (ImportError, AttributeError):
+        return None
+    logging.getLogger("vllm.hcu.prefill").info(
+        "Selecting AITER W8A8 quantization for long BF16 prefill"
+    )
+    return per_token_quant_int8
+
+
 @torch.library.custom_op("vllm_hcu::per_token_quant_int8", mutates_args=())
 def _per_token_quant_int8(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep LightOp's process-local Triton kernel IDs out of cached FX graphs."""
+    if _can_use_long_quant(x):
+        quant = _long_quantizer()
+        if quant is not None:
+            return quant(x)
     try:
         from lightop.quant import per_token_quant_int8
     except (ImportError, AttributeError) as exc:
