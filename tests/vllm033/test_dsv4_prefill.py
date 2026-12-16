@@ -538,8 +538,19 @@ def test_v4_ht_quant_contract():
     assert V4MegaMoE.get_fused_moe_quant_config(V4MegaMoE, layer).is_scale_swizzled
 
 
-def test_v4_ht_config_is_local(monkeypatch):
+@pytest.mark.parametrize("override,buffer_sms,ranks,capacity,local", [
+    (None, 24, 8, 65536, True),
+    ("  ", 24, 8, 65536, True),
+    ("24", 24, 8, 65536, False),
+    ("36", 36, 8, 65536, False),
+    ("48", 48, 8, 65536, False),
+    (None, 24, 8, 65535, False),
+    (None, 24, 4, 65536, False),
+    (None, 36, 8, 65536, False),
+])
+def test_v4_ht_config_is_local(monkeypatch, override, buffer_sms, ranks, capacity, local):
     import sys
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import deepep_ht
     from hcu_vllm_das.moe.channel_fp8_prepare import V4FlashHTPrepareAndFinalize
 
     class Config:
@@ -549,18 +560,23 @@ def test_v4_ht_config_is_local(monkeypatch):
         def get_nvl_buffer_size_hint(self, row_bytes, ranks):
             return row_bytes * ranks
 
-    provider = NS(Buffer=NS(num_sms=24), Config=Config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    if override is None:
+        monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", override)
+    buffer = NS(num_sms=buffer_sms)
+    buffer.get_dispatch_config = lambda n: Config(buffer.num_sms, 6)
+    buffer.get_combine_config = lambda n: Config(buffer.num_sms, 4)
+    provider = NS(Buffer=buffer, Config=Config)
     monkeypatch.setitem(sys.modules, "deep_ep", provider)
-    buf = NS(num_nvl_bytes=65536)
-    ht = V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)
-    assert ht._get_dispatch_config().params == (48, 6)
-    assert ht._get_combine_config().params == (48, 4)
-    assert provider.Buffer.num_sms == 24
-    buf.num_nvl_bytes -= 1
-    assert V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)._ht_configs is None
-    buf.num_nvl_bytes += 1
-    provider.Buffer.num_sms = 36
-    assert V4FlashHTPrepareAndFinalize(buf, 8, 1, 0)._ht_configs is None
+    monkeypatch.setattr(deepep_ht, "deep_ep", provider, raising=False)
+    ht = V4FlashHTPrepareAndFinalize(NS(num_nvl_bytes=capacity), ranks, 1, 0)
+    expected = 48 if local else buffer_sms
+    assert ht._get_dispatch_config().params == (expected, 6)
+    assert ht._get_combine_config().params == (expected, 4)
+    assert (ht._ht_configs is not None) == local
+    assert buffer.num_sms == buffer_sms
 
 
 @pytest.mark.parametrize("rows,expected", [

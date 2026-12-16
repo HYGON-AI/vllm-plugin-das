@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 
 import torch
 from vllm.distributed import get_ep_group
@@ -139,6 +140,16 @@ class HcuChannelFP8HTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         return receive
 
 
+def _has_ht_sm_override() -> bool:
+    from .. import environment
+
+    # A configured 24 SMs is indistinguishable from DeepEP's default on Buffer.
+    if hasattr(environment, "deepep_num_sms"):
+        return environment.deepep_num_sms() is not None
+    # Older plugin revisions lack the HT manager hook. Only check presence.
+    return bool(os.getenv("VLLM_HCU_DEEPEP_NUM_SMS", "").strip())
+
+
 class V4FlashHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
     """Quantize once before PCP8 replication. Core owns the wire and combine."""
 
@@ -150,7 +161,8 @@ class V4FlashHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         # v0.28's DeepEP auto manager used 48 SMs for intra-node HT. Keep
         # this local to the V4 handle, including Core's default fallback.
         self._ht_configs = None
-        if num_dispatchers == 8 and deep_ep.Buffer.num_sms == 24:
+        if (num_dispatchers == 8 and deep_ep.Buffer.num_sms == 24
+                and not _has_ht_sm_override()):
             configs = (deep_ep.Config(48, 6, 256, 6, 128),
                        deep_ep.Config(48, 4, 256, 6, 128))
             required = max(c.get_nvl_buffer_size_hint(4096 * 2, 8) for c in configs)
