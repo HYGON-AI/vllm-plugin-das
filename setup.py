@@ -215,6 +215,7 @@ setup(
         "console_scripts": [
             "vllm-hcu-apply-patches = vllm_hcu.post_install:main",
             "vllm-hcu-doctor = vllm_hcu.doctor:main",
+            "vllm-hcu-qwen3-vl = vllm_hcu.qwen3_vl_rocblas:main",
         ],
         "vllm.platform_plugins": [
             "hcu = vllm_hcu:hcu_platform_plugin",
