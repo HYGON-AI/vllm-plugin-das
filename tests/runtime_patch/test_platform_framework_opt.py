@@ -296,6 +296,20 @@ def test_pp_spec_decode_cadence_does_not_change_other_paths(
     assert request.next_decode_eligible_step == 7
 
 
+def test_scheduler_connects_step5_admission_after_core_init():
+    module = _fake_scheduler_module()
+    bound = []
+    module.Scheduler.connector = SimpleNamespace(
+        _bind_step5_kv_admission=lambda scheduler: bound.append((scheduler, scheduler.block_size))
+    )
+    assert patch_scheduler.apply_to_module(module) is True
+    scheduler = module.Scheduler(
+        SimpleNamespace(), SimpleNamespace(kv_cache_groups=[]),
+        structured_output_manager=None, block_size=64,
+    )
+    assert bound == [(scheduler, 64)]
+
+
 def test_qwen4_exp_mtp_group_is_not_modified_at_scheduler_boundary():
     module = _fake_scheduler_module()
     assert patch_scheduler.apply_to_module(module) is True

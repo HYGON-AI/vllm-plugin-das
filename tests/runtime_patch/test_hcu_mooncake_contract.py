@@ -637,12 +637,13 @@ def sender(mooncake):
     send.ready.set()
     worker.reqs_need_send = {"x": send}
 
-    async def transfer(rank=0, requests=None):
+    async def transfer(rank=0, requests=None, *, tp_size=2):
         worker.sender_loop = asyncio.get_running_loop()
         socket = AsyncMock()
         meta = _metadata(
-            mooncake, remote_tp_rank=rank, req_blocks=requests or {"d": ("x", [[2]])},
-            kv_caches_base_addr=[2000], block_lens=[8], kv_block_lens=[8],
+            mooncake, remote_tp_size=tp_size, remote_tp_rank=rank,
+            req_blocks=requests or {"d": ("x", [[2]])},
+            kv_caches_base_addr=[2000], block_lens=[8], kv_block_lens=[16 // tp_size],
             registered_layer_names=worker.registered_layer_names,
             registered_layer_indices=[0], registered_group_indices=[0],
             num_blocks_per_layer=[4],
@@ -826,10 +827,10 @@ def test_pending_cleanups_are_bounded_expire_and_do_not_override_real_waiters(
         for tid in ("a", "b", "c"):
             await transfer(0, {"cleanup": (tid, [])})
         assert pending.pop("a") is None
-        assert pending.pop("b") == (2, {0: "cleanup"})
+        assert pending.pop("b") == (2, {0}, {"cleanup"})
         now[0] += 61
         await worker.fetch_finished_sending_reqs()
-        assert not pending._entries
+        assert not pending._entries and pending._consumer_count == 0
         real = asyncio.create_task(transfer(0, {"live": ("c", [[2]])}))
         await asyncio.sleep(0)
         for rank in (0, 1):
@@ -898,6 +899,146 @@ def test_cancelled_producer_rejects_its_old_waiter_after_reuse(mooncake, sender)
         assert worker.finished_sending_reqs == {"new-p"}
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_retired_release_cannot_claim_next_producers_nonwaiting_rank(mooncake, sender):
+    worker, _, transfer = sender
+
+    async def run():
+        for rank in (0, 1):
+            await transfer(rank)
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        live = {"new-d": ("x", [[2]])}
+        cleanup = {"retired": ("x", [])}
+        first = asyncio.create_task(transfer(0, live))
+        await asyncio.sleep(0)
+        await transfer(1, cleanup)
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new-p"] = ("x", [[1]])
+        await worker.record_send_reqs(meta)
+        assert (await first).ok_reqs == ["new-d"]
+        await transfer(1, cleanup)
+        assert not worker.finished_sending_reqs
+        assert (await transfer(1, live)).ok_reqs == ["new-d"]
+        assert worker.finished_sending_reqs == {"new-p"}
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_early_releases_preserve_identities_but_only_credit_a_rank_once(mooncake, sender):
+    worker, _, transfer = sender
+
+    async def run():
+        for rid in ("a", "b", "b"):
+            await transfer(0, {rid: ("shared", [])})
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["first"] = ("shared", [[1]])
+        await worker.record_send_reqs(meta)
+        assert worker.reqs_need_send["shared"].sent_ranks == {0}
+        assert not worker.finished_sending_reqs
+        await transfer(1, {"a": ("shared", [])})
+        assert await worker.fetch_finished_sending_reqs() == {"first"}
+        meta.reqs_to_send = {"second": ("shared", [[2]])}
+        await worker.record_send_reqs(meta)
+        for rank in (0, 1):
+            await transfer(rank, {"b": ("shared", [])})
+        assert not worker.finished_sending_reqs
+        assert not worker.reqs_need_send["shared"].sent_ranks
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("order", ["early", "same_batch", "after_retirement"])
+def test_ignored_cleanup_cannot_finish_a_reused_producer(mooncake, sender, order):
+    worker, _, transfer = sender
+    cleanup = {"cancelled": ("shared", [[]])}
+    live = {"active": ("shared", [[2]])}
+
+    async def publish(owner):
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send[owner] = ("shared", [[1]])
+        await worker.record_send_reqs(meta)
+
+    async def run():
+        if order == "early":
+            for rank in (0, 1):
+                await transfer(rank, cleanup)
+            tasks = [asyncio.create_task(transfer(rank, live)) for rank in (0, 1)]
+            await asyncio.sleep(0)
+            await publish("first")
+            for task in tasks:
+                assert (await task).ok_reqs == ["active"]
+        else:
+            await publish("first")
+            for rank in (0, 1):
+                batch = {**cleanup, **live} if order == "same_batch" else live
+                assert (await transfer(rank, batch)).ok_reqs == ["active"]
+        assert await worker.fetch_finished_sending_reqs() == {"first"}
+        if order == "after_retirement":
+            for rank in (0, 1):
+                await transfer(rank, cleanup)
+        await publish("second")
+        for rank in (0, 1):
+            await transfer(rank, cleanup)
+        assert not worker.finished_sending_reqs
+        assert not worker.reqs_need_send["shared"].sent_ranks
+        for rank in (0, 1):
+            assert (await transfer(rank, {"new": ("shared", [[2]])})).ok_reqs == ["new"]
+        assert await worker.fetch_finished_sending_reqs() == {"second"}
+        assert worker._send_blocks.call_count == 4
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("cleanup_first", [True, False])
+def test_early_cleanup_topology_cannot_override_real_waiters(
+    mooncake, sender, cleanup_first,
+):
+    worker, _, transfer = sender
+
+    async def cleanup():
+        response = await transfer(3, {"cleanup": ("shared", [])}, tp_size=4)
+        assert response.ok_reqs == ["cleanup"]
+
+    async def run():
+        if cleanup_first:
+            await cleanup()
+        first = asyncio.create_task(transfer(0, {"live": ("shared", [[2]])}))
+        await asyncio.sleep(0)
+        if not cleanup_first:
+            await cleanup()
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["p-live"] = ("shared", [[1]])
+        await worker.record_send_reqs(meta)
+        assert (await first).ok_reqs == ["live"]
+        assert worker.reqs_need_send["shared"].sent_ranks == {0}
+        assert (await transfer(1, {"live": ("shared", [[2]])})).ok_reqs == ["live"]
+        assert worker.finished_sending_reqs == {"p-live"}
+        assert worker._send_blocks.call_count == 2
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_notified_timeout_blocks_orphan_retry_but_not_new_consumers(
+    mooncake, sender, monkeypatch,
+):
+    worker, _, transfer = sender
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.02)
+
+    async def run():
+        old = {"old": ("shared", [[2]])}
+        assert (await transfer(0, old)).err_reqs == ["old"]
+        assert "shared" not in worker.reqs_need_send
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new-p"] = ("shared", [[1]])
+        await worker.record_send_reqs(meta)
+        assert (await transfer(0, old)).status == mooncake.MooncakeXferResponseStatus.ERROR
+        worker._send_blocks.assert_not_called()
+        for rank in (0, 1):
+            assert (await transfer(rank, {"new": ("shared", [[2]])})).ok_reqs == ["new"]
+        assert worker.finished_sending_reqs == {"new-p"}
+
+    asyncio.run(run())
 
 
 def test_worker_rejects_overlapping_producer_ids(mooncake, sender):
@@ -1674,6 +1815,149 @@ def test_step5_transfer_id_has_one_producer_until_cleanup(mooncake, finish):
     assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
     _allocate_pd(connector, retry, 8, 0)
     assert connector.build_connector_meta(batch).dsa_source_blocks == {"same": [[9]]}
+
+
+def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahead=0):
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager, SlidingWindowManager,
+    )
+
+    # Use Core's actual per-group page calculation, including SWA skipped pages.
+    groups = [object.__new__(FullAttentionManager)]
+    for _ in range(sliding_groups):
+        group = object.__new__(SlidingWindowManager)
+        group.sliding_window = 4096
+        group.extra_retained_tokens = 0
+        groups.append(group)
+    for group in groups:
+        group.block_size = 64
+        group.req_to_blocks = {}
+        group.num_cached_block = {}
+        group._max_admission_blocks_per_request = None
+    coordinator = SimpleNamespace(single_type_managers=groups)
+    coordinator.get_num_blocks_to_allocate = KVCacheCoordinator.get_num_blocks_to_allocate.__get__(
+        coordinator
+    )
+    pool = SimpleNamespace(num_gpu_blocks=free + 1, free=free)
+    pool.get_num_free_blocks = lambda: pool.free
+    manager = SimpleNamespace(
+        coordinator=coordinator, block_pool=pool, watermark_blocks=0,
+        empty_kv_cache_blocks=SimpleNamespace(blocks=tuple([] for _ in groups)),
+    )
+
+    class Scheduler:
+        pass
+
+    scheduler = Scheduler()
+    scheduler.kv_cache_manager = manager
+    scheduler.num_spec_tokens = drafts
+    scheduler.num_lookahead_tokens = lookahead
+    scheduler.num_sampled_tokens_per_step = 1
+    scheduler.dynamic_sd_lookup = None
+    scheduler.max_model_len = 140000
+    scheduler.max_num_scheduled_tokens = 512
+    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
+    scheduler.running = []
+    scheduler.scheduler_reserve_full_isl = True
+    scheduler._inflight_prefill_reserved_blocks = lambda: 0
+    connector._bind_step5_kv_admission(scheduler)
+    return scheduler
+
+
+def _long_pull(i, n=131072):
+    req = _pd_request(i)
+    req.prompt_token_ids = range(n)
+    req.num_prompt_tokens = req.num_tokens = n
+    return req
+
+
+@pytest.mark.parametrize("swa", [0, 3])
+@pytest.mark.parametrize("lookahead", [0, 3])
+def test_async_admission_leaves_room_for_first_padded_mtp_step(mooncake, swa, lookahead):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    pages = 2048 + 64 * swa
+    scheduler = _bind_decode_budget(connector, 2 * pages, sliding_groups=swa, lookahead=lookahead)
+    pool = scheduler.kv_cache_manager.block_pool
+    first, second = _long_pull(1), _long_pull(2)
+    assert connector.get_num_new_matched_tokens(first, 0) == (131072, True)
+    _allocate_pd(connector, first, 0, 131072)
+    pool.free -= pages
+    assert connector.get_num_new_matched_tokens(second, 0) == (None, False)
+    # A non-aligned candidate cannot consume the first request's headroom.
+    assert connector.get_num_new_matched_tokens(_long_pull(3, 131064), 0) == (None, False)
+    pool.free += 1 + swa
+    assert connector.get_num_new_matched_tokens(second, 0) == (131072, True)
+    assert scheduler.kv_cache_manager.block_pool.free == pages + 1 + swa
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_priority_waiter_cannot_block_a_ready_import(mooncake, local):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4095, drafts=0)
+    first, second = _long_pull(1), _long_pull(2)
+    assert connector.get_num_new_matched_tokens(first, 0) == (131072, True)
+    _allocate_pd(connector, first, 0, 131072)
+    connector.update_connector_output(mooncake.KVConnectorOutput(finished_recving={first.request_id}))
+    scheduler.kv_cache_manager.block_pool.free = 2047
+    if local:
+        second.kv_transfer_params = None
+    assert connector.get_num_new_matched_tokens(second, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(first, 0) == (0, False)
+    scheduler.kv_cache_manager.block_pool.free += 1
+    assert connector.get_num_new_matched_tokens(second, 0) == ((0, False) if local else (131072, True))
+
+
+def test_local_priority_retry_counts_chunk_lookahead(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 2049, lookahead=3)
+    first = _long_pull(1, 131064)
+    assert connector.get_num_new_matched_tokens(first, 0) == (131064, True)
+    _allocate_pd(connector, first, 0, 131064)
+    scheduler.kv_cache_manager.block_pool.free = 1
+    retry = _long_pull(2, 64)
+    retry.kv_transfer_params = None
+    assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
+    scheduler.scheduler_config.long_prefill_token_threshold = 32
+    assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
+
+
+def test_step5_mtp_single_import_too_large_uses_local_prefill(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 2048)
+    req = _long_pull(1)
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    _allocate_pd(connector, req, 0, 0)
+    meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+    assert not any(meta.reqs_to_recv["remote"][req.request_id].local_block_ids)
+    assert not connector.connector_scheduler._imports
+    assert not connector.connector_scheduler._transfer_owners
+    # Near the model length limit Core disables draft padding.
+    scheduler.max_model_len = 131073
+    assert connector.get_num_new_matched_tokens(_long_pull(2), 0) == (131072, True)
+
+
+def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4098)
+    first, second = _long_pull(1), _long_pull(2, 131064)
+    assert connector.get_num_new_matched_tokens(first, 0) == (131072, True)
+    _allocate_pd(connector, first, 0, 131072)
+    scheduler.kv_cache_manager.block_pool.free = 2050
+    scheduler.running = [object()]
+    scheduler.kv_cache_manager.watermark_blocks = 1
+    scheduler._inflight_prefill_reserved_blocks = lambda: 1
+    assert connector.get_num_new_matched_tokens(second, 0) == (None, False)
+    connector.update_connector_output(mooncake.KVConnectorOutput(
+        finished_recving={first.request_id},
+    ))
+    assert connector.get_num_new_matched_tokens(second, 0) == (None, False)
+    connector.update_connector_output(mooncake.KVConnectorOutput(
+        kv_connector_worker_meta=mooncake.Step5ImportReleases(
+            {first.request_id: {(0, 0), (0, 1)}}
+        ),
+    ))
+    assert connector.get_num_new_matched_tokens(second, 0) == (131064, True)
 
 
 def test_step5_duplicate_decode_abort_does_not_release_live_prefill(mooncake):

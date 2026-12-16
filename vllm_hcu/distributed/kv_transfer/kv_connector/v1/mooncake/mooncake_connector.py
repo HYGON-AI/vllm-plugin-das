@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -883,11 +884,15 @@ class _RetiredTransfers:
         if len(self._ids) > self._capacity:
             self._ids.popitem(last=False)
         for req_id in consumers:
-            key = (transfer_id, req_id)
-            self._completed[key] = None
-            self._completed.move_to_end(key)
-            if len(self._completed) > self._capacity:
-                self._completed.popitem(last=False)
+            self.remember_consumer(transfer_id, req_id)
+
+    def remember_consumer(self, transfer_id: TransferId, req_id: ReqId) -> None:
+        """Retire one known D identity without retiring the entire transfer."""
+        key = (transfer_id, req_id)
+        self._completed[key] = None
+        self._completed.move_to_end(key)
+        if len(self._completed) > self._capacity:
+            self._completed.popitem(last=False)
 
     def completed(self, transfer_id: TransferId, req_id: ReqId) -> bool:
         return (transfer_id, req_id) in self._completed
@@ -905,31 +910,43 @@ class _EarlyReleases:
 
     def __init__(self, capacity: int = 4096):
         self._entries: OrderedDict[
-            TransferId, tuple[float, int, dict[int, ReqId]]
+            TransferId, tuple[float, int, set[int], set[ReqId]]
         ] = OrderedDict()
         self._capacity = capacity
+        self._consumer_count = 0
+
+    def _drop_oldest(self) -> None:
+        _, (_, _, _, consumers) = self._entries.popitem(last=False)
+        self._consumer_count -= len(consumers)
 
     def expire(self) -> None:
         now = time.perf_counter()
         while self._entries and next(iter(self._entries.values()))[0] <= now:
-            self._entries.popitem(last=False)
+            self._drop_oldest()
 
-    def remember(self, tid: TransferId, tp_size: int, rank: int, rid: ReqId) -> None:
+    def remember(self, tid: TransferId, tp_size: int, rank: int, ids: set[ReqId]) -> None:
         self.expire()
         if tid not in self._entries:
             deadline = time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-            self._entries[tid] = (deadline, tp_size, {})
-        _, size, ranks = self._entries[tid]
+            self._entries[tid] = (deadline, tp_size, set(), set())
+        _, size, ranks, consumers = self._entries[tid]
+        # Keep all known identities for replay protection, but credit each
+        # rank at most once, and only for the first observed topology.
+        self._consumer_count += len(ids - consumers)
+        consumers.update(ids)
         if size == tp_size:
-            ranks.setdefault(rank, rid)
+            ranks.add(rank)
         # Evicted producers still have normal safe timeout reclamation.
-        if len(self._entries) > self._capacity:
-            self._entries.popitem(last=False)
+        while self._consumer_count > self._capacity:
+            self._drop_oldest()
 
-    def pop(self, tid: TransferId) -> tuple[int, dict[int, ReqId]] | None:
+    def pop(self, tid: TransferId) -> tuple[int, set[int], set[ReqId]] | None:
         self.expire()
         entry = self._entries.pop(tid, None)
-        return entry[1:] if entry else None
+        if entry is None:
+            return None
+        self._consumer_count -= len(entry[3])
+        return entry[1:]
 
 
 @dataclass
@@ -951,6 +968,9 @@ class SendBlockMeta:
         self.waiters[rank] -= 1
         if not self.waiters[rank]:
             del self.waiters[rank]
+        if not self.waiters and not self.ready.is_set():
+            # A cancelled wait has not published any data or topology.
+            self.remote_tp_size = None
 
 
 @dataclass
@@ -1050,6 +1070,11 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Scheduler Side Methods
     ############################################################
+
+    def _bind_step5_kv_admission(self, scheduler) -> None:
+        state = self.connector_scheduler
+        if state is not None and state._needs_step5_aux and state.is_kv_consumer:
+            state._decode_scheduler = weakref.proxy(scheduler)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -1233,6 +1258,8 @@ class MooncakeConnectorScheduler:
             # still belongs to the original request until ACK or cancellation.
             self._transfer_owners: dict[tuple[EngineId, TransferId], ReqId] = {}
             self._request_transfers: dict[ReqId, tuple[EngineId, TransferId]] = {}
+            self._decode_scheduler = None
+            self._import_headroom: dict[ReqId, int] = {}
         self.block_size = vllm_config.cache_config.block_size
 
         assert vllm_config.kv_transfer_config
@@ -1358,6 +1385,81 @@ class MooncakeConnectorScheduler:
         key = self._request_transfers.pop(req_id, None)
         if key is not None and self._transfer_owners.get(key) == req_id:
             del self._transfer_owners[key]
+        if req_id not in self._imports:
+            self._import_headroom.pop(req_id, None)
+
+    def _step5_match_with_capacity(
+        self, request: "Request", remote_tokens: int
+    ) -> tuple[int | None, bool]:
+        """Skip a new waiter if allocating it would strand an imported prompt."""
+        scheduler = self._decode_scheduler
+        match = (remote_tokens, remote_tokens > 0)
+        if scheduler is None or request.request_id in self._imports:
+            return match
+        if not remote_tokens and not self._imports:
+            return match
+
+        # Step5 P/D disables prefix caching. Ask Core's own coordinator for
+        # the actual hybrid allocation, including pages skipped by SWA.
+        manager = scheduler.kv_cache_manager
+        pool = manager.block_pool
+        length = min(remote_tokens or request.num_tokens, scheduler.max_model_len)
+
+        def pages(main_tokens, lookahead=0, *, admission_cap=False):
+            return manager.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=min(main_tokens + lookahead, scheduler.max_model_len),
+                new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=remote_tokens,
+                num_local_computed_tokens=0,
+                num_tokens_main_model=main_tokens,
+                apply_admission_cap=admission_cap,
+            )
+
+        extra = 0
+        if remote_tokens:
+            needed = pages(length)
+            # Async pulls omit lookahead. Core may pad the recomputed last
+            # token to a full speculative step immediately after receipt.
+            drafts = scheduler.num_spec_tokens
+            if (
+                scheduler.dynamic_sd_lookup is not None
+                or length + drafts + scheduler.num_sampled_tokens_per_step
+                > scheduler.max_model_len
+            ):
+                drafts = 0
+            if drafts or scheduler.num_lookahead_tokens:
+                extra = max(0, pages(length + drafts, scheduler.num_lookahead_tokens) - needed)
+            if needed + extra > pool.num_gpu_blocks - 1:
+                # No amount of waiting will make this remote handoff fit.
+                # Let Core schedule local prefill and notify P to release KV.
+                return (None, False) if self._imports else (0, False)
+        else:
+            # Local retries allocate lookahead immediately. Core tests the
+            # uncapped chunk and, optionally, the capped full sequence.
+            chunk = min(length, scheduler.max_num_scheduled_tokens)
+            threshold = scheduler.scheduler_config.long_prefill_token_threshold
+            if threshold > 0:
+                chunk = min(chunk, threshold)
+            needed = pages(chunk, scheduler.num_lookahead_tokens)
+            if scheduler.scheduler_reserve_full_isl:
+                needed = max(needed, pages(length, admission_cap=True))
+
+        # One ready import must be able to advance, regardless of queue
+        # priority. Returning None skips this waiter instead of breaking the
+        # entire waiting loop on an unsuccessful allocate_slots call.
+        reserve = max((self._import_headroom.get(rid, 0) for rid in self._imports), default=0)
+        free = pool.get_num_free_blocks()
+        if scheduler.running:
+            free -= manager.watermark_blocks
+        if remote_tokens:
+            free -= scheduler._inflight_prefill_reserved_blocks()
+        if needed + max(reserve, extra) > free:
+            return None, False
+        if remote_tokens:
+            self._import_headroom[request.request_id] = extra
+        return match
 
     def on_new_request(self, request: "Request") -> None:
         if self._needs_step5_aux:
@@ -1395,13 +1497,13 @@ class MooncakeConnectorScheduler:
             params,
         )
 
-        if not params:
-            return 0, False
-
         if self._needs_step5_aux and not self._claim_step5_transfer(request):
             return None, False
 
-        if params.get("do_remote_prefill"):
+        check_capacity = (
+            self._needs_step5_aux and self.is_kv_consumer and not num_computed_tokens
+        )
+        if params and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
             token_ids = request.prompt_token_ids or []
@@ -1415,10 +1517,15 @@ class MooncakeConnectorScheduler:
                     and request.request_id not in self._imports
                 ):
                     return None, False
+                if check_capacity:
+                    return self._step5_match_with_capacity(request, count)
                 return count, True
 
+        if check_capacity:
+            return self._step5_match_with_capacity(request, 0)
         if (
             self._needs_step5_aux
+            and params
             and params.get("do_remote_decode")
             and params.get("transfer_id")
             and len(self._snapshots) >= self._snapshot_limit
@@ -1515,6 +1622,7 @@ class MooncakeConnectorScheduler:
                 released.update(ranks)
                 if len(released) == expected:
                     del self._imports[req_id]
+                    self._import_headroom.pop(req_id, None)
 
     def build_connector_meta(
         self,
@@ -2161,6 +2269,7 @@ class MooncakeConnectorWorker:
         # Never count the same consumer twice. A live request takes priority
         # over duplicate cleanup notices, regardless of their order on wire.
         transfer_ids = set()
+        cleanups: dict[TransferId, set[ReqId]] = defaultdict(set)
         for rid, (transfer_id, destinations) in meta.req_blocks.items():
             if any(destinations):
                 if self._retired_transfers.completed(transfer_id, rid):
@@ -2170,6 +2279,8 @@ class MooncakeConnectorWorker:
                     await reject_metadata("Duplicate Mooncake transfer ID in one batch")
                     return
                 transfer_ids.add(transfer_id)
+            else:
+                cleanups[transfer_id].add(rid)
         rank = meta.remote_tp_rank
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
             if not any(destinations):
@@ -2183,7 +2294,7 @@ class MooncakeConnectorWorker:
                 entry = self.reqs_need_send.get(transfer_id)
                 if entry is None or not entry.ready.is_set():
                     self._early_releases.remember(
-                        transfer_id, meta.remote_tp_size, rank, d_req_id
+                        transfer_id, meta.remote_tp_size, rank, cleanups[transfer_id]
                     )
                     continue
                 if rank in entry.waiters:
@@ -2199,11 +2310,28 @@ class MooncakeConnectorWorker:
                     ready=asyncio.Event(),
                 )
             send_meta = self.reqs_need_send[transfer_id]
+            if not send_meta.ready.is_set() and send_meta.remote_tp_size is None:
+                # Only real requests wait before publication. Their topology
+                # takes priority over an early cancellation from another D.
+                send_meta.remote_tp_size = meta.remote_tp_size
             # A waiter can outlive the producer that it first addressed.
             # Remember its identity even if cancellation prevents the DMA.
             send_meta.consumers.add(d_req_id)
             send_meta.waiters[rank] = send_meta.waiters.get(rank, 0) + 1
             pending_reqs[d_req_id] = send_meta
+
+        # A skipped cleanup must never count as progress but its ID must
+        # still be recognized if it is replayed after the transfer is reused.
+        for tid, ids in cleanups.items():
+            entry = self.reqs_need_send.get(tid)
+            if tid in self._retired_transfers:
+                # There can already be a real waiter for the next producer.
+                # Its placeholder does not own late releases for the old one.
+                for rid in ids:
+                    if entry is None or rid not in entry.consumers:
+                        self._retired_transfers.remember_consumer(tid, rid)
+            elif entry is not None:
+                entry.consumers.update(ids)
 
         if not pending_reqs:
             response = MooncakeXferResponse(
@@ -2247,6 +2375,12 @@ class MooncakeConnectorWorker:
                         err_msg="Timeout waiting for P side ready." if failed else None,
                     )
                     await sock.send_multipart((identity, self._encoder.encode(response)))
+                    # A delivered timeout is terminal for this D request.
+                    # Merely cancelling a waiting task must still allow retry.
+                    for rid in failed:
+                        entry = pending_reqs[rid]
+                        if not entry.p_req_id:
+                            self._retired_transfers.remember_consumer(entry.transfer_id, rid)
                     break
 
                 wait_tasks = list(pending)
@@ -3362,7 +3496,7 @@ class MooncakeConnectorWorker:
         for transfer_id in metadata.reqs_not_processed:
             early = self._early_releases.pop(transfer_id)
             send_meta = self.reqs_need_send.pop(transfer_id, None)
-            consumers = set(early[1].values()) if early else set()
+            consumers = early[2] if early else set()
             if send_meta is not None:
                 consumers.update(send_meta.consumers)
             self._retired_transfers.add(transfer_id, consumers)
@@ -3390,12 +3524,14 @@ class MooncakeConnectorWorker:
             log_ttft_event("p_ready", transfer_id=transfer_id, req_id=p_req_id)
             early = self._early_releases.pop(transfer_id)
             if early is not None:
-                tp_size, releases = early
+                tp_size, releases, consumers = early
+                send_meta.consumers.update(consumers)
+                if send_meta.remote_tp_size not in (None, tp_size):
+                    continue
                 # A real KV pull queued before publication owns its rank.
-                for rank, rid in releases.items():
+                for rank in releases:
                     if rank not in send_meta.waiters:
                         send_meta.sent_ranks.add(rank)
-                        send_meta.consumers.add(rid)
                 if send_meta.sent_ranks:
                     send_meta.remote_tp_size = tp_size
                     targets = self.transfer_topo.handshake_target_ranks(tp_size)

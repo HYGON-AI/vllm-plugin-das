@@ -88,6 +88,13 @@ Include `remote_engine_id` and `remote_bootstrap_addr` on the consumer.
 Missing route fields or a role mismatch disable the transfer for that request.
 Local prefill on D then requires a sufficient token budget or chunked prefill.
 
+Step5 Decode also checks KV capacity before starting an asynchronous pull.
+It leaves room for one imported request to run its first speculative step,
+including draft padding and lookahead. A new request that cannot fit waits
+while ready imports advance. If even an empty pool cannot fit a single pull
+and its first step, the connector requests local prefill and sends a release
+notification to P. The model and context must still fit the deployment.
+
 Workers keep a bounded history of recent transfers and consumer request IDs
 to ignore late cleanup messages and reject stale KV reads. A message whose
 original request was never observed or has aged out cannot be distinguished
