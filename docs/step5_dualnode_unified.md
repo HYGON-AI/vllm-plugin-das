@@ -76,6 +76,23 @@ The launcher enables the read-only `step5_source_identity` worker RPC. Query
 compare installed versions, native-extension hashes and critical source hashes
 on all workers for both profiles. This detects stale wheels or source overlays.
 
+## Mooncake request routing
+
+Generate a fresh `transfer_id` for every P/D handoff, including a retry that
+starts a new prefill. Send the same ID to both endpoints. A preempted request
+that resumes on its original producer keeps its ID. A different request that
+collides with an active ID waits for the previous owner's cleanup.
+
+Set `do_remote_decode` on the producer and `do_remote_prefill` on the consumer.
+Include `remote_engine_id` and `remote_bootstrap_addr` on the consumer.
+Missing route fields or a role mismatch disable the transfer for that request.
+Local prefill on D then requires a sufficient token budget or chunked prefill.
+
+Workers keep a bounded history of recent transfers and consumer request IDs
+to ignore late cleanup messages and reject stale KV reads. A message whose
+original request was never observed or has aged out cannot be distinguished
+from a new handoff with the same ID.
+
 ## WASP128 with the public nightly wheel
 
 The EP16 integration follows the single-node EP8 implementation in

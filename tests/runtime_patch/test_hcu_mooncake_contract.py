@@ -615,6 +615,7 @@ def sender(mooncake):
     worker = _worker(mooncake, blocks_first=True, tp_size=1)
     worker._has_mamba = worker._pcp_dummy_sender = False
     worker._retired_transfers = mooncake._RetiredTransfers()
+    worker._early_releases = mooncake._EarlyReleases()
     worker.is_kv_producer, worker.is_kv_consumer = True, False
     worker._kv_send_error = None
     worker.kv_cache_config = SimpleNamespace(
@@ -772,6 +773,141 @@ def test_retired_id_fast_path_is_bounded_and_never_confirms_real_kv(
         worker._send_blocks.assert_called_once()
 
     asyncio.run(run())
+
+
+def test_unknown_cleanup_burst_does_not_exhaust_sender_tasks(mooncake, sender, monkeypatch):
+    worker, _, _ = sender
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 60)
+    worker._xfer_meta_decoder = msgspec.msgpack.Decoder(mooncake.MooncakeXferMetadata)
+    socket = AsyncMock()
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.sender_worker_queue = asyncio.Queue()
+        tasks = [asyncio.create_task(worker._sender_worker(socket)) for _ in range(2)]
+        try:
+            for index in range(9):
+                req = {"active": ("x", [[2]])} if index == 8 else {f"d{index}": (f"t{index}", [])}
+                msg = _metadata(
+                    mooncake, req_blocks=req, kv_caches_base_addr=[2000],
+                    block_lens=[8], kv_block_lens=[8], num_blocks_per_layer=[4],
+                    registered_layer_names=worker.registered_layer_names,
+                    registered_layer_indices=[0], registered_group_indices=[0],
+                )
+                worker.sender_worker_queue.put_nowait((str(index), worker._encoder.encode(msg)))
+            await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
+            replies = {
+                item.args[0][0]: msgspec.msgpack.decode(
+                    item.args[0][1], type=mooncake.MooncakeXferResponse
+                )
+                for item in socket.send_multipart.await_args_list
+            }
+            assert len(replies) == 9 and replies["8"].ok_reqs == ["active"]
+            assert set(worker.reqs_need_send) == {"x"}
+            worker._send_blocks.assert_called_once()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_pending_cleanups_are_bounded_expire_and_do_not_override_real_waiters(
+    mooncake, sender, monkeypatch,
+):
+    worker, _, transfer = sender
+    pending = worker._early_releases = mooncake._EarlyReleases(capacity=2)
+    now = [1.]
+    monkeypatch.setattr(mooncake, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 60)
+
+    async def run():
+        for tid in ("a", "b", "c"):
+            await transfer(0, {"cleanup": (tid, [])})
+        assert pending.pop("a") is None
+        assert pending.pop("b") == (2, {0: "cleanup"})
+        now[0] += 61
+        await worker.fetch_finished_sending_reqs()
+        assert not pending._entries
+        real = asyncio.create_task(transfer(0, {"live": ("c", [[2]])}))
+        await asyncio.sleep(0)
+        for rank in (0, 1):
+            await transfer(rank, {"cleanup": ("c", [])})
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["p-c"] = ("c", [[1]])
+        await worker.record_send_reqs(meta)
+        assert not worker.finished_sending_reqs
+        assert (await real).ok_reqs == ["live"]
+        assert worker.finished_sending_reqs == {"p-c"}
+        worker._send_blocks.assert_called_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_completed_consumer_cannot_retire_or_read_another_generation(mooncake, sender):
+    worker, _, transfer = sender
+
+    async def run():
+        for rank in (0, 1):
+            await transfer(rank, {"old": ("x", [[2]])})
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        assert (await transfer(0, {"old": ("x", [[2]])})).status == mooncake.MooncakeXferResponseStatus.ERROR
+        assert not worker.reqs_need_send
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new-p"] = ("x", [[3]])
+        await worker.record_send_reqs(meta)
+        for rank in (0, 1):
+            await transfer(rank, {"old": ("x", [])})
+            assert (await transfer(rank, {"old": ("x", [[2]])})).status == mooncake.MooncakeXferResponseStatus.ERROR
+        assert not worker.finished_sending_reqs
+        assert worker._send_blocks.call_count == 2
+        assert not worker.reqs_need_send["x"].sent_ranks
+        for rank in (0, 1):
+            assert (await transfer(rank, {"new-d": ("x", [[2]])})).ok_reqs == ["new-d"]
+        assert worker.finished_sending_reqs == {"new-p"}
+        assert worker._send_blocks.call_count == 4
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_cancelled_producer_rejects_its_old_waiter_after_reuse(mooncake, sender):
+    worker, _, transfer = sender
+
+    async def run():
+        first = mooncake.MooncakeConnectorMetadata()
+        first.reqs_to_send["old-p"] = ("shared", [])
+        await worker.record_send_reqs(first)
+        old = {"old-d": ("shared", [[2]])}
+        task = asyncio.create_task(transfer(0, old))
+        await asyncio.sleep(0)
+        assert worker.reqs_need_send["shared"].waiters
+        cancel = mooncake.MooncakeConnectorMetadata()
+        cancel.reqs_not_processed.add("shared")
+        await worker.record_send_reqs(cancel)
+        assert not (await task).ok_reqs
+        replacement = mooncake.MooncakeConnectorMetadata()
+        replacement.reqs_to_send["new-p"] = ("shared", [[3]])
+        await worker.record_send_reqs(replacement)
+        assert (await transfer(0, old)).status == mooncake.MooncakeXferResponseStatus.ERROR
+        await transfer(0, {"old-d": ("shared", [])})
+        assert not worker.reqs_need_send["shared"].sent_ranks
+        worker._send_blocks.assert_not_called()
+        for rank in (0, 1):
+            assert (await transfer(rank, {"new-d": ("shared", [[2]])})).ok_reqs == ["new-d"]
+        assert worker.finished_sending_reqs == {"new-p"}
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_worker_rejects_overlapping_producer_ids(mooncake, sender):
+    worker, old, _ = sender
+    meta = mooncake.MooncakeConnectorMetadata()
+    meta.reqs_to_send["replacement"] = ("x", [[3]])
+    with pytest.raises(ValueError, match="active producer"):
+        asyncio.run(worker.record_send_reqs(meta))
+    assert worker.reqs_need_send["x"] is old
+    assert old.p_req_id == "p" and old.local_block_ids == [[1]]
 
 
 def test_release_notification_before_producer_admission_still_releases_once(mooncake, sender):
@@ -1494,6 +1630,99 @@ def _pd_request(i, *, producer=False):
 def _allocate_pd(connector, req, i, tokens):
     blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ([i + 1],))
     connector.update_state_after_alloc(req, blocks, tokens)
+
+
+@pytest.mark.parametrize("finish", ["ack", "cancel", "preempt"])
+def test_step5_transfer_id_has_one_producer_until_cleanup(mooncake, finish):
+    connector = _pd_scheduler(mooncake, "kv_producer", 4)
+    first, duplicate, retry = [_pd_request(i, producer=True) for i in range(3)]
+    batch = SimpleNamespace(finished_req_ids=set(), num_scheduled_tokens={})
+    for req in (first, duplicate, retry):
+        req.kv_transfer_params["transfer_id"] = "same"
+        connector.on_new_request(req)
+    assert connector.get_num_new_matched_tokens(first, 0) == (0, False)
+    _allocate_pd(connector, first, 6, 0)
+    assert connector.get_num_new_matched_tokens(duplicate, 0) == (None, False)
+    duplicate.status = mooncake.RequestStatus.FINISHED_ABORTED
+    assert connector.request_finished_all_groups(duplicate, ()) == (False, None)
+    meta = connector.build_connector_meta(batch)
+    assert not meta.reqs_not_processed
+    assert meta.dsa_source_blocks == {"same": [[7]]}
+    if finish == "preempt":
+        meta = connector.build_connector_meta(SimpleNamespace(
+            preempted_req_ids={first.request_id}, num_scheduled_tokens={},
+        ))
+        assert meta.dsa_preempted == {"same"}
+        assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
+        assert connector.get_num_new_matched_tokens(first, 0) == (0, False)
+        _allocate_pd(connector, first, 7, 0)
+        assert connector.build_connector_meta(batch).dsa_source_blocks == {"same": [[8]]}
+    if finish == "cancel":
+        first.status = mooncake.RequestStatus.FINISHED_ABORTED
+        assert connector.request_finished_all_groups(first, ()) == (False, None)
+        assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
+        assert connector.build_connector_meta(batch).reqs_not_processed == {"same"}
+    else:
+        first.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
+        block = 8 if finish == "preempt" else 7
+        assert connector.request_finished_all_groups(first, ([block],)) == (True, None)
+        connector.build_connector_meta(batch)
+        assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
+        connector.update_connector_output(mooncake.KVConnectorOutput(
+            finished_sending={first.request_id},
+        ))
+    assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
+    _allocate_pd(connector, retry, 8, 0)
+    assert connector.build_connector_meta(batch).dsa_source_blocks == {"same": [[9]]}
+
+
+def test_step5_duplicate_decode_abort_does_not_release_live_prefill(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    live, duplicate, independent = [_pd_request(i) for i in range(3)]
+    independent.kv_transfer_params["remote_engine_id"] = "other"
+    for req in (live, duplicate, independent):
+        req.kv_transfer_params["transfer_id"] = "same"
+        connector.on_new_request(req)
+    assert connector.get_num_new_matched_tokens(live, 0) == (5, True)
+    _allocate_pd(connector, live, 0, 5)
+    assert connector.get_num_new_matched_tokens(duplicate, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(independent, 0) == (5, True)
+    duplicate.status = mooncake.RequestStatus.FINISHED_ABORTED
+    connector.request_finished_all_groups(duplicate, ())
+    meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+    assert set(meta.reqs_to_recv["remote"]) == {live.request_id}
+
+
+@pytest.mark.parametrize("field", ["transfer_id", "remote_engine_id", "remote_bootstrap_addr"])
+@pytest.mark.parametrize("aborted", [False, True])
+def test_step5_missing_pull_route_cannot_create_an_unfinishable_wait(
+    mooncake, field, aborted,
+):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    request = _pd_request(0)
+    del request.kv_transfer_params[field]
+    connector.on_new_request(request)
+    if aborted:
+        request.status = mooncake.RequestStatus.FINISHED_ABORTED
+        assert connector.request_finished_all_groups(request, ()) == (False, None)
+    else:
+        assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+        _allocate_pd(connector, request, 0, 0)
+    assert not connector.build_connector_meta(SimpleNamespace()).reqs_to_recv
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_step5_wrong_role_cannot_submit_kv_work(mooncake, producer):
+    connector = _pd_scheduler(mooncake, "kv_producer" if producer else "kv_consumer", 1)
+    req = _pd_request(0, producer=not producer)
+    connector.on_new_request(req)
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    _allocate_pd(connector, req, 0, 0)
+    req.status = mooncake.RequestStatus.FINISHED_ABORTED
+    assert connector.request_finished_all_groups(req, ()) == (False, None)
+    meta = connector.build_connector_meta(SimpleNamespace())
+    assert not (meta.reqs_to_send or meta.reqs_to_recv or meta.reqs_not_processed)
+    assert not connector.connector_scheduler._transfer_owners
 
 
 @pytest.mark.parametrize("limit", [4, 64])

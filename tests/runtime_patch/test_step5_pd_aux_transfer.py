@@ -167,16 +167,19 @@ def test_binding_without_step5_preserves_base_contract():
 
 def _send_worker(worker_type, monkeypatch):
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "SendBlockMeta",
-                        lambda **kw: SimpleNamespace(**kw, expire_time=float("inf"), sending=0))
+                        lambda **kw: SimpleNamespace(**kw, expire_time=float("inf"), consumers=set()))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "envs",
                         SimpleNamespace(VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=60))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "time", __import__('time'))
     monkeypatch.setitem(worker_type.record_send_reqs.__globals__, "log_ttft_event",
                         lambda *args, **kwargs: None)
     send = SimpleNamespace(p_req_id="done", transfer_id="x", local_block_ids=[],
-                           ready=asyncio.Event(), expire_time=float("inf"), sending=0)
+                           ready=asyncio.Event(), expire_time=float("inf"), consumers=set())
     worker = SimpleNamespace(reqs_need_send={"x": send}, _pcp_dummy_sender=False,
-                             _retired_transfers=set(),
+                             _retired_transfers=SimpleNamespace(
+                                 add=lambda *args: None, discard=lambda tid: None),
+                             _early_releases=SimpleNamespace(
+                                 pop=lambda tid: None, expire=lambda: None),
                              finished_sending_reqs=set(), _kv_send_error=None)
     worker.record_send_reqs = worker_type.record_send_reqs.__get__(worker)
     return worker, send
@@ -367,7 +370,7 @@ def test_preallocation_abort_notification_survives_mixed_worker_batch(aux, monke
     body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), finish]
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
                  str(source), "exec"), namespace)
-    scheduler_state = SimpleNamespace(is_kv_producer=False, _reqs_need_recv={})
+    scheduler_state = SimpleNamespace(is_kv_producer=False, _needs_step5_aux=False, _reqs_need_recv={})
     request = SimpleNamespace(request_id="cancelled", status="aborted",
         kv_transfer_params={"transfer_id": "x", "do_remote_prefill": True})
     assert namespace['request_finished'](scheduler_state, request, ()) == (False, None)

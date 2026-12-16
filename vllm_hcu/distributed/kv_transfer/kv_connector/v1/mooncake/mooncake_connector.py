@@ -870,23 +870,66 @@ class PullReqMeta:
 
 
 class _RetiredTransfers:
-    """Bounded sender-loop history for late release-only notifications."""
+    """Remember recent completions even if a new producer reuses the key."""
 
     def __init__(self, capacity: int = 4096):
         self._ids: OrderedDict[TransferId, None] = OrderedDict()
+        self._completed: OrderedDict[tuple[TransferId, ReqId], None] = OrderedDict()
         self._capacity = capacity
 
-    def add(self, transfer_id: TransferId) -> None:
+    def add(self, transfer_id: TransferId, consumers=()) -> None:
         self._ids[transfer_id] = None
         self._ids.move_to_end(transfer_id)
         if len(self._ids) > self._capacity:
             self._ids.popitem(last=False)
+        for req_id in consumers:
+            key = (transfer_id, req_id)
+            self._completed[key] = None
+            self._completed.move_to_end(key)
+            if len(self._completed) > self._capacity:
+                self._completed.popitem(last=False)
+
+    def completed(self, transfer_id: TransferId, req_id: ReqId) -> bool:
+        return (transfer_id, req_id) in self._completed
 
     def discard(self, transfer_id: TransferId) -> None:
+        # Only clear the current transfer marker, not retired D identities.
         self._ids.pop(transfer_id, None)
 
     def __contains__(self, transfer_id: TransferId) -> bool:
         return transfer_id in self._ids
+
+
+class _EarlyReleases:
+    """Bounded, expiring release intents. Never block a sender on empty KV."""
+
+    def __init__(self, capacity: int = 4096):
+        self._entries: OrderedDict[
+            TransferId, tuple[float, int, dict[int, ReqId]]
+        ] = OrderedDict()
+        self._capacity = capacity
+
+    def expire(self) -> None:
+        now = time.perf_counter()
+        while self._entries and next(iter(self._entries.values()))[0] <= now:
+            self._entries.popitem(last=False)
+
+    def remember(self, tid: TransferId, tp_size: int, rank: int, rid: ReqId) -> None:
+        self.expire()
+        if tid not in self._entries:
+            deadline = time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            self._entries[tid] = (deadline, tp_size, {})
+        _, size, ranks = self._entries[tid]
+        if size == tp_size:
+            ranks.setdefault(rank, rid)
+        # Evicted producers still have normal safe timeout reclamation.
+        if len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
+
+    def pop(self, tid: TransferId) -> tuple[int, dict[int, ReqId]] | None:
+        self.expire()
+        entry = self._entries.pop(tid, None)
+        return entry[1:] if entry else None
 
 
 @dataclass
@@ -896,12 +939,18 @@ class SendBlockMeta:
     local_block_ids: list[list[int]]
     ready: asyncio.Event
     expire_time: float = float("inf")
-    waiters: int = 0
+    waiters: dict[int, int] = field(default_factory=dict)
     remote_tp_size: int | None = None
+    consumers: set[ReqId] = field(default_factory=set)
     sent_ranks: set[int] = field(default_factory=set)
     sending_ranks: set[int] = field(default_factory=set)
     snapshot_generation: object | None = None
     ttft_send_start_logged: bool = False
+
+    def drop_waiter(self, rank: int) -> None:
+        self.waiters[rank] -= 1
+        if not self.waiters[rank]:
+            del self.waiters[rank]
 
 
 @dataclass
@@ -1180,6 +1229,10 @@ class MooncakeConnectorScheduler:
             self._snapshot_limit = snapshot_capacity(self._import_limit)
             self._imports: dict[ReqId, set[tuple[int, int]]] = {}
             self._snapshots: dict[ReqId, TransferId] = {}
+            # A preemption releases physical rows but the P/D rendezvous
+            # still belongs to the original request until ACK or cancellation.
+            self._transfer_owners: dict[tuple[EngineId, TransferId], ReqId] = {}
+            self._request_transfers: dict[ReqId, tuple[EngineId, TransferId]] = {}
         self.block_size = vllm_config.cache_config.block_size
 
         assert vllm_config.kv_transfer_config
@@ -1269,7 +1322,46 @@ class MooncakeConnectorScheduler:
             request.max_tokens = 1
             params["_p_side_truncated"] = True
 
+    def _claim_step5_transfer(self, request: "Request") -> bool:
+        """Return False if another request owns this producer's transfer ID."""
+        params = request.kv_transfer_params
+        if not params:
+            return True
+        pull = bool(params.get("do_remote_prefill"))
+        send = bool(params.get("do_remote_decode"))
+        if not (pull or send):
+            return True
+        transfer_id = params.get("transfer_id")
+        engine = params.get("remote_engine_id") if pull else ""
+        route = (
+            (transfer_id, engine, params.get("remote_bootstrap_addr"))
+            if pull else (transfer_id,)
+        )
+        if (
+            pull != self.is_kv_consumer
+            or send != self.is_kv_producer
+            or not all(isinstance(value, str) and value.strip() for value in route)
+        ):
+            # Core enters WAITING_FOR_REMOTE_KVS after an async match. If
+            # there is no route, use local computation from the start and
+            # never enqueue an unroutable cleanup on a pre-allocation abort.
+            logger.warning("Ignoring invalid Step5 KV route for %s", request.request_id)
+            params["do_remote_prefill"] = params["do_remote_decode"] = False
+            return True
+        key = (engine, transfer_id)
+        if self._transfer_owners.setdefault(key, request.request_id) != request.request_id:
+            return False
+        self._request_transfers[request.request_id] = key
+        return True
+
+    def _forget_step5_transfer(self, req_id: ReqId) -> None:
+        key = self._request_transfers.pop(req_id, None)
+        if key is not None and self._transfer_owners.get(key) == req_id:
+            del self._transfer_owners[key]
+
     def on_new_request(self, request: "Request") -> None:
+        if self._needs_step5_aux:
+            self._claim_step5_transfer(request)
         # Truncate before the scheduler's local prefix-cache lookup: a later
         # truncation would leave a full-length cache hit against the shorter
         # prompt and nothing left to schedule.
@@ -1305,6 +1397,9 @@ class MooncakeConnectorScheduler:
 
         if not params:
             return 0, False
+
+        if self._needs_step5_aux and not self._claim_step5_transfer(request):
+            return None, False
 
         if params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
@@ -1350,6 +1445,8 @@ class MooncakeConnectorScheduler:
             return
 
         if self._needs_step5_aux:
+            if not self._claim_step5_transfer(request):
+                return
             params["_hcu_dsa_prompt_tokens"] = int(request.num_prompt_tokens)
             if params.get("do_remote_decode"):
                 params["_hcu_dsa_source_blocks"] = [
@@ -1400,6 +1497,9 @@ class MooncakeConnectorScheduler:
         # Both acknowledgement and safe timeout release the sender's snapshot.
         for req_id in output.finished_sending or ():
             self._snapshots.pop(req_id, None)
+            self._forget_step5_transfer(req_id)
+        for req_id in output.finished_recving or ():
+            self._forget_step5_transfer(req_id)
         meta = output.kv_connector_worker_meta
         if not isinstance(meta, Step5ImportReleases):
             return
@@ -1446,6 +1546,8 @@ class MooncakeConnectorScheduler:
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
                 )
+                if self._needs_step5_aux and not any(block_ids):
+                    self._forget_step5_transfer(req_id)
             self._reqs_need_recv.clear()
 
         if not self.is_kv_consumer:
@@ -1460,6 +1562,13 @@ class MooncakeConnectorScheduler:
             self._reqs_need_send.clear()
             meta.reqs_not_processed = self._reqs_not_processed
             self._reqs_not_processed = set()
+            if self._needs_step5_aux:
+                # Do not let a retry share a metadata batch with its
+                # predecessor's cancellation.
+                for tid in meta.reqs_not_processed:
+                    owner = self._transfer_owners.get(("", tid))
+                    if owner is not None:
+                        self._forget_step5_transfer(owner)
 
         return meta
 
@@ -1482,6 +1591,10 @@ class MooncakeConnectorScheduler:
             params,
         )
         if not params or not params.get("transfer_id"):
+            return False, None
+
+        if self._needs_step5_aux and not self._claim_step5_transfer(request):
+            # Cancelling a queued duplicate must not cancel the actual owner.
             return False, None
 
         if params.get("do_remote_prefill"):
@@ -1507,6 +1620,7 @@ class MooncakeConnectorScheduler:
             self._reqs_not_processed.add(params["transfer_id"])
             if self._needs_step5_aux:
                 self._snapshots.pop(request.request_id, None)
+                self._reqs_need_send.pop(request.request_id, None)
             return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
@@ -1520,6 +1634,7 @@ class MooncakeConnectorScheduler:
             )
         elif self._needs_step5_aux:
             self._snapshots.pop(request.request_id, None)
+            self._reqs_need_send.pop(request.request_id, None)
             self._reqs_not_processed.add(params["transfer_id"])
 
         return delay_free_blocks, None
@@ -1710,6 +1825,7 @@ class MooncakeConnectorWorker:
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
         self._retired_transfers = _RetiredTransfers()
+        self._early_releases = _EarlyReleases()
 
         # For kv_both, we will act both prefiller and decoder.
         if not self.is_kv_consumer:
@@ -2045,22 +2161,36 @@ class MooncakeConnectorWorker:
         # Never count the same consumer twice. A live request takes priority
         # over duplicate cleanup notices, regardless of their order on wire.
         transfer_ids = set()
-        for transfer_id, destinations in meta.req_blocks.values():
+        for rid, (transfer_id, destinations) in meta.req_blocks.items():
             if any(destinations):
+                if self._retired_transfers.completed(transfer_id, rid):
+                    await reject_metadata("Mooncake consumer already completed this transfer")
+                    return
                 if transfer_id in transfer_ids:
                     await reject_metadata("Duplicate Mooncake transfer ID in one batch")
                     return
                 transfer_ids.add(transfer_id)
+        rank = meta.remote_tp_rank
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
             if not any(destinations):
-                if transfer_id in transfer_ids:
+                if (
+                    transfer_id in transfer_ids
+                    or self._retired_transfers.completed(transfer_id, d_req_id)
+                    or transfer_id in self._retired_transfers
+                ):
                     continue
                 transfer_ids.add(transfer_id)
-            if transfer_id not in self.reqs_need_send:
-                if not any(destinations) and transfer_id in self._retired_transfers:
-                    # Nothing left to release. Do not occupy a sender task
-                    # waiting for a producer that has already finished.
+                entry = self.reqs_need_send.get(transfer_id)
+                if entry is None or not entry.ready.is_set():
+                    self._early_releases.remember(
+                        transfer_id, meta.remote_tp_size, rank, d_req_id
+                    )
                     continue
+                if rank in entry.waiters:
+                    # Publication woke an earlier waiter which still owns
+                    # this rank until its send plan has been constructed.
+                    continue
+            if transfer_id not in self.reqs_need_send:
                 # This req is not enqueued in P side yet, create it here.
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
                     p_req_id="",
@@ -2069,7 +2199,10 @@ class MooncakeConnectorWorker:
                     ready=asyncio.Event(),
                 )
             send_meta = self.reqs_need_send[transfer_id]
-            send_meta.waiters += 1
+            # A waiter can outlive the producer that it first addressed.
+            # Remember its identity even if cancellation prevents the DMA.
+            send_meta.consumers.add(d_req_id)
+            send_meta.waiters[rank] = send_meta.waiters.get(rank, 0) + 1
             pending_reqs[d_req_id] = send_meta
 
         if not pending_reqs:
@@ -2126,7 +2259,7 @@ class MooncakeConnectorWorker:
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
-                    send_meta.waiters -= 1
+                    send_meta.drop_waiter(rank)
                     if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
                         # Cancelled or replaced while waiting for the producer.
                         continue
@@ -2154,7 +2287,7 @@ class MooncakeConnectorWorker:
                 if not task.done():
                     task.cancel()
             for send_meta in pending_reqs.values():
-                send_meta.waiters -= 1
+                send_meta.drop_waiter(rank)
                 # A D query may precede P admission. Drop only unclaimed
                 # placeholders after the last waiter leaves.
                 if (
@@ -2262,20 +2395,7 @@ class MooncakeConnectorWorker:
         expected_ranks = set(remote_tp_ranks)
         for _, send_meta in ok_ready_reqs:
             send_meta.sent_ranks.add(rank)
-            if (
-                send_meta.sent_ranks == expected_ranks
-                and self.reqs_need_send.get(send_meta.transfer_id) is send_meta
-            ):
-                log_ttft_event(
-                    "p_send_kv_done",
-                    transfer_id=send_meta.transfer_id,
-                    req_id=send_meta.p_req_id or None,
-                )
-                del self.reqs_need_send[send_meta.transfer_id]
-                self._retired_transfers.add(send_meta.transfer_id)
-                if auxiliary is not None:
-                    auxiliary.release(send_meta.transfer_id, send_meta.snapshot_generation)
-                self.finished_sending_reqs.add(send_meta.p_req_id)
+            self._finish_send_if_complete(send_meta, expected_ranks)
 
         return MooncakeXferResponse(
             status=response_status,
@@ -2283,6 +2403,18 @@ class MooncakeConnectorWorker:
             err_reqs=err_reqs or None,
             err_msg=err_msg,
         )
+
+    def _finish_send_if_complete(self, entry: SendBlockMeta, expected: set[int]) -> None:
+        tid = entry.transfer_id
+        if entry.sent_ranks != expected or self.reqs_need_send.get(tid) is not entry:
+            return
+        log_ttft_event("p_send_kv_done", transfer_id=tid, req_id=entry.p_req_id or None)
+        del self.reqs_need_send[tid]
+        self._retired_transfers.add(tid, entry.consumers)
+        auxiliary = getattr(self, "_step5_aux", None)
+        if auxiliary is not None:
+            auxiliary.release(tid, entry.snapshot_generation)
+        self.finished_sending_reqs.add(entry.p_req_id)
 
     def _logical_to_kernel_block_ids(
         self, block_ids: list[list[int]]
@@ -2809,6 +2941,7 @@ class MooncakeConnectorWorker:
         self.finished_sending_reqs = set()
 
         # Handle timeout to avoid stranding blocks on remote.
+        self._early_releases.expire()
         now = time.perf_counter()
 
         expired_transfer_id = []
@@ -2832,8 +2965,8 @@ class MooncakeConnectorWorker:
                 expired_transfer_id.append(transfer_id)
 
         for transfer_id in expired_transfer_id:
-            del self.reqs_need_send[transfer_id]
-            self._retired_transfers.add(transfer_id)
+            expired = self.reqs_need_send.pop(transfer_id)
+            self._retired_transfers.add(transfer_id, expired.consumers)
 
         return finished_sending_reqs
 
@@ -3203,13 +3336,16 @@ class MooncakeConnectorWorker:
         # finish a request that was allocated alongside a completed request.
         pending = []
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
+            current = self.reqs_need_send.get(transfer_id)
+            if current is not None and current.p_req_id and current.p_req_id != p_req_id:
+                raise ValueError(f"Mooncake transfer {transfer_id} already has an active producer")
             self._retired_transfers.discard(transfer_id)
             if block_ids and self._pcp_dummy_sender:
                 # Only CP rank zero transfers the replicated cache.
                 self.reqs_need_send.pop(transfer_id, None)
                 self.finished_sending_reqs.add(p_req_id)
                 continue
-            send_meta = self.reqs_need_send.get(transfer_id)
+            send_meta = current
             if send_meta is None:
                 send_meta = SendBlockMeta(
                     p_req_id=p_req_id,
@@ -3224,8 +3360,12 @@ class MooncakeConnectorWorker:
             if block_ids:
                 pending.append((transfer_id, send_meta, p_req_id, block_ids))
         for transfer_id in metadata.reqs_not_processed:
-            self._retired_transfers.add(transfer_id)
+            early = self._early_releases.pop(transfer_id)
             send_meta = self.reqs_need_send.pop(transfer_id, None)
+            consumers = set(early[1].values()) if early else set()
+            if send_meta is not None:
+                consumers.update(send_meta.consumers)
+            self._retired_transfers.add(transfer_id, consumers)
             if send_meta is not None:
                 assert not send_meta.ready.is_set()
                 if getattr(send_meta, "waiters", 0):
@@ -3248,6 +3388,18 @@ class MooncakeConnectorWorker:
             )
             send_meta.ready.set()
             log_ttft_event("p_ready", transfer_id=transfer_id, req_id=p_req_id)
+            early = self._early_releases.pop(transfer_id)
+            if early is not None:
+                tp_size, releases = early
+                # A real KV pull queued before publication owns its rank.
+                for rank, rid in releases.items():
+                    if rank not in send_meta.waiters:
+                        send_meta.sent_ranks.add(rank)
+                        send_meta.consumers.add(rid)
+                if send_meta.sent_ranks:
+                    send_meta.remote_tp_size = tp_size
+                    targets = self.transfer_topo.handshake_target_ranks(tp_size)
+                    self._finish_send_if_complete(send_meta, set(targets))
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         auxiliary = getattr(self, "_step5_aux", None)
