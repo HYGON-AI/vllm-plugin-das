@@ -1,0 +1,2293 @@
+{
+  "full1.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x8', '1mx3'], 'repeat': 7, 'profile': True, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 655360, 'lean': True, 'coalesce_only': False}",
+    "results": [
+      {
+        "case": "256x8",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "dual": [
+          [
+            777,
+            622518
+          ],
+          [
+            777,
+            622518
+          ],
+          [
+            518,
+            415012
+          ]
+        ],
+        "merged": [
+          [
+            1554,
+            635910
+          ],
+          [
+            518,
+            211970
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6364717794203898e-06,
+          "rel_l2": 0.001156090758740902,
+          "dual_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 6.02811,
+          "merged_gather": 1.16815,
+          "merged_mls": 6.17835,
+          "dual_gather": 2.2651,
+          "dual_mls": 7.56986,
+          "merged_single_copy": 6.01643
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.0212,
+            6.0524
+          ],
+          "merged_gather": [
+            1.1651,
+            1.1754
+          ],
+          "merged_mls": [
+            6.1707,
+            6.1896
+          ],
+          "dual_gather": [
+            2.26,
+            2.2669
+          ],
+          "dual_mls": [
+            7.5646,
+            7.5831
+          ],
+          "merged_single_copy": [
+            5.9988,
+            6.9876
+          ]
+        },
+        "peak_MiB": 1792,
+        "free_initial_MiB": 552012
+      },
+      {
+        "case": "1mx3",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "dual": [
+          [
+            995,
+            602626
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            510,
+            594174
+          ]
+        ],
+        "merged": [
+          [
+            1990,
+            618498
+          ],
+          [
+            510,
+            301054
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6313997548422776e-06,
+          "rel_l2": 0.0011535669909790158,
+          "dual_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 7.32698,
+          "merged_gather": 1.26655,
+          "merged_mls": 7.16762,
+          "dual_gather": 2.45534,
+          "dual_mls": 8.55609,
+          "merged_single_copy": 6.9737
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.3158,
+            7.3412
+          ],
+          "merged_gather": [
+            1.2578,
+            1.2725
+          ],
+          "merged_mls": [
+            7.1607,
+            7.1817
+          ],
+          "dual_gather": [
+            2.4489,
+            2.4614
+          ],
+          "dual_mls": [
+            8.5444,
+            8.5593
+          ],
+          "merged_single_copy": [
+            6.9695,
+            8.0164
+          ]
+        },
+        "peak_MiB": 2123,
+        "free_initial_MiB": 549602
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 76 Signals leaked."
+    ]
+  },
+  "full2.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x9', '256tail', '1mx4'], 'repeat': 9, 'profile': False, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 655360, 'lean': True, 'coalesce_only': False}",
+    "results": [
+      {
+        "case": "256x9",
+        "rows": 2320,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 1,
+        "dual": [
+          [
+            777,
+            622518
+          ],
+          [
+            777,
+            622518
+          ],
+          [
+            766,
+            621980
+          ]
+        ],
+        "merged": [
+          [
+            1554,
+            635910
+          ],
+          [
+            766,
+            317434
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.634267619010643e-06,
+          "rel_l2": 0.0011564047308638692,
+          "dual_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 6.76779,
+          "merged_gather": 1.30847,
+          "merged_mls": 6.77291,
+          "dual_gather": 2.53822,
+          "dual_mls": 8.29866,
+          "merged_single_copy": 6.58411
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.7595,
+            6.7748
+          ],
+          "merged_gather": [
+            1.2979,
+            1.3155
+          ],
+          "merged_mls": [
+            6.7646,
+            6.7827
+          ],
+          "dual_gather": [
+            2.5286,
+            2.5526
+          ],
+          "dual_mls": [
+            8.2854,
+            8.3036
+          ],
+          "merged_single_copy": [
+            6.5753,
+            7.3577
+          ]
+        },
+        "peak_MiB": 1920,
+        "free_initial_MiB": 552012
+      },
+      {
+        "case": "256tail",
+        "rows": 1830,
+        "nreq": 8,
+        "nseg": 15,
+        "pitch": 1,
+        "dual": [
+          [
+            680,
+            622014
+          ],
+          [
+            777,
+            622518
+          ],
+          [
+            373,
+            313491
+          ]
+        ],
+        "merged": [
+          [
+            1312,
+            635406
+          ],
+          [
+            518,
+            211970
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6312903881043894e-06,
+          "rel_l2": 0.0011535721132531762,
+          "dual_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 5.38492,
+          "merged_gather": 1.16991,
+          "merged_mls": 5.6118,
+          "dual_gather": 2.12718,
+          "dual_mls": 6.72315,
+          "merged_single_copy": 5.46396
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            5.3718,
+            5.3955
+          ],
+          "merged_gather": [
+            1.1645,
+            1.1722
+          ],
+          "merged_mls": [
+            5.602,
+            5.6152
+          ],
+          "dual_gather": [
+            2.1203,
+            2.1345
+          ],
+          "dual_mls": [
+            6.7159,
+            6.7294
+          ],
+          "merged_single_copy": [
+            5.4588,
+            6.4398
+          ]
+        },
+        "peak_MiB": 1676,
+        "free_initial_MiB": 549486
+      },
+      {
+        "case": "1mx4",
+        "rows": 2470,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 1,
+        "dual": [
+          [
+            227,
+            614530
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            253,
+            589949
+          ]
+        ],
+        "merged": [
+          [
+            1222,
+            618498
+          ],
+          [
+            1248,
+            606206
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6259214135061484e-06,
+          "rel_l2": 0.0011516640661284328,
+          "dual_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 7.24026,
+          "merged_gather": 1.67103,
+          "merged_mls": 7.5673,
+          "dual_gather": 3.28414,
+          "dual_mls": 9.61129,
+          "merged_single_copy": 7.36986
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.2315,
+            7.2484
+          ],
+          "merged_gather": [
+            1.6645,
+            1.6769
+          ],
+          "merged_mls": [
+            7.5598,
+            7.5756
+          ],
+          "dual_gather": [
+            3.2765,
+            3.2854
+          ],
+          "dual_mls": [
+            9.6031,
+            9.6297
+          ],
+          "merged_single_copy": [
+            7.3622,
+            8.3203
+          ]
+        },
+        "peak_MiB": 2139,
+        "free_initial_MiB": 549486
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 102 Signals leaked."
+    ]
+  },
+  "full3.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x8', '1mx3', '256x9', '1mx4'], 'repeat': 9, 'profile': False, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 983040, 'lean': True, 'coalesce_only': True, 'shared': False}",
+    "results": [
+      {
+        "case": "256x8",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "dual": [
+          [
+            1181,
+            931545
+          ],
+          [
+            891,
+            728503
+          ]
+        ],
+        "merged": [
+          [
+            2072,
+            847880
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6364717794203898e-06,
+          "rel_l2": 0.001156090758740902
+        },
+        "median_ms": {
+          "fp8_h32": 6.03323,
+          "merged_gather": 1.14431,
+          "merged_mls": 5.90395,
+          "merged_single_copy": 5.74588
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.024,
+            6.0552
+          ],
+          "merged_gather": [
+            1.1424,
+            1.3288
+          ],
+          "merged_mls": [
+            5.8964,
+            5.9144
+          ],
+          "merged_single_copy": [
+            5.7387,
+            5.7508
+          ]
+        },
+        "peak_MiB": 2086,
+        "free_initial_MiB": 552012
+      },
+      {
+        "case": "1mx3",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "dual": [
+          [
+            1508,
+            896003
+          ],
+          [
+            992,
+            903423
+          ]
+        ],
+        "merged": [
+          [
+            2500,
+            919552
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6313997548422776e-06,
+          "rel_l2": 0.0011535669909790158
+        },
+        "median_ms": {
+          "fp8_h32": 7.31915,
+          "merged_gather": 1.24143,
+          "merged_mls": 7.00267,
+          "merged_single_copy": 6.80859
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.3137,
+            7.3254
+          ],
+          "merged_gather": [
+            1.2386,
+            1.4545
+          ],
+          "merged_mls": [
+            6.9988,
+            7.0119
+          ],
+          "merged_single_copy": [
+            6.7998,
+            6.8182
+          ]
+        },
+        "peak_MiB": 2405,
+        "free_initial_MiB": 549498
+      },
+      {
+        "case": "256x9",
+        "rows": 2320,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 1,
+        "dual": [
+          [
+            1181,
+            931545
+          ],
+          [
+            1139,
+            935471
+          ]
+        ],
+        "merged": [
+          [
+            2320,
+            953344
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6296029343720875e-06,
+          "rel_l2": 0.0011526576709002256
+        },
+        "median_ms": {
+          "fp8_h32": 6.75787,
+          "merged_gather": 1.28351,
+          "merged_mls": 6.60523,
+          "merged_single_copy": 6.42475
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.7531,
+            6.7692
+          ],
+          "merged_gather": [
+            1.2808,
+            1.5008
+          ],
+          "merged_mls": [
+            6.6014,
+            6.6136
+          ],
+          "merged_single_copy": [
+            6.4195,
+            6.4299
+          ]
+        },
+        "peak_MiB": 2203,
+        "free_initial_MiB": 548412
+      },
+      {
+        "case": "1mx4",
+        "rows": 2470,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 1,
+        "dual": [
+          [
+            740,
+            907907
+          ],
+          [
+            1477,
+            911875
+          ],
+          [
+            253,
+            589949
+          ]
+        ],
+        "merged": [
+          [
+            2217,
+            927747
+          ],
+          [
+            253,
+            296957
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6325031992892036e-06,
+          "rel_l2": 0.0011538295075297356
+        },
+        "median_ms": {
+          "fp8_h32": 7.23755,
+          "merged_gather": 1.66815,
+          "merged_mls": 7.4825,
+          "merged_single_copy": 7.28779
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.2273,
+            7.2526
+          ],
+          "merged_gather": [
+            1.6643,
+            1.8429
+          ],
+          "merged_mls": [
+            7.4759,
+            7.4932
+          ],
+          "merged_single_copy": [
+            7.2851,
+            7.3022
+          ]
+        },
+        "peak_MiB": 2422,
+        "free_initial_MiB": 548412
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 72 Signals leaked."
+    ]
+  },
+  "fused1.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x8', '1mx3'], 'repeat': 9, 'profile': True, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 655360, 'verify': True, 'variants': ['common']}",
+    "results": [
+      {
+        "case": "256x8",
+        "variant": "common",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 101376,
+        "workspace_rows": 138248,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6308749763993546e-06,
+          "rel_l2": 0.0011523477733135223
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 6.92364,
+          "fp8_guarded": 6.53244,
+          "proof_and_build": 1.21935,
+          "planned": 5.25677,
+          "full": 5.97644
+        },
+        "wall_ms": {
+          "fp8_existing": 7.34664,
+          "fp8_guarded": 6.94827,
+          "proof_and_build": 1.23032,
+          "planned": 5.65417,
+          "full": 6.34634
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            7.2176,
+            7.4045
+          ],
+          "fp8_guarded": [
+            6.7725,
+            7.0326
+          ],
+          "proof_and_build": [
+            0.6715,
+            1.2522
+          ],
+          "planned": [
+            5.2987,
+            5.7563
+          ],
+          "full": [
+            5.706,
+            6.5251
+          ]
+        },
+        "peak_MiB": 1545
+      },
+      {
+        "case": "256x8",
+        "variant": "shorter",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 100096,
+        "workspace_rows": 147208,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6308181329804938e-06,
+          "rel_l2": 0.0011523440480232239
+        },
+        "route": "shared_mls",
+        "peak_MiB": 1642
+      },
+      {
+        "case": "256x8",
+        "variant": "different",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "invalid",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "inconsistent",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "zero",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "1mx3",
+        "variant": "common",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 292864,
+        "workspace_rows": 333824,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6287277730953065e-06,
+          "rel_l2": 0.0011526462621986866
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.23963,
+          "fp8_guarded": 7.85339,
+          "proof_and_build": 1.28687,
+          "planned": 6.26156,
+          "full": 7.15916
+        },
+        "wall_ms": {
+          "fp8_existing": 8.69674,
+          "fp8_guarded": 8.26267,
+          "proof_and_build": 1.29814,
+          "planned": 6.68392,
+          "full": 7.59619
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.2052,
+            8.7536
+          ],
+          "fp8_guarded": [
+            7.9557,
+            8.358
+          ],
+          "proof_and_build": [
+            0.7415,
+            1.3683
+          ],
+          "planned": [
+            6.2531,
+            6.8089
+          ],
+          "full": [
+            6.9678,
+            7.7004
+          ]
+        },
+        "peak_MiB": 1827
+      },
+      {
+        "case": "1mx3",
+        "variant": "shorter",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 291584,
+        "workspace_rows": 336384,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6286627442241297e-06,
+          "rel_l2": 0.0011527156457304955
+        },
+        "route": "shared_mls",
+        "peak_MiB": 1943
+      },
+      {
+        "case": "1mx3",
+        "variant": "different",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "invalid",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "inconsistent",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "zero",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 40 Signals leaked."
+    ]
+  },
+  "fused2.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x9', '1mx4'], 'repeat': 9, 'profile': False, 'pitch': 2, 'block': 256, 'rank': 15, 'workspace': 655360, 'verify': False, 'variants': ['common', 'shorter', 'different']}",
+    "results": [
+      {
+        "case": "256x9",
+        "variant": "common",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 101376,
+        "workspace_rows": 123272,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6311180388584035e-06,
+          "rel_l2": 0.00115374312736094
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.35674,
+          "fp8_guarded": 7.98314,
+          "proof_and_build": 1.24383,
+          "planned": 6.20747,
+          "full": 6.95659
+        },
+        "wall_ms": {
+          "fp8_existing": 8.78193,
+          "fp8_guarded": 8.39254,
+          "proof_and_build": 1.25627,
+          "planned": 6.63943,
+          "full": 7.35209
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.4771,
+            8.8675
+          ],
+          "fp8_guarded": [
+            8.1803,
+            8.5337
+          ],
+          "proof_and_build": [
+            0.6343,
+            1.3119
+          ],
+          "planned": [
+            6.3127,
+            6.7557
+          ],
+          "full": [
+            6.6635,
+            7.4939
+          ]
+        },
+        "peak_MiB": 1810
+      },
+      {
+        "case": "256x9",
+        "variant": "shorter",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 100096,
+        "workspace_rows": 133512,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6312779962390778e-06,
+          "rel_l2": 0.001153927412815392
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.35306,
+          "fp8_guarded": 7.9921,
+          "proof_and_build": 1.25279,
+          "planned": 6.25275,
+          "full": 6.95563
+        },
+        "wall_ms": {
+          "fp8_existing": 8.77664,
+          "fp8_guarded": 8.39034,
+          "proof_and_build": 1.26443,
+          "planned": 6.68571,
+          "full": 7.40513
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.4248,
+            8.8823
+          ],
+          "fp8_guarded": [
+            8.1984,
+            8.5517
+          ],
+          "proof_and_build": [
+            0.6531,
+            1.3034
+          ],
+          "planned": [
+            6.3119,
+            6.7776
+          ],
+          "full": [
+            6.7783,
+            7.4692
+          ]
+        },
+        "peak_MiB": 1930
+      },
+      {
+        "case": "256x9",
+        "variant": "different",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "median_ms": {
+          "fp8_existing": 8.33226,
+          "fp8_guarded": 7.99786,
+          "proof_and_build": 0.99679,
+          "planned": 7.97546,
+          "full": 8.60266
+        },
+        "wall_ms": {
+          "fp8_existing": 8.76149,
+          "fp8_guarded": 8.4394,
+          "proof_and_build": 1.00961,
+          "planned": 8.39044,
+          "full": 8.94921
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.5001,
+            8.8687
+          ],
+          "fp8_guarded": [
+            8.1385,
+            8.5507
+          ],
+          "proof_and_build": [
+            0.4929,
+            1.0798
+          ],
+          "planned": [
+            7.9993,
+            8.4513
+          ],
+          "full": [
+            8.4848,
+            9.19
+          ]
+        },
+        "peak_MiB": 2011
+      },
+      {
+        "case": "1mx4",
+        "variant": "common",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 292864,
+        "workspace_rows": 326963,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6291427300529904e-06,
+          "rel_l2": 0.0011529381154105067
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.35466,
+          "fp8_guarded": 7.98394,
+          "proof_and_build": 1.20383,
+          "planned": 6.27291,
+          "full": 7.21163
+        },
+        "wall_ms": {
+          "fp8_existing": 8.83411,
+          "fp8_guarded": 8.39767,
+          "proof_and_build": 1.21619,
+          "planned": 6.69437,
+          "full": 7.61289
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.5247,
+            8.916
+          ],
+          "fp8_guarded": [
+            8.1208,
+            8.488
+          ],
+          "proof_and_build": [
+            0.6428,
+            1.2739
+          ],
+          "planned": [
+            6.598,
+            6.7932
+          ],
+          "full": [
+            7.0465,
+            7.8416
+          ]
+        },
+        "peak_MiB": 2085
+      },
+      {
+        "case": "1mx4",
+        "variant": "shorter",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 291584,
+        "workspace_rows": 330803,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6285791843984043e-06,
+          "rel_l2": 0.0011525388108566403
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.34554,
+          "fp8_guarded": 8.0025,
+          "proof_and_build": 1.22943,
+          "planned": 6.26843,
+          "full": 7.18875
+        },
+        "wall_ms": {
+          "fp8_existing": 8.73107,
+          "fp8_guarded": 8.45213,
+          "proof_and_build": 1.2419,
+          "planned": 6.69176,
+          "full": 7.59918
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.4194,
+            8.9064
+          ],
+          "fp8_guarded": [
+            8.125,
+            8.5353
+          ],
+          "proof_and_build": [
+            0.6048,
+            1.2796
+          ],
+          "planned": [
+            6.49,
+            6.838
+          ],
+          "full": [
+            6.9976,
+            7.8287
+          ]
+        },
+        "peak_MiB": 2204
+      },
+      {
+        "case": "1mx4",
+        "variant": "different",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "median_ms": {
+          "fp8_existing": 8.35882,
+          "fp8_guarded": 8.00218,
+          "proof_and_build": 0.95151,
+          "planned": 7.9777,
+          "full": 8.52938
+        },
+        "wall_ms": {
+          "fp8_existing": 8.83547,
+          "fp8_guarded": 8.46653,
+          "proof_and_build": 0.96999,
+          "planned": 8.41281,
+          "full": 8.95077
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.2029,
+            8.9854
+          ],
+          "fp8_guarded": [
+            8.1268,
+            8.542
+          ],
+          "proof_and_build": [
+            0.4511,
+            1.0032
+          ],
+          "planned": [
+            8.1214,
+            8.5413
+          ],
+          "full": [
+            8.3975,
+            9.0618
+          ]
+        },
+        "peak_MiB": 2284
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 40 Signals leaked."
+    ]
+  },
+  "multi.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['2072,105985,8', '2491,309249,3'], 'repeat': 13, 'profile': True, 'pitch': 1, 'block': 256, 'with_stock': False}",
+    "results": [
+      {
+        "rows": 2072,
+        "seqlen": 105985,
+        "nreq": 8,
+        "pitch": 1,
+        "scale": 0.0625,
+        "checks": {
+          "out": {
+            "exact": false,
+            "maxdiff": 0.0001220703125,
+            "mae": 1.630175233913178e-06,
+            "rel_l2": 0.0011526418384164572,
+            "close_1e-2": true
+          },
+          "lse": {
+            "exact": false,
+            "maxdiff": 1.430511474609375e-06,
+            "mae": 8.27043180606779e-08,
+            "rel_l2": 3.169562035054696e-08,
+            "close_1e-2": true
+          }
+        },
+        "median_ms": {
+          "fp8_h32": 5.91884,
+          "gather": 1.15023,
+          "bf16_mls_h64": 4.04669,
+          "bf16_mls_plus_gather_pad_mask": 5.56604
+        },
+        "ratio": 1.063384380996184
+      },
+      {
+        "rows": 2491,
+        "seqlen": 309249,
+        "nreq": 3,
+        "pitch": 1,
+        "scale": 0.0625,
+        "checks": {
+          "out": {
+            "exact": false,
+            "maxdiff": 0.0001220703125,
+            "mae": 1.6274395875370828e-06,
+            "rel_l2": 0.001152051379904151,
+            "close_1e-2": true
+          },
+          "lse": {
+            "exact": false,
+            "maxdiff": 1.430511474609375e-06,
+            "mae": 8.365228154616489e-08,
+            "rel_l2": 3.197900610985016e-08,
+            "close_1e-2": true
+          }
+        },
+        "median_ms": {
+          "fp8_h32": 7.12795,
+          "gather": 1.25583,
+          "bf16_mls_h64": 4.79948,
+          "bf16_mls_plus_gather_pad_mask": 6.49339
+        },
+        "ratio": 1.0977239931684375
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 110 Signals leaked."
+    ]
+  },
+  "proof1.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x8', '1mx3'], 'repeat': 9, 'profile': True, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 655360, 'verify': True, 'variants': ['common']}",
+    "results": [
+      {
+        "case": "256x8",
+        "variant": "common",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 101376,
+        "workspace_rows": 138248,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6308749763993546e-06,
+          "rel_l2": 0.0011523477733135223
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 6.73483,
+          "fp8_guarded": 6.43644,
+          "proof_and_build": 1.40095,
+          "planned": 5.03628,
+          "full": 6.11452
+        },
+        "wall_ms": {
+          "fp8_existing": 7.09779,
+          "fp8_guarded": 6.82434,
+          "proof_and_build": 1.41121,
+          "planned": 5.39911,
+          "full": 6.43588
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            6.9294,
+            7.2004
+          ],
+          "fp8_guarded": [
+            6.5306,
+            6.859
+          ],
+          "proof_and_build": [
+            0.9393,
+            1.4464
+          ],
+          "planned": [
+            5.2615,
+            5.5014
+          ],
+          "full": [
+            6.0074,
+            6.6086
+          ]
+        },
+        "peak_MiB": 1545
+      },
+      {
+        "case": "256x8",
+        "variant": "shorter",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 100096,
+        "workspace_rows": 147208,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6308181329804938e-06,
+          "rel_l2": 0.0011523440480232239
+        },
+        "route": "shared_mls",
+        "peak_MiB": 1642
+      },
+      {
+        "case": "256x8",
+        "variant": "different",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "invalid",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "inconsistent",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "256x8",
+        "variant": "zero",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 1707
+      },
+      {
+        "case": "1mx3",
+        "variant": "common",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 292864,
+        "workspace_rows": 333824,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6287277730953065e-06,
+          "rel_l2": 0.0011526462621986866
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.07994,
+          "fp8_guarded": 7.73434,
+          "proof_and_build": 1.63423,
+          "planned": 6.03676,
+          "full": 7.50395
+        },
+        "wall_ms": {
+          "fp8_existing": 8.46728,
+          "fp8_guarded": 8.11993,
+          "proof_and_build": 1.64387,
+          "planned": 6.4143,
+          "full": 7.87969
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.3149,
+            8.5965
+          ],
+          "fp8_guarded": [
+            8.0261,
+            8.1756
+          ],
+          "proof_and_build": [
+            1.1283,
+            1.6916
+          ],
+          "planned": [
+            6.3551,
+            6.6305
+          ],
+          "full": [
+            7.3279,
+            7.9973
+          ]
+        },
+        "peak_MiB": 1827
+      },
+      {
+        "case": "1mx3",
+        "variant": "shorter",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 291584,
+        "workspace_rows": 336384,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6286627442241297e-06,
+          "rel_l2": 0.0011527156457304955
+        },
+        "route": "shared_mls",
+        "peak_MiB": 1943
+      },
+      {
+        "case": "1mx3",
+        "variant": "different",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "invalid",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "inconsistent",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      },
+      {
+        "case": "1mx3",
+        "variant": "zero",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "peak_MiB": 2021
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 40 Signals leaked."
+    ]
+  },
+  "proof2.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x9', '1mx4'], 'repeat': 9, 'profile': False, 'pitch': 2, 'block': 256, 'rank': 15, 'workspace': 655360, 'verify': False, 'variants': ['common', 'shorter', 'different']}",
+    "results": [
+      {
+        "case": "256x9",
+        "variant": "common",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 101376,
+        "workspace_rows": 123272,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6311180388584035e-06,
+          "rel_l2": 0.00115374312736094
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.40523,
+          "fp8_guarded": 8.05019,
+          "proof_and_build": 1.86639,
+          "planned": 6.33708,
+          "full": 7.70892
+        },
+        "wall_ms": {
+          "fp8_existing": 8.88694,
+          "fp8_guarded": 8.4472,
+          "proof_and_build": 1.8749,
+          "planned": 6.75348,
+          "full": 8.151
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.6141,
+            8.947
+          ],
+          "fp8_guarded": [
+            8.3678,
+            8.6271
+          ],
+          "proof_and_build": [
+            1.0692,
+            1.9755
+          ],
+          "planned": [
+            6.5,
+            6.8468
+          ],
+          "full": [
+            7.3791,
+            8.24
+          ]
+        },
+        "peak_MiB": 1810
+      },
+      {
+        "case": "256x9",
+        "variant": "shorter",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 100096,
+        "workspace_rows": 133512,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6312779962390778e-06,
+          "rel_l2": 0.001153927412815392
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.39275,
+          "fp8_guarded": 8.03515,
+          "proof_and_build": 1.86623,
+          "planned": 6.3262,
+          "full": 7.74396
+        },
+        "wall_ms": {
+          "fp8_existing": 8.83858,
+          "fp8_guarded": 8.44943,
+          "proof_and_build": 1.87818,
+          "planned": 6.71496,
+          "full": 8.10886
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.6471,
+            8.9215
+          ],
+          "fp8_guarded": [
+            8.2999,
+            8.6017
+          ],
+          "proof_and_build": [
+            1.1012,
+            1.928
+          ],
+          "planned": [
+            6.4415,
+            6.8406
+          ],
+          "full": [
+            7.418,
+            8.3212
+          ]
+        },
+        "peak_MiB": 1930
+      },
+      {
+        "case": "256x9",
+        "variant": "different",
+        "rows": 2576,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 2,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "median_ms": {
+          "fp8_existing": 8.38475,
+          "fp8_guarded": 8.05723,
+          "proof_and_build": 1.40255,
+          "planned": 7.99003,
+          "full": 9.05035
+        },
+        "wall_ms": {
+          "fp8_existing": 8.8126,
+          "fp8_guarded": 8.4977,
+          "proof_and_build": 1.41243,
+          "planned": 8.45241,
+          "full": 9.48752
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.7749,
+            9.26
+          ],
+          "fp8_guarded": [
+            8.2658,
+            8.6038
+          ],
+          "proof_and_build": [
+            0.7722,
+            1.4626
+          ],
+          "planned": [
+            8.2934,
+            8.5483
+          ],
+          "full": [
+            8.99,
+            9.64
+          ]
+        },
+        "peak_MiB": 2011
+      },
+      {
+        "case": "1mx4",
+        "variant": "common",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 292864,
+        "workspace_rows": 326963,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6291427300529904e-06,
+          "rel_l2": 0.0011529381154105067
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.40811,
+          "fp8_guarded": 8.0062,
+          "proof_and_build": 1.79263,
+          "planned": 6.27069,
+          "full": 7.75372
+        },
+        "wall_ms": {
+          "fp8_existing": 8.81019,
+          "fp8_guarded": 8.46903,
+          "proof_and_build": 1.80394,
+          "planned": 6.72572,
+          "full": 8.14322
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.6522,
+            8.9463
+          ],
+          "fp8_guarded": [
+            8.349,
+            8.643
+          ],
+          "proof_and_build": [
+            1.0812,
+            1.8608
+          ],
+          "planned": [
+            6.5088,
+            6.8829
+          ],
+          "full": [
+            7.4792,
+            8.2662
+          ]
+        },
+        "peak_MiB": 2085
+      },
+      {
+        "case": "1mx4",
+        "variant": "shorter",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 291584,
+        "workspace_rows": 330803,
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6285791843984043e-06,
+          "rel_l2": 0.0011525388108566403
+        },
+        "route": "shared_mls",
+        "median_ms": {
+          "fp8_existing": 8.37483,
+          "fp8_guarded": 8.02235,
+          "proof_and_build": 1.76383,
+          "planned": 6.31708,
+          "full": 7.73484
+        },
+        "wall_ms": {
+          "fp8_existing": 8.809,
+          "fp8_guarded": 8.47646,
+          "proof_and_build": 1.77505,
+          "planned": 6.71663,
+          "full": 8.14944
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.6052,
+            8.9214
+          ],
+          "fp8_guarded": [
+            8.3035,
+            8.5935
+          ],
+          "proof_and_build": [
+            1.1179,
+            1.8732
+          ],
+          "planned": [
+            6.525,
+            6.9995
+          ],
+          "full": [
+            7.472,
+            8.2624
+          ]
+        },
+        "peak_MiB": 2204
+      },
+      {
+        "case": "1mx4",
+        "variant": "different",
+        "rows": 2566,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 2,
+        "shared_tokens": 0,
+        "workspace_rows": 0,
+        "checks": {
+          "maxdiff": 0.0,
+          "mae": 0.0,
+          "rel_l2": 0.0
+        },
+        "route": "fallback_fp8_h32",
+        "median_ms": {
+          "fp8_existing": 8.35515,
+          "fp8_guarded": 8.01499,
+          "proof_and_build": 1.32223,
+          "planned": 7.99723,
+          "full": 9.01659
+        },
+        "wall_ms": {
+          "fp8_existing": 8.81655,
+          "fp8_guarded": 8.43721,
+          "proof_and_build": 1.33475,
+          "planned": 8.43743,
+          "full": 9.44136
+        },
+        "wall_range_ms": {
+          "fp8_existing": [
+            8.6288,
+            8.9194
+          ],
+          "fp8_guarded": [
+            8.2842,
+            8.5026
+          ],
+          "proof_and_build": [
+            0.7259,
+            1.4062
+          ],
+          "planned": [
+            8.362,
+            8.5327
+          ],
+          "full": [
+            8.9374,
+            9.5726
+          ]
+        },
+        "peak_MiB": 2284
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 40 Signals leaked."
+    ]
+  },
+  "shared.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['256x8', '1mx3', '256x9', '1mx4'], 'repeat': 11, 'profile': True, 'pitch': 1, 'block': 256, 'rank': 0, 'workspace': 655360, 'lean': True, 'coalesce_only': True, 'shared': True}",
+    "results": [
+      {
+        "case": "256x8",
+        "rows": 2072,
+        "nreq": 8,
+        "nseg": 16,
+        "pitch": 1,
+        "dual": [
+          [
+            777,
+            622518
+          ],
+          [
+            777,
+            622518
+          ],
+          [
+            518,
+            415012
+          ]
+        ],
+        "merged": [
+          [
+            1554,
+            635910
+          ],
+          [
+            518,
+            211970
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6364717794203898e-06,
+          "rel_l2": 0.001156090758740902,
+          "shared_rows": 138248,
+          "shared_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 6.0334,
+          "merged_gather": 1.16911,
+          "merged_mls": 6.17275,
+          "merged_single_copy": 6.00908,
+          "shared_gather": 0.20784,
+          "shared_mls": 4.76045
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.0224,
+            6.047
+          ],
+          "merged_gather": [
+            1.1645,
+            1.177
+          ],
+          "merged_mls": [
+            6.1688,
+            6.1888
+          ],
+          "merged_single_copy": [
+            5.9988,
+            6.0145
+          ],
+          "shared_gather": [
+            0.205,
+            0.2109
+          ],
+          "shared_mls": [
+            4.7566,
+            5.003
+          ]
+        },
+        "peak_MiB": 1808,
+        "free_initial_MiB": 552012
+      },
+      {
+        "case": "1mx3",
+        "rows": 2500,
+        "nreq": 3,
+        "nseg": 6,
+        "pitch": 1,
+        "dual": [
+          [
+            995,
+            602626
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            510,
+            594174
+          ]
+        ],
+        "merged": [
+          [
+            1990,
+            618498
+          ],
+          [
+            510,
+            301054
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6313997548422776e-06,
+          "rel_l2": 0.0011535669909790158,
+          "shared_rows": 333824,
+          "shared_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 7.33018,
+          "merged_gather": 1.26847,
+          "merged_mls": 7.15819,
+          "merged_single_copy": 6.96347,
+          "shared_gather": 0.47088,
+          "shared_mls": 5.98092
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.3185,
+            7.3387
+          ],
+          "merged_gather": [
+            1.2571,
+            1.2722
+          ],
+          "merged_mls": [
+            7.1462,
+            7.1833
+          ],
+          "merged_single_copy": [
+            6.9587,
+            6.97
+          ],
+          "shared_gather": [
+            0.4683,
+            0.4742
+          ],
+          "shared_mls": [
+            5.9768,
+            6.1915
+          ]
+        },
+        "peak_MiB": 2143,
+        "free_initial_MiB": 549584
+      },
+      {
+        "case": "256x9",
+        "rows": 2320,
+        "nreq": 9,
+        "nseg": 18,
+        "pitch": 1,
+        "dual": [
+          [
+            777,
+            622518
+          ],
+          [
+            777,
+            622518
+          ],
+          [
+            766,
+            621980
+          ]
+        ],
+        "merged": [
+          [
+            1554,
+            635910
+          ],
+          [
+            766,
+            317434
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6296029343720875e-06,
+          "rel_l2": 0.0011526576709002256,
+          "shared_rows": 142336,
+          "shared_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 6.76587,
+          "merged_gather": 1.30879,
+          "merged_mls": 6.76139,
+          "merged_single_copy": 6.57947,
+          "shared_gather": 0.22096,
+          "shared_mls": 5.31308
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            6.758,
+            6.7743
+          ],
+          "merged_gather": [
+            1.3013,
+            1.3173
+          ],
+          "merged_mls": [
+            6.7512,
+            6.7718
+          ],
+          "merged_single_copy": [
+            6.5684,
+            6.5888
+          ],
+          "shared_gather": [
+            0.2189,
+            0.2235
+          ],
+          "shared_mls": [
+            5.3086,
+            5.6897
+          ]
+        },
+        "peak_MiB": 1934,
+        "free_initial_MiB": 548538
+      },
+      {
+        "case": "1mx4",
+        "rows": 2470,
+        "nreq": 4,
+        "nseg": 8,
+        "pitch": 1,
+        "dual": [
+          [
+            227,
+            614530
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            995,
+            602626
+          ],
+          [
+            253,
+            589949
+          ]
+        ],
+        "merged": [
+          [
+            1222,
+            618498
+          ],
+          [
+            1248,
+            606206
+          ]
+        ],
+        "checks": {
+          "maxdiff": 0.0001220703125,
+          "mae": 1.6325031992892036e-06,
+          "rel_l2": 0.0011538295075297356,
+          "shared_rows": 346112,
+          "shared_vs_merged_maxdiff": 0.0
+        },
+        "median_ms": {
+          "fp8_h32": 7.23643,
+          "merged_gather": 1.67423,
+          "merged_mls": 7.56106,
+          "merged_single_copy": 7.35883,
+          "shared_gather": 0.48832,
+          "shared_mls": 5.87084
+        },
+        "minmax_ms": {
+          "fp8_h32": [
+            7.2259,
+            7.2438
+          ],
+          "merged_gather": [
+            1.6689,
+            1.6777
+          ],
+          "merged_mls": [
+            7.5449,
+            7.5742
+          ],
+          "merged_single_copy": [
+            7.3543,
+            7.3726
+          ],
+          "shared_gather": [
+            0.4824,
+            0.4963
+          ],
+          "shared_mls": [
+            5.8662,
+            6.0947
+          ]
+        },
+        "peak_MiB": 2159,
+        "free_initial_MiB": 548538
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 118 Signals leaked."
+    ]
+  },
+  "single.log": {
+    "settings": "settings /usr/local/lib/python3.12/site-packages/flash_mla/flash_mla_interface.py {'device': 0, 'cases': ['2072,105985,1', '2491,309249,1'], 'repeat': 9, 'profile': True, 'pitch': 1, 'block': 64, 'with_stock': False}",
+    "results": [
+      {
+        "rows": 2072,
+        "seqlen": 105985,
+        "nreq": 1,
+        "pitch": 1,
+        "scale": 0.0625,
+        "checks": {
+          "out": {
+            "exact": false,
+            "maxdiff": 0.0001220703125,
+            "mae": 1.629086568755156e-06,
+            "rel_l2": 0.0011530021438375115,
+            "close_1e-2": true
+          },
+          "lse": {
+            "exact": false,
+            "maxdiff": 1.430511474609375e-06,
+            "mae": 8.332999357207882e-08,
+            "rel_l2": 3.1863628180417436e-08,
+            "close_1e-2": true
+          }
+        },
+        "median_ms": {
+          "fp8_h32": 5.88252,
+          "gather": 0.14608,
+          "bf16_mls_h64": 4.04413,
+          "bf16_mls_plus_gather_pad_mask": 4.55677
+        },
+        "ratio": 1.2909407321414073
+      },
+      {
+        "rows": 2491,
+        "seqlen": 309249,
+        "nreq": 1,
+        "pitch": 1,
+        "scale": 0.0625,
+        "checks": {
+          "out": {
+            "exact": false,
+            "maxdiff": 0.0001220703125,
+            "mae": 1.6285227957268944e-06,
+            "rel_l2": 0.0011524752480909228,
+            "close_1e-2": true
+          },
+          "lse": {
+            "exact": false,
+            "maxdiff": 1.430511474609375e-06,
+            "mae": 8.361040926274654e-08,
+            "rel_l2": 3.201813214559479e-08,
+            "close_1e-2": true
+          }
+        },
+        "median_ms": {
+          "fp8_h32": 7.12235,
+          "gather": 0.39696,
+          "bf16_mls_h64": 4.79612,
+          "bf16_mls_plus_gather_pad_mask": 5.62556
+        },
+        "ratio": 1.266069511301986
+      }
+    ],
+    "warnings": [
+      "[ROCT-Thunk-Interface/src/rocmgr.c:444, WARNING]: Version mismatch",
+      "Warning: Resource leak detected by SharedSignalPool, 78 Signals leaked."
+    ]
+  }
+}
