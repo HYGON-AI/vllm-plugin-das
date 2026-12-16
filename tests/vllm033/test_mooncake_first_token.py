@@ -284,8 +284,9 @@ class _FakeClient:
 
 @pytest.mark.parametrize("first_text", ["", "Hi"])
 @pytest.mark.parametrize("return_token_ids", [False, True])
+@pytest.mark.parametrize("usage_mode", ["summary", "continuous", "forced"])
 def test_stream_first_token_emits_top_level_marker_and_joins_decode(
-    first_text, return_token_ids
+    first_text, return_token_ids, usage_mode
 ):
     prompt_ids = [10, 20, 30]
     first_tid = 248046
@@ -320,6 +321,7 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
                         "prompt_tokens": 3,
                         "token_id": first_tid,
                         "terminal": False,
+                        ft.FORCE_USAGE_KEY: usage_mode == "forced",
                     }
                 },
             }
@@ -359,6 +361,8 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
             "choices": [],
             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
         }
+        if usage_mode != "summary":
+            d_chunk1["usage"] = d_usage["usage"]
         return _FakeResponse(
             lines=[
                 f"data: {json.dumps(d_chunk1)}",
@@ -381,8 +385,12 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
         "stream": True,
         "max_tokens": 8,
         "return_token_ids": return_token_ids,
-        "stream_options": {"include_usage": True},
     }
+    if usage_mode != "forced":
+        req["stream_options"] = {
+            "include_usage": True,
+            "continuous_usage_stats": usage_mode == "continuous",
+        }
 
     async def collect():
         return [
@@ -421,6 +429,9 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
     assert "hcu_first_token" not in second_chunk
     assert "prompt_token_ids" not in second_chunk["choices"][0]
     assert second_chunk["choices"][0]["text"] == " there"
+
+    counts = [p.get("usage", {}).get("completion_tokens") for p in payloads]
+    assert counts == ([None, None, 2] if usage_mode == "summary" else [1, 2, 2])
 
     # Usage adjusted by +1 for P's token
     usage_chunk = payloads[2]
@@ -875,7 +886,9 @@ def test_proxy_script_imports_first_token_bridge(monkeypatch):
         ("http_500", True, 1),
         ("http_200_valid_ack", False, 0),
         ("http_200_valid_ack_stop_then_usage", False, 0),
-        ("http_200_effective_one_token_budget", True, 0),
+        ("budget_d_forced", True, 0),
+        ("budget_both_forced", True, 0),
+        ("budget_no_usage", True, 0),
     ],
 )
 def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
@@ -907,6 +920,7 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
                         "prompt_tokens": 3,
                         "token_id": first_tid,
                         "terminal": False,
+                        ft.FORCE_USAGE_KEY: mode == "budget_both_forced",
                     }
                 },
             }
@@ -961,14 +975,14 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
             return _FakeResponse(
                 status=200, lines=[f"data: {json.dumps(chunk)}", "data: [DONE]"]
             )
-        if mode == "http_200_effective_one_token_budget":
+        if mode.startswith("budget_"):
             budget_ack = {
                 ft.FIRST_TOKEN_KEY: {
                     "version": 1,
                     "token_id": first_tid,
                     "prompt_tokens": 3,
                     "output_budget": 1,
-                    ft.FORCE_USAGE_KEY: True,
+                    ft.FORCE_USAGE_KEY: mode != "budget_no_usage",
                 }
             }
             return _FakeResponse(
@@ -1035,13 +1049,21 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
     payloads = [json.loads(ev[6:]) for ev in events[:-1]]
     error_events = [p for p in payloads if "error" in p]
     assert len(error_events) == expect_errors
-    if mode == "http_200_effective_one_token_budget":
+    if mode.startswith("budget_"):
         assert payloads[1]["choices"][0]["finish_reason"] == "length"
-        assert payloads[2]["usage"] == {
-            "prompt_tokens": 3,
-            "completion_tokens": 1,
-            "total_tokens": 4,
-        }
+        # A force flag first learned in D's ACK only affects later chunks.
+        counts = [p.get("usage", {}).get("completion_tokens") for p in payloads]
+        assert counts == {
+            "budget_no_usage": [None, None],
+            "budget_d_forced": [None, 1, 1],
+            "budget_both_forced": [1, 1, 1],
+        }[mode]
+        if mode != "budget_no_usage":
+            assert payloads[1]["usage"] == payloads[2]["usage"] == {
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "total_tokens": 4,
+            }
     if expect_release:
         assert release_calls == ["req-ack-test-release"]
     else:
@@ -1272,7 +1294,7 @@ def test_forced_usage_propagated_from_producer_when_finishing_on_p(
     payloads = [json.loads(ev[6:]) for ev in events[:-1]]
     assert len(payloads) == 2
     assert payloads[1]["choices"] == []
-    assert payloads[1]["usage"] == {
+    assert payloads[0]["usage"] == payloads[1]["usage"] == {
         "prompt_tokens": 3,
         "completion_tokens": 1,
         "total_tokens": 4,

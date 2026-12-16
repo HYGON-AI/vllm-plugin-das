@@ -232,7 +232,10 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             "token_id": token_id,
             "prompt_tokens": len(prompt),
         }
-        if options.get("include_usage") and options.get("continuous_usage_stats"):
+        continuous_usage = force_usage or (
+            options.get("include_usage") and options.get("continuous_usage_stats")
+        )
+        if continuous_usage:
             chunk["usage"] = result["usage"]
         yield _sse(chunk)
         if finished:
@@ -312,25 +315,23 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
                         # D closed result_generator before EngineCore admission,
                         # so D never pulled P's KV; keep decode_owns_transfer=False
                         # so finally releases P.
-                        yield _sse(
-                            dict(
-                                identity,
-                                object="text_completion",
-                                choices=[
-                                    {
-                                        "index": 0,
-                                        "text": "",
-                                        "logprobs": None,
-                                        "finish_reason": "length",
-                                    }
-                                ],
-                            )
+                        force_usage = force_usage or ack.get(FORCE_USAGE_KEY) is True
+                        last_chunk = dict(
+                            identity,
+                            object="text_completion",
+                            choices=[
+                                {
+                                    "index": 0,
+                                    "text": "",
+                                    "logprobs": None,
+                                    "finish_reason": "length",
+                                }
+                            ],
                         )
-                        if (
-                            options.get("include_usage")
-                            or force_usage
-                            or ack.get(FORCE_USAGE_KEY) is True
-                        ):
+                        if continuous_usage or force_usage:
+                            last_chunk["usage"] = result["usage"]
+                        yield _sse(last_chunk)
+                        if options.get("include_usage") or force_usage:
                             yield _sse(
                                 dict(
                                     identity,
