@@ -45,14 +45,26 @@ class _GatherReceipt:
 
 def geometry(config, dtype, options):
     if not isinstance(options, dict) or set(options) not in (
-        {"device_buffer_size"}, {"device_buffer_size", "resident_size", "offload_layers"},
+        {"device_buffer_size"}, {"device_buffer_size", "mirror_layers"},
+        {"device_buffer_size", "resident_size", "offload_layers"},
     ):
         raise ValueError("hcu_qwen4_hisparse requires device_buffer_size")
     parallel = config.parallel_config
     if (dtype != "fp8_e5m2" or parallel.tensor_parallel_size != 1
-            or parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1
-            or getattr(config, "kv_transfer_config", None) is not None):
+            or parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1):
         raise ValueError("Qwen4 HCU HiSparse requires local TP1 FP8 E5M2 QSA")
+    transfer = getattr(config, "kv_transfer_config", None)
+    if transfer is not None and not (
+        getattr(transfer, "kv_role", None) == "kv_consumer"
+        and getattr(transfer, "kv_connector", None) == "MooncakeConnector"
+        and getattr(transfer, "kv_connector_module_path", None)
+        == "hcu_vllm_das.attention.qwen4_mooncake"
+        and "resident_size" not in options
+    ):
+        raise ValueError(
+            "Qwen4 HiSparse requires local KV or the Qwen4 Mooncake "
+            "kv_consumer with mirrored GPU pages"
+        )
     cache = config.cache_config
     if cache.enable_prefix_caching and (
         cache.prefix_match_unit is not None or cache.enable_mamba_shared_prefix_checkpoint
@@ -71,18 +83,20 @@ def geometry(config, dtype, options):
 
 
 def select_layer(options, config, layer_id):
-    if "offload_layers" not in options:
+    key = "mirror_layers" if "mirror_layers" in options else "offload_layers"
+    if key not in options:
         return True
-    size = options["resident_size"]
-    if type(size) is not int or size < _PAGE or size % _PAGE:
-        raise ValueError("resident_size must be a positive multiple of 64")
-    selected = options["offload_layers"]
+    if key == "offload_layers":
+        size = options["resident_size"]
+        if type(size) is not int or size < _PAGE or size % _PAGE:
+            raise ValueError("resident_size must be a positive multiple of 64")
+    selected = options[key]
     types = config.layer_types
     if (not isinstance(selected, list) or not selected
             or any(type(i) is not int or not 0 <= i < len(types)
                    or types[i] != "indexed_attention" for i in selected)
             or len(set(selected)) != len(selected)):
-        raise ValueError("offload_layers must name distinct QSA target layers")
+        raise ValueError(f"{key} must name distinct QSA target layers")
     return layer_id in selected
 
 
@@ -194,7 +208,8 @@ class QsaHostCache:
 
     def bind(self, cache):
         from hcu_adapter.infra.mapped_host_dtk import (
-            _engram_registered_device_ptr, _wrap_mapped_host_as_cuda_tensor,
+            _engram_registered_device_ptr,
+            _wrap_mapped_host_as_cuda_tensor,
         )
 
         blocks, heads, page, width = cache.shape

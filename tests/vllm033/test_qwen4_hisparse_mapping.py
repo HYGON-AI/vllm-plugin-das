@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
 from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
 
 
@@ -137,3 +136,95 @@ def test_gather_report_failure_does_not_interrupt_prefill(monkeypatch, failure):
     warning.assert_called_once()
     snapshot.copy_.assert_called_once()
     stream.record_event.return_value.synchronize.assert_not_called()
+
+
+_MOONCAKE = "hcu_vllm_das.attention.qwen4_mooncake"
+
+
+def test_mirror_layers_preserve_full_pages_without_mirroring_the_draft():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry, select_layer
+
+    cfg = SimpleNamespace(layer_types=["linear_attention", "indexed_attention",
+                                       "indexed_attention"])
+    opts = {"device_buffer_size": 8256, "mirror_layers": [2]}
+    assert geometry(_config(), "fp8_e5m2", opts) == (64, 8256, 4)
+    assert [select_layer(opts, cfg, i) for i in (1, 2, 3)] == [False, True, False]
+    for layers in ([], [0], [2, 2], [3], [True]):
+        with pytest.raises(ValueError, match="mirror_layers"):
+            select_layer(dict(opts, mirror_layers=layers), cfg, 1)
+    with pytest.raises(ValueError):
+        geometry(_config(), "fp8_e5m2", dict(opts, offload_layers=[1], resident_size=17920))
+
+
+def test_mooncake_only_admits_explicit_consumer_mirror():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry
+
+    cfg = _config()
+    options = {"device_buffer_size": 8256}
+    transfer = {"kv_role": "kv_consumer", "kv_connector": "MooncakeConnector",
+                    "kv_connector_module_path": _MOONCAKE}
+    cfg.kv_transfer_config = SimpleNamespace(**transfer)
+    assert geometry(cfg, "fp8_e5m2", options) == (64, 8256, 4)
+    with pytest.raises(ValueError, match="mirror"):
+        geometry(cfg, "fp8_e5m2", dict(options, resident_size=17920, offload_layers=[39]))
+    for update in ({"kv_role": "kv_producer"}, {"kv_role": "kv_both"},
+                   {"kv_connector_module_path": None}, {"kv_connector": "MultiConnector"}):
+        cfg.kv_transfer_config = SimpleNamespace(**(transfer | update))
+        with pytest.raises(ValueError, match="kv_consumer"):
+            geometry(cfg, "fp8_e5m2", options)
+
+
+def test_mooncake_replaces_hot_slots_only_for_successful_pulls(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    class Receiver:
+        def start_load_kv(self, *args, **kwargs):
+            self._connector_metadata.reqs_to_recv.clear()
+
+        def get_transfer_results(self, *args):
+            return self.result
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector",
+        SimpleNamespace(MooncakeConnector=Receiver),
+    )
+    path = Path(cache.__file__).with_name("qwen4_mooncake.py")
+    spec = importlib.util.spec_from_file_location(_MOONCAKE, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    host = object.__new__(cache.QsaHostCache)
+    gpu = torch.arange(8, dtype=torch.uint8).view(4, 1, 2, 1).expand(-1, 2, -1, 512)
+    host.host = host.alias = torch.full((9, 1024), 42, dtype=torch.uint8)
+    host.dirty = torch.zeros(9, dtype=torch.bool)
+    host.resident_size = 0
+    host.page = 2
+    host.bound_cache = lambda: gpu
+    host.mapped = torch.tensor([[0, 4, 6], [7, 1, -1]])
+    groups = [None, SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]
+    connector = object.__new__(module.MooncakeConnector)
+    connector._kv_cache_config = SimpleNamespace(transfer_groups=groups, num_blocks=2)
+    connector._pending = {}
+    connector._mirrors = {1: [host]}
+    connector._reported = False
+    pulls = {"ok": SimpleNamespace(local_block_ids=[[0], [1]]),
+             "bad": SimpleNamespace(local_block_ids=[[1], [0]]),
+             "release": SimpleNamespace(local_block_ids=[])}
+    connector._connector_metadata = SimpleNamespace(reqs_to_recv={"p": pulls})
+    connector.start_load_kv(None)
+    connector.result = SimpleNamespace(finished_recving=set(), failed_recving={"bad"})
+    connector.get_transfer_results(set())
+    connector.result = SimpleNamespace(finished_recving={"bad"}, failed_recving=set())
+    connector.get_transfer_results(set())
+    assert (host.host == 42).all()
+    connector.result = SimpleNamespace(finished_recving={"ok"}, failed_recving=set())
+    assert connector.get_transfer_results(set()) is connector.result
+    assert not connector._pending
+    assert (host.host[:4] == 42).all()
+    assert (host.host[4:8] == torch.arange(4, 8)[:, None]).all()
+    assert host.mapped.tolist() == [[0, -1, -1], [-1, 1, -1]]
+    with pytest.raises(RuntimeError, match="Missing Qwen4"):
+        connector.get_transfer_results(set())
