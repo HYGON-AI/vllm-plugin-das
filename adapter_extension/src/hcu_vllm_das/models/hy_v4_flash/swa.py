@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Causal window indexing over engine-managed sliding MLA pages."""
 
+import os
 from typing import Any
 
 import torch
@@ -116,6 +117,25 @@ def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Te
 
 def _fused_swa_enabled(config):
     extra = getattr(config, "additional_config", None) or {}
+    if (os.environ.get("HCU_HY4_FLASH_D_FUSED_SWA") == "1"
+            and extra.get("hy4_flash_supernode16") is True
+            and getattr(config.kv_transfer_config, "kv_role", None) == "kv_consumer"):
+        parallel = config.parallel_config
+        spec = config.speculative_config
+        if (is_hcu_platform() and parallel.tensor_parallel_size == 1
+                and parallel.pipeline_parallel_size == 1
+                and parallel.enable_expert_parallel is True
+                and parallel.data_parallel_size == 16
+                and parallel.prefill_context_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
+                and getattr(spec, "method", None) == "dfly"
+                and getattr(spec, "num_speculative_tokens", None) == 5
+                and config.attention_config.hisparse_config is None
+                and config.cache_config.cache_dtype == "fp8_ds_mla"
+                and torch.cuda.is_available()):
+            prop = torch.cuda.get_device_properties(torch.cuda.current_device())
+            return (prop.gcnArchName.split(":")[0] == "gfx938"
+                    and prop.multi_processor_count == 64)
     if extra.get("hyv4_flash_fused_swa", False) is not True:
         return False
     parallel = config.parallel_config
