@@ -159,13 +159,9 @@ The portable job runs CPU cases from the mixed DeepSeek V4 prefill and
 decode suites. Their HCU cases run on gfx938. Every selected JUnit case
 must pass without a skip or xfail.
 
-The installed job selects the V4 channel-FP8 integration cases when
-`adapter_extension/src/hcu_vllm_das/dsv4_activation.py` ships in the
-checkout. An installed wheel missing that provider then fails validation.
-To test coactivation before both providers land, use a separate source
-run of `tests/vllm033/test_dsv4_coactivation.py` with
-`HCU_DSV4_PEER_SOURCE` pointing at the peer's `adapter_extension/src`.
-Source overlays cannot establish installed RECORD ownership.
+The installed portable job exercises both DeepSeek V4 providers in the
+wheel, including their coactivation and cleanup contracts. Source overlays
+cannot establish installed RECORD ownership.
 
 The following inputs enable additional suites in `tools/run_v033_ci.py`.
 Use `--list` with the same environment to check file selection. A missing

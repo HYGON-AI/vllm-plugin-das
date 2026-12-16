@@ -45,18 +45,67 @@ def standard_spec(tmp_path_factory):
             num_speculative_tokens=5, enforce_eager=True,
         )
 
-def test_synthetic_mean_length_is_resolved(standard_spec):
+@pytest.mark.parametrize('length,rates', [
+    (1, [0., 0., 0., 0., 0.]),
+    (3.5, [1., 1., .5, 0., 0.]),
+    (4, [1., 1., 1., 0., 0.]),
+    (6, [1., 1., 1., 1., 1.]),
+])
+def test_synthetic_mean_length_is_resolved(standard_spec, length, rates):
     from hcu_vllm_das.models.hy4_standard.decode_graph import requested
     assert standard_spec.target_model_config.enforce_eager is False
     assert standard_spec.enforce_eager is True
     assert requested(standard_spec.target_model_config, standard_spec.target_parallel_config)
-    spec=replace(standard_spec,rejection_sample_method='synthetic',synthetic_acceptance_length=4)
+    spec=replace(standard_spec,rejection_sample_method='synthetic',synthetic_acceptance_length=length)
     assert spec.num_speculative_tokens==5
-    assert spec.synthetic_acceptance_rates==[1.,1.,1.,0.,0.]
+    assert spec.synthetic_acceptance_rates==rates
     assert spec.synthetic_acceptance_length is None
-    assert sum(spec.synthetic_acceptance_rates)/5==pytest.approx(.6)
+    assert 1 + sum(spec.synthetic_acceptance_rates)==pytest.approx(length)
+    restored=replace(spec)
+    assert restored.synthetic_acceptance_rates==rates
+    assert restored.synthetic_acceptance_length is None
     assert standard_spec.rejection_sample_method=='standard'
     assert standard_spec.synthetic_acceptance_rates is None
+
+
+def test_synthetic_fractional_length_reaches_v2_sampler(standard_spec):
+    import torch
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    spec = replace(standard_spec, rejection_sample_method='synthetic',
+                   synthetic_acceptance_length=3.5)
+    sampler = RejectionSampler(object(), spec, torch.device('cpu'))
+    assert sampler.num_speculative_steps == 5
+    assert sampler.synthetic_conditional_rates.tolist() == [1., 1., .5, 0., 0.]
+
+
+@pytest.mark.hcu
+def test_synthetic_fractional_length_v2_gpu_sampling(standard_spec):
+    import torch
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
+
+    if not torch.cuda.is_available():
+        pytest.skip('GPU sampling requires a device')
+    spec = replace(standard_spec, rejection_sample_method='synthetic',
+                   synthetic_acceptance_length=3.5)
+    device = torch.device('cuda')
+    sampler = RejectionSampler(object(), spec, device)
+    count, width, vocab = 4096, 6, 128
+    logits = torch.zeros(count * width, vocab, device=device)
+    logits[:, 1] = 1.
+    drafts = torch.ones(count * width, dtype=torch.int64, device=device)
+    rows = torch.arange(count, dtype=torch.int32, device=device)
+    local_pos = torch.arange(width, dtype=torch.int32, device=device).repeat(count)
+    _, lengths = rejection_sample(
+        logits, None, drafts,
+        torch.arange(count + 1, dtype=torch.int32, device=device) * width,
+        local_pos, rows, rows.repeat_interleave(width), local_pos,
+        torch.zeros(count, device=device), rows.to(torch.int64), 5,
+        sampler.synthetic_conditional_rates,
+    )
+    assert set(lengths.tolist()) == {3, 4}
+    assert lengths.float().mean().item() == pytest.approx(3.5, abs=.05)
 
 @pytest.mark.parametrize('options',[
     {},

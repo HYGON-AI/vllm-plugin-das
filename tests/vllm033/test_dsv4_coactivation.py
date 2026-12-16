@@ -13,15 +13,6 @@ from types import SimpleNamespace as S
 import pytest
 
 
-_FP8 = pytest.mark.dsv4_fp8
-_ORDERS = [
-    ("mixed",),
-    pytest.param(("fp8",), marks=_FP8),
-    pytest.param(("mixed", "fp8"), marks=_FP8),
-    pytest.param(("fp8", "mixed"), marks=_FP8),
-]
-
-
 def optional_peer(monkeypatch):
     peer = os.environ.get("HCU_DSV4_PEER_SOURCE")
     if peer:
@@ -72,6 +63,68 @@ def publication(monkeypatch):
              context=ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0"))
 
 
+@pytest.mark.parametrize('role_name,by_capability', [
+    ('prefill', False), ('prefill', True), ('decode', False), ('decode', True), (None, False),
+])
+@pytest.mark.parametrize('requested', [None, 'compressed-tensors'])
+def test_ct_quantization_follows_published_role(publication, monkeypatch, role_name,
+                                               by_capability, requested):
+    from hcu_adapter.extensions import ExtensionContext
+    from hcu_vllm_das import _seams, ct_w4a8_activation as ct, dsv4_decode, dsv4_prefill
+    from hcu_vllm_das.quantization import dsv4_channel_fp8 as fp8
+    from test_dsv4_channel_fp8 import schema
+    from test_dsv4_decode import decode_config
+    from test_dsv4_prefill import config
+    from vllm.config import model as core
+    from vllm.model_executor.layers import quantization
+
+    monkeypatch.setattr(dsv4_prefill, '_entry', None)
+    monkeypatch.setattr(dsv4_decode, '_entries', {})
+    monkeypatch.setattr(dsv4_prefill.profile_worker, 'install', lambda platform: True)
+    monkeypatch.setattr(fp8, '_is_hcu', lambda: True)
+    monkeypatch.setattr(_seams, '_bound', set())
+    for name in ('_publication', '_failure', '_config_provider'):
+        monkeypatch.setattr(ct, name, None)
+    for name in ('_additional_config_providers', '_additional_publications'):
+        monkeypatch.setattr(ct, name, {})
+    monkeypatch.setattr(ct.registry, '_RECORDS', {})
+    monkeypatch.setattr(ct.registry, '_BOUND', {})
+    monkeypatch.setattr(quantization, 'QUANTIZATION_METHODS', list(quantization.QUANTIZATION_METHODS))
+    monkeypatch.setattr(quantization, '_CUSTOMIZED_METHOD_TO_QUANT_CONFIG',
+                        dict(quantization._CUSTOMIZED_METHOD_TO_QUANT_CONFIG))
+    monkeypatch.setattr(core, 'current_platform', S(verify_quantization=lambda name: None))
+    points = [S(name='das_hcu_ct_w4a8', load=lambda: ct.extension_spec),
+              S(name='das_hcu_dsv4_channel_fp8', load=lambda: publication.modules['fp8'].extension_spec)]
+    role = {'prefill': dsv4_prefill, 'decode': dsv4_decode}.get(role_name)
+    if role:
+        points.append(S(name=role.ENTRY, load=lambda: role.extension_spec))
+    context = ExtensionContext('test', '0.33.0',
+        requested_extensions={role.ENTRY} if role and not by_capability else (),
+        requested_capabilities={role.CAPABILITY} if by_capability else ())
+    reports = publication.activate(context, points)
+    statuses = {report.entry_point_name: report.status.value for report in reports}
+    assert statuses['das_hcu_ct_w4a8'] == 'active'
+    assert statuses['das_hcu_dsv4_channel_fp8'] == ('skipped' if role else 'active')
+    assert quantization.get_quantization_config(fp8.NAME) is fp8.HcuDSV4ChannelFP8Config
+    cfg = config('deep_gemm') if role is dsv4_prefill else decode_config()
+    if not role:
+        cfg.parallel_config.all2all_backend = 'deepep_auto'
+        cfg.speculative_config.num_speculative_tokens = 7
+        cfg.model_config.hf_config.dspark_block_size = 7
+    model = cfg.model_config
+    model.quantization = requested
+    model.model_arch_config = S(quantization_config=schema())
+    core.ModelConfig._verify_quantization(model)
+    assert model.quantization == ('compressed-tensors' if role else fp8.NAME)
+    if role:
+        assert statuses[role.ENTRY] == 'active'
+        role.validate(cfg)
+    if role is not dsv4_prefill:
+        model.hf_config = S(model_type='deepseek_v4_dspark')
+        core.ModelConfig._verify_quantization(model)
+        assert model.quantization == ('compressed-tensors' if role else fp8.NAME)
+
+
 def activate_order(state, order):
     if any(name not in state.modules for name in order):
         pytest.skip("peer source not installed; set HCU_DSV4_PEER_SOURCE for integration")
@@ -117,7 +170,7 @@ def fork_probe(callback):
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
-@pytest.mark.parametrize("order", _ORDERS)
+@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
 def test_inherited_active_runner_fails_closed_and_latches_in_child(publication, order):
     activate_order(publication, order)
     entries, token = publication.shared.require_publication()
@@ -143,7 +196,7 @@ def test_inherited_active_runner_fails_closed_and_latches_in_child(publication, 
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires fork')
-@pytest.mark.parametrize("order", _ORDERS)
+@pytest.mark.parametrize('order', [('mixed',), ('fp8',), ('mixed', 'fp8'), ('fp8', 'mixed')])
 def test_child_can_activate_before_parent_publishes_any_runner(publication, order):
     if any(name not in publication.modules for name in order):
         pytest.skip('peer source not installed')
@@ -164,7 +217,7 @@ def quant_config(name):
         getattr(importlib.import_module("hcu_vllm_das.quantization." + module), cls))
 
 
-@pytest.mark.parametrize("order", _ORDERS)
+@pytest.mark.parametrize("order", [("mixed",), ("fp8",), ("mixed", "fp8"), ("fp8", "mixed")])
 def test_extension_activation_and_single_runner(publication, order):
     activate_order(publication, order)
     assert len(publication.runners._factories) == 1
@@ -182,7 +235,6 @@ def test_extension_activation_and_single_runner(publication, order):
 
 
 @pytest.mark.parametrize("order", [("mixed", "fp8"), ("fp8", "mixed")])
-@pytest.mark.dsv4_fp8
 def test_coactivation_health_rejects_foreign_replacement(publication, order):
     activate_order(publication, order)
     publication.registry.models["DeepseekV4ForCausalLM"] = object()
@@ -207,7 +259,7 @@ def test_config_name_alone_cannot_enable_channel_aliases(publication):
 
 
 @pytest.mark.parametrize("role", ["main", "draft"])
-@pytest.mark.parametrize("owner", ["mixed", pytest.param("fp8", marks=_FP8), "core"])
+@pytest.mark.parametrize("owner", ["mixed", "fp8", "core"])
 def test_model_alias_scope_uses_actual_quant_config(publication, monkeypatch, role, owner):
     if owner != "core" and owner not in publication.modules:
         pytest.skip("peer source not installed")
@@ -226,7 +278,7 @@ def test_model_alias_scope_uses_actual_quant_config(publication, monkeypatch, ro
     assert model.load_weights(iter(weights)) == ("core" if owner == "core" else "channel", tuple(weights))
 
 
-@pytest.mark.parametrize("owner,kind", [("mixed", "dsv4_slimquant"), pytest.param("fp8", "dsv4_channel_fp8", marks=_FP8)])
+@pytest.mark.parametrize("owner,kind", [("mixed", "dsv4_slimquant"), ("fp8", "dsv4_channel_fp8")])
 def test_both_quantizations_retain_owned_dspark_scope(publication, owner, kind):
     if owner not in publication.modules:
         pytest.skip("peer source not installed")

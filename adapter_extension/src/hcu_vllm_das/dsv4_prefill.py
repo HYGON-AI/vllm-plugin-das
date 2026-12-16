@@ -74,6 +74,10 @@ def _key(entry):
     return getattr(entry, "module_name", None), getattr(entry, "class_name", None)
 
 
+def is_active():
+    return _entry is not None
+
+
 def check_health():
     if _entry is None or _registry().models.get(ARCH) is not _entry or _key(_entry) != _TARGET:
         raise ExtensionCommitError("DeepSeek V4 prefill model registration changed")

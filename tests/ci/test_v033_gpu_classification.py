@@ -29,6 +29,16 @@ class HardwareClassificationTests(unittest.TestCase):
                     if other != tier:
                         self.assertNotIn(path, runner.test_files(other))
 
+    def test_hy4_dfly_gpu_modules_reach_gfx938(self):
+        files = runner.test_files('device-gfx938')
+        other = runner.test_files('device') + runner.test_files('portable')
+        for name in ('fused_routing_padding', 'native_activation_hint',
+                     'persistent_native_activation'):
+            path = f'tests/vllm033/test_hy4_{name}_gpu.py'
+            with self.subTest(path=path):
+                self.assertEqual(files.count(path), 1)
+                self.assertNotIn(path, other)
+
     def test_external_assets_require_explicit_inputs(self):
         for name, key in runner.EXTERNAL_INPUTS.items():
             tier = 'portable' if key == 'HY4_PD_PROXY_PATH' else 'device-gfx938'

@@ -96,7 +96,7 @@ def close_bf16(actual, expected):
     assert float(difference.abs().max()) <= bound
 
 
-@pytest.mark.parametrize('rows', [0, 1, 12, 32, 378, 1134])
+@pytest.mark.parametrize('rows', [0, 1, 12, 32, 48, 72, 378, 1134])
 @torch.inference_mode()
 def test_real_native_decoder_eager_and_changed_input_graph(weights, rows):
     owned, cfg, gates, norm = weights

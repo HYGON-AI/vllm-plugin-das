@@ -30,12 +30,22 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 DEVICE_TIERS = ('device', 'device-gfx938')
 MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_online_markov.py',
                       'tests/vllm033/test_dsv4_decode.py',
-                      'tests/vllm033/test_dsv4_prefill.py')
+                      'tests/vllm033/test_dsv4_prefill.py',
+                      'tests/vllm033/test_hy4_dfly_synthetic_config.py')
+HY4_GFX938_TESTS = ('tests/vllm033/test_hy4_fused_routing_padding_gpu.py',
+                    'tests/vllm033/test_hy4_native_activation_hint_gpu.py',
+                    'tests/vllm033/test_hy4_persistent_native_activation_gpu.py')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
                           'tests/vllm033/test_e4m3_attention_hcu.py',
                           'tests/vllm033/test_qwen4_qsa_hcu.py')
+QWEN_DEVICE_TESTS = ('tests/vllm033/test_gdn_prefill_hcu.py',
+                     'tests/vllm033/test_gdn_decode_hcu.py',
+                     'tests/vllm033/test_gdn_lifecycle_hcu.py',
+                     'tests/vllm033/test_gdn_conv1d_hcu.py',
+                     'tests/vllm033/test_gemma_rms_norm_hcu.py',
+                     'tests/vllm033/test_rms_norm_gated_hcu.py')
 DENSE_DEVICE_TESTS = ('tests/vllm033/test_distill_qwen_dense_hcu.py',
                       'tests/vllm033/test_nn_sharded_export.py')
 
@@ -76,16 +86,6 @@ def selected_files(tier, environment):
     return files
 
 
-def portable_markers():
-    # Use the checkout so missing files in a built wheel still fail. Source
-    # overlays are tested separately: installed tests require RECORD ownership.
-    peer = ROOT / 'adapter_extension/src/hcu_vllm_das/dsv4_activation.py'
-    if peer.is_file():
-        return 'not hcu'
-    print('portable: standalone build without DSV4 channel-FP8 peer', file=sys.stderr)
-    return 'not hcu and not dsv4_fp8'
-
-
 def test_files(tier):
     if tier == 'source':
         return SOURCE_TESTS
@@ -93,13 +93,17 @@ def test_files(tier):
     if tier == 'device-gfx938':
         directory = directory / 'gfx938'
     candidates = sorted(directory.glob('test_*.py'))
+    if tier != 'device-gfx938':
+        candidates = [p for p in candidates if p.relative_to(ROOT).as_posix() not in HY4_GFX938_TESTS]
     if tier == 'device':
         candidates.extend(sorted((directory / 'gfx936').glob('test_*.py')))
     if tier == 'device-gfx938':
-        # These installed INT8 and attention contracts admit both HCU
+        # These installed INT8, attention, GDN and dense contracts admit both HCU
         # targets. Retain gfx938's own DeepGEMM suite as well.
-        candidates.extend(ROOT / name for name in (*INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS,
-                                                   *DENSE_DEVICE_TESTS, *MIXED_GFX938_TESTS)
+        candidates.extend(ROOT / name for name in (
+                          *INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS,
+                          *QWEN_DEVICE_TESTS, *DENSE_DEVICE_TESTS,
+                          *MIXED_GFX938_TESTS, *HY4_GFX938_TESTS)
                           if (ROOT / name).is_file())
     return [p.relative_to(ROOT).as_posix()
             for p in candidates
@@ -212,8 +216,6 @@ def main():
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
     markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
-    if args.tier == 'portable':
-        markers['portable'] = portable_markers()
     marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
     result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *files, *marker_args,
         '--strict-markers', '--junitxml', str(args.junit.resolve()),
