@@ -2302,3 +2302,167 @@ def test_producer_owns_device_references_until_send(pair, tables, monkeypatch, f
         with pytest.raises(RuntimeError, match="failed " + failure):
             owner._handle_get_state(None, request)
         assert released == list(range(2 if failure == "export" else 5))
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("inference", [True, False])
+def test_reload_aiter_fp8_binding(pair, tmp_path, linear_ipc, monkeypatch, mode, cached, inference):
+    from hcu_vllm_das.moe import aiter_fp8 as api
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    problem = api.Problem(1, 2, 8, 4, 4, 1, torch.bfloat16)
+    vendor = NS(need_shuffle=False, need_shuffle_scale=False, config={},
+                solution_type="triton", quant_type="fp8_w8a8")
+    config = api.ResolvedConfig(problem, vendor, "test", api._layout_key(problem, vendor),
+                                api._definition_key(vendor))
+
+    def create(cfg):
+        model = torch.nn.Module()
+        shapes = ((2, 8, 4), (2, 4, 4), (2, 8, 1), (2, 4, 1))
+        for i, (name, shape) in enumerate(zip(names, shapes)):
+            dtype = torch.float8_e4m3fn if i < 2 else torch.float32
+            tensor = torch.zeros(shape, dtype=dtype)
+            setattr(model, name, torch.nn.Parameter(tensor, requires_grad=False))
+        return model
+
+    def load(model, cfg):
+        for i, tensor in enumerate(model.parameters()):
+            tensor.copy_(torch.full(tensor.shape, float(i + 1)))
+
+    linear_ipc(create, load)
+    owner, client = pair.start(mode=mode)
+    if cached:
+        client._cache_key = owner.cache_key
+
+    def request(key, *, is_reload):
+        # Legacy torch pickle cannot round-trip CPU float8 storage. Deliver
+        # the same exported entries in process, keeping the actual FP8 dtype.
+        assert is_reload and key == owner.cache_key
+        entries, aliases = daemon.export_entries(owner.model)
+        client._reload_entries = entries
+        return ipc_loader.WeightCacheState(
+            entries, aliases, {}, loaded_rope_hash=owner.loaded_rope_parameters_hash,
+        )
+
+    monkeypatch.setattr(client, "_request_state", request)
+    with torch.inference_mode(inference):
+        target = create(pair.config)
+        prepared = api.prepare_weights(*target.parameters(), config)
+    params = tuple(target.parameters())
+    assert all(v is None for v in prepared.versions) == inference
+    for _ in range(2):
+        client.load_weights(target, pair.config)
+        prepared.validate_bindings(tuple(target.parameters()))
+        assert prepared.is_current(tuple(target.parameters()))
+        for i, tensor in enumerate(params):
+            assert torch.all(tensor.float() == i + 1)
+    if not inference:
+        target.w13_weight_scale.add_(1)
+        with pytest.raises(ValueError, match="Prepared AITER weights changed"):
+            prepared.validate_bindings(params)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("layout", ["partial", "full", "adjacent", "interleaved", "tied"])
+def test_reload_distinct_views(pair, tmp_path, linear_ipc, mode, cached, layout):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+
+    def create(cfg):
+        model = torch.nn.Module()
+        model.first = torch.nn.Parameter(torch.tensor([1., 2.]))
+        model.last = (model.first if layout == "tied"
+                      else torch.nn.Parameter(torch.tensor([3., 4.])))
+        return model
+
+    linear_ipc(create, lambda *a: None)
+    owner, client = pair.start(mode=mode)
+    if cached:
+        client._cache_key = owner.cache_key
+    base = torch.full((4,), 7.)
+    target = torch.nn.Module()
+    left, right = {
+        "partial": (base[:2], base[1:3]),
+        "full": (base[:2], base[:2]),
+        "adjacent": (base[:2], base[2:]),
+        "interleaved": (base[::2], base[1::2]),
+        "tied": (base[:2], None),
+    }[layout]
+    target.first = torch.nn.Parameter(left)
+    target.last = target.first if right is None else torch.nn.Parameter(right)
+    if layout in ("partial", "full"):
+        with pytest.raises(CacheConfigMismatchError, match="overlap"):
+            client.load_weights(target, pair.config)
+        assert torch.all(base == 7)
+        assert client._reload_entries is None
+        return
+    client.load_weights(target, pair.config)
+    torch.testing.assert_close(target.state_dict(), owner.model.state_dict())
+    assert (target.first is target.last) == (layout == "tied")
+
+
+@pytest.mark.parametrize("layout", ["mixed", "wrapped", "large", "gaps", "empty"])
+def test_reload_byte_regions(layout):
+    from collections import defaultdict
+
+    base = torch.empty(64, dtype=torch.uint8)
+    if layout == "mixed":
+        a, b = base.view(torch.int32)[::2], base[3::8]
+    elif layout == "wrapped":
+        data = bytearray(32)
+        a = torch.frombuffer(data, dtype=torch.int32, count=2)
+        b = torch.frombuffer(data, dtype=torch.uint8, offset=7)
+        assert a.untyped_storage() is not b.untyped_storage()
+    elif layout == "large":
+        matrix = torch.empty(8192, 8)
+        a, b = matrix[:, :3], matrix[:, 3:]
+    elif layout == "gaps":
+        # Common stride divisor 1, overlapping spans, no common bytes.
+        a, b = base[:9:4], base[1:12:5]
+    else:
+        a, b = base[:0], base
+    regions = defaultdict(list)
+    ipc_loader._record_region(regions, "weight", a, write=True)
+    ipc_loader._record_region(regions, "scale", b, write=True)
+    if layout in ("mixed", "wrapped"):
+        with pytest.raises(CacheConfigMismatchError, match="overlap"):
+            ipc_loader._check_reload_regions(regions)
+    else:
+        ipc_loader._check_reload_regions(regions)
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_reload_protects_staged_readers(pair, tmp_path, linear_ipc, monkeypatch, same):
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+
+    def create(cfg):
+        model = torch.nn.Module()
+        model.first = torch.nn.Parameter(torch.ones(2))
+        model.register_buffer("last", torch.full((2,), 3.), persistent=False)
+        return model
+
+    linear_ipc(create, lambda *a: None)
+    _, client = pair.start(mode="zero_copy")
+    target = create(pair.config)
+    target.first.data.fill_(7)
+    target.last.fill_(8)
+    rebuild = daemon.TensorEntry.rebuild
+
+    def reopen(entry, device):
+        if entry.kind == "buffer":
+            # A later source may borrow an earlier destination. Writing
+            # the first tensor would silently change the second source.
+            return target.last.detach() if same else target.first.detach()
+        return rebuild(entry, device)
+
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", reopen)
+    if same:
+        client.load_weights(target, pair.config)
+        assert torch.all(target.first == 1)
+    else:
+        with pytest.raises(CacheConfigMismatchError, match="overlap"):
+            client.load_weights(target, pair.config)
+        assert torch.all(target.first == 7)
+    assert torch.all(target.last == 8)

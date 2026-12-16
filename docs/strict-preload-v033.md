@@ -77,10 +77,21 @@ copy-mode release. Once PyTorch opens or reuses storage it handles that
 counter. The consumer closes unused host descriptors on the same paths.
 
 Reload rejects meta destinations and views whose strides cannot guarantee
-non-overlapping writes. It opens and validates all source mappings, then
-rechecks checkpoint identity before the first copy. These checks and import
-failures leave the target unchanged. Staging keeps mappings, without a full
-backup of the model. A device failure during the copy phase requires
+non-overlapping writes. After opening all sources it compares byte ranges
+on each device. A write must not overlap another destination or any staged
+source. Tied parameters are written once. Disjoint slices, including even
+and odd columns, can share storage. If stride analysis cannot prove separation,
+the loader checks up to 4096 contiguous blocks per view and rejects larger
+ambiguous cases. It rechecks checkpoint identity before the first copy.
+
+The final copy follows Core's inference-only reload semantics. Updating
+the existing storage via `target.data.copy_(source)` preserves the tensor
+identity, address and version expected by AITER FP8. Ordinary in-place
+edits outside reload still invalidate versioned bindings. Inference tensors
+have no version counter and retain the existing storage checks.
+
+Preflight and import failures leave the target unchanged. Staging keeps
+mappings without a full backup of the model. A device failure during the copy phase requires
 discarding the model and restarting the engine.
 
 The key includes the resolved tie_word_embeddings flags on the model and

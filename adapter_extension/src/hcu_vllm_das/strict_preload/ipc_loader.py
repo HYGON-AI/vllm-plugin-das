@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Keep the native role, fallback, metadata and loading rules for ipc_cache."""
+import math
 import socket
 import threading
-from collections import UserDict
+from bisect import bisect_right
+from collections import UserDict, defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import chain
+from typing import NamedTuple
 
 import torch
 from vllm.config import CacheConfig, KernelConfig, ModelConfig, ParallelConfig
@@ -191,6 +194,75 @@ def _writable_layout(tensor):
     return True
 
 
+class _ReloadRegion(NamedTuple):
+    name: str
+    write: bool
+    start: int
+    end: int
+    width: int
+    axes: tuple[tuple[int, int], ...]
+
+    def blocks(self):
+        starts = [self.start]
+        for step, count in self.axes:
+            starts = [p + i * step for p in starts for i in range(count)]
+        return starts
+
+
+def _record_region(regions, name, tensor, *, write):
+    if not tensor.numel():
+        return
+    # Absolute byte addresses include the view offset and catch distinct
+    # Storage wrappers over the same memory. Never compare across devices.
+    start = tensor.data_ptr()
+    item = width = tensor.element_size()
+    axes = []
+    for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
+        if size <= 1 or not stride:
+            continue
+        step = stride * item
+        if step == width:
+            width *= size
+        else:
+            axes.append((step, size))
+    end = start + width + sum(step * (size - 1) for step, size in axes)
+    regions[tensor.device].append(_ReloadRegion(name, write, start, end, width, tuple(axes)))
+
+
+def _overlapping_regions(left, right):
+    # The enclosing ranges already intersect. Strided blocks with disjoint
+    # residues (e.g. even/odd columns) cannot touch, even in large matrices.
+    if left.start == right.start or not (left.axes or right.axes):
+        return True
+    period = math.gcd(*(step for step, _ in left.axes + right.axes))
+    delta = (right.start - left.start) % period
+    if left.width <= delta <= period - right.width:
+        return False
+    # Check irregular views exactly when the number of contiguous blocks
+    # is bounded. Refuse ambiguous large views before writing any tensor.
+    if any(math.prod(n for _, n in view.axes) > 4096 for view in (left, right)):
+        return True
+    starts = sorted(left.blocks())
+    for p in right.blocks():
+        i = bisect_right(starts, p - left.width)
+        if i < len(starts) and starts[i] < p + right.width:
+            return True
+    return False
+
+
+def _check_reload_regions(regions):
+    for views in regions.values():
+        active = []
+        for view in sorted(views, key=lambda v: v.start):
+            active = [prev for prev in active if prev.end > view.start]
+            for prev in active:
+                if (view.write or prev.write) and _overlapping_regions(prev, view):
+                    raise CacheConfigMismatchError(
+                        f"IPC reload storage overlap between {prev.name} and {view.name}"
+                    )
+            active.append(view)
+
+
 def _check_tensor_layout(model, state, *, initial):
     """Preflight the entire local shard before Core registers or copies anything."""
     entries, aliases = state.entries, state.aliases
@@ -348,6 +420,7 @@ class IpcModelLoader(native.IpcModelLoader):
         targets = dict(model.named_parameters(remove_duplicate=False))
         targets.update(model.named_buffers(remove_duplicate=False))
         staged = []
+        regions = defaultdict(list)
         try:
             for name, entry in state.entries.items():
                 target = targets[name]
@@ -355,18 +428,27 @@ class IpcModelLoader(native.IpcModelLoader):
                 if (source.is_meta or source.layout != torch.strided
                         or source.shape != target.shape or source.dtype != target.dtype):
                     raise CacheConfigMismatchError(f"Invalid IPC reload source {name}")
-                if target.untyped_storage() is source.untyped_storage():
-                    # A zero-copy refresh can reopen the very same storage.
-                    if (target.stride() != source.stride()
-                            or target.storage_offset() != source.storage_offset()):
-                        raise CacheConfigMismatchError(f"Conflicting IPC reload views for {name}")
-                    continue
-                staged.append((target, source))
+                # Entries contain only canonical names, so tied weights
+                # participate once. A zero-copy no-op still needs protection
+                # against a write through another view.
+                same = (target.device == source.device
+                        and target.data_ptr() == source.data_ptr()
+                        and target.stride() == source.stride()
+                        and target.is_conj() == source.is_conj()
+                        and target.is_neg() == source.is_neg())
+                _record_region(regions, name, target, write=not same)
+                if not same:
+                    _record_region(regions, name, source, write=False)
+                    staged.append((target, source))
+            _check_reload_regions(regions)
             # A slow device import can outlive the selected checkpoint.
             self._check_sources(model, model_config, self._cache_key)
             with torch.inference_mode():
                 for target, source in staged:
-                    target.copy_(source)
+                    # Match Core's inference-only reload. A regular copy_
+                    # bumps ordinary parameters' versions even in inference
+                    # mode, invalidating AITER's prepared storage snapshots.
+                    target.data.copy_(source)
         finally:
             # A retained exception traceback must not pin the opened sources.
             source = None
