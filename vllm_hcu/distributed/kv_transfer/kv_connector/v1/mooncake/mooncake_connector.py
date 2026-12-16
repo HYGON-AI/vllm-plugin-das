@@ -1320,8 +1320,8 @@ class MooncakeConnectorScheduler:
             self._snapshots: dict[ReqId, TransferId] = {}
             # A preemption releases physical rows but the P/D rendezvous
             # still belongs to the original request until ACK or cancellation.
-            self._transfer_owners: dict[tuple[EngineId, TransferId], ReqId] = {}
-            self._request_transfers: dict[ReqId, tuple[EngineId, TransferId]] = {}
+            self._transfer_owners: dict[tuple[EngineId, str, TransferId], ReqId] = {}
+            self._request_transfers: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
             self._decode_scheduler = None
             self._import_headroom: dict[ReqId, int] = {}
             self._draft_history: dict[ReqId, int] = {}
@@ -1490,10 +1490,8 @@ class MooncakeConnectorScheduler:
             return True
         transfer_id = params.get("transfer_id")
         engine = params.get("remote_engine_id") if pull else ""
-        route = (
-            (transfer_id, engine, params.get("remote_bootstrap_addr"))
-            if pull else (transfer_id,)
-        )
+        addr = params.get("remote_bootstrap_addr") if pull else ""
+        route = (transfer_id, engine, addr) if pull else (transfer_id,)
         if (
             pull != self.is_kv_consumer
             or send != self.is_kv_producer
@@ -1505,7 +1503,9 @@ class MooncakeConnectorScheduler:
             logger.warning("Ignoring invalid Step5 KV route for %s", request.request_id)
             params["do_remote_prefill"] = params["do_remote_decode"] = False
             return True
-        key = (engine, transfer_id)
+        # Two independent producers can advertise the same engine ID.
+        # Scope cancellation and admission to the same route as the worker.
+        key = (engine, addr, transfer_id)
         if self._transfer_owners.setdefault(key, request.request_id) != request.request_id:
             return False
         self._request_transfers[request.request_id] = key
@@ -1804,7 +1804,7 @@ class MooncakeConnectorScheduler:
                 # Do not let a retry share a metadata batch with its
                 # predecessor's cancellation.
                 for tid in meta.reqs_not_processed:
-                    owner = self._transfer_owners.get(("", tid))
+                    owner = self._transfer_owners.get(("", "", tid))
                     if owner is not None:
                         self._forget_step5_transfer(owner)
 
@@ -3608,13 +3608,16 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        live = next((p for p in pull_metas.values() if any(p.local_block_ids)), None)
-        addr = (live or next(iter(pull_metas.values()))).remote_bootstrap_addr
+        addresses = {p.remote_bootstrap_addr for p in pull_metas.values()}
+        if len(addresses) != 1:
+            raise ValueError("A Mooncake bootstrap batch requires one producer address")
+        addr = addresses.pop()
+        live = any(any(p.local_block_ids) for p in pull_metas.values())
         agent = self._remote_agents.get((remote_engine_id, addr))
         if agent is None:
             # An earlier cleanup or another DP engine may have queried the
             # endpoint while this engine was still registering its ranks.
-            query_key = (remote_engine_id, addr, live is not None)
+            query_key = (remote_engine_id, addr, live)
             query = self._pending_bootstrap_queries.get(query_key)
             if query is None:
                 query = asyncio.create_task(self._resolve_bootstrap(*query_key))
@@ -3652,26 +3655,18 @@ class MooncakeConnectorWorker:
         if readiness is not None:
             await asyncio.get_running_loop().run_in_executor(None, readiness.synchronize)
         for engine, pulls in reqs_to_recv.items():
-            # A single live endpoint is authoritative for the entire engine
-            # batch. Never let a release-only record choose it by insertion order.
-            live_addrs = {
-                p.remote_bootstrap_addr for p in pulls.values() if any(p.local_block_ids)
-            }
-            if len(live_addrs) == 1:
-                batches = {next(iter(live_addrs)): pulls}
-            else:
-                # Multiple live endpoints (or only cleanups) have no single
-                # authoritative route. Keep their payloads separate.
-                batches = {}
-                for rid, pull in pulls.items():
-                    batches.setdefault(pull.remote_bootstrap_addr, {})[rid] = pull
+            # Empty destinations release KV on their own producer, even
+            # when every live pull in this step goes to a different one.
+            batches: dict[str, dict[ReqId, PullReqMeta]] = {}
+            for rid, pull in pulls.items():
+                batches.setdefault(pull.remote_bootstrap_addr, {})[rid] = pull
             for addr, batch in batches.items():
                 agent = self._remote_agents.get((engine, addr))
                 if agent is None:
                     asyncio.create_task(
                         self._run_pull(
                             self.handle_new_engine_id, engine, batch,
-                            cleanup_only=addr not in live_addrs,
+                            cleanup_only=not any(any(p.local_block_ids) for p in batch.values()),
                         )
                     )
                 else:
