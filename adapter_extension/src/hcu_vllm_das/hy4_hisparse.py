@@ -30,7 +30,8 @@ def extension_spec():
     return ExtensionSpec(
         name="das-hcu-hy4-hisparse",
         api_version=1,
-        priority=104,
+        # Snapshot KV bindings after both DFly (103) and Flash (72) can wrap them.
+        priority=70,
         capabilities=frozenset({"hy4-hisparse"}),
         activate=activate,
         check_health=check_health,
