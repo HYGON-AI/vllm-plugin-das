@@ -16,7 +16,7 @@ def scoped_config(monkeypatch):
                        symmetric=True)
     hf_config = SimpleNamespace(
         model_type='minimax_m2', hidden_size=3072, intermediate_size=1536,
-        num_local_experts=256, num_experts_per_tok=8,
+        num_local_experts=256, num_experts_per_tok=8, minimax_int8_fp32_reduce=True,
         quantization_config=dict(config_groups=dict(group_0=dict(
             weights=weights, input_activations=activations))),
     )
@@ -34,6 +34,27 @@ def scoped_config(monkeypatch):
     monkeypatch.setattr(precision, 'get_current_vllm_config_or_none', lambda: config)
     monkeypatch.setattr(int8_activation, 'require_published', lambda: 'gfx936')
     return config
+
+
+def test_fp32_reduction_defaults_off(scoped_config):
+    del scoped_config.model_config.hf_config.minimax_int8_fp32_reduce
+    assert not precision.enabled()
+
+
+@pytest.mark.parametrize('fallback', (False, True))
+@pytest.mark.parametrize('opt_in', (False, True))
+def test_fp32_reduction_independent_of_boltops(scoped_config, fallback, opt_in):
+    hf_config = scoped_config.model_config.hf_config
+    hf_config.minimax_int8_boltops_fallback = fallback
+    hf_config.minimax_int8_fp32_reduce = opt_in
+    assert precision.enabled() is opt_in
+
+
+@pytest.mark.parametrize('value', ('false', 'true', 0, 1, None))
+def test_fp32_reduction_rejects_non_boolean(scoped_config, value):
+    scoped_config.model_config.hf_config.minimax_int8_fp32_reduce = value
+    with pytest.raises(ValueError, match='minimax_int8_fp32_reduce must be a boolean'):
+        precision.enabled()
 
 
 @pytest.mark.parametrize('ubatch_size', (0, 1))

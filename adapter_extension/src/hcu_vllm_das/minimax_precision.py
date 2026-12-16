@@ -18,9 +18,13 @@ def enabled():
     model = getattr(config, 'model_config', None)
     parallel = getattr(config, 'parallel_config', None)
     hf_config = getattr(model, 'hf_config', None)
+    if getattr(hf_config, 'model_type', None) != 'minimax_m2':
+        return False
+    opt_in = getattr(hf_config, 'minimax_int8_fp32_reduce', False)
+    if not isinstance(opt_in, bool):
+        raise ValueError('minimax_int8_fp32_reduce must be a boolean')
     if (
-        getattr(hf_config, 'model_type', None) != 'minimax_m2'
-        or getattr(model, 'quantization', None) != 'compressed-tensors'
+        not opt_in or getattr(model, 'quantization', None) != 'compressed-tensors'
         or getattr(model, 'dtype', None) != torch.bfloat16
         or tuple(getattr(hf_config, name, None) for name in (
             'hidden_size', 'intermediate_size', 'num_local_experts',

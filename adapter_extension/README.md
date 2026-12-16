@@ -563,14 +563,15 @@ models/topologies keep the existing Core fallback. See the
 The historical complete candidate scores 150/164 HumanEval versus the fresh v0.28 baseline's
 152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat
 comparison also fails. Keep this candidate unqualified for release.
-The December 14 repair isolates batch-shape-dependent BF16 TP all-reduce
-rounding and promotes only qualified attention/MoE reductions to FP32 through
-public OOT layers, retaining BF16 outputs. Only gfx936 installs these layers;
+MiniMax uses the original BF16 TP reductions by default. For cold/warm prefix
+consistency, opt in with `--hf-overrides '{"minimax_int8_fp32_reduce":true}'`.
+This promotes only qualified attention/MoE reductions to FP32, independently of
+the BoltOps fallback, retaining BF16 outputs. Only gfx936 installs these layers;
 gfx938 keeps Core's original row and MoE classes so V4.1 shared-expert and
 WO-B fusion remain eligible. It does not disable prefix caching,
-Graph or E5M2 KV. The original-command prefix/concurrency/context gates now pass,
-but fresh HumanEval scores148/164 (90.2439%), below the previous150/164 and
-baseline152/164. Keep this repaired candidate unqualified for accuracy/release;
+Graph or E5M2 KV. With FP32 enabled, the December 14 run passed the prefix,
+concurrency and context checks but scored 148/164 (90.2439%) on HumanEval,
+below the previous 150/164 and baseline 152/164. This is not release acceptance;
 see the migration record for separate historical and post-repair evidence.
 
 MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton

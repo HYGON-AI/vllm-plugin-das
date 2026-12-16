@@ -61,9 +61,9 @@ The original command needs no new switch. For an explicit comparison/rollback,
 the existing public `--hf-overrides` option can carry
 `{"minimax_int8_boltops_fallback":false}`. This keeps AITER, FLASH_ATTN, E5M2,
 Graph, prefix cache and the original limits. It controls the vendor fallback
-only, not the FP32 reduction repair described below. A control using this flag
-after the repair is therefore not the historical BF16-reduction control. The
-control arm still needs its own full accuracy run; changing the flag is not an
+only. The FP32 prefix consistency repair is independently **off by default**.
+Use `--hf-overrides '{"minimax_int8_fp32_reduce":true}'` to enable it. To set
+both options, supply them in the same JSON object. Neither setting alone is an
 accuracy qualification.
 
 ## Validation and evidence boundaries
@@ -166,6 +166,8 @@ after conversion back to BF16. Receipts: `baseline/trace-analysis.json`,
 `detail-eager/detail-analysis.json`, and `detail-eager/details/reduction-rank*.pt`.
 The reduced checkpoint is diagnostic only, not a generation-quality evaluation.
 
+The post-repair measurements below used FP32 reductions, now opt-in. Without
+the override, Core retains BF16 reductions and cold/warm outputs may differ.
 `minimax_precision.py` uses the public `PluggableLayer.register_oot` mechanism
 for `RowParallelLinear` and `MoERunner`. Only qualified MiniMax M2.5 channel-INT8,
 BF16, gfx936, static linear TP8/EP8, DP/PP/PCP/DCP1 enables the repair. It rejects
