@@ -140,6 +140,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
         self._hcu_pcp_window = False
+        self._hcu_pcp_h32_device = None
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -159,13 +160,15 @@ class FlashSparseImpl(CoreSinkImpl):
                     and parallel.tensor_parallel_size == 1
                     and parallel.prefill_context_parallel_size == 8
                     and parallel.enable_expert_parallel
-                    and self.num_heads == 64 and self.kv_cache_dtype == "fp8_ds_mla"
+                    and self.num_heads in (32, 64) and self.kv_cache_dtype == "fp8_ds_mla"
                     and config.attention_config.hisparse_config is None
                     and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
-                    and custom_ops_enabled()
-                    and _flag("HCU_HY4_FLASH_PCP_SWA512", default=False)):
-                self._hcu_window_device = torch.device("cuda", device)
-                self._hcu_pcp_window = True
+                    and custom_ops_enabled()):
+                if self.num_heads == 64 and _flag("HCU_HY4_FLASH_PCP_SWA512", default=False):
+                    self._hcu_window_device = torch.device("cuda", device)
+                    self._hcu_pcp_window = True
+                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_PCP_MLA_H32", default=False):
+                    self._hcu_pcp_h32_device = torch.device("cuda", device)
             qualified_worker = arch == "gfx938"
             if arch == "gfx936":
                 from .fullgraph_runner import _qualified_worker_tuple
@@ -622,6 +625,22 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.stride(-1) == 1
         )
 
+    def _use_pcp_h32(self, q, cache, indices):
+        # The compact separate-prefill path has a different ABI. Bind only
+        # the paged FP8 leaf and keep all 2048 compressed index columns.
+        dev = getattr(self, "_hcu_pcp_h32_device", None)
+        return (
+            dev is not None and q.device == dev and q.ndim == 4
+            and q.shape[0] == 1 and 1 <= q.shape[1] <= 1024
+            and q.shape[2:] == (32, 576) and q.dtype == torch.bfloat16
+            and self.fp8_decode_padded_heads == 64
+            and cache.device == dev and cache.dtype == torch.uint8
+            and cache.ndim == 3 and cache.shape[1:] == (64, 656)
+            and cache.is_contiguous() and indices.device == dev
+            and indices.dtype == torch.int32 and indices.stride(-1) == 1
+            and indices.shape == (*q.shape[:2], 2048)
+        )
+
     def _fp8_flash_mla_kernel(
         self,
         q: torch.Tensor,
@@ -638,7 +657,7 @@ class FlashSparseImpl(CoreSinkImpl):
         )
         use_small_heads = self._use_fp8_small_heads(
             q, kv_c_and_k_pe_cache, topk_indices
-        )
+        ) or self._use_pcp_h32(q, kv_c_and_k_pe_cache, topk_indices)
         heads = q.shape[2]
         padded = heads if use_small_heads else self.fp8_decode_padded_heads
         sinks = self._sinks_for_query(q, 2, padded)

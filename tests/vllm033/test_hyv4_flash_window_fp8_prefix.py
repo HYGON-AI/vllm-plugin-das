@@ -384,3 +384,31 @@ def test_pcp8_h64_swa_has_own_scheduler(setup, case):
     assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == narrow
     assert meta.scheduler_metadata.config.topk == 2048
     assert indices.shape[-1] == 2048
+
+
+@pytest.mark.parametrize('case', ['on', 'off', 'swa_only', 'non_contiguous', 'd', 'short_index'])
+def test_h32_reuses_only_real_head_leaf(setup, case):
+    p = setup.parallel
+    p.tensor_parallel_size, p.prefill_context_parallel_size, p.enable_expert_parallel = 1, 8, True
+    setup.cuda.current = 0
+    cfg = NS(parallel_config=p, attention_config=setup.attention,
+             kv_transfer_config=NS(kv_role='kv_consumer' if case == 'd' else 'kv_producer'))
+    setup.namespace.update(get_current_vllm_config=lambda: cfg, custom_ops_enabled=lambda: case != 'off',
+                           _flag=lambda name, default: (name == 'HCU_HY4_FLASH_PCP_MLA_H32'
+                                                        and case != 'swa_only'))
+    dev = Device('cuda', 0)
+    owner = NS(topk_indices_buffer=Tensor((8192, 2048), 'int32', dev))
+    impl, _, _, _, meta = setup.make(owner, 32)
+    q = Tensor((1, 1024, 32, 576), device=dev)
+    cache = Tensor((512, 64, 656), 'uint8', dev)
+    if case == 'non_contiguous':
+        cache.is_contiguous = lambda: False
+    width = 512 if case == 'short_index' else 2048
+    ids = Tensor((1, 1024, width), 'int32', dev)
+    assert not impl._use_fp8_small_heads(q, cache, ids)
+    out, lse = invoke((impl, q, cache, ids, meta))
+    call = setup.provider.calls[-1]
+    assert call['q'].shape[2] == (32 if case == 'on' else 64)
+    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == (case == 'on')
+    assert call['indices'].shape[-1] == width
+    assert out.shape == (1, 1024, 32, 512) and lse.shape == (1, 32, 1024)
