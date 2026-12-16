@@ -307,6 +307,22 @@ assert type(cached.__new__(cached)) is not cached
 loader = model_loader.get_model_loader(LoadConfig(load_format="ipc_cache"))
 assert type(loader).__module__ == "hcu_vllm_das.strict_preload.ipc_loader"
 a.check_health()
+# Resolve the real Qwen4 compatibility class before the first CPU-offload
+# load. Registration and the pinned allocator have process-wide lifetimes.
+from hcu_vllm_das import qwen4_moe_activation
+from hcu_vllm_das.strict_preload import model as storage
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.models.qwen4_exp.amd import ple_layer
+from vllm.platforms import current_platform
+if current_platform.is_rocm():
+    qwen4_moe_activation.activate(context)
+    cls = ModelRegistry.models["Qwen4ExpForConditionalGeneration"].load_model_cls()
+    assert cls.__module__ == "hcu_vllm_das.qwen4.model"
+    storage.prepare_ple(SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=True)),
+                        SimpleNamespace(hf_text_config=SimpleNamespace(ple_layer_ids=[0])))
+    assert ple_layer.Qwen4ExpNGramEmbedding._pinned_embedding_cls() is storage._PLE
+    qwen4_moe_activation.check_health()
+    a.check_health()
 daemon._run_daemon = original
 try:
     a.check_health()
@@ -604,9 +620,14 @@ def test_mm_layout_checked_before_export(monkeypatch, options):
             assert replies[-1]["status"] == "mismatch"
             assert not exports
     server.cache_key = partial
-    same = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False, **options))
+    server.model_config.multimodal_config = MultiModalConfig(mm_device_do_normalize=False, **options)
+    same = _test_key(mm=server.model_config.multimodal_config)
     server._handle_get_state(None, dict(cache_key=same, mode="copy"))
     assert replies[-1]["status"] == "ok"
+    assert exports == [server.model]
+    server.model_config.multimodal_config = None
+    server._handle_get_state(None, dict(cache_key=same, mode="copy"))
+    assert replies[-1] == {"status": "mismatch", "fields": ["multimodal_layout"]}
     assert exports == [server.model]
 
 

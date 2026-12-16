@@ -29,7 +29,9 @@ A retry cannot publish a different lookup layout under the old key. IPC
 and disk fallback models retain the original lookup identity for reloads
 and Worker updates, even when the table shapes stay the same.
 The QSA index buffer, MTP scratch and DeepStack buffers belong to each engine.
-The optional pinned table provider targets AMD Qwen4Exp only.
+The optional pinned table provider targets AMD Qwen4Exp only. Core and
+the Qwen4 compatibility model resolve the same pinned allocator at model
+construction time. CPU-offloaded PLE tables require zero_copy mode.
 
 Use tests/vllm033/test_strict_preload.py and the Adapter MoE contract tests.
 Check the installed entry point, exact Core paths, both TP ranks, MTP draft,
@@ -119,12 +121,18 @@ for the same quantizer. Reload compares packed tensors directly.
 An IPC load and a successful disk fallback both record the model's logical
 vocabulary, attention geometry, linear biases, embedding sharing, resolved
 RoPE parameters, TP/PP placement, local layer range and multimodal tower
-layout. A disk fallback keeps no daemon key. A later loader compares its key
+layout. Reload rechecks the encoder TP mode, normalization parameters
+and PP tower placement after importing all tensors and before the first
+write. It checks live TP and PP groups whenever initialized. Standalone
+reloads use the key for placement if groups are absent and for runner
+selection if no runtime is active. A disk fallback keeps no daemon key.
+A later loader compares its key
 with the model snapshot even if TP padding hides a vocabulary change.
 The Plugin also checks the snapshot through the Adapter's pre-mutation
 callback before updates that bypass the IPC loader. It checks a private
 target against its model config and a private draft against the Worker's
-draft_model_config before Core retargets the transfer engine. Missing draft
+draft_model_config with Core's apply_draft_overrides applied to the runtime
+before Core retargets the transfer engine. Missing draft
 configuration or a layout mismatch prevents transfer. The shared storage
 and shared LM head safeguards still run first.
 

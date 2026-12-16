@@ -63,13 +63,16 @@ def _guard_shared_weights(context):
 
         # Match Core's _set_draft_weight_update_target. The transfer engine
         # still points at the target when the Adapter invokes this guard.
+        runtime = worker.vllm_config
         if context.role == "draft":
             config = getattr(speculative, "draft_model_config", None)
             if config is None:
                 raise RuntimeError("Missing draft model config before IPC weight update")
+            # Match the kernel configuration Core used to build the draft.
+            runtime = speculative.apply_draft_overrides(runtime)
         else:
-            config = worker.vllm_config.model_config
-        check_worker_layout(model, worker.vllm_config, config)
+            config = runtime.model_config
+        check_worker_layout(model, runtime, config)
 
 
 def check_health():

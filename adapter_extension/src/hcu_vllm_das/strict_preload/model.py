@@ -163,7 +163,9 @@ def check_ple_owner():
     if _PLE is not None:
         from vllm.models.qwen4_exp.amd import ple_layer
 
-        if ple_layer.Qwen4ExpPLEPinnedHostEmbedding is not _PLE:
+        resolve = getattr(ple_layer.Qwen4ExpNGramEmbedding, "_pinned_embedding_cls", None)
+        if (ple_layer.Qwen4ExpPLEPinnedHostEmbedding is not _PLE
+                or (resolve is not None and resolve() is not _PLE)):
             raise RuntimeError("PLE consumer changed owner")
 
 
@@ -183,11 +185,12 @@ def prepare_ple(config, model_config):
             return
         original = embedding.Qwen4ExpPLEPinnedHostEmbedding
         replacement = _pinned_embedding(embedding)
-        # This is the sole consumer constructing the pinned layer. Retain
-        # the original public class so external isinstance checks still work.
+        # Core and the Qwen4 compatibility constructor both resolve this
+        # binding. Keep the public base class intact for isinstance checks.
         registry.replace(ple_layer, "Qwen4ExpPLEPinnedHostEmbedding", replacement,
                          namespace="hcu_preload", expected=original)
         _PLE = replacement
+        check_ple_owner()
 
 
 def _pinned_embedding(embedding):

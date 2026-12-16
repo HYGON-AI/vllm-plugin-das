@@ -194,6 +194,16 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         actual = QuantLayout.from_config(self.model_config, self.vllm_config.kernel_config)
         return actual == QuantLayout.from_key(self.cache_key)
 
+    def _tower_mismatch(self):
+        key = self.cache_key
+        mm = multimodal_layout(self.model_config)
+        if mm != key.multimodal_layout:
+            return "multimodal_layout"
+        skip = bool(mm and key.pp_rank > 0 and self.vllm_config.use_v2_model_runner)
+        if skip != key.skip_pp_tower:
+            return "skip_pp_tower"
+        return None
+
     def _check_load_layout(self):
         # Retries reuse the daemon's original key. Updating that key in place
         # would also change the contract for clients already using the daemon.
@@ -223,8 +233,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             raise RuntimeError("Embedding sharing changed during preload")
         if pp_layer_range(self.model_config, key.pp_rank, key.pp_size) != key.pp_layers:
             raise RuntimeError("PP layer range changed during preload")
-        if multimodal_layout(self.model_config) != self.cache_key.multimodal_layout:
-            raise RuntimeError("Multimodal layout changed during preload")
+        if changed := self._tower_mismatch():
+            raise RuntimeError(f"Multimodal layout changed during preload ({changed})")
         primary = PrimarySource.from_model(model)
         if primary != self.cache_key.primary or self._checkpoint(primary) != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
@@ -296,6 +306,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 and hash_rope_parameters(self.model_config) != loaded_rope):
             mismatched.append("rope_parameters_hash")
         if not mismatched and self.model is not None:
+            if changed := self._tower_mismatch():
+                mismatched.append(changed)
             if changed := key.lookup_mismatch(self.model_config, self.vllm_config):
                 mismatched.append(changed)
             if (not self._quantization_matches()

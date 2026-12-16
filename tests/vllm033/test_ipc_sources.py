@@ -682,7 +682,8 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
         with pytest.raises(bridge.ModelMutationError, match="zero_copy"):
             start("target")
     else:
-        worker.speculative_config = NS(draft_model_config=copy.deepcopy(pair.config))
+        worker.speculative_config = NS(draft_model_config=copy.deepcopy(pair.config),
+                                       apply_draft_overrides=lambda runtime: runtime)
         start("draft")
 
 
@@ -2940,7 +2941,8 @@ def test_private_draft_update(pair, tables, monkeypatch, origin, change):
     # The target is intentionally incompatible even in the success case.
     pair.runtime.model_config = copy.deepcopy(draft)
     pair.runtime.model_config.hf_text_config.vocab_size = 64
-    spec = pair.runtime.speculative_config = NS(draft_model_config=draft)
+    spec = pair.runtime.speculative_config = NS(
+        draft_model_config=draft, apply_draft_overrides=lambda runtime: runtime)
     _, client = pair.start(fmt="pt", draft=True, fallback=origin == "fallback",
                            mode="zero_copy" if origin == "zero_copy" else "copy")
     if origin == "fallback":
@@ -3222,3 +3224,216 @@ def test_ple_lookup_engram(pair, ple_lookup, stage):
     with pytest.raises(CacheConfigMismatchError, match="engram_config_hash"):
         client.load_weights(model, pair.config)
     assert torch.all(model.ngram_embedding.weight == 7)
+
+
+def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch):
+    """Real BF16 table, registry, daemon and memfd. Only pinning/UVA need a device."""
+    import gc
+    from vllm import config
+    from vllm.models.qwen4_exp.amd import ple_layer
+    from vllm.models.qwen4_exp.common import ngram_embedding as embedding
+    from vllm.utils import torch_utils
+    from hcu_adapter.infra import hcu_config, registry
+    from hcu_vllm_das.quantization import qwen4_channel_fp8 as fp8
+    from hcu_vllm_das.qwen4 import ple, ple_amd
+    from hcu_vllm_das.strict_preload import host_weights, model as storage
+
+    # Mirror qwen4.model registration without modifying unrelated model classes.
+    monkeypatch.setattr(ple_layer, "Qwen4ExpNGramEmbedding", ple_amd.HcuQwen4NGramEmbedding)
+    monkeypatch.setattr(embedding.Qwen4ExpPLEEmbeddingMethod, "from_quant_config",
+                        staticmethod(ple.from_quant_config))
+    monkeypatch.setattr(registry, "_OVERRIDES", registry._OVERRIDES.copy())
+    monkeypatch.setattr(hcu_config, "BACKEND_CATALOG", hcu_config.BACKEND_CATALOG.copy())
+    original = embedding.Qwen4ExpPLEPinnedHostEmbedding
+    monkeypatch.setattr(ple_layer, "Qwen4ExpPLEPinnedHostEmbedding", original)
+    monkeypatch.setattr(storage, "_PLE", None)
+    group = NS(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(embedding, "get_tp_group", lambda: group)
+    monkeypatch.setattr(embedding, "get_etp_group", lambda: group)
+    monkeypatch.setattr(embedding, "is_uva_available", lambda: True)
+    monkeypatch.setattr(ple_amd, "get_current_vllm_config", lambda: pair.runtime)
+    for module in (config, fp8):
+        monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: pair.runtime)
+    for module in (torch_utils, fp8, embedding):
+        monkeypatch.setattr(module, "get_accelerator_view_from_cpu_tensor", lambda t: t.detach())
+    registered = set()
+
+    def register(ptr, size, flags):
+        registered.add(ptr)
+        return 0
+
+    api = NS(cudaHostRegister=register, cudaHostUnregister=registered.discard)
+    monkeypatch.setattr(host_weights, "current_platform", NS(cudart=lambda: api))
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.data_ptr() in registered)
+
+    # The original allocator is private, so even on CPU it must never be called.
+    def private(*args):
+        pytest.fail("Qwen4 bypassed the shared host allocator")
+
+    monkeypatch.setattr(original, "allocate_embedding_weight", private)
+    torch.save({}, tmp_path / "model.bin")
+    pair.runtime.load_config = LoadConfig(load_format="auto")
+    pair.runtime.engram_config = NS(cpu_offload=True, compute_hash=lambda: "offload")
+    pair.config.dtype = torch.bfloat16
+    vars(pair.config.hf_text_config).update(
+        ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128, eos_token_id=2,
+        ngram_vocab_size_base=31, make_ngram_vocab_size_divisible_by=8, split_ngram_parts=2)
+    quant = fp8.Qwen4ChannelFp8Config.__new__(fp8.Qwen4ChannelFp8Config)
+    monkeypatch.setattr(quant, "get_scheme_dict", lambda *a: None)
+    phases = []
+
+    def create(cfg):
+        storage.check_ple_owner()
+        layer = ple_layer.Qwen4ExpNGramEmbedding(
+            cfg.hf_text_config, 4, 0, 8, "model.layers.0.ple.ple_embedding", "ple",
+            quant_config=quant, params_dtype=cfg.dtype)
+        phases.append(layer.ngram_embedding.weight.device.type)
+        return layer
+
+    def process(layer, cfg, device):
+        table = layer.ngram_embedding
+        assert isinstance(table.quant_method, fp8.Qwen4Bf16PleMethod)
+        table.quant_method.process_weights_after_loading(table)
+
+    linear_ipc(create, lambda m, cfg: m.ngram_embedding.weight.data.fill_(7))
+    for module in (daemon.native, ipc_loader.native):
+        monkeypatch.setattr(module, "process_weights_after_loading", process)
+    owner, client = pair.start(mode="zero_copy")
+    source = owner.model.ngram_embedding
+    assert source._host_weight_producer and host_weights.get_host_weight_handle(source.weight)
+    target = client.load_model(pair.runtime, pair.config).ngram_embedding
+    assert phases == ["cpu", "meta"]
+    assert target._host_weight_consumer and len(registered) == 2
+    assert target._uva_weight.data_ptr() == target.weight.data_ptr() != source.weight.data_ptr()
+    assert torch.all(target.weight == 7)
+    source.weight.data[0, 0] = 9
+    assert target._uva_weight[0, 0].item() == 9
+    owner.model = None
+    del target, source
+    gc.collect()
+    assert not registered
+    monkeypatch.setattr(ple_amd.HcuQwen4NGramEmbedding, "_pinned_embedding_cls",
+                        staticmethod(lambda: original))
+    with pytest.raises(RuntimeError, match="PLE consumer changed owner"):
+        storage.check_ple_owner()
+
+
+@pytest.mark.parametrize("origin", ["copy", "fallback"])
+@pytest.mark.parametrize("before,after", [
+    ("auto", "auto"), ("aiter", "aiter"), ("auto", "aiter"), ("aiter", "auto"),
+])
+def test_draft_kernel_override(pair, tables, monkeypatch, origin, before, after):
+    from dataclasses import dataclass
+    from vllm.config import SpeculativeConfig
+    from hcu_adapter import model_load
+    from hcu_adapter.bridges import vllm_model_load as bridge
+    from hcu_vllm_das.strict_preload import activation
+
+    @dataclass
+    class Runtime:
+        kernel_config: KernelConfig
+
+    class Draft(NS):
+        apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+
+    monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
+    bridge.register_model_mutation_guard(activation.ENTRY, activation._guard_shared_weights)
+    target = Runtime(KernelConfig(moe_backend="auto"))
+    spec = Draft(draft_model_config=pair.config, moe_backend=before,
+                 attention_backend=None, kv_cache_dtype=None)
+    pair.runtime.speculative_config = spec
+    pair.runtime.kernel_config = spec.apply_draft_overrides(target).kernel_config
+    _, client = pair.start(fmt="pt", draft=True, fallback=origin == "fallback")
+    if origin == "fallback":
+        monkeypatch.setattr(client, "_connect", _offline)
+    model = client.load_model(pair.runtime, pair.config)
+    worker = NS(model_runner=NS(get_model=lambda: torch.nn.Module(), get_draft_model=lambda: model),
+                speculative_config=spec, vllm_config=target)
+    spec.moe_backend = after
+
+    def write():
+        bridge.dispatch_model_mutation(worker, operation="start_weight_update", role="draft")
+        model.first.data.fill_(7)
+
+    if before == after:
+        write()
+        assert model.first.item() == 7
+    else:
+        with pytest.raises(bridge.ModelMutationError, match="quantization"):
+            write()
+        assert model.first.item() == 2
+    assert target.kernel_config.moe_backend == "auto"
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("change", ["same", "tp", "mean", "runner", "pp_rank", "tp_size"])
+def test_tower_reload(pair, tables, monkeypatch, fresh, mode, change):
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.model_executor.layers.fusion import mm_input_norm as norm
+
+    monkeypatch.setattr(ipc_loader, "model_parallel_is_initialized", lambda: True)
+    processor = dict(image_mean=[0.25] * 3, image_std=[0.2] * 3)
+    monkeypatch.setattr(norm, "get_processor_config", lambda *a, **kw: processor)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: NS(world_size=2, rank_in_group=1))
+    pair.runtime.parallel_config.pipeline_parallel_size = 2
+    cfg = pair.config
+    cfg.hf_image_processor_config = {}
+    cfg.hf_text_config.num_hidden_layers = 4
+    cfg.multimodal_config = MultiModalConfig(mm_device_do_normalize=True, mm_encoder_tp_mode="weights")
+    _, initial = pair.start(fmt="pt", rank=1)
+    model = initial.load_model(pair.runtime, cfg)
+    _, client = pair.start(fmt="pt", rank=1, mode=mode)
+    if not fresh:
+        client.load_weights(model, cfg)
+    model.first.data.fill_(7)
+    rebuild = daemon.TensorEntry.rebuild
+    opened = []
+
+    def drift(entry, index):
+        result = rebuild(entry, index)
+        opened.append(entry)
+        if change == "tp":
+            cfg.multimodal_config.mm_encoder_tp_mode = "data"
+        elif change == "mean":
+            processor["image_mean"][0] = 0.5
+        elif change == "runner":
+            pair.runtime.use_v2_model_runner = True
+        elif change == "pp_rank":
+            monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: NS(world_size=2, rank_in_group=0))
+        elif change == "tp_size":
+            monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_world_size", lambda: 2)
+        return result
+
+    monkeypatch.setattr(daemon.TensorEntry, "rebuild", drift)
+    if change == "same":
+        client.load_weights(model, cfg)
+        assert model.first.item() == 2
+    else:
+        with pytest.raises(CacheConfigMismatchError, match="Multimodal layout|PP tower|PP layer|tp_size"):
+            client.load_weights(model, cfg)
+        assert model.first.item() == 7
+    assert opened
+
+
+@pytest.mark.parametrize("stage", ["publish", "export"])
+def test_tower_runner_drift_on_producer(pair, tables, monkeypatch, stage):
+    from vllm.config.multimodal import MultiModalConfig
+
+    monkeypatch.setattr(ipc_loader, "get_pp_group", lambda: NS(world_size=2, rank_in_group=1))
+    pair.runtime.parallel_config.pipeline_parallel_size = 2
+    pair.config.hf_text_config.num_hidden_layers = 4
+    pair.config.multimodal_config = MultiModalConfig(mm_device_do_normalize=False)
+    if stage == "publish":
+        pair.runtime.load_config = LoadConfig(load_format="pt")
+        owner = daemon.WeightCacheDaemon(pair.runtime, 1, 0, "unused")
+        monkeypatch.setattr(daemon.native, "process_weights_after_loading",
+                            lambda *a: setattr(owner.vllm_config, "use_v2_model_runner", True))
+        with pytest.raises(RuntimeError, match="skip_pp_tower"):
+            owner.get_model()
+    else:
+        owner, client = pair.start(fmt="pt", rank=1)
+        owner.vllm_config.use_v2_model_runner = True
+        with pytest.raises(CacheConfigMismatchError, match="skip_pp_tower"):
+            client.load_model(pair.runtime, pair.config)

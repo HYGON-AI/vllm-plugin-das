@@ -20,9 +20,7 @@ from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.model_executor.parameter import PerTensorScaleParameter
-from vllm.models.qwen4_exp.amd.ple_layer import (
-    Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding,
-)
+from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
@@ -110,7 +108,13 @@ def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
     parameter.weight_loader(parameter, loaded_weight)
 
 
-class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
+class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
+    @staticmethod
+    def _pinned_embedding_cls():
+        # Strict preload may install its shared allocator after model import.
+        # Keep the public base class for isinstance checks during loading.
+        return ple_layer.Qwen4ExpPLEPinnedHostEmbedding
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -193,7 +197,7 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             )
         engram_config = get_current_vllm_config().engram_config
         embedding_cls = (
-            Qwen4ExpPLEPinnedHostEmbedding
+            self._pinned_embedding_cls()
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )

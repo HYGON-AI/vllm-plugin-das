@@ -16,7 +16,7 @@ from vllm.config import CacheConfig, KernelConfig, ModelConfig, ParallelConfig
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group, get_pp_group, get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
+    get_tensor_model_parallel_world_size, model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_cache import ipc_loader as native
@@ -189,16 +189,28 @@ class _ReloadLayout(NamedTuple):
         return cls(*(getattr(key, name) for name in cls._fields))
 
     @classmethod
-    def from_config(cls, config, runtime):
-        pp = get_pp_group()
+    def from_config(cls, config, runtime, *, standalone_key=None):
         mm = multimodal_layout(config)
+        # Standalone callers may have a runtime without initialized groups
+        # or vice versa. Only reuse fields that cannot be resolved live.
+        if standalone_key is not None and not model_parallel_is_initialized():
+            pp_size, pp_rank = standalone_key.pp_size, standalone_key.pp_rank
+            tp_size, tp_rank = standalone_key.tp_size, standalone_key.tp_rank
+        else:
+            pp = get_pp_group()
+            pp_size, pp_rank = pp.world_size, pp.rank_in_group
+            tp_size = get_tensor_model_parallel_world_size()
+            tp_rank = get_tensor_model_parallel_rank()
+        if runtime is None and standalone_key is not None:
+            skip_tower = standalone_key.skip_pp_tower
+            engram = standalone_key.engram_config_hash
+        else:
+            skip_tower = bool(mm and pp_rank > 0 and runtime.use_v2_model_runner)
+            engram = hash_engram_config(getattr(runtime, "engram_config", None))
         return cls(
             attention_layout(config), bias_layout(config), embedding_layout(config),
-            pp_layer_range(config, pp.rank_in_group, pp.world_size),
-            pp.world_size, pp.rank_in_group,
-            get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank(),
-            mm, bool(mm and pp.rank_in_group > 0 and runtime.use_v2_model_runner),
-            hash_ple_config(config), hash_engram_config(getattr(runtime, "engram_config", None)),
+            pp_layer_range(config, pp_rank, pp_size), pp_size, pp_rank, tp_size, tp_rank,
+            mm, skip_tower, hash_ple_config(config), engram,
         )
 
     def check(self, other, *, operation="IPC reload"):
@@ -209,6 +221,10 @@ class _ReloadLayout(NamedTuple):
                 name = changed_biases(self.linear_biases, other.linear_biases)
             elif name == "pp_layers":
                 name = "PP layer range"
+            elif name == "multimodal_layout":
+                name = "Multimodal layout"
+            elif name == "skip_pp_tower":
+                name = "PP tower layout"
             raise CacheConfigMismatchError(f"{name} changed before {operation}")
 
     def check_resolved(self, config, runtime, rope, *, operation):
@@ -534,12 +550,6 @@ class IpcModelLoader(native.IpcModelLoader):
             # Core caches the pre-construction config, but the backing files
             # can be replaced between load_model and an in-place reload.
             self._check_sources(model, model_config, self._cache_key)
-            if multimodal_layout(model_config) != self._cache_key.multimodal_layout:
-                raise CacheConfigMismatchError("Multimodal layout changed before IPC reload")
-            if self._cache_key.multimodal_layout and self._cache_key.pp_rank > 0:
-                runtime = self._config or get_current_vllm_config_or_none()
-                if runtime and runtime.use_v2_model_runner != self._cache_key.skip_pp_tower:
-                    raise CacheConfigMismatchError("PP tower layout changed before IPC reload")
         self._generation = getattr(model, "_hcu_ipc_generation", None)
         self._reload_target = (model, model_config)
         original_key = self._cache_key
@@ -633,15 +643,11 @@ class IpcModelLoader(native.IpcModelLoader):
             raise CacheConfigMismatchError(f"{changed} changed before IPC mapping or reload")
 
     def _check_sources(self, model, model_config, key):
-        self._check_lookup(model_config, key)
-        if attention_layout(model_config) != key.attention_layout:
-            raise CacheConfigMismatchError("attention_layout changed before IPC mapping or reload")
-        if changed := changed_biases(bias_layout(model_config), key.linear_biases):
-            raise CacheConfigMismatchError(f"{changed} changed before mapping or reload")
-        if embedding_layout(model_config) != key.tie_word_embeddings:
-            raise CacheConfigMismatchError("tie_word_embeddings changed before mapping or reload")
-        if pp_layer_range(model_config, key.pp_rank, key.pp_size) != key.pp_layers:
-            raise CacheConfigMismatchError("PP layer range changed before IPC mapping or reload")
+        # Use one field set before the request, after receiving entries and
+        # after the last rebuild. No weight has been written at these points.
+        runtime = self._config or get_current_vllm_config_or_none()
+        live = _ReloadLayout.from_config(model_config, runtime, standalone_key=key)
+        _ReloadLayout.from_key(key).check(live, operation="IPC mapping or reload")
         if model_identity(model_config, self.is_draft) != key.model_id:
             raise CacheConfigMismatchError("Model or revision changed before IPC mapping or reload")
         primary = PrimarySource.from_model(model)
