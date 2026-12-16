@@ -5,7 +5,6 @@
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import partial
 from math import isfinite
 
 import torch
@@ -37,27 +36,42 @@ logger = init_logger(__name__)
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
-def _shared_row_coverage(layer):
-    # The exact Core method used by IPC checks scale values but has no
-    # checkpoint ledger. Keep coverage local to the outer checkpoint load.
-    session = _PLE_CHECKPOINT_LOAD.get()
-    table = layer.ngram_embedding
-    if (session is None or not getattr(table, "_host_weight_producer", False)
-            or type(table.quant_method) is not ngram_embedding.Qwen4ExpPLEPerRowEmbeddingMethod):
-        return None
-    return session.setdefault(layer, {}).setdefault("rows", {"weight": [], "weight_scale": []})
+def _checkpoint_row_names(method):
+    # Core's exact IPC method validates scale values but not row coverage.
+    # Use the same contract when inferred INT8 is loaded directly from disk.
+    if type(method) is getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None):
+        return ("weight", "weight_scale")
+    return getattr(method, "checkpoint_row_names", ())
 
 
 def _validate_checkpoint(model):
     from .ple import _validate_row_intervals, validate_ple_checkpoint
 
     validate_ple_checkpoint(model)
+    update = getattr(model, "_hcu_ple_update_state", None)
+    session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
+    completed = []
     for layer in model.modules():
-        if isinstance(layer, HcuQwen4NGramEmbedding):
-            coverage = _shared_row_coverage(layer)
-            if coverage is not None:
-                _validate_row_intervals(layer.ngram_embedding, coverage)
-            layer._complete_hash_buffer_reload()
+        if not isinstance(layer, HcuQwen4NGramEmbedding):
+            continue
+        table = layer.ngram_embedding
+        names = _checkpoint_row_names(table.quant_method)
+        if names:
+            rows = session.get(layer, {}).get("rows")
+            # A first disk load must supply the entire local table. Later
+            # updates may omit it, but must be complete if they touch it.
+            initial = (
+                update is None
+                and not getattr(table, "_hcu_ple_rows_loaded", False)
+                and not getattr(table, "_host_weight_consumer", False)
+                and get_layerwise_info(table).kernel_tensors is None
+            )
+            if initial or rows is not None:
+                _validate_row_intervals(table, rows or {name: [] for name in names})
+                completed.append(table)
+        layer._complete_hash_buffer_reload()
+    for table in completed:
+        table._hcu_ple_rows_loaded = True
 
 
 def ple_weight_update(model, action):
@@ -324,12 +338,18 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         supplied_buffers = load_state.setdefault("buffers", set())
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
-        record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
-        coverage = _shared_row_coverage(self)
-        if coverage is not None:
+        names = _checkpoint_row_names(embedding.quant_method)
+        if names:
             from .ple import record_row_interval
 
-            record_rows = partial(record_row_interval, coverage)
+            def record_rows(table, name, *args):
+                # Even a non-local shard touches this table. Only its local
+                # intersection counts towards coverage or overlap.
+                if "rows" not in load_state:
+                    load_state["rows"] = {key: [] for key in names}
+                record_row_interval(load_state["rows"], table, name, *args)
+        else:
+            record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
             get_layerwise_info(embedding).restore_device = torch.device("cpu")
 

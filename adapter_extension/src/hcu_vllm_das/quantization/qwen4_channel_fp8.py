@@ -217,6 +217,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
 class Qwen4Bf16PleMethod(Qwen4ExpPLEUnquantizedEmbeddingMethod):
     """BF16 PLE through the Plugin pinned host weight transport."""
 
+    checkpoint_row_names = ("weight",)
     supports_pre_processed_weights = True
 
     def create_weights(

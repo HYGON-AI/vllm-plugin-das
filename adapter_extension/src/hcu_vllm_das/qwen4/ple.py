@@ -58,7 +58,7 @@ def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None)
         return
     intervals = coverage[name]
     if any(start < hi and lo < end for lo, hi in intervals):
-        raise ValueError(f"Row-scaled PLE checkpoint has overlapping {name} rows")
+        raise ValueError(f"PLE checkpoint has overlapping {name} rows")
     intervals.append((start, end))
 
 
@@ -74,7 +74,7 @@ def _validate_row_intervals(layer, intervals):
             covered = max(covered, hi)
         if covered < end:
             description = "row scales" if name == "weight_scale" else "embedding rows"
-            raise ValueError(f"Row-scaled PLE checkpoint is missing {description}")
+            raise ValueError(f"PLE checkpoint is missing {description}")
 
 
 def _validate_row_coverage(layer, info):

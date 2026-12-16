@@ -3226,7 +3226,131 @@ def test_ple_lookup_engram(pair, ple_lookup, stage):
     assert torch.all(model.ngram_embedding.weight == 7)
 
 
-@pytest.mark.parametrize("kind,defect", [("bf16", None)] + [
+def _ple_shards(tmp_path, kind, defect):
+    from safetensors.torch import load_file
+
+    dtype = torch.bfloat16 if kind == "bf16" else torch.int8
+    tensors = {}
+    for i, value in enumerate((7, 11)):
+        prefix = f"ngram_embedding.shard_{i}."
+        if i == 0 or defect != "missing_rows":
+            tensors[prefix + "weight"] = torch.full((36, 4), value, dtype=dtype)
+        if kind != "bf16" and (i == 0 or defect != "missing_scale"):
+            tensors[prefix + "weight_scale"] = torch.full((36, 1), 0.5)
+    path = tmp_path / "model.safetensors"
+    save_file(tensors, path)
+    shards = list(load_file(path).items())
+    if defect in ("overlap", "overlap_scale"):
+        key = "ngram_embedding.shard_1." + ("weight" if defect == "overlap" else "weight_scale")
+        shards.append((key, torch.full_like(tensors[key], 9)))
+    return [] if defect == "empty" else shards
+
+
+def _ple_table(kind, rank):
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEPerRowEmbeddingMethod
+    from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
+    from hcu_vllm_das.quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
+    from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
+
+    # Exercise the checkpoint loader without a device or UVA registration.
+    layer = HcuQwen4NGramEmbedding.__new__(HcuQwen4NGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.split_ngram_parts = 2
+    layer.layer_multipliers = layer.ngram_heads_offsets = layer.ngram_heads_vocab_sizes = torch.zeros(1)
+    table = layer.ngram_embedding = PLEVocabParallelEmbedding.__new__(PLEVocabParallelEmbedding)
+    torch.nn.Module.__init__(table)
+    table.org_vocab_size = 72
+    rows = 72 if rank is None else 36
+    start = 36 * (rank or 0)
+    table.shard_indices = NS(org_vocab_start_index=start, org_vocab_end_index=start + rows)
+    table.quant_method = (Qwen4Bf16PleMethod() if kind == "bf16"
+                          else Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8))
+    table.allocate_embedding_weight = lambda r, c, dtype: torch.full((r, c), -17, dtype=dtype)
+    table.quant_method.create_weights(table, 4, [rows], 4, 72, torch.bfloat16,
+                                      weight_loader=table.weight_loader)
+    return layer
+
+
+@pytest.mark.parametrize("origin,kind", [
+    ("disk", "inferred"), ("fallback", "inferred"),
+    ("disk", "bf16"), ("fallback", "bf16"), ("producer", "bf16"),
+])
+@pytest.mark.parametrize("rank", [None, 0, 1])
+@pytest.mark.parametrize("defect", [None, "missing_rows", "overlap", "empty"])
+def test_ple_checkpoint_coverage(pair, linear_ipc, tmp_path, monkeypatch, origin, rank, kind, defect):
+    """Reject incomplete local tables before returning from disk or publishing via IPC."""
+    shards = _ple_shards(tmp_path, kind, defect)
+
+    def create(config):
+        return _ple_table(kind, rank)
+
+    def load(layer, config):
+        layer.load_weights(shards)
+        table = layer.ngram_embedding
+        table.quant_method.process_weights_after_loading(table)
+
+    if origin == "fallback":
+        _, client = pair.start(fallback=True)
+        monkeypatch.setattr(client, "_connect", _offline)
+    disk = linear_ipc(create, load)
+
+    def run():
+        if origin == "producer":
+            owner, _ = pair.start(mode="zero_copy")
+            return owner.model
+        return disk(pair.config) if origin == "disk" else client.load_model(pair.runtime, pair.config)
+
+    # All nonempty defects are in shard 1, outside rank 0's range.
+    if defect == "empty" or (rank != 0 and defect is not None):
+        reason = "overlapping" if defect == "overlap" else "missing"
+        with pytest.raises(ValueError, match=reason):
+            run()
+        return
+    model = run()
+    expected = torch.tensor([7, 11]).repeat_interleave(36)
+    if rank is not None:
+        expected = expected.chunk(2)[rank]
+    assert torch.all(model.ngram_embedding.weight == expected[:, None])
+    if kind == "inferred":
+        assert torch.all(model.ngram_embedding.weight_scale == 0.5)
+
+
+@pytest.mark.parametrize("defect,reason", [("missing_scale", "missing"), ("overlap_scale", "overlapping")])
+def test_inferred_ple_scale_coverage(tmp_path, defect, reason):
+    with pytest.raises(ValueError, match=reason):
+        _ple_table("inferred", None).load_weights(_ple_shards(tmp_path, "inferred", defect))
+
+
+@pytest.mark.parametrize("kind", ["bf16", "inferred"])
+def test_ple_incremental_coverage(tmp_path, kind):
+    from hcu_vllm_das.qwen4.ple_amd import ple_weight_update
+
+    model = _ple_table(kind, 1)
+    shards = _ple_shards(tmp_path, kind, None)
+    model.load_weights(shards)
+    model.load_weights([])  # Unrelated reload.
+    ple_weight_update(model, "start")
+    try:
+        model.load_weights([])
+        ple_weight_update(model, "validate")
+        # An update supplying only another rank's shard still touches this table.
+        model.load_weights([shards[0]])
+        with pytest.raises(ValueError, match="missing"):
+            ple_weight_update(model, "validate")
+    finally:
+        ple_weight_update(model, "abort")
+
+    # A fresh transaction may span several loader calls in any order.
+    ple_weight_update(model, "start")
+    try:
+        for shard in reversed(shards):
+            model.load_weights([shard])
+        ple_weight_update(model, "validate")
+    finally:
+        ple_weight_update(model, "finish")
+
+
+@pytest.mark.parametrize("kind,defect", [("bf16", None), ("bf16", "missing_rows"), ("bf16", "overlap")] + [
     (kind, defect) for kind in ("explicit", "inferred")
     for defect in (None, "missing_scheme", "mixed_scheme", "missing_rows", "missing_scale",
                    "overlap", "consumer")
@@ -3278,7 +3402,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
         pytest.fail("Qwen4 bypassed the shared host allocator")
 
     monkeypatch.setattr(original, "allocate_embedding_weight", private)
-    torch.save({}, tmp_path / "model.bin")
+    shards = _ple_shards(tmp_path, kind, defect)
     pair.runtime.load_config = LoadConfig(load_format="auto")
     pair.runtime.engram_config = NS(cpu_offload=True, compute_hash=lambda: "offload")
     pair.config.dtype = torch.bfloat16
@@ -3329,18 +3453,6 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
         table.quant_method.process_weights_after_loading(table)
 
     def load(model, cfg):
-        if kind == "bf16":
-            model.ngram_embedding.weight.data.fill_(7)
-            return
-        shards = []
-        for index in range(2):
-            prefix = f"ngram_embedding.shard_{index}."
-            if not (index == 1 and defect == "missing_rows"):
-                shards.append((prefix + "weight", torch.full((36, 4), 7, dtype=torch.int8)))
-            if not (index == 1 and defect == "missing_scale"):
-                shards.append((prefix + "weight_scale", torch.full((36, 1), 0.5)))
-        if defect == "overlap":
-            shards.append(shards[0])
         model.load_weights(shards)
 
     linear_ipc(create, load)
@@ -3376,7 +3488,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
         source.weight_scale.data[0, 0] = 0.25
         assert target.quant_method._uva_weight_scale[0, 0].item() == 0.25
     assert target._uva_weight.data_ptr() == target.weight.data_ptr() != source.weight.data_ptr()
-    assert torch.all(target.weight == 7)
+    assert torch.all(target.weight[:36] == 7) and torch.all(target.weight[36:] == 11)
     source.weight.data[0, 0] = 9
     assert target._uva_weight[0, 0].item() == 9
     owner.model = None
