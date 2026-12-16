@@ -84,7 +84,7 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
-    if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_')):
+    if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_', 'affinity_')):
         from run_candidate import setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         r,expected=setup(mode.split('_')[1],buckets[0])

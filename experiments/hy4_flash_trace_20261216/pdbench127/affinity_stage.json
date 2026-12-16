@@ -1,0 +1,8 @@
+{
+  "affinity_stage/bin/local_route.py": "6de7824655fe97142fe54864a0bf0570a5c0e813a666a83dce1d9ff22a287157",
+  "affinity_stage/bin/route_headroom.py": "b90e8d5aa984dc1a4be5aea90ced76b23972780388d56926b3cc949bbeb9ba5a",
+  "affinity_stage/bin/vllm": "05044bb21606122593c4c5ded0f56f65fed5c10958f2dc1291e05f225ca161f0",
+  "affinity_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+  "affinity_stage/d.py": "cd5082b284551ac8eea538a9e8826c325a1cf0283f528d0edc0fc11a0999e04d",
+  "affinity_stage/serve_role.py": "98544bd7509849c133cb23fe0f27f31eea04437bd910cb25f73723f3df1dc85c"
+}

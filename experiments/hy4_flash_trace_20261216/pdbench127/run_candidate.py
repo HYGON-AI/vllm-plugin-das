@@ -11,6 +11,7 @@ CHOICES={
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
    'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
    'prender':('p','HY4_RENDER_THREADS','4'),
+   'droute':('d','HY4_D_KEEP_AFFINITY','1'),
    'dretain':('d','HY4_D_PERIODIC_SWA','8192'),
    'dgraph':('d','HY4_D_GRAPH_TRIAL','1'),
    'drender':('d','HY4_RENDER_THREADS','4'),
@@ -51,11 +52,12 @@ def inventory(fix=False,combined=False):
 
 
 def checked_stage(tag):
-    retain=tag.startswith('retention_dretain_')
-    graph=tag.startswith('graph_dgraph_')
-    if not (retain or graph or tag.startswith("render_") or tag.startswith("trial_pcompact_")):
+    variants={'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
+              'affinity_droute_':'affinity_stage','render_':'render_stage',
+              'trial_pcompact_':'render_stage'}
+    key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
+    if key is None:
         return ct.N / 'stage'
-    key='retention_stage' if retain else 'graph_stage' if graph else 'render_stage'
     stage = ct.N / key
     pins = json.loads(Path(__file__).with_name(key+'.json').read_text())
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
@@ -86,7 +88,7 @@ def setup(choice,bucket):
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
     if flag=='HY4_SEGMENTED_PROMPT':
         opts.update(segmented_env())
-    elif role=='d' and flag not in ('HY4_RENDER_THREADS','HY4_D_GRAPH_TRIAL','HY4_D_PERIODIC_SWA'):
+    elif role=='d' and choice in ('ddpshm','dpacked','dsplit'):
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     if role=='p':
         combined=choice in ('pcompact','ppacked')
@@ -108,6 +110,8 @@ def main():
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
     prefix='segment_' if 'HY4_SEGMENTED_PROMPT' in opts else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    if args.choice=='droute':
+        prefix='affinity_'
     if args.choice=='dretain':
         prefix='retention_'
     if args.choice=='dgraph':
