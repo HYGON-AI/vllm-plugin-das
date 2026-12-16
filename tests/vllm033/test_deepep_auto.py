@@ -353,6 +353,22 @@ def test_auto_rejects_cleanup_abi_without_dispatch_topk():
                                          clean_before_dispatch=True)
 
 
+@pytest.mark.parametrize("requested,effective", [
+    ("round_robin", "round_robin"),
+    ("round_robin", "linear"),
+    ("linear", "round_robin"),
+])
+def test_channel_fp8_auto_rejects_non_linear_placement_before_prepare(requested, effective):
+    from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(expert_placement_strategy=requested))
+    method = SimpleNamespace(_config=config, moe=None, _backend_mode="auto", _packed=None)
+    layer = SimpleNamespace(expert_placement_strategy=effective)
+    with pytest.raises(ValueError, match="expert_placement_strategy=linear"):
+        HcuDSV41ChannelFP8MoEMethod.process_weights_after_loading(method, layer)
+    assert method._packed is None
+
+
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("tokens", [None, 5, 7])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
@@ -385,6 +401,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
     config = SimpleNamespace(
         use_v2_model_runner=True, parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False,
+            expert_placement_strategy="linear",
         ), compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             cudagraph_capture_sizes=[1, 32, 64 * (1 + (tokens or 0))],
@@ -401,7 +418,7 @@ def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monke
                    .view(torch.float8_e4m3fn).reshape(1, 64, 64)),
         w13_weight_scale=torch.full((1, 128, 1), 2.0),
         w2_weight_scale=torch.full((1, 64, 1), 3.0),
-        swiglu_limit=10.0, _expert_routing_tables=lambda: None,
+        swiglu_limit=10.0, _expert_routing_tables=lambda: None, expert_placement_strategy="linear",
     )
     method = SimpleNamespace(_config=config, moe=moe, _backend_mode="auto", _packed=None)
     method.get_fused_moe_quant_config = lambda target: (

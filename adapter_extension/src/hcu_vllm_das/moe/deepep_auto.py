@@ -163,6 +163,10 @@ def build_auto_kernel(method, layer):
     from .channel_fp8_prepare import make_channel_prepare
 
     config, moe = method._config, method.moe
+    target = config.parallel_config
+    if (target.expert_placement_strategy != "linear"
+            or layer.expert_placement_strategy != "linear"):
+        raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear for HT dispatch")
     graph_mode = config.compilation_config.cudagraph_mode
     if not config.use_v2_model_runner or graph_mode not in (
         CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY,
@@ -170,7 +174,6 @@ def build_auto_kernel(method, layer):
     ):
         raise ValueError("DeepEP auto requires Core V2 decode-only FULL Graph policy")
     parallel = moe.moe_parallel_config
-    target = config.parallel_config
     if not (
         parallel.use_ep and parallel.tp_size == 1 and parallel.dp_size == 8
         and parallel.ep_size == 8 and parallel.pcp_size == 1
