@@ -13,6 +13,7 @@ import pytest
     ('das_hcu_hyv4_flash_model', 'hyv4-flash-model', 'explicit'),
     ('das_hcu_hyv4_flash_model', None, 'from_dict'),
     ('das_hcu_hyv4_flash_model', None, 'restore'),
+    ('das_hcu_hyv4_flash_model', None, 'drift'),
 ])
 @pytest.mark.parametrize('by_name', [False, True])
 def test_hisparse_after_dfly_publication(partner, capability, trigger, by_name):
@@ -38,6 +39,9 @@ if __name__ == '__main__':
         value = os.environ[key]
         return value.split(',') if value else []
 
+    def record_check(report, check):
+        checks[report.entry_point_name] = check
+
     names = {'das_hcu_hy4_hisparse', sys.argv[1]}
     points = [point for point in distribution('hcu-vllm-das-plugin').entry_points
               if point.group == 'hcu_adapter.extensions' and point.name in names]
@@ -47,22 +51,33 @@ if __name__ == '__main__':
         requested_capabilities=required('HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES'))
     trigger = sys.argv[2]
     for attempt in range(2):
-        checks = []
-        activate_extensions(context, entry_points=points,
-                            health_check_sink=lambda report, check: checks.append(check))
-        assert len(checks) == len(names)
+        checks = {}
+        activate_extensions(context, entry_points=points, health_check_sink=record_check)
+        assert checks.keys() == names
         if attempt == 0 and trigger != 'explicit':
             from hcu_vllm_das import hyv4_flash_model_activation as flash
-            from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig
 
             assert flash._publication is None
+            if trigger == 'drift':
+                from importlib import import_module
+
+                check = checks['das_hcu_hy4_hisparse']
+                check()
+                spec_decode = import_module('vllm.v1.worker.gpu.spec_decode')
+                spec_decode.init_speculator = spec_decode.init_speculator.__wrapped__
+                with pytest.raises(RuntimeError, match='owner changed: init_speculator'):
+                    check()
+                assert flash._publication is None
+                break
+            from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig
+
             if trigger == 'from_dict':
                 HYV4FlashConfig.from_dict({})
             else:
                 import pickle
                 pickle.loads(pickle.dumps(HYV4FlashConfig()))
             assert flash._publication is not None
-        for check in checks:
+        for check in checks.values():
             check()
         assert dfly_compat.install_compat() is False
         assert hisparse_planner_compat.install_compat() is False
