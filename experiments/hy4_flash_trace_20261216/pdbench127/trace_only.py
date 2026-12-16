@@ -25,8 +25,14 @@ def api(route,body=None):
     req=Request(url+'/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
     with client.open(req,timeout=240 if body is not None else 8) as f:
         return f.read().decode()
-def active():
-    return sum(float(r.split()[-1]) for r in api('metrics').splitlines() if r.startswith('vllm:num_requests_running{'))
+def progress():
+    lines=api('metrics').splitlines()
+    def counter(key):
+        rows=[float(r.split()[-1]) for r in lines if r.startswith('vllm:'+key+'{')]
+        if not rows:
+            raise RuntimeError('Missing metric '+key)
+        return int(sum(rows))
+    return counter('num_requests_running'),counter('time_to_first_token_seconds_count')
 spec=importlib.util.spec_from_file_location('pdbench',os.environ['KIT'])
 kit=importlib.util.module_from_spec(spec)
 sys.modules[spec.name]=kit
@@ -48,14 +54,20 @@ cmd=kit.client_cmd(args,str(ds),conc,length,n,warm,str(out),'diagnostic','ttft,e
 prof=json.loads(state['argv'][state['argv'].index('--profiler-config')+1])
 folder=Path(prof['torch_profiler_dir'])
 prefix='torch_'+role+'_'+bucket+'_'+uuid.uuid4().hex[:8]
-assert not active()
+running,initial=progress()
+assert not running
+before=set(folder.rglob('*.pt.trace.json.gz'))
 print('Only a torch profile. Excluded from throughput report.',role,bucket,prefix,folder,flush=True)
 with (out/'client.log').open('x') as f:
     proc=subprocess.Popen(cmd,stdout=f,stderr=subprocess.STDOUT)
     triggered=False
     try:
         while proc.poll() is None:
-            if active()>=max(1,conc//2):
+            running,count=progress()
+            # Single-token prefills leave RUNNING before the gauge is scraped.
+            # Wait for the diagnostic client to pass warmup and reach steady work.
+            if count-initial>=warm+conc and (role=='p' or running>=conc//2):
+                print('Diagnostic trigger',running,count-initial,flush=True)
                 try:
                     api('start_profile',dict(profile_prefix=prefix,max_iterations=5))
                     triggered=True
@@ -69,8 +81,9 @@ with (out/'client.log').open('x') as f:
         if proc.poll() is None:
             proc.terminate()
             proc.wait(60)
-files=sorted(folder.glob(prefix+'*.pt.trace.json.gz'))
-assert files,'No trace'
+files=sorted(set(folder.rglob('*.pt.trace.json.gz'))-before)
+assert len(files)==16,('Unexpected number of new traces',len(files))
+assert all(prefix in f.name for f in files),'Trace prefix mismatch'
 stats=[]
 for item in files:
     with gzip.open(item) as f: events=json.load(f)['traceEvents']

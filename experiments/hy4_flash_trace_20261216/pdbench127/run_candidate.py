@@ -8,6 +8,8 @@ import signal
 import controller as ct
 
 CHOICES={
+   'prender':('p','HY4_RENDER_THREADS','4'),
+   'drender':('d','HY4_RENDER_THREADS','4'),
    'ppacked':('p','HCU_HY4_FLASH_P_PACKED_IDS','1'),
    'pcompact':('p','HCU_HY4_FLASH_P_MQA','compact'),
    'ddpshm':('d','HCU_HY4_FLASH_DP_METADATA_SHM','1'),
@@ -34,12 +36,27 @@ def inventory():
     return src
 
 
+def checked_stage(tag):
+    if not (tag.startswith("render_") or tag.startswith("trial_pcompact_")):
+        return ct.N / 'stage'
+    stage = ct.N / 'render_stage'
+    pins = json.loads(Path(__file__).with_name("render_stage.json").read_text())
+    active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
+              for f in stage.rglob('*') if f.is_file() and f.resolve()==f}
+    ct.require(stage.resolve()==stage and active==pins and not any(f.is_symlink() for f in stage.rglob('*')),
+               'unverified render stage')
+    return stage
+
+
 def setup(choice,bucket):
     role,flag,value=CHOICES[choice]
     if choice=='pcompact' and bucket!='1m':
         raise ValueError('compact is qualified only on long inputs')
-    opts={'PYTHONPATH':str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:',
-          'PYTHONDONTWRITEBYTECODE':'1',flag:value}
+    opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
+    if flag!='HY4_RENDER_THREADS':
+        opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+    if choice=='pcompact':
+        opts['HY4_COMPACT_TRIAL']='1'
     if role=='d':
         opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
     return role,opts
@@ -53,7 +70,9 @@ def main():
     args=parser.parse_args()
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
-    tag='trial_'+args.choice+'_'+args.bucket
+    prefix='render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    tag=prefix+args.choice+'_'+args.bucket
+    checked_stage(tag)
     ct.say('Candidate',tag,opts)
     if not args.start: return
     signal.signal(signal.SIGTERM,ct.cancel_session)

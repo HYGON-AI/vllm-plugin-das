@@ -229,8 +229,9 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
-    if mode.startswith('trial_'):
-        from run_candidate import setup
+    if mode.startswith(('trial_', 'render_')):
+        from run_candidate import setup, checked_stage
+        args[0] = str(checked_stage(mode)/(name+'.py'))
         r,expected=setup(mode.split('_')[1],buckets[0])
         require(r==name and options==expected, 'unverified trial environment')
     else:
@@ -252,6 +253,8 @@ def run_role(mode,name,buckets,options,hold):
         if name=='d':
             for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
                 declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
+        if options.get('HY4_RENDER_THREADS')=='4':
+            declared.extend(['--renderer-num-workers', '4'])
         require(state['argv']==declared, 'unexpected active command')
         for bucket in buckets:
             results[bucket]=measure(mode,name,bucket,path,server,owner)

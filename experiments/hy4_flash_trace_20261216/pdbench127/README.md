@@ -53,3 +53,11 @@ run_candidate.py 默认只校验配置。ppacked 比较长输入整理，pcompac
 ## 首轮恢复记录
 
 23:55:08 启动的单 P 256K 服务在 00:09:39 就绪。编排器处理冷启动文件名时出现 PosixPath 与字符串拼接错误，尚未执行客户发压就已进入下一组。修复并补测有 cold.json 时的四份清单。失败目录保留为 base256k/p_failed_manifest。resume_after_p.py 仅适用于此次未发压的失败，在 1M 的测量与采样都返回且服务开始自行退出之后才接管剩余队列，先独立冷启动补跑 P 256K，再测 D 的两个桶。接管前日志为 pdbench.log，接管后为 recover.log。保留原始控制器和顺序检查。
+
+## 12 月 17 日凌晨的前端对照实验
+
+1M 单 P 并发 4 时，服务端一个线程在 21 秒里占用 20.89 CPU 秒，主线程 4.53 CPU 秒。vLLM 0.33 的 renderer 默认 1 个工作线程。用容器内同一份 HF tokenizer 对每桶 12 条原始请求做独立 CPU 对照。render_bench.py 调用原有模板和分词，保持每个线程独立的 tokenizer 副本，逐条比对所有 ID。两桶 ID 均相同。1M 的 1/2/4 线程每秒分别完成 1.323、2.723、4.475 条，256K 分别为 5.869、10.461、17.545 条。原始输出在 render1m.jsonl 和 render256k.jsonl。此处没有运行 GPU 推理，吞吐只表示前端处理能力。低优先级 CPU 检查与单 P 1M 约 c4～c6 的扫描有时间重叠，未发送 HTTP 请求。若波动超限，应单独复测。
+
+使用 build_render_stage.py 生成独立的 render_stage 目录，与 render_stage.json 的哈希逐项比对。prender 和 drender 用原适配器，启动参数只新增 --renderer-num-workers 4。对照前保留基线入口及专属锁。P、D 均已在 127 容器用 --check-only 检查 CLI 和配置。pcompact 使用该目录，仅恢复经过验证的 compact 开关，不混入多线程改动。控制器和手工实验共用原目录中的 handover.py 和 kit.lock。只在这一轮预约内使用。
+
+request_breakdown.py 的客户端时间只覆盖正式请求。服务端时间来自每轮前后指标差，包含预热。服务端 TTFT 减去排队及 prefill 的剩余时间还包含模板处理、分词、进程间传输等环节，不能全部归入分词。单 token 输出可能在抓取运行中请求数前已完成，诊断用返回首 token 数的增量来检测预热结束。计分与诊断严格分离。

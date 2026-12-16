@@ -1,0 +1,3 @@
+{"bucket": "256k", "n": 12, "workers": 1, "matched": true, "min_length": 103572, "max_length": 103572, "cpu_requests_per_s": 5.869, "elapsed_s": 2.045, "mean_task_ms": 170.3}
+{"bucket": "256k", "n": 12, "workers": 2, "matched": true, "min_length": 103572, "max_length": 103572, "cpu_requests_per_s": 10.461, "elapsed_s": 1.147, "mean_task_ms": 180.03}
+{"bucket": "256k", "n": 12, "workers": 4, "matched": true, "min_length": 103572, "max_length": 103572, "cpu_requests_per_s": 17.545, "elapsed_s": 0.684, "mean_task_ms": 205.79}
