@@ -3,8 +3,10 @@
 """Keep the native role, fallback, metadata and loading rules for ipc_cache."""
 import socket
 import threading
+from collections import UserDict
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import chain
 
 import torch
 from vllm.config import CacheConfig, KernelConfig, ModelConfig, ParallelConfig
@@ -16,18 +18,92 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_cache import ipc_loader as native
 from vllm.model_executor.model_loader.weight_cache.protocol import (
-    CacheConfigMismatchError, WeightCacheUnavailableError, recv_msg, send_msg,
+    CacheConfigMismatchError, WeightCacheUnavailableError, hash_rope_parameters, recv_msg, send_msg,
 )
 
-from .model import prepare_ple, restore_private_state
+from .model import prepare_ple, private_buffers, restore_private_state
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, model_identity, secondary_identity, secondary_sources,
-    WeightCacheKey, WeightCacheState, bias_layout, changed_biases, embedding_layout,
-    hash_checkpoint, multimodal_layout, pp_layer_range,
+    WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
+    embedding_layout, hash_checkpoint, multimodal_layout, pp_layer_range,
 )
 
 logger = init_logger(__name__)
+
+
+class _RopeCaches(UserDict):
+    """Route Core get_rope calls on the building thread to a private dict."""
+
+    def __init__(self, original):
+        self.original = original
+        self.local = threading.local()
+        self.users = 0
+
+    @property
+    def data(self):
+        return getattr(self.local, "cache", self.original)
+
+
+_rope_lock = threading.RLock()
+
+
+@contextmanager
+def _isolated_rope_cache():
+    # Core keys omit device. Even a successful mapping must not replace the
+    # buffers of an existing model, or expose IPC storage to a disk loader.
+    from vllm.model_executor.layers import rotary_embedding as rotary
+
+    with _rope_lock:
+        caches = rotary._ROPE_DICT
+        if not isinstance(caches, _RopeCaches):
+            caches = rotary._ROPE_DICT = _RopeCaches(caches)
+        caches.users += 1
+        previous = getattr(caches.local, "cache", None)
+        caches.local.cache = {}
+    try:
+        yield
+    finally:
+        with _rope_lock:
+            if previous is None:
+                del caches.local.cache
+            else:
+                caches.local.cache = previous
+            caches.users -= 1
+            if not caches.users and rotary._ROPE_DICT is caches:
+                rotary._ROPE_DICT = caches.original
+
+
+def _check_rotary_buffers(model, state, model_config):
+    """Preflight even non-persistent and tied tables before Core writes."""
+    if (hash_rope_parameters(model_config) != state.loaded_rope_hash
+            or getattr(model, "_hcu_ipc_rope_hash", state.loaded_rope_hash) != state.loaded_rope_hash):
+        raise CacheConfigMismatchError("RoPE parameters changed before mapping or reload")
+    expected, sources = {}, {}
+    for prefix, module in model.named_modules(remove_duplicate=False):
+        rotary = type(module).__module__.startswith("vllm.model_executor.layers.rotary_embedding")
+        for leaf, buf in module.named_buffers(recurse=False, remove_duplicate=False):
+            if not rotary and "cos_sin_" not in leaf:
+                continue
+            if leaf in private_buffers(module):
+                continue
+            name = f"{prefix}.{leaf}" if prefix else leaf
+            expected[name] = buf
+            canonical = state.aliases.get(name, name)
+            if sources.setdefault(id(buf), canonical) != canonical:
+                raise CacheConfigMismatchError(f"IPC RoPE shared buffer mismatch for {name}")
+            entry = state.entries.get(canonical)
+            if (entry is None or entry.kind != "buffer"
+                    or (name in state.aliases and name in state.entries)
+                    or entry.buffer_shape != tuple(buf.shape)
+                    or (entry.cpu_tensor is not None and entry.cpu_tensor.shape != buf.shape)):
+                raise CacheConfigMismatchError(f"IPC RoPE buffer mismatch for {name}")
+    for name, buf in expected.items():
+        if name in state.aliases and expected.get(state.aliases[name]) is not buf:
+            raise CacheConfigMismatchError(f"IPC RoPE alias mismatch for {name}")
+    for name in chain(state.entries, state.aliases):
+        if "cos_sin_" in name.rpartition(".")[2] and name not in expected:
+            raise CacheConfigMismatchError(f"Unexpected IPC RoPE buffer {name}")
 
 
 def _check_linear_biases(model, state):
@@ -135,11 +211,13 @@ class IpcModelLoader(native.IpcModelLoader):
         self._generation = state.daemon_generation
         self._watch_socket = state.watch_socket
         try:
-            with _model_registration(vllm_config):
+            with _model_registration(vllm_config), _isolated_rope_cache():
                 prepare_ple(vllm_config, model_config)
                 model = super()._build_model(vllm_config, model_config, prefix, state)
                 if self._cache_key is not None:
                     model._hcu_ipc_pp_layers = self._cache_key.pp_layers
+                    model._hcu_ipc_rope_hash = state.loaded_rope_hash
+                    model._hcu_ipc_attention_layout = self._cache_key.attention_layout
                     model._hcu_ipc_linear_biases = self._cache_key.linear_biases
                     model._hcu_ipc_embedding_layout = self._cache_key.tie_word_embeddings
                 if self.mode == "zero_copy":
@@ -192,6 +270,9 @@ class IpcModelLoader(native.IpcModelLoader):
         if target is not None:
             # A new loader may be paired with a model built under an older split.
             model, model_config = target
+            layout = getattr(model, "_hcu_ipc_attention_layout", cache_key.attention_layout)
+            if layout != cache_key.attention_layout:
+                raise CacheConfigMismatchError("attention_layout changed before IPC reload")
             bias = getattr(model, "_hcu_ipc_linear_biases", cache_key.linear_biases)
             if changed := changed_biases(bias, cache_key.linear_biases):
                 raise CacheConfigMismatchError(f"{changed} changed before IPC reload")
@@ -205,11 +286,14 @@ class IpcModelLoader(native.IpcModelLoader):
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
+            _check_rotary_buffers(model, state, model_config)
             _check_linear_biases(model, state)
             _check_embedding_aliases(model, state, model_config)
         return state
 
     def _check_sources(self, model, model_config, key):
+        if attention_layout(model_config) != key.attention_layout:
+            raise CacheConfigMismatchError("attention_layout changed before IPC mapping or reload")
         if changed := changed_biases(bias_layout(model_config), key.linear_biases):
             raise CacheConfigMismatchError(f"{changed} changed before mapping or reload")
         if embedding_layout(model_config) != key.tie_word_embeddings:
@@ -235,6 +319,7 @@ class IpcModelLoader(native.IpcModelLoader):
     def _apply_entries(self, model, state, device_index):
         if self._mapping_config is not None and self._cache_key is not None:
             self._check_sources(model, self._mapping_config, self._cache_key)
+            _check_rotary_buffers(model, state, self._mapping_config)
             _check_linear_biases(model, state)
             _check_embedding_aliases(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
@@ -378,6 +463,7 @@ class IpcModelLoader(native.IpcModelLoader):
             aliases=response.get("aliases", {}),
             attrs=response.get("attrs", {}),
             daemon_generation=generation,
+            loaded_rope_hash=response.get("loaded_rope_hash"),
             watch_socket=watch,
         )
 

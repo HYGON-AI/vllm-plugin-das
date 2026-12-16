@@ -1036,7 +1036,7 @@ def test_attention_bias_inconsistent_entries(pair, qkv, bias):
 def test_attention_bias_rejects_legacy_protocol(pair, qkv, monkeypatch, legacy, fallback):
     pair.config.hf_text_config.attention_bias = True
     _, client = pair.start(fallback=fallback)
-    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v9")
+    monkeypatch.setattr(legacy, "GET_STATE", "hcu_get_state_v10")
     if fallback:
         model = client.load_model(pair.runtime, pair.config)
         torch.testing.assert_close(model.state_dict(), qkv(pair.config).state_dict())
@@ -1097,3 +1097,295 @@ def test_linear_bias_alias_validation():
     state.entries.clear()
     with pytest.raises(CacheConfigMismatchError, match="bias"):
         ipc_loader._check_linear_biases(layer, state)
+
+
+@pytest.fixture
+def rotary(monkeypatch):
+    from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers import rotary_embedding
+
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    with set_current_vllm_config(VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["none"]),
+    )):
+        yield rotary_embedding
+
+
+@pytest.fixture
+def rope_model(pair, linear_ipc, tmp_path, rotary, monkeypatch, request):
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.models import qwen2, qwen3
+
+    family = qwen3 if getattr(request, "param", None) == "qwen3" else qwen2
+    monkeypatch.setattr(family, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(family, "Attention", lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(family, "RowParallelLinear", lambda *a, **kw: torch.nn.Identity())
+
+    path = tmp_path / "model.bin"
+    text = pair.config.hf_text_config
+    text.hidden_size = 1536
+    text.max_position_embeddings = 128
+    text.num_attention_heads, text.num_key_value_heads = 12, 2
+    # Qwen2 layouts 12/2 and 24/4 have the same packed QKV width.
+    torch.save({"weight": torch.zeros(2048, 1536), "bias": torch.linspace(0, 1, 2048)}, path)
+
+    def create(config):
+        cfg = config.hf_text_config
+        args = (cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads,
+                getattr(cfg, "rope_parameters", None), cfg.max_position_embeddings)
+        if family is qwen3:
+            return qwen3.Qwen3Attention(*args, qkv_bias=True)
+        return qwen2.Qwen2Attention(*args)
+
+    def load(model, config):
+        for name, tensor in torch.load(path, weights_only=True).items():
+            param = getattr(model.qkv_proj, name)
+            param.weight_loader(param, tensor)
+
+    disk = linear_ipc(create, load)
+
+    def start(**kwargs):
+        owner, client = pair.start(**kwargs)
+        # In production the producer has a separate process-local cache.
+        rotary._ROPE_DICT.clear()
+        return owner, client
+
+    return NS(start=start, disk=disk, path=path)
+
+
+def _rotate(model):
+    qkv = model.qkv_proj(torch.ones(2, 1536))[0]
+    q, k, _ = qkv.split((1536, 256, 256), dim=-1)
+    return model.rotary_emb.forward_native(torch.tensor([0, 23]), q, k)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("producer", [12, 24])
+@pytest.mark.parametrize("consumer", [12, 24])
+def test_qwen2_head_layout(pair, rope_model, monkeypatch, mode, fallback, producer, consumer):
+    text = pair.config.hf_text_config
+    text.num_attention_heads, text.num_key_value_heads = producer, producer // 6
+    owner, client = rope_model.start(mode=mode, fallback=fallback)
+    text.num_attention_heads, text.num_key_value_heads = consumer, consumer // 6
+    exports = []
+    export = daemon.export_entries
+    monkeypatch.setattr(daemon, "export_entries", lambda model: exports.append(model) or export(model))
+    if producer != consumer and not fallback:
+        with pytest.raises(CacheConfigMismatchError, match="attention_layout"):
+            client.load_model(pair.runtime, pair.config)
+        assert not exports
+        return
+    model = client.load_model(pair.runtime, pair.config)
+    assert bool(exports) == (producer == consumer)
+    assert (client._cache_key == owner.cache_key) == (producer == consumer)
+    assert model.rotary_emb.cos_sin_cache.shape == (128, 1536 // consumer)
+    expected = _rotate(rope_model.disk(pair.config))
+    torch.testing.assert_close(_rotate(model), expected)
+    if producer == consumer:
+        client.load_weights(model, pair.config)
+        torch.testing.assert_close(_rotate(model), expected)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("trigger", ["checkpoint", "bias", "constructor", "postprocess"])
+@pytest.mark.parametrize("rope_model", ["qwen2", "qwen3"], indirect=True)
+def test_rope_disk_retry(pair, rope_model, rotary, monkeypatch, mode, trigger):
+    expected = _rotate(rope_model.disk(pair.config))
+    owner, client = rope_model.start(mode=mode, fallback=True)
+    unrelated = rotary.get_rope(16, 32)
+    before = rotary._ROPE_DICT
+    attempts = []
+    initialize = ipc_loader.native.initialize_model
+
+    def build(**kwargs):
+        model = initialize(**kwargs)
+        attempts.append(model.rotary_emb)
+        if trigger == "constructor":
+            raise RuntimeError("failure during meta construction")
+        if trigger == "checkpoint":
+            path = rope_model.path
+            with torch.device("cpu"):
+                weights = torch.load(path, weights_only=True)
+                torch.save(weights, path.with_suffix(".tmp"))
+                path.with_suffix(".tmp").replace(path)
+        return model
+
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", build)
+    if trigger == "bias":
+        owner.model.qkv_proj.bias = None
+    elif trigger == "postprocess":
+        def fail(*args):
+            raise RuntimeError("failure after mapping")
+        monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", fail)
+    model = client.load_model(pair.runtime, pair.config)
+    assert client._cache_key is None
+    assert rotary._ROPE_DICT is before
+    assert rotary.get_rope(16, 32) is unrelated
+    assert not model.rotary_emb.cos_sin_cache.is_meta
+    torch.testing.assert_close(_rotate(model), expected)
+    assert model.rotary_emb is not attempts[0]
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("defect", ["missing", "width", "extra", "wrong_alias"])
+def test_rope_preflight_before_mapping_and_reload(pair, rope_model, mode, defect):
+    owner, client = rope_model.start(mode=mode)
+    model = client.load_model(pair.runtime, pair.config)
+    with torch.no_grad():
+        model.qkv_proj.bias.fill_(7)
+    before = model.qkv_proj.bias.detach().clone()
+    rope = owner.model.rotary_emb
+    if defect == "missing":
+        del rope.cos_sin_cache
+    elif defect == "width":
+        rope.cos_sin_cache = rope.cos_sin_cache[:, :64]
+    elif defect == "extra":
+        rope.register_buffer("cos_sin_q_cache", torch.ones(128, 64), persistent=False)
+    else:
+        owner.model.register_buffer("unrelated", rope.cos_sin_cache)
+    with pytest.raises(CacheConfigMismatchError, match="RoPE"):
+        client.load_weights(model, pair.config)
+    torch.testing.assert_close(model.qkv_proj.bias, before)
+    with pytest.raises(CacheConfigMismatchError, match="RoPE"):
+        client.load_model(pair.runtime, pair.config)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("change", ["heads", "theta", "during_reload"])
+def test_rope_reload_drift(pair, rope_model, monkeypatch, cached, change):
+    text = pair.config.hf_text_config
+    text.rope_parameters = {"rope_theta": 10000}
+    owner, client = rope_model.start()
+    model = client.load_model(pair.runtime, pair.config)
+    with torch.no_grad():
+        model.qkv_proj.bias.fill_(7)
+    before = model.qkv_proj.bias.detach().clone()
+    if change == "heads":
+        text.num_attention_heads, text.num_key_value_heads = 24, 4
+    elif change == "theta":
+        text.rope_parameters["rope_theta"] = 20000
+    if not cached:
+        owner, client = rope_model.start()
+    if change == "during_reload":
+        handle = owner._handle_get_state
+
+        def respond(conn, request):
+            text.rope_parameters["rope_theta"] = 30000
+            handle(conn, request)
+
+        monkeypatch.setattr(owner, "_handle_get_state", respond)
+    with pytest.raises(CacheConfigMismatchError, match="attention_layout|RoPE"):
+        client.load_weights(model, pair.config)
+    torch.testing.assert_close(model.qkv_proj.bias, before)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+@pytest.mark.parametrize("failure", [False, True])
+def test_rope_same_key_is_private_even_without_fallback(pair, rope_model, rotary, mode, failure):
+    owner, client = rope_model.start(mode=mode)
+    prior = rotary.get_rope(128, 128)
+    saved = prior.cos_sin_cache
+    if failure:
+        owner.model.qkv_proj.bias = None
+        with pytest.raises(CacheConfigMismatchError, match="bias"):
+            client.load_model(pair.runtime, pair.config)
+    else:
+        model = client.load_model(pair.runtime, pair.config)
+        assert model.rotary_emb is not prior
+        assert model.rotary_emb.cos_sin_cache is not saved
+    assert rotary.get_rope(128, 128) is prior
+    assert prior.cos_sin_cache is saved
+
+
+def test_rope_cache_nested_and_unrelated_thread(rotary):
+    from concurrent.futures import ThreadPoolExecutor
+
+    original = rotary._ROPE_DICT
+    existing = rotary.get_rope(128, 128)
+
+    def other():
+        assert rotary.get_rope(128, 128) is existing
+        return rotary.get_rope(64, 128)
+
+    with ipc_loader._isolated_rope_cache():
+        private = rotary.get_rope(128, 128)
+        assert private is not existing
+        with ipc_loader._isolated_rope_cache():
+            assert rotary.get_rope(128, 128) is not private
+        assert rotary.get_rope(128, 128) is private
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            concurrent = pool.submit(other).result(timeout=10)
+    assert rotary._ROPE_DICT is original
+    assert rotary.get_rope(64, 128) is concurrent
+    assert rotary.get_rope(128, 128) is existing
+
+
+@pytest.mark.parametrize("field", [
+    "hidden_size", "head_dim", "qk_rope_head_dim", "partial_rotary_factor",
+    "num_key_value_heads", "linear_key_head_dim", "global_head_dim",
+    "swa_num_attention_heads", "swa_head_dim", "rope_theta",
+])
+@pytest.mark.parametrize("scope", ["text", "nested", "vision"])
+def test_attention_layout_fields(pair, field, scope):
+    from hcu_vllm_das.strict_preload.protocol import attention_layout
+
+    prior = attention_layout(pair.config)
+    if scope == "text":
+        setattr(pair.config.hf_text_config, field, 4)
+    else:
+        name = "text_config" if scope == "nested" else "vision_config"
+        setattr(pair.config.hf_config, name, {field: 4})
+    assert attention_layout(pair.config) != prior
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_rope_normalized_during_construction(pair, rope_model, monkeypatch, cached):
+    text = pair.config.hf_text_config
+    create = pair.loader.create_model
+
+    def normalize(runtime, config):
+        config.hf_text_config.rope_parameters = {"partial_rotary_factor": 0.5}
+        return create(runtime, config)
+
+    pair.loader.create_model = normalize
+    monkeypatch.setattr(ipc_loader.native, "initialize_model",
+                        lambda **kw: normalize(pair.runtime, kw["model_config"]))
+    _, client = rope_model.start()
+    text.rope_parameters = None
+    model = client.load_model(pair.runtime, pair.config)
+    assert model.rotary_emb.cos_sin_cache.shape == (128, 64)
+    if not cached:
+        # The fresh loader sees normalized parameters. The original daemon
+        # still has the pre-construction key, plus its loaded fingerprint.
+        fresh = ipc_loader.IpcModelLoader(client.load_config)
+        monkeypatch.setattr(fresh, "_connect", client._connect)
+        client = fresh
+    client.load_weights(model, pair.config)
+    torch.testing.assert_close(_rotate(model), _rotate(rope_model.disk(pair.config)))
+
+
+def test_rope_table_aliases_must_agree(pair, rotary):
+    from hcu_vllm_das.strict_preload.protocol import WeightCacheState
+
+    def shared():
+        model = torch.nn.Module()
+        model.first = model.second = rotary.get_rope(64, 128)
+        return model
+
+    source = shared()
+    with ipc_loader._isolated_rope_cache():
+        target = shared()
+    rope_hash = ipc_loader.hash_rope_parameters(pair.config)
+
+    def check():
+        entries, aliases = daemon.export_entries(source)
+        state = WeightCacheState(entries, aliases, {}, loaded_rope_hash=rope_hash)
+        ipc_loader._check_rotary_buffers(target, state, pair.config)
+
+    check()
+    source.second = copy.deepcopy(source.first)
+    with pytest.raises(CacheConfigMismatchError, match="RoPE"):
+        check()

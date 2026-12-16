@@ -11,7 +11,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_cache import daemon as native
 from vllm.model_executor.model_loader.weight_cache.protocol import (
-    check_ipc_quant_support, get_current_device_uuid, recv_msg, send_msg,
+    check_ipc_quant_support, get_current_device_uuid, hash_rope_parameters, recv_msg, send_msg,
 )
 from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
 
@@ -19,8 +19,8 @@ from .host_weights import export_host_weights, get_host_weight_handle
 from .model import prepare_ple, private_buffers
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, TensorEntry, WeightCacheKey,
-    bias_layout, changed_biases, embedding_layout, hash_checkpoint, model_identity,
-    multimodal_layout, pp_layer_range, secondary_identity, secondary_sources,
+    attention_layout, bias_layout, changed_biases, embedding_layout, hash_checkpoint,
+    model_identity, multimodal_layout, pp_layer_range, secondary_identity, secondary_sources,
 )
 
 logger = init_logger(__name__)
@@ -160,6 +160,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if self._secondary_identity(model) != self.cache_key.secondary_weights:
             raise RuntimeError("Secondary weights changed during preload")
         key = self.cache_key
+        if attention_layout(self.model_config) != key.attention_layout:
+            raise RuntimeError("attention_layout changed during preload")
         if changed := changed_biases(bias_layout(self.model_config), key.linear_biases):
             raise RuntimeError(f"{changed} changed during preload")
         if embedding_layout(self.model_config) != key.tie_word_embeddings:
@@ -171,6 +173,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         primary = PrimarySource.from_model(model)
         if primary != self.cache_key.primary or self._checkpoint(primary) != self.cache_key.checkpoint:
             raise RuntimeError("Checkpoint changed during preload; restart the daemon")
+        self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
         return model
 
     def _handle_connection(self, conn: socket.socket) -> None:
@@ -217,15 +220,19 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             send_msg(conn, {"status": "error", "message": "Missing cache_key"})
             return
         mismatched = self.cache_key.mismatched_fields(client_key)
+        if ("attention_layout" not in mismatched
+                and attention_layout(self.model_config) != self.cache_key.attention_layout):
+            mismatched.append("attention_layout")
         current = (client_key.linear_biases if "linear_biases" in mismatched
                    else bias_layout(self.model_config))
         mismatched.extend(changed_biases(self.cache_key.linear_biases, current))
-        if (
-            request.get("is_reload", False)
-            and "rope_parameters_hash" in mismatched
-            and client_key.rope_parameters_hash == self.loaded_rope_parameters_hash
-        ):
+        loaded_rope = getattr(self, "loaded_rope_parameters_hash", self.cache_key.rope_parameters_hash)
+        if (request.get("is_reload") and "rope_parameters_hash" in mismatched
+                and client_key.rope_parameters_hash == loaded_rope):
             mismatched.remove("rope_parameters_hash")
+        if ("rope_parameters_hash" not in mismatched
+                and hash_rope_parameters(self.model_config) != loaded_rope):
+            mismatched.append("rope_parameters_hash")
         if mismatched:
             logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
             send_msg(conn, {"status": "mismatch", "fields": mismatched})
@@ -261,6 +268,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
                 "entries": entries,
                 "aliases": aliases,
                 "attrs": export_model_attrs(self.model),
+                "loaded_rope_hash": loaded_rope,
                 "gpu_uuid": gpu_uuid,
                 "daemon_generation": self.generation,
             },

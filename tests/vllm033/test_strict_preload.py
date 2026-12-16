@@ -477,7 +477,8 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
         assert recv_msg(conn)["is_reload"]
         entries = {k: TensorEntry("param", host_weight=HostWeightHandle((1,), torch.int8))
                    for k in ("a", "b")}
-        send_msg(conn, {"status": "ok", "entries": entries, "daemon_generation": "a"})
+        send_msg(conn, {"status": "ok", "entries": entries, "daemon_generation": "a",
+                        "loaded_rope_hash": loader._cache_key.rope_parameters_hash})
         for _ in entries:
             socket.send_fds(conn, [b"H"], [conn.fileno()])
 
@@ -493,7 +494,9 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
     monkeypatch.setattr(loader, "_connect", _serve_one(serve)[0])
     monkeypatch.setattr(TensorEntry, "rebuild", fail)
     with pytest.raises(ValueError, match="rebuild failed"):
-        loader.load_weights(torch.nn.Module(), SimpleNamespace(model="checkpoint"))
+        loader.load_weights(torch.nn.Module(), SimpleNamespace(
+            model="checkpoint", hf_text_config=SimpleNamespace(),
+        ))
     assert len(seen) == 2 and all(handle._fd is None for handle in seen)
     assert loader._reload_entries is None
 

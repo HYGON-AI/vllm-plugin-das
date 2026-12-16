@@ -39,7 +39,7 @@ Each PP rank checks the total layer count and the local start and end
 indices calculated by Core. Equivalent splits share a key. A different
 range fails before tensor export, allowing disk fallback when configured.
 
-The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v10` and
+The strict pair uses `hcu_get_source_v3`, `hcu_get_state_v11` and
 `hcu_release_v1`. Restart producer and consumer together on upgrade.
 Before accepting the disk format, the consumer checks the checkpoint
 directory identity (or remote model ID), architecture, model type, revision
@@ -47,6 +47,13 @@ and target/draft role. With fallback enabled, an unavailable or unrelated
 producer leaves Core's auto selection in effect. A matching producer's
 format survives a stale cache or failed mapping. Failed construction
 restores the previous Attention and MoE registrations before any disk retry.
+
+The key also checks attention geometry, including query and KV head counts,
+head widths and rotary dimensions. A packed QKV shape alone cannot distinguish
+these layouts. Before mapping or reloading, the consumer compares Core's
+post-construction RoPE fingerprint, non-persistent table shapes and aliases.
+IPC construction uses a private RoPE cache so a failed attempt cannot leave
+meta tensors for a disk retry or overwrite tables owned by an existing model.
 
 The key includes linear bias switches (including `attention_bias`, `qkv_bias`
 and `mlp_bias`) on model, text and vision configurations. A mismatch prevents export. With fallback enabled

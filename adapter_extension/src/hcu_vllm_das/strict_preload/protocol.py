@@ -24,9 +24,9 @@ from .host_weights import HostWeightHandle, get_host_weight_handle
 # Native 0.33 ignores unknown fields on its release command.
 # A replacement native daemon must reject the command itself, even on the
 # same socket. Keep get_memory native for Core's draft accounting.
-# Older producers ignore unknown key fields, including linear bias switches.
+# Older producers ignore unknown key fields, including attention geometry.
 GET_SOURCE = "hcu_get_source_v3"
-GET_STATE = "hcu_get_state_v10"
+GET_STATE = "hcu_get_state_v11"
 RELEASE = "hcu_release_v1"
 
 
@@ -228,15 +228,63 @@ def secondary_identity(root, load_format, sources):
     return tuple(result)
 
 
-def bias_layout(config) -> tuple[tuple[str, str, bool | None], ...]:
-    """Capture resolved switches, distinguishing missing, None and False."""
+def _config_scopes(config):
     hf = getattr(config, "hf_config", None)
-    configs = (
+
+    def nested(name):
+        return hf.get(name) if isinstance(hf, dict) else getattr(hf, name, None)
+
+    return (
         ("model", hf),
         ("text", getattr(config, "hf_text_config", None)),
-        ("nested", getattr(hf, "text_config", None)),
-        ("vision", getattr(hf, "vision_config", None)),
+        ("nested", nested("text_config")),
+        ("vision", nested("vision_config")),
     )
+
+
+def attention_layout(config) -> str:
+    """Equal packed QKV widths do not imply equal head or rotary layouts."""
+    fields = (
+        "hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim",
+        "num_heads", "num_kv_heads", "n_head", "n_head_kv", "n_embd", "head_size",
+        "encoder_attention_heads", "decoder_attention_heads", "num_query_heads",
+        "n_heads", "n_kv_heads", "kv_n_heads", "heads", "attention_head_dim",
+        "swa_num_attention_heads", "swa_num_key_value_heads", "swa_head_dim",
+        "num_query_groups", "rope_head_dim", "rotary_emb_base",
+        "multi_query", "multi_query_group_num", "qk_head_dim", "qk_nope_head_dim",
+        "qk_rope_head_dim", "v_head_dim", "kv_channels", "kv_lora_rank", "q_lora_rank",
+        "rope_dim", "rotary_dim", "rotary_pct", "partial_rotary_factor",
+        "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+        "linear_value_head_dim", "global_head_dim", "num_global_key_value_heads",
+        "dual_chunk_attention_config", "max_position_embeddings", "mrope_positions_factor",
+        "rotary_emb_interleaved", "rope_local_theta", "layer_rope_theta", "no_rope_layers",
+    )
+    layout = {}
+    for scope, cfg in _config_scopes(config):
+        if cfg is None:
+            continue
+        values = {}
+        # Core hashes text rope_parameters (including rotary dimensions)
+        # separately because constructors can normalize them in place.
+        names = fields + ("rope_parameters",) if scope == "vision" else fields
+        for name in names:
+            value = cfg.get(name) if isinstance(cfg, dict) else getattr(cfg, name, None)
+            if value is not None:
+                values[name] = value
+        # Older configs expose these directly. Avoid compatibility properties
+        # synthesized from the mutable text rope_parameters dictionary.
+        attrs = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", {})
+        for name in ("rope_theta", "rope_scaling", "rotary_kwargs"):
+            if attrs.get(name) is not None:
+                values[name] = attrs[name]
+        if values:
+            layout[scope] = values
+    payload = json.dumps(normalize_value(layout), sort_keys=True)
+    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
+
+
+def bias_layout(config) -> tuple[tuple[str, str, bool | None], ...]:
+    """Capture resolved switches, distinguishing missing, None and False."""
     # Include aliases/properties as well as model-specific instance flags.
     switches = {
         "bias", "use_bias", "add_bias", "enable_bias", "linear_bias",
@@ -245,7 +293,7 @@ def bias_layout(config) -> tuple[tuple[str, str, bool | None], ...]:
     }
     missing = object()
     result = []
-    for scope, cfg in configs:
+    for scope, cfg in _config_scopes(config):
         fields = cfg if isinstance(cfg, dict) else getattr(cfg, "__dict__", {})
         names = switches.union(k for k in fields if isinstance(k, str) and k.endswith("_bias"))
         for name in sorted(names):
@@ -321,6 +369,7 @@ class WeightCacheKey(native.WeightCacheKey):
     engram_config_hash: str | None = None
     ple_config_hash: str | None = None
     multimodal_layout: tuple | None = None
+    attention_layout: str = ""
     linear_biases: tuple[tuple[str, str, bool | None], ...] = ()
     tie_word_embeddings: tuple[bool | None, bool | None, bool | None, bool] = (
         None, None, None, False,
@@ -363,6 +412,7 @@ class WeightCacheKey(native.WeightCacheKey):
             engram_config_hash=engram_config.compute_hash() if engram_config else None,
             ple_config_hash=hash_ple_config(model_config),
             multimodal_layout=layout,
+            attention_layout=attention_layout(model_config),
             linear_biases=bias_layout(model_config),
             tie_word_embeddings=embedding_layout(model_config),
             pp_layers=pp_layer_range(model_config, key.pp_rank, key.pp_size),
@@ -388,6 +438,8 @@ class WeightCacheKey(native.WeightCacheKey):
 @dataclass
 class TensorEntry(native.TensorEntry):
     host_weight: HostWeightHandle | None = None
+    # Validate device buffers before rebuilding a single IPC handle.
+    buffer_shape: tuple[int, ...] | None = None
 
     @classmethod
     def from_tensor(cls, tensor, kind):
@@ -395,7 +447,10 @@ class TensorEntry(native.TensorEntry):
             handle = get_host_weight_handle(tensor)
             if handle is not None:
                 return cls(kind=kind, host_weight=handle)
-        return super().from_tensor(tensor, kind)
+        entry = super().from_tensor(tensor, kind)
+        if kind == "buffer":
+            entry.buffer_shape = tuple(tensor.shape)
+        return entry
 
     def rebuild(self, device_index):
         if self.host_weight is not None:
@@ -416,3 +471,5 @@ class WeightCacheState(NamedTuple):
     """Identity binding subsequent control requests to the exporting daemon."""
     watch_socket: socket.socket | None = None
     """Local duplicate of the original state connection, never serialized."""
+    loaded_rope_hash: str | None = None
+    """Core's RoPE fingerprint after the producer constructed the model."""
