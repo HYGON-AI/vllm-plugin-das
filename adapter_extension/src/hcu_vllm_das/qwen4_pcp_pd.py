@@ -18,6 +18,7 @@ This module provides:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -482,6 +483,7 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         self._qwen4_gdn_layouts: dict[str, GDNLayout] = {}
         self._remote_qwen4_head_sharded: dict[Any, bool] = {}
         self._remote_pcp_info: dict[Any, int] = {}
+        self._qwen4_pcp_pull_tasks: set[asyncio.Task] = set()
         self._skip_bootstrap_registration = (
             self.pcp_size > 1
             and not self.is_kv_consumer
@@ -504,8 +506,6 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             self, "_qwen4_gdn_head_size", 1
         ) <= 1:
             return await orig_register_bootstrap(self)
-        import asyncio
-
         import httpx
 
         host, port = mc_mod.get_mooncake_bootstrap_addr(self.vllm_config)
@@ -582,8 +582,6 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
 
     @wraps(orig_connect_bootstrap)
     async def connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
-        import asyncio
-
         import httpx
 
         url = remote_bootstrap_addr + "/query"
@@ -660,8 +658,6 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             return
         if remote_pcp_size <= 1 or not remote_head_sharded:
             return orig_receive_kv(self, remote_engine_id, pull_metas)
-        import asyncio
-
         remote_tp_size = self._tp_size[remote_engine_id]
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
         virtual_ranks = [
@@ -681,10 +677,45 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         count = len(worker_addrs)
         for pull_meta in pull_metas.values():
             pull_meta.pull_tasks_count = count
+
+        # The loop keeps weak references. Each batch also tracks its own
+        # peers because multiple batches can be in flight on one worker.
+        pending = count
+        interrupted = False
+
+        def pull_done(task: asyncio.Task) -> None:
+            nonlocal pending, interrupted
+            self._qwen4_pcp_pull_tasks.discard(task)
+            pending -= 1
+            if task.cancelled():
+                interrupted = True
+            elif (exc := task.exception()) is not None:
+                interrupted = True
+                logger.error("Mooncake PCP pull %s failed", task.get_name(), exc_info=exc)
+            if pending or not interrupted:
+                return
+
+            # Core settles partial replies on a private copy of the mapping.
+            # Only after all peers exit can we identify missing settlements
+            # without counting a successful reply twice. Report one failure
+            # per unfinished request through Core's normal invalidation path.
+            unfinished = {
+                key: meta for key, meta in pull_metas.items() if meta.pull_tasks_count > 0
+            }
+            if unfinished:
+                for meta in unfinished.values():
+                    meta.pull_tasks_count = 1
+                self._handle_failed_recv(
+                    unfinished, list(unfinished), "Mooncake PCP pull interrupted"
+                )
+
         for worker_addr in worker_addrs:
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
+            task = asyncio.create_task(
+                self.receive_kv_from_single_worker(worker_addr, pull_metas),
+                name=f"{remote_engine_id}@{worker_addr}",
             )
+            self._qwen4_pcp_pull_tasks.add(task)
+            task.add_done_callback(pull_done)
 
     @wraps(orig_build_pull)
     def build_pull_metadata(self, pull_metas, *, include_layout: bool):

@@ -857,19 +857,35 @@ def test_mooncake_pcp_bootstrap_publishes_only_complete_queries(monkeypatch):
     assert worker._remote_agents["sharded"] == data["1"]["worker_addr"]
 
 
-def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners():
-    """receive_kv uses vLLM 0.33 transfer_topo.handshake_target_ranks and fans out across PCP."""
+@pytest.mark.parametrize("outcome", ["success", "cancel", "exception", "both_cancel"])
+def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(outcome, monkeypatch):
+    """The worker must own all pending PCP pulls, even across a GC cycle."""
     import asyncio
+    import gc
+    import weakref
+    from queue import SimpleQueue
 
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 
     qwen4_pcp_pd.apply_mooncake_pcp()
-    seen_addrs = []
+    log_error = MagicMock()
+    monkeypatch.setattr(qwen4_pcp_pd.logger, "error", log_error)
+    waiters = {}
 
     async def fake_recv(addr, pull_metas):
-        seen_addrs.append(addr)
+        # Keep only weak references outside the suspended coroutine.
+        waiter = asyncio.get_running_loop().create_future()
+        waiters[addr] = weakref.ref(waiter)
+        worker._complete_pull_task(pull_metas["done"])
+        await waiter
+        worker._complete_pull_task(pull_metas["req-1"])
 
     worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker._qwen4_pcp_pull_tasks = set()
+    worker.finished_recving_reqs = set()
+    worker.xfer_stats = MagicMock()
+    worker._is_hma_required = False
+    worker._invalid_block_ids = SimpleQueue()
     worker.shutdown = lambda: None
     worker.pp_size = 1
     worker.pp_rank = 0
@@ -884,15 +900,56 @@ def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners():
     )
     worker.receive_kv_from_single_worker = fake_recv
 
-    pull_meta = SimpleNamespace(pull_tasks_count=0)
+    pull_meta = SimpleNamespace(
+        pull_tasks_count=0, d_req_id="req-1", local_block_ids=[[1]], failed=False
+    )
+    done = SimpleNamespace(
+        pull_tasks_count=0, d_req_id="done", local_block_ids=[[2]], failed=False
+    )
 
     async def run():
-        worker.receive_kv("eng-p", {"req-1": pull_meta})
+        worker.receive_kv("eng-p", {"req-1": pull_meta, "done": done})
         assert pull_meta.pull_tasks_count == 2
         await asyncio.sleep(0)
+        gc.collect()
+        assert sorted(waiters) == ["tcp://p:5000", "tcp://p:5001"]
+        first, second = (ref() for ref in waiters.values())
+        assert first is not None and second is not None
+        assert len(worker._qwen4_pcp_pull_tasks) == 2
+        if outcome == "both_cancel":
+            first.cancel()
+        else:
+            first.set_result(None)
+        await asyncio.sleep(0)  # resume the pull
+        await asyncio.sleep(0)  # run its done callback
+        assert len(worker._qwen4_pcp_pull_tasks) == 1
+        assert worker.finished_recving_reqs == {"done"}
+        assert pull_meta.pull_tasks_count == (2 if outcome == "both_cancel" else 1)
+        assert not pull_meta.failed
+        if outcome in ("cancel", "both_cancel"):
+            second.cancel()
+        elif outcome == "exception":
+            second.set_exception(RuntimeError("unexpected pull failure"))
+        else:
+            second.set_result(None)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not worker._qwen4_pcp_pull_tasks
+        assert done.pull_tasks_count == 0 and not done.failed
+        assert pull_meta.pull_tasks_count == 0
+        assert worker.finished_recving_reqs == {"req-1", "done"}
+        assert pull_meta.failed == (outcome != "success")
+        if pull_meta.failed:
+            assert worker._invalid_block_ids.get_nowait() == {1}
+            worker.xfer_stats.record_failed_recv.assert_called_once()
+        assert worker._invalid_block_ids.empty()
+        if outcome == "exception":
+            log_error.assert_called_once()
+            assert isinstance(log_error.call_args.kwargs["exc_info"], RuntimeError)
+        else:
+            log_error.assert_not_called()
 
     asyncio.run(run())
-    assert sorted(seen_addrs) == ["tcp://p:5000", "tcp://p:5001"]
 
 
 def test_mooncake_pcp_producer_need_send_counts_decoder_pcp_ranks():
