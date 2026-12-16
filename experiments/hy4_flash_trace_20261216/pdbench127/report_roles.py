@@ -1,0 +1,158 @@
+"""Summarize unmodified customer kit outputs from separate P/D scans and diagnostics."""
+import csv
+import json
+import sys
+import zipfile
+from pathlib import Path
+from openpyxl import Workbook,load_workbook
+from openpyxl.styles import Font,Alignment,PatternFill
+from openpyxl.utils import get_column_letter as col
+from report_internal import assess
+
+root=Path(sys.argv[1]).resolve()
+book=Workbook()
+book.remove(book.active)
+navy='163154'
+text='173450'
+white='FFFFFF'
+num='#,##0'
+dec='0.000'
+pc='0.00%'
+hit='0.0000%'
+def cell(ws,r,c,v,bg,fg=text,bold=False,size=10,align='left',wrap=False,fmt=None):
+    obj=ws.cell(r,c,v)
+    obj.font=Font(name='Microsoft YaHei',size=size,bold=bold,color=fg)
+    obj.alignment=Alignment(horizontal=align,vertical='center',wrap_text=wrap,indent=1)
+    obj.fill=PatternFill('solid',fgColor=bg)
+    if fmt:
+        obj.number_format=fmt
+    return obj
+
+def sheet(name,headline,sub,names,widths,formats):
+    ws=book.create_sheet(name)
+    ws.sheet_view.showGridLines=False
+    ws.sheet_view.zoomScale=85
+    ws.freeze_panes='D5'
+    for i,w in enumerate(widths,1):
+        ws.column_dimensions[col(i)].width=w
+    ws.widths_list=widths
+    ws.formats_list=formats
+    assert len(widths)==len(formats)==len(names.split('|'))
+    for r,v,h,bg,fg,bold,size in [(1,headline,36,navy,white,True,15),(2,sub,42,'E6EDF7',text,False,10)]:
+        ws.merge_cells(start_row=r,end_row=r,start_column=1,end_column=len(widths))
+        ws.row_dimensions[r].height=h
+        cell(ws,r,1,v,bg,fg,bold,size,wrap=True)
+    ws.row_dimensions[3].height=6
+    ws.row_dimensions[4].height=28
+    for i,label in enumerate(names.split('|'),1):
+        cell(ws,4,i,label,'245D73',white,True,align='center')
+    ws.print_title_rows='1:4'
+    ws.sheet_properties.pageSetUpPr.fitToPage=True
+    ws.page_setup.orientation='landscape'
+    ws.page_setup.fitToWidth=1
+    ws.page_setup.fitToHeight=0
+    return ws
+
+def row(ws,values,emph=(),height=24):
+    r=ws.max_row+1
+    assert len(values)==len(ws.formats_list)
+    ws.row_dimensions[r].height=height
+    for i,(v,fmt) in enumerate(zip(values,ws.formats_list),1):
+        bg='F0F5F8' if r%2==0 else 'FFFFFF'
+        fg=text
+        if i in emph:
+            bg='DAF3E9' if v in ('通过','达到','PASS') else 'FFECCB'
+            fg='026144' if bg=='DAF3E9' else '944A08'
+        cell(ws,r,i,'—' if v is None else v,bg,fg,i in emph,align='right' if fmt else 'left',
+             wrap=height>25,fmt=fmt)
+
+s=sheet('内部对照','Hy4-Flash W4A8  |  独立 P、D 性能对照  ·  127 单机 16 卡',
+    '单 P 按 TTFT < 7,000 ms 选输入 TPM 最高档。单 D 按内部 TPOT ≤ 25 ms 选连续通过的最高档。客户原工具 D 要求 ≤ 6.67 ms，原始判定单列。仅供内部优化，未测 FP8 权重。各项同时通过才满足基准。',
+    '分桶|角色|试验|单卡指标|并发|RPS|均值 ms|延迟要求|实测 TPM|目标 TPM|达成比例|吞吐要求|工具自检',
+    [10,9,23,17,9,11,14,14,16,15,14,13,15],[None]*4+[num,dec,dec,None,num,num,pc,None,None])
+t=sheet('并发扫描','每个并发档的两轮汇总','数值直接取客户工具 tiers。RPS 为 QPM ÷ 60。输入和未命中只展示单 P，输出只展示单 D。表中均值与两轮原始记录分开保留。命中率较临界时要查各轮。',
+    '分桶|角色|试验|并发|RPS|TTFT ms|TPOT ms|命中率|草稿接受率|输入 TPM/卡|未命中 TPM/卡|输出 TPM/卡|内部延迟|工具延迟',
+    [10,9,23,10,12,14,14,15,16,17,18,16,13,13],[None]*3+[num,dec,dec,dec,hit,hit,num,num,num,None,None])
+r=sheet('逐轮记录','客户端正式测量与服务端计数','客户端行仅含正式请求。服务端指标含该轮预热。TTFT 减排队和预填的余量可能包含分词、请求传递和返回时间。单 D 的服务端计数使用真实 KV，回访阶段不混入正式记录。',
+    '分桶|角色|试验|轮次|成功|失败|RPS|TTFT ms|TPOT ms|队列 ms|预填 ms|其他 ms|命中率|抢占',
+    [10,9,23,13,10,10,12,14,14,14,14,14,15,10],[None]*4+[num,num,dec,dec,dec,dec,dec,dec,hit,num])
+c=sheet('检查项','客户原始结果与对外限制','保留自检失败和警告。耗时超过工具阈值的档位另见并发扫描。W4A8 自量化权重，DFly5 模拟接受率目标 70%。全套结果不能代替客户公开 FP8 权重的正式提交。',
+    '分桶|角色|试验|正式成功|失败|原工具选档|自检|详细记录',
+    [10,9,23,14,11,15,14,80],[None]*3+[num,num,None,None,None])
+o=sheet('算子与空隙','计分结束后的独立 Torch Profiler 采样','每列为 16 张卡累计耗时的每卡平均值，单位为毫秒。各流可能重叠，不能相加估算提速。空隙以设备活动并集统计。Gloo 列表示与空隙重叠的时间，含等其他副本的时间。',
+    '分桶|角色|试验|窗口|空隙 ≥1ms|重合 Gloo|MLA|MQA|MegaMoE|dispatch|combine|iHC 1|iHC 2|BF16 填充|复制',
+    [10,9,23,14,16,16,13,13,15,13,13,12,12,15,13],[None]*3+[dec]*12)
+a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。P 为 PCP16、EP16、MegaMoE，D 为 DP16、EP16、DeepEP LL、DFly5。P、D 分时独立运行。仅用 127。计分口径以实际使用的 16 卡归一化，TP 为 1。',
+    '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
+labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
+        'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'分段分词','segment_psegment_256k_p':'修复与分段分词'}
+for path in sorted(root.glob('*/result.json')):
+    folder=path.parent
+    source=folder.name
+    result=json.loads(path.read_text())
+    report=assess(result)
+    side=report['role']
+    p=side=='p'
+    name=report['profile'].split('-')[-1].upper()
+    ids=[name,side.upper(),labels.get(source,source)]
+    best=report['internal_eligible_point']
+    if best:
+        for key,v in best['values'].items():
+            val={'single_card_input_tpm':'总输入','single_card_uncached_input_tpm':'未命中输入','single_card_output_tpm':'输出'}[key]
+            f=best['target_fraction'][key]
+            row(s,ids+[val,best['tier'],best['rps'],best['delay_ms'],'通过' if best['internal_latency'] else '未通过',v,round(v/f),f,'达到' if f>=1 else '未达到','PASS' if report['kit_grade'] else '未通过'],(8,12,13))
+    else:
+        row(s,ids+['无通过档']+[None]*3+['未通过']+[None]*4+['未通过'],(8,13))
+    for x,y in zip(sorted(result['tiers'],key=lambda z:z['concurrency']),report['tiers']):
+        assert x['concurrency']==y['tier']
+        row(t,ids+[y['tier'],y['rps'],x['mean_ttft_ms'],None if p else x['mean_tpot_ms'],y['hit'],y['mtp'],
+            x['single_card_input_tpm'] if p else None,x['single_card_uncached_input_tpm'] if p else None,
+            None if p else x['single_card_output_tpm'],'通过' if y['internal_latency'] else '未通过',x['verdict']],(13,14))
+    with (folder/'latency.csv').open() as h:
+        lines=list(csv.DictReader(h))
+    assert len(lines)==sum(len(y['repeat']) for y in result['tiers'])
+    dvals={}
+    if not p:
+        with (folder/'dp_work.csv').open() as h:
+            dvals={x['stage']:x for x in csv.DictReader(h)}
+    for x in lines:
+        def v(k):
+            return float(x[k]) if x[k] else None
+        row(r,ids+[x['tier'],int(x['completed']),int(x['failed']),v('rps'),v('client_ttft_ms'),
+            None if p else float(dvals[x['tier']]['client_mean_tpot_ms']),
+            v('queue_ms'),v('prefill_ms'),v('residual_ms'),v('prefix_hit'),int(x['preemptions'])])
+    total=sum(int(x['completed']) for x in lines)
+    errors=sum(int(x['failed']) for x in lines)
+    b=result.get('baseline_metrics') or {}
+    failures=[y for y in result['checks'] if y['status']!='PASS']
+    for failure in failures or [dict(id='全项',status='PASS',detail='自动检查全部通过')]:
+        detail=failure['detail']
+        if failure['id']=='C5' and not p:
+            detail='低于 99.9% 的轮次  '+', '.join(f"{x['tier']} {float(x['prefix_hit']):.5%}" for x in lines if float(x['prefix_hit'])<.999)
+        row(c,ids+[total,errors,str(b.get('tier','无')),failure['id']+' '+failure['status'],detail],height=48)
+    trace=folder/'breakdown.json'
+    if trace.exists():
+        j=json.loads(trace.read_text())
+        assert j['gaps']['ranks']==16
+        m=j['mean_per_device_ms_or_calls']
+        row(o,ids+[m['span'],m['gaps1ms'],j['gaps']['gloo_overlap_ms']]+[m.get(k) for k in
+            ['MLA','MQA','MegaMoE','dispatch','combine','ihc1','ihc2','BF16-fill','copy']])
+    row(a,ids+['工具原始结果',source+'/result.json'],height=34)
+    row(a,ids+['单测时间',result['created_at']],height=32)
+if (root/'incomplete_base256k_p').exists():
+    row(a,['256K','P','原配置','未完成','并发 7 预热时报 VMFault。并发 1 至 6 完成 960 条，未生成完整结果，未用于选档。'],height=40)
+for ws in book:
+    ws.auto_filter.ref=f'A4:{col(ws.max_column)}{ws.max_row}'
+    ws.sheet_properties.tabColor='25817F' if ws==s else '45709C'
+out=root.with_suffix('.xlsx')
+book.save(out)
+verify=load_workbook(out,read_only=True)
+assert verify.sheetnames==book.sheetnames
+print('Verified',out.name,[(ws.title,ws.max_row-4) for ws in verify])
+with zipfile.ZipFile(root.with_suffix('.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
+    archive.write(out,out.name)
+    for item in root.glob('*/*'):
+        if item.is_file() and not item.is_symlink() and item.suffix in {'.json','.csv','.gz','.md'}:
+            archive.write(item,str(item.relative_to(root)))
+with zipfile.ZipFile(root.with_suffix('.zip')) as archive:
+    assert archive.testzip() is None
