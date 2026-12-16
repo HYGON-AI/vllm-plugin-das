@@ -164,6 +164,7 @@ def test_incompatible_tower_never_exports(monkeypatch, tmp_path, change):
         model.multimodal_config.mm_device_do_normalize = False
     consumer = key(model, use_v2_model_runner=change == "runner", **placement)
     owner = object.__new__(daemon.WeightCacheDaemon)
+    owner.model_config = model
     owner.model = torch.nn.Module()
     replies = []
     monkeypatch.setattr(daemon, "send_msg", lambda sock, msg: replies.append(msg))

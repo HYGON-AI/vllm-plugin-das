@@ -212,6 +212,7 @@ def test_watch_survives_build_and_never_reconnects_to_replacement(monkeypatch):
     key = WeightCacheKey.from_model_config(config, 1, 0, cache_config=CacheConfig())
     owner = object.__new__(daemon.WeightCacheDaemon)
     owner.cache_key = key
+    owner.model_config = config
     owner.generation = "original"
     owner.model = torch.nn.Linear(2, 2)
     owner._watchers = []
@@ -564,6 +565,8 @@ def _test_key(path="checkpoint", mm=None):
     {"mm_encoder_tp_mode": "data"},
 ])
 def test_mm_layout_checked_before_export(monkeypatch, options):
+    from types import SimpleNamespace as NS
+
     import torch
     from vllm.config.multimodal import MultiModalConfig
     from hcu_vllm_das.strict_preload import daemon
@@ -572,6 +575,7 @@ def test_mm_layout_checked_before_export(monkeypatch, options):
     partial = _test_key(mm=MultiModalConfig(mm_device_do_normalize=False, **options))
     server = object.__new__(daemon.WeightCacheDaemon)
     server.model = torch.nn.Module()
+    server.model_config = NS(hf_config=NS(), hf_text_config=NS())
     server.generation, server.role, server.global_rank = "test", "target", 0
     replies, exports = [], []
     monkeypatch.setattr(daemon, "send_msg", lambda conn, msg: replies.append(msg))
@@ -713,6 +717,7 @@ def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary)
         torch.save({"w": torch.ones(3)}, tmp_path / filename)
     cache, kernel = CacheConfig(), KernelConfig()
     owner = object.__new__(daemon.WeightCacheDaemon)
+    owner.model_config = cfg
     owner.cache_key = WeightCacheKey.from_model_config(
         cfg, 1, 0, cache_config=cache, kernel_config=kernel, load_format="pt"
     )
