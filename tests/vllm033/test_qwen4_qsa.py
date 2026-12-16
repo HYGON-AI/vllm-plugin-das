@@ -16,6 +16,7 @@ def restore_qsa_installation(monkeypatch):
 
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
+        (provider.qsa.Qwen4ExpQSAAttention, 'get_kv_cache_spec'),
         (provider.QSAIndexer, '_select'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
@@ -302,3 +303,53 @@ def test_qwen4_bf16_native_selector_ignores_flash_attention_stubs(monkeypatch):
         assert provider._load_native_selector() is None
     finally:
         provider._load_native_selector.cache_clear()
+
+
+@pytest.mark.parametrize("resident_size", [0, 17920], ids=["mirror", "resident"])
+@pytest.mark.parametrize("n,full,heads", [(4, False, 16), (4, True, 24),
+                                          (64, True, 24), (256, True, 24)])
+def test_host_decode_preserves_target_reader_policy(monkeypatch, resident_size, n, full, heads):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    provider.install()
+    monkeypatch.setattr(provider.qwen4_graph_dispatch, "in_target_full_capture", lambda: full)
+    side = SimpleNamespace(num_decode_tokens=n, num_prefill_tokens=0)
+    logical = torch.arange(2051, dtype=torch.int32).repeat(n, 1)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(_metadata=lambda: (side, side)),
+        topk_indices_buffer=logical, _k_scale=torch.tensor(1.), _v_scale=torch.tensor(1.),
+    )
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[11, 17]], dtype=torch.int32), max_seq_len=8192,
+        num_actual_tokens=n, max_query_len=4,
+    )
+    query = torch.randn((n, 16, 256), dtype=torch.bfloat16)
+    out = torch.empty_like(query)
+    kv = torch.zeros((2, 2, 1, 512), dtype=torch.uint8)
+    slots = torch.zeros(n, dtype=torch.int32)
+    physical = logical + 64
+    k, v = torch.empty((40, 64, 2, 512), dtype=torch.uint8).chunk(2, -1)
+    reader = SimpleNamespace(k=k, v=v, table=torch.arange(40).view(1, -1),
+                             requests=torch.zeros_like(slots))
+    host = SimpleNamespace(max_rows=n, rows_per_request=4, resident_size=resident_size,
+                           reader=reader, resolve=Mock(return_value=physical))
+    host.decode = Mock()
+    vendor = Mock(side_effect=lambda q, *args, out, **kw: out.copy_(q))
+    impl = SimpleNamespace(
+        _hcu_qsa_reader=vendor, _hcu_hisparse=host, head_size=256,
+        alibi_slopes=None, sinks=None, sliding_window=(-1, -1), kv_cache_dtype="fp8_e5m2",
+    )
+    provider.qsa.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+        impl, layer, query, None, None, kv, metadata, out, slots,
+    )
+    host.decode.assert_not_called()
+    vendor.assert_called_once()
+    args = vendor.call_args.args
+    assert args[0].shape == (n, heads, 256)
+    if heads == 24:
+        assert not args[0].unflatten(1, (2, 12))[:, :, 8:].count_nonzero()
+    assert args[1] is k and args[2] is v and args[3] is physical
+    assert args[4] is reader.table
+    assert args[5].data_ptr() == reader.requests.data_ptr()
+    assert host.resolve.call_args.args[3] is metadata.block_table
+    torch.testing.assert_close(query, out, rtol=0, atol=0)

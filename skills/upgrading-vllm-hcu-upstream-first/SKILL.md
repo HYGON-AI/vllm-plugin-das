@@ -23,6 +23,8 @@ For v0.33, `adapter_extension` is the production project; repository-root
 
 For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
 
+For Qwen4 GPTQ W4A8 on BW1000, read [QSA host-backed decode](references/qwen4-hisparse-v033.md) before enabling HiSparse. Verify actual host gathers, graph replay and cache memory cost.
+
 For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
 [shared registration and dispatch checks](references/dsv4-coactivation.md).
 Do not register competing model wrappers or runner factories.
