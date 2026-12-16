@@ -169,6 +169,7 @@ def setup(monkeypatch):
     namespace = {'fp8_fusions_enabled':lambda:False, '__package__':package, 'CoreSinkImpl':Core, 'torch':NS(cuda=cuda,device=Device,bfloat16='bfloat16',uint8='uint8',int32='int32'), 'F':NS(pad=pad), 'get_current_vllm_config':lambda:NS(parallel_config=parallel,attention_config=attention), 'get_flashmla_ops':lambda:provider, 'is_hcu_platform':lambda:True}
     module = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),node],type_ignores=[])
     exec(compile(ast.fix_missing_locations(module),str(source)+'::<actual-class-control-test>','exec'),namespace)
+    namespace["logger"] = NS(info_once=lambda *_: None)
     cls = namespace['FlashSparseImpl']
     # HiSparse ownership has independent tests; this double does not simulate it.
     monkeypatch.setattr(cls, '_install_hisparse_hook', lambda self:None)

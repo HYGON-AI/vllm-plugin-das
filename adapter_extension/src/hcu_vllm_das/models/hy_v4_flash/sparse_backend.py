@@ -698,6 +698,10 @@ class FlashSparseImpl(CoreSinkImpl):
             indices=topk_indices.clone(),
             attn_sink=sinks,
         )
+        if use_window_prefix and getattr(self, "_hcu_pcp_window", False):
+            logger.info_once("HYV4 PCP8 window FlashMLA H64 K512 active")
+        if use_small_heads and heads == 32 and getattr(self, "_hcu_pcp_h32_device", None) is not None:
+            logger.info_once("HYV4 PCP8 compressed FlashMLA H32 K2048 active")
         return result[:, :, :heads], lse[:, :heads]
 
 

@@ -6,6 +6,7 @@ import os
 import torch
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.models.hy_v4.amd.triton_ihc import triton_ihc_post, triton_ihc_pre
 from vllm.models.hy_v4.nvidia import hc
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -13,6 +14,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from ...environment import custom_ops_enabled
 from ...hy4_constructor import bind_constructor
 from .runtime import is_hcu_platform
+
+
+logger = init_logger(__name__)
 
 
 def _select_prefill_pre():
@@ -49,7 +53,11 @@ def _pre(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
          norm_eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     if x.shape[0] == 0:
         return _pre_fake(x, weight, scale, base, magnitude, hc_eps, norm_eps)
-    return _pre_provider(x, weight)(x, weight, scale, base, magnitude, hc_eps, norm_eps)
+    provider = _pre_provider(x, weight)
+    result = provider(x, weight, scale, base, magnitude, hc_eps, norm_eps)
+    if provider is not triton_ihc_pre:
+        logger.info_once("HYV4 Flash tuned iHC pre active")
+    return result
 
 
 def _pre_fake(x, weight, scale, base, magnitude, hc_eps, norm_eps):
