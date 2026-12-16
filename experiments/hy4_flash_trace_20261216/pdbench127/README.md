@@ -43,3 +43,9 @@ python3 -B sync_skew.py "$T"/{d256_opt03c176,d1m_opt03c176,d256}/trace
 - HCU_HY4_FLASH_P_PACKED_IDS=1 仅在 PCP16、TP1、DP1 的 Flash 文本预填充中选择。沿用原 UVA 池和写入顺序，只将足够长的合法 token 列表压成 int32 再复制。其他类型、负数或不支持的缓冲池走原逻辑。普通 CPU 上使用 127 的 Core 方法和模拟缓冲池，8 × 105985 的中位数为 15.44 和 7.91 ms，2 × 309249 为 10.79 和 5.36 ms。需实际服务对比。
 - HCU_HY4_FLASH_DP_METADATA_SHM=1 在 D 的原有 native1536 执行函数内部使用 Adapter 现有共享内存传输，仅替换一个同机 7 × 16 的 CPU int32 SUM，保留全部调度字段和空行掩码。启动协商不通过时统一使用原生路径。传输异常由 Adapter 终止本轮。关闭开关后重启即可回退。127 的 CPU 动态库在匿名映射上通过 16 线程、64 轮、每轮 112 个 int32 的结果校验，尚未验证多进程与 GPU 组合。
 - 上述开关在第一轮基线中均关闭。以新采样的实际形状判断是否测试单项。用 check_candidates.py 验证启停和隔离条件，check_transport.py 接受 Adapter 的 features/cpu_metadata.py 文件路径。服务端试验需同时核实日志和新 trace。
+
+## 隔离的对照试验
+
+variants.sh 从 f23d076 构建单独的 Adapter 目录，只放入 2f183ee 中与本轮试验有关的文件和 PCP 注册改动。原工作树、已运行的进程和模型目录均不被修改。保留原仓库内指向同目录树的 MiniMax 链接，验证目标文件和内容。实验启动前逐个核对 388 个文件及 PYTHONPATH。未加载静态 EPLB 映射或替换其他模型实现。
+
+run_candidate.py 默认只校验配置。ppacked 比较长输入整理，pcompact 只比较 1M 长输入 MQA，ddpshm 对照 DP 元数据传输，dpacked 比较 D 的本机灌缓存，dsplit 仅在确有每卡 66 行 H32 的采样中考虑。每次选择一项，保持其余开关关闭。加 --start 才启动，要求相应基线结果已存在、时间窗口有效、控制器互斥锁可用和节点已交接。实验目录 trial_方案_分桶，复用相同的客户压测入口和独立空缓存策略。实际优化收益必须根据目标算子是否执行和同档两轮数据判断。

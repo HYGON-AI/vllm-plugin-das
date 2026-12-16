@@ -84,8 +84,13 @@ def run_role(mode,name,buckets,options,hold):
     checkpoint()
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
+    if mode.startswith('trial_'):
+        from run_candidate import setup
+        r,expected=setup(mode.split('_')[1],buckets[0])
+        require(r==name and options==expected, 'unverified trial environment')
+    else:
+        require(set(options) <= {'HY4_D_BUDGET','HY4_D_ROUTE'},'unexpected switch')
     for key,val in options.items():
-        require(key in {'HY4_D_BUDGET','HY4_D_ROUTE','HY4_P_VARIANT','HY4_D_VARIANT'},'unexpected switch')
         env.extend(['-e',key+'='+val])
     save(path/'status.json',phase='starting',options=options)
     say('Launching',mode,name,options)

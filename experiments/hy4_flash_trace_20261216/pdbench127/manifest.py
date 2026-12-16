@@ -63,7 +63,7 @@ cold=cold_status()
 hardware=json.loads((N/'hardware.json').read_text())
 manifest.update(hardware=hardware['host'],image=dict(ref=hardware['image']),run_id='hy4w4a8-'+experiment+'-'+bucket,
   precision=dict(weights='int4_w4a8',kv_cache='fp8_ds_mla',rationale='Team-provided Channel INT4 W4A8 weights are the specific deployment under study. The FP8 checkpoint is not evaluated. The public tokenizer is used on both sides.'),
-  engine=dict(vllm_version=hardware['server'], fork='HYGON-AI/vllm-plugin-das local perf/hy4-flash-trace-20261216 f23d076 with experiment '+experiment, deviations=[
+  engine=dict(vllm_version=hardware['server'], fork='HYGON-AI/vllm-plugin-das local f23d076 '+('with isolated 2f183ee adapter ' if experiment.startswith('trial_') else '')+experiment, deviations=[
     'Internal engineering run. DFly5 synthetic acceptance length 4.5, no accuracy claim.',
     'Team weights and independent local endpoints with connector roles retained for device backend selection. No remote KV requests.',
     '16 physical cards per role. TP1, P PCP16 EP16 and D DP16 EP16. serve.tp is the actual card denominator.',

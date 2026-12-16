@@ -1,0 +1,71 @@
+"""One post-baseline trial under the same exclusive controller lock. No live code swaps."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import signal
+
+import controller as ct
+
+CHOICES={
+   'ppacked':('p','HCU_HY4_FLASH_P_PACKED_IDS','1'),
+   'pcompact':('p','HCU_HY4_FLASH_P_MQA','compact'),
+   'ddpshm':('d','HCU_HY4_FLASH_DP_METADATA_SHM','1'),
+   'dpacked':('d','HCU_HY4_FLASH_PACKED_TOKEN_IDS','1'),
+   'dsplit':('d','HCU_HY4_FLASH_D_SPLIT66','1'),
+}
+PIN='5eb297653303930683f4d430ddf24cc816a1820b1fb26f198908746ac7756006'
+
+
+def inventory():
+    root=ct.N/'variants'/'trace2f183ee'
+    src=root/'adapter_extension/src'
+    files=root/'inventory.json'
+    ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==PIN,'unknown adapter inventory')
+    data=json.loads(files.read_text())
+    for f,s in data.items():
+        item=root/f
+        expected=item
+        if item == src/'triton_tmp_dir/minimax31_prefill_triton.py':
+            expected=src/'hcu_vllm_das/parallel/minimax31_prefill_triton.py'
+        ct.require(item.resolve()==expected and hashlib.sha256(item.read_bytes()).hexdigest()==s, f)
+    for item in src.rglob('*.py'):
+        ct.require(str(item.relative_to(root)) in data, 'unreviewed extra python file')
+    return src
+
+
+def setup(choice,bucket):
+    role,flag,value=CHOICES[choice]
+    if choice=='pcompact' and bucket!='1m':
+        raise ValueError('compact is qualified only on long inputs')
+    opts={'PYTHONPATH':str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:',
+          'PYTHONDONTWRITEBYTECODE':'1',flag:value}
+    if role=='d':
+        opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
+    return role,opts
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('choice',choices=CHOICES)
+    parser.add_argument('bucket',choices=['256k','1m'])
+    parser.add_argument('--start',action='store_true')
+    args=parser.parse_args()
+    ct.check_config()
+    role,opts=setup(args.choice,args.bucket)
+    tag='trial_'+args.choice+'_'+args.bucket
+    ct.say('Candidate',tag,opts)
+    if not args.start: return
+    signal.signal(signal.SIGTERM,ct.cancel_session)
+    signal.signal(signal.SIGINT,ct.cancel_session)
+    ct.checkpoint()
+    ref=ct.N/('base'+args.bucket)/role/'progress.json'
+    ct.require(json.loads(ref.read_text())['results'][args.bucket]['complete'],'no baseline')
+    with (ct.HERE/'kit.lock').open('a') as lock:
+        ct.fcntl.flock(lock,ct.fcntl.LOCK_EX|ct.fcntl.LOCK_NB)
+        ct.checkpoint()
+        ct.run_role(tag,role,[args.bucket],opts,True)
+
+
+if __name__=='__main__':
+    main()

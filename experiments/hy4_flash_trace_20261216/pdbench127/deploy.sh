@@ -7,7 +7,7 @@ ssh pod2c2 "test \$(hostname -s) = pod2c2 && test ! -e '$N/started'"
 python3 -B build_controller.py
 python3 -B build_stage.py
 scp -rq host_samples.py report_internal.py client_env.sh client.sh manifest.py trace_only.py trace.sh stage "pod2c2:$N/"
-scp -q controller.py "pod2c2:$H/controller.py"
+scp -q controller.py run_candidate.py "pod2c2:$H/"
 python3 -B - <<'PY'
 import json,hashlib
 from pathlib import Path
