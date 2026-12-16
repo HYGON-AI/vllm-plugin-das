@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 import inspect
-from types import CellType, CodeType, FunctionType, ModuleType, SimpleNamespace
+from types import CellType, CodeType, FunctionType, MappingProxyType, ModuleType, SimpleNamespace
 import sys
 
 import pytest
@@ -13,6 +13,14 @@ from hcu_vllm_das.moe import fused_moe_aiter as dispatch
 from hcu_vllm_das.moe import int8_experts
 from hcu_vllm_das.moe import minimax_int8_boltops as owner
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+
+@pytest.fixture
+def discovery(monkeypatch):
+    from functools import cache
+
+    monkeypatch.setattr(owner, '_discovery', cache(owner._discovery.__wrapped__))
+    monkeypatch.delitem(sys.modules, 'boltops', raising=False)
 
 
 def target_config():
@@ -264,7 +272,8 @@ def test_missing_provider_is_not_silently_replaced(monkeypatch):
         owner.prepare()
 
 
-def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kwargs(monkeypatch):
+@pytest.fixture
+def guarded_function(monkeypatch):
     def guard_factory(torch):
         def decorator():
             device = 'cpu'
@@ -299,6 +308,12 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
                   return_non_tensor=False, torch=torch)
     function = FunctionType(code, torch_guard.__dict__, closure=tuple(
         CellType(values[name]) for name in code.co_freevars))
+    return function
+
+
+def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kwargs(
+        monkeypatch, guarded_function):
+    function = guarded_function
     schema = SimpleNamespace(name='boltops::fused_experts_impl', arguments=[
         SimpleNamespace(name=name, kwarg_only=False, default_value=None,
                         has_default_value=lambda: False) for name in sorted(owner._ARGUMENTS)])
@@ -309,7 +324,7 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
                             default_value=None, has_default_value=lambda: True))
     with pytest.raises(RuntimeError, match='unsupported ABI'):
         owner.validate_abi(function)
-    foreign = FunctionType(code, dict(torch_guard.__dict__), closure=function.__closure__)
+    foreign = FunctionType(function.__code__, dict(function.__globals__), closure=function.__closure__)
     with pytest.raises(RuntimeError, match='unsupported ABI wrapper'):
         owner.validate_abi(foreign)
 
@@ -317,7 +332,8 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
 def test_prepared_owner_refuses_replacement_and_fork(monkeypatch):
     module = SimpleNamespace(fused_experts_impl=lambda **kwargs: kwargs)
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
-    prepared = owner.PreparedFallback(module, module.fused_experts_impl, owner.os.getpid())
+    prepared = owner.PreparedFallback(module, module.fused_experts_impl, owner.os.getpid(),
+                                      MappingProxyType({}))
     assert prepared(value=3) == {'value': 3}
     module.fused_experts_impl = lambda **kwargs: None
     with pytest.raises(RuntimeError, match='owner changed'):
@@ -328,7 +344,7 @@ def test_prepared_owner_refuses_replacement_and_fork(monkeypatch):
         prepared(value=3)
 
 
-def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, tmp_path):
+def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, tmp_path, discovery):
     root = tmp_path / 'boltops'
     root.mkdir()
     for filename in ('__init__.py', 'kernel.py', 'library.so', 'tuning.json',
@@ -346,5 +362,120 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
     (root / 'kernel.py').write_text('changed')
     with pytest.raises(RuntimeError, match='files changed'):
         frozen.validate()
-    monkeypatch.setattr(owner, 'find_spec', lambda name: None)
-    assert owner.identity_files() == {}
+
+
+@pytest.mark.parametrize('layout', ['missing', 'module', 'namespace'])
+def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path, discovery, layout):
+    from vllm import config as core_config
+    from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
+
+    if layout == 'module':
+        (tmp_path / 'boltops.py').write_text('raise AssertionError("unexpected import")')
+    elif layout == 'namespace':
+        for directory in ('first', 'second'):
+            (tmp_path / directory / 'boltops').mkdir(parents=True)
+    paths = [str(tmp_path), str(tmp_path / 'first'), str(tmp_path / 'second')]
+    with monkeypatch.context() as isolated:
+        isolated.setattr(sys, 'path', paths)
+        assert owner.identity_files() == {}
+    monkeypatch.setattr(int8_experts, '_require_active', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda *args: 'gfx936')
+    hf_config = SimpleNamespace(model_type='qwen3_moe')
+    monkeypatch.setattr(core_config, 'get_current_vllm_config', lambda: SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config),
+        parallel_config=SimpleNamespace(expert_placement_strategy='linear')))
+    quantization = int8_w8a8_moe_quant_config(
+        w1_scale=torch.empty((32, 3072, 1), device='meta'),
+        w2_scale=torch.empty((32, 3072, 1), device='meta'),
+        a1_scale=None, a2_scale=None, per_act_token_quant=True)
+
+    def construct():
+        return int8_experts.HcuAiterInt8Experts(target_config(), quantization)
+
+    assert construct()._triton_fallback is None
+    hf_config.model_type = 'minimax_m2'
+    hf_config.minimax_int8_boltops_fallback = False
+    assert construct()._triton_fallback is None
+    hf_config.minimax_int8_boltops_fallback = True
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        construct()
+
+
+@pytest.mark.parametrize('guarded', [False, True])
+def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path, discovery,
+                                                         guarded_function, guarded):
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    (root / '__init__.py').touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = ModuleType(owner._MODULE)
+    module.__file__ = str(root / 'kernel.py')
+    (root / 'kernel.py').touch()
+    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+
+    def kernel(hidden_states, topk_weights, inplace=True, no_combine=True,
+               routed_scaling_factor=2.0, **kwargs):
+        if inplace:
+            hidden_states.zero_()
+        weighted = hidden_states[:, None, :] * topk_weights[:, :, None]
+        return (weighted if no_combine else weighted.sum(1)) * routed_scaling_factor
+
+    names = sorted(owner._ARGUMENTS)
+    if guarded:
+        fields = ', '.join('Tensor ' + name if name in ('hidden_states', 'topk_weights')
+                           else 'Any ' + name for name in names)
+        schema = torch._C.parse_schema('boltops::fused_experts_impl(' + fields +
+            ', bool inplace=True, bool no_combine=True, float routed_scaling_factor=2.) -> Tensor')
+        kernel.default = SimpleNamespace(_schema=schema)
+        monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(fused_experts_impl=kernel))
+        module.fused_experts_impl = guarded_function
+    else:
+        parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                      for name in names]
+        kernel.__signature__ = inspect.Signature(parameters + [
+            inspect.signature(kernel).parameters[name]
+            for name in ('inplace', 'no_combine', 'routed_scaling_factor')])
+        module.fused_experts_impl = kernel
+    prepared = owner.prepare()
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    original = hidden.clone()
+    weights = torch.tensor([[.25, .5], [.125, .25]])
+    output = dispatch._triton_fallback(hidden_states=hidden, w1=None, w2=None,
+        topk_weights=weights, topk_ids=None, activation='silu', global_num_experts=256,
+        expert_map=None, quant_config=quant_config(), implementation=prepared)
+    assert torch.equal(hidden, original)
+    assert output.shape == hidden.shape
+    assert torch.equal(output, original * weights.sum(1, keepdim=True))
+
+
+def test_late_install_cannot_bypass_missing_identity(monkeypatch, tmp_path, discovery):
+    with monkeypatch.context() as isolated:
+        isolated.setattr(sys, 'path', [str(tmp_path)])
+        assert not owner.identity_files()
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    (root / '__init__.py').write_text('raise AssertionError("unexpected import")')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert owner._package_root() == root
+    with pytest.raises(RuntimeError, match='at INT8 registration'):
+        owner.prepare()
+
+
+def test_prepare_rejects_new_package_or_untracked_entry(monkeypatch, tmp_path, discovery):
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    (root / '__init__.py').touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert owner.identity_files()
+    module = ModuleType(owner._MODULE)
+    module.__file__ = str(root / 'late.py')
+    (root / 'late.py').touch()
+    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    with pytest.raises(RuntimeError, match='outside the frozen'):
+        owner.prepare()
+    other = tmp_path / 'other' / 'boltops'
+    other.mkdir(parents=True)
+    (other / '__init__.py').touch()
+    monkeypatch.syspath_prepend(str(other.parent))
+    with pytest.raises(RuntimeError, match='package changed'):
+        owner.prepare()

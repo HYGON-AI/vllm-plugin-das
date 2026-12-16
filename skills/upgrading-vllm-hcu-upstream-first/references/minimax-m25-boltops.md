@@ -44,7 +44,9 @@ activations and router-weight-on-input before this selection.
 the callable/module/PID. The observed `torch_compile_guard` hides its original
 signature behind `*args/**kwargs`: admit only the actual wrapper code/global
 owner and expected closure, then validate the typed dispatcher schema. Do not
-accept arbitrary generic wrappers or bypass the vendor custom op.
+accept arbitrary generic wrappers or bypass the vendor custom op. Bind the
+audited options present in either signature explicitly, including `inplace=False`,
+`no_combine=False` and `routed_scaling_factor=1.0`, regardless of vendor defaults.
 `fused_moe_aiter.py` delegates the whole raw-input call
 on a configuration/layout/provider miss or pre-launch ASM rejection, preserving
 canonical expert IDs, channel scales and output ownership. A valid supported
@@ -54,8 +56,10 @@ they are not caught and retried with a different implementation.
 Other models, non-linear placement and other geometries retain the existing Core
 fallback. No global activation, quantizer, device identity or Core module is
 rebound. Optional installed BoltOps source/native/config bytes participate in
-the existing INT8 content fingerprint and compile factor. Missing vendor or
-unsupported ABI fails target construction instead of silently selecting Core.
+the existing INT8 content fingerprint and compile factor. An absent provider,
+a single-file module or a multi-root namespace is frozen as unavailable, not
+an AITER registration failure. Only selecting the fallback requires the frozen
+package and a supported ABI. Restart after installing or replacing BoltOps.
 
 The original command needs no new switch. For an explicit comparison/rollback,
 the existing public `--hf-overrides` option can carry

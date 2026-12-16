@@ -1,6 +1,7 @@
 """Scoped v0.28 BoltOps whole-call fallback for MiniMax M2.5 INT8 EP8."""
 
 from dataclasses import dataclass
+from functools import cache
 from importlib import import_module
 from importlib.util import find_spec
 import inspect
@@ -8,7 +9,7 @@ import logging
 import os
 from pathlib import Path
 import sys
-from types import CodeType
+from types import CodeType, MappingProxyType
 
 import torch
 
@@ -21,31 +22,46 @@ _ARGUMENTS = frozenset((
     'global_num_experts', 'expert_map', 'w1_scale', 'w2_scale',
     'w1_zp', 'w2_zp', 'a1_scale', 'a2_scale', 'block_shape',
 ))
-_OPTIONAL_ARGUMENTS = frozenset((
-    'output_dtype', 'inplace', 'is_gated', 'b1', 'b2', 'use_int4_w4a8',
-    'no_combine', 'routed_scaling_factor', 'gemm1_alpha', 'gemm1_limit',
-    'activation_situ_beta', 'activation_situ_linear_beta',
-    'use_mxfp4_w4a8', 'use_ue8m0', 'use_mxfp8', 'gemm1_beta',
-))
+_OPTIONAL_ARGUMENTS = {
+    'output_dtype': None, 'inplace': False, 'is_gated': None, 'b1': None,
+    'b2': None, 'use_int4_w4a8': False, 'no_combine': False,
+    'routed_scaling_factor': 1.0, 'gemm1_alpha': None, 'gemm1_limit': None,
+    'activation_situ_beta': None, 'activation_situ_linear_beta': None,
+    'use_mxfp4_w4a8': False, 'use_ue8m0': False, 'use_mxfp8': False,
+    'gemm1_beta': None,
+}
 
 
-def identity_files():
-    """Bind installed optional provider inputs without importing its kernels."""
-    specification = find_spec('boltops')
-    if specification is None:
-        return {}
-    locations = specification.submodule_search_locations
+def _package_root():
+    try:
+        specification = find_spec('boltops')
+    except (ImportError, ValueError):
+        return None
+    locations = specification.submodule_search_locations if specification else None
     if locations is None or len(locations) != 1:
-        raise RuntimeError('BoltOps must have one concrete package directory')
-    root = Path(next(iter(locations)))
-    return {
+        return None
+    root = Path(next(iter(locations))).absolute()
+    return root if root.is_dir() else None
+
+
+@cache
+def _discovery():
+    """Freeze discovery, including absence, for the lifetime of the INT8 provider."""
+    root = _package_root()
+    if root is None:
+        return None, MappingProxyType({})
+    return root, MappingProxyType({
         'boltops/' + str(path.relative_to(root)): path
         for path in root.rglob('*')
         if path.is_file() and path.suffix in (
             '.py', '.so', '.co', '.hsaco', '.csv', '.json',
             '.c', '.cpp', '.cu', '.hip', '.h', '.hpp', '.cuh', '.S',
         )
-    }
+    })
+
+
+def identity_files():
+    return _discovery()[1]
 
 
 def target_geometry(config, architecture):
@@ -116,7 +132,7 @@ def validate_abi(function):
         signature = _guard_signature(function)
     parameters = signature.parameters
     if not _ARGUMENTS.issubset(parameters) or not set(parameters).issubset(
-        _ARGUMENTS | _OPTIONAL_ARGUMENTS
+        _ARGUMENTS | _OPTIONAL_ARGUMENTS.keys()
     ) or any(parameter.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD
              for parameter in parameters.values()):
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI')
@@ -124,6 +140,8 @@ def validate_abi(function):
         signature.bind(**dict.fromkeys(_ARGUMENTS))
     except TypeError as error:
         raise RuntimeError('BoltOps fused_experts_impl requires unsupported arguments') from error
+    return MappingProxyType({name: value for name, value in _OPTIONAL_ARGUMENTS.items()
+                             if name in parameters})
 
 
 @dataclass(frozen=True)
@@ -131,21 +149,32 @@ class PreparedFallback:
     module: object
     function: object
     pid: int
+    options: MappingProxyType
 
     def __call__(self, **arguments):
         if (self.pid != os.getpid() or sys.modules.get(_MODULE) is not self.module
                 or self.module.fused_experts_impl is not self.function):
             raise RuntimeError('MiniMax BoltOps fallback owner changed; restart the process')
-        return self.function(**arguments)
+        return self.function(**arguments, **self.options)
 
 
 def prepare():
+    root, files = _discovery()
+    if not files or root is None:
+        raise RuntimeError('MiniMax INT8 EP8 requires one concrete BoltOps package '
+                           'directory at INT8 registration; restart the process')
+    if root != _package_root():
+        raise RuntimeError('MiniMax BoltOps package changed; restart the process')
     try:
         module = import_module(_MODULE)
     except ImportError as error:
         raise RuntimeError('MiniMax INT8 EP8 requires the v0.28-compatible BoltOps fallback') from error
+    source = Path(module.__file__).absolute() if getattr(module, '__file__', None) else None
+    if source is None or not source.is_relative_to(root) or files.get(
+            'boltops/' + str(source.relative_to(root))) != source:
+        raise RuntimeError('MiniMax BoltOps entry is outside the frozen INT8 identity')
     function = getattr(module, 'fused_experts_impl', None)
-    validate_abi(function)
+    options = validate_abi(function)
     from vllm.logger import init_logger
 
     init_logger('vllm.' + __name__).log(
@@ -154,4 +183,4 @@ def prepare():
         'scope=minimax_m2,gfx936,E256/local32,H3072,I1536,top8',
         _MODULE + '.fused_experts_impl', module.__file__,
     )
-    return PreparedFallback(module, function, os.getpid())
+    return PreparedFallback(module, function, os.getpid(), options)
