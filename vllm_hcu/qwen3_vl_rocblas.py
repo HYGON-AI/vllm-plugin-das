@@ -12,6 +12,8 @@ from pathlib import Path
 from .qwen3_vl_solutions import SOLUTIONS
 
 _LIBRARY = Path("/opt/dtk/lib/rocblas/library_gpu8")
+_KERNEL = "Kernels.so-000-gfx946.hsaco"
+_KERNEL_SHA256 = "2fb68dd78e75775145d99d7bcd91457e6f687f9965542004b9d0ef41be25ef3c"
 _PATH = "ROCBLAS_TENSILE_LIBPATH"
 _DATA = "GemmGenerality_AI_MLS.dat"
 _NAMES = "GemmGenerality_SolutionName_AI_MLS.txt"
@@ -66,12 +68,16 @@ def _hashes(data: bytes, names: bytes) -> tuple[str, str]:
 def _prepare(source: Path, dest: Path) -> bool:
     if sys.byteorder != "little" or array("i").itemsize != 4:
         return False
-    if not (source / "Kernels.so-000-gfx946.hsaco").is_file():
-        return False
     try:
+        with (source / _KERNEL).open("rb") as kernel:
+            digest = hashlib.sha256()
+            while chunk := kernel.read(1024 * 1024):
+                digest.update(chunk)
+            if digest.hexdigest() != _KERNEL_SHA256:
+                return False
         data = (source / _DATA).read_bytes()
         names = (source / _NAMES).read_bytes()
-    except FileNotFoundError:
+    except OSError:
         return False
     if _hashes(data, names) != _STOCK:
         return False

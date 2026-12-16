@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the launch path without loading a driver or vLLM."""
 
+import hashlib
 import os
 import sys
 from array import array
@@ -28,7 +29,8 @@ def stock(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["vllm-hcu-qwen3-vl", "serve", "model"])
     monkeypatch.setattr(profile, "_LIBRARY", tmp_path)
     monkeypatch.setattr(profile, "SOLUTIONS", [(4, 8, (2,), "new")])
-    (tmp_path / "Kernels.so-000-gfx946.hsaco").touch()
+    (tmp_path / profile._KERNEL).write_bytes(b"kernel")
+    monkeypatch.setattr(profile, "_KERNEL_SHA256", hashlib.sha256(b"kernel").hexdigest())
     # Prefix and suffix sections must survive renumbering of BF16 NN.
     other = [1, 1, 1, 1, 3, 4, 1, 0]
     prefix = other * 2
@@ -74,6 +76,12 @@ def test_override_and_version_guard(stock, monkeypatch):
     assert profile.main() == "/existing"
     monkeypatch.delenv(profile._PATH)
     (stock[0] / profile._DATA).write_bytes(b"another release")
+    assert profile.main() is None
+
+
+def test_mixed_kernel_release_keeps_system_defaults(stock, monkeypatch):
+    (stock[0] / profile._KERNEL).write_bytes(b"other release")
+    monkeypatch.setattr(profile, "_run_vllm", lambda: os.getenv(profile._PATH))
     assert profile.main() is None
 
 

@@ -2,6 +2,7 @@
 """Native BF16 parity for the gfx946 vision rotary kernel."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -29,10 +30,26 @@ def test_vision_rope(length, table_dtype):
     config = SimpleNamespace(compilation_config=CompilationConfig())
     with set_current_vllm_config(config):
         op = HcuApplyRotaryEmb(enforce_enable=True)
-    out = op.forward_native(x, cos, sin)
+    # Exercise CustomOp dispatch with and without FlashAttention rotary.
+    op._apply_vision_rope = Mock(wraps=op._apply_vision_rope)
+    flash = Mock(return_value=expected)
+    op.apply_rotary_emb_flash_attn = flash
+    out = op(x, cos, sin)
+    flash.assert_not_called()
+    op._apply_vision_rope.assert_called_once()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    op.apply_rotary_emb_flash_attn = None
+    out = op(x, cos, sin)
+    assert op._apply_vision_rope.call_count == 2
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     # Noncontiguous inputs must still work through the parent implementation.
     strided = x[:, ::2]
-    fallback = op.forward_native(strided, cos[::2], sin[::2])
+    fallback = op(strided, cos[::2], sin[::2])
+    assert op._apply_vision_rope.call_count == 2
     torch.testing.assert_close(fallback, expected[:, ::2], rtol=0, atol=0)
+
+    op.apply_rotary_emb_flash_attn = flash
+    op.forward_hip(strided, cos[::2], sin[::2])
+    flash.assert_called_once()

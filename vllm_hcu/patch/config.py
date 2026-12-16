@@ -25,6 +25,9 @@ _FEATURE_FIELDS = (
     "fused_qwen3_rms_rope",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
+    "vision_rope",
+    "vision_bias",
+    "qwen3_vl_mlp",
     "glm53_kda_cp_head_shard",
     "glm53_pcp_mtp_sync",
     "dp_int8_allgather",
@@ -49,6 +52,9 @@ _BOOLEAN_FIELDS = (
     "fused_qwen3_rms_rope",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
+    "vision_rope",
+    "vision_bias",
+    "qwen3_vl_mlp",
     "dp_int8_allgather",
 )
 BOLT_GEEM = "BOLT_GEEM"
@@ -120,6 +126,9 @@ class HcuFeatureConfig:
     # collectives): opposite-mode restarts sharing a persistent compilation
     # cache would load the other mode's no-guard AOT graph.
     k3_sp_moe: bool = False
+    vision_rope: bool = False
+    vision_bias: bool = False
+    qwen3_vl_mlp: bool = False
     # None means unresolved at the EngineArgs boundary. Platform validation
     # freezes the effective CP-head mode to bool before compilation hashing;
     # workers consume that serialized value instead of their local environment.

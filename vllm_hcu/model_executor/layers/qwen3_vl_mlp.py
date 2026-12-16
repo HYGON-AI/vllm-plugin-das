@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in BF16 NN projections for Qwen3-VL-8B on gfx946."""
 
+from functools import cache
+import inspect
+import logging
+
 import torch
 from vllm.config import get_current_vllm_config_or_none
 
@@ -17,15 +21,34 @@ _TILES = {
 }
 
 
+@cache
+def _bolt_gemm():
+    try:
+        from boltops.gemm import gemm_a16w16
+
+        inspect.signature(gemm_a16w16).bind(None, None, backend="triton", config={})
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "Qwen3-VL BoltOps GEMM unavailable (%s), using torch.matmul", exc
+        )
+        return None
+    return gemm_a16w16
+
+
 def enabled() -> bool:
     cfg = get_current_vllm_config_or_none()
-    return (
+    selected = (
         cfg is not None
         and cfg.model_config is not None
         and getattr(cfg.model_config.hf_config, "model_type", None) == "qwen3_vl"
         and cfg.parallel_config.tensor_parallel_size == 1
         and on_gfx946()
     )
+    if selected:
+        # Resolve once at initialization. Keep the same custom-op graph even
+        # without BoltOps so a cached graph can run with either backend.
+        _bolt_gemm()
+    return selected
 
 
 def eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -45,10 +68,9 @@ def eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
 def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     # Keep the row count dynamic when vLLM traces the model with fullgraph.
     tile = _TILES.get(tuple(weight.shape), {}).get(x.shape[0])
-    if tile is None:
+    gemm = _bolt_gemm() if tile is not None else None
+    if gemm is None:
         return torch.matmul(x, weight)
-
-    from boltops.gemm import gemm_a16w16
 
     bm, bn, bk, split, warps = tile
     config = dict(
@@ -62,7 +84,7 @@ def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         num_stages=2,
         cache_modifier=".ca",
     )
-    return gemm_a16w16(x, weight.t(), backend="triton", config=config)
+    return gemm(x, weight.t(), backend="triton", config=config)
 
 
 @project.register_fake

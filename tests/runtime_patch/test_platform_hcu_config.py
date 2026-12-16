@@ -2295,6 +2295,21 @@ def test_dp_int8_allgather_effective_policy_partitions_persistent_cache(
     assert cache_key("1", "0") != cache_key("1", "1")
 
 
+@pytest.mark.parametrize("name", ["vision_rope", "vision_bias", "qwen3_vl_mlp"])
+def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
+    def key(master, child):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
+        config = _validation_config(HcuFeatureConfig())
+        patch_vllm_config.validate_and_update_hcu_config(config)
+        assert getattr(get_hcu_config(config), name) == (master == child == "1")
+        return _vllm_hash(config.additional_config)
+
+    off, on, restored = [key("1", value) for value in ("0", "1", "0")]
+    assert off == restored != on
+    assert key("0", "0") == key("0", "1")
+
+
 def test_fused_qwen3_rms_rope_effective_policy_partitions_persistent_cache(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3222,6 +3237,9 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
         "fused_qwen3_rms_rope",
         "qwen4_exp_hc_sp",
         "k3_sp_moe",
+        "vision_rope",
+        "vision_bias",
+        "qwen3_vl_mlp",
         "glm53_kda_cp_head_shard",
         "glm53_pcp_mtp_sync",
         "dp_int8_allgather",

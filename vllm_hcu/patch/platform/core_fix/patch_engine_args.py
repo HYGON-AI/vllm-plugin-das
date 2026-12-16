@@ -691,6 +691,9 @@ def apply_to_module(module: ModuleType) -> bool:
                 "fused_qwen3_rms_rope",
                 "qwen4_exp_hc_sp",
                 "k3_sp_moe",
+                "vision_rope",
+                "vision_bias",
+                "qwen3_vl_mlp",
                 "dp_int8_allgather",
             ) or (
                 name in (

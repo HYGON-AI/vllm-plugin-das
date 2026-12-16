@@ -31,3 +31,32 @@ def test_qwen3_vl_mlp(k, n):
         assert actual.dtype == x.dtype
         ref = x.float() @ weight.float()
         assert (actual.float() - ref).norm() < 0.003 * ref.norm()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_or_incompatible_boltops(monkeypatch, caplog, missing):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_hcu.model_executor.layers import qwen3_vl_mlp as mlp
+
+    module = None if missing else SimpleNamespace(gemm_a16w16=lambda x, w: None)
+    monkeypatch.setitem(sys.modules, "boltops.gemm", module)
+    monkeypatch.setattr(mlp, "_TILES", {(8, 4): {16: (16, 64, 64, 1, 4)}})
+    monkeypatch.setattr(mlp, "on_gfx946", lambda: True)
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    monkeypatch.setattr(mlp, "get_current_vllm_config_or_none", lambda: cfg)
+    mlp._bolt_gemm.cache_clear()
+    try:
+        assert mlp.enabled()
+        assert caplog.text.count("using torch.matmul") == 1
+        w = torch.randn(8, 4)
+        for rows in (17, 16, 16):
+            x = torch.randn(rows, 8)
+            torch.testing.assert_close(mlp.project(x, w), x @ w)
+        assert caplog.text.count("using torch.matmul") == 1
+    finally:
+        mlp._bolt_gemm.cache_clear()

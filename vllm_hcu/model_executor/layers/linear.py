@@ -3,7 +3,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
-import os
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
@@ -218,12 +217,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         super().__init__()
         self._bolt_gemm = select_bolt_gemm(current_platform)
         self._vl_mlp = None
-        if os.getenv("VLLM_HCU_QWEN3_VL_MLP") == "1":
+        if henvs.qwen3_vl_mlp_enabled():
             from . import qwen3_vl_mlp
 
             if qwen3_vl_mlp.enabled():
                 self._vl_mlp = qwen3_vl_mlp
-        self._vision_bias = os.getenv("VLLM_HCU_VISION_BIAS") == "1"
+        self._vision_bias = henvs.vision_bias_enabled()
 
     def create_weights(
         self,

@@ -31,10 +31,22 @@ def _vision_rope(X, Cos, Sin, Out, length, BLOCK: tl.constexpr):
 
 
 class HcuApplyRotaryEmb(ApplyRotaryEmb):
+    def forward_hip(self, x, cos, sin):
+        # Prefer the fused path for packed vision Q/K even with FlashAttention
+        # installed. Preserve the upstream HIP dispatch for every other input.
+        if self._supports(x, cos, sin):
+            return self._apply_vision_rope(x, cos, sin)
+        return super().forward_hip(x, cos, sin)
+
     def forward_native(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
-        if not (
+        if self._supports(x, cos, sin):
+            return self._apply_vision_rope(x, cos, sin)
+        return super().forward_native(x, cos, sin)
+
+    def _supports(self, x, cos, sin) -> bool:
+        return (
             on_gfx946()
             and self.is_neox_style
             and not self.enable_fp32_compute
@@ -52,9 +64,10 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
             and cos.is_contiguous()
             and sin.is_contiguous()
             and not torch.is_grad_enabled()
-        ):
-            return super().forward_native(x, cos, sin)
+        )
 
+    @staticmethod
+    def _apply_vision_rope(x, cos, sin):
         out = torch.empty_like(x)
         block = 2048
         grid = (triton.cdiv(x.numel() // 2, block),)

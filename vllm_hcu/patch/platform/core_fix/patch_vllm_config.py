@@ -660,6 +660,9 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         # across restarts cannot load the opposite mode's AOT graph (on mode
         # rewires o_proj.reduce_results and registers the hcu_k3_sp_* ops).
         "k3_sp_moe": hcu_envs.k3_sp_moe_enabled(),
+        "vision_rope": hcu_envs.vision_rope_enabled(),
+        "vision_bias": hcu_envs.vision_bias_enabled(),
+        "qwen3_vl_mlp": hcu_envs.qwen3_vl_mlp_enabled(),
         # This changes KDA parameter/state shapes and adds PCP reductions.
         # Freeze the effective mode before hashing, including feature-off.
         # Revalidation of a serialized worker config keeps its frozen value.
