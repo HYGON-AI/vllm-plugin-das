@@ -89,3 +89,10 @@ tokenizer.json 的第一层隔离每组一至三个数字。选择数字后紧�
 下一次启动沿用 P 已有的 prepare_dynamic_indexpool.py，只将 _owned_logits_mask、_topk_live_scores、_indexpool_top511_output 的动态宽度和行跨度改为运行时参数。保留分块大小和固定步长，校验两个原文件与加载器指纹，在本次服务专用 PYTHONPATH 中生成覆盖文件，并保存 dynamic_indexpool.json。没有修改 vLLM 客户端、请求、分词文件、DP 路由、KV 预填或接受率。
 
 127 容器 CPU 检查通过，10 种宽度包括对齐和未对齐情形，结果逐位一致。模拟 1275 种宽度的 Triton 编译键，每个内核从 1275 个降到 1 个，另完成 gfx938 离线编译。记录见 checks/dyn_index/index_test.log 与 checks/dyn_d_cli.log。实际冷启动和预填时间须另计，同一桶下复测才可认定收益。
+
+## 识别 CPU 图提交与跨卡等待
+
+dp_arrivals.py 对齐单机 16 份 Torch trace，按相邻 CPU execute_context 标注划分，比较前一步 host hipGraphLaunch 进入和返回、最后一个 DeepEP kernel 结束、后续五次草稿注意力调用与当步 Gloo 首次收发。没有匹配到足够的事件时相应栏留空。多卡 DeepEP 计数不齐时不比较其结束时刻。dp_arrivals.csv 记录三份此前内部负载的跨卡差值，时间单位为 ms。
+
+- d256_opt03c176 第 2 至 5 步，Gloo 最先和最后出现相差 25.77 至 27.33 ms。上一步进入 hipGraphLaunch 的时间分散在 1.24 至 2.77 ms 内，返回时间却分散到 18.80 至 22.50 ms。最后一次 DeepEP kernel 完成时间分散不到 0.05 ms。观察到的主要偏差出现在主机提交返回和后续草稿阶段。到齐后的收尾区间为 3.49 至 4.07 ms，其中仍包括协议与调度开销。
+- CPU API 时长与 GPU 执行重叠，系统采样也可能增加图回放开销。这些量不能相加推算收益。需要在新负载不打开 profiler 的计分结果中验证收益。历史试验仅把 D 草稿从图切到 eager，短测 TPOT 136.31 降到 134.43 ms，早于主要优化，不足以确定现在的优劣。
