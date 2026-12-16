@@ -66,7 +66,8 @@ the existing public `--hf-overrides` option can carry
 `{"minimax_int8_boltops_fallback":false}`. This keeps AITER, FLASH_ATTN, E5M2,
 Graph, prefix cache and the original limits. It controls the vendor fallback
 only. The FP32 prefix consistency repair is independently **off by default**.
-Use `--hf-overrides '{"minimax_int8_fp32_reduce":true}'` to enable it. To set
+Use `--moe-backend aiter` and `--hf-overrides '{"minimax_int8_fp32_reduce":true}'`
+to enable it. Both `auto` and `triton` keep Core's BF16 reductions. To set
 both options, supply them in the same JSON object. Neither setting alone is an
 accuracy qualification.
 

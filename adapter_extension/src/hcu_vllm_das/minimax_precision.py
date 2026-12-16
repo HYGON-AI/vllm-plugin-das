@@ -18,7 +18,8 @@ def enabled():
     model = getattr(config, 'model_config', None)
     parallel = getattr(config, 'parallel_config', None)
     hf_config = getattr(model, 'hf_config', None)
-    if getattr(hf_config, 'model_type', None) != 'minimax_m2':
+    if (getattr(hf_config, 'model_type', None) != 'minimax_m2'
+            or getattr(getattr(config, 'kernel_config', None), 'moe_backend', None) != 'aiter'):
         return False
     opt_in = getattr(hf_config, 'minimax_int8_fp32_reduce', False)
     if not isinstance(opt_in, bool):

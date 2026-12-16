@@ -10,6 +10,15 @@ def _stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _file_stamp(path):
+    # On Windows stat and fstat can report creation and change time respectively
+    # for st_ctime_ns. Reopen the path to compare two handles to the same file.
+    if os.name == 'nt':
+        with path.open('rb') as stream:
+            return _stamp(os.fstat(stream.fileno()))
+    return _stamp(path.stat())
+
+
 @dataclass(frozen=True)
 class FrozenFiles:
     digest: str
@@ -40,7 +49,7 @@ class FrozenFiles:
                 before = _stamp(os.fstat(stream.fileno()))
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
                 after = _stamp(os.fstat(stream.fileno()))
-            if before != after or _stamp(path.stat()) != after:
+            if before != after or _file_stamp(path) != after:
                 raise RuntimeError('INT8 provider changed during identity capture')
             records.append((label, digest))
             stamps.append((str(path), after, digest))

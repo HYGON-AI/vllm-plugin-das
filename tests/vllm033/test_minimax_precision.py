@@ -21,6 +21,7 @@ def scoped_config(monkeypatch):
             weights=weights, input_activations=activations))),
     )
     config = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend='aiter'),
         model_config=SimpleNamespace(hf_config=hf_config,
             quantization='compressed-tensors', dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
@@ -38,6 +39,14 @@ def scoped_config(monkeypatch):
 
 def test_fp32_reduction_defaults_off(scoped_config):
     del scoped_config.model_config.hf_config.minimax_int8_fp32_reduce
+    assert not precision.enabled()
+
+
+@pytest.mark.parametrize('backend', ('auto', 'triton', None))
+def test_other_backends_skip_minimax_opt_in(scoped_config, monkeypatch, backend):
+    scoped_config.kernel_config.moe_backend = backend
+    monkeypatch.setattr(int8_activation, 'require_published',
+                        lambda: pytest.fail('unexpected AITER dependency'))
     assert not precision.enabled()
 
 

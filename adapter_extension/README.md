@@ -564,9 +564,11 @@ The historical complete candidate scores 150/164 HumanEval versus the fresh v0.2
 152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat
 comparison also fails. Keep this candidate unqualified for release.
 MiniMax uses the original BF16 TP reductions by default. For cold/warm prefix
-consistency, opt in with `--hf-overrides '{"minimax_int8_fp32_reduce":true}'`.
-This promotes only qualified attention/MoE reductions to FP32, independently of
-the BoltOps fallback, retaining BF16 outputs. On gfx936, if another extension
+consistency, select `--moe-backend aiter` and opt in with
+`--hf-overrides '{"minimax_int8_fp32_reduce":true}'`. This promotes only qualified
+attention/MoE reductions to FP32, independently of the BoltOps fallback, retaining
+BF16 outputs. Switching to `auto` or `triton` restores Core's BF16 reductions even
+if the override is still set. On gfx936, if another extension
 owns either `RowParallelLinear` or `MoERunner`, both MiniMax overrides are skipped
 and AITER INT8 remains available. Requesting FP32 on a qualified MiniMax AITER
 deployment then fails at expert construction and names the conflicting layer.

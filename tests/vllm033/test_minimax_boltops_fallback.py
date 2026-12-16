@@ -418,6 +418,9 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
     (root / 'kernel.py').write_text('changed')
     with pytest.raises(RuntimeError, match='files changed'):
         frozen.validate()
+    refreshed = FrozenFiles.capture(files)
+    assert refreshed.digest != frozen.digest
+    refreshed.validate()
 
 
 @pytest.mark.parametrize('layout', ['missing', 'module', 'namespace'])
@@ -460,6 +463,8 @@ def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path,
 @pytest.mark.parametrize('guarded', [False, True, 'deferred', 'union'])
 def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path, discovery,
                                                          guarded_function, guarded):
+    from test_minimax_boltops_fallback_hcu import _vendor_reference
+
     root = tmp_path / 'boltops'
     root.mkdir()
     (root / '__init__.py').touch()
@@ -469,8 +474,11 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     (root / 'kernel.py').touch()
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
 
+    calls = []
+
     def kernel(hidden_states, topk_weights, inplace=True, no_combine=True,
                routed_scaling_factor=2.0, is_gated=True, gemm1_limit=1.0, **kwargs):
+        calls.append(dict(hidden_states=hidden_states, topk_weights=topk_weights, **kwargs))
         if isinstance(guarded, str):
             assert is_gated is None and gemm1_limit is None
         if inplace:
@@ -507,9 +515,20 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
     original = hidden.clone()
     weights = torch.tensor([[.25, .5], [.125, .25]])
-    output = dispatch._triton_fallback(hidden_states=hidden, w1=None, w2=None,
-        topk_weights=weights, topk_ids=None, activation='silu', global_num_experts=256,
-        expert_map=None, quant_config=quant_config(), implementation=prepared)
+    inputs = dict(hidden_states=hidden, w1=torch.ones(1), w2=torch.zeros(1),
+                  topk_weights=weights, topk_ids=torch.tensor([[0, 1], [1, 0]]),
+                  expert_map=torch.arange(256, dtype=torch.int32))
+    quant = quant_config()
+    quant.w1_scale, quant.w2_scale = torch.tensor([.5]), torch.tensor([.25])
+    output = dispatch._triton_fallback(**inputs, activation='silu', global_num_experts=256,
+                                      quant_config=quant, implementation=prepared)
+    eager = _vendor_reference(prepared, **inputs, w1_scale=quant.w1_scale, w2_scale=quant.w2_scale)
+    production, reference = calls
+    for name in ('hidden_states', 'topk_weights', 'topk_ids', 'expert_map'):
+        live, private = production.pop(name), reference.pop(name)
+        assert torch.equal(live, private) and live.data_ptr() != private.data_ptr()
+    assert production == reference
+    assert torch.equal(eager, output)
     assert torch.equal(hidden, original)
     assert output.shape == hidden.shape
     assert torch.equal(output, original * weights.sum(1, keepdim=True))

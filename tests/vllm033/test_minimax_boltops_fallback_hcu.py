@@ -9,6 +9,22 @@ import pytest
 pytestmark = pytest.mark.hcu
 
 
+def _vendor_reference(prepared, *, hidden_states, w1, w2, topk_weights, topk_ids,
+                      expert_map, w1_scale, w2_scale):
+    """Call BoltOps directly with the EP8 contract and private replay inputs."""
+    return prepared.function(
+        hidden_states=hidden_states.clone(), w1=w1, w2=w2,
+        topk_weights=topk_weights.clone(), topk_ids=topk_ids.clone(),
+        activation='silu', apply_router_weight_on_input=False,
+        use_fp8_w8a8=False, use_int8_w8a8=True, use_int8_w8a16=False,
+        use_int4_w4a16=False, per_channel_quant=True,
+        global_num_experts=256, expert_map=expert_map.clone(),
+        w1_scale=w1_scale, w2_scale=w2_scale, w1_zp=None, w2_zp=None,
+        a1_scale=None, a2_scale=None, block_shape=None,
+        **prepared.options,
+    )
+
+
 @pytest.mark.parametrize('tokens', [1, 8, 16, 128, 1024])
 def test_whole_call_matches_vendor_and_changed_input_graph(tokens):
     if os.environ.get('HCU_VLLM033_AITER_INT8_LIVE') != '1':
@@ -56,9 +72,11 @@ def test_whole_call_matches_vendor_and_changed_input_graph(tokens):
                        .reshape(tokens, 8).add(wave * 7) % 32))
             ids[:, ::2] = 0
         original_input = hidden.clone()
-        eager = prepared.function(hidden, weight_up, weight_down, weights, ids,
-            use_int8_w8a8=True, per_channel_quant=True, global_num_experts=256,
-            expert_map=mapping, w1_scale=scale_up, w2_scale=scale_down)
+        eager = _vendor_reference(
+            prepared, hidden_states=hidden, w1=weight_up, w2=weight_down,
+            topk_weights=weights, topk_ids=ids, expert_map=mapping,
+            w1_scale=scale_up, w2_scale=scale_down,
+        )
         graph.replay()
         torch.cuda.synchronize()
         assert torch.isfinite(output).all()
