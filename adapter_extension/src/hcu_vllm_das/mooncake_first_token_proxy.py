@@ -18,6 +18,7 @@ from .first_token import (
     FIRST_TOKEN_KEY,
     FIRST_TOKEN_SSE_KEY,
     FIRST_TOKEN_VERSION,
+    FORCE_USAGE_KEY,
     seed_token,
 )
 
@@ -76,6 +77,7 @@ def eligible(endpoint, data):
                 "use_beam_search",
                 "return_token_offsets",
                 "return_routed_experts",
+                "return_weight_versions",
                 "bad_words",
             )
         )
@@ -220,6 +222,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         if data.get("return_token_ids"):
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
+        force_usage = handoff.get(FORCE_USAGE_KEY) is True
         chunk = dict(identity, object="text_completion", choices=[first_choice])
         # Detokenization can hide a sampled special token or buffer a partial
         # UTF-8 character. Identify the generated token without requiring clients
@@ -233,7 +236,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             chunk["usage"] = result["usage"]
         yield _sse(chunk)
         if finished:
-            if options.get("include_usage"):
+            if options.get("include_usage") or force_usage:
                 yield _sse(
                     dict(
                         identity,
@@ -258,38 +261,105 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
         ) as response:
             response.raise_for_status()
             decoder_acknowledged = False
+            saw_terminal_choice = False
+            forwarded_error = False
+            expected_ack = {
+                key: handoff[key]
+                for key in ("version", "token_id", "prompt_tokens")
+            }
             # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
                     continue
                 payload = line[6:]
                 if payload == "[DONE]":
+                    if not forwarded_error:
+                        if not decoder_acknowledged:
+                            raise ValueError(
+                                "Decoder ended before acknowledging HCU "
+                                "first-token handoff"
+                            )
+                        if not saw_terminal_choice:
+                            raise RuntimeError(
+                                "Decoder ended before emitting a terminal "
+                                "completion choice"
+                            )
                     yield "data: [DONE]\n\n"
                     return
                 chunk = json.loads(payload)
-                if "error" not in chunk:
-                    if not decoder_acknowledged and chunk.get("choices"):
-                        ack = chunk.pop(FIRST_TOKEN_KEY, None)
-                        expected = {
-                            key: handoff[key]
+                if "error" in chunk:
+                    forwarded_error = True
+                    yield _sse(chunk)
+                    continue
+                if (
+                    not decoder_acknowledged
+                    and not chunk.get("choices")
+                    and FIRST_TOKEN_KEY in chunk
+                ):
+                    ack = chunk.pop(FIRST_TOKEN_KEY, None)
+                    if isinstance(ack, dict) and ack.get("output_budget") == 1:
+                        ack_identity = {
+                            key: ack.get(key)
                             for key in ("version", "token_id", "prompt_tokens")
                         }
-                        if ack != expected:
+                        if ack_identity != expected_ack:
                             raise ValueError(
                                 "Decoder lacks HCU first-token support; "
                                 "upgrade D before enabling the proxy"
                             )
                         decoder_acknowledged = True
-                        # Transfer P-side cleanup ownership only after D proves
-                        # it accepted the handoff with a valid first-token ack.
-                        decode_owns_transfer = True
-                    chunk.update(identity)
-                    for choice in chunk.get("choices", []):
-                        # Prompt IDs were already sent with P's first chunk.
-                        choice.pop("prompt_token_ids", None)
-                    if chunk.get("usage") is not None:
-                        chunk["usage"]["completion_tokens"] += 1
-                        chunk["usage"]["total_tokens"] += 1
+                        saw_terminal_choice = True
+                        # D closed result_generator before EngineCore admission,
+                        # so D never pulled P's KV; keep decode_owns_transfer=False
+                        # so finally releases P.
+                        yield _sse(
+                            dict(
+                                identity,
+                                object="text_completion",
+                                choices=[
+                                    {
+                                        "index": 0,
+                                        "text": "",
+                                        "logprobs": None,
+                                        "finish_reason": "length",
+                                    }
+                                ],
+                            )
+                        )
+                        if (
+                            options.get("include_usage")
+                            or force_usage
+                            or ack.get(FORCE_USAGE_KEY) is True
+                        ):
+                            yield _sse(
+                                dict(
+                                    identity,
+                                    object="text_completion",
+                                    choices=[],
+                                    usage=result["usage"],
+                                )
+                            )
+                        continue
+                if not decoder_acknowledged and chunk.get("choices"):
+                    ack = chunk.pop(FIRST_TOKEN_KEY, None)
+                    if ack != expected_ack:
+                        raise ValueError(
+                            "Decoder lacks HCU first-token support; "
+                            "upgrade D before enabling the proxy"
+                        )
+                    decoder_acknowledged = True
+                    # Transfer P-side cleanup ownership only after D proves
+                    # it accepted the handoff with a valid first-token ack.
+                    decode_owns_transfer = True
+                chunk.update(identity)
+                for choice in chunk.get("choices", []):
+                    # Prompt IDs were already sent with P's first chunk.
+                    choice.pop("prompt_token_ids", None)
+                    if choice.get("finish_reason") is not None:
+                        saw_terminal_choice = True
+                if chunk.get("usage") is not None:
+                    chunk["usage"]["completion_tokens"] += 1
+                    chunk["usage"]["total_tokens"] += 1
                 yield _sse(chunk)
             raise RuntimeError("Decoder stream ended without [DONE]")
     except Exception as exc:

@@ -16,6 +16,7 @@ from __future__ import annotations
 FIRST_TOKEN_KEY = "hcu_mooncake_pd_first_token"
 FIRST_TOKEN_SSE_KEY = "hcu_first_token"
 FIRST_TOKEN_VERSION = 1
+FORCE_USAGE_KEY = "force_include_usage"
 
 
 def handoff_params(params):

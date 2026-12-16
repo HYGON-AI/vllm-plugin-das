@@ -428,6 +428,50 @@ def test_ep16_sm84_mnvl_non_block_bf16_capacity(monkeypatch, initial_mib):
         assert manager.num_sms == Buffer.num_sms == 84
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected_uses_rdma"),
+    [
+        ("1", False),
+        ("true", False),
+        ("t", False),
+        ("T", False),
+        ("yes", False),
+        ("y", False),
+        ("Y", False),
+        ("on", False),
+        (" t ", False),
+        ("0", True),
+        ("false", True),
+        ("f", True),
+        ("F", True),
+        ("no", True),
+        ("n", True),
+        ("N", True),
+        ("off", True),
+        ("", True),
+        ("   ", True),
+    ],
+)
+def test_uses_rdma_matches_deepep_mnvl_bool_parser(
+    monkeypatch, raw, expected_uses_rdma
+):
+    monkeypatch.setenv("DEEP_EP_NORMAL_MNVL", raw)
+    assert deepep_ht_sm._uses_rdma({"num_rdma_bytes": 256 << 20}) is expected_uses_rdma
+    assert (
+        deepep_ht_sm._uses_rdma(
+            {"num_rdma_bytes": 256 << 20, "low_latency_mode": True}
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("raw", ["2", "maybe", "enabled"])
+def test_uses_rdma_rejects_invalid_deepep_mnvl_bool(monkeypatch, raw):
+    monkeypatch.setenv("DEEP_EP_NORMAL_MNVL", raw)
+    with pytest.raises(ValueError, match="DEEP_EP_NORMAL_MNVL"):
+        deepep_ht_sm._uses_rdma({"num_rdma_bytes": 256 << 20})
+
+
 @pytest.mark.parametrize("key", ["num_nvl_bytes", "num_rdma_bytes"])
 def test_internode_rejects_oversized_configured_buffers(key):
     config = _EP16Config(48, 128)

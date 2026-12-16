@@ -53,6 +53,9 @@ from fastapi.responses import StreamingResponse
 from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
 
 
+_READINESS_PROBE_TIMEOUT_S = 5.0
+
+
 def maybe_wrap_ipv6_address(address: str) -> str:
     try:
         ipaddress.IPv6Address(address)
@@ -77,7 +80,9 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
         while True:
             try:
                 # Wait for prefill service to be ready
-                response = await prefill_client["client"].get("/health")
+                response = await prefill_client["client"].get(
+                    "/health", timeout=_READINESS_PROBE_TIMEOUT_S
+                )
                 response.raise_for_status()
 
                 # The bootstrap /query has to be retried together with
@@ -86,7 +91,8 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
                 # proxy permanently un-ready (every request answered 503 until
                 # the proxy was restarted by hand).
                 response = await prefill_client["client"].get(
-                    prefill_client["bootstrap_addr"] + "/query"
+                    prefill_client["bootstrap_addr"] + "/query",
+                    timeout=_READINESS_PROBE_TIMEOUT_S,
                 )
                 response.raise_for_status()
                 data = response.json()
@@ -298,6 +304,38 @@ def get_next_client(app, service_type: str):
         raise ValueError(f"Unknown service type: {service_type}")
 
 
+def _validate_single_request(api: str, req_data: Any) -> None:
+    """Reject multi-request fan-out that would share one transfer_id across sub-requests."""
+    if not isinstance(req_data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    for field in ("n", "best_of"):
+        value = req_data.get(field)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value != 1
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Mooncake PD proxy only supports {field}=1 per request "
+                    f"(got {value!r})"
+                ),
+            )
+    if api == "/v1/completions":
+        prompt = req_data.get("prompt")
+        if (
+            isinstance(prompt, list)
+            and len(prompt) > 1
+            and not all(
+                isinstance(item, int) and not isinstance(item, bool)
+                for item in prompt
+            )
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Mooncake PD proxy only supports a single prompt per request",
+            )
+
+
 async def send_request_to_service(
     client_info: dict, dp_rank: int, endpoint: str, req_data: dict, request_id: str
 ):
@@ -316,6 +354,15 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
+    min_tokens = req_data.get("min_tokens")
+    if isinstance(min_tokens, int) and not isinstance(min_tokens, bool) and min_tokens > 1:
+        req_data["min_tokens"] = 1
+    # Ordinary PD discards P's dummy token; force length-capped completion so
+    # MooncakeConnectorScheduler always registers the KV send task even when
+    # the placeholder token matches client stop criteria or EOS.
+    req_data["ignore_eos"] = True
+    req_data.pop("stop", None)
+    req_data.pop("stop_token_ids", None)
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
         "X-Request-Id": request_id,
@@ -400,6 +447,7 @@ async def _stream_guarded_by_prefill(
     """
     agen = chunks.__aiter__()
     chunk_task: asyncio.Future | None = None
+    decode_completed = False
     try:
         while True:
             if not prefill_task.done():
@@ -421,6 +469,7 @@ async def _stream_guarded_by_prefill(
             try:
                 chunk = await chunk_task if chunk_task is not None else await agen.__anext__()
             except StopAsyncIteration:
+                decode_completed = True
                 return
             chunk_task = None
             yield chunk
@@ -431,6 +480,10 @@ async def _stream_guarded_by_prefill(
                 await chunk_task
         with suppress(BaseException):
             await agen.aclose()
+        if not decode_completed and not prefill_task.done():
+            prefill_task.cancel()
+            with suppress(BaseException):
+                await prefill_task
 
 
 async def _handle_completions(api: str, request: Request):
@@ -439,6 +492,7 @@ async def _handle_completions(api: str, request: Request):
 
     try:
         req_data = await request.json()
+        _validate_single_request(api, req_data)
         request_id = str(uuid.uuid4())
 
         # Get the next prefill client in round-robin fashion
@@ -488,6 +542,8 @@ async def _handle_completions(api: str, request: Request):
 
         return StreamingResponse(generate_stream(), media_type="application/json")
 
+    except HTTPException:
+        raise
     except Exception as e:
         import sys
         import traceback

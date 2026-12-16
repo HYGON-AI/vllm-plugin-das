@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 from importlib import import_module
 import logging
+import os
 from types import ModuleType
 
 from .environment import _MASTER_SWITCH, _flag, deepep_num_sms
@@ -35,11 +36,28 @@ class DeepEPHTSMCompatibilityError(RuntimeError):
     """Raised when vLLM's DeepEP HT seam changes unexpectedly."""
 
 
+_DEEPEP_TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+_DEEPEP_FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off", ""})
+
+
+def _deepep_env_bool(name: str, *, default: bool = False) -> bool:
+    """Match DeepEP's _get_env_bool() without altering plugin switch semantics."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in _DEEPEP_TRUE_VALUES:
+        return True
+    if normalized in _DEEPEP_FALSE_VALUES:
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {raw!r}")
+
+
 def _uses_rdma(kwargs: dict) -> bool:
     """Normal MNVL keeps Core's requested RDMA size but skips the RDMA buffer."""
     return kwargs.get("num_rdma_bytes", 0) > 0 and (
         kwargs.get("low_latency_mode", False)
-        or not _flag("DEEP_EP_NORMAL_MNVL", default=False)
+        or not _deepep_env_bool("DEEP_EP_NORMAL_MNVL", default=False)
     )
 
 

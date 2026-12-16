@@ -28,6 +28,7 @@ from .environment import _MASTER_SWITCH, _flag
 from .first_token import (
     FIRST_TOKEN_KEY,
     FIRST_TOKEN_VERSION,
+    FORCE_USAGE_KEY,
     handoff_params,
     seed_output_state,
     seed_token,
@@ -218,16 +219,55 @@ def apply_completion_serving(module: ModuleType | None = None) -> bool:
         ("self", "request", "engine_inputs", "result_generator"),
     )
 
+    get_max_tokens = getattr(target, "get_max_tokens", None)
+
     @functools.wraps(original)
-    async def stream(self, request, *args, **kwargs):
+    async def stream(self, request, engine_inputs, result_generator, *args, **kwargs):
         if not _flag(_MASTER_SWITCH, default=True):
-            async for chunk in original(self, request, *args, **kwargs):
+            async for chunk in original(
+                self, request, engine_inputs, result_generator, *args, **kwargs
+            ):
                 yield chunk
             return
         params = getattr(request, "kv_transfer_params", None)
         handoff = handoff_params(params)
         pending_ack = bool(handoff is not None and params.get("do_remote_prefill"))
-        chunks = original(self, request, *args, **kwargs)
+        if pending_ack and callable(get_max_tokens) and engine_inputs:
+            model_config = getattr(self, "model_config", None)
+            extract_prompt_len = getattr(self, "_extract_prompt_len", None)
+            if model_config is not None and callable(extract_prompt_len):
+                max_tokens = get_max_tokens(
+                    model_config.max_model_len,
+                    getattr(request, "max_tokens", None),
+                    extract_prompt_len(engine_inputs[0]),
+                    getattr(self, "default_sampling_params", None),
+                    getattr(self, "override_max_tokens", None),
+                    truncate_prompt_tokens=getattr(
+                        request, "truncate_prompt_tokens", None
+                    ),
+                )
+                if max_tokens == 1:
+                    # D's effective budget is already consumed by P's first token.
+                    # Close result_generator before iteration so D never admits it.
+                    if result_generator is not None and hasattr(
+                        result_generator, "aclose"
+                    ):
+                        await result_generator.aclose()
+                    marker = {
+                        key: handoff[key]
+                        for key in ("version", "token_id", "prompt_tokens")
+                    }
+                    marker["output_budget"] = 1
+                    if getattr(self, "enable_force_include_usage", False):
+                        marker[FORCE_USAGE_KEY] = True
+                    yield "data: " + json.dumps(
+                        {FIRST_TOKEN_KEY: marker}, ensure_ascii=False
+                    ) + "\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+        chunks = original(
+            self, request, engine_inputs, result_generator, *args, **kwargs
+        )
         try:
             async for chunk in chunks:
                 if (
@@ -250,6 +290,29 @@ def apply_completion_serving(module: ModuleType | None = None) -> bool:
                 yield chunk
         finally:
             await chunks.aclose()
+
+    orig_create = getattr(serving, "create_completion", None)
+    if callable(orig_create) and not getattr(orig_create, _COMPLETION_WRAPPER, False):
+
+        @functools.wraps(orig_create)
+        async def create_completion(self, request, *args, **kwargs):
+            response = await orig_create(self, request, *args, **kwargs)
+            if not _flag(_MASTER_SWITCH, default=True):
+                return response
+            params = getattr(request, "kv_transfer_params", None) or {}
+            if (
+                FIRST_TOKEN_KEY in params
+                and params.get("do_remote_decode")
+                and getattr(self, "enable_force_include_usage", False)
+            ):
+                handoff = handoff_params(getattr(response, "kv_transfer_params", None))
+                if handoff is not None:
+                    handoff[FORCE_USAGE_KEY] = True
+            return response
+
+        setattr(create_completion, _COMPLETION_WRAPPER, True)
+        serving._hcu_original_create_completion = orig_create
+        serving.create_completion = create_completion
 
     setattr(stream, _COMPLETION_WRAPPER, True)
     serving._hcu_original_completion_stream_generator = original

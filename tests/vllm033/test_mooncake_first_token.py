@@ -864,18 +864,22 @@ def test_proxy_script_imports_first_token_bridge(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mode", "expect_release"),
+    ("mode", "expect_release", "expect_errors"),
     [
-        ("http_200_sse_error", True),
-        ("http_200_empty_stream", True),
-        ("http_200_immediate_done", True),
-        ("http_200_missing_ack", True),
-        ("http_500", True),
-        ("http_200_valid_ack", False),
+        ("http_200_sse_error", True, 1),
+        ("http_200_empty_stream", True, 1),
+        ("http_200_immediate_done", True, 1),
+        ("http_200_usage_only_then_done", True, 1),
+        ("http_200_missing_ack", True, 1),
+        ("http_200_ack_without_terminal_choice", False, 1),
+        ("http_500", True, 1),
+        ("http_200_valid_ack", False, 0),
+        ("http_200_valid_ack_stop_then_usage", False, 0),
+        ("http_200_effective_one_token_budget", True, 0),
     ],
 )
 def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
-    mode, expect_release
+    mode, expect_release, expect_errors
 ):
     prompt_ids = [10, 20, 30]
     first_tid = 248046
@@ -929,6 +933,47 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
             return _FakeResponse(status=200, lines=[])
         if mode == "http_200_immediate_done":
             return _FakeResponse(status=200, lines=["data: [DONE]"])
+        if mode == "http_200_usage_only_then_done":
+            usage_chunk = {
+                "id": "cmpl-d",
+                "created": 99,
+                "model": "qwen38-next",
+                "object": "text_completion",
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3},
+            }
+            return _FakeResponse(
+                status=200, lines=[f"data: {json.dumps(usage_chunk)}", "data: [DONE]"]
+            )
+        if mode == "http_200_ack_without_terminal_choice":
+            chunk = {
+                "id": "cmpl-d",
+                "created": 99,
+                "model": "qwen38-next",
+                "object": "text_completion",
+                "choices": [{"index": 0, "text": " ok", "finish_reason": None}],
+                ft.FIRST_TOKEN_KEY: {
+                    "version": 1,
+                    "token_id": first_tid,
+                    "prompt_tokens": 3,
+                },
+            }
+            return _FakeResponse(
+                status=200, lines=[f"data: {json.dumps(chunk)}", "data: [DONE]"]
+            )
+        if mode == "http_200_effective_one_token_budget":
+            budget_ack = {
+                ft.FIRST_TOKEN_KEY: {
+                    "version": 1,
+                    "token_id": first_tid,
+                    "prompt_tokens": 3,
+                    "output_budget": 1,
+                    ft.FORCE_USAGE_KEY: True,
+                }
+            }
+            return _FakeResponse(
+                status=200, lines=[f"data: {json.dumps(budget_ack)}", "data: [DONE]"]
+            )
         if mode == "http_200_missing_ack":
             chunk = {
                 "id": "cmpl-d",
@@ -950,7 +995,19 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
                 "prompt_tokens": 3,
             },
         }
-        return _FakeResponse(status=200, lines=[f"data: {json.dumps(chunk)}", "data: [DONE]"])
+        lines = [f"data: {json.dumps(chunk)}"]
+        if mode == "http_200_valid_ack_stop_then_usage":
+            usage_chunk = {
+                "id": "cmpl-d",
+                "created": 99,
+                "model": "qwen38-next",
+                "object": "text_completion",
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+            lines.append(f"data: {json.dumps(usage_chunk)}")
+        lines.append("data: [DONE]")
+        return _FakeResponse(status=200, lines=lines)
 
     p_client = _FakeClient(post_handler=p_post)
     d_client = _FakeClient(post_handler=d_post, stream_handler=d_stream)
@@ -973,7 +1030,18 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
             await asyncio.gather(*list(proxy_ft._cleanup_tasks))
         return events
 
-    asyncio.run(run())
+    events = asyncio.run(run())
+    assert events[-1] == "data: [DONE]\n\n"
+    payloads = [json.loads(ev[6:]) for ev in events[:-1]]
+    error_events = [p for p in payloads if "error" in p]
+    assert len(error_events) == expect_errors
+    if mode == "http_200_effective_one_token_budget":
+        assert payloads[1]["choices"][0]["finish_reason"] == "length"
+        assert payloads[2]["usage"] == {
+            "prompt_tokens": 3,
+            "completion_tokens": 1,
+            "total_tokens": 4,
+        }
     if expect_release:
         assert release_calls == ["req-ack-test-release"]
     else:
@@ -1094,3 +1162,177 @@ def test_auto_selected_v2_runner_with_unset_env_succeeds(monkeypatch):
     sched_v1.vllm_config = SimpleNamespace(use_v2_model_runner=False)
     with pytest.raises(ValueError, match="V2 model runner"):
         sched_v1.on_new_request(req_v1)
+
+
+def test_proxy_excludes_return_weight_versions(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+    base = {"model": "qwen4", "prompt": "hi", "stream": True, "max_tokens": 8}
+    assert proxy_ft.eligible("/v1/completions", base) is True
+    assert (
+        proxy_ft.eligible(
+            "/v1/completions", dict(base, return_weight_versions=True)
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_forced_usage_propagated_from_producer_when_finishing_on_p(
+    monkeypatch, terminal
+):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+
+    # 1. OpenAIServingCompletion.create_completion stamps FORCE_USAGE_KEY on P.
+    class _FakePServing:
+        enable_force_include_usage = True
+
+        async def create_completion(self, request, *args, **kwargs):
+            return SimpleNamespace(
+                kv_transfer_params={
+                    ft.FIRST_TOKEN_KEY: {
+                        "version": 1,
+                        "prompt_tokens": 3,
+                        "token_id": 7,
+                        "terminal": terminal,
+                    }
+                }
+            )
+
+        async def completion_stream_generator(
+            self, request, engine_inputs, result_generator, *args, **kwargs
+        ):
+            yield "data: [DONE]\n\n"
+
+    mod = ModuleType(mft.COMPLETION_SERVING_MODULE)
+    mod.OpenAIServingCompletion = _FakePServing
+    assert mft.apply_completion_serving(mod) is True
+    req_p = SimpleNamespace(
+        kv_transfer_params={
+            "do_remote_decode": True,
+            ft.FIRST_TOKEN_KEY: {"version": 1},
+        }
+    )
+    resp = asyncio.run(_FakePServing().create_completion(req_p))
+    assert resp.kv_transfer_params[ft.FIRST_TOKEN_KEY][ft.FORCE_USAGE_KEY] is True
+
+    # 2. Proxy emits final usage chunk when finishing on P even without stream_options.
+    release_calls = []
+
+    def p_post(endpoint, body, headers):
+        return _FakeResponse(
+            json_body={
+                "id": "cmpl-force-usage",
+                "created": 123,
+                "model": "qwen4",
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": "Hi",
+                        "finish_reason": "stop" if terminal else "length",
+                        "prompt_token_ids": [1, 2, 3],
+                        "token_ids": [7],
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                "kv_transfer_params": resp.kv_transfer_params,
+            }
+        )
+
+    def d_post(endpoint, body, headers):
+        release_calls.append(headers["X-Request-Id"])
+        return _FakeResponse(json_body={})
+
+    prefill = {
+        "client": _FakeClient(post_handler=p_post),
+        "bootstrap_addr": "10.0.0.1:18998",
+        "dp_engine_id": {0: "eng-p0"},
+    }
+    decode = {"client": _FakeClient(post_handler=d_post)}
+    req = {
+        "model": "qwen4",
+        "prompt": "hi",
+        "stream": True,
+        "max_tokens": 1 if not terminal else 8,
+    }
+
+    async def run():
+        events = [
+            ev
+            async for ev in proxy_ft.stream_first_token(
+                prefill, 0, decode, "/v1/completions", req, "req-force-usage"
+            )
+        ]
+        if proxy_ft._cleanup_tasks:
+            await asyncio.gather(*list(proxy_ft._cleanup_tasks))
+        return events
+
+    events = asyncio.run(run())
+    assert events[-1] == "data: [DONE]\n\n"
+    payloads = [json.loads(ev[6:]) for ev in events[:-1]]
+    assert len(payloads) == 2
+    assert payloads[1]["choices"] == []
+    assert payloads[1]["usage"] == {
+        "prompt_tokens": 3,
+        "completion_tokens": 1,
+        "total_tokens": 4,
+    }
+    assert release_calls == ([] if terminal else ["req-force-usage-release"])
+
+
+def test_completion_stream_handles_effective_one_token_budget_before_admission(
+    monkeypatch,
+):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    closed = []
+
+    class _FakeResultGen:
+        async def aclose(self):
+            closed.append(True)
+
+    class _FakeDServing:
+        model_config = SimpleNamespace(max_model_len=128)
+        default_sampling_params = None
+        override_max_tokens = 1
+        enable_force_include_usage = True
+        _extract_prompt_len = staticmethod(len)
+
+        async def completion_stream_generator(
+            self, request, engine_inputs, result_generator, *args, **kwargs
+        ):
+            pytest.fail("must not iterate original stream when effective budget is 1")
+            yield ""
+
+    mod = ModuleType(mft.COMPLETION_SERVING_MODULE)
+    mod.OpenAIServingCompletion = _FakeDServing
+    mod.get_max_tokens = lambda *args, **kwargs: 1
+    assert mft.apply_completion_serving(mod) is True
+
+    handoff = {"version": 1, "token_id": 11, "prompt_tokens": 3}
+    req = SimpleNamespace(
+        max_tokens=8,
+        truncate_prompt_tokens=None,
+        kv_transfer_params={"do_remote_prefill": True, ft.FIRST_TOKEN_KEY: handoff},
+    )
+
+    async def collect():
+        return [
+            chunk
+            async for chunk in _FakeDServing().completion_stream_generator(
+                req, [[1, 2, 3]], _FakeResultGen()
+            )
+        ]
+
+    chunks = asyncio.run(collect())
+    assert closed == [True]
+    assert chunks[1] == "data: [DONE]\n\n"
+    payload = json.loads(chunks[0][6:])
+    assert payload == {
+        ft.FIRST_TOKEN_KEY: {
+            "version": 1,
+            "token_id": 11,
+            "prompt_tokens": 3,
+            "output_budget": 1,
+            ft.FORCE_USAGE_KEY: True,
+        }
+    }
