@@ -11,6 +11,8 @@ from pathlib import Path
 
 import torch
 
+from ..qwen4_aiter_ops import prebuilt
+
 _LOG = logging.getLogger(f"vllm.{__name__}")
 
 
@@ -305,16 +307,16 @@ def execute(
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
 
-    fused_sort = _load_moe_map_sort()
+    sort_op = prebuilt(device, "moe_sorting", "moe_map_and_sort_fwd", "moe_map_sort",
+                       "VLLM_HCU_MOE_MAP_SORT_LIB") if os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0" else None
+    fused_sort = None if sort_op or not topk_ids.is_cuda else _load_moe_map_sort()
     default_max_m = "192" if domain <= 128 else "128"
     max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
-    if (
-        fused_sort is not None
-        and m <= max_fused_m
-        and global_num_experts <= 256
-        and domain <= 256
-        and topk_ids.is_cuda
-    ):
+    can_sort = m <= max_fused_m and global_num_experts <= 256 and domain <= 256 and topk_ids.is_cuda
+    if can_sort and sort_op is not None:
+        sort_op(topk_ids, topk_weights, expert_map, ids, weights, experts, positions,
+                count, global_num_experts, domain, block)
+    elif can_sort and fused_sort is not None:
         rc = fused_sort(
             topk_ids.data_ptr(),
             1 if topk_ids.dtype == torch.int64 else 0,
@@ -397,8 +399,17 @@ def execute(
         0,
         0,
     )
-    fused_aq = _load_dpep_act_quant() if output_dtype == torch.bfloat16 else None
-    if fused_aq is not None and routes > 0:
+    use_aq = output_dtype == torch.bfloat16 and first.is_cuda and os.getenv("VLLM_HCU_DPEP_ACT_QUANT", "1") != "0"
+    # AITER rounds differently from Core's two-step quantization. Only opt in
+    # explicitly; keep the existing external library policy for old installs.
+    quant_op = None
+    if use_aq and os.getenv("VLLM_HCU_DPEP_ACT_QUANT") == "1":
+        quant_op = prebuilt(device, "activation", "fused_silu_mul_per_token_quant_int8",
+                            "moe_act_quant_int8", "VLLM_HCU_DPEP_ACT_QUANT_LIB")
+    fused_aq = _load_dpep_act_quant() if use_aq and quant_op is None else None
+    if quant_op is not None and routes > 0:
+        bridge_q, bridge_scale = quant_op(first)
+    elif fused_aq is not None and routes > 0:
         inter = w2.shape[2]
         bridge_q = torch.empty((routes, inter), dtype=torch.int8, device=device)
         bridge_scale = torch.empty((routes, 1), dtype=torch.float32, device=device)
@@ -417,8 +428,11 @@ def execute(
         torch.ops._C.silu_and_mul(activated, first)
         bridge_q, bridge_scale = per_token_quant_int8(activated)
 
-    masked_sum = _load_masked_moe_sum() if (w2.shape[1] & 7) == 0 else None
-    if masked_sum is not None:
+    use_mask = (w2.shape[1] & 7) == 0 and first.is_cuda and os.getenv("VLLM_HCU_MASKED_MOE_SUM", "1") != "0"
+    sum_op = prebuilt(device, "moe_op", "masked_moe_sum", "masked_moe_sum",
+                      "VLLM_HCU_MASKED_MOE_SUM_LIB") if use_mask else None
+    masked_sum = _load_masked_moe_sum() if use_mask and sum_op is None else None
+    if masked_sum is not None or sum_op is not None:
         second = torch.empty((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     else:
         second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
@@ -446,7 +460,7 @@ def execute(
     )
     ipc_sizes = getattr(hidden_states, "_hcu_ipc_sizes", None)
     if (
-        masked_sum is not None
+        (masked_sum is not None or sum_op is not None)
         and ipc_sizes is not None
         and reuse_output
         and output_dtype == torch.bfloat16
@@ -459,7 +473,9 @@ def execute(
         # Defer masked_moe_sum directly into 2-GPU HSW IPC ReduceScatter!
         result._hcu_deferred_moe_sum = (second, topk_ids, expert_map, global_num_experts)
         return result
-    if masked_sum is not None:
+    if sum_op is not None:
+        sum_op(second, topk_ids, expert_map, result, global_num_experts)
+    elif masked_sum is not None:
         rc = masked_sum(
             second.data_ptr(),
             topk_ids.data_ptr(),
