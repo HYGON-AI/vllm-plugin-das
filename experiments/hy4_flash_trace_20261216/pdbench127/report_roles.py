@@ -89,7 +89,10 @@ z=sheet('D 同步窗口','单 D  |  16 卡均有记录的完整步间隔，每�
 a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。P 为 PCP16、EP16、MegaMoE，D 为 DP16、EP16、DeepEP LL、DFly5。P、D 分时独立运行。仅用 127。计分口径以实际使用的 16 卡归一化，TP 为 1。',
     '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
 labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
-        'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'分段分词','segment_psegment_256k_p':'修复与分段分词'}
+        'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'图修复，原分词',
+        'segment_psegment_256k_p':'模板入口实验','segment_pencode_1m_p':'修复与在线分词',
+        'segment_pencode_256k_p':'修复与在线分词','segment_dencode_1m_d':'在线分词',
+        'segment_dencode_256k_d':'在线分词'}
 for path in sorted(root.glob('*/result.json')):
     folder=path.parent
     source=folder.name
@@ -149,6 +152,12 @@ for path in sorted(root.glob('*/result.json')):
             'span','active','gaps1ms','gloo_overlap_ms','MLA','MQA','dispatch','combine',
             'ihc1','ihc2','BF16-fill','copy']])
         row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
+    if source=='segment_psegment_1m_p':
+        row(a,ids+['对照说明','原模板分词开关未命中在线路径，保留图修复和 TOKENIZERS_PARALLELISM=false，作为 1M 第二轮对照。'],height=43)
+    if 'encode_' in source:
+        seen=json.loads((folder/'prompt_activation.json').read_text())
+        assert seen['verified']
+        row(a,ids+['上线校验',' '.join(seen['evidence'])],height=44)
     row(a,ids+['工具原始结果',source+'/result.json'],height=34)
     row(a,ids+['单测时间',result['created_at']],height=32)
 if (root/'incomplete_base256k_p').exists():

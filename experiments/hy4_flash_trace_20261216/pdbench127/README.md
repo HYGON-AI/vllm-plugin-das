@@ -150,3 +150,11 @@ check_retention.py 在 127 容器读每桶回放集第 1、17、33 条，按聊�
 ## 单 D 长输入分词对照准备
 
 1M 并发 20 共两轮。每轮回放前缀命中约 99.9804%，每条平均重算约 60 个输入 token，服务调度排队均不足 0.05 ms。客户端 TTFT 却为 3844 和 4089 ms。独立的 re-touch 每秒完成约 1.65 条，接近生成 524 个 token 时的 1.50 条。需验证服务的长输入处理是否也在限制 D 的正式吞吐。build_dsegment.py 复制原单 D 的本地路由、动态 IndexPool 和客户配置，仅启用与单 P 同源的分段 tokenizer。dsegment_stage.json 固定使用文件。用 run_candidate.py dsegment 1m 检查启动配置，带 --start 才实际启动。必须先确认单 P 的 token 一致性和服务表现。未启用时不会打补丁。
+
+## 实际在线分词路径更正
+
+08:17 启动的 segment_psegment_1m 为模板分词实验。最早的离线检查给 safe_apply_chat_template 传 tokenize=True，但安装的 vLLM 0.33 在 OnlineRenderer.preprocess_chat 里为该模型传入 False。原来检查的代码路径没有在服务端命中。该次保留为图修复后、分词并行度环境变量为 false 的单 P 1M 对照。后续不再使用 psegment 或 dsegment 方案。
+
+parallel_prompt.py 在 HfRenderer 初始绑定异步方法之前接入 _tokenize_prompt。只有严格匹配本次分词器校验、版本及调用参数的长文本才并行分词。包括截断、补齐、返回 offset 及额外特殊符号等情况会保留原方法。首个长输入计算完整 ID 列表并和 vLLM 原实现逐个对照，后续请求不缓存结果。客户请求、模板、工具和模型均保持原样。check_render_path.py 使用 OnlineRenderer.preprocess_chat 和 ChatCompletionRequest，检查两个桶的 P 输入及 D 回放，比较除到达时间之外的完整引擎输入。renderer_path_check.txt 保留单进程离线输出，不能作为服务加速数据。
+
+127 上 bench5 的 after_renderer.py 接收原模板实验未启用且已正常退出的情况。旧控制器会报告 no segment activation。验证工作区状态、全局 STOP、独占锁和 16 卡使用情况后，重新测试 segment_pencode_256k 和 segment_pencode_1m。测后保留最后服务等待下一次交接。对外报告应检查 prompt_activation.json，未验证的实验不记作分词优化。D 将使用独立 dencode 入口保留原先的 KV 路由。

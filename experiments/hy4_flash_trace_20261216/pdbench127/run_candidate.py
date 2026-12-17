@@ -8,6 +8,8 @@ import signal
 import controller as ct
 
 CHOICES={
+   'pencode':('p','HY4_PARALLEL_PROMPT','1'),
+   'dencode':('d','HY4_PARALLEL_PROMPT','1'),
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
    'dsegment':('d','HY4_SEGMENTED_PROMPT','1'),
    'psegment':('p','HY4_SEGMENTED_PROMPT','1'),
@@ -52,7 +54,20 @@ def inventory(fix=False,combined=False):
     return src
 
 
+def verified_prompt(path):
+    src=ct.N/path
+    known=json.loads(Path(__file__).with_name('prompt_sources.json').read_text())[path]
+    live={str(f.relative_to(src)):hashlib.sha256(f.read_bytes()).hexdigest()
+          for f in src.rglob('*') if f.is_file() and f.resolve()==f}
+    entry=src/'vllm' if path=='encode_bin' else src/'bin/vllm'
+    ct.require(src.resolve()==src and live==known and (entry.stat().st_mode & 0o111)
+               and not any(f.is_symlink() for f in src.rglob('*')),'unexpected prompt stage')
+    return src
+
+
 def checked_stage(tag):
+    if tag.startswith('segment_dencode_'):
+        return verified_prompt('dencode_stage')
     variants={'segment_dsegment_':'dsegment_stage',
               'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
@@ -69,6 +84,11 @@ def checked_stage(tag):
     return stage
 
 
+def prompt_env():
+    src=verified_prompt('encode_bin')
+    return prefix_executable(src)
+
+
 def segmented_env():
     src=ct.N/'segment_bin'
     pins = json.loads(Path(__file__).with_name('segment_bin.json').read_text())
@@ -76,6 +96,10 @@ def segmented_env():
             if f.is_file() and f.resolve()==f}
     ct.require(src.resolve()==src and live==pins and len(list(src.iterdir()))==len(live),
                'Unreviewed parallel tokenizer')
+    return prefix_executable(src)
+
+
+def prefix_executable(src):
     # Preserve the original container PATH; prepend the isolated vllm executable.
     path=ct.subprocess.check_output([ct.DOCKER,'exec',ct.CID_NAME,'printenv','PATH'], text=True, timeout=10).strip()
     ct.require('/usr/local/bin' in path.split(':') and all(p.startswith('/') for p in path.split(':')),
@@ -88,7 +112,12 @@ def setup(choice,bucket):
     if choice=='pcompact' and bucket!='1m':
         raise ValueError('compact is qualified only on long inputs')
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
-    if flag=='HY4_SEGMENTED_PROMPT':
+    if flag=='HY4_PARALLEL_PROMPT':
+        if role=='p':
+            opts.update(prompt_env())
+        else:
+            opts['TOKENIZERS_PARALLELISM']='false'
+    elif flag=='HY4_SEGMENTED_PROMPT':
         if role=='p':
             opts.update(segmented_env())
         else:
@@ -114,7 +143,7 @@ def main():
     args=parser.parse_args()
     ct.check_config()
     role,opts=setup(args.choice,args.bucket)
-    prefix='segment_' if 'HY4_SEGMENTED_PROMPT' in opts else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
+    prefix='segment_' if ('HY4_SEGMENTED_PROMPT' in opts or 'HY4_PARALLEL_PROMPT' in opts) else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
     if args.choice=='droute':
         prefix='affinity_'
     if args.choice=='dretain':

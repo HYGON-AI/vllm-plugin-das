@@ -276,6 +276,12 @@ def run_role(mode,name,buckets,options,hold):
             healthy(server,owner)
             rc=command(['/bin/bash',str(N/'trace.sh'),name,mode,str(path)],path/'trace.log',server,owner)
             say('Separate diagnostic profile',name,rc)
+        if options.get('HY4_PARALLEL_PROMPT')=='1':
+            log=path/'services'/(name+'16')/'server.log'
+            lines=[l.strip() for l in log.open(errors='replace') if 'HY4 online prompt IDs verified' in l]
+            save(path/'prompt_activation.json',verified=bool(lines),evidence=lines[:4])
+            say('Online encoder verified',bool(lines))
+            require(bool(lines),'Missing real online encoder evidence')
         if options.get('HY4_SEGMENTED_PROMPT')=='1':
             log=path/'services'/(name+'16')/'server.log'
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))

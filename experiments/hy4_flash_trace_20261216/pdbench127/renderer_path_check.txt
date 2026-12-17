@@ -1,0 +1,12 @@
+tok <class 'vllm.tokenizers.hf.get_cached_tokenizer.<locals>.CachedTokenizer'> True
+HY4 online prompt encoder ready
+HY4 online prompt IDs verified, tokens 306492
+1m _c1.jsonl 306492 [1407, 1138, 187]
+1m _c1.jsonl 306492 [710, 170, 117]
+1m _c7_r2.jsonl 306492 [675, 171, 133]
+1m replay*.jsonl 306493 [673, 169, 128]
+256k _c1.jsonl 103572 [334, 83, 75]
+256k _c1.jsonl 103572 [324, 88, 88]
+256k _c7_r2.jsonl 103572 [313, 87, 76]
+256k replay*.jsonl 103521 [319, 86, 78]
+PASS async preprocessing and fallback

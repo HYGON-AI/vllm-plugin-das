@@ -1,0 +1,18 @@
+{
+  "encode_bin": {
+    "parallel_chat.py": "22639342ce1936f70993130ab73f5d9c64ae2e7c8918fb65ed198b9720dffb23",
+    "parallel_encode.py": "422fb28529fde89cfd8714e9d154b52015a3a13a224c95d3afdeebd01d8d1af1",
+    "parallel_prompt.py": "ea7da55530832529ffff09052a0c3579323f2e635b6435267f382631d2df7ab7",
+    "vllm": "f0ef93e3b6399784254b73e902876f36ecb1e207eca7c6f7bf20118add81ee75"
+  },
+  "dencode_stage": {
+    "bin/local_route.py": "55738aca75b6129d035b42b7fb30b3e69d594109f24d9f8c67020c47b83a8f84",
+    "bin/parallel_chat.py": "22639342ce1936f70993130ab73f5d9c64ae2e7c8918fb65ed198b9720dffb23",
+    "bin/parallel_encode.py": "422fb28529fde89cfd8714e9d154b52015a3a13a224c95d3afdeebd01d8d1af1",
+    "bin/parallel_prompt.py": "ea7da55530832529ffff09052a0c3579323f2e635b6435267f382631d2df7ab7",
+    "bin/vllm": "7eead24245ff48078185e8f64a1667e3e2a0b490ff9bf6ce43248882d3e557c3",
+    "cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+    "d.py": "cd5082b284551ac8eea538a9e8826c325a1cf0283f528d0edc0fc11a0999e04d",
+    "serve_role.py": "98544bd7509849c133cb23fe0f27f31eea04437bd910cb25f73723f3df1dc85c"
+  }
+}
