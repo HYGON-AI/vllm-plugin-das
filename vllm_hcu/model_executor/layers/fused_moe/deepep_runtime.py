@@ -91,7 +91,10 @@ def step5_ht_launch_config(prepare, original, *, combine=False):
     config = type(original)(prepare._hcu_step5_num_sms, send, recv_tokens, 16, 128)
     # A smaller receive queue lets more channels fit the startup allocation.
     # Enforce the conservative BF16-width hint even for FP8 dispatch.
-    if config.get_nvl_buffer_size_hint(4096 * 2, prepare.num_dispatchers_) > prepare.buffer.num_nvl_bytes:
+    hidden_dim = prepare._hcu_step5_hidden_dim
+    if not hidden_dim or hidden_dim < 0:
+        raise ValueError("Step5 DeepEP runtime tuning requires a positive MoE hidden dimension")
+    if config.get_nvl_buffer_size_hint(hidden_dim * 2, prepare.num_dispatchers_) > prepare.buffer.num_nvl_bytes:
         raise ValueError("Step5 DeepEP runtime config exceeds its reserved NVL buffer")
     return config
 
@@ -118,6 +121,8 @@ def configure_step5_ht_kernel(kernel, moe_quant_config, moe_config):
         # custom-op threads need not retain the initialization context.
         prepare._hcu_step5_profile_dbo_output_requested = bool(owner and configured_dbo)
         prepare._hcu_step5_runtime_tuning_allowed = bool(owner)
+        if owner:
+            prepare._hcu_step5_hidden_dim = getattr(moe_config, "hidden_dim", None)
         if owner and configured_dbo and os.environ.get("HCU_STEP5_DEEPEP_DBO_BUFFER_PAIR", "0") == "1":
             single_node_ep8 = (
                 prepare.num_dispatchers_ == 8

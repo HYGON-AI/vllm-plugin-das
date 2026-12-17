@@ -51,6 +51,7 @@ class RuntimeConfigurationTest(unittest.TestCase):
 
         self.prepare = SimpleNamespace(
             buffer=Buffer(), num_dispatchers_=16,
+            _hcu_step5_hidden_dim=4096,
             _hcu_step5_runtime_tuning_allowed=True,
             _hcu_step5_buffer_pair=(object(), object()))
 
@@ -166,6 +167,35 @@ class ConstructionIsolationTest(unittest.TestCase):
         self.assertFalse(prepare._hcu_step5_runtime_tuning_allowed)
         self.assertFalse(prepare._hcu_step5_profile_dbo_output_requested)
         self.assertFalse(hasattr(prepare, "_hcu_step5_buffer_pair"))
+
+    def test_custom_nvl_budget_uses_each_layers_padded_moe_width(self):
+        launch = load_functions("step5_ht_launch_config")["step5_ht_launch_config"]
+
+        class Config:
+            def __init__(self, *args):
+                pass
+
+            def get_nvl_buffer_size_hint(self, row_bytes, ranks):
+                return row_bytes * ranks
+
+        for ranks in (8, 16):
+            for hidden in (3072, 5120):
+                prepare = type("DeepEPHTPrepareAndFinalize", (), {})()
+                prepare.num_dispatchers_ = ranks
+                prepare.buffer = SimpleNamespace()
+                kernel = SimpleNamespace(prepare_finalize=prepare)
+                moe = SimpleNamespace(step5=True, hidden_dim=hidden)
+                with patch.dict(os.environ, {"HCU_STEP5_DEEPEP_PROFILE_DBO_OUTPUT": "1"},
+                                clear=True), patch.dict("sys.modules", self.modules()):
+                    self.configure(kernel, None, moe)
+                prepare._hcu_step5_num_sms = 16
+                for combine in (False, True):
+                    with self.subTest(ranks=ranks, hidden=hidden, combine=combine):
+                        prepare.buffer.num_nvl_bytes = hidden * 2 * ranks
+                        self.assertIsInstance(launch(prepare, Config(), combine=combine), Config)
+                        prepare.buffer.num_nvl_bytes -= 1
+                        with self.assertRaisesRegex(ValueError, "reserved NVL buffer"):
+                            launch(prepare, Config(), combine=combine)
 
     def test_unsupported_ep_group_rejected_before_optional_import_or_allocation(self):
         prepare = type("DeepEPHTPrepareAndFinalize", (), {})()
