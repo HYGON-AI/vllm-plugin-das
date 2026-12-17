@@ -16,6 +16,7 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
+from .agentx_slo import PrefillSLO
 from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
@@ -252,7 +253,7 @@ def _medium_slot(jobs, arrivals, budget, slots, page, now, age, req_slots=None, 
 
 def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=0,
               req_slots=None, misses=None, allow_medium=False,
-              known_hits=None, use_slack=False, fair=False, cohort=False):
+              known_hits=None, use_slack=False, fair=False, cohort=False, slo=None):
     if not isinstance(waiting, FCFSRequestQueue) or not waiting or len(running) > 1:
         return None
     jobs = []
@@ -282,6 +283,11 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
             allow_medium = False
     else:
         allow_medium = False
+    if (slo is not None and (misses or known_hits is None
+                             or budget != 32768 or page != 64 or max_wait != 90
+                             or any(slo.now - arrivals[j[2].request_id][2] >= max_wait
+                                    for j in jobs))):
+        slo = None
     if running:
         active, = running
         if (active.status != RequestStatus.RUNNING or active.priority or active.resumable
@@ -289,6 +295,10 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
                 or not 0 < active.num_computed_tokens < active.num_prompt_tokens):
             return None
         remaining = active.num_prompt_tokens - active.num_computed_tokens
+        if slo is not None and allow_medium and remaining > budget:
+            plan = slo.backfill(jobs, arrivals, known_hits, remaining, slots, req_slots)
+            if plan is not None:
+                return plan
         if spare_medium and remaining > budget:
             # A continuation consuming a full step leaves no natural admission
             # boundary. Only borrow room which does not raise the lower bound on
@@ -335,6 +345,8 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
             req_slots=req_slots, misses=misses, cohort=cohort,
             known_hits=known_hits,
         )
+        if slo is not None and protected_id is None:
+            slo.rescue(jobs, arrivals, known_hits, available, req_slots)
         if protected_id is not None and misses and misses.get(protected_id, 0) >= 2:
             jobs = [job for job in jobs if job[2].request_id == protected_id]
     return [job[2] for job in jobs], cap, reserved, protected_id
@@ -365,6 +377,7 @@ class IndependentScheduler(Scheduler):
         self._spf_slack = self._spf_medium and os.getenv("AX_SPF_SLACK") == "1"
         self._spf_fair = self._spf_slack and os.getenv("AX_SPF_FAIR") == "1"
         self._spf_cohort = self._spf_fair and os.getenv("AX_SPF_COHORT") == "1"
+        self._spf_slo = None
         if self._spf:
             self._spf_max_wait = float(os.getenv("AX_TRA158_WAIT_S", "0"))
             if not 0 <= self._spf_max_wait <= 240:
@@ -377,6 +390,14 @@ class IndependentScheduler(Scheduler):
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
                 raise ValueError("SPF requires a synchronous PCP8 producer with FCFS and prefix probing")
+
+            if os.getenv("AX_SPF_SLO") == "1":
+                if (not self._spf_cohort
+                        or self._spf_max_wait != 90 or self.need_mamba_block_aligned_split
+                        or min(self.max_num_scheduled_tokens,
+                               self.scheduler_config.max_num_batched_tokens) != 32768):
+                    raise ValueError("AX_SPF_SLO requires cohort PCP8, 32K budget and 90s aging")
+                self._spf_slo = PrefillSLO()
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals
@@ -464,6 +485,13 @@ class IndependentScheduler(Scheduler):
         if RequestStatus.is_finished(finished_status):
             arrivals = getattr(self, "_spf_arrivals", None)
             misses = getattr(self, "_spf_aged_misses", None)
+            slo = getattr(self, "_spf_slo", None)
+            if slo is not None:
+                if targets is None:
+                    slo.starts.clear()
+                else:
+                    for rid in targets:
+                        slo.starts.pop(rid, None)
             if targets is None:
                 if arrivals is not None:
                     arrivals.clear()
@@ -493,6 +521,9 @@ class IndependentScheduler(Scheduler):
             request, num_computed_tokens, num_new_tokens)
 
     def schedule(self, throttle_prefills=False):
+        slo = getattr(self, "_spf_slo", None)
+        if slo is not None:
+            slo.begin(time.monotonic())
         if self._prefill_batch_wait and self._should_wait_for_prefill():
             # Allow the engine to ingest the next arrivals. Do not reorder the
             # waiting queue or delay requests which are already holding pages.
@@ -529,7 +560,7 @@ class IndependentScheduler(Scheduler):
                          known_hits=self._spf_arrivals,
                          use_slack=getattr(self, "_spf_slack", False),
                          fair=getattr(self, "_spf_fair", False),
-                         cohort=getattr(self, "_spf_cohort", False))
+                         cohort=getattr(self, "_spf_cohort", False), slo=slo)
         if plan is None:
             return super().schedule(throttle_prefills)
         ordered, cap, reserved, protected_id = plan
@@ -591,7 +622,9 @@ class IndependentScheduler(Scheduler):
         misses = getattr(self, "_spf_aged_misses", None)
         if arrivals or misses:
             for request in output.scheduled_new_reqs:
-                self._spf_arrivals.pop(request.req_id, None)
+                observed = self._spf_arrivals.pop(request.req_id, None)
+                if observed and getattr(self, "_spf_slo", None) is not None:
+                    self._spf_slo.starts[request.req_id] = observed[2]
                 if misses:
                     misses.pop(request.req_id, None)
         # SchedulerOutput is pickled to the local multiprocessing workers.
@@ -623,6 +656,25 @@ class IndependentScheduler(Scheduler):
             from .dsv41.prefill_tokens import compact_prefill_tokens
             compact_prefill_tokens(output.scheduled_new_reqs)
         return super()._update_after_schedule(output)
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        slo = getattr(self, "_spf_slo", None)
+        if slo is None:
+            return super().update_from_output(scheduler_output, model_runner_output)
+        # Synchronous P-only proxy: first sampled output, not admission or a
+        # partial chunk. Core can remove completed requests during this call.
+        tokens = scheduler_output.num_scheduled_tokens
+        tracked = [(rid, self.requests[rid]) for rid in tokens
+                   if rid in slo.starts and rid in self.requests]
+        result = super().update_from_output(scheduler_output, model_runner_output)
+        starts = []
+        for rid, req in tracked:
+            if req.num_output_tokens and rid in slo.starts:
+                starts.append(slo.starts.pop(rid))
+            elif rid not in self.requests:
+                slo.starts.pop(rid, None)
+        slo.observe(time.monotonic(), sum(tokens.values()), starts)
+        return result
 
     def _should_wait_for_prefill(self):
         if (self._pause_state != PauseState.UNPAUSED or self.running or not self.waiting
