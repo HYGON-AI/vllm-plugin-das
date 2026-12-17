@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native BF16 parity for the gfx946 vision rotary kernel."""
+"""FP32 product parity for the gfx946 vision rotary kernel."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,7 +25,12 @@ def test_vision_rope(length, table_dtype):
     x = torch.randn(2, length, 16, 72, device="cuda", dtype=torch.bfloat16)
     angles = torch.randn(length, 36, device="cuda")
     cos, sin = angles.cos().to(table_dtype), angles.sin().to(table_dtype)
-    expected = HcuApplyRotaryEmb.forward_static(x, cos, sin)
+    native = HcuApplyRotaryEmb.forward_static(x, cos, sin)
+    # Preserve the model's BF16 table conversion, round at the final store.
+    a, b = x.float().chunk(2, dim=-1)
+    c = cos.bfloat16().float()[None, :, None, :]
+    s = sin.bfloat16().float()[None, :, None, :]
+    expected = torch.cat((a * c - b * s, b * c + a * s), dim=-1).bfloat16()
     # CustomOp dispatch only needs the compilation settings.
     config = SimpleNamespace(
         compilation_config=CompilationConfig(),
@@ -51,7 +56,7 @@ def test_vision_rope(length, table_dtype):
     strided = x[:, ::2]
     fallback = op(strided, cos[::2], sin[::2])
     assert op._apply_vision_rope.call_count == 2
-    torch.testing.assert_close(fallback, expected[:, ::2], rtol=0, atol=0)
+    torch.testing.assert_close(fallback, native[:, ::2], rtol=0, atol=0)
 
     op.apply_rotary_emb_flash_attn = flash
     op.forward_hip(strided, cos[::2], sin[::2])

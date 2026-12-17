@@ -13,24 +13,30 @@ from vllm_hcu.platforms.hcu import on_gfx946
 
 @triton.jit
 def _vision_rope(X, Cos, Sin, Out, length, BLOCK: tl.constexpr):
-    # [2, length, 16, 72] and a shared [length, 36] lookup table.
     pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     head, col = pair // 36, pair % 36
-    valid = pair < length * 2 * 16 * 36
-    offset = head * 72 + col
-    angle = (head // 16 % length) * 36 + col
-    a = tl.load(X + offset, valid, 0).to(tl.float32)
-    b = tl.load(X + offset + 36, valid, 0).to(tl.float32)
+    valid = pair < length * 1152
+    # Q and K each contain length tokens and share the rotation tables.
+    token = head // 16
+    angle = tl.where(token < length, token, token - length) * 36 + col
+
+    # Adjacent heads access opposite halves first so neighboring half-head
+    # spans land in the same memory instruction. Restore the original operand
+    # order before the FP32 rotation, including signed-zero handling.
+    base = head * 72 + col
+    swap = (head & 1) != 0
+    lo = tl.where(swap, base + 36, base)
+    hi = tl.where(swap, base, base + 36)
     c = tl.load(Cos + angle, valid, 0).to(tl.bfloat16).to(tl.float32)
     s = tl.load(Sin + angle, valid, 0).to(tl.bfloat16).to(tl.float32)
-
-    # Match native BF16 rounding of each product before the add/subtract.
-    ac = (a * c).to(tl.bfloat16).to(tl.float32)
-    bs = (b * s).to(tl.bfloat16).to(tl.float32)
-    bc = (b * c).to(tl.bfloat16).to(tl.float32)
-    a_sin = (a * s).to(tl.bfloat16).to(tl.float32)
-    tl.store(Out + offset, ac - bs, valid)
-    tl.store(Out + offset + 36, bc + a_sin, valid)
+    a = tl.load(X + lo, valid, 0).to(tl.float32)
+    b = tl.load(X + hi, valid, 0).to(tl.float32)
+    x = tl.where(swap, b, a)
+    y = tl.where(swap, a, b)
+    left = x * c - y * s
+    right = y * c + x * s
+    tl.store(Out + lo, tl.where(swap, right, left), valid)
+    tl.store(Out + hi, tl.where(swap, left, right), valid)
 
 
 @ApplyRotaryEmb.register_oot
@@ -90,9 +96,9 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
     @staticmethod
     def _apply_vision_rope(x, cos, sin):
         out = torch.empty_like(x)
-        block = 2048
+        block, warps = (512, 2) if x.shape[1] == 784 else (2048, 8)
         grid = (triton.cdiv(x.numel() // 2, block),)
-        _vision_rope[grid](x, cos, sin, out, x.shape[1], BLOCK=block, num_warps=8)
+        _vision_rope[grid](x, cos, sin, out, x.shape[1], BLOCK=block, num_warps=warps)
         return out
 
 
