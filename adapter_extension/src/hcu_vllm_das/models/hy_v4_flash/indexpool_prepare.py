@@ -7,9 +7,9 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["BATCH"])
 def _group_prefix(
-    Starts, Lengths, Ends, BATCH: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr
+    Starts, Lengths, Ends, BATCH, R: tl.constexpr, BLOCK: tl.constexpr
 ):
     request = tl.arange(0, BLOCK)
     start = tl.load(Starts + request, request < BATCH, 0)
@@ -21,7 +21,7 @@ def _group_prefix(
     tl.store(Ends + request, tl.cumsum(count), request < BATCH)
 
 
-@triton.jit(do_not_specialize=["TOKENS", "SLOTS"])
+@triton.jit(do_not_specialize=["BATCH", "TOKENS", "SLOTS"])
 def _gather_groups(
     Keys,
     Positions,
@@ -35,7 +35,7 @@ def _gather_groups(
     Requests,
     Groups,
     Live,
-    BATCH: tl.constexpr,
+    BATCH,
     TOKENS,
     SLOTS,
     R: tl.constexpr,
@@ -114,7 +114,7 @@ def _gather_groups(
     tl.store(Live + slot, live)
 
 
-@triton.jit(do_not_specialize=["TOKENS"])
+@triton.jit(do_not_specialize=["BATCH", "TOKENS"])
 def _query_metadata(
     Starts,
     Lengths,
@@ -122,20 +122,23 @@ def _query_metadata(
     Logical,
     Upper,
     Live,
-    BATCH: tl.constexpr,
+    BATCH,
     TOKENS,
     R: tl.constexpr,
     BLOCK: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
     token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     lo = tl.full((BLOCK,), 0, tl.int32)
-    hi = tl.full((BLOCK,), BATCH, tl.int32)
-    for _ in range((BATCH + 1).bit_length()):
+    hi = lo + BATCH
+    # Use a bound from the launch bucket. Keep converged lanes fixed.
+    for _ in range(STEPS):
         mid = (lo + hi) // 2
         end = tl.load(Starts + mid + 1, mid < BATCH, 2147483647)
+        searching = lo < hi
         left = token < end
-        hi = tl.where(left, mid, hi)
-        lo = tl.where(left, lo, mid + 1)
+        hi = tl.where(searching & left, mid, hi)
+        lo = tl.where(searching & ~left, mid + 1, lo)
     request = tl.minimum(lo, BATCH - 1)
     start = tl.load(Starts + request)
     end = tl.load(Starts + request + 1)
@@ -217,7 +220,7 @@ def prepare_pool_groups(keys, positions, tail, table, starts, lengths, tokens, r
     group_live = torch.empty(slots, dtype=torch.bool, device=device)
     if batch:
         _group_prefix[(1,)](
-            starts, lengths, prefix, batch, ratio, triton.next_power_of_2(batch)
+            starts, lengths, prefix, batch, ratio, max(16, triton.next_power_of_2(batch))
         )
     if slots:
         _gather_groups[(slots,)](
@@ -270,6 +273,7 @@ def prepare_query_metadata(starts, lengths, tokens, ratio):
             tokens,
             ratio,
             256,
+            max(4, batch.bit_length()),
         )
     return owner, logical, upper, token_live
 
