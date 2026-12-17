@@ -27,6 +27,7 @@ import torch.distributed as dist
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from .layer_split_config import layer_split_enabled
 
@@ -564,8 +565,97 @@ def _broadcast_pages(local_cache, pcp, owner_rank, device_ids, num_blocks,
             wire.set_(storage, wire_offset, (rows, width), (width, 1))
             region = raw_pages[:, column:column + width]
             selected_ids = device_ids[start:start + rows]
+            use_triton = (
+                HAS_TRITON
+                and rows > 0
+                and width > 0
+                and width % 8 == 0
+                and byte_stride % 8 == 0
+                and region.is_cuda
+                and wire.is_cuda
+                and selected_ids.is_cuda
+                and selected_ids.device == region.device
+                and wire.device == region.device
+                and selected_ids.is_contiguous()
+                and selected_ids.dtype in (torch.int32, torch.int64)
+                and region.storage_offset() % 8 == 0
+                and wire.storage_offset() % 8 == 0
+                and region.data_ptr() % 8 == 0
+                and wire.data_ptr() % 8 == 0
+            )
+            if use_triton:
+                cols_i64 = width // 8
+                stride_i64 = byte_stride // 8
+                grid = (rows, (cols_i64 + 511) // 512)
+                region_i64 = region.view(torch.int64)
+                wire_i64 = wire.view(torch.int64)
+            elif selected_ids.dtype == torch.int32:
+                selected_ids = selected_ids.to(torch.int64)
             if pcp.rank_in_group == owner_rank:
-                torch.index_select(region, 0, selected_ids, out=wire)
+                if use_triton:
+                    _copy_pages_u64_kernel[grid](
+                        region_i64,
+                        wire_i64,
+                        selected_ids,
+                        rows,
+                        cols_i64,
+                        stride_i64,
+                        cols_i64,
+                        1,
+                        0,
+                        BLOCK_COLS=512,
+                        num_warps=4,
+                        num_stages=1,
+                    )
+                else:
+                    torch.index_select(region, 0, selected_ids, out=wire)
             pcp.broadcast(wire.view(-1), src=owner_rank)
             if pcp.rank_in_group != owner_rank:
-                region.index_copy_(0, selected_ids, wire)
+                if use_triton:
+                    _copy_pages_u64_kernel[grid](
+                        wire_i64,
+                        region_i64,
+                        selected_ids,
+                        rows,
+                        cols_i64,
+                        cols_i64,
+                        stride_i64,
+                        0,
+                        1,
+                        BLOCK_COLS=512,
+                        num_warps=4,
+                        num_stages=1,
+                    )
+                else:
+                    region.index_copy_(0, selected_ids, wire)
+
+
+@triton.jit
+def _copy_pages_u64_kernel(
+    src_ptr,
+    dst_ptr,
+    ids_ptr,
+    num_rows,
+    cols_i64,
+    src_row_stride_i64,
+    dst_row_stride_i64,
+    src_indexed,
+    dst_indexed,
+    BLOCK_COLS: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    if row_idx >= num_rows:
+        return
+    if src_indexed != 0:
+        src_row = tl.load(ids_ptr + row_idx).to(tl.int64)
+    else:
+        src_row = row_idx
+    if dst_indexed != 0:
+        dst_row = tl.load(ids_ptr + row_idx).to(tl.int64)
+    else:
+        dst_row = row_idx
+    col_offs = col_block * BLOCK_COLS + tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask = col_offs < cols_i64
+    vals = tl.load(src_ptr + src_row * src_row_stride_i64 + col_offs, mask=mask)
+    tl.store(dst_ptr + dst_row * dst_row_stride_i64 + col_offs, vals, mask=mask)
