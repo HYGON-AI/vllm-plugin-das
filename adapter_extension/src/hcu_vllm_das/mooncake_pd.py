@@ -24,7 +24,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Coroutine
 from concurrent.futures import Future as CFuture
-from concurrent.futures import TimeoutError as CFutureTimeoutError
+from concurrent.futures import wait
 import functools
 from importlib import import_module
 import logging
@@ -130,9 +130,11 @@ def _collect_poll(
     fut = worker._hcu_pending_polls.get(name)
     if fut is None:
         return None
-    try:
-        result = fut.result(timeout=timeout_s)
-    except CFutureTimeoutError:
+    # A finished coroutine may itself raise TimeoutError. Only the wait
+    # deadline is retriable. Never retain a failed Future as a pending poll.
+    if not fut.done():
+        wait((fut,), timeout=timeout_s)
+    if not fut.done():
         now = time.monotonic()
         last_logged = worker._hcu_poll_stall_logged_at.get(name, 0.0)
         if now - last_logged >= stall_interval_s:
@@ -147,15 +149,10 @@ def _collect_poll(
                 waited,
             )
         return None
-    except BaseException:
-        worker._hcu_pending_polls.pop(name, None)
-        worker._hcu_poll_started_at.pop(name, None)
-        worker._hcu_poll_stall_logged_at.pop(name, None)
-        raise
     worker._hcu_pending_polls.pop(name, None)
     worker._hcu_poll_started_at.pop(name, None)
     worker._hcu_poll_stall_logged_at.pop(name, None)
-    return result
+    return fut.result()
 
 
 def note_finished_requests(worker: Any, finished_req_ids: Collection[str]) -> None:

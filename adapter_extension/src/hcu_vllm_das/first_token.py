@@ -23,7 +23,11 @@ def handoff_params(params):
     if not params or FIRST_TOKEN_KEY not in params:
         return None
     handoff = params[FIRST_TOKEN_KEY]
-    if not isinstance(handoff, dict) or handoff.get("version") != FIRST_TOKEN_VERSION:
+    if (
+        not isinstance(handoff, dict)
+        or type(handoff.get("version")) is not int
+        or handoff["version"] != FIRST_TOKEN_VERSION
+    ):
         raise ValueError("Unsupported HCU first-token handoff version")
     return handoff
 
@@ -36,7 +40,8 @@ def seed_token(params, prompt_tokens):
     if (
         type(token_id) is not int
         or token_id < 0
-        or handoff.get("prompt_tokens") != prompt_tokens
+        or type(handoff.get("prompt_tokens")) is not int
+        or handoff["prompt_tokens"] != prompt_tokens
     ):
         raise ValueError("Invalid HCU first-token handoff token or prompt length")
     return token_id

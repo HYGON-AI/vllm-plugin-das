@@ -246,17 +246,25 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
         first = choices[0]
         prompt = first.get("prompt_token_ids")
         params = result.get("kv_transfer_params") or {}
-        if not isinstance(prompt, list) or not prompt:
-            raise ValueError("Prefiller did not return prompt token IDs")
+        if (
+            not isinstance(prompt, list) or not prompt
+            or any(type(t) is not int or t < 0 for t in prompt)
+        ):
+            raise ValueError("Prefiller did not return valid prompt token IDs")
         token_id = seed_token(params, len(prompt))
-        if token_id is None or first.get("token_ids") != [token_id]:
+        token_ids = first.get("token_ids")
+        if token_id is None or token_ids != [token_id] or type(token_ids[0]) is not int:
             raise ValueError(
                 "Prefiller lacks HCU first-token support; upgrade P, D and proxy together"
             )
         handoff = params[FIRST_TOKEN_KEY]
-        terminal = handoff.get("terminal") is True
-        if terminal != (first.get("finish_reason") == "stop"):
+        reason = first.get("finish_reason")
+        if (
+            reason not in ("stop", "length")
+            or handoff.get("terminal") is not (reason == "stop")
+        ):
             raise ValueError("Inconsistent prefill finish reason")
+        terminal = reason == "stop"
         finished = terminal or data["max_tokens"] == 1
         identity = {key: result[key] for key in ("id", "created", "model")}
         first_choice = {
@@ -316,52 +324,42 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
             response.raise_for_status()
             decoder_acknowledged = False
             saw_terminal_choice = False
-            forwarded_error = False
-            expected_ack = {
-                key: handoff[key]
-                for key in ("version", "token_id", "prompt_tokens")
-            }
             # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
                     continue
                 payload = line[6:]
                 if payload == "[DONE]":
-                    if not forwarded_error:
-                        if not decoder_acknowledged:
-                            raise ValueError(
-                                "Decoder ended before acknowledging HCU "
-                                "first-token handoff"
-                            )
-                        if not saw_terminal_choice:
-                            raise RuntimeError(
-                                "Decoder ended before emitting a terminal "
-                                "completion choice"
-                            )
+                    if not decoder_acknowledged or not saw_terminal_choice:
+                        raise ValueError("Decoder ended before acknowledging and finishing")
                     yield "data: [DONE]\n\n"
                     return
                 chunk = json.loads(payload)
                 if "error" in chunk:
-                    forwarded_error = True
                     yield _sse(chunk)
-                    continue
+                    yield "data: [DONE]\n\n"
+                    return
+                choices = chunk.get("choices", [])
                 if (
-                    not decoder_acknowledged
-                    and not chunk.get("choices")
-                    and FIRST_TOKEN_KEY in chunk
+                    not isinstance(choices, list) or len(choices) > 1
+                    or (choices and not isinstance(choices[0], dict))
                 ):
-                    ack = chunk.pop(FIRST_TOKEN_KEY, None)
-                    if isinstance(ack, dict) and ack.get("output_budget") == 1:
-                        ack_identity = {
-                            key: ack.get(key)
-                            for key in ("version", "token_id", "prompt_tokens")
-                        }
-                        if ack_identity != expected_ack:
-                            raise ValueError(
-                                "Decoder lacks HCU first-token support; "
-                                "upgrade D before enabling the proxy"
-                            )
-                        decoder_acknowledged = True
+                    raise ValueError("Expected at most one decoder choice")
+                if decoder_acknowledged and (
+                    FIRST_TOKEN_KEY in chunk or (saw_terminal_choice and choices)
+                ):
+                    raise ValueError("Unexpected decoder acknowledgement or extra choice")
+                if not decoder_acknowledged:
+                    # Plain dict equality treats True, 1 and 1.0 as identical.
+                    # Validate the wire types before relinquishing P's cleanup.
+                    if seed_token(chunk, len(prompt)) != token_id:
+                        raise ValueError("Missing or mismatched decoder acknowledgement")
+                    ack = chunk.pop(FIRST_TOKEN_KEY)
+                    decoder_acknowledged = True
+                    if not choices:
+                        budget = ack.get("output_budget")
+                        if type(budget) is not int or budget != 1:
+                            raise ValueError("Expected a one-token budget acknowledgement")
                         saw_terminal_choice = True
                         # D closed result_generator before EngineCore admission,
                         # so D never pulled P's KV; keep decode_owns_transfer=False
@@ -392,19 +390,13 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
                                 )
                             )
                         continue
-                if not decoder_acknowledged and chunk.get("choices"):
-                    ack = chunk.pop(FIRST_TOKEN_KEY, None)
-                    if ack != expected_ack:
-                        raise ValueError(
-                            "Decoder lacks HCU first-token support; "
-                            "upgrade D before enabling the proxy"
-                        )
-                    decoder_acknowledged = True
+                    if set(ack) != {"version", "prompt_tokens", "token_id"}:
+                        raise ValueError("Invalid decoder acknowledgement")
                     # Transfer P-side cleanup ownership only after D proves
                     # it accepted the handoff with a valid first-token ack.
                     decode_owns_transfer = True
                 chunk.update(identity)
-                for choice in chunk.get("choices", []):
+                for choice in choices:
                     # Prompt IDs were already sent with P's first chunk.
                     choice.pop("prompt_token_ids", None)
                     if choice.get("finish_reason") is not None:

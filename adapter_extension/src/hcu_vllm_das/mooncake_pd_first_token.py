@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """P-side first-token handoff adapters for vLLM 0.33 Mooncake PD.
 
-Installs three audited, zero-Core-mutation adapters:
+Installs four audited, zero-Core-mutation adapters:
 1. ``OutputProcessor.add_request``: validates ``hcu_mooncake_pd_first_token`` handoff
    parameters before EngineCore admission and primes the incremental
    detokenizer on D with the token already emitted by P.
@@ -14,6 +14,8 @@ Installs three audited, zero-Core-mutation adapters:
    state ``h(N)`` on P (no Mamba last-token truncation), seeds ``y1`` into
    D's output history, handles ``release_only`` abort-before-allocation
    cleanup, and returns the versioned handoff payload from P.
+4. ``OpenAIServingModels.show_available_models``: advertises the actual
+   producer/consumer capability in the existing model discovery response.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from .first_token import (
 )
 
 OUTPUT_PROCESSOR_MODULE = "vllm.v1.engine.output_processor"
+MODELS_MODULE = "vllm.entrypoints.openai.models.serving"
 COMPLETION_SERVING_MODULE = "vllm.entrypoints.openai.completion.serving"
 MOONCAKE_MODULE = (
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
@@ -193,6 +196,46 @@ def apply_output_processor(module: ModuleType | None = None) -> bool:
     return True
 
 
+def apply_model_discovery(module: ModuleType | None = None) -> bool:
+    """Advertise only the roles supported by this running engine."""
+    target = _load_exact_module(MODELS_MODULE, module)
+    cls = getattr(target, "OpenAIServingModels", None)
+    original = getattr(cls, "show_available_models", None)
+    if not inspect.iscoroutinefunction(original):
+        raise FirstTokenCompatibilityError("OpenAIServingModels.show_available_models changed")
+    if getattr(original, "_hcu_first_token_discovery", False):
+        return False
+    _require_signature_prefix(original, "show_available_models", ("self",))
+
+    @functools.wraps(original)
+    async def show_available_models(self, *args, **kwargs):
+        models = await original(self, *args, **kwargs)
+        if not _flag(_MASTER_SWITCH, default=True):
+            return models
+        engine = getattr(self, "engine_client", None)
+        config = getattr(engine, "vllm_config", None)
+        transfer = getattr(config, "kv_transfer_config", None)
+        if getattr(transfer, "kv_connector", None) != "MooncakeConnector":
+            return models
+        # Never infer V2 from an environment default. Both the scheduler
+        # config and the bound OutputProcessor must agree before admission.
+        processor = getattr(engine, "output_processor", None)
+        capability = {
+            "version": FIRST_TOKEN_VERSION,
+            "producer": transfer.is_kv_producer is True,
+            "consumer": (
+                transfer.is_kv_consumer is True
+                and getattr(config, "use_v2_model_runner", None) is True
+                and getattr(processor, "_hcu_use_v2_model_runner", None) is True
+            ),
+        }
+        return models.model_copy(update={FIRST_TOKEN_KEY: capability})
+
+    show_available_models._hcu_first_token_discovery = True
+    cls.show_available_models = show_available_models
+    return True
+
+
 def apply_completion_serving(module: ModuleType | None = None) -> bool:
     target = _load_exact_module(COMPLETION_SERVING_MODULE, module)
     serving = getattr(target, "OpenAIServingCompletion", None)
@@ -347,11 +390,18 @@ def apply_mooncake_scheduler(module: ModuleType | None = None) -> bool:
         if not _flag(_MASTER_SWITCH, default=True):
             return orig_on_new(self, request)
         params = request.kv_transfer_params
+        # Core resubmits rejected consumer requests for cleanup, including
+        # the original (possibly malformed) marker. Never seed these.
+        if (
+            params and params.get("do_remote_prefill") and FIRST_TOKEN_KEY in params
+            and getattr(request, "abort_immediately", False)
+        ):
+            return
         handoff = handoff_params(params)
         if handoff is None:
             return orig_on_new(self, request)
         if params.get("do_remote_prefill"):
-            if handoff.get("release_only") or request.abort_immediately:
+            if handoff.get("release_only"):
                 # EngineCore aborts immediately after scheduler.add_request;
                 # request_finished sends the empty receive notification.
                 request.abort_immediately = True
@@ -435,9 +485,11 @@ def apply_mooncake_scheduler(module: ModuleType | None = None) -> bool:
 
 
 def apply() -> tuple[bool, bool, bool]:
-    """Install OutputProcessor, OpenAIServingCompletion, and Mooncake adapters."""
-    return (
+    """Install the handoff adapters before advertising support."""
+    installed = (
         apply_output_processor(),
         apply_completion_serving(),
         apply_mooncake_scheduler(),
     )
+    apply_model_discovery()
+    return installed
