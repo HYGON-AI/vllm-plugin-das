@@ -627,6 +627,14 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             assert await w.fetch_finished_sending_reqs() == {'p-bad', 'p-noop'}
             assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
             assert not w._waiting_for_publication
+            # Shutdown cannot certify a failed write or discard its read pin.
+            with monkeypatch.context() as deadline:
+                deadline.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0)
+                with pytest.raises(RuntimeError, match='not drained'):
+                    await asyncio.to_thread(w.shutdown)
+            assert not w._registration.open and w._registration.active == 1
+            assert w._grants.live[ticket].writers == {'writer'}
+            assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
             results = [msgspec.msgpack.decode(f.result, type=m.core.MooncakeXferResponse)
                        for f in frames if f.state == 'result']
             assert {r for response in results for r in response.err_reqs or []} >= {'bad'}

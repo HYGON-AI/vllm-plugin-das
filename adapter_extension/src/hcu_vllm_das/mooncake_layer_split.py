@@ -393,6 +393,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             # Keep sender/receiver loops alive until their completion callbacks
             # release every write grant. On timeout leave storage registered.
             self._grant_state = _GrantState.CLOSED
+            active = registration.stop_admission()
+            loop = getattr(self, 'sender_loop', None)
+            if active and loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self._stop_pending_pulls, registration)
             registration.drain(timeout=min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT))
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
@@ -408,6 +412,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             # synchronous writes in the sender pool have actually returned.
             if hasattr(self, '_sender_executor'):
                 self._sender_executor.shutdown(wait=True)
+
+    def _stop_pending_pulls(self, registration):
+        # Sender loop only. Wake publication waiters without exposing KV.
+        for ready in tuple(self._waiting_for_publication):
+            ready.reject()
+        for grant in self._grants.live.values():
+            if grant.registration is registration:
+                grant.interrupt_preparation()
 
     def close_l3_store(self):
         l3 = getattr(self, '_l3_store', None)
@@ -811,7 +823,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self._finish_requested_release(tid)
 
     def _can_write(self, batch, send):
-        return (not batch.stopping and not (batch.grant and batch.grant.cancelled)
+        if batch.grant and (batch.grant.cancelled or not self._registration.open):
+            return False
+        return (not batch.stopping
                 and self.reqs_need_send.get(send.transfer_id) is send
                 and not getattr(send, 'hcu_release_requested', False) and send.ready.is_set())
 
@@ -932,7 +946,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 ids = [req for req, send in batch.outstanding.items()
                        if req not in waits or waits[req].done() or send.ready.is_set()
                        or self.reqs_need_send.get(send.transfer_id) is not send]
-                if not ids:
+                # COMMIT can acquire its reference before shutdown but reach
+                # this loop after the wakeup. Also retire waiting siblings
+                # after their batch's in-flight write has returned.
+                if batch.grant and not self._registration.open:
+                    ids = list(batch.outstanding)
+                    ok, rejected, error = [], ids, 'Mooncake source registration closed'
+                elif not ids:
                     done, _ = await asyncio.wait(waits.values(), return_when=asyncio.FIRST_COMPLETED,
                                                  timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
                     if done:
@@ -940,7 +960,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     ids = list(batch.outstanding)
                     ok, rejected, error = [], ids, 'Timeout waiting for P side ready'
                 else:
-                    ok, rejected, error = await self._write_ready(batch, ids, regions)
+                    write = self._write_ready(batch, ids, regions)
+                    result = await batch.grant.prepare(write) if batch.grant else await write
+                    if result is None:
+                        # Shutdown interrupted slot acquisition or descriptor
+                        # preparation. Retire all reservations on the next pass.
+                        continue
+                    ok, rejected, error = result
                 for req in ids:
                     if task := waits.pop(req, None):
                         task.cancel()
@@ -1148,7 +1174,12 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if (registration is not None and not registration.done()
                 and any(tid.startswith(SEEDED_TRANSFER_PREFIX) and tid not in self.reqs_need_send
                         for tid, _ in pending.values())):
-            await asyncio.shield(asyncio.wrap_future(registration))
+            # A seeded pull may still be waiting before it owns a publication
+            # slot. Interrupt only this waiter, not the shared registration.
+            if grant is None:
+                await asyncio.shield(asyncio.wrap_future(registration))
+            elif grant.registration.open:
+                await grant.prepare(asyncio.shield(asyncio.wrap_future(registration)))
 
         # Empty notifications and payloads share ownership of the same pages.
         # Never submit a second Core send for that transfer: even an empty

@@ -42,6 +42,30 @@ class Grant:
     cancelled: bool = False
     task: asyncio.Task | None = None
     writers: set[str] = field(default_factory=set)
+    preparing: asyncio.Task | None = None
+    interrupted: bool = False
+
+    async def prepare(self, operation):
+        """Allow shutdown to interrupt only the pre-submission part of a pull."""
+        self.preparing = task = asyncio.current_task()
+        try:
+            return await operation
+        except asyncio.CancelledError:
+            # Only consume our own shutdown signal, never a peer cancellation.
+            if not self.interrupted:
+                raise
+            if task.uncancel() or self.cancelled:
+                raise
+            return None
+        finally:
+            self.preparing = None
+            self.interrupted = False
+
+    def interrupt_preparation(self):
+        # Sender loop only. Cancelling an executor Future cannot stop DMA.
+        task = self.preparing
+        if task is not None and not self.writers and not task.cancelling():
+            self.interrupted = task.cancel()
 
 
 class Grants:
@@ -128,6 +152,12 @@ class Registration:
             self.active -= 1
             if not self.active:
                 self.lock.notify_all()
+
+    def stop_admission(self):
+        """Close the gate before notifying loop-owned waiters."""
+        with self.lock:
+            self.open = False
+            return self.active
 
     def drain(self, timeout):
         """Permanently stop admission and wait for confirmed write completions."""
