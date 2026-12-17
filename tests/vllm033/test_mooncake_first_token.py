@@ -243,6 +243,29 @@ def test_proxy_eligibility_matrix(monkeypatch):
         assert proxy_ft.eligible(endpoint, {**base, **overrides}) is False
 
 
+def test_first_token_noncanonical_fields_are_left_to_core(monkeypatch):
+    from pydantic import ValidationError
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+    base = dict(model="q", prompt="hi", stream=True, max_tokens=1)
+    raw = dict(
+        base, min_tokens="1", return_token_ids="false",
+        stream_options={"include_usage": "false", "continuous_usage_stats": "false"},
+    )
+    assert not proxy_ft.eligible("/v1/completions", raw)
+    parsed = CompletionRequest(**raw)
+    assert parsed.min_tokens == 1 and parsed.return_token_ids is False
+    assert parsed.stream_options.include_usage is False
+    assert parsed.stream_options.continuous_usage_stats is False
+
+    invalid = dict(base, stream_options={"include_usage": "not-a-boolean"})
+    assert not proxy_ft.eligible("/v1/completions", invalid)
+    with pytest.raises(ValidationError):
+        CompletionRequest(**invalid)
+
+
 class _FakeResponse:
     def __init__(self, json_body=None, lines=None, status=200):
         self._json = json_body

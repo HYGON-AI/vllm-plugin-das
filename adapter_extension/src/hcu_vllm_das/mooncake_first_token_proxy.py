@@ -33,6 +33,27 @@ def eligible(endpoint, data):
         return False
     if os.environ.get("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1") != "1":
         return False
+    # P overrides token IDs and drops stream_options. Only take the fast
+    # path for canonical JSON values. Core must coerce or reject everything
+    # else before a terminal first token can bypass D's request validation.
+    minimum = data.get("min_tokens", 0)
+    if type(minimum) is not int or minimum not in (0, 1):
+        return False
+    if data.get("model") is not None and not isinstance(data["model"], str):
+        return False
+    return_ids = data.get("return_token_ids")
+    if return_ids is not None and type(return_ids) is not bool:
+        return False
+    options = data.get("stream_options")
+    if options is not None and (
+        not isinstance(options, dict)
+        or any(
+            key not in ("include_usage", "continuous_usage_stats")
+            or (value is not None and type(value) is not bool)
+            for key, value in options.items()
+        )
+    ):
+        return False
     prompt = data.get("prompt")
     single_prompt = isinstance(prompt, str) or (
         isinstance(prompt, list)
@@ -49,7 +70,6 @@ def eligible(endpoint, data):
         and data.get("best_of", 1) in (None, 1)
         and not data.get("echo")
         and not data.get("stop")
-        and (data.get("min_tokens") or 0) <= 1
         and all(
             data.get(key) is None
             for key in (
@@ -247,7 +267,7 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
         }
         if finished and first.get("stop_reason") is not None:
             first_choice["stop_reason"] = first["stop_reason"]
-        if data.get("return_token_ids"):
+        if data.get("return_token_ids") is True:
             first_choice.update(prompt_token_ids=prompt, token_ids=[token_id])
         options = data.get("stream_options") or {}
         force_usage = handoff.get(FORCE_USAGE_KEY) is True
@@ -261,7 +281,8 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
             "prompt_tokens": len(prompt),
         }
         continuous_usage = force_usage or (
-            options.get("include_usage") and options.get("continuous_usage_stats")
+            options.get("include_usage") is True
+            and options.get("continuous_usage_stats") is True
         )
         if continuous_usage:
             chunk["usage"] = result["usage"]
@@ -269,7 +290,7 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
         first_emitted = True
         yield first_event
         if finished:
-            if options.get("include_usage") or force_usage:
+            if options.get("include_usage") is True or force_usage:
                 yield _sse(
                     dict(
                         identity,
@@ -361,7 +382,7 @@ async def _stream_first_token(prefill, dp_rank, decode, endpoint, data, request_
                         if continuous_usage or force_usage:
                             last_chunk["usage"] = result["usage"]
                         yield _sse(last_chunk)
-                        if options.get("include_usage") or force_usage:
+                        if options.get("include_usage") is True or force_usage:
                             yield _sse(
                                 dict(
                                     identity,

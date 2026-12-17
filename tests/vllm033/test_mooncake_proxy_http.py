@@ -428,3 +428,230 @@ def test_first_token_response_lifetime(proxy, first_token, phase):
                 assert json.loads(data[1][6:])["choices"][0]["text"] == "好"
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("args", [[], ["--decode", "http://d"], ["--prefill", "http://p"]])
+def test_proxy_requires_both_pools(proxy, monkeypatch, args):
+    monkeypatch.setattr("sys.argv", ["proxy", *args])
+    with pytest.raises(SystemExit) as exc:
+        proxy.parse_args()
+    assert exc.value.code == 2
+
+    async def run():
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            prefill=[("http://p", None)] if "--prefill" in args else [],
+            decode=["http://d"] if "--decode" in args else [],
+        )
+        monkeypatch.setattr(proxy, "global_args", config, raising=False)
+        with pytest.raises(ValueError, match="prefill.*decode"):
+            async with proxy.lifespan(proxy.app):
+                pytest.fail("invalid pools must fail startup")
+
+    asyncio.run(run())
+
+
+def test_proxy_round_robin_and_refresh(proxy, monkeypatch):
+    monkeypatch.setattr("sys.argv", [
+        "proxy", "--prefill", "http://p", "9000", "--prefill", "http://p2",
+        "--decode", "http://d", "--decode", "http://d2",
+    ])
+    args = proxy.parse_args()
+    assert args.prefill == [("http://p", 9000), ("http://p2", None)]
+    assert args.decode == ["http://d", "http://d2"]
+
+    async def run():
+        engines = {"p": ["old0", "old1"], "p2": ["other"]}
+        received = []
+
+        async def backend(req):
+            if req.url.path == "/health":
+                return httpx.Response(200)
+            if req.url.path == "/query":
+                ids = engines[req.url.host]
+                if ids is None:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={
+                    str(i): {"engine_id": name} for i, name in enumerate(ids)
+                })
+            if req.url.host.startswith("d"):
+                params = json.loads(req.content)["kv_transfer_params"]
+                received.append((req.url.host, params["remote_engine_id"]))
+            return httpx.Response(200, json={"choices": []})
+
+        real_client = httpx.AsyncClient
+        transport = httpx.MockTransport(backend)
+        monkeypatch.setattr(proxy, "global_args", args, raising=False)
+        monkeypatch.setattr(proxy, "_REFRESH_INTERVAL_S", 0.01)
+        monkeypatch.setattr(proxy.httpx, "AsyncClient",
+                            lambda **kw: real_client(transport=transport, **kw))
+        app = proxy.app
+        async with proxy.lifespan(app), real_client(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+        ) as client:
+            state = app.state
+            p, p2 = state.prefill_clients
+
+            async def until(predicate):
+                while not predicate():
+                    await asyncio.sleep(0.002)
+
+            async def post(status=200):
+                response = await client.post("/v1/completions", json={"prompt": "hi"})
+                assert response.status_code == status
+
+            await until(lambda: p["dp_size"] == 2 and p2["dp_size"] == 1)
+            for _ in range(3):
+                await post()
+            assert received == [("d", "old0"), ("d2", "old1"), ("d", "other")]
+
+            # Freeze the chosen engine for an already accepted request.
+            req = proxy.Request({"type": "http", "app": app})
+            req._body = b'{"prompt":"hi"}'
+            pending = await proxy.handle_completions(req)
+            engines["p"] = ["new"]
+            await until(lambda: p["dp_engine_id"] == {0: "new"})
+            assert [part async for part in pending.body_iterator]
+            assert received[-1] == ("d2", "old0")
+            await post()
+            await post()
+            assert sorted(name for _, name in received[-2:]) == ["new", "other"]
+
+            engines["p"] = ["same-size"]
+            await until(lambda: p["dp_engine_id"] == {0: "same-size"})
+            await post()
+            await post()
+            assert sorted(name for _, name in received[-2:]) == ["other", "same-size"]
+
+            engines["p"] = None
+            await until(lambda: not p["dp_size"])
+            await post()
+            assert received[-1][1] == "other"
+            engines["p2"] = []
+            await until(lambda: not state.ready.is_set())
+            await post(503)
+            engines["p"] = ["again0", "again1"]
+            await until(state.ready.is_set)
+            await post()
+            await post()
+            assert [name for _, name in received[-2:]] == ["again0", "again1"]
+        assert all(i["client"].is_closed for i in state.prefill_clients + state.decode_clients)
+
+    asyncio.run(asyncio.wait_for(run(), 4))
+
+
+@pytest.mark.parametrize("finish", ["stop", "one", "continue"])
+@pytest.mark.parametrize(("overrides", "status"), [
+    ({"min_tokens": "1"}, 200),
+    ({"return_token_ids": "false"}, 200),
+    ({"stream_options": {"include_usage": "false", "continuous_usage_stats": "false"}}, 200),
+    ({"stream_options": {"include_usage": "not-a-boolean"}}, 400),
+    ({"stream_options": []}, 400),
+])
+def test_noncanonical_first_token_fields_use_core(proxy, first_token, finish, overrides, status):
+    """The ordinary decoder must see the unmodified input for Core validation."""
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    async def run():
+        payload = dict(first_token, max_tokens=1 if finish == "one" else 2, **overrides)
+        if finish == "stop":
+            payload["stop_token_ids"] = [42]
+        calls = []
+
+        async def backend(req):
+            calls.append((req.method, req.url.host))
+            if req.method == "GET":
+                return models()
+            data = json.loads(req.content)
+            assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+            if req.url.host == "p":
+                return httpx.Response(200, json={})
+            for k, v in payload.items():
+                assert data[k] == v
+            if status == 400:
+                return httpx.Response(400, json={"error": {"message": "bad options"}})
+            count = 2 if finish == "continue" else 1
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                text='data: {"choices":[{"text":"x"}]}\n\n' * count + "data: [DONE]\n\n",
+            )
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=payload)
+        assert response.status_code == status
+        assert sorted(calls) == [("POST", "d"), ("POST", "p")]
+        if status == 400:
+            assert response.json()["error"]["message"] == "bad options"
+        else:
+            assert response.text.count('"choices"') == (2 if finish == "continue" else 1)
+            assert "usage" not in response.text and "token_ids" not in response.text
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_concurrent_model_probes_share_only_inflight_results(proxy):
+    async def run():
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+        probes = []
+
+        async def backend(req):
+            probes.append(req.url.host)
+            started.set()
+            await proceed.wait()
+            return models()
+
+        async with clients(proxy, backend, backend):
+            info, _ = next(proxy.app.state.prefill_iterator)
+            other = proxy.app.state.decode_clients[0]
+            tasks = [asyncio.create_task(proxy._model_limit(info.copy(), "q")) for _ in range(16)]
+            await started.wait()
+            tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            extra = [
+                asyncio.create_task(proxy._model_limit(other, "q")),
+                asyncio.create_task(proxy._model_limit(info, "different")),
+                asyncio.create_task(proxy._model_limit(dict(info, dp_engine_id={0: "new"}), "q")),
+            ]
+            await asyncio.sleep(0)
+            proceed.set()
+            assert await asyncio.gather(*tasks[1:]) == [128] * 15
+            assert await asyncio.gather(*extra) == [128, None, 128]
+            assert probes.count("p") == 3 and probes.count("d") == 1
+            assert await proxy._model_limit(info, "q") == 128
+            assert probes.count("p") == 4
+            assert not proxy._model_probes
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_slow_model_lookup_falls_back_before_sampling(proxy, first_token, monkeypatch):
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    async def run():
+        monkeypatch.setattr(proxy, "_MODEL_PROBE_TIMEOUT_S", 0.02)
+        cancelled = asyncio.Event()
+
+        async def backend(req):
+            if req.method == "GET":
+                if req.url.host == "p":
+                    return models()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            data = json.loads(req.content)
+            assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+            if req.url.host == "d":
+                assert data["max_tokens"] == first_token["max_tokens"]
+                return httpx.Response(400, json={"error": "invalid budget"})
+            return httpx.Response(200)
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=first_token)
+        assert response.status_code == 400
+        assert cancelled.is_set() and not proxy._model_probes
+
+    asyncio.run(asyncio.wait_for(run(), 3))

@@ -55,6 +55,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_hy4_pcp_dfly": "hcu_vllm_das.hy4_pcp_dfly_activation:extension_spec",
         "das_hcu_hy4_static": "hcu_vllm_das.hy4_static_activation:extension_spec",
         "das_hcu_wo_a_token_major": "hcu_vllm_das.wo_a_token_major:extension_spec",
+        "das_hcu_dsv4_channel_fp8": "hcu_vllm_das.dsv4_activation:extension_spec",
     }
 }
 

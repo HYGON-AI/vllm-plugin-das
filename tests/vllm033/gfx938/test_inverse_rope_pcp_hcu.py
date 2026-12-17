@@ -23,7 +23,7 @@ def _time_events(function, prepare):
 
 
 @pytest.mark.hcu
-@pytest.mark.parametrize("rows,heads", [(1, 1), (8, 2), (128, 64), (4096, 64)])
+@pytest.mark.parametrize("rows,heads", [(1, 1), (8, 2), (128, 64), (257, 64), (4096, 64)])
 @torch.inference_mode()
 def test_inverse_rope_matches_core_eager_and_changed_input_graph(rows, heads, record_property):
     from hcu_vllm_das.inverse_rope_hcu import prepare_operator
@@ -181,3 +181,88 @@ def test_raw_native_modes_match_independent_oracles_and_graph(fuse_cosine, posit
         output.copy_(changed)
         graph.replay()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("fuse_cosine", [False, True])
+@torch.inference_mode()
+def test_packed_replay_and_fallback_preserve_surrounding_values(fuse_cosine):
+    from hcu_vllm_das.inverse_rope_hcu import load_operator
+
+    operator = load_operator()
+    rows = 257
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    cache = torch.randn(rows, 64, device="cuda", dtype=torch.float32)
+    source = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+    expected = source.clone()
+    # Int32 positions select the scalar path for the same input values.
+    operator(expected[..., -64:], positions.int(), cache, fuse_cosine=fuse_cosine)
+    for offset in (0, 1):
+        storage = torch.full(
+            (source.numel() + 2,), 19, device="cuda", dtype=torch.bfloat16
+        )
+        view = storage[offset:offset + source.numel()].view_as(source)
+        view.copy_(source)
+        operator(view[..., -64:], positions, cache, fuse_cosine=fuse_cosine)
+        torch.testing.assert_close(view, expected, atol=0, rtol=0)
+        assert (storage[:offset] == 19).all()
+        assert (storage[offset + source.numel():] == 19).all()
+
+
+@pytest.mark.hcu
+@torch.inference_mode()
+def test_packed_dispatch_and_unaligned_cache_fallback(record_property):
+    from hcu_vllm_das.inverse_rope_hcu import load_operator
+
+    operator = load_operator()
+    rows = 257
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    cache = torch.randn(rows, 64, device="cuda", dtype=torch.float32)
+    shifted = torch.empty(rows * 64 + 1, device="cuda", dtype=cache.dtype)[1:].view_as(cache)
+    shifted.copy_(cache)
+    assert cache.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 4
+    source = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+    expected = source.clone()
+    operator(expected[..., -64:], positions.int(), cache, fuse_cosine=False)
+
+    for table, kernel in ((cache, "deepseek_v4_inv_rope_packed"),
+                          (shifted, "deepseek_v4_inv_rope_kernel")):
+        output = source.clone()
+        tail = output[..., -64:]
+        assert tail.data_ptr() % 16 == 0
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as trace:
+            operator(tail, positions, table, fuse_cosine=False)
+            torch.cuda.synchronize()
+        names = [event.name for event in trace.events()
+                 if event.device_type == torch.autograd.DeviceType.CUDA
+                 and "deepseek_v4_inv_rope_" in event.name]
+        assert len(names) == 1 and kernel in names[0], names
+        record_property(kernel, names[0])
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("fuse_cosine", [False, True])
+@torch.inference_mode()
+def test_packed_graph_replays_changed_inputs(fuse_cosine):
+    from hcu_vllm_das.inverse_rope_hcu import load_operator
+
+    operator = load_operator()
+    rows = 257
+    output = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    cache = torch.randn(rows, 64, device="cuda", dtype=torch.float32)
+    tail = output[..., -64:]
+    operator(tail, positions, cache, fuse_cosine=fuse_cosine)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        operator(tail, positions, cache, fuse_cosine=fuse_cosine)
+    for shift in (1, 17):
+        output.normal_()
+        positions.copy_(positions.roll(shift))
+        cache.normal_()
+        expected = output.clone()
+        operator(expected[..., -64:], positions.int(), cache, fuse_cosine=fuse_cosine)
+        graph.replay()
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
