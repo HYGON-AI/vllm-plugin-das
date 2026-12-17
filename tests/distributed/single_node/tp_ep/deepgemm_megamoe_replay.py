@@ -1,6 +1,7 @@
 """8-rank eager/Graph checks against a separate PyTorch mathematical reference.
 
-Run with torchrun --standalone --nproc-per-node=8, or directly with Python.
+Use torchrun --standalone --nproc-per-node=8 deepgemm_megamoe_replay.py
+on one node. Running this file with Python starts the same torchrun launcher.
 This tests the compiled EP8/H4096/I1536 decode instance without calling
 DeepEP dispatch/combine or the previous custom G2 library.
 """
@@ -26,6 +27,17 @@ def gather_cpu(value, group=None):
 def quantize(x, *, floor=1e-4):
     scale = x.float().abs().amax(-1, keepdim=True).clamp_min(floor) / 448.
     return (x.float() / scale).to(torch.float8_e4m3fn), scale.squeeze(-1)
+
+
+def reference_input(x):
+    """Model the FP8 dispatch conversion independently of the tested buffer."""
+    x = x.float()
+    amax = x.abs().amax(-1, keepdim=True).clamp_min(1e-4)
+    # The preprocess kernel rounds the reciprocal of amax to FP32 before
+    # multiplying by 448. Dividing by the rounded scale can change FP8 ties.
+    inv_scale = 448. * amax.double().reciprocal().float()
+    encoded = (x * inv_scale).clamp(-448., 448.).to(torch.float8_e4m3fn)
+    return encoded.float() * (amax * (1. / 448.))
 
 
 def activation_references(gate, up):
@@ -102,10 +114,22 @@ def check_replays(graph, output, inputs, variants, references, repeats=10):
     return checks
 
 
+def worker_rank():
+    try:
+        rank, local, world, local_world = (
+            int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE")
+        )
+    except (KeyError, ValueError) as exc:
+        raise RuntimeError("Use torchrun --standalone --nproc-per-node=8") from exc
+    if world != 8 or local_world != 8 or rank != local or not 0 <= rank < 8:
+        raise RuntimeError("MegaMoE replay requires eight ranks on one node")
+    return rank
+
+
 def main():
+    rank = worker_rank()
     from deepgemm import mega
 
-    rank = int(os.environ['RANK'])
     torch.cuda.set_device(rank)
     torch.set_grad_enabled(False)
     dist.init_process_group('gloo', timeout=timedelta(minutes=15))
@@ -116,16 +140,14 @@ def main():
     packed = mega.transform_weights_for_mega_moe((w1, s1), (w2, s2))
     buffer = mega.get_symm_buffer_for_mega_moe(dist.group.WORLD, E, CAP, K, H, I,
         use_fp8_dispatch=True, activation='swiglu', peer_memory_mode='ipc')
-    assert buffer.decode and all(p[0].ndim == 7 for p in packed)
+    if not buffer.decode or not all(p[0].ndim == 7 for p in packed):
+        raise AssertionError("Expected the packed FP8 MegaMoE decode path")
     ROOT.mkdir(parents=True, exist_ok=True)
     records, retained = [], []
     boundary = clamp_boundary(device)
 
     def reference(x, ids, weights):
-        # Use exact input-quantizer output bytes. GEMMs, activation, intermediate
-        # quantization, routing and reductions below are independent torch ops.
-        mega.mega_moe_preprocess(x, ids, weights, buffer, len(x))
-        decoded = buffer.x[:len(x)].float() * buffer.x_sf[:len(x)].reshape(-1, 1)
+        decoded = reference_input(x)
         objects = gather_cpu((decoded.cpu(), ids.cpu(), weights.cpu()))
         sizes = [len(v[0]) for v in objects]
         inputs = torch.cat([v[0] for v in objects]).to(device)
@@ -257,6 +279,10 @@ def main():
     weights = torch.zeros((1, K), device=device)
     weights[0, 0] = 1.
     expected = reference(x, ids, weights)
+    # A bad scale or route must not make the reference and probe both zero.
+    probe_reference = torch.zeros_like(expected)
+    probe_reference[:, 0, 0] = expected.new_tensor([4.6875, 4.25])
+    torch.testing.assert_close(expected, probe_reference, atol=0, rtol=0)
     output = torch.full_like(x, float("nan"))
     mega.mega_moe_preprocess(x, ids, weights, buffer, 1)
     mega.fp8_mega_moe(output, *probe_weights, buffer, activation_clamp=7., fast_math=True)
@@ -265,23 +291,20 @@ def main():
                               errors=compare_references(output, expected))
     report = dict(rank=rank, passed=True, pass_reference="swiglu_nv",
                   clamp_boundary=boundary, records=records)
-    (ROOT / f'rank-{rank}.json').write_text(json.dumps(report, indent=2))
     torch.cuda.synchronize()
     dist.barrier()
     gather.close()
     buffer.destroy()
     dist.barrier()
     dist.destroy_process_group()
-
-
-def spawn_rank(rank):
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE='8',
-                      MASTER_ADDR='127.0.0.1', MASTER_PORT='19549')
-    main()
+    (ROOT / f'rank-{rank}.json').write_text(json.dumps(report, indent=2))
 
 
 if __name__ == '__main__':
     if 'RANK' in os.environ:
         main()
     else:
-        torch.multiprocessing.spawn(spawn_rank, nprocs=8, join=True)
+        from torch.distributed.run import main as torchrun
+        # Single-node rendezvous must also work without a resolvable hostname.
+        torchrun(["--standalone", "--local-addr=127.0.0.1", "--nproc-per-node=8",
+                  str(Path(__file__).resolve())])

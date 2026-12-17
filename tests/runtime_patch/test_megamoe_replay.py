@@ -2,6 +2,7 @@
 """CPU controls for the distributed MegaMoE replay verifier."""
 import importlib.util
 from pathlib import Path
+import runpy
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,54 @@ def test_native_and_backend_fp8_boundary(replay):
     report = replay.compare_references(torch.tensor([160.]), torch.tensor([[176.], [160.]]))
     assert report["swiglustep"]["max_abs"] == 16.
     assert report["swiglu_nv"]["max_abs"] == 0.
+
+
+def test_reference_input_and_one_hot_probe_are_independent_of_preprocess(replay):
+    x = torch.tensor([[1., 0.], [0., 0.], [1.e-6, 0.]], dtype=torch.bfloat16)
+    decoded = replay.reference_input(x)
+    assert decoded[0].tolist() == [1., 0.]
+    assert decoded[1].tolist() == [0., 0.]
+    assert decoded[2, 0].item() == pytest.approx(4.5e-4 / 448.)
+    assert replay.reference_input(x[:0]).shape == (0, 2)
+    gate = decoded[:1, :1] * torch.tensor([8., 4.])
+    up = decoded[:1, :1] * torch.tensor([.640625, 3.03125])
+    expected = []
+    for act in replay.activation_references(gate, up):
+        q, scale = replay.quantize(act, floor=1e-10)
+        expected.append((q.float()[:, 0] * scale).bfloat16())
+    expected = torch.stack(expected)
+    assert expected[:, 0].tolist() == [4.6875, 4.25]
+    with pytest.raises(AssertionError):
+        replay.compare_references(torch.zeros_like(expected[1]), expected)
+
+
+def test_python_entry_starts_standalone_torchrun(replay, monkeypatch):
+    import torch.distributed.run as launcher
+
+    calls = []
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(launcher, "main", calls.append)
+    runpy.run_path(replay.__file__, run_name="__main__")
+    assert calls == [["--standalone", "--local-addr=127.0.0.1", "--nproc-per-node=8",
+                      str(Path(replay.__file__).resolve())]]
+
+
+@pytest.mark.parametrize("rank,local,world,local_world", [
+    (3, 3, 8, 8), (3, 3, 4, 4), (4, 0, 8, 4), (1, 2, 8, 8), (8, 8, 8, 8),
+])
+def test_single_node_launch_contract(replay, monkeypatch, rank, local, world, local_world):
+    monkeypatch.setenv("RANK", str(rank))
+    monkeypatch.setenv("LOCAL_RANK", str(local))
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local_world))
+    if rank == 3 and world == 8:
+        assert replay.worker_rank() == rank
+    else:
+        with pytest.raises(RuntimeError, match="eight ranks"):
+            replay.worker_rank()
+    monkeypatch.delenv("LOCAL_RANK")
+    with pytest.raises(RuntimeError, match="torchrun"):
+        replay.worker_rank()
 
 
 @pytest.mark.parametrize("behavior", ["correct", "noop", "partial", "stale"])
