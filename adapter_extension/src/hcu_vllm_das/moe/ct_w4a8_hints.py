@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only scheduling hint for masked W4A8 experts."""
+import inspect
+
+_LAST_SELECTOR = (None, False)
+
+
+def _selector_accepts_device(selector) -> bool:
+    global _LAST_SELECTOR
+    cached_fn, cached_accepts = _LAST_SELECTOR
+    if selector is cached_fn:
+        return cached_accepts
+    try:
+        accepts = "device" in inspect.signature(selector).parameters
+    except (TypeError, ValueError):
+        accepts = False
+    _LAST_SELECTOR = (selector, accepts)
+    return accepts
 
 
 def expected_m(local_tokens: int, dispatchers: int, topk: int,
@@ -19,7 +35,12 @@ def masked_gemm(function, inputs, weights, output, counts, hint):
 
     experts, _, reduction = inputs[0].shape
     width = output.shape[2]
-    config = select_w4a8_hipc_masked_config(hint, width, reduction, experts)
+    device = getattr(inputs[0], "device", None)
+    if device is not None and _selector_accepts_device(select_w4a8_hipc_masked_config):
+        config = select_w4a8_hipc_masked_config(
+            hint, width, reduction, experts, device=device)
+    else:
+        config = select_w4a8_hipc_masked_config(hint, width, reduction, experts)
     weight, scale = weights
     if config.get('MODE') == 1070:
         weight = weight.view(experts, width, reduction // 2)

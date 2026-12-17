@@ -397,7 +397,10 @@ class HcuCTMaskedExperts(_Experts):
                 and weights[0].device.type == 'cuda'):
             props = torch.cuda.get_device_properties(weights[0].device)
             arch = getattr(props, 'gcnArchName', '').split(':', 1)[0]
-            self._small_batch_hint = arch == 'gfx938' and props.multi_processor_count == 64
+            self._small_batch_hint = arch == 'gfx938' and (
+                props.multi_processor_count == 64
+                or (props.multi_processor_count == 72 and dispatchers == 8
+                    and local_experts in (16, 48) and capacity == 256))
     @staticmethod
     def activation_format(): return mk.FusedMoEActivationFormat.BatchedExperts
     def finalize_weight_and_reduce_impl(self): return TopKWeightAndReduceDelegate()
