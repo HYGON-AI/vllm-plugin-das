@@ -246,6 +246,7 @@ def apply_aiter_int8_moe(
     asm_only: bool = False,
     allow_ep_global_profile: bool = False,
     output: object | None = None,
+    qwen4_ops: bool = False,
 ) -> object:
     """Execute a native-layout AITER W8A8 config or official Triton fallback."""
 
@@ -436,6 +437,7 @@ def apply_aiter_int8_moe(
         routed_scaling_factor=1.0,
         use_weight_shuffle=False,
         output_dtype=output_dtype,
+        **({"qwen4_ops": True} if qwen4_ops and solution == "asm" else {}),
         **({"output": output} if output is not None else {}),
     )
 

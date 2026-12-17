@@ -2,6 +2,7 @@
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceNoOP
@@ -97,6 +98,13 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         )):
             raise ValueError('INT8 ASM requires symmetric weights/dynamic activations without bias')
         super().__init__(moe_config, quant_config)
+        # The worker sets the model context during loading, not every forward.
+        # Keep admission on this expert, separate from the per-device op cache.
+        model = getattr(get_current_vllm_config_or_none(), 'model_config', None)
+        hf = getattr(model, 'hf_config', None)
+        self._qwen4_ops = published_architecture == 'gfx936' and getattr(
+            hf, 'model_type', None
+        ) in ('qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text')
 
     @staticmethod
     def is_supported_config(cls, moe_config, weight_key, activation_key, activation_format):
@@ -183,7 +191,7 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
             asm_only=True, allow_ep_global_profile=ep,
-            output=output,
+            output=output, qwen4_ops=self._qwen4_ops,
         )
         if result is not output:
             output.copy_(result)

@@ -81,8 +81,8 @@ def _load_moe_map_sort():
     return fn
 
 
-@functools.lru_cache(maxsize=1)
-def _load_masked_moe_sum():
+@functools.lru_cache(maxsize=2)
+def _load_masked_moe_sum(qwen4_ops=False):
     if os.environ.get("VLLM_HCU_MASKED_MOE_SUM", "1") == "0":
         return None
     lib_path = Path(
@@ -91,7 +91,16 @@ def _load_masked_moe_sum():
             "~/.local/lib/vllm-hcu/libmasked_moe_sum_v1.so",
         )
     ).expanduser()
-    if not lib_path.is_file() and not os.environ.get("VLLM_HCU_MASKED_MOE_SUM_LIB"):
+    if not lib_path.is_file() and not qwen4_ops:
+        # Preserve the existing standalone build for other INT8 models.
+        build_sh = Path(__file__).resolve().parents[1] / "csrc/masked_moe_sum/build.sh"
+        if build_sh.is_file():
+            try:
+                subprocess.run(["bash", str(build_sh), str(lib_path)], check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                _LOG.warning("Failed to build masked_moe_sum (%s): %s", build_sh, exc)
+                return None
+    elif not lib_path.is_file() and not os.environ.get("VLLM_HCU_MASKED_MOE_SUM_LIB"):
         from ..build_qwen4_gfx936 import build_library
 
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -264,6 +273,7 @@ def execute(
     global_num_experts,
     output_dtype,
     output=None,
+    qwen4_ops=False,
     **unused,
 ):
     """Run ASM stages; reuse a compatible hint for the final reduction only."""
@@ -303,8 +313,10 @@ def execute(
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
 
-    sort_op = prebuilt(device, "moe_sorting", "moe_map_and_sort_fwd", "moe_map_sort",
-                       "VLLM_HCU_MOE_MAP_SORT_LIB") if os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0" else None
+    sort_op = None
+    if qwen4_ops and os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0":
+        sort_op = prebuilt(device, "moe_sorting", "moe_map_and_sort_fwd", "moe_map_sort",
+                           "VLLM_HCU_MOE_MAP_SORT_LIB")
     fused_sort = None if sort_op or not topk_ids.is_cuda else _load_moe_map_sort()
     default_max_m = "192" if domain <= 128 else "128"
     max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
@@ -399,7 +411,7 @@ def execute(
     # AITER rounds differently from Core's two-step quantization. Only opt in
     # explicitly; keep the existing external library policy for old installs.
     quant_op = None
-    if use_aq and os.getenv("VLLM_HCU_DPEP_ACT_QUANT") == "1":
+    if qwen4_ops and use_aq and os.getenv("VLLM_HCU_DPEP_ACT_QUANT") == "1":
         quant_op = prebuilt(device, "activation", "fused_silu_mul_per_token_quant_int8",
                             "moe_act_quant_int8", "VLLM_HCU_DPEP_ACT_QUANT_LIB")
     fused_aq = _load_dpep_act_quant() if use_aq and quant_op is None else None
@@ -425,9 +437,11 @@ def execute(
         bridge_q, bridge_scale = per_token_quant_int8(activated)
 
     use_mask = (w2.shape[1] & 7) == 0 and first.is_cuda and os.getenv("VLLM_HCU_MASKED_MOE_SUM", "1") != "0"
-    sum_op = prebuilt(device, "moe_op", "masked_moe_sum", "masked_moe_sum",
-                      "VLLM_HCU_MASKED_MOE_SUM_LIB") if use_mask else None
-    masked_sum = _load_masked_moe_sum() if use_mask and sum_op is None else None
+    sum_op = None
+    if qwen4_ops and use_mask:
+        sum_op = prebuilt(device, "moe_op", "masked_moe_sum", "masked_moe_sum",
+                          "VLLM_HCU_MASKED_MOE_SUM_LIB")
+    masked_sum = _load_masked_moe_sum(qwen4_ops) if use_mask and sum_op is None else None
     if masked_sum is not None or sum_op is not None:
         second = torch.empty((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     else:

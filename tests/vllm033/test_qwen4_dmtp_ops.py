@@ -6,16 +6,59 @@ import pytest
 from hcu_vllm_das.qwen4_dmtp_ops import flash_attn_provider, install_bounded_cow
 
 
-def test_flash_attn_requires_paired_reader_and_writer(monkeypatch):
-    module = SimpleNamespace(dmtp_paged_attn_fp8_func=int)
-    monkeypatch.setitem(sys.modules, "flash_attn", module)
-    assert flash_attn_provider() is None
-    module.store_kv_fp8_func = None
-    assert flash_attn_provider() is None
-    module.store_kv_fp8_func = str
+@pytest.fixture
+def flash(monkeypatch):
+    native = SimpleNamespace(dmtp_paged_attention_fp8=len, store_kv_fp8=id)
+    package = SimpleNamespace(dmtp_paged_attn_fp8_func=lambda: 1, store_kv_fp8_func=lambda: 2)
+    interface = SimpleNamespace(flash_attn_cuda=native, **vars(package))
+    monkeypatch.setitem(sys.modules, "flash_attn", package)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", interface)
+    return package, interface, native
+
+
+def test_flash_attn_preserves_launch_failure(flash):
+    def fail():
+        raise NotImplementedError("launch failed")
+
+    package, interface, _ = flash
+    package.store_kv_fp8_func = interface.store_kv_fp8_func = fail
     provider = flash_attn_provider()
-    assert provider.dmtp_paged_attn_fp8_e5m2 is int
-    assert provider.store_kv_fp8_e5m2 is str
+    assert provider.dmtp_paged_attn_fp8_e5m2() == 1
+    with pytest.raises(NotImplementedError, match="launch failed"):
+        provider.store_kv_fp8_e5m2()
+
+
+@pytest.mark.parametrize("name", ["dmtp_paged_attn_fp8_func", "store_kv_fp8_func"])
+@pytest.mark.parametrize("case", ["missing", "cached", "native_missing", "native_stub"])
+def test_flash_attn_requires_both_real_exports(flash, name, case):
+    class Missing:
+        def __call__(self, *args):
+            pytest.fail("stub must not be called")
+
+    package, interface, native = flash
+    symbol = "store_kv_fp8" if name == "store_kv_fp8_func" else "dmtp_paged_attention_fp8"
+    if case == "missing":
+        delattr(package, name)
+    elif case == "cached":
+        stub = Missing()
+        setattr(package, name, stub)
+        setattr(interface, name, stub)
+    elif case == "native_missing":
+        delattr(native, symbol)
+    else:
+        setattr(native, symbol, Missing())
+    assert flash_attn_provider() is None
+
+
+def test_flash_attn_does_not_resolve_lazy_stubs(flash, monkeypatch):
+    class Stub:
+        def __getattr__(self, name):
+            pytest.fail(f"unexpected lazy lookup: {name}")
+
+    monkeypatch.setitem(sys.modules, "flash_attn", Stub())
+    assert flash_attn_provider() is None
+    monkeypatch.delitem(sys.modules, "flash_attn.flash_attn_interface")
+    assert flash_attn_provider() is None
 
 
 @pytest.mark.parametrize("case", ["disjoint", "chain", "duplicate", "other", "small"])

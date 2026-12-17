@@ -1,22 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 DMTP attention and prefix cache integration."""
 
+import sys
 from copy import copy
 from functools import wraps
-from types import SimpleNamespace
+from types import BuiltinFunctionType, FunctionType, SimpleNamespace
 
 
 def flash_attn_provider():
     try:
-        from flash_attn import dmtp_paged_attn_fp8_func, store_kv_fp8_func
-    except ImportError:
+        import flash_attn
+    except (ImportError, OSError):
         return None
 
-    if not callable(dmtp_paged_attn_fp8_func) or not callable(store_kv_fp8_func):
+    # The DTK wheel re-exports both functions from the loaded interface. Do
+    # not trigger lazy stub attributes or force-load the GPU extension on CPU.
+    interface = sys.modules.get("flash_attn.flash_attn_interface")
+    if interface is None:
+        return None
+    native = vars(interface).get("flash_attn_cuda")
+    symbols = getattr(native, "__dict__", {})
+    reader = vars(interface).get("dmtp_paged_attn_fp8_func")
+    writer = vars(interface).get("store_kv_fp8_func")
+    if (vars(flash_attn).get("dmtp_paged_attn_fp8_func") is not reader
+            or vars(flash_attn).get("store_kv_fp8_func") is not writer):
+        return None
+    # Adapter Missing objects are callable, including when already cached.
+    if not all(isinstance(fn, (FunctionType, BuiltinFunctionType)) for fn in (
+        reader, writer, symbols.get("dmtp_paged_attention_fp8"), symbols.get("store_kv_fp8"),
+    )):
         return None
     return SimpleNamespace(
-        dmtp_paged_attn_fp8_e5m2=dmtp_paged_attn_fp8_func,
-        store_kv_fp8_e5m2=store_kv_fp8_func,
+        dmtp_paged_attn_fp8_e5m2=reader,
+        store_kv_fp8_e5m2=writer,
     )
 
 
