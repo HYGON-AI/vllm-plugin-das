@@ -1,0 +1,23 @@
+HY4-Flash Channel INT4 W4A8 单 P 的 MegaMoE 0x29 复现更新，2026-12-17
+
+在同一台 gfx938 超节点、同一容器单独跑 16 卡 EP16。没有启动 vLLM、pdbench 或使用线上数据。
+DeepGEMM 2.1.0+dtk2610.torch2130.2612161609.gef0832，Torch 2.13.0，Python 3.12，DTK 26.10，HIP 7.2.26365。
+W4A8 MLS，IPC，cached_combine=0，BM64，tile256，clamp=10。512 专家，每卡 32，top-k 16，H=IH=1536。
+使用模型第 1 层真实量化专家权重，合成输入、合成路由。每卡依次 3、17、63、64 行，同一容量各做 5D 和 3D。
+每次 preprocess 和 launch 后都同步。每个非空输入抽取首、中、末行，与独立 CPU 参考比较。另比较两种权重格式的输出。
+
+T_max 64      所有 16 卡全部通过，128 次核验，最大抽样相对 L2 约 1.30%。
+T_max 1280    本地 2,053,075,968 字节。所有卡通过前四次调用，都停在第 5 次 63 行 5D 的 prepare_done。
+T_max 3072    本地 4,891,876,352 字节。相同位置出现相同错误。两组都没有记录到 launch_done。
+HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION  code 0x29，KERNEL VMFault。
+单层队列里能看到 w4a8_mls_fused_kernel<0,0,0,0,false,true>。
+早前整服务启动时 T_max 4608 的转储中看到 <0,0,0,1,false,true>，当时的实际输入行数未知。
+两者错误码相同，特化不同，尚未确认根因相同。1280 档本地缓冲小于 2 GiB，不能简单归因于超过 4 GiB。
+63 行与第 5 次调用、路由分布同时变化，未断定 63 行本身是触发条件。请协助排查 T_max 相关寻址、槽位连续复用和尾块处理。
+
+附件 progress.csv 为所有卡最后成功的位置，cases.json 为实测摘要。脚本保留单层调用和数值对比，已移除内部节点路径及专用调度器。未附权重、请求、原始地址或转储。
+需在独占的算子测试环境使用同一模型目录，确认 16 卡空闲，输出目录每次新建。仅建议先跑通过的 64 行对照。
+  mkdir -m 700 ./verify64
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout -k 20s 300s python3 -B -m torch.distributed.run --nproc-per-node=16 --standalone --max-restarts=0 probe.py --model "$MODEL" --output ./verify64 --capacity 64
+  python3 -B verify.py ./verify64
+另两档已触发设备异常，只供算子维护者在专用调试环境定位。共享生产环境不要循环复现。
