@@ -141,6 +141,7 @@ if TYPE_CHECKING:
 # patch_qwen4_exp_disable_qsa) and splits mixed decode/prefill batches into
 # two varlen calls, each with its own max_query_len (decode rows lead the
 # reordered batch).  Varlen mode only; other modes keep their native dispatch.
+_LAST_QUERY = os.getenv("VLLM_HCU_QWEN_LAST_QUERY", "0") == "1"
 _SPLIT_PD = (
     os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
     or henvs.VLLM_HCU_FLASH_ATTN_SPLIT_PD
@@ -1202,6 +1203,7 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale,
                     key=key,
                     value=value,
+                    layer=layer,
                 )
             else:
                 if _SPLIT_PD and _get_flash_attn_mode() != "varlen":
@@ -1382,6 +1384,7 @@ class FlashAttentionImpl(AttentionImpl):
         v_descale: torch.Tensor,
         key: torch.Tensor | None = None,
         value: torch.Tensor | None = None,
+        layer: torch.nn.Module | None = None,
     ) -> torch.Tensor:
         """Forced flash_attn_varlen with the decode/prefill batch split.
 
@@ -1400,6 +1403,12 @@ class FlashAttentionImpl(AttentionImpl):
             attn_metadata.causal,
         )
         fa_func = _select_flash_attn_varlen_func()
+        if _LAST_QUERY:
+            from vllm_hcu.v1.last_query import select_prefill
+
+            fa_func = select_prefill(
+                self, layer, attn_metadata, query, output, fa_func
+            )
         common_base = dict(
             softmax_scale=self.scale,
             causal=attn_metadata.causal,
