@@ -135,6 +135,32 @@ def test_pcp_q_rope_initialize_degrades_on_recoverable_probe_error(monkeypatch, 
         pcp_q_rope._matches_packed_forward.cache_clear()
 
 
+def test_rope_probe_without_optional_triton_error(monkeypatch):
+    import importlib.util
+    import sys
+    from hcu_vllm_das import pcp_q_rope
+
+    # Load a separate copy so the simulated old Triton cannot leak into later tests.
+    spec = importlib.util.spec_from_file_location(pcp_q_rope.__name__, pcp_q_rope.__file__)
+    probe = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as isolated:
+        isolated.setitem(sys.modules, "triton.errors", None)
+        spec.loader.exec_module(probe)
+
+    for exc in (RuntimeError("optional kernel unavailable"), torch.OutOfMemoryError("OOM")):
+        def fail(*args, error=exc, **kwargs):
+            raise error
+
+        probe._matches_packed_forward.cache_clear()
+        monkeypatch.setattr(torch, "zeros", fail)
+        if isinstance(exc, torch.OutOfMemoryError):
+            with pytest.raises(torch.OutOfMemoryError) as caught:
+                probe._matches_packed_forward("cpu")
+            assert caught.value is exc
+        else:
+            assert probe._matches_packed_forward("cpu") is False
+
+
 def test_pcp_q_rope_initialize_skips_capture_without_poisoning_and_propagates_oom(monkeypatch):
     from contextlib import nullcontext
     from hcu_vllm_das import pcp_q_rope

@@ -14,8 +14,10 @@ from vllm.triton_utils import tl, triton
 
 try:
     from triton.errors import TritonError
-except ImportError:  # pragma: no cover - optional Triton version fallback
-    TritonError = ()
+except ImportError:  # Older Triton releases do not expose this error class.
+    _TRITON_ERRORS = ()
+else:
+    _TRITON_ERRORS = (TritonError,)
 
 _logger = logging.getLogger(f"vllm.{__name__}")
 _FATAL_ERRORS = tuple(
@@ -32,7 +34,7 @@ _RECOVERABLE_PROBE_ERRORS = (
     NotImplementedError,
     OSError,
     RuntimeError,
-    TritonError,
+    *_TRITON_ERRORS,
     TypeError,
     ValueError,
 )
