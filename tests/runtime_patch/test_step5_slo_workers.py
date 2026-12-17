@@ -60,6 +60,39 @@ def test_failure_boundaries_in_report_and_stdout(
         assert [r["concurrency"] for r in report["rounds"]] == [limit]
 
 
+@pytest.mark.parametrize("choices,usage,valid", [
+    ([{"index": 0, "token_ids": [0, 1, 2, 3]}], None, True),
+    ([{"index": 0, "token_ids": [0, 1, 2, 3]}], ["bad"], False),
+    ([{"index": 0, "token_ids": "1234"}], None, False),
+    ([{"index": 0, "token_ids": [1, None, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [-1, 2, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [True, 2, 3, 4]}], None, False),
+    ([{"index": 1, "token_ids": [1, 2, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [1, 2]}, {"index": 1, "token_ids": [3, 4]}], None, False),
+])
+def test_slo_requires_one_valid_completion(bench, monkeypatch, choices, usage, valid):
+    monkeypatch.setattr(bench, "make_prompt", lambda seed: [123])
+    monkeypatch.setattr(bench, "OUTPUT_TOKENS", 4)
+    ticks = iter([0., .01, .02, .03, .04])
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    client = MagicMock()
+    reply = MagicMock()
+    client.stream.return_value.__aenter__.return_value = reply
+
+    async def lines():
+        yield "data: " + json.dumps({"choices": choices})
+        yield "data: " + json.dumps({"choices": [{"index": 0, "token_ids": None}]})
+        counts = {"prompt_tokens": bench.INPUT_TOKENS, "completion_tokens": 4}
+        yield "data: " + json.dumps({"choices": [], "usage": counts if usage is None else usage})
+        yield "data: [DONE]"
+
+    reply.aiter_lines = lines
+    args = SimpleNamespace(endpoint="http://local", model="step5")
+    record = asyncio.run(bench.request(client, args, 1, 44))
+    assert record["success"] is valid
+    assert bench.summarize([record], 1)["slo_met"] is valid
+
+
 def test_request_failure_drains_workers_before_final_snapshot(bench, tmp_path, monkeypatch):
     events = []
     args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,

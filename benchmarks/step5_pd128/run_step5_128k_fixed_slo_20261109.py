@@ -59,9 +59,20 @@ async def request(client, args, request_index, seed):
                 if chunk.get('error'):
                     raise RuntimeError(str(chunk['error']))
                 if chunk.get('usage') is not None:
+                    if not isinstance(chunk['usage'], dict):
+                        raise ValueError('invalid completion usage')
                     usage = chunk['usage']
-                for choice in chunk.get('choices', []):
-                    ids = choice.get('token_ids') or []
+                choices = chunk.get('choices', [])
+                if not isinstance(choices, list) or len(choices) > 1:
+                    raise ValueError('expected one completion per request')
+                for choice in choices:
+                    if choice.get('index', 0) != 0:
+                        raise ValueError('unexpected completion index')
+                    ids = choice.get('token_ids')
+                    if ids is None:
+                        continue
+                    if not isinstance(ids, list) or any(type(t) is not int or t < 0 for t in ids):
+                        raise ValueError('invalid completion token IDs')
                     if ids:
                         if first is None:
                             first = now
