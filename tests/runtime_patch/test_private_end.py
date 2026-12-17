@@ -124,3 +124,19 @@ def test_official_split(monkeypatch, enabled, junction, expected):
     assert scheduler._mamba_block_aligned_split(req, 7169, 2432, 0) == expected
     assert owner.cache_config.block_size == 64
 
+
+@pytest.mark.parametrize("prompt", [2495, 2496, 3648, 9727, 21891, 23456, 30017])
+def test_every_accepted_start_is_aligned(prompt):
+    owner, req = fixture()
+    req.shared_prefix_boundary = 0
+    req.num_tokens = req.num_prompt_tokens = prompt
+    for start in range(0, prompt, 64):
+        req.num_computed_tokens = start
+        n = prompt - start
+        aligned = prompt // 1216 * 1216 - start
+        stop = aligned if aligned > 0 else prompt // 64 * 64 - start
+        result = patch._finish_private_prompt(owner, req, n, stop, 1216, 0, 0)
+        if result != stop:
+            assert start >= 1216 and start % 1216 == 0
+            assert prompt % 64 and start + result == prompt
+            assert 0 < result - stop <= 1216
