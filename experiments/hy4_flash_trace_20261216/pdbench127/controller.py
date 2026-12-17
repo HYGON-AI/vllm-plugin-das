@@ -325,6 +325,17 @@ def run_role(mode,name,buckets,options,hold):
             require(rc==0 and (path/'calibration_only/evidence.json').is_file(),'inspect standalone calibration')
             say('Standalone route recording complete',mode)
             return results
+        if mode.startswith('fix_p4') and trial not in ('p4off','p4map'):
+            bucket=buckets[0]
+            require(name=='p' and trial in FOUR,'isolated P16 preheat only')
+            save(path/'status.json',phase='preheat',role=name,bucket=bucket)
+            pre=Path(__file__).resolve().with_name('shape_preheat.py')
+            cmd=['/bin/bash','-c','source "$1" && exec python3 -Iu "$2" run "$3" "$4"',
+                 'preheat',str(N/'client_env.sh'),str(pre),bucket,mode]
+            rc=command(cmd,path/'preheat.log',server,owner)
+            require(rc==0 and (path/'preheat/review.json').is_file(),'inspect P16 shape preheat')
+            review=json.loads((path/'preheat/review.json').read_bytes())
+            say('Standalone P16 shape preheat, retain any residual spread for review',review['checks'])
         for bucket in buckets:
             results[bucket]=measure(mode,name,bucket,path,server,owner)
             save(path/'progress.json',results=results,options=options)

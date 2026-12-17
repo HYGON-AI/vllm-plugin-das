@@ -56,10 +56,11 @@ BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
 INDEX = {"p4ioff":"p41off","p4imap":"p41map"}
 GRAPH = {"p4goff":"p41off","p4gmap":"p41map"}
+WARM = {"p4woff":"p41off","p4wmap":"p41map"}
 KV = {"p4koff":"p41off","p4kmap":"p41map"}
 CHUNKS = {"p4coff":"p41off","p4cmap":"p41map"}
 LARGE = {"p4boff":"p65off","p4bmap":"p65map"}
-FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV,**WARM}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')

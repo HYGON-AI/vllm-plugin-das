@@ -92,3 +92,10 @@ class TestIndexSelection(unittest.TestCase):
             self.assertEqual(probe.call_count,2)
         with self.assertRaises(RuntimeError):
             rc.inventory(packed_kv=True)
+
+    def test_warm_control(self):
+        with patch.object(rc,'inventory',return_value=Path('/same')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            for profile in ('256k','1m'):
+                self.assertEqual(rc.setup('p4woff',profile),rc.setup('p4off',profile))
+                self.assertEqual(rc.tag_for('p4woff',profile),'fix_p4woff_'+profile)
