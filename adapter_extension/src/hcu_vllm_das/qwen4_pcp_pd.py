@@ -22,12 +22,16 @@ import asyncio
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import wraps
+from functools import lru_cache, wraps
+from ipaddress import ip_address
+from itertools import chain
 from math import prod
 from typing import Any
+from urllib.parse import urlsplit
 
 import msgspec
 
+from .environment import gdn_master_enabled
 from .qwen4_pcp_config import qwen4_gdn_head_size
 
 logger = logging.getLogger(f"vllm.{__name__}")
@@ -204,6 +208,35 @@ def _is_qwen4_model_config(model_config: Any) -> bool:
     )
 
 
+@lru_cache(maxsize=512)
+def _worker_address_key(addr: str):
+    """Compare TCP endpoints without DNS lookup or rewriting the wire address."""
+    addr = addr.strip()
+    if not addr.lower().startswith("tcp://"):
+        return addr
+    endpoint = urlsplit(addr)
+    host = endpoint.hostname
+    port = endpoint.port
+    if not host or not port:
+        raise ValueError("Invalid Mooncake TCP worker address")
+    try:
+        host = str(ip_address(host))
+    except ValueError:
+        host = host.rstrip(".")
+    return host, port
+
+
+def _validate_head_peers(addresses):
+    seen = set()
+    for address in addresses:
+        if not isinstance(address, str) or not address.strip():
+            raise ValueError("Invalid Mooncake PCP worker address")
+        key = _worker_address_key(address)
+        if key in seen:
+            raise ValueError("Duplicate Mooncake worker address for distinct PCP shards")
+        seen.add(key)
+
+
 def _validate_bootstrap_worker_topology(
     worker_addr: dict[int, dict[int, str]],
     pcp_size: int,
@@ -231,6 +264,10 @@ def _validate_bootstrap_worker_topology(
         for addr in peers.values()
     ):
         raise ValueError("Mooncake bootstrap returned an invalid worker address")
+    if head_sharded:
+        _validate_head_peers(
+            addr for peers in worker_addr.values() for addr in peers.values()
+        )
 
 
 def _gdn_layouts_cache_key(layouts: dict[str, GDNLayout] | None) -> tuple:
@@ -317,6 +354,8 @@ def _build_qwen4_head_transfer_regions(
 
 def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
     """Patch vLLM 0.33 Mooncake connector & bootstrap server for Qwen4 PCP."""
+    if not gdn_master_enabled():
+        return False
     if mc_mod is None:
         from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
             mooncake_connector as mc_mod,
@@ -367,6 +406,22 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             raise HTTPException(
                 status_code=400, detail="Invalid Mooncake worker metadata"
             )
+        if payload.qwen4_gdn_head_sharded:
+            # Validate before setdefault so a rejected registration cannot
+            # leave an empty rank in /query. Identical retries are idempotent.
+            slot = (payload.dp_rank, payload.tp_rank, payload.pp_rank)
+            others = (
+                addr
+                for dp, entry in self.workers.items()
+                if entry.engine_id == payload.engine_id
+                for tp, peers in entry.worker_addr.items()
+                for pp, addr in peers.items()
+                if (dp, tp, pp) != slot
+            )
+            try:
+                _validate_head_peers(chain((payload.addr,), others))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if payload.dp_rank not in self.workers:
             self.workers[payload.dp_rank] = Qwen4PCPEngineEntry(
                 engine_id=payload.engine_id,
@@ -674,6 +729,15 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                 else sorted(pp_to_addr)
             )
             worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
+        # Also defend against stale cached maps or repeated handshake ranks.
+        # Dropping a duplicate would silently omit the missing GDN shard.
+        try:
+            if not worker_addrs:
+                raise ValueError("No Mooncake PCP peers selected")
+            _validate_head_peers(worker_addrs)
+        except ValueError as exc:
+            self._handle_failed_recv(pull_metas, list(pull_metas), str(exc))
+            return
         count = len(worker_addrs)
         for pull_meta in pull_metas.values():
             pull_meta.pull_tasks_count = count

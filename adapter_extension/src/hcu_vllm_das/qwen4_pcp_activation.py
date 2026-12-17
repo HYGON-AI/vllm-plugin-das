@@ -8,6 +8,11 @@ from hcu_adapter.extensions import ExtensionSpec
 
 
 def activate(context) -> None:
+    from .environment import gdn_master_enabled
+
+    if not gdn_master_enabled():
+        return
+
     from packaging.version import Version
     from vllm.platforms import current_platform
 

@@ -33,6 +33,7 @@ from typing import Any
 
 import torch
 
+from .environment import gdn_master_enabled
 from .qwen4_pcp_config import (
     is_qwen4_pcp,
     qwen4_gdn_head_size,
@@ -888,6 +889,8 @@ def apply_runner_patches(runner_cls=None) -> bool:
 
 def apply_all() -> None:
     """Install every vLLM 0.33 hook required for Qwen4Exp long-context PCP."""
+    if not gdn_master_enabled():
+        return
     from .deepep_ht_sm import apply_ht_empty_sender_fix
     from .qwen4_pcp_pd import apply_mooncake_pcp
 

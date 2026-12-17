@@ -72,6 +72,51 @@ def _make_config(
     )
 
 
+@pytest.mark.parametrize("master", ["0", "1"])
+@pytest.mark.parametrize("env_scan", ["0", "1"])
+@pytest.mark.parametrize("mode", ["head", "replicated", "prefix_scan"])
+def test_pcp_master_gates_explicit_and_env_modes(monkeypatch, master, env_scan, mode):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", env_scan)
+    cfg = _make_config(pcp=2, additional_config={"qwen4_pcp_gdn_mode": mode})
+    if master == "0":
+        assert not qwen4_pcp_config.is_qwen4_pcp(cfg)
+        assert qwen4_pcp_config.qwen4_gdn_mode(cfg) == "head"
+        assert qwen4_pcp_config.qwen4_gdn_head_size(cfg) == 1
+        with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS"):
+            qwen4_pcp_config.validate_qwen4_pcp(cfg)
+    else:
+        expected = "prefix_scan" if env_scan == "1" else mode
+        qwen4_pcp_config.validate_qwen4_pcp(cfg)
+        assert qwen4_pcp_config.qwen4_gdn_mode(cfg) == expected
+        assert cfg.additional_config["qwen4_pcp_gdn_mode"] == expected
+
+
+def test_pcp_disabled_leaves_mooncake_and_runner_untouched(monkeypatch):
+    from hcu_vllm_das import qwen4_pcp_activation
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+        mooncake_connector as mc,
+        mooncake_utils as utils,
+    )
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    original = mc.MooncakeConnectorWorker.receive_kv
+    register = utils.MooncakeBootstrapServer.register_worker
+    with monkeypatch.context() as patch:
+        install = MagicMock()
+        patch.setattr(qwen4_pcp, "apply_all", install)
+        qwen4_pcp_activation.activate(SimpleNamespace(vllm_version="0.33.0"))
+        install.assert_not_called()
+    with monkeypatch.context() as patch:
+        config = MagicMock()
+        patch.setattr(qwen4_pcp, "apply_config_and_kv_cache", config)
+        qwen4_pcp.apply_all()
+        config.assert_not_called()
+    assert qwen4_pcp_pd.apply_mooncake_pcp(mc, utils) is False
+    assert mc.MooncakeConnectorWorker.receive_kv is original
+    assert utils.MooncakeBootstrapServer.register_worker is register
+
+
 def test_qwen4_pcp_config_recognition_and_validation(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", raising=False)
     shared_extra = {}
@@ -762,6 +807,9 @@ def test_mooncake_pcp_bootstrap_server_registers_and_queries_json():
         {0: {}, 1: {}},
         {0: {0: "p0"}, 1: {1: "p1"}},
         {0: {0: "p0"}, 1: {0: " "}},
+        {0: {0: "tcp://p:5000"}, 1: {0: "tcp://P:05000"}},
+        {0: {0: "tcp://[::1]:5000"}, 1: {0: "tcp://[0:0::1]:5000"}},
+        {0: {0: "p0", 1: "p1"}, 1: {0: "p2", 1: "p0"}},
     ],
 )
 def test_mooncake_pcp_rejects_incomplete_worker_topology(agents):
@@ -849,6 +897,11 @@ def test_mooncake_pcp_bootstrap_publishes_only_complete_queries(monkeypatch):
     assert not worker._tp_size
     assert not worker._remote_pcp_info
     assert not worker._remote_qwen4_head_sharded
+    # A stale or third-party bootstrap may bypass our registration checks.
+    data["1"]["worker_addr"] = {0: {0: "p1"}, 1: {0: "p1"}}
+    asyncio.run(query())
+    assert not worker._remote_agents and not worker._tp_size
+    assert not worker._remote_pcp_info and not worker._remote_qwen4_head_sharded
     data["1"]["worker_addr"] = {0: {0: "p1"}, 1: {0: "p2"}}
     asyncio.run(query())
     assert worker._tp_size == {"regular": 1, "sharded": 1}
@@ -1150,6 +1203,13 @@ def test_mooncake_pcp_bootstrap_rejects_conflicting_worker_addr(
     assert client.post("/register", json=base).status_code == 200
     assert client.post("/register", json=base).status_code == 200
 
+    if head_sharded:
+        before = client.get("/query").json()
+        for other in ({"tp_rank": 1 - tp_rank}, {"pp_rank": 1}):
+            assert client.post("/register", json=base | other).status_code == 400
+            assert client.get("/query").json() == before
+        assert client.post("/register", json=base).status_code == 200
+
     # Conflicting address for the same slot is rejected without mutating table.
     conflict = base | {"addr": "tcp://10.0.0.1:5001"}
     resp = client.post("/register", json=conflict)
@@ -1157,6 +1217,28 @@ def test_mooncake_pcp_bootstrap_rejects_conflicting_worker_addr(
 
     query = client.get("/query").json()
     assert query["0"]["worker_addr"][str(tp_rank)]["0"] == "tcp://10.0.0.1:5000"
+
+
+def test_pcp_duplicate_cached_peer_fails_before_scheduling():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+
+    qwen4_pcp_pd.apply_mooncake_pcp()
+    worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._tp_size = {"p": 1}
+    worker._remote_pcp_info = {"p": 2}
+    worker._remote_qwen4_head_sharded = {"p": True}
+    worker.pp_size, worker.pp_rank = 1, 0
+    worker.transfer_topo = SimpleNamespace(handshake_target_ranks=lambda tp: [0])
+    worker._remote_agents = {"p": {0: {0: "tcp://p:5000"}, 1: {0: "tcp://p:5000"}}}
+    worker.receive_kv_from_single_worker = MagicMock()
+    worker._handle_failed_recv = MagicMock()
+    meta = SimpleNamespace(pull_tasks_count=0)
+    worker.receive_kv("p", {"req": meta})
+    worker.receive_kv_from_single_worker.assert_not_called()
+    worker._handle_failed_recv.assert_called_once()
+    assert "Duplicate" in worker._handle_failed_recv.call_args.args[2]
+    assert meta.pull_tasks_count == 0
 
 
 def _make_gdn_worker():

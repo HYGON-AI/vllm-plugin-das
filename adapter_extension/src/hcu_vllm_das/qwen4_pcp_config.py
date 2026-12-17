@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from .environment import qwen4_pcp_gdn_prefix_scan_enabled
+from .environment import gdn_master_enabled, qwen4_pcp_gdn_prefix_scan_enabled
 
 _QWEN4_PCP_ARCHITECTURES = frozenset(
     {
@@ -18,6 +18,10 @@ _QWEN4_PCP_ARCHITECTURES = frozenset(
 
 
 def qwen4_gdn_mode(config) -> str:
+    if not gdn_master_enabled():
+        # Inactive policy: neither the environment nor additional_config
+        # may select the scan kernel. No head partition is installed either.
+        return "head"
     options = getattr(config, "additional_config", None) or {}
     mode = options.get("qwen4_pcp_gdn_mode", "head")
     if mode not in ("replicated", "head", "prefix_scan"):
@@ -36,6 +40,7 @@ def is_qwen4_pcp(config) -> bool:
     return (
         any(arch in _QWEN4_PCP_ARCHITECTURES for arch in archs)
         and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        and gdn_master_enabled()
     )
 
 
@@ -55,6 +60,8 @@ def qwen4_qsa_mode(config) -> str:
 
 
 def validate_qwen4_pcp(config) -> None:
+    if not gdn_master_enabled():
+        raise ValueError("Qwen4 PCP requires VLLM_HCU_USE_CUSTOM_OPS=1")
     parallel = config.parallel_config
     model = config.model_config
     if not getattr(config, "use_v2_model_runner", True):
