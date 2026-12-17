@@ -8,6 +8,9 @@ HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION: The agent attempted to access memory
 
 硬件和调用配置
   DeepGEMM 2.1.0+dtk2610.torch2130.2612161609.gef0832，cp312，Torch 2.13
+  127 镜像标签 0.33.0-ubuntu22.04-dtk2610-py3.12-20261130-2219
+  12 月 16 日同一容器记录 Torch 2.13.0+dtk2610.2611271203.ga917fe，vLLM 0.33.0+dtk2610.torch2130.2611101131.g7364da
+  新包元数据和容器原构建标签相符，安装脚本指定 --no-deps。未在线复核当前加载的运行库和驱动。
   wheel SHA256 d3c850e4e6b12755935a3a6fe57646d0ca850ce05cd74f91017760d210641d20
   单机 PCP16 EP16 TP1 DP1，--moe-backend deep_gemm_mega_moe
   --max-num-batched-tokens 40960，--max-num-seqs 1024
