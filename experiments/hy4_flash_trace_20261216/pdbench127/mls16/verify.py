@@ -55,9 +55,21 @@ def summarize(folder):
                 checks+=1
         take("done",diagnostic="correctness_only" if seq else "layout_only")
         require(next(it,None) is None,"unexpected events after completion")
+    if case == "tile64":
+        for rank in range(WORLD):
+            samples=[json.loads(l) for l in (folder/f"tile_{rank:02d}.jsonl").read_text().splitlines()]
+            require([s["rows"] for s in samples]==[64,296,1218,2074,2562],"missing timed rows")
+            for r in samples:
+                require(r["rank"]==rank and r["tiles"]==(r["rows"]+63)//64 and
+                        len(r["samples_ms"])==5 and all(0<t<10000 for t in r["samples_ms"]),
+                        "invalid timings")
+                for key in ("first","last"):
+                    err=r[key]["worst_relative_l2"]
+                    require(r[key]["probes"]==3 and 0<=err<.04, "timed numerical check failed")
+                    worst=max(worst,err)
     return dict(case=case,capacity=cap,transport=info[-1],ranks=WORLD,checks=checks,
                 worst_relative_l2=worst if checks else None,layout=shapes,
-                classification="diagnostic_only",performance_measured=False)
+                classification="diagnostic_only",performance_measured=(case=="tile64"))
 
 
 if __name__=="__main__":

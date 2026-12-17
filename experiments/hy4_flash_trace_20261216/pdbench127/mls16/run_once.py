@@ -10,7 +10,7 @@ import sys
 import time
 
 SRC = Path(__file__).resolve().parent
-FILES = ("flash_ref.py", "probe.py", "verify.py")
+FILES = ("flash_ref.py", "probe.py", "verify.py","tile64.py")
 MODEL = "/model_copy/Hy4-flash-Channel-INT4-w4a8"
 
 
@@ -45,13 +45,15 @@ def prior(ct, cid, path, expected, cap, transport, fingerprints):
 
 def main():
     p = argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile", "profile65", "p19"), required=True)
+    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile", "profile65", "p19", "tile64"), required=True)
     p.add_argument("--capacity", type=int, choices=(64, 1280, 2048, 2688, 3072, 4608), required=True)
     p.add_argument("--transport", choices=("ipc", "fabric"), required=True)
     p.add_argument("--previous", type=Path)
     args = p.parse_args()
     if args.case in ("trace", "profile") and args.capacity < 2688:
         p.error("capacity too small for this shape set")
+    if args.case == "tile64" and args.capacity != 64:
+        p.error("tile64 needs capacity 64")
     if args.case == "p19" and args.capacity != 1280:
         p.error("P19 requires capacity 1280")
     if args.case == "profile65" and args.capacity != 4608:
@@ -65,7 +67,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cid = ct.check_config()
         fingerprints = {f: hashlib.sha256((SRC/f).read_bytes()).hexdigest() for f in FILES}
-        needed = {"smoke": "layout", "p19": "smoke", "trace": "smoke", "boundary": "smoke", "profile": "trace", "profile65": "profile"}
+        needed = {"smoke": "layout","tile64": "layout", "p19": "smoke", "trace": "smoke", "boundary": "smoke", "profile": "trace", "profile65": "profile"}
         if args.case in needed:
             prior(ct, cid, args.previous, needed[args.case], args.capacity, args.transport, fingerprints)
         stamp = "mls_check_" + str(time.time_ns())

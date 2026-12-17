@@ -27,6 +27,9 @@ def events(capacity, case, rank):
         return []
     if case == "smoke":
         return [3, 17, 63, 64]
+    if case == "tile64":
+        require(capacity == 64, "tile64 requires capacity 64")
+        return [3,17,63,64]
     if case == "p19":
         require(capacity == 1280, "P19 requires capacity 1280")
         # Local rows in previous profiles up to 1190; 1216 rows plus PCP rounding.
@@ -191,6 +194,9 @@ def run_device(args):
                     torch.testing.assert_close(y,previous,rtol=.01,atol=1e-4)
                 previous=y
                 mark("verified",**meta,**stats)
+        if args.case == "tile64":
+            from tile64 import measure
+            measure(args,rank,layer,mega,buf,packed)
         dist.barrier()
         buf.destroy()
         dist.destroy_process_group()
@@ -200,7 +206,7 @@ def run_device(args):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--model",type=Path,required=True)
-    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","p19","boundary"),default="layout")
+    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","p19","tile64","boundary"),default="layout")
     parser.add_argument("--capacity",type=int,default=64,choices=CAPACITIES)
     parser.add_argument("--transport",choices=("ipc","fabric"))
     parser.add_argument("--output",type=Path)
