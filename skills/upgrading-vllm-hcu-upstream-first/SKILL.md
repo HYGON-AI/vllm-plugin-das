@@ -17,6 +17,11 @@ With the Plugin on the 1216 image, TP8/EP8 and MTP3 returned 42 and scored
 same-image isolated Core run in score, not in failed IDs. The older 1215
 run scored 98/100. Record AITER unsupported-layout fallbacks separately.
 
+Qwen3.8-Flash-Next Channel INT8 on BW1000: check *every* split PLE shard for
+the same static symmetric channel INT8 scheme and `int-quantized` format before
+selecting per-row scales. Preserve FP8 and explicit dtype paths. Run
+`tests/vllm033/test_bw1000_ple.py` and inspect actual checkpoint scales.
+
 For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
 [the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
 Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
