@@ -56,11 +56,8 @@ def _package_root():
     return root if root.is_dir() else None
 
 
-def _capture_package():
-    root = _package_root()
-    if root is None:
-        return None, MappingProxyType({}), None
-    files = MappingProxyType({
+def _package_files(root):
+    return MappingProxyType({
         'boltops/' + str(path.relative_to(root)): path
         for path in root.rglob('*')
         if path.is_file() and path.suffix in (
@@ -68,6 +65,13 @@ def _capture_package():
             '.c', '.cpp', '.cu', '.hip', '.h', '.hpp', '.cuh', '.S',
         )
     })
+
+
+def _capture_package():
+    root = _package_root()
+    if root is None:
+        return None, MappingProxyType({}), None
+    files = _package_files(root)
     identity = FrozenFiles.capture(files) if files else None
     if identity is not None:
         identity.validate()
@@ -96,6 +100,12 @@ def include_optional_identity(base):
 
 def _validate_identity(identity):
     try:
+        # FrozenFiles only reopens known paths. A newly installed helper or
+        # tuning file can change a lazy import without changing any old bytes.
+        root, files, frozen = _discovery()
+        if (identity is not frozen or root is None or root != _package_root()
+                or files != _package_files(root)):
+            raise RuntimeError('BoltOps package file list changed')
         identity.validate()
     except (OSError, RuntimeError) as error:
         raise RuntimeError('MiniMax INT8 EP8 requires unchanged, readable BoltOps files; '

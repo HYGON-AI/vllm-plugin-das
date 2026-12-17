@@ -651,7 +651,7 @@ def test_guard_refuses_overload_added_after_prepare(dispatcher_module):
             prepared()
 
 
-@pytest.mark.parametrize('change', ['replace', 'remove'])
+@pytest.mark.parametrize('change', ['replace', 'remove', 'add'])
 def test_active_package_drift_is_scoped_to_live_fallback(
         dispatcher_module, tmp_path, monkeypatch, change):
     from vllm import envs
@@ -673,13 +673,17 @@ def test_active_package_drift_is_scoped_to_live_fallback(
     factor = activation.compile_factor()
     assert envs.compile_factors()[activation.FACTOR] == normalize_value(factor)
     kernel = tmp_path / 'boltops' / 'kernel.py'
-    if change == 'replace':
+    helper = kernel.with_name('tuning.py')
+    if change == 'add':
+        helper.write_text('scale = 3')
+    elif change == 'replace':
         kernel.write_bytes(b'changed')
     else:
         kernel.unlink()
     # Core catches getter exceptions and silently drops that cache factor.
     invalid = factor + ':boltops-invalid'
     assert envs.compile_factors()[activation.FACTOR] == normalize_value(invalid)
+    helper.unlink(missing_ok=True)
     kernel.write_bytes(b'')  # Restoring the bytes cannot clear a live failure.
     assert activation.compile_factor() == invalid
     with pytest.raises(RuntimeError, match='BoltOps identity check failed'):
@@ -815,7 +819,7 @@ def test_prepare_rejects_new_package_or_untracked_entry(monkeypatch, tmp_path, d
     module.__file__ = str(root / 'late.py')
     (root / 'late.py').touch()
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
-    with pytest.raises(RuntimeError, match='outside the frozen'):
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
         owner.prepare()
     other = tmp_path / 'other' / 'boltops'
     other.mkdir(parents=True)
@@ -823,3 +827,27 @@ def test_prepare_rejects_new_package_or_untracked_entry(monkeypatch, tmp_path, d
     monkeypatch.syspath_prepend(str(other.parent))
     with pytest.raises(RuntimeError, match='package changed'):
         owner.prepare()
+
+
+@pytest.mark.parametrize('name', ['tuning.py', 'plan.csv', 'kernel.so'])
+def test_new_dependency_refused_before_import(dispatcher_module, tmp_path, monkeypatch, name):
+    root = tmp_path / 'boltops'
+    assert owner.identity_files()
+    (root / 'extra').mkdir()
+    (root / 'extra' / name).touch()
+    monkeypatch.setattr(owner, 'import_module', lambda _: pytest.fail('imported changed package'))
+    with pytest.raises(RuntimeError, match='requires.*BoltOps') as failure:
+        owner.prepare()
+    assert 'file list changed' in str(failure.value.__cause__)
+
+
+def test_ignore_bytecode_and_preserve_entry_path_check(dispatcher_module, tmp_path):
+    module = sys.modules[owner._MODULE]
+    module.fused_experts_impl = _plain_entry
+    assert owner.identity_files()
+    (tmp_path / 'boltops' / 'ignored.pyc').touch()
+    prepared = owner.prepare()
+    module.__file__ = str(tmp_path / 'external.py')
+    with pytest.raises(RuntimeError, match='outside the frozen'):
+        owner.prepare()
+    assert owner.active_identity_healthy() and prepared.function is _plain_entry

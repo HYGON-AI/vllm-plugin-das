@@ -64,8 +64,11 @@ rebound. Optional installed BoltOps source/native/config bytes participate in
 the existing INT8 content fingerprint and compile factor. An absent provider,
 a single-file module or a multi-root namespace is frozen as unavailable, not
 an AITER registration failure. Only selecting the fallback requires the frozen
-package and a supported ABI. If a compile-time check detects changed or
-unreadable files for a live fallback, the compile factor retains the ASM digest
+package and a supported ABI. First use and compile checks compare the monitored
+file list as well as file contents. This catches newly added helpers, native
+libraries and tuning files without scanning the package on each token.
+If a compile-time check detects added, removed, changed or unreadable files
+for a live fallback, the compile factor retains the ASM digest
 and gains a `:boltops-invalid` suffix. The worker rejects subsequent calls and
 new bindings to that BoltOps package, even if the files are restored. Other
 AITER paths remain available. Restart after installing or replacing BoltOps.
