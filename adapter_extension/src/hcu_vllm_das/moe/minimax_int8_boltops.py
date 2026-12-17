@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
-from importlib.util import find_spec
+from importlib.machinery import SourceFileLoader
+from importlib.util import cache_from_source, find_spec
 import inspect
 import logging
 import os
@@ -130,6 +131,34 @@ def _validate_identity(identity):
     except (OSError, RuntimeError) as error:
         raise RuntimeError('MiniMax INT8 EP8 requires unchanged, readable BoltOps files; '
                            'restart the process') from error
+
+
+class _ReadOnlyLoader(SourceFileLoader):
+    def set_data(self, path, data, **kwargs):
+        # Probing an expired cache must not rewrite the vendor installation.
+        pass
+
+
+def _validate_bytecode(files):
+    # Let this interpreter decide which cache it would actually execute.
+    # Timestamp-valid and unchecked hash caches can both hide older code.
+    for source in files.values():
+        if source.suffix != '.py':
+            continue
+        path = str(source)
+        try:
+            try:
+                os.stat(cache_from_source(path))
+            except FileNotFoundError:
+                continue
+            loader = _ReadOnlyLoader(source.stem, path)
+            selected = loader.get_code(loader.name)
+            expected = loader.source_to_code(source.read_bytes(), path)
+        except (OSError, ImportError, EOFError, ValueError, TypeError, SyntaxError) as error:
+            raise RuntimeError(f'Cannot verify BoltOps bytecode for {source}') from error
+        if selected != expected:
+            raise RuntimeError(f'BoltOps bytecode differs from {source}. '
+                               'Rebuild the package cache and restart the process.')
 
 
 def _identity_failed(identity):
@@ -379,6 +408,7 @@ def prepare():
     # entire package for every layer of the same model.
     if not any(item.pid == os.getpid() and item.identity is identity for item in _ACTIVE):
         _validate_identity(identity)
+        _validate_bytecode(files)
     try:
         module = import_module(_MODULE)
     except ImportError as error:

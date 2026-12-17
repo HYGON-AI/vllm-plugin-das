@@ -915,7 +915,55 @@ def test_new_dependency_refused_before_import(dispatcher_module, tmp_path, monke
     assert 'file list changed' in str(failure.value.__cause__)
 
 
-def test_ignore_bytecode_and_preserve_entry_path_check(dispatcher_module, tmp_path):
+@pytest.mark.parametrize('location', ['entry', 'helper', 'package'])
+@pytest.mark.parametrize('cache', ['stale_timestamp', 'stale_unchecked_hash', 'valid', 'expired'])
+def test_cached_boltops_code_matches_frozen_source(
+        tmp_path, monkeypatch, discovery, location, cache):
+    import os
+    import py_compile
+    from unittest.mock import patch
+
+    root = tmp_path / 'boltops'
+    directory = root / 'fused_moe' / 'triton'
+    directory.mkdir(parents=True)
+    for path in (root, directory.parent, directory):
+        (path / '__init__.py').touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = directory / 'fused_moe.py'
+    source = {'entry': entry, 'helper': root / 'helper.py',
+              'package': root / '__init__.py'}[location]
+    header = {'entry': '', 'helper': 'from boltops.helper import scale\n',
+              'package': 'from boltops import scale\n'}[location]
+    entry.write_text(header + f'def fused_experts_impl{inspect.signature(_plain_entry)}:\n'
+                     '    return scale(hidden_states)\n')
+    code = (entry.read_text() if source == entry else '') + 'def scale(x): return x * 3\n'
+    source.write_text(code if cache == 'valid' else code.replace('* 3', '* 2'))
+    before = source.stat()
+    mode = (py_compile.PycInvalidationMode.UNCHECKED_HASH if cache == 'stale_unchecked_hash'
+            else py_compile.PycInvalidationMode.TIMESTAMP)
+    pyc = Path(py_compile.compile(str(source), doraise=True, invalidation_mode=mode))
+    original = pyc.read_bytes()
+    source.write_text(code)
+    assert source.stat().st_size == before.st_size
+    mtime = before.st_mtime_ns + (2_000_000_000 if cache == 'expired' else 0)
+    os.utime(source, ns=(before.st_atime_ns, mtime))
+
+    with patch.dict(sys.modules):
+        assert owner.identity_files()
+        if cache.startswith('stale'):
+            with pytest.raises(RuntimeError, match='BoltOps.*bytecode'):
+                owner.prepare()
+            assert 'boltops' not in sys.modules and pyc.read_bytes() == original
+            assert owner.active_identity_healthy()
+        else:
+            prepared = owner.prepare()
+            args = dict.fromkeys(inspect.signature(_plain_entry).parameters)
+            args['hidden_states'] = torch.tensor([1., 2.])
+            assert prepared(**args).tolist() == [3., 6.]
+            assert owner.prepare().function is prepared.function
+
+
+def test_ignore_unrelated_bytecode_and_preserve_entry_path_check(dispatcher_module, tmp_path):
     module = sys.modules[owner._MODULE]
     module.fused_experts_impl = _plain_entry
     assert owner.identity_files()
