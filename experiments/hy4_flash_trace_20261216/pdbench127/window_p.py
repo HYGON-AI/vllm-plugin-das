@@ -55,6 +55,41 @@ def qualified(name,cid):
                'tile64 diagnostics incomplete')
     ct.require('HSA_STATUS_ERROR' not in (folder/'console.log').read_text(errors='replace'),'runtime fault')
 
+def completed(choice,bucket):
+    # A repeatability check (e.g. C9) can block submission, but is not a GPU fault.
+    # Keep it in the result, never turn a failed check into a pass.
+    mode=rc.tag_for(choice,bucket)
+    d=ct.N/mode/'p'
+    status=read(d/'status.json')
+    log=(d/'services/p16/server.log').read_text(errors='replace')
+    ct.require(status['phase']=='released' and status['idle16'] and
+               status['results'][bucket]['complete'] and
+               status['results'][bucket]['client_exit'] in (0,1),
+               'incomplete prior run')
+    ct.require(not any(code in log for code in ('HSA_STATUS_ERROR','KERNEL VMFault',
+               'Traceback (most recent call last)','EngineDeadError','HIP error:')),
+               'prior service fault, operator review required')
+    ct.require(read(d/'prompt_activation.json')['verified'] and read(d/'numa_check.json')['verified'],
+               'prior activation incomplete')
+    raw=read(d.parent/('kit_'+bucket)/'out/p_only/result.json')
+    ct.require(raw['role']=='p' and raw['profile']=='hy4-flash-'+bucket and
+               raw['repeat']==2 and raw['tiers'] and all(
+                   t['completed']==t['num_prompts']==80 and t['runs']==2 and len(t['repeat'])==2
+                   for t in raw['tiers']), 'incomplete prior requests')
+    ct.say('Prior customer checks retained',mode,status['results'][bucket].get('failures'))
+
+def night_plan():
+    completed('ptoff','256k')
+    plan=list(PLANS['night'])
+    # An unstarted 1M trial can be deferred by the evening handover budget.
+    if (ct.N/rc.tag_for('ptmap','1m')).exists():
+        completed('ptmap','1m')
+    else:
+        plan.insert(0,('ptmap','1m'))
+    for choice,bucket in plan:
+        rc.check_prior(choice,bucket,1)
+    return plan
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('window', choices=PLANS)
@@ -67,11 +102,13 @@ def main():
         ct.require(check_window(args.window,ct.now()),'outside reservation')
         cid=ct.check_config()
         qualified(args.evidence,cid)
+        plan=PLANS[args.window]
         if args.window=='night':
+            plan=night_plan()
             # Only the exact time-based release may be archived.
             resume()
         ct.checkpoint()
-        for choice,bucket in PLANS[args.window]:
+        for i,(choice,bucket) in enumerate(plan):
             ct.checkpoint()
             ct.require(check_window(args.window,ct.now()),'outside reservation')
             if args.window=='evening':
@@ -87,7 +124,9 @@ def main():
                        'unrecognized trial')
             path=ct.N/mode/role
             ct.require(len(str(path/'cc/tmp'/('x'*36)).encode())<=107,'socket path too long')
-            results=ct.run_role(mode,role,[bucket],opts,False)
+            # The final service stays available until an explicit stop or next trial.
+            hold=args.window=='night' and i+1==len(plan)
+            results=ct.run_role(mode,role,[bucket],opts,hold)
             status=read(path/'status.json')
             ct.require(status['phase']=='released' and status['idle16'],'check handover')
             ct.require(results[bucket]['complete'] and results[bucket]['client_exit'] in (0,1),

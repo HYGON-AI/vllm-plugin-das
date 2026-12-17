@@ -365,6 +365,8 @@ def run_role(mode,name,buckets,options,hold):
             say('Separate extended measurement exit',mode,rc)
             require(rc==0 and (path/'extra_p/extended.json').is_file(), 'review extended P run')
         if hold:
+            require(all(r['complete'] and r['client_exit'] in (0,1) for r in results.values()),
+                    'incomplete run, do not hold a failed service')
             save(path/'status.json',phase='ready_for_next_experiment',results=results)
             say('Awaiting next authorized experiment or stop with current service online')
             while not (path/'NEXT').exists():

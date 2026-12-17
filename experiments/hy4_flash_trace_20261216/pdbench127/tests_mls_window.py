@@ -64,6 +64,43 @@ class TestMLS(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertEqual((Path(tmp)/'STOP_20261217_2152').read_bytes(),win.MARK)
 
+    def test_retry_only_unstarted(self):
+        with TemporaryDirectory() as tmp,patch.multiple(win.ct,N=Path(tmp)),patch.object(win.ct,'say'):
+            n=Path(tmp)
+            with self.assertRaises(FileNotFoundError): win.night_plan()
+            for bucket,trial in [('256k','ptoff'),('1m','ptmap')]:
+                root=n/win.rc.tag_for(trial,bucket)
+                d=root/'p'
+                log=d/'services/p16/server.log'
+                log.parent.mkdir(parents=True)
+                result=root/('kit_'+bucket)/'out/p_only/result.json'
+                result.parent.mkdir(parents=True)
+                ok=dict(complete=True,client_exit=1,failures=['C9'])
+                (d/'status.json').write_text(json.dumps(dict(phase='released',idle16=True,
+                                                          results={bucket:ok})))
+                for fname in ('numa_check','prompt_activation'):
+                    (d/(fname+'.json')).write_text('{"verified":true}')
+                r=dict(role='p',profile='hy4-flash-'+bucket,repeat=2,tiers=[dict(
+                    runs=2,num_prompts=80,completed=80,repeat=[{},{}])])
+                result.write_text(json.dumps(r))
+                log.write_text('KERNEL VMFault')
+                with self.assertRaises(RuntimeError): win.night_plan()
+                log.write_text('ok')
+                self.assertEqual(len(win.night_plan()),3 if trial=='ptoff' else 2)
+                r['tiers'][0]['completed']=79
+                result.write_text(json.dumps(r))
+                with self.assertRaises(RuntimeError): win.night_plan()
+                r['tiers'][0]['completed']=80
+                result.write_text(json.dumps(r))
+            (n/win.rc.tag_for('ptoff','1m')).mkdir()
+            with self.assertRaises(RuntimeError): win.night_plan()
+
+    def test_busy(self):
+        with patch.object(win.ct,'scan',side_effect=[(False,''),(True,''),(False,''),(True,''),(True,'')]) as scan, \
+             patch.object(win.ct,'checkpoint'),patch.object(win.ct,'say'),patch.object(win.ct.time,'sleep'):
+            win.ct.wait_free('offline')
+            self.assertEqual(scan.call_count,5)
+
     def test_proof(self):
         with TemporaryDirectory() as tmp,patch.multiple(win.ct,N=Path(tmp),HERE=Path(tmp)):
             d=Path(tmp)/'mls_check_1234567890123456789'
