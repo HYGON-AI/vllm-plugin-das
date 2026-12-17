@@ -337,6 +337,15 @@ def run_role(mode,name,buckets,options,hold):
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
             save(path/'segment_activation.json',verified=activated)
             say('Segmented encoder activated',activated)
+        if mode=='segment_pn1encode_256k' and results.get('256k',{}).get('complete'):
+            from extra_driver import command as extra_client
+            require(name=='p' and options.get('HY4_P_N1')=='1', 'wrong high-concurrency test')
+            require(json.loads((path/'trace_check/trace_report.json').read_text())['n']==16,
+                    'diagnostic trace missing')
+            save(path/'status.json',phase='extended_only',results=results)
+            rc=command(extra_client(mode,'256k'),path/'extra_p.log',server,owner)
+            say('Separate extended measurement exit',mode,rc)
+            require(rc==0 and (path/'extra_p/extended.json').is_file(), 'review extended P run')
         if hold:
             save(path/'status.json',phase='ready_for_next_experiment',results=results)
             say('Awaiting next authorized experiment or stop with current service online')

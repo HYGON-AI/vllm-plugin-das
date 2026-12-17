@@ -64,6 +64,8 @@ def advance():
             break
         time.sleep(5)
     verify_results(CONTROL,'1m')
+    from extra_driver import extra_for_previous
+    extra_for_previous(CONTROL,unit)
     checked(*PLAN[0])
     ct.checkpoint()
     (CONTROL/'NEXT').touch(exist_ok=False)
