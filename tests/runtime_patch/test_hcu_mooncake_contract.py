@@ -2882,7 +2882,33 @@ def test_local_priority_retry_counts_chunk_lookahead(mooncake):
     retry.kv_transfer_params = None
     assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
     scheduler.scheduler_config.long_prefill_token_threshold = 32
+    # A smaller first chunk still needs two pages to finish the last chunk.
+    assert connector.get_num_new_matched_tokens(retry, 0) == (None, False)
+    scheduler.kv_cache_manager.block_pool.free += 1
     assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
+
+
+@pytest.mark.parametrize("full_isl", [False, True])
+@pytest.mark.parametrize("swa", [0, 3])
+def test_priority_retry_must_fit_final_lookahead_while_import_is_ready(mooncake, full_isl, swa):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    groups = 1 + swa
+    scheduler = _bind_decode_budget(connector, 64 * groups, sliding_groups=swa, lookahead=3)
+    scheduler.scheduler_reserve_full_isl = full_isl
+    ready = _long_pull(1, 2049)
+    assert connector.get_num_new_matched_tokens(ready, 0) == (2049, True)
+    _allocate_pd(connector, ready, 0, 2049)
+    connector.update_connector_output(mooncake.KVConnectorOutput(finished_recving={ready.request_id}))
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.free = 31 * groups
+    local = _long_pull(2, 1984)
+    local.kv_transfer_params = None
+    # 31 pages cover the prompt but the last MTP chunk needs 32. A higher
+    # priority retry must yield to the import instead of being preempted in a loop.
+    assert connector.get_num_new_matched_tokens(local, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(ready, 0) == (0, False)
+    pool.free = 32 * groups
+    assert connector.get_num_new_matched_tokens(local, 0) == (0, False)
 
 
 def test_step5_mtp_single_import_too_large_uses_local_prefill(mooncake):
@@ -2898,6 +2924,30 @@ def test_step5_mtp_single_import_too_large_uses_local_prefill(mooncake):
     # Near the model length limit Core disables draft padding.
     scheduler.max_model_len = 131073
     assert connector.get_num_new_matched_tokens(_long_pull(2), 0) == (131072, True)
+
+
+@pytest.mark.parametrize("budget,threshold", [(3, 0), (512, 3), (4, 0), (512, 4)])
+def test_mtp_import_requires_room_for_the_first_padded_step(mooncake, budget, threshold):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4096)
+    scheduler.max_num_scheduled_tokens = budget
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    req = _long_pull(1, 64)
+    if budget == 3 or threshold == 3:
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        _allocate_pd(connector, req, 0, 0)
+        meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+        assert not any(meta.reqs_to_recv["remote"][req.request_id].local_block_ids)
+        assert not connector.connector_scheduler._imports
+        assert not connector.connector_scheduler._transfer_owners
+    else:
+        assert connector.get_num_new_matched_tokens(req, 0) == (64, True)
+    # Core does not pad with dynamic speculation or at the model limit.
+    scheduler.dynamic_sd_lookup = [3]
+    assert connector.get_num_new_matched_tokens(_long_pull(2, 64), 0) == (64, True)
+    scheduler.dynamic_sd_lookup = None
+    scheduler.max_model_len = 65
+    assert connector.get_num_new_matched_tokens(_long_pull(3, 64), 0) == (64, True)
 
 
 def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):

@@ -1149,6 +1149,16 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
                 getattr(scheduler, "use_v2_model_runner", False)
                 and scheduler.num_prefill_lookahead > 1
             ):
+                # Even a local retry must be able to schedule the final
+                # lookahead rows together, or chunked prefill cannot finish.
+                depth = scheduler.num_prefill_lookahead
+                threshold = scheduler.scheduler_config.long_prefill_token_threshold
+                if scheduler.max_num_scheduled_tokens < depth or 0 < threshold < depth:
+                    raise ValueError(
+                        f"Step5 MTP prefill lookahead requires at least {depth} scheduled "
+                        "tokens and a long_prefill_token_threshold of zero or at least "
+                        f"{depth}"
+                    )
                 scheduler._hcu_step5_prepare_imports = state._limit_imported_drafts
         if state._is_hma_required:
             state._retain_step5_replay_window(scheduler)
@@ -1581,10 +1591,19 @@ class MooncakeConnectorScheduler:
             drafts = scheduler.num_spec_tokens
             if (
                 scheduler.dynamic_sd_lookup is not None
+                or scheduler.num_sampled_tokens_per_step == 0
                 or length + drafts + scheduler.num_sampled_tokens_per_step
                 > scheduler.max_model_len
             ):
                 drafts = 0
+            # Before the MTP history hook can trim proposals, Core schedules
+            # the last imported token plus all static drafts as one unit.
+            threshold = scheduler.scheduler_config.long_prefill_token_threshold
+            if drafts and (
+                scheduler.max_num_scheduled_tokens < 1 + drafts
+                or 0 < threshold < 1 + drafts
+            ):
+                return (None, False) if self._imports else (0, False)
             if drafts or scheduler.num_lookahead_tokens:
                 extra = max(0, pages(length + drafts, scheduler.num_lookahead_tokens) - needed)
             if needed + extra > pool.num_gpu_blocks - 1:
@@ -1592,15 +1611,18 @@ class MooncakeConnectorScheduler:
                 # Let Core schedule local prefill and notify P to release KV.
                 return (None, False) if self._imports else (0, False)
         else:
-            # Local retries allocate lookahead immediately. Core tests the
-            # uncapped chunk and, optionally, the capped full sequence.
+            # An import holds pages until it runs. A higher-priority local
+            # retry that only fits its first chunk can repeatedly preempt
+            # itself before that import runs. Include final-chunk lookahead
+            # even when Core's optional full-sequence reservation is off.
             chunk = min(length, scheduler.max_num_scheduled_tokens)
             threshold = scheduler.scheduler_config.long_prefill_token_threshold
             if threshold > 0:
                 chunk = min(chunk, threshold)
-            needed = pages(chunk, scheduler.num_lookahead_tokens)
-            if scheduler.scheduler_reserve_full_isl:
-                needed = max(needed, pages(length, admission_cap=True))
+            needed = max(
+                pages(chunk, scheduler.num_lookahead_tokens),
+                pages(length, scheduler.num_lookahead_tokens, admission_cap=True),
+            )
 
         # One ready import must be able to advance, regardless of queue
         # priority. Returning None skips this waiter instead of breaking the

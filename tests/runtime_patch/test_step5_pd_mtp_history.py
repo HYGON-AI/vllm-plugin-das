@@ -16,7 +16,7 @@ from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connecto
 from vllm_hcu.patch.platform.framework_opt import patch_scheduler
 
 
-def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True):
+def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512, threshold=0):
     # Exercise Core's real counter updates, including AsyncScheduler's
     # output placeholders, without constructing device-backed workers.
     monkeypatch.setattr(Scheduler, "_update_after_schedule", Scheduler._update_after_schedule)
@@ -24,6 +24,8 @@ def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True):
     sched = object.__new__(kind)
     sched.use_v2_model_runner, sched.use_pp = v2, False
     sched.num_prefill_lookahead = sched.num_spec_tokens = depth
+    sched.max_num_scheduled_tokens = budget
+    sched.scheduler_config = NS(long_prefill_token_threshold=threshold)
     sched.defer_block_free = sched.enable_return_routed_experts = False
     sched.current_step = sched.pp_size = sched.num_sampled_tokens_per_step = 1
     sched._inflight_prefills = set()
@@ -46,6 +48,13 @@ def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True):
         connector.connector_scheduler._imports["new"] = set()
     connector._bind_step5_kv_admission(sched)
     return sched
+
+
+@pytest.mark.parametrize("budget,threshold", [(1, 0), (2, 0), (512, 1), (512, 2)])
+def test_impossible_mtp_prefill_budget_fails_before_admission(monkeypatch, budget, threshold):
+    with pytest.raises(ValueError, match="prefill lookahead"):
+        _scheduler(monkeypatch, Scheduler, budget=budget, threshold=threshold)
+    _scheduler(monkeypatch, Scheduler, model="other", budget=budget, threshold=threshold)
 
 
 def _step(scheduler, *, new=False, drafts=3, preempted=False):
