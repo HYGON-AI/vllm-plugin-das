@@ -510,6 +510,19 @@ def _normalise_existing_engine_args(engine_args: object) -> HcuFeatureConfig:
         normalized_speculative = dict(speculative_config)
         normalized_speculative.pop("enable_multi_layers_mtp")
         setattr(engine_args, "speculative_config", normalized_speculative)
+    # Explicit EngineArgs values are requests. Apply the master here so the
+    # retention check and VllmConfig see the same effective booleans. Leave
+    # None for platform resolution. Workers only see the frozen sidecar.
+    from vllm_hcu.platforms.envs import custom_ops_enabled
+
+    if not custom_ops_enabled():
+        disabled = {
+            name: False
+            for name in ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+            if getattr(feature_config, name) is True
+        }
+        if disabled:
+            feature_config = feature_config.with_updates(**disabled)
     set_hcu_config(engine_args, feature_config)
     return feature_config
 

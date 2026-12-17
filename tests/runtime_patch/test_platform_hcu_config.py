@@ -1906,6 +1906,13 @@ def test_non_deepseek_dspark_does_not_gain_mooncake_pd_support() -> None:
         )
 
 
+@pytest.fixture
+def qwen3_vl_defaults(monkeypatch):
+    for name in ("USE_CUSTOM_OPS", "VISION_ROPE", "VISION_BIAS", "QWEN3_VL_MLP"):
+        monkeypatch.delenv("VLLM_HCU_" + name, raising=False)
+
+
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
     feature_config = HcuFeatureConfig(
         enable_lightly_cp=True,
@@ -1938,6 +1945,7 @@ def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
 
 
 @pytest.mark.parametrize("flash_attn_mode", ["cutlass", "varlen"])
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_compilation_binding_is_recreated_after_pickle(
     flash_attn_mode: str,
 ) -> None:
@@ -2317,8 +2325,9 @@ def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
     [("1", "111"), ("1", "000"), ("0", "111"),
      ("1", "100"), ("1", "010"), ("1", "001")],
 )
+@pytest.mark.parametrize("explicit", [False, True], ids=["env", "engine_args"])
 @torch.no_grad()
-def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children):
+def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit):
     import importlib.util
     from unittest.mock import Mock
 
@@ -2335,13 +2344,29 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children):
     # Hold unrelated master-gated hash factors constant across the IPC boundary.
     for switch in ("USE_FUSED_RMS_ROPE", "QWEN4_EXP_HC_SP", "DP_INT8_ALLGATHER", "K3_SP_MOE"):
         monkeypatch.setenv("VLLM_HCU_" + switch, "0")
+    requested = {}
     for name, child in zip(names, children):
+        if explicit:
+            requested[name] = child == "1"
+            child = "0" if requested[name] else "1"
         monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
-    config = _validation_config(HcuFeatureConfig())
-    config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
-    config.parallel_config.tensor_parallel_size = 1
-    patch_vllm_config.validate_and_update_hcu_config(config)
+
+    module = _make_arg_utils_module()
+
+    def create_engine_config(self, usage_context=None, headless=False):
+        config = _validation_config(get_hcu_config(self))
+        config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
+        config.parallel_config.tensor_parallel_size = 1
+        patch_vllm_config.validate_and_update_hcu_config(config)
+        return config
+
+    module.EngineArgs.create_engine_config = create_engine_config
+    patch_engine_args.apply_to_module(module)
+    args = module.EngineArgs(additional_config={"hcu": requested})
+    config = args.create_engine_config()
     expected = [master == child == "1" for child in children]
+    engine_policy = get_hcu_config(config)
+    assert [getattr(engine_policy, name) for name in names] == expected
     worker = pickle.loads(pickle.dumps(config))
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if all(expected) else "1")
     for name, enabled in zip(names, expected):
@@ -3142,6 +3167,7 @@ def test_attention_selection_preserves_third_party_override(
     assert selected_path == third_party_path
 
 
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> None:
     config = _validation_config(HcuFeatureConfig(hcu_flash_attn_mode="cutlass"))
     config.kv_transfer_config = SimpleNamespace(
