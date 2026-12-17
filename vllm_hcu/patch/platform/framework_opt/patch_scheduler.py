@@ -54,6 +54,52 @@ def _install_pp_spec_decode_cadence(scheduler: type) -> None:
     scheduler._update_after_schedule = _update_after_schedule
 
 
+def _finish_private_prompt(owner, req, proposed, original, page, local, external):
+    """Avoid optional tail snapshots on a fully scheduled, private final chunk.
+
+    The existing align allocator keeps skipped states as null blocks. A new
+    chunk starts on a page boundary, so no partial source slot can be reused
+    under a full-page hash. The final state is unaligned even to a hash unit
+    and stays private for decode. Never skip a shared junction or checkpoint.
+    """
+    if (
+        page != 1216 or external or not 0 < original < proposed <= 30000
+        or not getattr(owner, "_hcu_private_prompt_end", False)
+    ):
+        return original
+    cfg = owner.vllm_config
+    cache = owner.cache_config
+    limit = req.num_prompt_tokens
+    start = req.num_computed_tokens + local
+    if not (
+        cache.mamba_cache_mode == "align" and cache.enable_prefix_caching
+        and owner.hash_block_size == 64 and limit % 64 != 0
+        and start >= page and start % page == 0 and start + proposed == limit
+        and req.num_tokens == limit and req.shared_prefix_boundary <= start
+        and not getattr(req, "num_preemptions", 0)
+        and not getattr(req, "num_output_tokens", 0)
+        and not getattr(req, "resumable", False)
+        and not owner.use_eagle_block_drop
+        and not owner.mamba_has_prefill_checkpoint_blocks
+        and cfg.speculative_config is None and cfg.kv_transfer_config is None
+        and owner.connector is None and cfg.parallel_config.tensor_parallel_size == 1
+        and cfg.parallel_config.pipeline_parallel_size == 1
+        and cfg.model_config.architectures == ["Qwen3_5MoeForConditionalGeneration"]
+        and proposed - original <= page
+        and start + original in (limit // page * page, limit // 64 * 64)
+    ):
+        return original
+    import logging
+
+    count = getattr(owner, "_hcu_private_hits", 0) + 1
+    owner._hcu_private_hits = count
+    if count in (1, 2) or count % 50 == 0:
+        logging.getLogger("vllm.hcu.prompt").info(
+            "Private prompt end count=%d merged=%d", count, proposed - original
+        )
+    return proposed
+
+
 def _install_hybrid_mamba_split_block_size(
     scheduler: type, mamba_spec_type: type, iter_layer_specs
 ) -> None:
@@ -66,6 +112,9 @@ def _install_hybrid_mamba_split_block_size(
     to the upstream split and restore the kernel page immediately afterwards.
     """
 
+    import os
+
+    finish = os.getenv("VLLM_HCU_PRIVATE_PROMPT_END", "0") == "1"
     original_init = scheduler.__init__
     original = scheduler._mamba_block_aligned_split
 
@@ -101,20 +150,27 @@ def _install_hybrid_mamba_split_block_size(
         )
         if mamba_spec is not None:
             setattr(self, _MAMBA_BLOCK_SIZE, mamba_spec.block_size)
+            if finish:
+                self._hcu_private_prompt_end = True
 
     @functools.wraps(original)
     def _mamba_block_aligned_split(self, request, num_new_tokens, *args, **kwargs):
         cache_config = self.cache_config
         kernel_block_size = cache_config.block_size
         mamba_block_size = getattr(self, _MAMBA_BLOCK_SIZE, kernel_block_size)
-        if kernel_block_size == mamba_block_size:
+        if not finish and kernel_block_size == mamba_block_size:
             return original(self, request, num_new_tokens, *args, **kwargs)
-
         cache_config.block_size = mamba_block_size
         try:
-            return original(self, request, num_new_tokens, *args, **kwargs)
+            stop = original(self, request, num_new_tokens, *args, **kwargs)
         finally:
             cache_config.block_size = kernel_block_size
+        if not finish or len(args) > 2 or kwargs:
+            return stop
+        local, external = (args + (0, 0))[:2]
+        return _finish_private_prompt(
+            self, request, num_new_tokens, stop, mamba_block_size, local, external
+        )
 
     scheduler.__init__ = __init__
     scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
