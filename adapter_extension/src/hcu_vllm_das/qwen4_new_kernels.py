@@ -7,6 +7,7 @@ import functools
 import logging
 import os
 import sys
+from importlib import import_module
 
 import torch
 
@@ -92,12 +93,21 @@ def _load_boltops_hc_combine_norm():
     """
     if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
         return None
-    try:
-        from boltops.generic.triton import hc_combine_norm as mod
-    except Exception as exc:
-        logger.warning("Failed to load boltops hc_combine_norm: %s", exc)
-        return None
-    if not hasattr(mod, "_hc_combine_norm_row_split"):
+    # New wheels export hc_combine_norm as a function, not a module.
+    for name in ("boltops.generic.triton.hc_combine", "boltops.generic.triton.hc_combine_norm"):
+        try:
+            mod = import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name == name:
+                continue
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        if callable(vars(mod).get("_hc_combine_norm_row_split")):
+            break
+    else:
         logger.warning("boltops hc_combine_norm has no row-split (v4) kernel")
         return None
     logger.info(
