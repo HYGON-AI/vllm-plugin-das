@@ -112,6 +112,8 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'trial_pwide_256k_p':'加宽图',
         'trial_pmap_256k_p':'离线 EPLB 无副本',
         'trial_pmap_1m_p':'离线 EPLB 无副本',
+        'trial_pmapencode_256k_p':'在线分词与离线 EPLB',
+        'trial_pmapencode_1m_p':'在线分词与离线 EPLB',
         'trial_dmap_256k_d':'离线 EPLB 无副本',
         'trial_dmap_1m_d':'离线 EPLB 无副本',
         'render_prender_256k_p':'四个渲染线程','render_prender_1m_p':'四个渲染线程',
@@ -200,7 +202,7 @@ for path in sorted(root.glob('*/result.json')):
         row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
     if source=='segment_psegment_1m_p':
         row(a,ids+['对照说明','原模板分词开关未命中在线路径，保留图修复和 TOKENIZERS_PARALLELISM=false，作为 1M 第二轮对照。'],height=43)
-    if source.startswith(('trial_pmap_', 'trial_dmap_')):
+    if source.startswith(('trial_pmap_', 'trial_dmap_', 'trial_pmapencode_')):
         from placement_report import audit
         plan=audit(folder,side,name.lower())
         assert plan['sha256']==json.loads((folder/'progress.json').read_text())['options']['HY4_FLASH_MAP_SHA256']
@@ -227,7 +229,7 @@ if (root/'incomplete_base256k_p').exists():
     row(a,['256K','P','原配置','未完成','并发 7 预热时报 VMFault。并发 1 至 6 完成 960 条，未生成完整结果，未用于选档。'],height=40)
 cv.pairs(sheet,row,groups,identifiers,num,dec,pc,hit)
 cv.history(root,sheet,row,num,dec,pc)
-calibrations=sorted(root.glob('trial_?map_*_?/evidence.json'))
+calibrations=sorted(root.glob('trial_?map*_*_?/evidence.json'))
 if calibrations:
     from placement_report import audit
     from openpyxl.formatting.rule import DataBarRule
@@ -235,11 +237,16 @@ if calibrations:
         '每层 512 个专家，每卡 32 个。峰均比为同一层最忙卡的路由数除以 16 卡平均路由数。预测值由采样集重新分配后计算，不包含通信、计算和映射耗时。实测性能看「同档对照」。',
         '分桶|角色|MoE 层|原最忙卡|有效 token|原峰均比|预估峰均比|跨卡移动专家|原最多路由|预估最多路由|预计峰值降幅',
         [10,9,11,13,16,18,18,17,16,18,20],[None,None,num,num,num,dec,dec,num,num,num,pc])
+    seen_maps=set()
     for evidence in calibrations:
         folder=evidence.parent
         _,tag,bucket,role=folder.name.split('_')
-        assert tag==role+'map'
+        assert tag in (role+'map','pmapencode')
         plan=audit(folder,role,bucket)
+        key=(bucket,role,plan['sha256'])
+        if key in seen_maps:
+            continue
+        seen_maps.add(key)
         for layer in json.loads((folder/'placement.summary.json').read_text())['layers']:
             old=layer['identity_rank_load']
             new=layer['proposed_rank_load_estimate']

@@ -12,6 +12,7 @@ CHOICES={
    'precord':('p','HY4_FLASH_MAP_MODE','record'),
    'drecord':('d','HY4_FLASH_MAP_MODE','record'),
    'pmap':('p','HY4_FLASH_MAP_MODE','apply'),
+   'pmapencode':('p','HY4_FLASH_MAP_MODE','apply'),
    'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
    'pn1encode':('p','HY4_PARALLEL_PROMPT','1'),
@@ -93,7 +94,7 @@ def checked_stage(tag):
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
     variants={'trial_precord_':'r0_stage','trial_drecord_':'r0_stage',
-              'trial_pmap_':'r0_stage','trial_dmap_':'r0_stage',
+              'trial_pmap_':'r0_stage','trial_pmapencode_':'r0_stage','trial_dmap_':'r0_stage',
               'trial_pwide_':'pgraph_stage', 'segment_pwideencode_':'pgraph_stage',
               'segment_pn1wideencode_':'pgraph_stage',
               'segment_dsegment_':'dsegment_stage',
@@ -170,6 +171,8 @@ def setup(choice,bucket):
         opts.update(HY4_COMPACT_TRIAL='1',HCU_HY4_FLASH_P_MQA='compact')
     if role=='d':
         opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
+    if choice=='pmapencode':
+        opts.update(prompt_env(),HY4_PARALLEL_PROMPT='1')
     if flag=='HY4_FLASH_MAP_MODE':
         routes=ct.N/('trial_'+role+'record_'+bucket)/role/'routes'
         opts['HY4_FLASH_MAP_SOURCE']=str(routes)

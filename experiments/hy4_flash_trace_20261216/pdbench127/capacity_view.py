@@ -44,6 +44,8 @@ def matched(groups):
                          ('segment_pwideencode_1m_p','segment_pencode_1m_p'),
                          ('segment_pcompactencode_1m_p','segment_pencode_1m_p'),
                          ('trial_pmap_256k_p','fix_pfix_256k_p'),
+                         ('trial_pmapencode_256k_p','segment_pencode_256k_p'),
+                         ('trial_pmapencode_1m_p','segment_pencode_1m_p'),
                          ('render_prender_256k_p','fix_pfix_256k_p'),
                          ('render_prender_1m_p','segment_psegment_1m_p'),
                          ('segment_dencode_1m_d','base1m_d'),('segment_dencode_256k_d','base256k_d')]:
@@ -71,13 +73,13 @@ def pairs(sheet, row, groups, ids, num, dec, pc, hit):
     if not diffs:
         return
     pairs = sheet('同档对照','服务实验  |  各档两轮，按相同角色、分桶与并发对照',
-        '图范围与 MQA 试验对照均启用在线并行分词。离线 EPLB、分词和渲染线程试验以原分词为对照。延迟为 P 的 TTFT 或 D 的 TPOT。预填和其他为含预热的服务端均值。末四列为两轮实测极值。自检情况见检查项。',
+        '图范围与 MQA 试验对照均启用在线并行分词。EPLB 各组保持相同分词设置。延迟为 P 的 TTFT 或 D 的 TPOT。预填和其他为含预热的服务端均值。末四列为两轮实测极值。自检情况见检查项。',
         '分桶|角色|改动|并发|原 RPS|新 RPS|RPS 变化|原延迟 ms|新延迟 ms|延迟变化|原预填 ms|新预填 ms|原其他 ms|新其他 ms|原命中率|新命中率|原 RPS 低|原 RPS 高|新 RPS 低|新 RPS 高',
         [10,9,24,9,11,11,13,15,15,13,15,15,15,15,14,14,14,14,14,14],
         [None,None,None,num,dec,dec,pc,dec,dec,pc]+[dec]*4+[hit]*2+[dec]*4)
     for tag, values in diffs:
         label = ('就近绑核，保持图配置' if 'pn1' in tag else '扩大分段图覆盖' if 'wideencode' in tag else 'MQA 页压紧' if 'compactencode' in tag
-                 else '离线 EPLB 无副本' if 'pmap_' in tag else '渲染线程设为 4' if 'prender_' in tag else '在线并行分词')
+                 else '在线分词下加 EPLB' if 'pmapencode_' in tag else '离线 EPLB 无副本' if 'pmap_' in tag else '渲染线程设为 4' if 'prender_' in tag else '在线并行分词')
         row(pairs,ids[tag][:2]+[label]+values)
 
 
