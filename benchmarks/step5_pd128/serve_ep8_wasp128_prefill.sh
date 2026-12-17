@@ -102,5 +102,11 @@ fi
     exit 1
 }
 mkdir -p "$run_dir"
-(set -o noclobber; printf '%s\n' "$comm" > "$HCU_STEP5_DEEPEP_RUNTIME_CONFIG")
+config=$HCU_STEP5_DEEPEP_RUNTIME_CONFIG
+if [[ ! -e "$config" && ! -L "$config" ]]; then
+    (set -o noclobber; printf '%s\n' "$comm" > "$config")
+elif [[ ! -f "$config" || -L "$config" ]] || ! printf '%s\n' "$comm" | cmp -s - "$config"; then
+    printf 'Cannot reuse %s with this profile. Check communication.json or set a different STEP5_RUN_DIR.\n' "$config" >&2
+    exit 1
+fi
 exec "${command[@]}"

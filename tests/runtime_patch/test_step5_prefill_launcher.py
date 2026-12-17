@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run the EP8 prefill launcher without loading a model or touching GPUs."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_prefill_restart_reuses_only_the_matching_profile(tmp_path):
+    script = Path(__file__).parents[2] / "benchmarks/step5_pd128/serve_ep8_wasp128_prefill.sh"
+    run = tmp_path / "run with spaces"
+    library = tmp_path / "library_gfx938"
+    library.mkdir()
+    (library / "hipblasltExtOpLibrary.dat").touch()
+    env = dict(os.environ, STEP5_PYTHON="/bin/echo", STEP5_RUN_DIR=str(run),
+               STEP5_MODEL_DIR=str(tmp_path), STEP5_TOKENIZER_DIR=str(tmp_path),
+               STEP5_HIPBLASLT_DIR=str(tmp_path), STEP5_EXPERT_MAP=str(tmp_path),
+               STEP5_DENSE_TUNING="")
+
+    def invoke(*args):
+        return subprocess.run(["bash", str(script), *args], env=env, capture_output=True,
+                              text=True, timeout=15)
+
+    dry_run = invoke("--dry-run")
+    assert dry_run.returncode == 0 and not run.exists()
+    first = invoke()
+    assert first.returncode == 0 and "vllm.entrypoints.cli.main" in first.stdout
+    config = run / "communication.json"
+    assert json.loads(config.read_text()) == json.loads(dry_run.stdout.splitlines()[0])
+    stamp = config.stat().st_mtime_ns
+    second = invoke()
+    assert second.returncode == 0 and first.stdout == second.stdout
+    assert config.stat().st_mtime_ns == stamp
+
+    config.write_text('{"version": 2}')
+    conflict = invoke()
+    assert conflict.returncode != 0 and not conflict.stdout
+    assert "communication.json" in conflict.stderr
+    assert config.read_text() == '{"version": 2}'
