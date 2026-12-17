@@ -222,7 +222,6 @@ async def main(args):
     results = []
     maximum = 0
     first_failure = None
-    first_power_of_two_failure = None
     async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(args.timeout, connect=15),
                                  limits=httpx.Limits(max_connections=args.max_concurrency+len(metrics)+4,
                                                      max_keepalive_connections=args.max_concurrency+len(metrics)+4)) as client:
@@ -231,15 +230,13 @@ async def main(args):
             for concurrency in (1, 2, 4, 8, 16, 32, 64, 128):
                 results.append(await run_round(client, args, metrics, concurrency))
             maximum = max((r['concurrency'] for r in results if r['slo_met']), default=0)
-            first_power_of_two_failure = next((r['concurrency'] for r in results if not r['slo_met']), None)
-            first_failure = first_power_of_two_failure
+            first_failure = next((r['concurrency'] for r in results if not r['slo_met']), None)
         concurrency = args.max_concurrency+1 if args.quick_pd_sweep else args.max_concurrency if args.quick_pd else 1
         while concurrency <= args.max_concurrency:
             result = await run_round(client, args, metrics, concurrency)
             results.append(result)
             if not result['slo_met']:
                 first_failure = concurrency
-                first_power_of_two_failure = concurrency
                 break
             maximum = concurrency
             concurrency *= 2
@@ -257,6 +254,9 @@ async def main(args):
                 if result['slo_met']:
                     maximum = concurrency
                     break
+    # A single quick-PD run can start at any positive concurrency.
+    failed = (r['concurrency'] for r in results if not r['slo_met'])
+    first_power_of_two_failure = next((n for n in failed if n & (n - 1) == 0), None)
     report = {'maximum_tested_slo_concurrency':maximum or None, 'first_power_of_two_failure':first_power_of_two_failure,
               'upper_boundary_failed_concurrency':first_failure,
               'tested_ceiling':max(r['concurrency'] for r in results), 'rounds':results}

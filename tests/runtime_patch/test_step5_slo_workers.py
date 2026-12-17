@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline request failure must drain workers before closing round logs."""
+"""Offline contracts for the fixed-length Step5 SLO benchmark."""
 import asyncio
 import importlib.util
+import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 
-def test_request_failure_drains_workers_before_final_snapshot(tmp_path, monkeypatch):
+@pytest.fixture
+def bench(monkeypatch):
     folder = Path(__file__).resolve().parents[2] / "benchmarks/step5_pd128"
     monkeypatch.syspath_prepend(str(folder))
     spec = importlib.util.spec_from_file_location(
@@ -16,6 +20,47 @@ def test_request_failure_drains_workers_before_final_snapshot(tmp_path, monkeypa
     )
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)
+    return bench
+
+
+@pytest.mark.parametrize("quick,sweep,limit,failures,first,first_power,maximum", [
+    (True, False, 100, {100}, 100, None, None),
+    (True, False, 128, {128}, 128, 128, None),
+    (True, False, 1, {1}, 1, 1, None),
+    (True, False, 100, set(), None, None, 100),
+    (True, True, 128, {32, 128}, 32, 32, 64),
+    (False, False, 100, {100}, 100, None, 90),
+    (False, False, 128, {128, 118}, 128, 128, 108),
+])
+def test_failure_boundaries_in_report_and_stdout(
+    bench, tmp_path, monkeypatch, capsys, quick, sweep, limit,
+    failures, first, first_power, maximum,
+):
+    manifest = tmp_path / "deployment.json"
+    manifest.write_text("{}", encoding="utf-8")
+    args = SimpleNamespace(output_dir=tmp_path / "out", deployment_manifest=manifest,
+                           quick_pd=quick, quick_pd_sweep=sweep, max_concurrency=limit,
+                           metrics=[], seed=44, scrape_interval=1, timeout=30, endpoint="http://local")
+    http = MagicMock()
+    client = http.AsyncClient.return_value.__aenter__.return_value
+    client.get.return_value = MagicMock()
+    monkeypatch.setitem(sys.modules, "httpx", http)
+
+    async def run_round(client, args, metrics, concurrency):
+        return {"concurrency": concurrency, "slo_met": concurrency not in failures}
+
+    monkeypatch.setattr(bench, "run_round", run_round)
+    asyncio.run(bench.main(args))
+    report = json.loads((args.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert report == json.loads(capsys.readouterr().out.split("FIXED_128K_SUITE_COMPLETE ")[1])
+    assert report["upper_boundary_failed_concurrency"] == first
+    assert report["first_power_of_two_failure"] == first_power
+    assert report["maximum_tested_slo_concurrency"] == maximum
+    if quick and not sweep:
+        assert [r["concurrency"] for r in report["rounds"]] == [limit]
+
+
+def test_request_failure_drains_workers_before_final_snapshot(bench, tmp_path, monkeypatch):
     events = []
     args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
                            seed=44, scrape_interval=60)
