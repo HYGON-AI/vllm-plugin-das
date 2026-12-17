@@ -22,6 +22,17 @@ the same static symmetric channel INT8 scheme and `int-quantized` format before
 selecting per-row scales. Preserve FP8 and explicit dtype paths. Run
 `tests/vllm033/test_bw1000_ple.py` and inspect actual checkpoint scales.
 
+For its TP4 MTP3 path, verify gathered `fc_hidden` on the default compressed
+tensors Triton kernel. Project a matrix of token × HC rows and restore the
+branch axis; never truncate or broadcast a dropped branch. Run
+`tests/vllm033/test_bw1000_mtp.py`, then verify compiled service and generation.
+Do not enable the separate TP2 IPC quantizer. The legacy fine-grained prefix
+flag maps to `--enable-mamba-shared-prefix-checkpoint` on 0.33; record both
+argv forms, keeping the 64-token match unit and prefix caching enabled.
+With both PLE and MTP changes, BW1000 TP4 served real chat and scored
+99/100 on HumanEval 0–99 (1215 reference: 100/100). Task 32 failed with
+a normal stop. No requests failed and no outputs hit the token limit.
+
 For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
 [the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
 Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
