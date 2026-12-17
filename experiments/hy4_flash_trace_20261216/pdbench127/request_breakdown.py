@@ -20,6 +20,8 @@ def extract(path):
 
 def rows(root):
     metrics = root/'server_metrics'
+    if not metrics.is_dir() and root.name=='extra_p':
+        metrics=root
     for name in sorted(metrics.glob('c*_r*_after.txt'),key=lambda f:list(map(int,re.findall(r'\d+',f.name)))):
         tier = name.stem[:-6]
         client = json.loads((root/(tier+'.json')).read_text())

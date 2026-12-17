@@ -256,6 +256,9 @@ if calibrations:
                          max(old),max(new),1-max(new)/max(old)])
     routing.conditional_formatting.add(f'F5:F{routing.max_row}',
         DataBarRule(start_type='num',start_value=1,end_type='max',color='FABD76',showValue=True))
+if any(root.glob('*/extended.json')):
+    import extra_report
+    extra_report.add(root,identifiers,sheet,row,num,dec,pc,hit)
 for ws in book:
     ws.auto_filter.ref=f'A4:{col(ws.max_column)}{ws.max_row}'
     ws.sheet_properties.tabColor='25817F' if ws==s else '45709C'
