@@ -2991,6 +2991,55 @@ def test_one_token_mtp_fallback_avoids_truncating_mixed_decode(
         assert not connector.connector_scheduler._transfer_owners
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_one_token_fallback_drains_running_decodes_without_starving(
+    mooncake, remote, cancel,
+):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4096)
+    scheduler.scheduler_config.long_prefill_token_threshold = 3
+    scheduler.running = [object()]
+    first, later = _long_pull(1, 1), _long_pull(2, 2)
+    if not remote:
+        first.kv_transfer_params = later.kv_transfer_params = None
+    for req in (first, later):
+        connector.on_new_request(req)
+    # An endless stream of two-token prompts must not replace each
+    # finishing decode ahead of the skipped one-token waiter.
+    assert connector.get_num_new_matched_tokens(first, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(later, 0) == (None, False)
+    assert not connector.connector_scheduler._imports
+    if cancel:
+        first.status = mooncake.RequestStatus.FINISHED_ABORTED
+        connector.request_finished_all_groups(first, ())
+    batch = SimpleNamespace(finished_req_ids={first.request_id} if cancel else set())
+    meta = connector.build_connector_meta(batch)
+    if cancel and remote:
+        assert meta.reqs_to_recv["remote"][first.request_id].local_block_ids == []
+    else:
+        assert not meta.reqs_to_recv
+    if not cancel:
+        scheduler.running.clear()
+        assert connector.get_num_new_matched_tokens(first, 0) == (0, False)
+        _allocate_pd(connector, first, 0, 0)
+    # Cancellation removes the drain even with another decode still running.
+    assert connector.get_num_new_matched_tokens(later, 0) == (0, False)
+
+
+def test_one_token_drain_does_not_block_an_existing_import(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4096)
+    scheduler.scheduler_config.long_prefill_token_threshold = 3
+    # Core can import at the context limit without padding any drafts.
+    imported = _long_pull(0, scheduler.max_model_len - 1)
+    assert connector.get_num_new_matched_tokens(imported, 0) == (imported.num_tokens, True)
+    _allocate_pd(connector, imported, 0, imported.num_tokens)
+    scheduler.running = [object()]
+    assert connector.get_num_new_matched_tokens(_long_pull(1, 1), 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(imported, 0) == (0, False)
+
+
 def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
     scheduler = _bind_decode_budget(connector, 4098)

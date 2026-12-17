@@ -1362,6 +1362,7 @@ class MooncakeConnectorScheduler:
             self._transfer_owners: dict[tuple[EngineId, str, TransferId], ReqId] = {}
             self._request_transfers: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
             self._decode_scheduler = None
+            self._drain_for_one_token = False
             self._import_headroom: dict[ReqId, int] = {}
             self._draft_history: dict[ReqId, int] = {}
         self.block_size = vllm_config.cache_config.block_size
@@ -1573,6 +1574,8 @@ class MooncakeConnectorScheduler:
         match = (remote_tokens, remote_tokens > 0)
         if scheduler is None or request.request_id in self._imports:
             return match
+        if scheduler.running and self._drain_for_one_token:
+            return None, False
         # Core also pads a *local* one-token prompt when mixing it with
         # running decodes. A shorter prefill threshold would then truncate
         # the padded step. Retry without allocating KV or notifying P yet.
@@ -1585,6 +1588,9 @@ class MooncakeConnectorScheduler:
             and 1 + scheduler.num_spec_tokens + scheduler.num_sampled_tokens_per_step
             <= scheduler.max_model_len
         ):
+            # Returning None skips this waiter, so without pausing later
+            # admissions a steady stream can keep running nonempty forever.
+            self._drain_for_one_token = True
             return None, False
         if not remote_tokens and not self._imports:
             return match
@@ -1825,6 +1831,9 @@ class MooncakeConnectorScheduler:
     ) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
         if self._needs_step5_aux:
+            # This ends the admission pass. A cancelled waiter must never
+            # hold the next step, even if another decode is still running.
+            self._drain_for_one_token = False
             preempted = getattr(scheduler_output, "preempted_req_ids", None) or set()
             if self._imports:
                 retired = scheduler_output.finished_req_ids | preempted
