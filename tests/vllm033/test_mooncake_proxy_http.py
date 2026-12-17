@@ -11,6 +11,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+_CAPABILITIES = {"version": 1, "producer": True, "consumer": True}
+
 
 @pytest.fixture
 def proxy(monkeypatch):
@@ -209,13 +213,14 @@ def test_disconnect_closes_both_legs(proxy, disconnect_before_body):
 @pytest.mark.parametrize("terminal", [True, False])
 @pytest.mark.parametrize("budget", [128, 129])
 def test_first_token_validates_original_budget(proxy, monkeypatch, terminal, budget):
-    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
-
     monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     posts = []
-    models = {"data": [{"id": "other", "max_model_len": 512},
-                       {"id": "qwen", "max_model_len": 128}]}
+    models = {
+        FIRST_TOKEN_KEY: _CAPABILITIES,
+        "data": [{"id": "other", "max_model_len": 512},
+                 {"id": "qwen", "max_model_len": 128}],
+    }
     marker = {"version": 1, "token_id": 42, "prompt_tokens": 3}
 
     async def prefill(req):
@@ -274,8 +279,6 @@ def test_first_token_validates_original_budget(proxy, monkeypatch, terminal, bud
 def test_unknown_or_different_decoder_limit_uses_ordinary_pd(
     proxy, monkeypatch, decoder_limit
 ):
-    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
-
     monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
 
@@ -284,7 +287,7 @@ def test_unknown_or_different_decoder_limit_uses_ordinary_pd(
             limit = 128 if req.url.host == "p" else decoder_limit
             if limit is None:
                 raise httpx.ReadTimeout("models unavailable")
-            return httpx.Response(200, json={"data": [{"id": "q", "max_model_len": limit}]})
+            return models(limit=limit)
         data = json.loads(req.content)
         assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
         if req.url.host == "p":
@@ -310,8 +313,76 @@ def first_token(proxy, monkeypatch):
     return {"model": "q", "prompt": "hi", "stream": True, "max_tokens": 2}
 
 
-def models():
-    return httpx.Response(200, json={"data": [{"id": "q", "max_model_len": 128}]})
+def models(limit=128, capability=_CAPABILITIES):
+    payload = {"data": [{"id": "q", "max_model_len": limit}]}
+    if capability is not None:
+        payload[FIRST_TOKEN_KEY] = capability
+    return httpx.Response(200, json=payload)
+
+
+@pytest.mark.parametrize(("host", "capability"), [
+    ("d", None),  # old decoder
+    ("d", dict(_CAPABILITIES, consumer=False)),  # V1 or unresolved runner
+    ("d", dict(_CAPABILITIES, consumer="true")),
+    ("d", dict(_CAPABILITIES, version=True)),
+    ("d", dict(_CAPABILITIES, version=2)),
+    ("p", dict(_CAPABILITIES, producer=False)),
+])
+def test_unsupported_handoff_uses_ordinary_pd(proxy, first_token, host, capability):
+    async def run():
+        probes = []
+
+        async def backend(req):
+            if req.method == "GET":
+                probes.append(req.url.host)
+                return models(capability=capability) if req.url.host == host else models()
+            data = json.loads(req.content)
+            assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+            if req.url.host == "p":
+                return httpx.Response(200, json={})
+            assert data["max_tokens"] == first_token["max_tokens"]
+            return httpx.Response(200, text="data: ordinary\n\n")
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=first_token)
+        assert response.status_code == 200
+        assert response.text == "data: ordinary\n\n"
+        assert sorted(probes) == ["d", "p"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", [
+    {"prompt_token_ids": [True]}, {"token_ids": [True]}, {"finish_reason": "error"},
+])
+def test_invalid_prefill_never_emits_a_token(proxy, first_token, invalid):
+    from hcu_vllm_das import mooncake_first_token_proxy as bridge
+
+    async def run():
+        released = []
+
+        async def backend(req):
+            if req.method == "GET":
+                return models()
+            if req.url.host == "d":
+                params = json.loads(req.content)["kv_transfer_params"]
+                released.append(params[FIRST_TOKEN_KEY]["release_only"])
+                return httpx.Response(200)
+            choice = {"text": "x", "prompt_token_ids": [3], "token_ids": [1],
+                      "finish_reason": "length", **invalid}
+            marker = {"version": 1, "token_id": 1, "prompt_tokens": 1, "terminal": False}
+            return httpx.Response(200, json={
+                "id": "cmpl-p", "model": "q", "created": 1, "choices": [choice],
+                "kv_transfer_params": {FIRST_TOKEN_KEY: marker},
+            })
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=first_token)
+            await asyncio.gather(*bridge._cleanup_tasks)
+        assert response.status_code == 502
+        assert released == [True]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("status", [400, 422, 503, 200, None])
@@ -391,8 +462,9 @@ def test_first_token_response_lifetime(proxy, first_token, phase):
                 await finish_p.wait()
             return httpx.Response(200, json={
                 "id": "cmpl-p", "model": "q", "created": 1,
-                "choices": [{"text": "你", "prompt_token_ids": [3, 4], "token_ids": [7]}],
-                "kv_transfer_params": {key: marker},
+                "choices": [{"text": "你", "prompt_token_ids": [3, 4], "token_ids": [7],
+                             "finish_reason": "length"}],
+                "kv_transfer_params": {key: dict(marker, terminal=False)},
             })
 
         async def decode(req):
@@ -576,7 +648,6 @@ def test_proxy_round_robin_and_refresh(proxy, monkeypatch):
 ])
 def test_noncanonical_first_token_fields_use_core(proxy, first_token, finish, overrides, status):
     """The ordinary decoder must see the unmodified input for Core validation."""
-    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
 
     async def run():
         payload = dict(first_token, max_tokens=1 if finish == "one" else 2, **overrides)
@@ -630,22 +701,22 @@ def test_concurrent_model_probes_share_only_inflight_results(proxy):
         async with clients(proxy, backend, backend):
             info, _ = next(proxy.app.state.prefill_iterator)
             other = proxy.app.state.decode_clients[0]
-            tasks = [asyncio.create_task(proxy._model_limit(info.copy(), "q")) for _ in range(16)]
+            tasks = [asyncio.create_task(proxy._model_limit(info.copy(), "q", "producer")) for _ in range(16)]
             await started.wait()
             tasks[0].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await tasks[0]
             extra = [
-                asyncio.create_task(proxy._model_limit(other, "q")),
-                asyncio.create_task(proxy._model_limit(info, "different")),
-                asyncio.create_task(proxy._model_limit(dict(info, dp_engine_id={0: "new"}), "q")),
+                asyncio.create_task(proxy._model_limit(other, "q", "consumer")),
+                asyncio.create_task(proxy._model_limit(info, "different", "producer")),
+                asyncio.create_task(proxy._model_limit(dict(info, dp_engine_id={0: "new"}), "q", "producer")),
             ]
             await asyncio.sleep(0)
             proceed.set()
             assert await asyncio.gather(*tasks[1:]) == [128] * 15
             assert await asyncio.gather(*extra) == [128, None, 128]
             assert probes.count("p") == 3 and probes.count("d") == 1
-            assert await proxy._model_limit(info, "q") == 128
+            assert await proxy._model_limit(info, "q", "producer") == 128
             assert probes.count("p") == 4
             assert not proxy._model_probes
 
@@ -653,7 +724,6 @@ def test_concurrent_model_probes_share_only_inflight_results(proxy):
 
 
 def test_slow_model_lookup_falls_back_before_sampling(proxy, first_token, monkeypatch):
-    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
 
     async def run():
         monkeypatch.setattr(proxy, "_MODEL_PROBE_TIMEOUT_S", 0.02)

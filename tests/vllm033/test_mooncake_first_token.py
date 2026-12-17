@@ -62,6 +62,53 @@ def test_first_token_handoff_and_seed_validation():
         with pytest.raises(ValueError, match="Invalid HCU first-token"):
             ft.seed_token(bad, 10)
 
+    for field, invalid in [("version", True), ("version", 1.0), ("prompt_tokens", True),
+                           ("prompt_tokens", 1.0)]:
+        marker = {"version": 1, "prompt_tokens": 1, "token_id": 0, field: invalid}
+        with pytest.raises(ValueError):
+            ft.seed_token({ft.FIRST_TOKEN_KEY: marker}, 1)
+
+
+def test_model_discovery_requires_resolved_decoder_support(monkeypatch):
+    from vllm.config import KVTransferConfig
+    from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+    from vllm.entrypoints.serve.engine.protocol import ModelList
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    mft.apply()
+    assert not mft.apply_model_discovery()
+    original = ModelList(data=[])
+
+    async def models():
+        return original
+
+    transfer = KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_consumer")
+    config = SimpleNamespace(kv_transfer_config=transfer, use_v2_model_runner=False)
+    output = SimpleNamespace(_hcu_use_v2_model_runner=True)
+    client = SimpleNamespace(vllm_config=config, output_processor=output)
+    serving = SimpleNamespace(
+        engine_client=client, registry=SimpleNamespace(show_available_models=models),
+        lora_requests={},
+    )
+
+    def discover():
+        result = asyncio.run(OpenAIServingModels.show_available_models(serving))
+        return result.model_dump().get(ft.FIRST_TOKEN_KEY)
+
+    assert discover() == {"version": 1, "producer": False, "consumer": False}
+    config.use_v2_model_runner = True
+    assert discover()["consumer"] is True
+    output._hcu_use_v2_model_runner = None
+    assert discover()["consumer"] is False
+    transfer.kv_role = "kv_producer"
+    assert discover() == {"version": 1, "producer": True, "consumer": False}
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert discover() is None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    transfer.kv_connector = "OtherConnector"
+    assert discover() is None
+    assert ft.FIRST_TOKEN_KEY not in original.model_dump()
+
 
 def test_pd_and_layer_split_frontends_coexist(monkeypatch):
     from hcu_vllm_das import mooncake_first_token as layer_split
@@ -801,6 +848,11 @@ def test_output_processor_and_completion_serving_and_mooncake_scheduler_adapters
     )
     d_sched.on_new_request(rel_req)
     assert rel_req.abort_immediately is True
+    # A rejected malformed API request may re-enter the scheduler solely
+    # for abort-before-allocation cleanup. Do not re-parse the bad marker.
+    rel_req.kv_transfer_params[ft.FIRST_TOKEN_KEY] = {"version": "invalid"}
+    d_sched.on_new_request(rel_req)
+    assert not rel_req.output_token_ids
 
 
 def test_worker_empty_block_and_multipeer_stale_recv_errors():
@@ -908,6 +960,9 @@ def test_proxy_script_imports_first_token_bridge(monkeypatch):
         ("http_200_immediate_done", True, 1),
         ("http_200_usage_only_then_done", True, 1),
         ("http_200_missing_ack", True, 1),
+        ("bool_ack", True, 1),
+        ("float_ack", True, 1),
+        ("extra_after_stop", False, 1),
         ("http_200_ack_without_terminal_choice", False, 1),
         ("http_500", True, 1),
         ("http_200_valid_ack", False, 0),
@@ -1035,7 +1090,13 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
                 "prompt_tokens": 3,
             },
         }
+        if mode == "bool_ack":
+            chunk[ft.FIRST_TOKEN_KEY]["version"] = True
+        if mode == "float_ack":
+            chunk[ft.FIRST_TOKEN_KEY]["token_id"] = float(first_tid)
         lines = [f"data: {json.dumps(chunk)}"]
+        if mode == "extra_after_stop":
+            lines.append('data: {"choices": [{"text":"extra","finish_reason":"stop"}]}')
         if mode == "http_200_valid_ack_stop_then_usage":
             usage_chunk = {
                 "id": "cmpl-d",
@@ -1076,6 +1137,10 @@ def test_stream_first_token_transfers_cleanup_ownership_only_after_valid_ack(
     payloads = [json.loads(ev[6:]) for ev in events[:-1]]
     error_events = [p for p in payloads if "error" in p]
     assert len(error_events) == expect_errors
+    if mode == "http_200_usage_only_then_done":
+        assert len(payloads) == 2  # P and error only, no unacknowledged usage
+    if mode == "extra_after_stop":
+        assert len(payloads) == 3  # P, final D, protocol error
     if mode.startswith("budget_"):
         assert payloads[1]["choices"][0]["finish_reason"] == "length"
         # A force flag first learned in D's ACK only affects later chunks.

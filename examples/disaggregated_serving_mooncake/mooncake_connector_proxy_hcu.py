@@ -29,7 +29,8 @@ vLLM 本体不做改动，所有修复在本副本中实现。
    缓冲的，否则故障现场要等缓冲区满才可见。配合启动脚本的 ``python3 -u``。
 
 首 token 直返使用普通 Mooncake PD 专用的内部标记，避免与 Layer Split 混用。
-启用时请同步升级 P、D 和 proxy；客户端 SSE 字段仍为 ``hcu_first_token``。
+启用时请同步升级 P、D 和 proxy。若 /v1/models 未声明兼容的 P 和 V2 D
+能力则回退普通 PD。客户端 SSE 字段仍为 ``hcu_first_token``。
 代理每轮探测后等待 1 秒再刷新 P 端 DP 和 engine_id。探测失败的实例暂时
 退出轮询，全部不可用时返回 503。重启到探测完成之间仍有短暂窗口，滚动
 重启前应先排空在途请求。代理不会改写或重放已经选定路由的请求。
@@ -53,6 +54,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from hcu_vllm_das.first_token import FIRST_TOKEN_KEY, FIRST_TOKEN_VERSION
 from hcu_vllm_das.mooncake_first_token_proxy import (
     FirstTokenBudgetError,
     eligible,
@@ -65,7 +67,7 @@ _REFRESH_INTERVAL_S = 1.0
 # Limit optional first-token admission work. Slow model discovery falls
 # back to the ordinary PD path with the original decoder budget.
 _MODEL_PROBE_TIMEOUT_S = 0.1
-_model_probes: dict[tuple[int, int, str | None], asyncio.Task] = {}
+_model_probes: dict[tuple[int, int, str | None, str], asyncio.Task] = {}
 
 
 def maybe_wrap_ipv6_address(address: str) -> str:
@@ -624,14 +626,14 @@ class _PDResponse(StreamingResponse):
             await self.background()
 
 
-async def _model_limit(client_info: dict, model: str | None) -> int | None:
+async def _model_limit(client_info: dict, model: str | None, role: str) -> int | None:
     """Share an in-flight lookup, never a completed deployment's limit."""
     # Shallow routing snapshots share the HTTP client and the engine map.
     # Replacing the latter on a restart isolates new requests immediately.
-    key = (id(client_info["client"]), id(client_info.get("dp_engine_id")), model)
+    key = (id(client_info["client"]), id(client_info.get("dp_engine_id")), model, role)
     task = _model_probes.get(key)
     if task is None or task.done():
-        task = asyncio.create_task(_read_model_limit(client_info, model))
+        task = asyncio.create_task(_read_model_limit(client_info, model, role))
         _model_probes[key] = task
 
         def retire(done):
@@ -643,7 +645,7 @@ async def _model_limit(client_info: dict, model: str | None) -> int | None:
     return await asyncio.shield(task)
 
 
-async def _read_model_limit(client_info, model):
+async def _read_model_limit(client_info, model, role):
     try:
         async with asyncio.timeout(_MODEL_PROBE_TIMEOUT_S):
             response = await client_info["client"].get(
@@ -658,7 +660,15 @@ async def _read_model_limit(client_info, model):
             await response.aclose()
     except (TimeoutError, httpx.HTTPError, ValueError):
         return None
-    cards = payload.get("data") if isinstance(payload, dict) else None
+    capability = payload.get(FIRST_TOKEN_KEY) if isinstance(payload, dict) else None
+    if (
+        not isinstance(capability, dict)
+        or type(capability.get("version")) is not int
+        or capability["version"] != FIRST_TOKEN_VERSION
+        or capability.get(role) is not True
+    ):
+        return None
+    cards = payload.get("data")
     if not isinstance(cards, list):
         return None
     # An omitted model selects the first served model in Core.
@@ -697,8 +707,8 @@ async def _handle_completions(api: str, request: Request):
             # on the ordinary path before sending any choice.
             model = req_data.get("model")
             p_limit, d_limit = await asyncio.gather(
-                _model_limit(prefill_client_info, model),
-                _model_limit(decode_client_info, model),
+                _model_limit(prefill_client_info, model, "producer"),
+                _model_limit(decode_client_info, model, "consumer"),
             )
             if d_limit is not None and p_limit == d_limit:
                 try:
