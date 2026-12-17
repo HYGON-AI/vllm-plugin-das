@@ -16,6 +16,14 @@ from prefill_steps import TAG, DEVICE
 from inspect_trace import family
 
 def group(name, args):
+    if 'w4a8_mls_decode_4w_kernel' in name:
+        return 'MegaMoE/MLS-4w'
+    if 'w4a8_mls_decode_1w_kernel' in name:
+        return 'MegaMoE/MLS-1w'
+    if 'w4a8_mls_fused_kernel' in name:
+        return 'MegaMoE/MLS-prefill'
+    if 'w4a8_mls_' in name:
+        return 'MegaMoE/MLS-setup'
     if name.startswith('ncclDevKernel'):
         return 'RCCL/' + str(args.get('Collective name','unclassified'))
     if 'flash_fwd_fixed_splitkv_mla' in name:
@@ -117,7 +125,12 @@ def profile(path):
         shapes.append((n,t))
         in_step=[v for v in devices if v[1]>a and v[0]<b]
         kinds=collections.Counter(k[0] for _,_,k,_ in in_step)
-        if (kinds['MegaMoE'],kinds['MLA'])!=(41,42):
+        # Single-tile EP16 controls only. Two preamble kernels precede each
+        # 4-wave launch. Exclude tiled runs rather than normalizing them as layers.
+        classic = kinds['MegaMoE']==41 and not any(k.startswith('MegaMoE/') for k in kinds)
+        mls = (kinds['MegaMoE/MLS-4w']==41 and kinds['MegaMoE/MLS-setup']==82
+               and not any(kinds[k] for k in ('MegaMoE','MegaMoE/MLS-1w','MegaMoE/MLS-prefill')))
+        if not (classic or mls) or kinds['MLA']!=42:
             raise ValueError(f'check partial step {path} {n} {t}')
         exclusive,idle,shared=charges(a,b,in_step)
         timings.update(span_us=b-a,idle_us=idle,multi_us=shared,solo_us=sum(exclusive.values()))
