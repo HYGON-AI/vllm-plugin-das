@@ -89,23 +89,19 @@ def _load_masked_moe_sum():
             "~/.local/lib/vllm-hcu/libmasked_moe_sum_v1.so",
         )
     ).expanduser()
-    if not lib_path.is_file():
-        build_sh = (
-            Path(__file__).resolve().parent.parent
-            / "csrc"
-            / "masked_moe_sum"
-            / "build.sh"
-        )
-        if build_sh.is_file():
+    if not lib_path.is_file() and not os.environ.get("VLLM_HCU_MASKED_MOE_SUM_LIB"):
+        from ..build_qwen4_gfx936 import build_library
+
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+            return None
+        # Do not expose a gfx936-only binary via the legacy, shared default.
+        lib_path = lib_path.parent / "gfx936" / lib_path.name
+        if not lib_path.is_file():
             try:
-                subprocess.run(
-                    ["bash", str(build_sh), str(lib_path)],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-            except Exception as exc:
-                _LOG.warning("Failed to build masked_moe_sum (%s): %s", build_sh, exc)
+                build_library("masked_moe_sum", lib_path)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                _LOG.warning("Failed to build masked_moe_sum: %s; using moe_sum", exc)
                 return None
     try:
         fn = ctypes.CDLL(str(lib_path)).hcu_masked_moe_sum_v1

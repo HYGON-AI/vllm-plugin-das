@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import subprocess
 import sys
 import tomllib
@@ -24,6 +25,10 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_flash": "hcu_vllm_das.flash_activation:extension_spec",
         "das_hcu_slimquant": "hcu_vllm_das.slimquant_activation:extension_spec",
         "das_hcu_qwen4_qsa": "hcu_vllm_das.qwen4_qsa_activation:extension_spec",
+        "das_hcu_qwen4_ple_prefetch": (
+            "hcu_vllm_das.qwen4_ple_prefetch_activation:extension_spec"
+        ),
+        "das_hcu_gdn_aiter": "hcu_vllm_das.gdn_aiter_activation:extension_spec",
         "das_hcu_qwen4_moe": "hcu_vllm_das.qwen4_moe_activation:extension_spec",
         "das_hcu_prefill_dp": "hcu_vllm_das.prefill_dp_activation:extension_spec",
         "das_hcu_mamba_checkpoint": "hcu_vllm_das.mamba_checkpoint_activation:extension_spec",
@@ -142,6 +147,13 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
         assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names
+        builder = "hcu_vllm_das/build_qwen4_gfx936.py"
+        assert builder in names
+        for source, _ in runpy.run_path(str(SOURCE_ROOT / builder))["KERNELS"].values():
+            path = f"hcu_vllm_das/csrc/{source}"
+            assert path in names
+            assert archive.read(path) == (PROJECT_ROOT / "src" / path).read_bytes()
+        assert not any(name.endswith(".so") for name in names)
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names
         installed = tmp_path / "installed"
@@ -229,7 +241,7 @@ for name in ['force_local_pages','quant_q','store_pcp_cache','check_scales','sel
     assert callable(getattr(module,name)), name
 """
     result = subprocess.run([sys.executable, '-I', '-S', '-c', code],
-                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+                            check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
