@@ -1,0 +1,35 @@
+HY4-Flash W4A8 单 P 启动失败，麻烦协助检查新版 MegaMoE
+2026-12-17 15:57 左右，16 卡 BW1301_LC，gfx938
+
+复现到一次。vLLM 0.33.0 在 16 个 worker 都打印完 (1, 40960) 编译耗时后，服务 ready 前报错。没有开始正式发压。服务日志第 440 行原文节选如下。
+
+HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION: The agent attempted to access memory beyond the largest legal address. code: 0x29
+>>>>>>>> KERNEL VMFault !!!! <<<<<<
+
+硬件和调用配置
+  DeepGEMM 2.1.0+dtk2610.torch2130.2612161609.gef0832，cp312，Torch 2.13
+  wheel SHA256 d3c850e4e6b12755935a3a6fe57646d0ca850ce05cd74f91017760d210641d20
+  单机 PCP16 EP16 TP1 DP1，--moe-backend deep_gemm_mega_moe
+  --max-num-batched-tokens 40960，--max-num-seqs 1024
+  DG_W4A8_MLS=1，W4A8_HANG_FIX=0，W4A8_BM=64，DG_MEGA_PEER_MEMORY=ipc
+  E=512，专家数每卡 32，top-k=16，H=IH=1536，clamp=10
+  T_max=4608 是每卡工作区容量。故障时实际行数、具体层号和路由未知。
+  16 个 rank 均出现 W4A8-MLS 缓冲区日志，cached_combine=0
+  P2P=235.24 MB (2-slot ring)，Local=6985.79 MB (1-slot)，单位沿用日志
+
+转储现象
+  15 份文件，4 份空。11 个不同 rank 的非空文件都能看到下面同一特化。
+  void deep_gemm::mega::w4a8_mls::w4a8_mls_fused_kernel<0, 0, 0, 1, false, true>(deep_gemm::mega::w4a8_mls::MlsFusedParams)
+  每个 rank 的两条记录 stream 标签不同，但 HSA queue id、packet index 和 480 字节参数内容相同。
+  22 条记录按 rank 和这些特征归并为 11 组。不能推断出 22 次独立异常或重复 launch。
+  全部在 queue 4 的读取位置，grid x=65536，workgroup x=256，group_segment_size=16384。
+  首份转储来自 rank 13。异步转储不足以确定首个出错 rank 或责任 kernel。
+  另见 rocmgr.c:444 Version mismatch。旧路径 4 份成功启动日志也有这个警告，主机配置不同，仍需核对本机运行时。
+
+请协助确认
+  1. 该版本在这个 16 卡拓扑上，MLS 是否支持 IPC，哪些条件下应改用 fabric？
+  2. 该特化是否覆盖 E512、top-k16、1536、T_max=4608 及约 6986 MB 的本地工作区？
+     能否提供同形状的单层正确性测试，覆盖尾块、连续多层复用、3D 自动重排和预先持久化的 5D 权重？
+  3. 若仅凭队列无法定位，请提供算子侧推荐的同步定位方式和需补采的字段。
+
+旧包 g1b0abc 的 5 ms 另属一次热态测量。256K profile 的某一步全机处理 33141 个新 token，PCP 补齐后每卡 2074 行，跨层和卡均值 5.132 ms。不可作本次故障输入或新版性能。
