@@ -110,6 +110,10 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'segment_pwideencode_1m_p':'在线分词与加宽图',
         'segment_pcompactencode_1m_p':'MQA 压紧试验',
         'trial_pwide_256k_p':'加宽图',
+        'trial_pmap_256k_p':'离线 EPLB 无副本',
+        'trial_pmap_1m_p':'离线 EPLB 无副本',
+        'trial_dmap_256k_d':'离线 EPLB 无副本',
+        'trial_dmap_1m_d':'离线 EPLB 无副本',
         'render_prender_256k_p':'四个渲染线程','render_prender_1m_p':'四个渲染线程',
         'graph_dgraph_256k_d':'草稿图实验',
         'segment_pwideencode_256k_r2_p':'在线分词与加宽图',
@@ -196,6 +200,12 @@ for path in sorted(root.glob('*/result.json')):
         row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
     if source=='segment_psegment_1m_p':
         row(a,ids+['对照说明','原模板分词开关未命中在线路径，保留图修复和 TOKENIZERS_PARALLELISM=false，作为 1M 第二轮对照。'],height=43)
+    if source.startswith(('trial_pmap_', 'trial_dmap_')):
+        from placement_report import audit
+        plan=audit(folder,side,name.lower())
+        assert plan['sha256']==json.loads((folder/'progress.json').read_text())['options']['HY4_FLASH_MAP_SHA256']
+        row(a,ids+['离线 EPLB',f"每卡 32 个专家，重排 {plan['layers_changed']} 层。按各层最忙卡计，采样峰均比 {plan['observed_peak_ratio']:.3f}，重排后估算 {plan['projected_peak_ratio']:.3f}。估算不代表实测提速。"],height=46)
+        row(a,ids+['映射 SHA256',plan['sha256']],height=30)
     if source.startswith('segment_pn1'):
         numa=json.loads((folder/'numa_check.json').read_text())
         assert numa['verified'] and len(numa['sample'])==16

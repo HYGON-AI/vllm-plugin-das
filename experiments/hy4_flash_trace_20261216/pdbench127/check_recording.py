@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import calibration_policy as policy
 import record_routes as rec
+import placement_report
 
 
 class TestCalibration(unittest.TestCase):
@@ -33,6 +34,17 @@ class TestCalibration(unittest.TestCase):
                 verify=rec.load('verify',adapter/'flash_static.py')
                 with self.assertRaises(ValueError):
                     verify._read_map(stats['output'],stats['sha256'],'d' if side=='p' else 'p')
+                for f in counts.glob('*.json'):
+                    (folder/side/f.name).write_bytes(f.read_bytes())
+                evidence=dict(bucket='256k',role=side,calibration_only=True,plan=stats)
+                (folder/side/'evidence.json').write_text(json.dumps(evidence))
+                checked=placement_report.audit(folder/side,side,'256k')
+                self.assertEqual(checked['layers_changed'],41)
+                self.assertEqual(checked['routed_tokens_per_layer'],560)
+                self.assertAlmostEqual(checked['projected_peak_delta'],stats['estimated_peak_sum_reduction'])
+                (folder/side/name).write_bytes(b'{}')
+                with self.assertRaisesRegex(ValueError,'source digest'):
+                    placement_report.audit(folder/side,side,'256k')
                 broken=json.loads((counts/name).read_text())
                 broken['counts'][2][1]+=1
                 (counts/name).write_text(json.dumps(broken))
