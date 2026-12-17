@@ -5357,6 +5357,9 @@ class GPUModelRunner(
 
         refresh_hcu_w4a8_scale_caches(model)
         refresh_grouped_w4a16_scale_caches(model, previous_grouped_owners)
+        from vllm_hcu.runtime_compat.step5_dsa_reload import refresh_step5_dsa_caches
+
+        refresh_step5_dsa_caches(model)
 
         # logging and validation
         counter_after_reloading = time.perf_counter()

@@ -306,6 +306,9 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
         refresh_hcu_w4a8_scale_caches(self.get_model())
         refresh_grouped_w4a16_scale_caches(self.get_model(), previous_grouped_owners)
+        from vllm_hcu.runtime_compat.step5_dsa_reload import refresh_step5_dsa_caches
+
+        refresh_step5_dsa_caches(self.get_model())
 
     @property
     def pcp_manager_cls(self):

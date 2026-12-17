@@ -4321,6 +4321,49 @@ class Step4Indexer:
         logger.info_once("DSA indexer: q/k/z/w projections merged into one GEMM")
         return merged
 
+    def _cast_sources(self) -> tuple[torch.Tensor, ...]:
+        owner = self.owner
+        return (
+            owner.sparse_indexer_q_norm.weight,
+            owner.sparse_indexer_k_norm.weight,
+            owner.sparse_indexer_k_norm.bias,
+            owner.sparse_indexer_w.weight,
+        )
+
+    @torch.inference_mode()
+    def refresh_weight_caches(self) -> None:
+        """Update graph-visible tensors after the loader restores Parameters."""
+        cached = getattr(self, "_param_cache", None)
+        merged = getattr(self, "_merged_w", None)
+        if cached is None and merged is None:
+            return
+
+        def refresh(dst, src):
+            if dst.shape != src.shape or dst.device != src.device:
+                raise RuntimeError("Step5 DSA weight reload changed the cache layout")
+            if not dst.is_set_to(src):
+                dst.copy_(src)
+
+        if cached is not None:
+            (dtype, *_), casts = cached
+            sources = self._cast_sources()
+            for dst, src in zip(casts, sources):
+                refresh(dst, src)
+            # In-place writes preserve data_ptr and can bypass version counters.
+            # Rebinding a source must also leave existing graph views valid.
+            self._param_cache = ((dtype, *(t.data_ptr() for t in sources)), casts)
+        if merged is not None:
+            owner = self.owner
+            projections = (
+                owner.sparse_indexer_q.weight,
+                owner.sparse_indexer_k.weight,
+                owner.sparse_indexer_z.weight,
+                owner.sparse_indexer_w.weight,
+            )
+            # Q/K/Z normally alias these rows. W is a rounded FP32 copy.
+            for dst, src in zip(merged.split([p.shape[0] for p in projections]), projections):
+                refresh(dst, src)
+
     def _cast_params(
         self, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -4331,13 +4374,7 @@ class Step4Indexer:
         the source storage so a re-bound parameter is picked up; a cast made
         during graph capture is not kept, since it lives in the graph's pool.
         """
-        owner = self.owner
-        sources = (
-            owner.sparse_indexer_q_norm.weight,
-            owner.sparse_indexer_k_norm.weight,
-            owner.sparse_indexer_k_norm.bias,
-            owner.sparse_indexer_w.weight,
-        )
+        sources = self._cast_sources()
         key = (dtype,) + tuple(t.data_ptr() for t in sources)
         cached = getattr(self, "_param_cache", None)
         if cached is not None and cached[0] == key:

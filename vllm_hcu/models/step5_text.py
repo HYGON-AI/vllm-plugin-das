@@ -511,7 +511,15 @@ class Step5FP8LinearMethod(LinearMethodBase):
         k, n = layer.input_size_per_partition, layer.output_size_per_partition
         if not _weight_is_kn(w, k, n):
             w = w.t()
-        layer.fp8_wq, layer.fp8_ws = quantize_weight_fp8(w)
+        quantized, scales = quantize_weight_fp8(w)
+        if getattr(layer, "fp8_wq", None) is None:
+            layer.fp8_wq, layer.fp8_ws = quantized, scales
+        else:
+            # Keep graph addresses. A no-grad reload can update buffers
+            # allocated under inference mode during the initial load.
+            with torch.inference_mode():
+                layer.fp8_wq.copy_(quantized)
+                layer.fp8_ws.copy_(scales)
         layer.fp8_n = n
         _free_weight(layer.weight)
 
@@ -902,6 +910,7 @@ class Step5Attention(nn.Module):
         from vllm_hcu.ops.step5.fp8_dense import quantize_weight_fp8
 
         w = self.qkvg_weight
+        projections = [self.qkv_proj, self.g_proj]
         if QKV_INDEXER and self.indexer is not None:
             # [q; k; z; w] as in Step4Indexer._merged_projection (w rounded to
             # bf16 first), stored [out, in]; qkvg_weight is [in, out].
@@ -916,14 +925,50 @@ class Step5Attention(nn.Module):
             self.idx_n = idx.shape[0]
             w = torch.cat([w, idx.t()], 1)
             self.indexer.pre_projected = True
-            for lin in (
-                self.sparse_indexer_q, self.sparse_indexer_k, self.sparse_indexer_z
-            ):
-                _free_weight(lin.weight)
+            projections.extend((self.sparse_indexer_q, self.sparse_indexer_k,
+                                self.sparse_indexer_z))
         self.qkvg_wq, self.qkvg_ws = quantize_weight_fp8(w)
+        # The first load sees all projections together. Native layerwise
+        # reload materializes them one at a time in checkpoint order. FP8
+        # scales are per output channel, so each child can update its own rows.
+        start = 0
+        for i, lin in enumerate(projections):
+            transposed = i >= 2  # indexer weights are [N, K], QKV/G are [K, N]
+            rows = lin.weight.size(0 if transposed else 1)
+            refresh = functools.partial(self._refresh_qkvg_slice, lin, start, rows, transposed)
+            if isinstance(getattr(lin, "quant_method", None), Step5FP8LinearMethod):
+                lin.quant_method.post = refresh
+            else:
+                lin.quant_method = Step5FP8LinearMethod(post=refresh)
+            start += rows
+            _free_weight(lin.weight)
+        self._qkvg_dtype = w.dtype
         self.qkvg_weight = None
-        _free_weight(self.qkv_proj.weight)
-        _free_weight(self.g_proj.weight)
+
+    @torch.inference_mode()
+    def _refresh_qkvg_slice(self, lin, start, rows, transposed, *, keep=False):
+        if not lin.weight.numel():
+            # The original post-load loop can still visit an already packed child.
+            return
+        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+        from vllm_hcu.ops.step5.fp8_dense import quantize_weight_fp8
+
+        # Parent buffers may be temporarily removed by initialize_layerwise_reload.
+        previous = get_layerwise_info(self).kernel_tensors
+        buffers = previous[1] if previous is not None else self._buffers
+        weight = lin.weight.t() if transposed else lin.weight
+        q, scale = quantize_weight_fp8(weight.to(self._qkvg_dtype))
+        buffers["qkvg_wq"][start:start + rows].copy_(q[:rows])
+        buffers["qkvg_ws"][start:start + rows].copy_(scale[:rows])
+        if not keep:
+            _free_weight(lin.weight)
+
+    def _refresh_qkvg_indexer_w(self):
+        # W stays registered as FP32 and can also be updated by a direct
+        # parameter copy without a layerwise quantization callback.
+        lin = self.sparse_indexer_w
+        rows = lin.weight.size(0)
+        self._refresh_qkvg_slice(lin, self.idx_off + self.idx_n - rows, rows, True, keep=True)
 
     def forward(
         self,

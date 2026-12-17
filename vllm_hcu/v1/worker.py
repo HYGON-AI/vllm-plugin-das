@@ -221,6 +221,9 @@ class HcuGPUWorker(Worker):
 
         refresh_hcu_w4a8_scale_caches(model)
         refresh_grouped_w4a16_scale_caches(model, previous_grouped_owners)
+        from vllm_hcu.runtime_compat.step5_dsa_reload import refresh_step5_dsa_caches
+
+        refresh_step5_dsa_caches(model)
         self._grouped_w4a16_scale_owners = None
         from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import refresh_kimi_kda_fused_qkv
         refresh_kimi_kda_fused_qkv(model)
