@@ -9,7 +9,7 @@ import torch
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
-@pytest.mark.parametrize("length", [4, 17, 784, 3136])
+@pytest.mark.parametrize("length", [4, 17, 196, 784, 3136])
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_vision_rope(length, table_dtype):
@@ -25,6 +25,11 @@ def test_vision_rope(length, table_dtype):
     x = torch.randn(2, length, 16, 72, device="cuda", dtype=torch.bfloat16)
     angles = torch.randn(length, 36, device="cuda")
     cos, sin = angles.cos().to(table_dtype), angles.sin().to(table_dtype)
+    # A product rounded before the addition yields -4.3125 instead.
+    # Check both halves of the alternating memory layout even without FA.
+    x[0, 0, :2, 0] = -0.96875
+    x[0, 0, :2, 36] = -4.28125
+    cos[0, 0], sin[0, 0] = 0.99609375, 0.07177734375
     native = HcuApplyRotaryEmb.forward_static(x, cos, sin)
     # Preserve the model's BF16 table conversion, round at the final store.
     a, b = x.float().chunk(2, dim=-1)
@@ -45,6 +50,7 @@ def test_vision_rope(length, table_dtype):
     out = op(x, cos, sin)
     flash.assert_not_called()
     op._apply_vision_rope.assert_called_once()
+    assert (out[0, 0, :2, 36] == -4.34375).all()
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     op.apply_rotary_emb_flash_attn = None
@@ -126,9 +132,13 @@ def test_vision_rope_oot_dispatch(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
+@pytest.mark.parametrize("side", [14, 28], ids=["196", "784"])
 @torch.inference_mode()
-def test_vision_rope_flash_attn_reference():
-    """Measure drift against the actual HIP reference without a tolerance gate."""
+def test_vision_rope_flash_attn_reference(side):
+    """Require exact BF16 agreement with upstream HIP using real FA rotary."""
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
     from vllm_hcu.platforms.hcu import on_gfx946
 
     if not on_gfx946():
@@ -138,19 +148,32 @@ def test_vision_rope_flash_attn_reference():
     )
     from vllm_hcu.ops.vision_rope import HcuApplyRotaryEmb
 
-    gen = torch.Generator(device="cuda").manual_seed(687)
-    x = torch.randn(
-        2, 784, 16, 72, device="cuda", dtype=torch.bfloat16, generator=gen
-    )
-    angles = torch.randn(784, 36, device="cuda", generator=gen)
+    # Qwen3-VL packs each 2x2 spatial group together before the vision tower.
+    grid = torch.arange(side)
+    pos = torch.cartesian_prod(grid, grid).reshape(side // 2, 2, side // 2, 2, 2)
+    pos = pos.transpose(1, 2).reshape(-1, 2)
+    inv_freq = 10000.0 ** (-torch.arange(18) / 18)
+    angles = (pos[..., None] * inv_freq).flatten(1).cuda()
     cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
-    reference = rotary.apply_rotary(x, cos, sin, interleaved=False)
-    actual = HcuApplyRotaryEmb._apply_vision_rope(x, cos, sin)
-    assert actual.shape == reference.shape == x.shape
-    assert actual.dtype == reference.dtype == x.dtype
-    delta = (actual.float() - reference.float()).abs()
-    assert torch.isfinite(delta).all()
-    print(
-        f"Vision RoPE vs FlashAttention: changed={delta.count_nonzero().item()}"
-        f"/{delta.numel()} max_abs={delta.max().item()} mean_abs={delta.mean().item()}"
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(
+        2, side * side, 16, 72, device="cuda", dtype=torch.bfloat16, generator=gen
     )
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(custom_ops=["all"]),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+        additional_config={"hcu": {"vision_rope": True}},
+    )
+    with set_current_vllm_config(config):
+        op = ApplyRotaryEmb(enforce_enable=True)
+    assert isinstance(op, HcuApplyRotaryEmb)
+    assert op._forward_method == op.forward_hip
+    assert op.apply_rotary_emb_flash_attn is rotary.apply_rotary
+    # Call the unmodified parent first. A fallback through self.forward_native
+    # must never accidentally compare the fused kernel against itself.
+    op._apply_vision_rope = Mock(wraps=op._apply_vision_rope)
+    reference = ApplyRotaryEmb.forward_hip(op, x, cos, sin)
+    op._apply_vision_rope.assert_not_called()
+    actual = op(x, cos, sin)
+    op._apply_vision_rope.assert_called_once()
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)

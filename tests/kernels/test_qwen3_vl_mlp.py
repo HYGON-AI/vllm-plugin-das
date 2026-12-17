@@ -96,15 +96,17 @@ def test_projection_reduction_dimension(mlp, monkeypatch):
     monkeypatch.setattr(mlp, "_bolt_gemm", backend)
     with FakeTensorMode():
         opts = dict(device="cuda:0", dtype=torch.bfloat16)
-        w = torch.empty(4096, 24576, **opts)
-        for k in (4095, 0):
-            x = torch.empty(16, k, **opts)
-            assert not mlp.eligible(x, w)
-            with pytest.raises(RuntimeError):
-                mlp.project(x, w)
-        x = torch.empty(16, 4096, **opts)
-        assert mlp.eligible(x, w)
-        assert mlp.project(x, w).shape == (16, 24576)
+        for (k, n), tiles in mlp._TILES.items():
+            w = torch.empty(k, n, **opts)
+            for rows in tiles:
+                for bad_k in (0, k - 1, k // 2, k * 2):
+                    x = torch.empty(rows, bad_k, **opts)
+                    assert not mlp.eligible(x, w)
+                    with pytest.raises(RuntimeError):
+                        mlp.project(x, w)
+                x = torch.empty(rows, k, **opts)
+                assert mlp.eligible(x, w)
+                assert mlp.project(x, w).shape == (rows, n)
 
     monkeypatch.setattr(mlp, "_TILES", {(8, 4): {16: (16, 64, 64, 1, 4)}})
     for k in (7, 0):
@@ -165,6 +167,11 @@ def test_projection_dispatch(mlp, monkeypatch, legacy):
     ):
         x = torch.empty(m, k, dtype=torch.bfloat16)
         weight = torch.empty(k, n, dtype=x.dtype)
+        # Eager dispatch must reject mismatches before either BoltOps API.
+        for bad_k in (k // 2, 2 * k):
+            with pytest.raises(RuntimeError, match="cannot be multiplied"):
+                mlp.project(torch.empty(m, bad_k, dtype=x.dtype), weight)
+        assert not calls
         out = mlp.project(x, weight)
         assert out.shape == (m, n) and torch.all(out == 7)
         assert len(calls) == 1 and not active
