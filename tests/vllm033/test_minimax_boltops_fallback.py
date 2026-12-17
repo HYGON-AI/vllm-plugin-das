@@ -401,7 +401,7 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
     prefix = 'boltops::fused_experts_impl(' + ', '.join(BASE_FIELDS)
     default = SimpleNamespace(_schema=torch._C.parse_schema(prefix + ') -> Tensor'))
     monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(
-        fused_experts_impl=SimpleNamespace(default=default)))
+        fused_experts_impl=SimpleNamespace(default=default, overloads=lambda: ['default'])))
     owner.validate_abi(function)
     default._schema = torch._C.parse_schema(prefix + ', bool unknown=False) -> Tensor')
     with pytest.raises(RuntimeError, match='unsupported ABI'):
@@ -447,8 +447,10 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
     assert frozen.digest != base.digest
     frozen.validate()
     (root / 'kernel.py').write_text('changed')
-    with pytest.raises(RuntimeError, match='files changed'):
-        frozen.validate()
+    frozen.validate()  # AITER alone remains healthy, with the original compile key.
+    assert owner.include_optional_identity(base).digest == frozen.digest
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        owner.prepare()
     owner._discovery.cache_clear()
     refreshed = owner.include_optional_identity(base)
     assert refreshed.digest != frozen.digest
@@ -575,6 +577,7 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
         schema = torch._C.parse_schema('boltops::fused_experts_impl(' + fields +
             ', bool inplace=True, bool no_combine=True, float routed_scaling_factor=2.) -> Tensor')
         kernel.default = SimpleNamespace(_schema=schema)
+        kernel.overloads = lambda: ['default']
         monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(fused_experts_impl=kernel))
         module.fused_experts_impl = guarded_function
     else:
@@ -621,6 +624,52 @@ def dispatcher_module(monkeypatch, tmp_path, discovery, guarded_function):
     (root / 'kernel.py').touch()
     module.fused_experts_impl = guarded_function
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
+
+
+@pytest.mark.parametrize('other_first', [True, False])
+def test_guard_refuses_overloaded_packet_in_either_order(dispatcher_module, other_first):
+    fields = ', '.join(BASE_FIELDS)
+    schemas = ['fused_experts_impl(' + fields + ') -> Tensor',
+               'fused_experts_impl.other(' + fields.replace(
+                   'int global_num_experts', 'bool global_num_experts') + ') -> Tensor']
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        for schema in reversed(schemas) if other_first else schemas:
+            library.define(schema)
+        with pytest.raises(RuntimeError, match='default overload'):
+            owner.prepare()
+
+
+def test_guard_refuses_overload_added_after_prepare(dispatcher_module):
+    fields = ', '.join(BASE_FIELDS)
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        library.define('fused_experts_impl(' + fields + ') -> Tensor')
+        prepared = owner.prepare()
+        other = fields.replace('int global_num_experts', 'bool global_num_experts')
+        library.define('fused_experts_impl.other(' + other + ') -> Tensor')
+        with pytest.raises(RuntimeError, match='default overload'):
+            prepared()
+
+
+def test_active_package_drift_is_scoped_to_live_fallback(dispatcher_module, tmp_path, monkeypatch):
+    from hcu_vllm_das import int8_activation as activation
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = owner.include_optional_identity(FrozenFiles.capture({'native': native}))
+    monkeypatch.setattr(activation, '_published', SimpleNamespace(
+        identity=base, architecture='gfx936', minimax_conflict=None))
+    monkeypatch.setattr(activation, '_failure', False)
+    monkeypatch.setattr(activation, 'require_published', lambda: 'gfx936')
+    sys.modules[owner._MODULE].fused_experts_impl = _plain_entry
+    prepared = owner.prepare()
+    factor = activation.compile_factor()
+    (tmp_path / 'boltops' / 'kernel.py').write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        activation.compile_factor()
+    assert not activation._failure
+    del prepared
+    assert activation.compile_factor() == factor
 
 
 @pytest.mark.parametrize('metadata', ['wraps', 'signature'])

@@ -58,11 +58,10 @@ class FrozenFiles:
         digest = hashlib.sha256(repr(records).encode()).hexdigest()
         return cls(digest, tuple(stamps), tuple(targets.items()))
 
-    def combine(self, other):
-        """Keep both sets of checks without reopening either provider."""
+    def with_optional_digest(self, other):
+        """Include frozen optional bytes in cache keys, keeping health checks separate."""
         digest = hashlib.sha256(f'{self.digest}:{other.digest}'.encode()).hexdigest()
-        return FrozenFiles(digest, self.stamps + other.stamps,
-                           self.path_targets + other.path_targets)
+        return FrozenFiles(digest, self.stamps, self.path_targets)
 
     def validate_paths(self):
         for path, expected in self.path_targets:

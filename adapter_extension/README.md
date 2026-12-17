@@ -583,8 +583,12 @@ On gfx936, an unreadable or unstable BoltOps package at registration keeps
 the shared AITER INT8 backend available. Selecting the unavailable fallback
 then fails during expert construction. Repair the package and restart the
 workers, or use `--hf-overrides '{"minimax_int8_boltops_fallback":false}'`.
-For decorated BoltOps dispatchers, preparation checks the actual Torch
-schema even when the decorator publishes the original Python signature.
+The shared compile key includes the frozen BoltOps digest. Only workers using
+the fallback revalidate its files at first use and during compile checks.
+A later BoltOps file error leaves the shared AITER health state intact.
+Decorated BoltOps dispatchers must have exactly one default overload. The
+fallback checks its actual Torch schema and refuses a changed dispatcher
+or additional overloads before calling the vendor wrapper.
 
 The historical complete candidate scores 150/164 HumanEval versus the fresh v0.28 baseline's
 152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat

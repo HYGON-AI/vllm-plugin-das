@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 from types import CodeType, MappingProxyType, UnionType
 from typing import Union, get_args, get_origin
+from weakref import WeakSet
 
 import torch
 
@@ -18,6 +19,7 @@ from .int8_identity import FrozenFiles
 
 
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
+_ACTIVE = WeakSet()
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
 # A '?' here means that we actually pass None, so nullability is mandatory.
 _BASE_TYPES = {
@@ -88,7 +90,23 @@ def identity_files():
 
 def include_optional_identity(base):
     identity = _discovery()[2]
-    return base if identity is None else base.combine(identity)
+    return base if identity is None else base.with_optional_digest(identity)
+
+
+def _validate_identity(identity):
+    try:
+        identity.validate()
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError('MiniMax INT8 EP8 requires unchanged, readable BoltOps files; '
+                           'restart the process') from error
+
+
+def validate_active_identity():
+    for fallback in _ACTIVE:
+        if fallback.pid == os.getpid():
+            # Every layer in a worker shares the same frozen package.
+            _validate_identity(fallback.identity)
+            return
 
 
 def target_geometry(config, architecture):
@@ -115,6 +133,15 @@ def enabled_for_model(hf_config):
     return enabled
 
 
+def _only_dispatcher():
+    packet = torch.ops.boltops.fused_experts_impl
+    # torch_guard invokes the packet. Overload resolution can select a different
+    # schema (and coerce an integer expert count to bool) before trying default.
+    if packet.overloads() != ['default']:
+        raise RuntimeError('BoltOps fused_experts_impl requires exactly the default overload')
+    return packet.default
+
+
 def _guard_signature(function):
     # functools.wraps copies __module__ from the decorated entry. The actual
     # globals, code object and closure still have to belong to torch_guard.
@@ -139,12 +166,13 @@ def _guard_signature(function):
             or closure.get('return_non_tensor') is not False
             or closure.get('torch') is not torch):
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported dispatch wrapper')
-    schema = torch.ops.boltops.fused_experts_impl.default._schema
+    dispatcher = _only_dispatcher()
+    schema = dispatcher._schema
     if schema.name != 'boltops::fused_experts_impl':
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported dispatcher schema')
     if len(schema.returns) != 1 or schema.returns[0].type.kind() != 'TensorType':
         raise RuntimeError('BoltOps fused_experts_impl must return a single Tensor')
-    return inspect.Signature([
+    signature = inspect.Signature([
         inspect.Parameter(argument.name,
             inspect.Parameter.KEYWORD_ONLY if argument.kwarg_only
             else inspect.Parameter.POSITIONAL_OR_KEYWORD,
@@ -154,6 +182,7 @@ def _guard_signature(function):
             else inspect.Parameter.empty)
         for argument in schema.arguments
     ])
+    return signature, dispatcher
 
 
 def _dispatcher_type(annotation):
@@ -219,17 +248,17 @@ def _accepts_option(parameter, value, *, dispatcher):
     return annotation is type(value)
 
 
-def validate_abi(function):
+def _validated_entry(function):
     if not callable(function):
         raise RuntimeError('BoltOps fused_experts_impl is not callable')
     if not inspect.isfunction(function):
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI wrapper')
     # inspect.signature follows __wrapped__ and also honors __signature__ even
     # with follow_wrapped=False. Classify the executing code before inspection.
-    dispatcher = bool(function.__code__.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
-    if dispatcher:
-        signature = _guard_signature(function)
+    if function.__code__.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+        signature, dispatcher = _guard_signature(function)
     else:
+        dispatcher = None
         if getattr(function, '__signature__', None) is not None:
             raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI signature override')
         signature = inspect.signature(function, follow_wrapped=False)
@@ -243,29 +272,39 @@ def validate_abi(function):
         signature.bind(**dict.fromkeys(_ARGUMENTS))
     except TypeError as error:
         raise RuntimeError('BoltOps fused_experts_impl requires unsupported arguments') from error
-    if dispatcher:
+    if dispatcher is not None:
         _check_dispatcher_arguments(parameters)
     options = {}
     for name, value in _OPTIONAL_ARGUMENTS.items():
         if name not in parameters:
             continue
-        if not _accepts_option(parameters[name], value, dispatcher=dispatcher):
+        if not _accepts_option(parameters[name], value, dispatcher=dispatcher is not None):
             raise RuntimeError(f'BoltOps fused_experts_impl has an unsupported type for {name}')
         options[name] = value
-    return MappingProxyType(options)
+    return MappingProxyType(options), dispatcher
 
 
-@dataclass(frozen=True)
+def validate_abi(function):
+    return _validated_entry(function)[0]
+
+
+@dataclass(frozen=True, eq=False)
 class PreparedFallback:
     module: object
     function: object
     pid: int
     options: MappingProxyType
+    identity: FrozenFiles | None = None
+    dispatcher: object | None = None
 
     def __call__(self, **arguments):
         if (self.pid != os.getpid() or sys.modules.get(_MODULE) is not self.module
                 or self.module.fused_experts_impl is not self.function):
             raise RuntimeError('MiniMax BoltOps fallback owner changed; restart the process')
+        if self.dispatcher is not None and _only_dispatcher() is not self.dispatcher:
+            raise RuntimeError('MiniMax BoltOps dispatcher changed; restart the process')
+        if self.identity is not None:
+            self.identity.validate_paths()
         return self.function(**arguments, **self.options)
 
 
@@ -276,6 +315,10 @@ def prepare():
                            'directory at INT8 registration; restart the process')
     if root != _package_root():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')
+    # Recheck at first use, before importing any vendor code. Avoid hashing the
+    # entire package for every layer of the same model.
+    if not any(item.pid == os.getpid() and item.identity is identity for item in _ACTIVE):
+        _validate_identity(identity)
     try:
         module = import_module(_MODULE)
     except ImportError as error:
@@ -285,7 +328,7 @@ def prepare():
             'boltops/' + str(source.relative_to(root))) != source:
         raise RuntimeError('MiniMax BoltOps entry is outside the frozen INT8 identity')
     function = getattr(module, 'fused_experts_impl', None)
-    options = validate_abi(function)
+    options, dispatcher = _validated_entry(function)
     from vllm.logger import init_logger
 
     init_logger('vllm.' + __name__).log(
@@ -294,4 +337,6 @@ def prepare():
         'scope=minimax_m2,gfx936,E256/local32,H3072,I1536,top8',
         _MODULE + '.fused_experts_impl', module.__file__,
     )
-    return PreparedFallback(module, function, os.getpid(), options)
+    prepared = PreparedFallback(module, function, os.getpid(), options, identity, dispatcher)
+    _ACTIVE.add(prepared)
+    return prepared

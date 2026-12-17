@@ -116,6 +116,12 @@ def compile_factor():
         _published.identity.validate()
     except BaseException as error:
         _fatal(error)
+    if _published.architecture == _MINIMAX_ARCHITECTURE:
+        from .moe import minimax_int8_boltops
+
+        # vLLM evaluates this getter for every model when enabling its env cache.
+        # Optional failures must never latch the shared ASM failure flag.
+        minimax_int8_boltops.validate_active_identity()
     factor = 'int8-asm-v1:' + _published.architecture + ':' + _published.identity.digest
     return factor if _published.minimax_conflict is None else factor + ':no-minimax-oot'
 
