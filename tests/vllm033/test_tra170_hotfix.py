@@ -326,6 +326,74 @@ def test_start_load_kv_async_fence_unblocks_main_thread_and_orders_fifo():
     asyncio.run(run())
 
 
+def test_fast_handoff_waits_for_queued_allocation_before_pull():
+    async def run():
+        worker = bare_worker()
+        worker.is_kv_producer = True
+        worker.pcp_rank = 0
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.reqs_need_send = {'a': m.core.SendBlockMeta('pa', 'a', [], asyncio.Event())}
+        queried, release = asyncio.Event(), asyncio.Event()
+
+        def query():
+            queried.set()
+            return release.is_set()
+
+        first = m.core.MooncakeConnectorMetadata()
+        first.reqs_to_send['pa'] = ('a', [[1]])
+        alloc = m.core.MooncakeConnectorMetadata()
+        alloc.reqs_to_send['pb'] = ('b', [])
+        with patch.object(m.torch.cuda, 'Event', return_value=NS(record=lambda: None, query=query)):
+            worker.start_load_kv(first)
+            await asyncio.wait_for(queried.wait(), 5)
+            worker.start_load_kv(alloc)
+
+        async def pull():
+            await worker._publish_prefill_handoff(NS(step=2, tables={'pb': ('b', [[2]])}))
+            send = worker.reqs_need_send.pop('b')
+            assert send.ready.is_set() and send.local_block_ids == [[2]]
+
+        task = asyncio.create_task(pull())
+        await asyncio.sleep(0)
+        premature = task.done()
+        release.set()
+        pending = [asyncio.wrap_future(f) for f in worker._tra170_publications]
+        await asyncio.wait_for(asyncio.gather(task, *pending), 5)
+        assert 'b' not in worker.reqs_need_send
+        assert not premature
+
+    asyncio.run(run())
+
+
+def test_fast_handoff_skips_unrelated_registrations_and_shields_matching_ones():
+    from concurrent.futures import Future
+
+    async def run():
+        worker = bare_worker()
+        worker.pcp_rank = 0
+        worker.reqs_need_send = {}
+        registration = Future()
+        worker._tra170_publications = {registration: frozenset({'b'})}
+        waiting = NS(step=1, tables={'pb': ('b', [[1]])})
+        other = NS(step=2, tables={'pc': ('c', [[2]])})
+
+        task = asyncio.create_task(worker._publish_prefill_handoff(waiting))
+        try:
+            await asyncio.wait_for(worker._publish_prefill_handoff(other), 5)
+            assert worker.reqs_need_send['c'].ready.is_set()
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert 'b' not in worker.reqs_need_send
+            assert not registration.cancelled()
+        finally:
+            if not registration.done():
+                registration.set_result(None)
+
+    asyncio.run(run())
+
+
 def test_engram_async_prefetch_stream_overlap_and_collective_order():
     """Verify Layer 1 and Layer 14 share one prefetch stream, record_stream, and wait_event before all_to_all."""
     c = NS(

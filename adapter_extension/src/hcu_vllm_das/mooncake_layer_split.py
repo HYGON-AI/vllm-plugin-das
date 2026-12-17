@@ -645,12 +645,12 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if getattr(self, '_tra170_send_error', None) is None:
                 self._tra170_send_error = exc
         finally:
-            self._tra170_publications.discard(future)
+            self._tra170_publications.pop(future, None)
 
     def _start_load_kv_async_fence(self, metadata, written):
         if not hasattr(self, '_tra170_send_lock'):
             self._tra170_send_lock = asyncio.Lock()
-            self._tra170_publications = set()
+            self._tra170_publications = {}
         timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
         publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout)
         try:
@@ -659,11 +659,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             publish.close()
             self._tra170_send_error = exc
             raise
-        if any(not ids and tid.startswith(SEEDED_TRANSFER_PREFIX)
-               for tid, ids in metadata.reqs_to_send.values()):
+        registrations = frozenset(tid for tid, ids in metadata.reqs_to_send.values() if not ids)
+        if any(tid.startswith(SEEDED_TRANSFER_PREFIX) for tid in registrations):
             # Early pulls must wait for the allocation submitted to the FIFO.
             self._seeded_registration = future
-        self._tra170_publications.add(future)
+        self._tra170_publications[future] = registrations
         future.add_done_callback(self._send_done)
 
     async def _record_send_reqs_ordered(self, metadata, written, deadline):
@@ -695,6 +695,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     async def _publish_prefill_handoff(self, handoff):
         self._check_sender()
+        # The device fence can finish before the allocation reaches the sender
+        # FIFO. A late empty registration would recreate an already consumed
+        # transfer. Snapshot pending submissions and wait only for matching IDs.
+        pending = getattr(self, '_tra170_publications', {}).copy()
+        if pending:
+            transfers = {tid for tid, _ in handoff.tables.values()}
+            for future, registrations in pending.items():
+                if not registrations.isdisjoint(transfers):
+                    await asyncio.shield(asyncio.wrap_future(future))
+            self._check_sender()
         metadata = core.MooncakeConnectorMetadata()
         metadata.reqs_to_send = handoff.tables
         for req_id, (transfer_id, _) in handoff.tables.items():
