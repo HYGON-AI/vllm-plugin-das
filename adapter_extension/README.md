@@ -588,10 +588,14 @@ then restart the workers in fresh processes, or use
 `--hf-overrides '{"minimax_int8_boltops_fallback":false}'`.
 The shared compile key includes the frozen BoltOps digest. Only workers using
 the fallback revalidate its files at first use and during compile checks.
-Before the first fallback import, the worker also compares the Python code
-selected by the interpreter with the verified sources, including package
-initializers and helpers. If stale bytecode is reported, rebuild the BoltOps
-bytecode cache from the installed sources and restart the workers.
+Install BoltOps with Python sources. A standalone executable `.pyc` without
+its source makes the optional fallback unavailable. At first use and during
+compile checks the worker verifies the interpreter's cache against the
+sources, including package initializers and helpers. A matching cache keeps
+the same key. While a fallback is live, an import guard loads deferred
+`boltops.*` Python modules directly from the verified source bytes. There
+is no package scan per token. If stale bytecode is reported, rebuild the
+BoltOps cache from the installed sources and restart the workers.
 A later BoltOps file error leaves the shared AITER health state intact.
 Decorated BoltOps dispatchers must have exactly one default overload. The
 fallback checks its actual Torch schema and refuses a changed dispatcher

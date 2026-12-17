@@ -33,7 +33,11 @@ BASE_FIELDS = (
 @pytest.fixture
 def discovery(monkeypatch):
     from functools import cache
+    from weakref import WeakSet
 
+    monkeypatch.setattr(owner, '_ACTIVE', WeakSet())
+    monkeypatch.setattr(owner, '_VERIFIED_CACHES', {})
+    monkeypatch.setattr(sys, 'meta_path', list(sys.meta_path))
     monkeypatch.setattr(owner, '_discovery', cache(owner._discovery.__wrapped__))
     monkeypatch.setattr(owner, '_FAILED_IDENTITY', None)
     for name in tuple(sys.modules):
@@ -961,6 +965,124 @@ def test_cached_boltops_code_matches_frozen_source(
             args['hidden_states'] = torch.tensor([1., 2.])
             assert prepared(**args).tolist() == [3., 6.]
             assert owner.prepare().function is prepared.function
+
+
+@pytest.fixture
+def lazy_package(monkeypatch, tmp_path, discovery):
+    from unittest.mock import patch
+
+    root = tmp_path / 'boltops'
+    directory = root / 'fused_moe' / 'triton'
+    directory.mkdir(parents=True)
+    for path in (root, directory.parent, directory):
+        (path / '__init__.py').touch()
+    (directory / 'fused_moe.py').write_text(
+        f'def fused_experts_impl{inspect.signature(_plain_entry)}:\n'
+        '    from boltops.helper import scale\n'
+        '    return scale(hidden_states)\n')
+    helper = root / 'helper.py'
+    helper.write_text('def scale(x): return x * 2\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with patch.dict(sys.modules):
+        yield helper
+
+
+@pytest.mark.parametrize('package', [False, True])
+def test_sourceless_module_is_not_admitted(lazy_package, tmp_path, package):
+    import py_compile
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    helper = lazy_package
+    if package:
+        folder = helper.with_suffix('')
+        folder.mkdir()
+        helper = helper.rename(folder / '__init__.py')
+    py_compile.compile(str(helper), cfile=str(helper.with_suffix('.pyc')), doraise=True)
+    helper.unlink()
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = FrozenFiles.capture({'native': native})
+    assert owner.include_optional_identity(base) is base
+    assert not owner.identity_files()
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        owner.prepare()
+    assert 'boltops' not in sys.modules
+    base.validate()
+
+
+@pytest.mark.parametrize('cache', ['matching', 'changed', 'replaced', 'late_import'])
+def test_lazy_helper_cache_after_prepare(lazy_package, monkeypatch, tmp_path, cache):
+    from importlib.util import cache_from_source
+    import py_compile
+    from hcu_vllm_das import int8_activation as activation
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = owner.include_optional_identity(FrozenFiles.capture({'native': native}))
+    monkeypatch.setattr(activation, '_published', SimpleNamespace(
+        identity=base, architecture='gfx936', minimax_conflict=None))
+    monkeypatch.setattr(activation, '_failure', False)
+    monkeypatch.setattr(activation, 'require_published', lambda: 'gfx936')
+    helper = lazy_package
+    pyc = Path(cache_from_source(str(helper)))
+    mode = py_compile.PycInvalidationMode.UNCHECKED_HASH
+    if cache == 'replaced':
+        py_compile.compile(str(helper), doraise=True, invalidation_mode=mode)
+    prepared = owner.prepare()
+    factor = activation.compile_factor()
+    assert 'boltops.helper' not in sys.modules
+    other = tmp_path / 'to_compile.py'
+    other.write_text(helper.read_text() if cache == 'matching' else 'def scale(x): return x * 3\n')
+    py_compile.compile(str(other), cfile=str(pyc), dfile=str(helper),
+                       doraise=True, invalidation_mode=mode)
+    args = dict.fromkeys(inspect.signature(_plain_entry).parameters)
+    args['hidden_states'] = torch.tensor([1., 2.])
+    if cache == 'matching':
+        assert activation.compile_factor() == factor
+        with monkeypatch.context() as probe:
+            probe.setattr(owner._ReadOnlyLoader, 'get_code',
+                          lambda *_: pytest.fail('recompiled an unchanged cache'))
+            assert activation.compile_factor() == factor
+        assert owner.prepare().function is prepared.function
+        assert prepared(**args).tolist() == [2., 4.]
+        return
+    if cache == 'late_import':
+        # No health check between the cache change and the first actual import.
+        assert prepared(**args).tolist() == [2., 4.]
+    assert activation.compile_factor() == factor + ':boltops-invalid'
+    pyc.unlink()
+    assert activation.compile_factor() == factor + ':boltops-invalid'
+    with pytest.raises(RuntimeError, match='identity check failed'):
+        prepared(**args)
+    with pytest.raises(RuntimeError, match='identity check failed'):
+        owner.prepare()
+    assert not activation._failure
+
+
+@pytest.mark.parametrize('change', ['source', 'sourceless', 'guard'])
+def test_late_import_guard_rejects_unregistered_code(lazy_package, change):
+    import py_compile
+    from importlib import import_module
+
+    prepared = owner.prepare()
+    assert owner.prepare().function is prepared.function
+    assert sys.meta_path.count(owner._LAZY_IMPORTS) == 1
+    assert owner._LAZY_IMPORTS.find_spec('unrelated.module') is None
+    if change == 'guard':
+        sys.meta_path.remove(owner._LAZY_IMPORTS)
+    else:
+        lazy_package.write_text('raise AssertionError("unexpected import")\n')
+        if change == 'sourceless':
+            py_compile.compile(str(lazy_package), cfile=str(lazy_package.with_suffix('.pyc')),
+                               doraise=True)
+            lazy_package.unlink()
+        with pytest.raises(RuntimeError, match='BoltOps.*source'):
+            import_module('boltops.helper')
+        assert 'boltops.helper' not in sys.modules
+    assert not owner.active_identity_healthy()
+    with pytest.raises(RuntimeError, match='identity check failed'):
+        prepared()
 
 
 def test_ignore_unrelated_bytecode_and_preserve_entry_path_check(dispatcher_module, tmp_path):

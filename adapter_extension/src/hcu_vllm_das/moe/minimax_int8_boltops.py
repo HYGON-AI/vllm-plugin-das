@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from functools import cache
+from hashlib import sha256
 from importlib import import_module
-from importlib.machinery import SourceFileLoader
-from importlib.util import cache_from_source, find_spec
+from importlib.machinery import PathFinder, SourceFileLoader, SourcelessFileLoader
+from importlib.util import MAGIC_NUMBER, cache_from_source, find_spec
 import inspect
 import logging
 import os
@@ -23,6 +24,7 @@ from .int8_identity import FrozenFiles
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 _ACTIVE = WeakSet()
 _FAILED_IDENTITY = None
+_VERIFIED_CACHES = {}
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
 # A '?' here means that we actually pass None, so nullability is mandatory.
 _BASE_TYPES = {
@@ -76,6 +78,14 @@ def _package_files(root):
                 mode = entry.stat().st_mode
                 if stat.S_ISDIR(mode):
                     pending.append((Path(entry.path), (*parents, target)))
+                elif stat.S_ISREG(mode) and entry.name.endswith('.pyc'):
+                    # A standalone helper.pyc or package/__init__.pyc can be
+                    # imported without any of the source files we fingerprint.
+                    path = Path(entry.path)
+                    if '.' not in path.stem and not path.with_suffix('.py').exists():
+                        with path.open('rb') as stream:
+                            if stream.read(len(MAGIC_NUMBER)) == MAGIC_NUMBER:
+                                raise RuntimeError(f'BoltOps requires Python source for {path}')
                 elif stat.S_ISREG(mode) and entry.name.endswith(suffixes):
                     path = Path(entry.path)
                     files['boltops/' + str(path.relative_to(root))] = path
@@ -131,15 +141,25 @@ def _validate_identity(identity):
     except (OSError, RuntimeError) as error:
         raise RuntimeError('MiniMax INT8 EP8 requires unchanged, readable BoltOps files; '
                            'restart the process') from error
+    _validate_bytecode(files, identity)
 
 
 class _ReadOnlyLoader(SourceFileLoader):
+    def __init__(self, source, cache_path, payload):
+        super().__init__(source.stem, str(source))
+        self.cache_path = cache_path
+        self.payload = payload
+
+    def get_data(self, path):
+        # Verify the exact payload that we hashed, even if the file moves.
+        return self.payload if path == self.cache_path else super().get_data(path)
+
     def set_data(self, path, data, **kwargs):
         # Probing an expired cache must not rewrite the vendor installation.
         pass
 
 
-def _validate_bytecode(files):
+def _validate_bytecode(files, identity):
     # Let this interpreter decide which cache it would actually execute.
     # Timestamp-valid and unchecked hash caches can both hide older code.
     for source in files.values():
@@ -148,10 +168,16 @@ def _validate_bytecode(files):
         path = str(source)
         try:
             try:
-                os.stat(cache_from_source(path))
+                cache_path = cache_from_source(path)
+                payload = Path(cache_path).read_bytes()
             except FileNotFoundError:
                 continue
-            loader = _ReadOnlyLoader(source.stem, path)
+            # The source digest was revalidated above. Its timestamp also
+            # affects cache selection, even if the source bytes are identical.
+            stamp = identity.digest, source.stat().st_mtime_ns, sha256(payload).digest()
+            if _VERIFIED_CACHES.get(path) == stamp:
+                continue
+            loader = _ReadOnlyLoader(source, cache_path, payload)
             selected = loader.get_code(loader.name)
             expected = loader.source_to_code(source.read_bytes(), path)
         except (OSError, ImportError, EOFError, ValueError, TypeError, SyntaxError) as error:
@@ -159,6 +185,57 @@ def _validate_bytecode(files):
         if selected != expected:
             raise RuntimeError(f'BoltOps bytecode differs from {source}. '
                                'Rebuild the package cache and restart the process.')
+        _VERIFIED_CACHES[path] = stamp
+
+
+def _live_identity():
+    for fallback in _ACTIVE:
+        if fallback.pid == os.getpid():
+            return fallback.identity
+    return None
+
+
+class _FrozenSourceLoader(SourceFileLoader):
+    """Lazy helpers must execute the same bytes used to form the compile key."""
+
+    def __init__(self, name, path, identity):
+        super().__init__(name, path)
+        self.identity = identity
+
+    def get_code(self, fullname):
+        global _FAILED_IDENTITY
+        _require_healthy(self.identity)
+        source = self.get_data(self.path)
+        expected = next((digest for path, _, digest in self.identity.stamps
+                         if path == self.path), None)
+        if sha256(source).hexdigest() != expected:
+            _FAILED_IDENTITY = (os.getpid(), self.identity)
+            raise RuntimeError(f'BoltOps source changed or was not registered: {self.path}')
+        # Never reopen a cache that could have changed since the last check.
+        return self.source_to_code(source, self.path)
+
+
+class _LazyImports:
+    def find_spec(self, fullname, path=None, target=None):
+        global _FAILED_IDENTITY
+        if not fullname.startswith('boltops.'):
+            return None
+        identity = _live_identity()
+        if identity is None:
+            return None
+        spec = PathFinder.find_spec(fullname, path, target)
+        if spec is None:
+            return None
+        if isinstance(spec.loader, SourcelessFileLoader):
+            _FAILED_IDENTITY = (os.getpid(), identity)
+            raise RuntimeError(f'BoltOps requires Python source for {fullname}')
+        if isinstance(spec.loader, SourceFileLoader):
+            spec.loader = _FrozenSourceLoader(fullname, str(Path(spec.origin).absolute()), identity)
+            return spec
+        return None
+
+
+_LAZY_IMPORTS = _LazyImports()
 
 
 def _identity_failed(identity):
@@ -174,18 +251,19 @@ def _require_healthy(identity):
 def active_identity_healthy():
     """Remember a failed content check for every layer using this package."""
     global _FAILED_IDENTITY
-    for fallback in _ACTIVE:
-        if fallback.pid == os.getpid():
-            # Every layer in a worker shares the same frozen package.
-            if _identity_failed(fallback.identity):
-                return False
-            try:
-                _validate_identity(fallback.identity)
-            except RuntimeError as error:
-                _FAILED_IDENTITY = (fallback.pid, fallback.identity)
-                logging.getLogger(__name__).error('%s', str(error))
-                return False
-            break
+    identity = _live_identity()
+    if identity is None:
+        return True
+    if _identity_failed(identity):
+        return False
+    try:
+        if _LAZY_IMPORTS not in sys.meta_path:
+            raise RuntimeError('BoltOps lazy import guard was removed')
+        _validate_identity(identity)
+    except RuntimeError as error:
+        _FAILED_IDENTITY = (os.getpid(), identity)
+        logging.getLogger(__name__).error('%s', str(error))
+        return False
     return True
 
 
@@ -406,9 +484,8 @@ def prepare():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')
     # Recheck at first use, before importing any vendor code. Avoid hashing the
     # entire package for every layer of the same model.
-    if not any(item.pid == os.getpid() and item.identity is identity for item in _ACTIVE):
+    if _live_identity() is not identity:
         _validate_identity(identity)
-        _validate_bytecode(files)
     try:
         module = import_module(_MODULE)
     except ImportError as error:
@@ -428,5 +505,7 @@ def prepare():
         _MODULE + '.fused_experts_impl', module.__file__,
     )
     prepared = PreparedFallback(module, function, os.getpid(), options, identity, dispatcher)
+    if _LAZY_IMPORTS not in sys.meta_path:
+        sys.meta_path.insert(0, _LAZY_IMPORTS)
     _ACTIVE.add(prepared)
     return prepared
