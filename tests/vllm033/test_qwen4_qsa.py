@@ -8,14 +8,66 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("wrapper,native", [(True, True), (True, False), (False, True), (True, None)])
+def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    prepare = Mock()
+    modules = {
+        "flash_attn": SimpleNamespace(qsa_prepare_fp8_func=prepare if wrapper else None),
+        "flash_attn.flash_attn_interface": SimpleNamespace(
+            # Mock fabricates a callable on arbitrary attribute access.
+            flash_attn_cuda=Mock() if native is None else SimpleNamespace(
+                qsa_prepare_fp8=Mock() if native else None
+            )
+        ),
+    }
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
+    monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+    load = provider._load_e5m2_fused_prepare.__wrapped__
+    assert load() is (prepare if wrapper and native else None)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "0")
+    assert load() is None
+    prepare.assert_not_called()
+
+
+def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm import envs
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    config = SimpleNamespace(compute_hash=lambda: "same-model")
+    key = provider._QSA_PREPARE_FACTOR
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
+    monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    # Identical switch, but one wheel lacks the native op.
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: None)
+    assert provider._resolve_e5m2_prepare() is None
+    assert envs.compile_factors()[key] is False
+    unfused = aot_compile_hash_factors(config)
+    prepare = Mock()
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: prepare)
+    assert provider._resolve_e5m2_prepare() is prepare
+    assert envs.compile_factors()[key] is True
+    assert aot_compile_hash_factors(config) != unfused
+    envs.environment_variables[key] = lambda: False
+    with pytest.raises(RuntimeError, match="another owner"):
+        provider._resolve_e5m2_prepare()
+
+
 @pytest.fixture(autouse=True)
 def restore_qsa_installation(monkeypatch):
     from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm import envs
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
+        (provider.QSAIndexer, '_fused_prepare'),
         (provider.QSAIndexer, '_select'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
@@ -177,6 +229,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.args[3].shape == idx.shape
 
     # The native FP8 G12 path preserves the real eight Q heads and scales.
+    monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", "1")
     main.max_seq_len = 2144
     main.max_query_len = 512
     side.num_prefill_tokens = 512
