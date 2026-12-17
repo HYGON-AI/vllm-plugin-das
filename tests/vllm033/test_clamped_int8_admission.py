@@ -182,3 +182,26 @@ def test_actual_expert_apply_qualifies_before_replacing_native(
     assert calls == [('gemm', gemm_hint, small_hint), ('qualify', rows, want_hint),
                      ('optimized' if qualified else 'native', rows, want_hint),
                      ('gemm', gemm_hint, small_hint)]
+
+
+@pytest.mark.parametrize("arch, cus, experts, masked, supported", [
+    ("gfx938", 72, 16, True, True),
+    ("gfx938", 72, 48, True, True),
+    ("gfx938", 72, 32, True, False),
+    ("gfx938", 72, 16, False, False),
+    ("gfx938", 64, 16, False, True),
+    ("gfx938", 64, 32, True, True),
+    ("gfx936", 72, 16, True, False),
+])
+def test_native_activation_device_scope(monkeypatch, arch, cus, experts, masked, supported):
+    provider = NS(fuse_silu_mul_clamp_quant=object(), fuse_silu_mul_clamp_quant_ep=object())
+    ops = NS(clamp_quant=provider.fuse_silu_mul_clamp_quant,
+             clamp_quant_ep=provider.fuse_silu_mul_clamp_quant_ep)
+    monkeypatch.setattr(admission, "_verified_provider", lambda: provider)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: NS(gcnArchName=arch, multi_processor_count=cus))
+    result = admission._native_provider(
+        ops, (NS(device=torch.device("cuda:3")),), NS(shape=(experts, 4608, 1)),
+        NS(shape=(experts, 5120, 1)), 10, masked=masked)
+    expected = ops.clamp_quant_ep if masked else ops.clamp_quant
+    assert result is (expected if supported else None)
