@@ -11,6 +11,7 @@ import math
 import torch
 from vllm.logger import init_logger
 
+from ...moe.aiter_fp8 import shared_plan
 from .w4a8 import (
     HYV4FlashChannelW4A8Method,
     HYV4FlashW4A8Config,
@@ -108,6 +109,20 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
         return method
 
 
+def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type, solution):
+    ok, config = query(
+        tokens, experts, 2 * intermediate, hidden, hidden, topk, 0, torch.bfloat16,
+        quant_type, activation='silu', gated=True, spec_sol_type=solution,
+    )
+    if (not ok or config.solution_type != solution or config.quant_type != quant_type
+            or config.dtype != torch.bfloat16 or not config.need_shuffle
+            or config.need_shuffle_scale):
+        raise RuntimeError(
+            'AITER MOE_C W4A8 configuration unavailable/incompatible: '
+            f'M={tokens}, E={experts}, N={intermediate}, K={hidden}, topk={topk}')
+    return config
+
+
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
@@ -117,23 +132,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         _require_qualified_graph_worker(self.moe.tp_size, device)
 
     def _config_for_tokens(self, tokens):
-        if tokens not in self._configs:
-            ok, config = self._api.config(
-                tokens, self._experts, 2 * self.intermediate, self.hidden,
-                self.hidden, self.moe.experts_per_token, 0, torch.bfloat16,
-                self._api.w4a8, activation='silu', gated=True,
-                spec_sol_type=self._api.moe_c,
-            )
-            if (not ok or config.solution_type != self._api.moe_c
-                    or config.quant_type != self._api.w4a8
-                    or config.dtype != torch.bfloat16
-                    or not config.need_shuffle or config.need_shuffle_scale):
-                raise RuntimeError(
-                    'AITER MOE_C W4A8 configuration unavailable/incompatible: '
-                    f'M={tokens}, E={self._experts}, N={self.intermediate}, '
-                    f'K={self.hidden}, topk={self.moe.experts_per_token}')
-            self._configs[tokens] = config
-        return self._configs[tokens]
+        return shared_plan(
+            self._api.config, _w4a8_config, tokens, self._experts, self.intermediate,
+            self.hidden, self.moe.experts_per_token, self._api.w4a8, self._api.moe_c,
+        )
 
     def create_weights(self, layer, *args, **kwargs):
         if self.moe.moe_backend != 'aiter':
@@ -170,9 +172,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         experts = layer.w13_weight_packed.shape[0]
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
-        self._api, self._experts, self._configs = api, experts, {}
+        self._api, self._experts = api, experts
         if raw_offload:
-            ok, self._vendor_config = api.config(
+            ok, _ = api.config(
                 1, experts, 2 * self.intermediate, self.hidden, self.hidden,
                 self.moe.experts_per_token, 0, torch.bfloat16, api.w4a8,
                 activation='silu', gated=True,
@@ -180,7 +182,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             if not ok:
                 raise RuntimeError('AITER has no W4A8 configuration for these experts')
         else:
-            self._vendor_config = self._config_for_tokens(1)
+            vendor_config = self._config_for_tokens(1)
             self._config_for_tokens(self.moe.max_num_tokens)
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
         w2 = ct_to_aiter_packed(packed_byte_view(layer.w2_weight_packed))
@@ -195,7 +197,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             )
         else:
             w1, w2 = api.prepare(w1.view(torch.int8), w2.view(torch.int8),
-                                 self._vendor_config)
+                                 vendor_config)
             # Native W4A8 expands signed nibbles into the high bits of INT8.
             # Compensate x16 exactly once, in FP32 channel scales at postload.
             prepared = SimpleNamespace(

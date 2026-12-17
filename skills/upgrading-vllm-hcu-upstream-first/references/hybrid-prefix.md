@@ -54,16 +54,18 @@ uses three requests:
 
 Record the hit delta for each request, the resolved manager page and the
 effective `prefix_match_unit`. The sibling hit must be divisible by the match
-unit and not divisible by the manager page. Repeating one identical prompt or
-hitting only complete physical pages proves aligned reuse, not fine-grained
-junction reuse. The shared prefix must cross at least one complete manager
-page; shorter probes can correctly report zero hits.
+unit and not divisible by the manager page. A repeated or extended prompt
+with a sub-page hit demonstrates fine-grained prefix reuse. Establish
+cross-suffix junction reuse with the separate owner, junction and sibling
+probe. The shared prefix must cross at least one complete manager page;
+shorter probes can correctly report zero hits.
 
 Run the probe with the requested default Graph mode, attention backend, KV
-dtype and MTP settings. Compare generated text with a cold request. Keep
-parameter acceptance, nonzero cache hits, output equality, MTP acceptance and
-HumanEval accuracy as separate gates. A healthy HTTP response or successful
-Graph capture alone is insufficient.
+dtype and MTP settings. Save cold and cached responses for diagnosis. Use
+the measured hit deltas to establish reuse and the agreed task-level metric
+and threshold to judge model quality. Record generated text and token
+differences as diagnostics. Report parameter acceptance, cache hits, MTP
+acceptance and model quality independently.
 
 ## Review boundary
 

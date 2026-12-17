@@ -9,6 +9,12 @@ activation dependencies are independent of the optional RMS provider.
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
+Ordinary Qwen Channel FP8/INT8 and BF16 AITER EP4 serving requires no
+manual extension selection. Reinstall the wheel to refresh its entry points.
+Use the checkpoint's matching `--quantization` and `--moe-backend` options.
+Only the [paired strict IPC protocol](../docs/strict-preload-v033.md)
+requires a separate opt-in for these models.
+
 Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.
@@ -683,6 +689,14 @@ matching format. A malformed declaration never falls back to historical
 defaults. The legacy format does not infer quantized PLE tables. Verify loader
 numerics, changed-input Graph and model accuracy
 for the selected Core/provider/checkpoint combination before deployment.
+
+## Qwen4Exp sparse attention with FP8 KV
+
+For AMD Qwen4Exp QSA, the HCU provider accepts explicit `fp8_e4m3` on
+gfx938 and `fp8_e5m2` on gfx936. The E4M3 path uses the native vLLM cache
+writer and the installed FlashAttention paged FP8 reader with E4M3
+descaling. The selector and the side caches retain BF16. The E4M3 route
+requires the same vendor sparse reader and selector ABI as the E5M2 route.
 
 ## HCU FlashAttention varlen backend
 

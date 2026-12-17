@@ -21,6 +21,11 @@ EXPECTED_ENTRY_POINTS = {
         "minimax31_slimquant": "hcu_vllm_das.quantization.minimax31_activation:extension_spec",
         "minimax31_pcp_ep": "hcu_vllm_das.parallel.minimax31_pcp_activation:extension_spec",
         "minimax31_decode": "hcu_vllm_das.parallel.minimax31_decode_activation:extension_spec",
+        "das_hcu_aiter_ep4": "hcu_vllm_das.ep4_activation:extension_spec",
+        "das_hcu_strict_preload": "hcu_vllm_das.strict_preload.activation:extension_spec",
+        "das_hcu_qwen3_channel_fp8": "hcu_vllm_das.qwen3_channel_fp8_activation:extension_spec",
+        "das_hcu_qwen25_vl_channel_int8": "hcu_vllm_das.qwen25_vl_channel_int8_activation:extension_spec",
+        "das_hcu_qwen3_channel_int8": "hcu_vllm_das.qwen3_channel_int8_activation:extension_spec",
         "das_hcu": "hcu_vllm_das.extension:extension_spec",
         "das_hcu_glm4_nn": "hcu_vllm_das.glm4_nn:extension_spec",
         "das_hcu_flash": "hcu_vllm_das.flash_activation:extension_spec",
@@ -44,6 +49,9 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_glm53_fp8": "hcu_vllm_das.glm53_fp8_activation:extension_spec",
         "das_hcu_distill_qwen": "hcu_vllm_das.distill_qwen_activation:extension_spec",
         "das_hcu_qwq_dense": "hcu_vllm_das.qwq_activation:extension_spec",
+        "das_hcu_qwen4_channel_fp8": "hcu_vllm_das.qwen4_channel_fp8_activation:extension_spec",
+        "das_hcu_qwen4_channel_int8": "hcu_vllm_das.qwen4_channel_int8_activation:extension_spec",
+        "das_hcu_mooncake_first_token": "hcu_vllm_das.mooncake_first_token_frontend:extension_spec",
         "das_hcu_hy4_frontend": "hcu_vllm_das.hy4_frontend:extension_spec",
         "das_hcu_mooncake_first_token": "hcu_vllm_das.mooncake_first_token_frontend:extension_spec",
         "das_hcu_hy4_ct_w4a8": "hcu_vllm_das.hy4_quant_activation:extension_spec",
@@ -179,6 +187,8 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
             for name, value in EXPECTED_ENTRY_POINTS["hcu_adapter.extensions"].items()
         }
     }
+    for module in ("activation", "daemon", "host_weights", "ipc_loader", "model", "protocol"):
+        assert f"hcu_vllm_das/strict_preload/{module}.py" in names
     assert "hcu_vllm_das/dsv41_activation.py" in names
     assert "hcu_vllm_das/dsv4_prefill.py" in names
     assert "hcu_vllm_das/models/dsv4_attention.py" in names

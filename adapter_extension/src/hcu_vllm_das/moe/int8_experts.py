@@ -104,6 +104,7 @@ def convert_weights(*, w13, w2, layer=None, w13_scale=None):
 
 class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = False
+    required_vendor_solution: str | None = None
 
     def __init__(self, moe_config, quant_config):
         published_architecture = _require_active()
@@ -196,7 +197,10 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
-            asm_only=not (ep and self.moe_config.moe_parallel_config.ep_size == 8),
+            asm_only=self.required_vendor_solution is None and not (
+                ep and self.moe_config.moe_parallel_config.ep_size == 8
+            ),
+            required_vendor_solution=self.required_vendor_solution,
             allow_ep_global_profile=ep and self.moe_config.moe_parallel_config.ep_size == 2,
             output=output,
         )

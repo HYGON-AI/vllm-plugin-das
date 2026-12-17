@@ -1,0 +1,17 @@
+# Qwen3-VL-4B-Instruct-Channel-FP8 on nmz20
+
+Accepted on BW1100 card 3, PCI 0000:05:00.0, gfx938, TP1 IFB. The card reports 147,440 MiB. The frozen Cookbook BW1100 recipe specifies 96G and selects HND, FLASH_ATTN, prefix caching, 16,384 batched tokens and 64 sequences. The engine retained the default 262,144-token context, automatic KV dtype and default decoder Graph mode. [Frozen Cookbook recipe](https://github.com/HYGON-AI/inference-cookbook-das/blob/33b85621bbf70854e5d27b6965b3bf648d41f67c/docs/model-deployment/vllm/qwen3-vl.md#L622-L634)
+
+The checkpoint uses root-level compressed-tensors metadata with 252 E4M3 text weights and 252 BF16 channel scales. It declares dynamic token FP8 activations. All 315 visual tensors and the LM head are BF16. Core's Qwen3-VL mapper and CT loader own those paths. The Plugin admits the exact Qwen3-VL architecture on the existing opt-in `qwen3-channel-fp8-ipc` path, which restores Core Triton's processed layout and KV scale state.
+
+The stock producer stopped at the Core IPC gate for processed CT text QKV weights. The first Plugin candidate mapped 897 tensors and then hit a CUDA/meta device mismatch in decoder warmup. Core now places its process-local DeepStack buffers on the device of the first real input while preserving capacity, dtype and zero initialization. The accepted run uses Core 50bb10af668fed8d2aa2ce05b1f3288ec7965005 via the run's Python overlay over the installed 6d95a597b8 wheel. Adapter remained at 6815fcdc11505675dc94263438df58a2eb07df8c. The Plugin source is in this commit.
+
+Both engine processes returned 42 using native `ipc_cache` with `zero_copy` and `fallback=false`. EngineCore changed from PID 549839 to 558134. Each engine mapped 897 tensors. Producer PID 548531, parent PID 547603, start time Tue Dec  8 15:50:25 2026 UTC+08:00, birth tick 71419854, socket path, filesystem inode 206181658 and listener inode 820590828 matched throughout. The daemon logged 36 aliases in its first transfer.
+
+Both engines captured the default decoder Graphs. Restart logs observed 188 FULL and 9 PIECEWISE executions. Changed-input arithmetic returned 56. Prefix owner, repeat, sibling and cold requests recorded 0, 1280, 1280, 0 cached tokens, matching Prometheus deltas. The image and MP4 video probes each recognized a change from red to blue using the checkpoint's default processor.
+
+HumanEval/0–15 pass@1 was **16/16** against the 14/16 gate. Original extraction scored 16/16 and canonical solutions scored 16/16 in the same isolated scorer. Finish reasons were 16 stop. Generation used 16 frozen request bodies, one greedy sample per task, eight concurrent requests, a 16,384-token output cap and the checkpoint's default Instruct template. Raw SSE, finish reasons and isolated per-task results are preserved.
+
+Both engines exited 0. The producer exited 241 after SIGTERM. The owned socket and companion lock were removed, card 3 returned to 2 MiB, no task-owned KFD PID remained and the container returned to its sleep process. Other host activity was observed on card 0. The engine shutdown logs include nanobind reference-count warnings.
+
+Evidence is under `task_dir/nmz20-vllm033-2gpu/qwen3-vl-4b-instruct-channel-fp8.w6JUmQ`. The manifest also includes the rejected stock run at `task_dir/nmz20-vllm033-2gpu/qwen3-vl-4b-instruct-channel-fp8-stock.CVfQ7u` and the Graph warmup failure at `task_dir/nmz20-vllm033-2gpu/qwen3-vl-4b-instruct-channel-fp8.Y0GQXd`.

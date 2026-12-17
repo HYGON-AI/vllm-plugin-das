@@ -1,0 +1,15 @@
+732c12f9da824e4049bedeebc93d530b26ee270c8572e23eb1840e69288e9164  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/profile.sh
+eb4e34544e55c06c1a2ff13fe3e119be41f044d4ebfc29819e27da52c91212d8  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/checkpoint-weight.sha256
+fbc9c79eb11efbcf020a68a011a4b52607cf8e36d7e507a091215c58e414cc51  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/checkpoint-metadata.sha256
+d4c557fd60b01e29ca1d48feae1c9f693b92bc41c921c8a1b077fa3b8f839b7f  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/producer.log
+8ead700a83cb87aca4cd55e761ec45bb954f86737d420a95d98cdc8367d0341d  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/first.log
+0e6087a0080748d16bc08cd0ffc33e489445753854b077012f0a74da4e2049b1  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/restart.log
+80a5a70bc604d1fa353837962608b32ef1b986e404d8d212eaa32eab667568fe  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/first.response.json
+bf689583d25ca118f24842717c54f5145240f1003cc98d60bda5d349a521c706  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/restart.response.json
+8fe1634da4c4c8d4221fca80094e5783204e6cd4159ee8deea19aea31dcd4938  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/evaluation/samples.jsonl
+38825937d6e08d0406568c2bb083102b338c36dae9e0234ae4536593edd986da  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/humaneval-results.jsonl
+38825937d6e08d0406568c2bb083102b338c36dae9e0234ae4536593edd986da  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/canonical-current.jsonl
+f634060378db249f512c7632170e794843daf6d3d531ee8bd1fabde30e7a2f10  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/prefix-summary.json
+af50ca266302fb857cab433099323bf35af940b1b38dced944fe6924315303ef  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/default.response.sse
+c4b3de069db07e0f7c703c19ddd9dd70b37947bf5ef72858851414fed827f855  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/after-cleanup.memory
+ac89fdafde9abd57a030bed60c6011c0aa83e2a0550a0113d019c5f23ea047b0  task_dir/nmz30-vllm033-4gpu/qwen3-next-80b.preflight/after-cleanup.pids

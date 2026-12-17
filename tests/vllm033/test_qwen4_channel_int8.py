@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 Channel INT8 admission and preprocessed IPC tensor layout."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from compressed_tensors.quantization import QuantizationArgs
+
+from hcu_vllm_das.attention import qwen4_qsa
+from hcu_vllm_das.quantization import channel_int8_ipc_moe
+from hcu_vllm_das.quantization import qwen4_channel_int8 as provider
+
+
+@pytest.mark.parametrize(
+    ("family", "format_name", "requested", "expected"),
+    [
+        ("qwen4_exp", "int-quantized", provider.QUANTIZATION, provider.QUANTIZATION),
+        ("qwen4_exp_mtp", "int-quantized", provider.QUANTIZATION, provider.QUANTIZATION),
+        ("qwen4_exp", "int-quantized", None, None),
+        ("qwen4_exp", "float-quantized", provider.QUANTIZATION, None),
+        ("qwen3_next", "int-quantized", provider.QUANTIZATION, None),
+    ],
+)
+def test_int8_checkpoint_selection(family, format_name, requested, expected):
+    hf = SimpleNamespace(
+        model_type=family,
+        get_text_config=lambda: SimpleNamespace(
+            hidden_size=2560, moe_intermediate_size=640, num_experts=512,
+            num_experts_per_tok=10,
+        ),
+    )
+    result = provider.Qwen4ChannelInt8Config.override_quantization_method(
+        {"quant_method": "compressed-tensors", "format": format_name}, requested,
+        hf_config=hf,
+    )
+    assert result == expected
+
+
+def test_e5m2_gfx938_is_scoped_to_qwen4_channel_int8():
+    cfg = provider.Qwen4ChannelInt8Config.__new__(provider.Qwen4ChannelInt8Config)
+    supports = qwen4_qsa._supports_fp8_arch
+    assert supports("fp8_e5m2", "gfx938", cfg)
+    assert not supports("fp8_e5m2", "gfx938", None)
+    assert supports("fp8_e5m2", "gfx936", None)
+    assert supports("fp8_e4m3", "gfx938", None)
+    assert not supports("fp8_e4m3", "gfx936", cfg)
+
+
+@pytest.mark.parametrize("ignored_shard", [False, True])
+def test_ple_requires_all_int8_shards(monkeypatch, ignored_shard):
+    cfg = provider.Qwen4ChannelInt8Config.__new__(provider.Qwen4ChannelInt8Config)
+    scheme = {
+        "weights": QuantizationArgs(
+            num_bits=8, type="int", strategy="channel", dynamic=False, symmetric=True,
+        ),
+        "input_activations": QuantizationArgs(
+            num_bits=8, type="int", strategy="token", dynamic=True, symmetric=True,
+        ),
+        "format": "int-quantized",
+    }
+    monkeypatch.setattr(
+        cfg, "get_scheme_dict",
+        lambda layer, name: None if ignored_shard and name.endswith("shard_1") else scheme,
+    )
+    monkeypatch.setattr(
+        provider, "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(split_ngram_parts=2),
+        )),
+    )
+    prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    if ignored_shard:
+        with pytest.raises(ValueError, match="uniform channelwise INT8 shards"):
+            cfg.get_embedding_method(prefix, provider.Qwen4ExpPLEEmbeddingMethod)
+    else:
+        method = cfg.get_embedding_method(prefix, provider.Qwen4ExpPLEEmbeddingMethod)
+        assert type(method) is provider.Qwen4ExpPLEPerRowEmbeddingMethod
+
+
+def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
+    kernel_cls = provider.TritonInt8ScaledMMLinearKernel
+    kernel = kernel_cls.__new__(kernel_cls)
+    weight = torch.empty((6, 4), dtype=torch.int8).t()
+    layer = SimpleNamespace(
+        weight=weight, weight_scale=torch.ones((6, 1)), logical_widths=[2, 4],
+        scheme=SimpleNamespace(kernel=kernel),
+    )
+    def unexpected_repack(layer):
+        raise AssertionError("IPC consumer repacked exported INT8 weights")
+
+    monkeypatch.setattr(layer.scheme, "process_weights_after_loading", unexpected_repack,
+                        raising=False)
+    monkeypatch.setattr(provider, "is_weights_pre_processed", lambda: True)
+    method = provider.Qwen4Int8LinearMethod(None)
+    method.process_weights_after_loading(layer)
+    assert layer.weight is weight
+    layer.weight = weight.contiguous()
+    with pytest.raises(ValueError, match="mapped Qwen4 INT8 linear tensor layout"):
+        method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_moe_restore_requires_raw_tensor_identity(monkeypatch, raw):
+    w1, w2 = torch.ones(2, dtype=torch.int8), torch.zeros(2, dtype=torch.int8)
+    layer = SimpleNamespace(
+        w13_weight=w1, w2_weight=w2, w13_weight_scale=None,
+        _expert_routing_tables=lambda: None,
+    )
+    post_load = []
+    method = SimpleNamespace(
+        int8_backend=None, moe=None, experts_cls=None, vendor_solution="triton",
+        get_fused_moe_quant_config=lambda layer: "mapped-scales",
+    )
+    monkeypatch.setattr(
+        channel_int8_ipc_moe, "convert_to_int8_moe_kernel_format",
+        lambda **args: (w1 if raw else w1.clone(), w2),
+    )
+    monkeypatch.setattr(
+        channel_int8_ipc_moe, "make_int8_moe_kernel",
+        lambda **args: SimpleNamespace(
+            fused_experts=SimpleNamespace(process_weights_after_loading=post_load.append),
+        ),
+    )
+    process = provider.Qwen4Int8MoeMethod.process_weights_after_loading
+    if raw:
+        process(method, layer)
+        assert (layer.w13_weight is w1 and layer.w2_weight is w2)
+        assert post_load == [layer]
+        assert method.moe_kernel.fused_experts.required_vendor_solution == "triton"
+        assert method.moe_quant_config == "mapped-scales"
+    else:
+        with pytest.raises(ValueError, match="raw-weight layout"):
+            process(method, layer)
+        assert not post_load
+
+
+@pytest.mark.parametrize("shape", [(5, 8), (5, 4, 8), (2, 3, 4, 8)])
+def test_linear_preserves_hc_branch_shape_under_compile(shape):
+    method = provider.Qwen4Int8LinearMethod(None)
+    weight = torch.arange(48, dtype=torch.float32).reshape(8, 6) / 48
+    bias = torch.arange(6, dtype=torch.float32)
+    def matrix_only_kernel(layer, matrix, bias):
+        assert matrix.ndim == 2
+        return matrix @ weight + bias
+    layer = SimpleNamespace(
+        scheme=SimpleNamespace(apply_weights=matrix_only_kernel),
+        logical_widths=[2, 4],
+    )
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def project(inputs):
+        return method.apply(layer, inputs, bias)
+
+    for tokens in (shape[0], shape[0] + 2):
+        inputs = torch.randn((tokens, *shape[1:]))
+        torch.testing.assert_close(project(inputs), inputs @ weight + bias)
+
+
+@pytest.mark.parametrize("available", (False, True))
+def test_required_vendor_int8_executes_or_fails_without_core_fallback(monkeypatch, available):
+    from hcu_vllm_das.moe import fused_moe_aiter as aiter
+
+    w1 = torch.empty((3, 4, 8), dtype=torch.int8)
+    w2 = torch.empty((3, 8, 2), dtype=torch.int8)
+    x = torch.ones((4, 8), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2), dtype=torch.float32)
+    config = SimpleNamespace(
+        solution_type="triton", quant_type="int8_w8a8", config={"BLOCK_SIZE_M": 16},
+        need_shuffle=False, need_shuffle_scale=False, dtype=torch.bfloat16,
+    )
+    looked_up = []
+
+    def query(*args, **kwargs):
+        looked_up.append(kwargs)
+        return available, config if available else None
+
+    def run(**kwargs):
+        assert kwargs["moe_config"] is config
+        assert kwargs["w1"] is w1 and kwargs["w2"] is w2
+        return x
+
+    def unexpected_fallback(**kwargs):
+        raise AssertionError("This route must never run the Core fallback")
+
+    monkeypatch.setattr(
+        aiter, "_load_aiter_api", lambda: aiter._AiterApi("int8_w8a8", query, run),
+    )
+    monkeypatch.setattr(aiter, "_triton_fallback", unexpected_fallback)
+    params = dict(
+        hidden_states=x, w1=w1, w2=w2, topk_weights=weights, topk_ids=ids,
+        moe_config=SimpleNamespace(num_experts=3),
+        quant_config=SimpleNamespace(use_int8_w8a8=True),
+        activation="silu", expert_map=None, output_dtype=torch.bfloat16,
+        required_vendor_solution="triton",
+    )
+    if available:
+        assert aiter.apply_aiter_int8_moe(**params) is x
+    else:
+        with pytest.raises(RuntimeError, match="no compatible raw W8A8 config"):
+            aiter.apply_aiter_int8_moe(**params)
+    assert looked_up[0]["spec_sol_type"] == "triton"
+    assert looked_up[0]["use_shuffle"] == 0

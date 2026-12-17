@@ -1,0 +1,13 @@
+# Qwen3-VL-4B-Thinking BW1100 TP1, vLLM 0.33
+
+On nmz30 physical GPU 5 (gfx938, PCI 0000:bf:00.0), Qwen/Qwen3-VL-4B-Thinking BF16 passed the serial HumanEval/0–15 research gate with 15/16 against 14/16; the isolated canonical control passed 16/16. HumanEval/10 failed an assertion in both original and generic extraction scoring. This bounded sample does not establish general accuracy.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen3-vl-4b-thinking-ifb-bw1100-1x-vllm-0281`: TP1 BF16, producer prefetch, default KV dtype on both processes, HND requested, FLASH_ATTN, prefix caching, Qwen3 reasoning parser, 16384 batched tokens and 64 sequences. Runtime selected LBHNC. FULL and PIECEWISE Graph captured and served requests.
+- Container-readable `/public/opendas/DL_DATA/llm-models/qwen3/Qwen3-VL-4B-Thinking`: two shards, 8,875,719,344 bytes; 713 indexed tensors validated against shard headers. Original template, index, recipe, metadata and weight hashes retained.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `73dc2da1ebbe261d8654595cbcc1271faf07d542`; four unrelated pre-existing Skill edits preserved. Core overlay and runtime package digests, launch profile, process environment and native mappings retained and checked.
+- Strict `ipc_cache`, `mode=zero_copy`, `fallback=false`: producer sent 753 tensors plus 36 aliases; both consumers mapped 753 and served real requests. Producer PID, start identity and socket snapshots matched across engine-only restart.
+- Prefix owner/repeat/sibling/cold API cached tokens 0/1280/1280/0 matched Prometheus deltas. Red and blue images and videos returned correct colors. Default template rendering matched the original; a separate default-thinking request returned reasoning and final answer 42 with `stop`.
+- HumanEval used frozen greedy requests, eight workers, real SSE, 16384 output tokens and `enable_thinking=false`; a run-local template closed an empty thinking block. All 16 finished with `stop`, with no generated reasoning. Network-isolated scoring retained requests, responses, finish reasons and per-task results; both extraction variants scored 15/16.
+- At 2026-12-09 00:43:13 +0800 physical 4 and 5 each used 4 MiB, with no associated KFD PID. Owned engines and producer exited and the socket was removed. Existing zlib unbundle and HIP discovery warnings, and nanobind shutdown diagnostics, remain in logs.
+
+Evidence and exact commands are under `task_dir/nmz30-vllm033-2gpu/qwen3-vl-4b-thinking._v4xq6hb`. The adjacent SHA-256 manifest binds retained files. Fresh device and ownership checks are required for any new run.

@@ -46,10 +46,31 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 
-def _validate_row_intervals(layer, intervals):
-    """Require checkpoint coverage, independently of Core's reload queue."""
+def _row_bounds(layer, broadcast):
+    if broadcast:
+        return 0, layer.org_vocab_size
     indices = layer.shard_indices
-    start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
+    return indices.org_vocab_start_index, indices.org_vocab_end_index
+
+
+def record_row_interval(coverage, layer, name, checkpoint_start=None, rows=None, *, broadcast=False):
+    if name not in coverage:
+        return
+    start, end = _row_bounds(layer, broadcast)
+    if checkpoint_start is not None:
+        start = max(start, checkpoint_start)
+        end = min(end, checkpoint_start + rows)
+    if start >= end:
+        return
+    intervals = coverage[name]
+    if any(start < hi and lo < end for lo, hi in intervals):
+        raise ValueError(f"PLE checkpoint has overlapping {name} rows")
+    intervals.append((start, end))
+
+
+def _validate_row_intervals(layer, intervals, *, broadcast=False):
+    """Require checkpoint coverage, independently of Core's reload queue."""
+    start, end = _row_bounds(layer, broadcast)
     for name, spans in intervals.items():
         covered = start
         for lo, hi in sorted(spans):
@@ -58,7 +79,7 @@ def _validate_row_intervals(layer, intervals):
             covered = max(covered, hi)
         if covered < end:
             description = "row scales" if name == "weight_scale" else "embedding rows"
-            raise ValueError(f"Row-scaled PLE checkpoint is missing {description}")
+            raise ValueError(f"PLE checkpoint is missing {description}")
 
 
 def _validate_row_coverage(layer, info):
@@ -188,6 +209,20 @@ def from_quant_config(
                 return method
         return Qwen4ExpPLEFp8EmbeddingMethod()
     if embedding_dtype == "int8":
+        runtime = get_current_vllm_config_or_none()
+        if (getattr(getattr(runtime, "engram_config", None), "cpu_offload", False)
+                and isinstance(quant_config, CompressedTensorsConfig)):
+            from ..quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
+            from ..strict_preload.host_weights import is_exporting_host_weights
+
+            # Use the same shard checks and exact Core method as inferred
+            # INT8 for both shared allocation and the consumer's UVA views.
+            if isinstance(quant_config, Qwen4ChannelInt8Config) and (
+                is_exporting_host_weights()
+                or (runtime.load_config.load_format == "ipc_cache"
+                    and torch.get_default_device().type == "meta")
+            ):
+                return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
@@ -268,6 +303,9 @@ def from_quant_config(
 class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     """Serialized INT8 or E4M3 rows with one scale per vocabulary entry."""
 
+    # Dense transfers need global coverage in addition to the local ledger.
+    broadcast_row_names = ("weight", "weight_scale")
+
     def __init__(self, storage_dtype: torch.dtype) -> None:
         if storage_dtype not in (torch.int8, torch.float8_e4m3fn):
             raise ValueError("Row-scaled PLE storage must be INT8 or E4M3")
@@ -287,17 +325,7 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         # A table update is visible on every rank, including ranks that own
         # none of the supplied rows. Those ranks must reject missing shards.
         self._checkpoint_touched = True
-        indices = layer.shard_indices
-        start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
-        if checkpoint_start is not None:
-            start = max(start, checkpoint_start)
-            end = min(end, checkpoint_start + rows)
-        if start >= end:
-            return
-        intervals = self._checkpoint_rows[name]
-        if any(start < hi and lo < end for lo, hi in intervals):
-            raise ValueError(f"Row-scaled PLE checkpoint has overlapping {name} rows")
-        intervals.append((start, end))
+        record_row_interval(self._checkpoint_rows, layer, name, checkpoint_start, rows)
 
     def create_weights(
         self,

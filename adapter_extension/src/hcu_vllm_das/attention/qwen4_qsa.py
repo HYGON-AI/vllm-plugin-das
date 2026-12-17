@@ -29,6 +29,16 @@ _BF16_FUSED_MIN_ROWS = 512
 logger = logging.getLogger(__name__)
 
 
+def _supports_fp8_arch(cache_dtype, architecture, quant_config):
+    if _FP8_ARCHES.get(cache_dtype) == architecture:
+        return True
+    if (cache_dtype, architecture) != (_E5M2, "gfx938"):
+        return False
+    from ..quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
+
+    return isinstance(quant_config, Qwen4ChannelInt8Config)
+
+
 @lru_cache(maxsize=1)
 def _load_vendor_qsa():
     from flash_attn import (
@@ -123,7 +133,9 @@ def install():
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
         if fp8_arch is not None:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
-            if device.gcnArchName.split(":")[0] != fp8_arch:
+            if not _supports_fp8_arch(
+                kv_cache_dtype, device.gcnArchName.split(":")[0], quant_config
+            ):
                 raise NotImplementedError(
                     f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}"
                 )
