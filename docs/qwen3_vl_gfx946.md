@@ -15,7 +15,11 @@ vllm-hcu-qwen3-vl serve /data1/models/Qwen3-VL-8B-Instruct \
 The three optional switches enable packed vision RoPE, vision projection bias
 and shape-specific BoltOps MLP dispatch independently. The fused RoPE takes
 priority for supported inputs on HIP, including when FlashAttention rotary
-is installed. The MLP uses the public BoltOps configuration argument when
+is installed. An explicit `-apply_rotary_emb` in `custom_ops` disables this
+fusion even when the vision tower forces upstream device dispatch. The default
+native path remains eligible for the opt-in fusion.
+
+The MLP uses the public BoltOps configuration argument when
 available and the configurable Triton backend on the 20261217-1011 build.
 If neither interface is available, the MLP uses
 `torch.matmul` and logs one warning per process.
@@ -26,7 +30,9 @@ cache key. Each launch applies the master switch to explicit requests in
 `additional_config.hcu`, including when reusing the same engine arguments.
 Workers receiving the validated `VllmConfig` keep its effective values even
 if their environment differs. Passing only its public `additional_config`
-to a new engine starts a new request.
+to a new engine starts a new request. Each new layer picks up its engine's
+policy. Changing the environment leaves existing instances unchanged.
+
 The private rocBLAS profile is independent. Use ordinary `vllm serve` to skip it.
 
 The launcher prepares a private rocBLAS directory before importing vLLM.

@@ -2428,6 +2428,43 @@ def test_qwen3_vl_switch_retention_and_retry(monkeypatch, master):
     assert get_hcu_config(args.create_engine_config()).vision_rope is True
 
 
+@pytest.mark.parametrize("masters", ["010", "101"])
+@torch.no_grad()
+def test_qwen3_vl_switch_vision_rope_same_process(monkeypatch, masters):
+    from unittest.mock import Mock
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm_hcu.ops import vision_rope
+
+    monkeypatch.setattr(
+        custom_op, "current_platform", SimpleNamespace(is_rocm=lambda: True)
+    )
+    monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
+    monkeypatch.setenv("VLLM_HCU_VISION_ROPE", "1")
+    args = _qwen3_vl_arg_utils().EngineArgs()
+    instances = []
+    for master in masters:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        config = args.create_engine_config()
+        config.compilation_config = CompilationConfig(custom_ops=["all"])
+        with set_current_vllm_config(config):
+            instances.append(ApplyRotaryEmb(enforce_enable=True))
+
+    # Exercise all instances after the final switch, outside the config context.
+    with FakeTensorMode():
+        x = torch.empty(2, 4, 16, 72, device="cuda:0", dtype=torch.bfloat16)
+        table = torch.empty(4, 36, device=x.device, dtype=x.dtype)
+        for master, op in zip(masters, instances):
+            op._apply_vision_rope = Mock(return_value=x)
+            op.apply_rotary_emb_flash_attn = Mock(return_value=x)
+            op(x, table, table)
+            assert op._apply_vision_rope.call_count == int(master)
+            assert op.apply_rotary_emb_flash_attn.call_count == 1 - int(master)
+
+
 @pytest.mark.usefixtures("isolate_qwen3_vl_hash")
 @pytest.mark.parametrize(
     "master,children",

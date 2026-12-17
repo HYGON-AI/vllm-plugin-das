@@ -56,3 +56,65 @@ def test_vision_rope(length, table_dtype):
     op.apply_rotary_emb_flash_attn = flash
     op.forward_hip(strided, cos[::2], sin[::2])
     flash.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "options,enforce,model,width,expected_path",
+    [
+        (["all", "-apply_rotary_emb"], False, "qwen3_vl", 72, "native"),
+        (["none", "+apply_rotary_emb"], False, "qwen3_vl", 72, "fused"),
+        (["none"], False, "qwen3_vl", 72, "fused"),
+        (["none"], True, "qwen3_vl", 72, "fused"),
+        (["all", "-apply_rotary_emb"], True, "qwen3_vl", 72, "hip"),
+        (["all"], False, "qwen3_vl", 64, "hip"),
+        (["none"], False, "qwen3_vl", 64, "native"),
+        (["none", "+apply_rotary_emb"], False, "llama", 72, "hip"),
+        (["all", "-apply_rotary_emb"], False, "llama", 72, "native"),
+    ],
+)
+@torch.no_grad()
+def test_vision_rope_oot_dispatch(
+    monkeypatch, options, enforce, model, width, expected_path
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm_hcu.ops import vision_rope
+
+    # Use the actual registries, constructor, enabled() and dispatch_forward().
+    name = "apply_rotary_emb"
+    cls = vision_rope.HcuApplyRotaryEmb
+    assert custom_op.op_registry[name] is ApplyRotaryEmb
+    assert custom_op.op_registry_oot[ApplyRotaryEmb.__name__] is cls
+    assert cls.name == ApplyRotaryEmb.name == name
+    monkeypatch.setattr(
+        custom_op, "current_platform", SimpleNamespace(is_rocm=lambda: True)
+    )
+    monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
+    compilation = CompilationConfig(custom_ops=options)
+    config = SimpleNamespace(
+        compilation_config=compilation,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model)),
+        additional_config={"hcu": {"vision_rope": True}},
+    )
+    with set_current_vllm_config(config):
+        assert cls.enabled() is ApplyRotaryEmb.enabled()
+        enabled = enforce or ApplyRotaryEmb.enabled()
+        op = ApplyRotaryEmb(enforce_enable=enforce)
+    assert type(op) is cls
+    assert compilation.enabled_custom_ops.get(name, 0) == int(enabled)
+    assert compilation.disabled_custom_ops.get(name, 0) == int(not enabled)
+    assert "ApplyRotaryEmb" not in compilation.enabled_custom_ops
+    assert "ApplyRotaryEmb" not in compilation.disabled_custom_ops
+    assert op._forward_method == (op.forward_hip if enabled else op.forward_native)
+
+    with FakeTensorMode():
+        x = torch.empty(2, 4, 16, width, device="cuda:0", dtype=torch.bfloat16)
+        table = torch.empty(4, width // 2, device=x.device, dtype=x.dtype)
+        paths = {path: Mock(return_value=x) for path in ("native", "hip", "fused")}
+        op.forward_static = paths["native"]
+        op.apply_rotary_emb_flash_attn = paths["hip"]
+        op._apply_vision_rope = paths["fused"]
+        op(x, table, table)
+        assert [path for path, spy in paths.items() if spy.called] == [expected_path]

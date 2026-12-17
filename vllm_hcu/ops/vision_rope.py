@@ -40,7 +40,16 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
         # Registration precedes model construction and may serve multiple engines.
         config = get_current_vllm_config_or_none()
         policy = get_hcu_config(getattr(config, "additional_config", None))
-        self._vision_rope = vision_rope_enabled(policy.vision_rope)
+        compilation = getattr(config, "compilation_config", None)
+        model = getattr(config, "model_config", None)
+        hf_config = getattr(model, "hf_config", None)
+        # Default native dispatch still supports the opt-in fusion. An explicit
+        # exclusion vetoes fusion even when ViT forces upstream HIP dispatch.
+        self._vision_rope = (
+            vision_rope_enabled(policy.vision_rope)
+            and (model is None or getattr(hf_config, "model_type", None) == "qwen3_vl")
+            and f"-{self.name}" not in getattr(compilation, "custom_ops", ())
+        )
 
     def forward_hip(self, x, cos, sin):
         # Prefer the fused path for packed vision Q/K even with FlashAttention
@@ -85,3 +94,8 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
         grid = (triton.cdiv(x.numel() // 2, block),)
         _vision_rope[grid](x, cos, sin, out, x.shape[1], BLOCK=block, num_warps=8)
         return out
+
+
+# register_oot indexes by class name and also writes that key to .name.
+# Keep its lookup key but use the public operator name for options and counters.
+HcuApplyRotaryEmb.name = ApplyRotaryEmb.name
