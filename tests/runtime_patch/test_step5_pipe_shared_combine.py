@@ -425,15 +425,20 @@ def test_suppression_is_context_local_nested_and_exception_safe(monkeypatch):
 
 def test_failed_pipeline_expert_restores_shared_add_policy(monkeypatch):
     runtime = _runtime(monkeypatch)
+    runtime.pipe_ns["_EP_DIRECT_SUM"] = 1
+    module = sys.modules["vllm_hcu.model_executor.layers.fused_moe.ep_fused_moe"]
+    module.direct_scratch = None
     runtime.arm(3)
 
     def fail(**kwargs):
+        assert module.direct_scratch is not None
         assert runtime.state.shared_add(kwargs["output"]) is None
         raise RuntimeError("kernel failed")
 
     runtime.expert.apply = fail
     with pytest.raises(RuntimeError, match="kernel failed"):
         runtime.call(torch.empty((64, 4096), dtype=torch.bfloat16))
+    assert module.direct_scratch is None
     assert runtime.policy.ep_shared_add_allowed()
     assert runtime.state.added_to is None
     assert not runtime.state.finish()

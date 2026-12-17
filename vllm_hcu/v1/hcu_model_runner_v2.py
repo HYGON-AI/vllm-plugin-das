@@ -564,6 +564,17 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                 return execute_model(self, *args, **kwargs)
             return super().execute_model(*args, **kwargs)
 
+    def shutdown(self) -> None:
+        try:
+            if is_step5_config(getattr(self, "vllm_config", None)):
+                from vllm_hcu.model_executor.layers.fused_moe.dp_pipe_output_pool import (
+                    release_profile,
+                )
+
+                release_profile(self)
+        finally:
+            super().shutdown()
+
     def profile_run(self) -> None:
         """Profile PCP target locally; profile MTP at the full global batch.
 
@@ -585,7 +596,7 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                     reserve_step5_decode_workspace,
                 )
 
-                with measured_profile_scope(self.vllm_config, self.device):
+                with measured_profile_scope(self.vllm_config, self.device, owner=self):
                     reserve_step5_decode_workspace(self)
                     return super().profile_run()
             return super().profile_run()

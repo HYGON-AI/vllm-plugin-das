@@ -124,8 +124,7 @@ def initialize_step5_ll_dsa(config, device):
     torch.cuda.synchronize(device)
     context = config.compilation_config.static_forward_context
     seen = set()
-    for name in sorted(_INDEXERS):
-        indexer = _INDEXERS[name]
+    for name, indexer in sorted(_INDEXERS.items()):
         attn = context.get(name)
         if attn is None or attn is not indexer.owner.attn:
             continue

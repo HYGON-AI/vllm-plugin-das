@@ -136,6 +136,15 @@ def join_dp_moe_pipe() -> None:
         _dp_pipe_pending = None
 
 
+def release_dp_moe_pipe(device: torch.device) -> None:
+    """After device synchronization, drop references left by a failed join."""
+    global _dp_pipe_pending, _dp_pipe_stream
+    if _dp_pipe_pending is not None and _dp_pipe_pending[0].device == device:
+        _dp_pipe_pending = None
+    if _dp_pipe_stream is not None and _dp_pipe_stream.device == device:
+        _dp_pipe_stream = None
+
+
 def _nccl_dtype(t: torch.Tensor):
     from vllm.distributed.device_communicators.pynccl_wrapper import ncclDataTypeEnum
 
@@ -1769,33 +1778,35 @@ class FusedMoEKernelModularImpl:
                 )
                 if S:
                     _ep_mod.direct_scratch = moe_full[M:]
-                # This path owns its NCCL combine and never calls finalize_hook.
-                # Keep the shared result separate for the runner's final add. The
-                # scope is local to this microbatch's compute, not the global hook.
-                with suspend_ep_shared_add():
-                    fe.apply(
-                        output=moe_out[a:b],
-                        hidden_states=gath[0][a:b],
-                        w1=w1,
-                        w2=w2,
-                        topk_weights=gath[1][a:b],
-                        topk_ids=gath[2][a:b],
-                        activation=activation,
-                        global_num_experts=global_num_experts,
-                        expert_map=expert_map,
-                        a1q_scale=(
-                            a1q_scale[a:b]
-                            if a1q_scale is not None and a1q_scale.numel() > 1
-                            else a1q_scale
-                        ),
-                        a2_scale=fe.a2_scale,
-                        workspace13=workspace13,
-                        workspace2=workspace2,
-                        expert_tokens_meta=None,
-                        apply_router_weight_on_input=False,
-                    )
-                if S:
-                    _ep_mod.direct_scratch = None
+                try:
+                    # This path owns its NCCL combine and never calls finalize_hook.
+                    # Keep the shared result separate for the runner's final add. The
+                    # scope is local to this microbatch's compute, not the global hook.
+                    with suspend_ep_shared_add():
+                        fe.apply(
+                            output=moe_out[a:b],
+                            hidden_states=gath[0][a:b],
+                            w1=w1,
+                            w2=w2,
+                            topk_weights=gath[1][a:b],
+                            topk_ids=gath[2][a:b],
+                            activation=activation,
+                            global_num_experts=global_num_experts,
+                            expert_map=expert_map,
+                            a1q_scale=(
+                                a1q_scale[a:b]
+                                if a1q_scale is not None and a1q_scale.numel() > 1
+                                else a1q_scale
+                            ),
+                            a2_scale=fe.a2_scale,
+                            workspace13=workspace13,
+                            workspace2=workspace2,
+                            expert_tokens_meta=None,
+                            apply_router_weight_on_input=False,
+                        )
+                finally:
+                    if S:
+                        _ep_mod.direct_scratch = None
 
             def reduce(grp, stream) -> None:
                 st = cudaStream_t(stream.cuda_stream)

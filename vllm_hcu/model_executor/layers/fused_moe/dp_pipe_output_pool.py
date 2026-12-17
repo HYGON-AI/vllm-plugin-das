@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import os
 import json
 import threading
+import weakref
 
 
 _STATES = {}
@@ -164,6 +165,9 @@ class _TorchBackend:
     def finish_profile(self, stream):
         stream.synchronize()
 
+    def synchronize(self):
+        self.torch.cuda.synchronize(self.device)
+
 
 _BACKEND_FACTORY = _TorchBackend
 
@@ -174,6 +178,7 @@ class _State:
     backend: object
     capacity_rows: int
     profile_thread: int
+    owner: weakref.ReferenceType
     profiling: bool = True
     failed: bool = False
     pool: object = None
@@ -244,7 +249,7 @@ def _reserve_ep64_workspace(config, device):
 
 
 @contextmanager
-def measured_profile_scope(config, device):
+def measured_profile_scope(config, device, *, owner):
     from vllm_hcu.runtime_compat.step5 import is_step5_config
     if not is_step5_config(config) or not _enabled():
         yield
@@ -254,7 +259,8 @@ def measured_profile_scope(config, device):
     with _LOCK:
         if key in _STATES:
             raise RuntimeError("DP-pipe pool profile already exists; use a fresh worker")
-        state = _State(device, _BACKEND_FACTORY(device), capacity, threading.get_ident())
+        state = _State(device, _BACKEND_FACTORY(device), capacity, threading.get_ident(),
+                       weakref.ref(owner))
         if state.backend.capturing():
             raise RuntimeError("Cannot prepare DP-pipe pool during graph capture")
         _STATES[key] = state
@@ -271,6 +277,28 @@ def measured_profile_scope(config, device):
         raise
     finally:
         state.profiling = False
+
+
+def release_profile(owner):
+    """Drop this runner's pool only after all device readers have stopped."""
+    with _LOCK:
+        if not _STATES:
+            return
+        key = _device_key(owner.device)
+        state = _STATES.get(key)
+        if state is None or state.owner() is not owner:
+            return
+        if state.profiling or (state.pool is not None and any(
+            slot.busy and not slot.poisoned for slot in state.pool.slots
+        )):
+            raise RuntimeError("Cannot release a DP-pipe pool still in use")
+        # Partial allocations and poisoned slots may have no reader event.
+        # Keep them alive until synchronization succeeds, including on retry.
+        state.backend.synchronize()
+        from .modular_kernel import release_dp_moe_pipe
+
+        release_dp_moe_pipe(state.device)
+        del _STATES[key]
 
 
 class _Lease:

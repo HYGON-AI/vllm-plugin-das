@@ -49,6 +49,7 @@ import inspect
 import os
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
+from weakref import WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -113,8 +114,9 @@ STEP4_DSA_INDEX_OP = "vllm::step4_dsa_index"
 
 # Every Step4Indexer on this rank, keyed by the name of the attention layer it
 # feeds. The custom op below can only be handed tensors and strings, so the
-# object itself has to be looked up rather than passed.
-_INDEXERS: dict[str, "Step4Indexer"] = {}
+# object itself has to be looked up rather than passed. The attention layer
+# owns the indexer. The registry must not pin its model or KV state on unload.
+_INDEXERS: WeakValueDictionary[str, "Step4Indexer"] = WeakValueDictionary()
 
 # Bootstrap/debug switch, see the module docstring. Selecting every region makes
 # DSA mathematically equal to full causal attention, at the cost of a
