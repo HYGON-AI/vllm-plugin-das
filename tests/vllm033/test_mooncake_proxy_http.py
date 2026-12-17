@@ -428,3 +428,114 @@ def test_first_token_response_lifetime(proxy, first_token, phase):
                 assert json.loads(data[1][6:])["choices"][0]["text"] == "好"
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("args", [[], ["--decode", "http://d"], ["--prefill", "http://p"]])
+def test_proxy_requires_both_pools(proxy, monkeypatch, args):
+    monkeypatch.setattr("sys.argv", ["proxy", *args])
+    with pytest.raises(SystemExit) as exc:
+        proxy.parse_args()
+    assert exc.value.code == 2
+
+    async def run():
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            prefill=[("http://p", None)] if "--prefill" in args else [],
+            decode=["http://d"] if "--decode" in args else [],
+        )
+        monkeypatch.setattr(proxy, "global_args", config, raising=False)
+        with pytest.raises(ValueError, match="prefill.*decode"):
+            async with proxy.lifespan(proxy.app):
+                pytest.fail("invalid pools must fail startup")
+
+    asyncio.run(run())
+
+
+def test_proxy_round_robin_and_refresh(proxy, monkeypatch):
+    monkeypatch.setattr("sys.argv", [
+        "proxy", "--prefill", "http://p", "9000", "--prefill", "http://p2",
+        "--decode", "http://d", "--decode", "http://d2",
+    ])
+    args = proxy.parse_args()
+    assert args.prefill == [("http://p", 9000), ("http://p2", None)]
+    assert args.decode == ["http://d", "http://d2"]
+
+    async def run():
+        engines = {"p": ["old0", "old1"], "p2": ["other"]}
+        received = []
+
+        async def backend(req):
+            if req.url.path == "/health":
+                return httpx.Response(200)
+            if req.url.path == "/query":
+                ids = engines[req.url.host]
+                if ids is None:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={
+                    str(i): {"engine_id": name} for i, name in enumerate(ids)
+                })
+            if req.url.host.startswith("d"):
+                params = json.loads(req.content)["kv_transfer_params"]
+                received.append((req.url.host, params["remote_engine_id"]))
+            return httpx.Response(200, json={"choices": []})
+
+        real_client = httpx.AsyncClient
+        transport = httpx.MockTransport(backend)
+        monkeypatch.setattr(proxy, "global_args", args, raising=False)
+        monkeypatch.setattr(proxy, "_REFRESH_INTERVAL_S", 0.01)
+        monkeypatch.setattr(proxy.httpx, "AsyncClient",
+                            lambda **kw: real_client(transport=transport, **kw))
+        app = proxy.app
+        async with proxy.lifespan(app), real_client(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+        ) as client:
+            state = app.state
+            p, p2 = state.prefill_clients
+
+            async def until(predicate):
+                while not predicate():
+                    await asyncio.sleep(0.002)
+
+            async def post(status=200):
+                response = await client.post("/v1/completions", json={"prompt": "hi"})
+                assert response.status_code == status
+
+            await until(lambda: p["dp_size"] == 2 and p2["dp_size"] == 1)
+            for _ in range(3):
+                await post()
+            assert received == [("d", "old0"), ("d2", "old1"), ("d", "other")]
+
+            # Freeze the chosen engine for an already accepted request.
+            req = proxy.Request({"type": "http", "app": app})
+            req._body = b'{"prompt":"hi"}'
+            pending = await proxy.handle_completions(req)
+            engines["p"] = ["new"]
+            await until(lambda: p["dp_engine_id"] == {0: "new"})
+            assert [part async for part in pending.body_iterator]
+            assert received[-1] == ("d2", "old0")
+            await post()
+            await post()
+            assert sorted(name for _, name in received[-2:]) == ["new", "other"]
+
+            engines["p"] = ["same-size"]
+            await until(lambda: p["dp_engine_id"] == {0: "same-size"})
+            await post()
+            await post()
+            assert sorted(name for _, name in received[-2:]) == ["other", "same-size"]
+
+            engines["p"] = None
+            await until(lambda: not p["dp_size"])
+            await post()
+            assert received[-1][1] == "other"
+            engines["p2"] = []
+            await until(lambda: not state.ready.is_set())
+            await post(503)
+            engines["p"] = ["again0", "again1"]
+            await until(state.ready.is_set)
+            await post()
+            await post()
+            assert [name for _, name in received[-2:]] == ["again0", "again1"]
+        assert all(i["client"].is_closed for i in state.prefill_clients + state.decode_clients)
+
+    asyncio.run(asyncio.wait_for(run(), 4))

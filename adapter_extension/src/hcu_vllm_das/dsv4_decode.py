@@ -101,6 +101,10 @@ def validate(cfg):
         raise ValueError("V4 DSpark requires FP8 KV, block 256, no prefix cache or SWA replay")
 
 
+def is_active():
+    return bool(_entries)
+
+
 def check_health():
     registry = _registry()
     for name, (_, cls) in _MODELS.items():
