@@ -27,7 +27,10 @@ def test_vision_rope(length, table_dtype):
     cos, sin = angles.cos().to(table_dtype), angles.sin().to(table_dtype)
     expected = HcuApplyRotaryEmb.forward_static(x, cos, sin)
     # CustomOp dispatch only needs the compilation settings.
-    config = SimpleNamespace(compilation_config=CompilationConfig())
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        additional_config={"hcu": {"vision_rope": True}},
+    )
     with set_current_vllm_config(config):
         op = HcuApplyRotaryEmb(enforce_enable=True)
     # Exercise CustomOp dispatch with and without FlashAttention rotary.

@@ -20,8 +20,10 @@ available and the configurable Triton backend on the 20261217-1011 build.
 If neither interface is available, the MLP uses
 `torch.matmul` and logs one warning per process.
 
-Set `VLLM_HCU_USE_CUSTOM_OPS=0` to disable all three operators. The private
-rocBLAS profile is independent. Use ordinary `vllm serve` to skip it.
+Set `VLLM_HCU_USE_CUSTOM_OPS=0` in the engine environment to disable all three
+operators. The engine resolves these switches before computing the compilation
+cache key. Workers use the serialized values even if their environment differs.
+The private rocBLAS profile is independent. Use ordinary `vllm serve` to skip it.
 
 The launcher prepares a private rocBLAS directory before importing vLLM.
 It verifies SHA-256 digests of the gfx946 HSACO and both stock tables in

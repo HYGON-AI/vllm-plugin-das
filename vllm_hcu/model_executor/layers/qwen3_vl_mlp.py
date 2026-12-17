@@ -36,6 +36,7 @@ def _bolt_gemm():
         from boltops.gemm.triton.gemm_a16w16 import gemm_a16w16 as triton_gemm
         from boltops.utility.arch_info import get_device_info
 
+        inspect.signature(get_device_info).bind(0)
         inspect.signature(triton_gemm).bind(
             None, None, None, bias=None, activation=None, device=None, config={}
         )
@@ -73,9 +74,13 @@ def enabled() -> bool:
     return selected
 
 
+def _matching_k(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return x.ndim == weight.ndim == 2 and x.shape[1] == weight.shape[0] > 0
+
+
 def eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
-        x.ndim == 2
+        _matching_k(x, weight)
         and not torch.is_grad_enabled()
         and x.is_cuda
         and x.device == weight.device
@@ -88,6 +93,8 @@ def eligible(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 @torch.library.custom_op("vllm_hcu::qwen3_vl_mlp", mutates_args=())
 def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if not _matching_k(x, weight):
+        return torch.matmul(x, weight)
     # Keep the row count dynamic when vLLM traces the model with fullgraph.
     tile = _TILES.get(tuple(weight.shape), {}).get(x.shape[0])
     gemm = _bolt_gemm() if tile is not None else None
@@ -111,4 +118,5 @@ def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 @project.register_fake
 def _fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return x.new_empty((x.shape[0], weight.shape[1]))
+    # Meta matmul enforces the same shape constraints as eager fallback.
+    return torch.matmul(x, weight)

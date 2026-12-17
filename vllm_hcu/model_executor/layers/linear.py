@@ -15,7 +15,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 from typing_extensions import TypeIs
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -48,6 +48,7 @@ from vllm.model_executor.parameter import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
+from vllm_hcu.patch.config import get_hcu_config
 from vllm_hcu.patch.worker.op_opt.patch_layers_utils import select_bolt_gemm
 
 logger = init_logger(__name__)
@@ -217,12 +218,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
         super().__init__()
         self._bolt_gemm = select_bolt_gemm(current_platform)
         self._vl_mlp = None
-        if henvs.qwen3_vl_mlp_enabled():
+        config = get_current_vllm_config_or_none()
+        policy = get_hcu_config(getattr(config, "additional_config", None))
+        if henvs.qwen3_vl_mlp_enabled(policy.qwen3_vl_mlp):
             from . import qwen3_vl_mlp
 
             if qwen3_vl_mlp.enabled():
                 self._vl_mlp = qwen3_vl_mlp
-        self._vision_bias = henvs.vision_bias_enabled()
+        self._vision_bias = henvs.vision_bias_enabled(policy.vision_bias)
 
     def create_weights(
         self,

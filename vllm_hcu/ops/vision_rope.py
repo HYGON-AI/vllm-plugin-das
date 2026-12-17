@@ -2,9 +2,12 @@
 """Fused NeoX RoPE for the packed Q/K of the Qwen3-VL vision tower."""
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.triton_utils import tl, triton
 
+from vllm_hcu.patch.config import get_hcu_config
+from vllm_hcu.platforms.envs import vision_rope_enabled
 from vllm_hcu.platforms.hcu import on_gfx946
 
 
@@ -30,7 +33,15 @@ def _vision_rope(X, Cos, Sin, Out, length, BLOCK: tl.constexpr):
     tl.store(Out + offset + 36, bc + a_sin, valid)
 
 
+@ApplyRotaryEmb.register_oot
 class HcuApplyRotaryEmb(ApplyRotaryEmb):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Registration precedes model construction and may serve multiple engines.
+        config = get_current_vllm_config_or_none()
+        policy = get_hcu_config(getattr(config, "additional_config", None))
+        self._vision_rope = vision_rope_enabled(policy.vision_rope)
+
     def forward_hip(self, x, cos, sin):
         # Prefer the fused path for packed vision Q/K even with FlashAttention
         # installed. Preserve the upstream HIP dispatch for every other input.
@@ -47,7 +58,8 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
 
     def _supports(self, x, cos, sin) -> bool:
         return (
-            on_gfx946()
+            self._vision_rope
+            and on_gfx946()
             and self.is_neox_style
             and not self.enable_fp32_compute
             and x.is_cuda

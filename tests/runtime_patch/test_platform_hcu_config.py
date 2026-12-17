@@ -1917,7 +1917,10 @@ def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
     )
     config = _validation_config(feature_config)
     assert patch_vllm_config.validate_and_update_hcu_config(config) == (
-        feature_config.with_updates(glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False)
+        feature_config.with_updates(
+            vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+            glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+        )
     )
     # CompilationConfig has no duplicate serialized sidecar; the process-local
     # binding is derived again from authoritative additional_config after IPC.
@@ -1946,7 +1949,10 @@ def test_compilation_binding_is_recreated_after_pickle(
     patch_vllm_config.validate_and_update_hcu_config(config)
     restored = pickle.loads(pickle.dumps(config))
     assert "_vllm_hcu_feature_config" not in vars(restored.compilation_config)
-    expected = feature_config.with_updates(glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False)
+    expected = feature_config.with_updates(
+        vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+        glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+    )
     assert get_hcu_config(restored) == expected
     assert patch_vllm_config.validate_and_update_hcu_config(restored) == expected
 
@@ -2304,6 +2310,86 @@ def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
     off, on, restored = [key("1", value) for value in ("0", "1", "0")]
     assert off == restored != on
     assert key("0", "0") == key("0", "1")
+
+
+@pytest.mark.parametrize(
+    "master,children",
+    [("1", "111"), ("1", "000"), ("0", "111"),
+     ("1", "100"), ("1", "010"), ("1", "001")],
+)
+@torch.no_grad()
+def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children):
+    import importlib.util
+    from unittest.mock import Mock
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm_hcu.model_executor.layers import qwen3_vl_mlp as mlp
+    from vllm_hcu.ops import vision_bias, vision_rope
+
+    # Import once, then construct layers under different engine policies.
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    # Hold unrelated master-gated hash factors constant across the IPC boundary.
+    for switch in ("USE_FUSED_RMS_ROPE", "QWEN4_EXP_HC_SP", "DP_INT8_ALLGATHER", "K3_SP_MOE"):
+        monkeypatch.setenv("VLLM_HCU_" + switch, "0")
+    for name, child in zip(names, children):
+        monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
+    config = _validation_config(HcuFeatureConfig())
+    config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
+    config.parallel_config.tensor_parallel_size = 1
+    patch_vllm_config.validate_and_update_hcu_config(config)
+    expected = [master == child == "1" for child in children]
+    worker = pickle.loads(pickle.dumps(config))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if all(expected) else "1")
+    for name, enabled in zip(names, expected):
+        monkeypatch.setenv("VLLM_HCU_" + name.upper(), "0" if enabled else "1")
+    policy = patch_vllm_config.validate_and_update_hcu_config(worker)
+    assert [getattr(policy, name) for name in names] == expected
+    assert _vllm_hash(worker.additional_config) == _vllm_hash(config.additional_config)
+
+    # Native linear layers may already own these names in the test process.
+    spec = importlib.util.spec_from_file_location(
+        "vllm_hcu.model_executor.layers._test_linear",
+        REPO / "vllm_hcu/model_executor/layers/linear.py",
+    )
+    linear = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as registration:
+        registration.setattr(custom_op, "op_registry", {})
+        spec.loader.exec_module(linear)
+    monkeypatch.setattr(linear.henvs, "VLLM_USE_NN", True)
+    monkeypatch.setattr(linear.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(mlp, "on_gfx946", lambda: True)
+    monkeypatch.setattr(mlp, "_bolt_gemm", Mock())
+    monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
+    worker.compilation_config = CompilationConfig()
+    with set_current_vllm_config(worker):
+        method = linear.UnquantizedLinearMethod()
+        op = ApplyRotaryEmb(enforce_enable=True)
+
+    project, add_bias, fused = Mock(), Mock(), Mock()
+    monkeypatch.setattr(mlp, "project", project)
+    monkeypatch.setattr(vision_bias, "add_vision_bias", add_bias)
+    monkeypatch.setattr(op, "_apply_vision_rope", fused)
+    fallback = Mock()
+    monkeypatch.setattr(ApplyRotaryEmb, "forward_hip", fallback)
+    monkeypatch.setattr(ApplyRotaryEmb, "forward_native", fallback)
+    with FakeTensorMode():
+        def tensor(*shape):
+            return torch.empty(*shape, device="cuda:0", dtype=torch.bfloat16)
+
+        method.apply(SimpleNamespace(weight=tensor(4096, 24576)), tensor(16, 4096))
+        method.apply(SimpleNamespace(weight=tensor(8, 1152)), tensor(4, 1, 8), tensor(1152))
+        x, table = tensor(2, 4, 16, 72), tensor(4, 36)
+        op.forward_hip(x, table, table)
+        op.forward_native(x, table, table)
+    rope, bias, mlp_enabled = expected
+    assert project.call_count == int(mlp_enabled)
+    assert add_bias.call_count == int(bias)
+    assert fused.call_count == (2 if rope else 0)
+    assert fallback.call_count == (0 if rope else 2)
 
 
 def test_fused_qwen3_rms_rope_effective_policy_partitions_persistent_cache(
@@ -3064,8 +3150,11 @@ def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> Non
     )
 
     assert patch_vllm_config.validate_and_update_hcu_config(config) == (
-        HcuFeatureConfig(hcu_flash_attn_mode="cutlass", glm53_kda_cp_head_shard=False,
-                         glm53_pcp_mtp_sync=False)
+        HcuFeatureConfig(
+            hcu_flash_attn_mode="cutlass",
+            vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+            glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+        )
     )
 
 
@@ -3204,8 +3293,7 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
     """The create-engine-config retainment check must skip exactly the
     fields the platform hook re-resolves from the environment
     (validate_and_update_hcu_config's updates dict, minus the env
-    hcu_flash_attn_mode, glm53_kda_cp_head_shard and glm53_pcp_mtp_sync which are skipped
-    conditionally while unresolved). A new
+    fields skipped conditionally while unresolved). A new
     master-gated field added to the updates dict without joining this
     skip list rejects every launch that flips it (f6399dc follow-up:
     k3_sp_moe launch failure).
@@ -3239,7 +3327,10 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
         "glm53_pcp_mtp_sync",
         "dp_int8_allgather",
     }
-    assert skip_list == persisted - {"glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync"}
+    assert skip_list == persisted - {
+        "vision_rope", "vision_bias", "qwen3_vl_mlp",
+        "glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync",
+    }
 
 
 def _glm53_head_hash_config(pcp=8, speculative=False):
