@@ -171,7 +171,7 @@ def matches(cfg):
         return False
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     arch = str(getattr(properties, "gcnArchName", "")).split(":")[0]
-    if _uses_hisparse_graph(cfg) and (arch != "gfx936" or not _admits_hisparse_graph(cfg)):
+    if _uses_hisparse_graph(cfg) and not _admits_hisparse_graph(cfg):
         return False
     return _qualified_worker_tuple(
         cfg.parallel_config.tensor_parallel_size,
