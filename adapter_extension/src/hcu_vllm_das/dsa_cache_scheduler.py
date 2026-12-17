@@ -283,6 +283,15 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
             allow_medium = False
     else:
         allow_medium = False
+    # A full continuation cannot admit another multi-step request. Keep
+    # its spare capacity separate from the boundary aging/retry decision.
+    balance = (slo if slo is not None and slo.balance and spare_medium
+               and not misses and known_hits is not None
+               and max_wait == 90 else None)
+    medium = (slo if slo is not None and slo.medium and slo.headroom and slo.balance
+              and fair and cohort and use_slack and (allow_medium or spare_medium)
+              and not misses and known_hits is not None
+              and budget == 32768 and page == 64 and max_wait == 90 else None)
     if (slo is not None and (misses or known_hits is None
                              or budget != 32768 or page != 64 or max_wait != 90
                              or any(slo.now - arrivals[j[2].request_id][2] >= max_wait
@@ -297,6 +306,10 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
         remaining = active.num_prompt_tokens - active.num_computed_tokens
         if slo is not None and allow_medium and remaining > budget:
             plan = slo.backfill(jobs, arrivals, known_hits, remaining, slots, req_slots)
+            if plan is not None:
+                return plan
+        if medium is not None and remaining > budget:
+            plan = medium.admit_medium(jobs, arrivals, known_hits, remaining, slots, req_slots)
             if plan is not None:
                 return plan
         if spare_medium and remaining > budget:
@@ -319,6 +332,12 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
                     # medium prompt. An overdue multi-step waiter cannot fit.
                     if chosen == rid or oldest[0] > budget:
                         return (*plan, rid if chosen == rid else None)
+            # An eligible aged medium always has first claim above.
+            if balance is not None:
+                plan = balance.fill_continuation(
+                    jobs, arrivals, known_hits, remaining, slots, req_slots)
+                if plan is not None:
+                    return plan
         if allow_medium and remaining > budget:
             plan = _medium_slot(jobs, arrivals, budget, slots, page, now,
                                 medium_age, req_slots)
@@ -397,7 +416,11 @@ class IndependentScheduler(Scheduler):
                         or min(self.max_num_scheduled_tokens,
                                self.scheduler_config.max_num_batched_tokens) != 32768):
                     raise ValueError("AX_SPF_SLO requires cohort PCP8, 32K budget and 90s aging")
-                self._spf_slo = PrefillSLO()
+                self._spf_slo = PrefillSLO(
+                    balance=os.getenv("AX_SPF_BALANCE") == "1",
+                    headroom=os.getenv("AX_SPF_HEADROOM") == "1",
+                    medium=os.getenv("AX_SPF_MEDIUM_DEADLINE") == "1",
+                )
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals

@@ -11,7 +11,10 @@ class PrefillSLO:
     deadline = 20.0
     margin = 1.0  # tokenizer, frontend and return path are not measured here
 
-    def __init__(self):
+    def __init__(self, *, balance=False, headroom=False, medium=False):
+        self.headroom = headroom
+        self.medium = medium
+        self.balance = balance
         self.stats = Counter()
         self.recent = deque()
         self.late = 0
@@ -43,7 +46,16 @@ class PrefillSLO:
 
     def slack(self, start, work):
         steps = max(1, ceil(work / self.budget))
-        return self.deadline - self.margin - (self.now - start) - steps * self.step_s
+        left = self.deadline - self.margin - (self.now - start) - steps * self.step_s
+        # A full-step EWMA cannot account for short prompts sharing future
+        # steps. Only beyond four full budgets, allow 1/8 step per
+        # continuation. This is a forecast, never an actual reservation.
+        if self.headroom and steps > 4:
+            extra = (steps - 1) * self.step_s / 8
+            if 0 < left <= extra:
+                self.stats["headroom_crossings"] += 1
+            left -= extra
+        return left
 
     def rescue(self, jobs, arrivals, known, available, req_slots):
         """Reorder only at a natural admission boundary, after the short prefix."""
@@ -112,3 +124,100 @@ class PrefillSLO:
             picked.append(req)
             room -= charge
         return None
+
+    def fill_continuation(self, jobs, arrivals, known, remaining, slots, req_slots):
+        """Finish one viable medium prompt when a long queue blocks rescue."""
+        if remaining <= self.budget or len(jobs) < 5:
+            return None
+        # Reserve >=8K for the active prompt and round its tail UP. Giving
+        # it the rounded tail leaves an integral number of full steps or less.
+        floor = max(self.budget // 4, (remaining - 1) % self.budget + 1)
+        limit = self.budget - slots - (floor + 63) // 64 * 64
+        if limit <= self.budget // 2:
+            return None
+
+        # Only use capacity the oldest cannot use. Keep the original plan
+        # when the oldest hit was not refreshed, or the queue is too old.
+        oldest = min(jobs, key=lambda j: arrivals[j[2].request_id][2])
+        rid = oldest[2].request_id
+        if (oldest[1] <= limit or known.get(rid) != arrivals[rid]
+                or self.now - arrivals[rid][2] >= 150):
+            return None
+        if sum(self.now - arrivals[r.request_id][2] >= 90 for _, _, r in jobs) < 4:
+            return None
+
+        picked = []
+        reserved = 0
+        for _, charge, req in jobs:
+            rid = req.request_id
+            reserved += charge
+            if (reserved > limit or known.get(rid) != arrivals[rid]
+                    or (req_slots is not None and len(picked) >= req_slots)):
+                return None
+            picked.append(req)
+            if reserved > self.budget // 2:
+                # Do not split a waiting prompt or displace the short prefix.
+                if self.slack(arrivals[rid][2], reserved) <= 0:
+                    return None
+                cap = (self.budget - reserved - slots) // 64 * 64
+                self.stats["balance"] += 1
+                return picked, cap, reserved, None
+        return None
+
+    def admit_medium(self, jobs, arrivals, known, remaining, slots, req_slots):
+        """Use continuation slack for one viable prefill in a busy, aging queue.
+
+        This is a local rolling load signal, not an estimate of the client's
+        window index. Keep the normal policy at startup and during light load.
+        """
+        if remaining <= self.budget or len(jobs) < 2 or len(self.recent) < 240:
+            return None
+
+        # Preserve the minimum possible number of steps of the running job.
+        # At an exact multiple of the budget there is no slack. Use the same
+        # 4K minimum progress as _medium_slot, including page rounding.
+        tail = (remaining - 1) % self.budget + 1
+        floor = max(self.budget // 8, (tail + 63) // 64 * 64)
+        limit = self.budget - slots - floor
+        if limit <= self.budget // 2:
+            return None
+
+        # Start at half the aging threshold. Yield to the normal aging path
+        # when the oldest fits, is unverified, or has waited a full 120 s.
+        oldest = min(jobs, key=lambda j: arrivals[j[2].request_id][2])
+        rid = oldest[2].request_id
+        age = self.now - arrivals[rid][2]
+        if (not 45 <= age < 120 or oldest[1] <= limit
+                or known.get(rid) != arrivals[rid]):
+            return None
+
+        prefix = []
+        used = 0
+        best = None
+        for miss, charge, req in jobs:
+            if req_slots is not None and len(prefix) >= req_slots:
+                return None
+            rid = req.request_id
+            obs = arrivals[rid]
+            # Never bypass even one short prefill. Jobs are sorted by miss,
+            # not by charge (which includes replay and speculative slots).
+            if miss <= self.budget // 2:
+                if known.get(rid) != obs or used + charge > limit:
+                    return None
+                prefix.append(req)
+                used += charge
+                continue
+            if used + miss > limit:
+                break
+            if known.get(rid) != obs or used + charge > limit:
+                continue
+            left = self.slack(obs[2], used + charge)
+            if left > 0 and (best is None or left < best[0]):
+                best = (left, charge, req)
+        if best is None:
+            return None
+        _, charge, req = best
+        reserved = used + charge
+        cap = (self.budget - slots - reserved) // 64 * 64
+        self.stats["medium_plans"] += 1
+        return prefix + [req], cap, reserved, None
