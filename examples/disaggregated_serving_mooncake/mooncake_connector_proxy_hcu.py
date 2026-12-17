@@ -42,6 +42,7 @@ import argparse
 import asyncio
 import ipaddress
 import itertools
+import math
 import os
 import urllib
 import uuid
@@ -110,6 +111,8 @@ async def _probe_prefiller(info):
                 not engines
                 or set(engines) != set(range(len(data)))
                 or not all(isinstance(v, str) and v.strip() for v in engines.values())
+                # D indexes workers by engine_id, independently of DP rank.
+                or len(set(engines.values())) != len(engines)
             ):
                 raise ValueError("invalid bootstrap DP engine map")
             return engines
@@ -331,6 +334,24 @@ def get_next_client(app, service_type: str):
         return app.state.decode_clients[client_idx]
     else:
         raise ValueError(f"Unknown service type: {service_type}")
+
+
+def _validate_json_values(value: Any) -> None:
+    """Reject values accepted by Python's JSON reader but not HTTPX's writer."""
+    if isinstance(value, str):
+        if not value.isascii():
+            value.encode("utf-8")  # reject unpaired surrogates
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _validate_json_values(key)
+            _validate_json_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            if type(item) is not int:  # common case for token ID lists
+                _validate_json_values(item)
 
 
 def _validate_single_request(api: str, req_data: Any) -> None:
@@ -655,7 +676,11 @@ async def _handle_completions(api: str, request: Request):
         raise HTTPException(status_code=503, detail="Service Unavailable")
 
     try:
-        req_data = await request.json()
+        try:
+            req_data = await request.json()
+            _validate_json_values(req_data)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
         # The final healthy P may have gone away while reading a slow upload.
         if not app.state.ready.is_set():
             raise HTTPException(status_code=503, detail="Service Unavailable")

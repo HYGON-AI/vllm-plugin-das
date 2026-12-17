@@ -44,6 +44,24 @@ async def clients(proxy, prefill, decode):
         yield client
 
 
+@pytest.mark.parametrize("body", [
+    b'{', b'{"prompt":"\xff"}', b'{"temperature": NaN}', b'{"top_p": 1e400}',
+    b'{"prompt":"\\ud800"}',
+])
+def test_invalid_json_never_starts_a_transfer(proxy, body):
+    async def run():
+        async def unexpected(request):
+            pytest.fail("invalid payload reached an upstream")
+
+        async with clients(proxy, unexpected, unexpected) as client:
+            result = await client.post("/v1/completions", content=body)
+            assert result.status_code == 400
+            assert next(proxy.app.state.prefill_iterator)[1] == 0
+            assert next(proxy.app.state.decode_iterator) == 0
+
+    asyncio.run(run())
+
+
 class Body(httpx.AsyncByteStream):
     def __init__(self, chunks):
         self.chunks = chunks
@@ -523,6 +541,13 @@ def test_proxy_round_robin_and_refresh(proxy, monkeypatch):
             await post()
             await post()
             assert sorted(name for _, name in received[-2:]) == ["other", "same-size"]
+
+            # Workers on D are indexed by engine_id. An ambiguous DP map
+            # must not displace the other healthy prefiller.
+            engines["p"] = ["alias", "alias"]
+            await until(lambda: not p["dp_size"])
+            await post()
+            assert received[-1][1] == "other"
 
             engines["p"] = None
             await until(lambda: not p["dp_size"])
