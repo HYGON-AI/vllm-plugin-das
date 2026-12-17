@@ -118,6 +118,19 @@ class TestPause(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'unexpected MQA'):
             ct.compact_workers(log)
 
+    def test_n1(self):
+        build_p(self.root/'pgraph_stage')
+        for key,ref in (('pn1encode','pencode'),('pn1wideencode','pwideencode')):
+            with patch.object(trial,'inventory',return_value=self.root) as inv, \
+                 patch.object(trial,'prompt_env',return_value={'PATH':'encoder'}):
+                role,control=trial.setup(ref,'256k')
+                role,selected=trial.setup(key,'256k')
+                self.assertEqual(role,'p')
+                self.assertEqual(selected,dict(control,HY4_P_N1='1'))
+                inv.assert_called_with(fix=True,local=True)
+                self.assertEqual(trial.checked_stage(trial.tag_for(ref,'256k')),
+                                 trial.checked_stage(trial.tag_for(key,'256k')))
+
     def test_dpair_isolation(self):
         dest=self.root/'variants/dfly_pair_v1'
         dest.parent.mkdir()

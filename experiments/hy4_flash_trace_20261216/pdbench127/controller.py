@@ -291,6 +291,13 @@ def run_role(mode,name,buckets,options,hold):
             # The controller must see the same pinned map and role as the child.
             declared=update_argv(declared,name,options)
         require(state['argv']==declared, 'unexpected active command')
+        if options.get('HY4_P_N1')=='1':
+            from numa.p_local import select
+            from numa_evidence import launched, cpu_nodes, residence
+            require(name=='p' and len(buckets)==1,'N1 role mismatch')
+            placement=launched(path/'services/p16/server.log',
+                               lambda bdf:select(bdf,os.sched_getaffinity(0)))
+            save(path/'numa_placement.json',workers=placement)
         if options.get('HY4_FLASH_MAP_MODE')=='record':
             save(path/'status.json',phase='calibration_only',role=name,bucket=buckets[0])
             script=Path(__file__).resolve().with_name('record_routes.py')
@@ -303,6 +310,9 @@ def run_role(mode,name,buckets,options,hold):
         for bucket in buckets:
             results[bucket]=measure(mode,name,bucket,path,server,owner)
             save(path/'progress.json',results=results,options=options)
+            if options.get('HY4_P_N1')=='1':
+                sample=residence(path/(bucket+'.host.csv'),cpu_nodes(),placement)
+                save(path/'numa_check.json',sample=sample,verified=True)
             if results[bucket].get('client_exit') not in (0,1):
                 say('Check logs before next stage',name,bucket)
                 if not is_ready(URL[name]):

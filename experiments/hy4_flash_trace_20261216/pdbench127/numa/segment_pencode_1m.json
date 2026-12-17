@@ -1,0 +1,114 @@
+{
+  "0": {
+    "allowed_cpu_count": 480,
+    "changes": 25,
+    "domain0": 1713,
+    "domain1": 2107,
+    "samples": 3820
+  },
+  "1": {
+    "allowed_cpu_count": 480,
+    "changes": 20,
+    "domain0": 1308,
+    "domain1": 2512,
+    "samples": 3820
+  },
+  "2": {
+    "allowed_cpu_count": 480,
+    "changes": 22,
+    "domain0": 2067,
+    "domain1": 1753,
+    "samples": 3820
+  },
+  "3": {
+    "allowed_cpu_count": 480,
+    "changes": 14,
+    "domain0": 926,
+    "domain1": 2894,
+    "samples": 3820
+  },
+  "4": {
+    "allowed_cpu_count": 480,
+    "changes": 17,
+    "domain0": 2904,
+    "domain1": 916,
+    "samples": 3820
+  },
+  "5": {
+    "allowed_cpu_count": 480,
+    "changes": 12,
+    "domain0": 435,
+    "domain1": 3385,
+    "samples": 3820
+  },
+  "6": {
+    "allowed_cpu_count": 480,
+    "changes": 19,
+    "domain0": 2783,
+    "domain1": 1037,
+    "samples": 3820
+  },
+  "7": {
+    "allowed_cpu_count": 480,
+    "changes": 13,
+    "domain0": 2606,
+    "domain1": 1214,
+    "samples": 3820
+  },
+  "8": {
+    "allowed_cpu_count": 480,
+    "changes": 12,
+    "domain0": 2997,
+    "domain1": 823,
+    "samples": 3820
+  },
+  "9": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 2732,
+    "domain1": 1088,
+    "samples": 3820
+  },
+  "10": {
+    "allowed_cpu_count": 480,
+    "changes": 11,
+    "domain0": 2513,
+    "domain1": 1307,
+    "samples": 3820
+  },
+  "11": {
+    "allowed_cpu_count": 480,
+    "changes": 19,
+    "domain0": 1675,
+    "domain1": 2145,
+    "samples": 3820
+  },
+  "12": {
+    "allowed_cpu_count": 480,
+    "changes": 11,
+    "domain0": 2471,
+    "domain1": 1349,
+    "samples": 3820
+  },
+  "13": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 2534,
+    "domain1": 1286,
+    "samples": 3820
+  },
+  "14": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 2688,
+    "domain1": 1132,
+    "samples": 3820
+  },
+  "15": {
+    "allowed_cpu_count": 480,
+    "changes": 19,
+    "domain0": 544,
+    "domain1": 3276,
+    "samples": 3820
+  }
+}

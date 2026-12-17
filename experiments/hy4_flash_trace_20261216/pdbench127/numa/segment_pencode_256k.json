@@ -1,0 +1,114 @@
+{
+  "0": {
+    "allowed_cpu_count": 480,
+    "changes": 19,
+    "domain0": 464,
+    "domain1": 1286,
+    "samples": 1750
+  },
+  "1": {
+    "allowed_cpu_count": 480,
+    "changes": 14,
+    "domain0": 971,
+    "domain1": 779,
+    "samples": 1750
+  },
+  "2": {
+    "allowed_cpu_count": 480,
+    "changes": 17,
+    "domain0": 529,
+    "domain1": 1221,
+    "samples": 1750
+  },
+  "3": {
+    "allowed_cpu_count": 480,
+    "changes": 13,
+    "domain0": 956,
+    "domain1": 794,
+    "samples": 1750
+  },
+  "4": {
+    "allowed_cpu_count": 480,
+    "changes": 13,
+    "domain0": 1383,
+    "domain1": 367,
+    "samples": 1750
+  },
+  "5": {
+    "allowed_cpu_count": 480,
+    "changes": 15,
+    "domain0": 1128,
+    "domain1": 622,
+    "samples": 1750
+  },
+  "6": {
+    "allowed_cpu_count": 480,
+    "changes": 8,
+    "domain0": 1354,
+    "domain1": 396,
+    "samples": 1750
+  },
+  "7": {
+    "allowed_cpu_count": 480,
+    "changes": 10,
+    "domain0": 1070,
+    "domain1": 680,
+    "samples": 1750
+  },
+  "8": {
+    "allowed_cpu_count": 480,
+    "changes": 13,
+    "domain0": 784,
+    "domain1": 966,
+    "samples": 1750
+  },
+  "9": {
+    "allowed_cpu_count": 480,
+    "changes": 15,
+    "domain0": 273,
+    "domain1": 1477,
+    "samples": 1750
+  },
+  "10": {
+    "allowed_cpu_count": 480,
+    "changes": 13,
+    "domain0": 763,
+    "domain1": 987,
+    "samples": 1750
+  },
+  "11": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 585,
+    "domain1": 1165,
+    "samples": 1750
+  },
+  "12": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 518,
+    "domain1": 1232,
+    "samples": 1750
+  },
+  "13": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 771,
+    "domain1": 979,
+    "samples": 1750
+  },
+  "14": {
+    "allowed_cpu_count": 480,
+    "changes": 11,
+    "domain0": 1606,
+    "domain1": 144,
+    "samples": 1750
+  },
+  "15": {
+    "allowed_cpu_count": 480,
+    "changes": 16,
+    "domain0": 1365,
+    "domain1": 385,
+    "samples": 1750
+  }
+}

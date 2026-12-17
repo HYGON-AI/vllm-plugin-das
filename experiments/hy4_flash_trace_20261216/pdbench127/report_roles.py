@@ -99,6 +99,10 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'segment_pencode_256k_p':'修复与在线分词','segment_dencode_1m_d':'在线分词',
         'segment_dencode_256k_d':'在线分词',
         'segment_pwideencode_256k_p':'在线分词与加宽图',
+        'segment_pn1encode_256k_p':'在线分词与 CPU 就近绑定',
+        'segment_pn1wideencode_256k_p':'加宽图与 CPU 就近绑定',
+        'segment_pn1encode_1m_p':'在线分词与 CPU 就近绑定',
+        'segment_pn1wideencode_1m_p':'加宽图与 CPU 就近绑定',
         'segment_pwideencode_1m_p':'在线分词与加宽图',
         'segment_pcompactencode_1m_p':'MQA 压紧试验',
         'trial_pwide_256k_p':'加宽图',
@@ -178,6 +182,11 @@ for path in sorted(root.glob('*/result.json')):
         row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
     if source=='segment_psegment_1m_p':
         row(a,ids+['对照说明','原模板分词开关未命中在线路径，保留图修复和 TOKENIZERS_PARALLELISM=false，作为 1M 第二轮对照。'],height=43)
+    if source.startswith('segment_pn1'):
+        numa=json.loads((folder/'numa_check.json').read_text())
+        assert numa['verified'] and len(numa['sample'])==16
+        assert not any(v['changes'] for v in numa['sample'].values())
+        row(a,ids+['CPU 亲和性','16 卡按实际 PCI 地址选域，计分期主线程采样核对通过。无显式内存绑定。'],height=44)
     if 'compactencode_' in source:
         compact=json.loads((folder/'compact_activation.json').read_text())
         strides=compact['worker_stride']

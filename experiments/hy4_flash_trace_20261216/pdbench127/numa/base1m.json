@@ -1,0 +1,114 @@
+{
+  "0": {
+    "allowed_cpu_count": 480,
+    "changes": 66,
+    "domain0": 8596,
+    "domain1": 13057,
+    "samples": 21653
+  },
+  "1": {
+    "allowed_cpu_count": 480,
+    "changes": 52,
+    "domain0": 8700,
+    "domain1": 12953,
+    "samples": 21653
+  },
+  "2": {
+    "allowed_cpu_count": 480,
+    "changes": 57,
+    "domain0": 12489,
+    "domain1": 9164,
+    "samples": 21653
+  },
+  "3": {
+    "allowed_cpu_count": 480,
+    "changes": 54,
+    "domain0": 7162,
+    "domain1": 14491,
+    "samples": 21653
+  },
+  "4": {
+    "allowed_cpu_count": 480,
+    "changes": 45,
+    "domain0": 6938,
+    "domain1": 14715,
+    "samples": 21653
+  },
+  "5": {
+    "allowed_cpu_count": 480,
+    "changes": 71,
+    "domain0": 7067,
+    "domain1": 14586,
+    "samples": 21653
+  },
+  "6": {
+    "allowed_cpu_count": 480,
+    "changes": 64,
+    "domain0": 13881,
+    "domain1": 7772,
+    "samples": 21653
+  },
+  "7": {
+    "allowed_cpu_count": 480,
+    "changes": 56,
+    "domain0": 11929,
+    "domain1": 9724,
+    "samples": 21653
+  },
+  "8": {
+    "allowed_cpu_count": 480,
+    "changes": 46,
+    "domain0": 7667,
+    "domain1": 13986,
+    "samples": 21653
+  },
+  "9": {
+    "allowed_cpu_count": 480,
+    "changes": 52,
+    "domain0": 8877,
+    "domain1": 12776,
+    "samples": 21653
+  },
+  "10": {
+    "allowed_cpu_count": 480,
+    "changes": 64,
+    "domain0": 7388,
+    "domain1": 14265,
+    "samples": 21653
+  },
+  "11": {
+    "allowed_cpu_count": 480,
+    "changes": 70,
+    "domain0": 9233,
+    "domain1": 12420,
+    "samples": 21653
+  },
+  "12": {
+    "allowed_cpu_count": 480,
+    "changes": 47,
+    "domain0": 9861,
+    "domain1": 11792,
+    "samples": 21653
+  },
+  "13": {
+    "allowed_cpu_count": 480,
+    "changes": 61,
+    "domain0": 10701,
+    "domain1": 10952,
+    "samples": 21653
+  },
+  "14": {
+    "allowed_cpu_count": 480,
+    "changes": 52,
+    "domain0": 8934,
+    "domain1": 12719,
+    "samples": 21653
+  },
+  "15": {
+    "allowed_cpu_count": 480,
+    "changes": 51,
+    "domain0": 10168,
+    "domain1": 11485,
+    "samples": 21653
+  }
+}

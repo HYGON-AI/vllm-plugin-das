@@ -36,6 +36,10 @@ def repeated(record, point, lines):
 def matched(groups):
     for tag, control in [('segment_pencode_256k_p','fix_pfix_256k_p'),
                          ('segment_pencode_1m_p','segment_psegment_1m_p'),
+                         ('segment_pn1encode_256k_p','segment_pencode_256k_p'),
+                         ('segment_pn1encode_1m_p','segment_pencode_1m_p'),
+                         ('segment_pn1wideencode_256k_p','segment_pwideencode_256k_r2_p'),
+                         ('segment_pn1wideencode_1m_p','segment_pwideencode_1m_p'),
                          ('segment_pwideencode_256k_r2_p','segment_pencode_256k_p'),
                          ('segment_pwideencode_1m_p','segment_pencode_1m_p'),
                          ('segment_pcompactencode_1m_p','segment_pencode_1m_p'),
@@ -71,7 +75,7 @@ def pairs(sheet, row, groups, ids, num, dec, pc, hit):
         [10,9,24,9,11,11,13,15,15,13,15,15,15,15,14,14,14,14,14,14],
         [None,None,None,num,dec,dec,pc,dec,dec,pc]+[dec]*4+[hit]*2+[dec]*4)
     for tag, values in diffs:
-        label = ('扩大分段图覆盖' if 'wideencode' in tag else 'MQA 页压紧' if 'compactencode' in tag
+        label = ('就近绑核，保持图配置' if 'pn1' in tag else '扩大分段图覆盖' if 'wideencode' in tag else 'MQA 页压紧' if 'compactencode' in tag
                  else '渲染线程设为 4' if 'prender_' in tag else '在线并行分词')
         row(pairs,ids[tag][:2]+[label]+values)
 
