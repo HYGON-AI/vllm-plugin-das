@@ -52,13 +52,30 @@ class _FlashW4A8Staging:
         super().__init__(*args, hang_fix=hang_fix)
         # Flash launch() acquires the retirement slot on empty ranks itself.
         # Keep that acquisition paired with exactly one native launch.
-        self.stage_empty = False
+        self.mls = getattr(self.buffer, '_w4a8_mls', None) is not None
+        if os.environ.get('DG_W4A8_MLS') == '1' and not self.mls:
+            raise RuntimeError('Flash requested MLS but got a legacy workspace')
+        # MLS requires a paired prepare even when a rank has no tokens.
+        self.stage_empty = self.mls
+        if self.mls:
+            # Persist the 5D weights once per layer. The provider fallback caches
+            # only four entries, so 41 routed layers would repack on every step.
+            a, sa, b, sb = self.mega._C.w4a8_mls_repack_weights(
+                self.l1[0], self.l1[1], self.l2[0], self.l2[1])
+            if a.ndim != 5 or b.ndim != 5:
+                raise RuntimeError('Unexpected MLS weights')
+            self.l1, self.l2 = (a, sa), (b, sb)
 
     def run(self, output, x, ids, weights):
         with _retirement_scope(self.buffer, output, x, ids, weights):
             return super().run(output, x, ids, weights)
 
     def stage(self, x, ids, weights):
+        if self.mls:
+            self.mega.mega_moe_preprocess(
+                x.contiguous(), ids.long().contiguous(), weights.float().contiguous(),
+                self.buffer, x.shape[0], mode="w4a8")
+            return
         with _retirement_scope(self.buffer, x, ids, weights):
             retirement = getattr(self.buffer, '_w4a8_hang_fix', None)
             # begin() waits for peer readers and chooses the workspace to overwrite.
@@ -114,6 +131,9 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
             raise ValueError('Flash MegaMoE does not admit routed expert weight offloading')
         self._config = config
         self.hang_fix = os.environ.get('W4A8_HANG_FIX', '0') == '1'
+        if os.environ.get('DG_W4A8_MLS') == '1':
+            # A single workspace serves short and long tiles with the same 5D weights.
+            self.short_capacity = 0
         self.buffer_capacity = self._buffer_capacity(config, moe)
         self.buffer_capacity = (self.buffer_capacity + 3) // 4 * 4
         self.weight_quant, self.input_quant = weight_quant, input_quant

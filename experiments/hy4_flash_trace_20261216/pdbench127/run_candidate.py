@@ -15,6 +15,7 @@ CHOICES={
    'pmapencode':('p','HY4_FLASH_MAP_MODE','apply'),
    'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
+   'pmlsencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pn1encode':('p','HY4_PARALLEL_PROMPT','1'),
    'pn1wideencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pwideencode':('p','HY4_PARALLEL_PROMPT','1'),
@@ -47,7 +48,7 @@ COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
 PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -64,6 +65,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False):
         ct.require(fix and not (pair or placement or combined),'N1 is a P-only trial')
         root=ct.N/'variants'/'p_n1_f610f2e2'
         pin='39f58e8440591a8723aa44d170909cbef4b1ce39f0d5e86e0799ec65534736dd'
+    if mls:
+        ct.require(local,'MLS requires the known NUMA configuration')
+        root=ct.N/'variants'/'p_n1_ef0832'
+        pin='15b7ae38a0b57e1072fd6c7b7219adbbae7480d4caed7e13756191d53a609f11'
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -93,7 +98,7 @@ def verified_prompt(path):
 def checked_stage(tag):
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
-    variants={'trial_precord_':'r0_stage','trial_drecord_':'r0_stage',
+    variants={'fix_pmlsencode_':'mls_stage', 'trial_precord_':'r0_stage','trial_drecord_':'r0_stage',
               'trial_pmap_':'r0_stage','trial_pmapencode_':'r0_stage','trial_dmap_':'r0_stage',
               'trial_pwide_':'pgraph_stage', 'segment_pwideencode_':'pgraph_stage',
               'segment_pn1wideencode_':'pgraph_stage',
@@ -160,8 +165,8 @@ def setup(choice,bucket):
         opts['HY4_WIDE_P_GRAPH']='1'
     if role=='p':
         combined=compact or choice=='ppacked'
-        if choice in ('pn1encode','pn1wideencode'):
-            source=inventory(fix=True,local=True)
+        if choice in ('pn1encode','pn1wideencode','pmlsencode'):
+            source=inventory(fix=True,local=True,mls=choice=='pmlsencode')
             opts['HY4_P_N1']='1'
         else:
             source=inventory(fix=True,combined=combined)

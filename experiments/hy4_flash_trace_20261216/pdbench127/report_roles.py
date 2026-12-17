@@ -103,6 +103,7 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'segment_pencode_256k_p':'修复与在线分词','segment_dencode_1m_d':'在线分词',
         'segment_dencode_256k_d':'在线分词',
         'segment_pwideencode_256k_p':'在线分词与加宽图',
+        'fix_pmlsencode_256k_p':'在线分词与 CPU 就近绑定，MegaMoE MLS ef0832',
         'segment_pn1encode_256k_p':'在线分词与 CPU 就近绑定',
         'segment_pn1wideencode_256k_p':'加宽图与 CPU 就近绑定',
         'segment_pn1encode_1m_p':'在线分词与 CPU 就近绑定',

@@ -139,7 +139,7 @@ def validate(kit,bucket):
 def execute(bucket,tag):
     kit,_=load(bucket)
     validate(kit,bucket)
-    allowed={'trial_pmapencode_1m':'1m','segment_pn1encode_256k':'256k',
+    allowed={'fix_pmlsencode_256k':'256k', 'trial_pmapencode_1m':'1m','segment_pn1encode_256k':'256k',
              'segment_pwideencode_256k_r2':'256k','segment_pcompactencode_1m':'1m'}
     check(allowed.get(tag)==bucket,'invalid scenario')
     path=ROOT/tag/'p'

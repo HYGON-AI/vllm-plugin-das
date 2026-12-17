@@ -276,6 +276,9 @@ def run_role(mode,name,buckets,options,hold):
         if name=='d':
             for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
                 declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
+        if mode.startswith('fix_pmlsencode_'):
+            require('SymmBuffer W4A8-MLS' in (path/'services/p16/server.log').read_text(errors='replace'),
+                    'missing activation of MLS MegaMoE')
         if options.get('HY4_RENDER_THREADS')=='4':
             declared.extend(['--renderer-num-workers', '4'])
         if options.get('HY4_WIDE_P_GRAPH')=='1':
@@ -337,7 +340,7 @@ def run_role(mode,name,buckets,options,hold):
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
             save(path/'segment_activation.json',verified=activated)
             say('Segmented encoder activated',activated)
-        if mode=='segment_pn1encode_256k' and results.get('256k',{}).get('complete'):
+        if mode in ('segment_pn1encode_256k', 'fix_pmlsencode_256k') and results.get('256k',{}).get('complete'):
             from extra_driver import command as extra_client
             require(name=='p' and options.get('HY4_P_N1')=='1', 'wrong high-concurrency test')
             require(json.loads((path/'trace_check/trace_report.json').read_text())['n']==16,
