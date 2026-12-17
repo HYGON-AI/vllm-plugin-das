@@ -240,6 +240,9 @@ def run_role(mode,name,buckets,options,hold):
                  description='PCP16 caller-owned attention output for piecewise graph replay')
     else:
         require(set(options) <= {'HY4_D_BUDGET','HY4_D_ROUTE'},'unexpected switch')
+    if options.get('HY4_FLASH_MAP_MODE')=='record':
+        require(options['HY4_FLASH_MAP_SOURCE']==str(path/'routes'), 'wrong calibration directory')
+        (path/'routes').mkdir(mode=0o700)
     for key,val in options.items():
         env.extend(['-e',key+'='+val])
     save(path/'status.json',phase='starting',options=options)
@@ -267,7 +270,20 @@ def run_role(mode,name,buckets,options,hold):
             declared=graph_argv(declared)
         if options.get('HY4_D_PERIODIC_SWA')=='8192':
             declared.extend(['--prefix-cache-retention-interval','8192'])
+        if 'HY4_FLASH_MAP_MODE' in options:
+            from calibration_policy import update_argv
+            # The controller must see the same pinned map and role as the child.
+            declared=update_argv(declared,name,options)
         require(state['argv']==declared, 'unexpected active command')
+        if options.get('HY4_FLASH_MAP_MODE')=='record':
+            save(path/'status.json',phase='calibration_only',role=name,bucket=buckets[0])
+            script=Path(__file__).resolve().with_name('record_routes.py')
+            cmd=['/bin/bash','-c','source "$1" && exec python3 -Iu "$2" "$3" "$4" "$5"',
+                 'calibrate',str(N/'client_env.sh'),str(script),name,buckets[0],str(path)]
+            rc=command(cmd,path/'record.log',server,owner)
+            require(rc==0 and (path/'calibration_only/evidence.json').is_file(),'inspect standalone calibration')
+            say('Standalone route recording complete',mode)
+            return results
         for bucket in buckets:
             results[bucket]=measure(mode,name,bucket,path,server,owner)
             save(path/'progress.json',results=results,options=options)

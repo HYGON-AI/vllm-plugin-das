@@ -8,6 +8,10 @@ import signal
 import controller as ct
 
 CHOICES={
+   'precord':('p','HY4_FLASH_MAP_MODE','record'),
+   'drecord':('d','HY4_FLASH_MAP_MODE','record'),
+   'pmap':('p','HY4_FLASH_MAP_MODE','apply'),
+   'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
    'pwideencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pencode':('p','HY4_PARALLEL_PROMPT','1'),
@@ -35,12 +39,15 @@ FIX_PIN='03f7cde13ce859eb2422a352c0371247f51fb8d79226d42b0b589e968f599226'
 COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
 
 
-def inventory(fix=False,combined=False):
+def inventory(fix=False,combined=False,placement=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
         root=ct.N/'variants'/'p_trace_fix_20261217'
         pin=COMBINED_PIN
+    if placement:
+        root=ct.N/'variants'/'r0_f610f2e2_51a1d84'
+        pin='5606446fde9b7f21ba1ef8b325d3a6262cd1f9cf11fc9122c34a03c0f8fce308'
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -70,7 +77,9 @@ def verified_prompt(path):
 def checked_stage(tag):
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
-    variants={'trial_pwide_':'pgraph_stage', 'segment_pwideencode_':'pgraph_stage',
+    variants={'trial_precord_':'r0_stage','trial_drecord_':'r0_stage',
+              'trial_pmap_':'r0_stage','trial_dmap_':'r0_stage',
+              'trial_pwide_':'pgraph_stage', 'segment_pwideencode_':'pgraph_stage',
               'segment_dsegment_':'dsegment_stage',
               'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
@@ -137,6 +146,17 @@ def setup(choice,bucket):
         opts['HY4_COMPACT_TRIAL']='1'
     if role=='d':
         opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
+    if flag=='HY4_FLASH_MAP_MODE':
+        routes=ct.N/('trial_'+role+'record_'+bucket)/role/'routes'
+        opts['HY4_FLASH_MAP_SOURCE']=str(routes)
+        opts['PYTHONPATH']=str(inventory(placement=True))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+        if value=='apply':
+            evidence=json.loads((routes.parent/'calibration_only/evidence.json').read_text())
+            ct.require(evidence['role']==role and evidence['bucket']==bucket and evidence['calibration_only']
+                       and evidence['plan']['changed_layers']>0, 'no usable placement')
+            opts['HY4_FLASH_MAP_SHA256']=evidence['plan']['sha256']
+            ct.require(hashlib.sha256((routes/'placement.json').read_bytes()).hexdigest()==opts['HY4_FLASH_MAP_SHA256'],
+                       'calibration map changed')
     return role,opts
 
 

@@ -1,0 +1,9 @@
+{
+  "r0_stage/bin/local_route.py": "55738aca75b6129d035b42b7fb30b3e69d594109f24d9f8c67020c47b83a8f84",
+  "r0_stage/bin/vllm": "1763c6e32486fda31ed8d8e4311ed5b0e54745ba6c7479dd1026a98354a8e97c",
+  "r0_stage/calibration_policy.py": "9f4522035dca7de593c820f2c268b3a7b652d5756bb235a3bb419cb1fceb1db4",
+  "r0_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+  "r0_stage/d.py": "3c0012d603c2e09fc84a2e7f717cfa36ceb1820753262fe68f96119d2a28d7c1",
+  "r0_stage/p.py": "a856725b85687cba7e417bee1706a6476e4cdebaab25578564488ca958773c55",
+  "r0_stage/serve_role.py": "a60e4562ba991ac00de84e00860dd7a00a5f88b08a694c895a5c841a0b4d729f"
+}
