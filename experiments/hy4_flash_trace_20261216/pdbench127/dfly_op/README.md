@@ -22,3 +22,5 @@ python3 -B check_pair.py --gpu
 
 - 无参数模式仅离线编译，六档都产生了 gfx938 的 HSACO。compiled_head.jsonl 中 bytes 是编译产物字节数。
 - 在隔离的单卡空闲窗口运行 python3 -B probe_head.py --gpu-model /model_copy/Hy4-flash-Channel-INT4-w4a8。从本地权重读取真实词表，输入使用合成隐藏状态。输出包含不同分数数目、最大绝对差、ArgMax 差异、矩阵乘和包含选词的时间中位数。不同的规约顺序可能带来数值误差，不能仅凭计时替换线上算子。
+
+12 月 17 日换服务期间的隔离单卡检查由上级目录的 probe_gap.py 执行。check 只核对 127、本次容器、安装文件和校验值。run 会取得与客户工具相同的独占锁，并要求上一组 P 已释放，连续两次确认无占卡任务。每项用单独一个进程，最多占一张卡。gpu.jsonl 和 head.jsonl 的原始值、编译目录与各项 stderr 独立保存。运行 python3 -B assess_gpu.py 结果目录 可整理同形状对照。速度按基线耗时除以新耗时计算，最快变体与全部 FP32 logits 相同的最快变体分列。一次形状测试只代表覆盖样本中的精度。
