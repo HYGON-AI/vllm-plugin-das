@@ -1057,6 +1057,10 @@ def test_legacy_payload_only_retires_anonymous_waiters(cpu_sender, monkeypatch, 
 
 @pytest.fixture
 def cpu_sender():
+    return make_cpu_sender()
+
+
+def make_cpu_sender():
     worker = bare_worker()
     worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
     worker.opaque_packed_storages = set()

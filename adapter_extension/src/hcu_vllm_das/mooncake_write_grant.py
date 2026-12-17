@@ -139,6 +139,14 @@ class Registration:
         self.lock = threading.Condition()
         self.active = 0
         self.open = True
+        # Receiver-loop only. Never cancel recovery tasks: they own the
+        # reference until the peer confirms that the pages are safe to reuse.
+        self.receivers: set[asyncio.Task] = set()
+
+    def cancel_receivers(self):
+        for task in self.receivers:
+            if not task.cancelling():
+                task.cancel()
 
     def acquire(self):
         with self.lock:
@@ -288,7 +296,7 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
         return not remaining
 
     has_pages = bool(remaining_writes)
-    held = False
+    receiver = None
     exposed = False
     awaiting_offer = False
     ticket = None
@@ -322,7 +330,10 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
                     except (TimeoutError, zmq.ZMQError, ValueError):
                         pass
                     return remaining
-                held = True
+                # No await between acquire and tracking: a shutdown callback
+                # queued on this loop cannot miss an admitted COMMIT.
+                receiver = asyncio.current_task()
+                registration.receivers.add(receiver)
                 exposed = True  # An interrupted send has an ambiguous delivery result.
             try:
                 await send(sock, 'commit', engine, ticket, raw)
@@ -363,8 +374,10 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
                     settle(req)
                 for req in errors:
                     settle(req, result.err_msg or 'KV load failed')
-                if held and not remaining_writes:
-                    exposed = held = False
+                if receiver is not None and not remaining_writes:
+                    registration.receivers.discard(receiver)
+                    receiver = None
+                    exposed = False
                     registration.release()
             exposed = False
     except asyncio.CancelledError:
@@ -382,13 +395,17 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
             return remaining
         exposed = exposed and bool(remaining_writes)
         if exposed:
+            # Already closing this ticket; shutdown must not restart the handshake.
+            registration.receivers.discard(receiver)
             core.logger.warning('Holding destination pages while closing Mooncake grant %s: %s', ticket, exc)
             await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
             exposed = False
         for req in tuple(remaining):
             settle(req, str(exc))
     finally:
-        if held and not exposed:
+        if receiver is not None:
+            registration.receivers.discard(receiver)
+        if receiver is not None and not exposed:
             registration.release()
         elif exposed:
             # Cancellation during COMMIT/receive/recovery must not free pages.

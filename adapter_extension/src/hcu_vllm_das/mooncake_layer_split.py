@@ -389,6 +389,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap.start()
 
     def shutdown(self):
+        if getattr(self, '_shutdown_complete', False):
+            return
         if registration := getattr(self, '_registration', None):
             # Keep sender/receiver loops alive until their completion callbacks
             # release every write grant. On timeout leave storage registered.
@@ -397,6 +399,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             loop = getattr(self, 'sender_loop', None)
             if active and loop is not None and loop.is_running():
                 loop.call_soon_threadsafe(self._stop_pending_pulls, registration)
+            receiver_loop = getattr(self, 'receiver_loop', None)
+            if active and receiver_loop is not None and receiver_loop.is_running():
+                receiver_loop.call_soon_threadsafe(registration.cancel_receivers)
             registration.drain(timeout=min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT))
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
@@ -412,6 +417,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             # synchronous writes in the sender pool have actually returned.
             if hasattr(self, '_sender_executor'):
                 self._sender_executor.shutdown(wait=True)
+        self._shutdown_complete = True
 
     def _stop_pending_pulls(self, registration):
         # Sender loop only. Wake publication waiters without exposing KV.
