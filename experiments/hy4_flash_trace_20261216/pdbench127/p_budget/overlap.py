@@ -42,13 +42,16 @@ def load(path, tag=TAG, grid_x=192):
     mega = [x for x in work if tag in x['name']]
     require(len(steps)==5 and len(mega)==205, f'unexpected counts {len(steps)} {len(mega)}')
     gathers = [x['args'] for x in work if x.get('args',{}).get('Collective name')=='_allgather_base']
-    require(len(gathers)==545, 'incomplete allgather data')
+    packed = path.parent.parent.parent.name.startswith(('fix_p4koff_', 'fix_p4kmap_'))
+    count=67 if packed else 109
+    require(len(gathers)==count*5, 'incomplete allgather data')
+    kv_shapes=[(656,'Byte',42)] if packed else [(64,'BFloat16',42),(512,'BFloat16',42)]
     rows=[]
     for i in range(5):
-        seq=gathers[i*109:(i+1)*109]
+        seq=gathers[i*count:(i+1)*count]
         n,rem=divmod(int(seq[-1]['In msg nelems']),3072)
         require(not rem and seq[-1]['dtype']=='BFloat16','unexpected last allgather')
-        for scale,dtype,cnt in [(64,'BFloat16',42),(512,'BFloat16',42),(3,'Long',12)]:
+        for scale,dtype,cnt in kv_shapes+[(3,'Long',12),(128,'BFloat16',12)]:
             require(sum(x['In msg nelems']==scale*n and x['dtype']==dtype for x in seq)==cnt,
                     'inconsistent padded shape')
         rows.append(n)
