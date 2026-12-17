@@ -199,6 +199,9 @@ class FlashSparseImpl(CoreSinkImpl):
                         self._hcu_window_device = self._hcu_query_concat_device
                         self._hcu_d4_window = True
                         self._hcu_d4_capture_rows = set()
+                        self._hcu_d4_small_window = _flag(
+                            "HCU_HY4_FLASH_D4_SWA_SMALL_H32", default=False)
+                        self._hcu_d4_full_width_rows = set()
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -556,7 +559,7 @@ class FlashSparseImpl(CoreSinkImpl):
                                 and 1 < q.shape[0] <= 4 and q.shape[1] <= 6)
         ))
 
-    def _use_window_fp8_prefix(self, q, cache, indices):
+    def _window_fp8_width(self, q, cache, indices) -> int | None:
         # Both window and compressed attention inherit this implementation.
         # Classify the live producer: DFly may replace its shared buffer after
         # construction, and an explicit Core buffer setter clears _indexer.
@@ -566,19 +569,25 @@ class FlashSparseImpl(CoreSinkImpl):
         if (self._hcu_window_device is None
                 or type(owner) is not FlashWindowIndexer
                 or type(owner.window) is not int or owner.window != 512):
-            return False
+            return None
         source = owner.topk_indices_buffer
+        width = 512
         if getattr(self, "_hcu_d4_window", False):
-            # Only these local FULL-graph shapes have passed the device
-            # replay comparison. Small queries change the split-K reduction.
-            if (q.ndim != 4 or q.shape[0] != 1 or q.shape[1] not in (48, 96)
+            if (q.ndim != 4 or q.shape[0] != 1
                     or cache.ndim != 3 or cache.shape[1:] != (64, 656)
                     or not cache.is_contiguous()):
-                return False
+                return None
+            if q.shape[1] not in (48, 96):
+                # Cropping small queries changes the split-K reduction.
+                # Keep every index and drop just the unused query heads.
+                if (not self._hcu_d4_small_window
+                        or q.shape[1] not in (6, 12, 24)):
+                    return None
+                width = 2048
             heads = (32,)
         else:
             heads = getattr(self, "_hcu_small_head_counts", (8, 16))
-        return (
+        valid = (
             q.device == self._hcu_window_device
             and self._qualified_sparse_fp8_query_batch(q)
             and q.shape[2] in heads
@@ -594,6 +603,7 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.dtype == torch.int32 and indices.device == q.device
             and indices.stride(-1) == 1
         )
+        return width if valid else None
 
     def _use_fp8_small_heads(self, q, cache, indices):
         # The public sparse API takes the real query head count. Qualification
@@ -635,13 +645,14 @@ class FlashSparseImpl(CoreSinkImpl):
             return super()._fp8_flash_mla_kernel(
                 q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata
             )
-        use_window_prefix = self._use_window_fp8_prefix(
+        window_width = self._window_fp8_width(
             q, kv_c_and_k_pe_cache, topk_indices
         )
         use_small_heads = self._use_fp8_small_heads(
             q, kv_c_and_k_pe_cache, topk_indices
         )
-        if use_window_prefix and getattr(self, "_hcu_d4_window", False):
+        d4_window = window_width is not None and getattr(self, "_hcu_d4_window", False)
+        if d4_window:
             # Never change the shared H64 scheduler or DFly's compressed K2176.
             use_small_heads = True
         heads = q.shape[2]
@@ -665,7 +676,7 @@ class FlashSparseImpl(CoreSinkImpl):
             scheduler = kernel_metadata.scheduler_metadata
             table = kernel_metadata.dummy_block_table
             lengths = kernel_metadata.cache_lens
-        if use_window_prefix:
+        if window_width == 512:
             # Core has already remapped physical indices. Window producers
             # populate only the first 512 columns; preserve the shared 2048
             # source and its scheduler for compressed attention.
@@ -684,10 +695,11 @@ class FlashSparseImpl(CoreSinkImpl):
             indices=topk_indices.clone(),
             attn_sink=sinks,
         )
-        if (use_window_prefix and getattr(self, "_hcu_d4_window", False)
-                and torch.cuda.is_current_stream_capturing()):
-            # Worker inspection reads this after capture, never on replay.
-            self._hcu_d4_capture_rows.add(q.shape[1])
+        if d4_window and torch.cuda.is_current_stream_capturing():
+            # Report the two kernel widths independently to worker inspection.
+            rows = (self._hcu_d4_capture_rows if window_width == 512
+                    else self._hcu_d4_full_width_rows)
+            rows.add(q.shape[1])
         return result[:, :, :heads], lse[:, :heads]
 
 
