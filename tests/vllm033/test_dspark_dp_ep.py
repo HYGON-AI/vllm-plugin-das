@@ -140,8 +140,7 @@ def test_target_and_draft_pin_one_shared_layout(ipc_owner, order):
         b()
     assert native.get_handle.call_count == 2
     buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
-    assert buf.clean_low_latency_buffer.call_count == 2
-    buf.clean_low_latency_buffer.assert_called_with(
+    buf.clean_low_latency_buffer.assert_called_once_with(
         256, 5120, 384, quant_group_size=0, num_topk=6)
 
 
@@ -173,6 +172,11 @@ def test_failed_setup_does_not_skip_the_initial_clean(ipc_owner, failure):
     with pytest.raises(RuntimeError, match="DeepEP"):
         target()
     buf.clean_low_latency_buffer.reset_mock(side_effect=True)
+    if failure == "clean":
+        with pytest.raises(RuntimeError, match="rebuild"):
+            target()
+        buf.clean_low_latency_buffer.assert_not_called()
+        return
     buf.set_low_latency_layout_num_experts.side_effect = buf.runtime.set_low_latency_layout_num_experts
     target()
     target()
@@ -327,9 +331,9 @@ def test_partial_pin_cannot_fall_back_on_retry(ipc_owner, monkeypatch, retry):
     for _ in range(2):
         draft()
         target()
-    assert vote.call_count == 5
+    assert vote.call_count == 6
     buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
-    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [384, 384]
+    assert [args[2] for args, _ in buf.clean_low_latency_buffer.call_args_list] == [384]
 
 
 @pytest.mark.parametrize("side", ["wrapper", "runtime", "peer"])
@@ -415,8 +419,8 @@ def test_warmed_graph_does_not_repeat_setup_or_clean(ipc_owner, monkeypatch):
     for _ in range(3):
         draft()
         target()
-    assert torch.distributed.all_reduce.call_count == 2
-    assert buf.clean_low_latency_buffer.call_count == 2
+    assert torch.distributed.all_reduce.call_count == 3
+    buf.clean_low_latency_buffer.assert_called_once()
     buf.set_low_latency_layout_num_experts.assert_called_once_with(384)
 
 
@@ -463,3 +467,60 @@ def test_layout_cache_does_not_own_the_native_buffer(ipc_owner):
     del other
     gc.collect()
     assert ref() is None
+
+
+@pytest.mark.parametrize("retry_experts", [384, 128])
+def test_failed_initial_clean_cannot_become_capture_ready(
+        ipc_owner, monkeypatch, retry_experts):
+    """Pin readback alone cannot make the first clean safe to omit."""
+    import torch
+
+    register, _, buf = ipc_owner
+    hooks = {n: register(n) for n in (384, 128)}
+    buf.clean_low_latency_buffer.side_effect = RuntimeError("before enqueue")
+    with pytest.raises(RuntimeError):
+        hooks[384]()
+    assert buf.runtime.layout == 384
+    buf.clean_low_latency_buffer.reset_mock(side_effect=True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="layout|rebuild"):
+        hooks[retry_experts]()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("order", [(384, 128), (128, 384)])
+def test_shared_buffer_is_not_reinitialized_inside_second_model_graph(
+        ipc_owner, monkeypatch, order):
+    import torch
+
+    register, _, buf = ipc_owner
+    first, second = map(register, order)
+    first()
+    buf.clean_low_latency_buffer.reset_mock()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    second()
+    second()
+    buf.clean_low_latency_buffer.assert_not_called()
+
+
+def test_peer_failed_first_clean_cannot_become_locally_ready(ipc_owner):
+    import torch
+
+    register, _, buf = ipc_owner
+    vote = torch.distributed.all_reduce
+    target = register(384)
+
+    def fail_after_clean(flag, **_):
+        if buf.clean_low_latency_buffer.called:
+            flag.fill_(-1)
+
+    vote.side_effect = fail_after_clean
+    with pytest.raises(RuntimeError, match="EP rank|rebuild"):
+        target()
+    # A successful local clean must not let either entry skip a peer failure.
+    vote.reset_mock(side_effect=True)
+    for retry in (target, register(128)):
+        with pytest.raises(RuntimeError, match="rebuild"):
+            retry()
+    vote.assert_not_called()
+    buf.clean_low_latency_buffer.assert_called_once()

@@ -19,6 +19,9 @@ class _LayoutDecision(NamedTuple):
     geometry: tuple[int, int]
     # None means the native state may have changed without group confirmation.
     pinned: bool | None
+    # A native clean may already be queued on a subset of ranks. The same
+    # buffer cannot safely be used to attempt another device barrier.
+    clean_failed: bool = False
 
 
 _MODEL_ENTRY_OWNERS = weakref.WeakKeyDictionary()
@@ -103,6 +106,8 @@ def _pin_shared_layout(buffer, experts, capacity, group):
 
     geometry = (capacity, experts)
     previous = _SHARED_LAYOUTS.get(buffer)
+    if previous is not None and previous.clean_failed:
+        raise RuntimeError("DeepEP initial clean failed, rebuild the shared LL buffer")
     if previous is not None and previous.pinned is not None:
         if previous.geometry != geometry:
             raise RuntimeError("DeepEP shared LL geometry changed on a live buffer")
@@ -145,6 +150,28 @@ def _pin_shared_layout(buffer, experts, capacity, group):
     fixed = _agree_on_layout(group, supported, capacity=capacity)
     if fixed and not _agree_on_layout(group, pin):
         raise RuntimeError("DeepEP did not apply the shared LL layout on every EP rank")
+    if fixed:
+        # Both entries address the same two signaling spans. Only the first
+        # eager owner initializes them. A second owner must not record another
+        # collective clean in just one graph.
+        def initialize():
+            buffer.clean_low_latency_buffer(capacity, 5120, experts,
+                                            quant_group_size=0, num_topk=6)
+            return True
+
+        # No rank may skip the entry clean on retry if the first attempt
+        # returned on some ranks and raised on others. Keep this buffer
+        # unusable unless every rank confirms submission. This is a host
+        # agreement, not a synchronization of the device stream.
+        _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, None, clean_failed=True)
+        try:
+            initialized = _agree_on_layout(group, initialize)
+        except Exception as exc:
+            raise RuntimeError(
+                "DeepEP initial clean failed on an EP rank, rebuild the shared LL buffer"
+            ) from exc
+        if not initialized:
+            raise RuntimeError("DeepEP initial clean unconfirmed, rebuild the shared LL buffer")
     _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, fixed)
     return fixed
 
@@ -201,14 +228,13 @@ def install_model_entry_reset(model, config, num_experts):
         handle = policy.get_handle(kwargs) if first else buffer
         pinned = first and pin and _pin_shared_layout(
             handle, shared_experts, capacity, manager.cpu_group)
-        layout = shared_experts if pinned else num_experts
-        topk = hf.num_experts_per_tok if pinned else entry_topk
-        handle.clean_low_latency_buffer(capacity, hf.hidden_size, layout,
-                                        quant_group_size=0, num_topk=topk)
+        if not pinned:
+            handle.clean_low_latency_buffer(capacity, hf.hidden_size, num_experts,
+                                            quant_group_size=0, num_topk=entry_topk)
         if first:
             buffer, fixed = handle, pinned
             logging.getLogger("vllm." + __name__).info(
-                "HCU W4A8 model entry IPC clean executing: experts=%d "
+                "HCU W4A8 model entry IPC ready: experts=%d "
                 "capacity=%d buffer_id=%d pinned_layout=%s",
                 num_experts, capacity, id(buffer), fixed)
 

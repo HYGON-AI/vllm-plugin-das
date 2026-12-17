@@ -307,12 +307,15 @@ HiSparse plus DFly or an unqualified Graph path remains unsupported.
 On single-node EP8, the W4A8 DSpark target and draft can share a fixed
 DeepEP low-latency buffer layout. The 384-expert target and 128-expert draft
 keep their own routing and TopK values. EP8 ranks must agree on the token
-capacity before either layout can be used. Eager warmup verifies the native
-layout on all ranks before skipping subsequent entry cleans. Older DeepEP
-builds and capture without warmup retain the original cleans on unpinned
-buffers. If pinning fails, retry eager setup on all ranks or rebuild the
-buffer before capture. Other EP widths are unchanged. No user setting is
-required.
+capacity before either layout can be used. Eager warmup initializes the shared
+signaling layout once. Each EP rank confirms that its initial clean was
+submitted before either model can skip entry cleans. Older DeepEP builds and
+capture without warmup retain the original cleans on unpinned buffers. If
+layout selection fails before the initial clean, retry eager setup on all
+ranks or rebuild the buffer. A failed initial clean can leave a device barrier
+pending on a subset of ranks. Stop the affected workers and rebuild the EP
+group and buffer before using them again. Other EP widths are unchanged. No
+user setting is required.
 
 Eligible DSpark draft LL receive quantization, INT8 direct GEMM, and Shared
 Expert INT8 fusion default on. Set `HCU_DSV41_DRAFT_LL_LIVE_QUANT=0`,
