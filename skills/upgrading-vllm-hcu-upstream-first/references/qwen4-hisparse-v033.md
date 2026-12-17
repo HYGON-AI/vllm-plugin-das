@@ -41,8 +41,38 @@ the reader alone does not demonstrate that the service swapped any rows.
   1920 pages and falls back to mapped host reads, which can be bandwidth
   limited. This does not enlarge the per-request decode window or LRU.
 * Leave the option absent for ordinary GPU-only QSA. Keep Core's DSA
-  connector disabled for this route. Review partial prefix copies, KV
-  transfers and alternate parallel layouts separately before using them.
+  connector disabled for this route. Partial prefix copies are unsupported.
+
+## Mooncake 1P1D with whole-block prefix reuse
+
+Use matching full GPU page layouts on both sides. P can use the stock
+Mooncake producer with Mooncake Store for DRAM or SSD prefix restoration.
+Do not set HiSparse on P. D must explicitly select the Plugin receiver:
+
+```bash
+--kv-transfer-config '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_connector_module_path":"hcu_vllm_das.attention.qwen4_mooncake"}' \
+--additional-config '{"hcu_qwen4_hisparse":{"device_buffer_size":8256,"mirror_layers":[39]}}'
+```
+
+Here 39 is a zero-based indexed target layer of Qwen4-35B-A3B. Omit
+`mirror_layers` for the full mirror including MTP. Selecting one layer
+limits the extra hot pool to about 516 MiB at 64 sequences; neither mode
+frees the GPU copy. Do not combine this with `resident_size` or
+`offload_layers`: the producer cannot write full blocks into descriptors.
+
+For a cold-receive check, start D with `--enforce-eager` and send the first
+request through P, without a local D generation warmup. The receiver binds
+each mirror at KV registration, before a forward can run. Verify that the
+first pull publishes the transferred blocks. Re-register only with no
+pending pulls; the new tensor must replace even a still-live old cache and
+invalidate its hot mappings. Ordinary forwards cannot change a live binding.
+
+Verify with a long prompt and a fresh D prefix. Check D's external KV
+token counter, the `mirrored ... received Mooncake blocks` log and the
+host gather receipt (a later local prefill samples the decode counters).
+Check P's disk-key count separately for SSD reads. Compare equal block
+counts and MTP acceptance as well as TPOT. Short HumanEval requests
+alone cannot demonstrate a long-context transfer or SSD hit.
 
 ## Reproduce
 
