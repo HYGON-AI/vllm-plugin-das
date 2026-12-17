@@ -36,7 +36,9 @@ def discovery(monkeypatch):
 
     monkeypatch.setattr(owner, '_discovery', cache(owner._discovery.__wrapped__))
     monkeypatch.setattr(owner, '_FAILED_IDENTITY', None)
-    monkeypatch.delitem(sys.modules, 'boltops', raising=False)
+    for name in tuple(sys.modules):
+        if name == 'boltops' or name.startswith('boltops.'):
+            monkeypatch.delitem(sys.modules, name)
 
 
 def target_config():
@@ -534,6 +536,42 @@ def test_unreadable_optional_package_never_enters_compile_identity(
         base.validate()
 
 
+@pytest.mark.parametrize('preloaded', [owner._MODULE, 'boltops.utility.torch_guard', 'boltops'])
+def test_preloaded_code_cannot_claim_new_disk_identity(monkeypatch, tmp_path, discovery, preloaded):
+    from importlib import import_module
+    from unittest.mock import patch
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = FrozenFiles.capture({'native': native})
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    source = root / '__init__.py'
+    source.touch()
+    if preloaded != 'boltops':
+        source = tmp_path.joinpath(*preloaded.split('.')).with_suffix('.py')
+        source.parent.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with patch.dict(sys.modules):
+        source.write_text('def scale(x): return x * 2\n')
+        cached = import_module(preloaded)
+        source.write_text('def scale(x): return x * 3\n')
+        assert Path(cached.__file__) == source and import_module(preloaded).scale(1) == 2
+        if preloaded != 'boltops':
+            # A cached child can outlive its parent package.
+            del sys.modules['boltops']
+        assert owner.include_optional_identity(base) is base
+        assert sys.modules[preloaded] is cached
+    # Removing the stale modules cannot retroactively change the compile key.
+    assert owner.include_optional_identity(base) is base
+    assert not owner.identity_files()
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        owner.prepare()
+    base.validate()
+    assert owner.active_identity_healthy()
+
+
 @pytest.mark.parametrize('layout', ['missing', 'module', 'namespace'])
 def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path, discovery, layout):
     from vllm import config as core_config
@@ -583,6 +621,7 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     module = ModuleType(owner._MODULE)
     module.__file__ = str(root / 'kernel.py')
     (root / 'kernel.py').touch()
+    assert owner.identity_files()
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
 
     calls = []
@@ -653,6 +692,7 @@ def dispatcher_module(monkeypatch, tmp_path, discovery, guarded_function):
     module.__file__ = str(root / 'kernel.py')
     (root / 'kernel.py').touch()
     module.fused_experts_impl = guarded_function
+    assert owner.identity_files()
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
 
 

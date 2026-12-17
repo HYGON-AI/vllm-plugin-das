@@ -89,6 +89,12 @@ def _capture_package():
     identity = FrozenFiles.capture(files) if files else None
     if identity is not None:
         identity.validate()
+        # import_module reuses cached code even if the files at the same
+        # paths were replaced. Check the entire package once, including
+        # helpers imported while we were freezing the on-disk identity.
+        for name, module in sys.modules.copy().items():
+            if module is not None and (name == 'boltops' or name.startswith('boltops.')):
+                raise RuntimeError(f'{name} already imported before BoltOps identity was frozen')
     return root, files, identity
 
 
@@ -364,7 +370,8 @@ def prepare():
     root, files, identity = _discovery()
     if identity is None or root is None:
         raise RuntimeError('MiniMax INT8 EP8 requires one readable, stable BoltOps package '
-                           'directory at INT8 registration; restart the process')
+                           'directory at INT8 registration; restart in a fresh process '
+                           'and register INT8 before importing BoltOps')
     _require_healthy(identity)
     if root != _package_root():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')
