@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native request lifetimes with an independently bounded pool per KV group."""
+import os
 import time
+from collections import OrderedDict
+from copy import copy
 from sys import float_info
 
 from vllm.v1.core.block_pool import BlockPool
@@ -9,6 +12,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.sched.scheduler import PauseState, Scheduler
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
@@ -141,6 +145,109 @@ def _prefill_batch_wait_ms(config):
     return wait_ms
 
 
+def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
+                    req_slots=None, misses=None):
+    if max_wait <= 0 or available <= 0 or not jobs:
+        return None
+    if req_slots is not None and req_slots <= 0:
+        return None
+    oldest = min(range(len(jobs)), key=lambda index: arrivals[jobs[index][2].request_id][2])
+    oldest_id = jobs[oldest][2].request_id
+    waited = now - arrivals[oldest_id][2]
+    if waited < max_wait:
+        # Only advance the oldest job when a queue of large prefills has
+        # already built up. Never defer a job past the normal aging check.
+        if budget != 32768 or len(jobs) < 3 or jobs[-3][0] <= budget:
+            return None
+        # Estimate how long the earlier arrivals take in arrival order.
+        # Credit one scheduling budget per second on this PCP8 workload.
+        # Ignore the first third of the age limit to preserve short bursts.
+        if waited < max_wait / 3:
+            return None
+        work = 0
+        for miss, charge, req in sorted(jobs, key=lambda j: arrivals[j[2].request_id][2]):
+            if miss <= budget:
+                continue
+            work += charge
+            if now - arrivals[req.request_id][2] + work / budget >= max_wait:
+                break
+        else:
+            return None
+    prior_misses = 0 if misses is None else misses.get(oldest_id, 0)
+    if prior_misses >= 1:
+        position = 0
+    else:
+        allowance = min(available, budget) // 2
+        slot_limit = None if req_slots is None else max(0, req_slots - 1)
+        position = 0
+        for miss, charge, _ in jobs[:oldest]:
+            if (slot_limit is not None and position >= slot_limit) or miss > 4096 or charge > allowance:
+                break
+            allowance -= charge
+            position += 1
+        # Fit one medium job only when the protected request still has
+        # a request slot and at least 4K tokens of the remaining budget.
+        if position < oldest and (slot_limit is None or position < slot_limit):
+            miss, charge, _ = jobs[position]
+            room = min(available, budget)
+            remaining = room - (room // 2 - allowance)
+            if miss > 4096 and charge + max(4096, budget // 8) <= remaining:
+                position += 1
+    if position < oldest:
+        jobs.insert(position, jobs.pop(oldest))
+    return oldest_id if waited >= max_wait else None
+
+
+def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=0,
+              req_slots=None, misses=None):
+    if not isinstance(waiting, FCFSRequestQueue) or not waiting or len(running) > 1:
+        return None
+    jobs = []
+    for req in waiting:
+        observed = arrivals.get(req.request_id)
+        if (observed is None or req.status != RequestStatus.WAITING or req.priority
+                or req.num_computed_tokens or req.resumable or req.mm_features):
+            return None
+        miss = max(1, observed[0] - observed[1])
+        charge = (miss + page - 1) // page * page + min(observed[1], replay) + slots
+        jobs.append((miss, charge, req))
+    jobs.sort(key=lambda job: job[0])
+    cap = reserved = admitted = 0
+    if running:
+        active, = running
+        if (active.status != RequestStatus.RUNNING or active.priority or active.resumable
+                or active.mm_features or active.num_output_tokens
+                or not 0 < active.num_computed_tokens < active.num_prompt_tokens):
+            return None
+        remaining = active.num_prompt_tokens - active.num_computed_tokens
+        for miss, charge, _ in jobs:
+            if (req_slots is not None and admitted >= req_slots) or miss >= remaining or reserved + charge > budget // 2:
+                break
+            reserved += charge
+            admitted += 1
+        if reserved and remaining + slots > budget - reserved:
+            cap = ((budget - reserved - slots) // page) * page
+            if cap <= 0 or cap < jobs[0][0]:
+                return None
+    protected_id = None
+    if max_wait and cap:
+        jobs = jobs[:admitted]
+    elif max_wait:
+        available = budget - remaining - slots if running else budget
+        protected_id = _protect_oldest(
+            jobs, arrivals, available, budget, max_wait, time.monotonic(),
+            req_slots=req_slots, misses=misses,
+        )
+        if protected_id is not None and misses and misses.get(protected_id, 0) >= 2:
+            jobs = [job for job in jobs if job[2].request_id == protected_id]
+    return [job[2] for job in jobs], cap, reserved, protected_id
+
+
+def _spf_plan(waiting, running, arrivals, budget, slots, replay, page, max_wait=0):
+    plan = _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait)
+    return None if plan is None else plan[:3]
+
+
 class IndependentScheduler(Scheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -152,6 +259,128 @@ class IndependentScheduler(Scheduler):
                                     and kv_config.kv_role == "kv_producer"
                                     and cfg.parallel_config.data_parallel_size == 1 else 0)
         self._prefill_deadline = None
+        self._spf = (os.getenv("AX_TRA155_SPF") == "1"
+                     and is_layer_split_mooncake_producer(cfg))
+        self._spf_max_wait = 0.0
+        self._spf_arrivals = OrderedDict()
+        self._spf_aged_misses = {}
+        if self._spf:
+            self._spf_max_wait = float(os.getenv("AX_TRA158_WAIT_S", "0"))
+            if not 0 <= self._spf_max_wait <= 240:
+                raise ValueError("AX_TRA158_WAIT_S must be between 0 and 240 seconds")
+            if (os.getenv("AX_PREFIX_MODE") != "probe"
+                    or cfg.parallel_config.prefill_context_parallel_size != 8
+                    or cfg.parallel_config.data_parallel_size != 1 or not self.use_v2_model_runner
+                    or self.scheduler_config.async_scheduling
+                    or not self.scheduler_config.enable_chunked_prefill
+                    or self.scheduler_config.long_prefill_token_threshold
+                    or self.scheduler_config.policy != "fcfs"):
+                raise ValueError("SPF requires a synchronous PCP8 producer with FCFS and prefix probing")
+
+    def _prune_spf_arrivals(self):
+        arrivals = self._spf_arrivals
+        misses = getattr(self, "_spf_aged_misses", None)
+        if len(arrivals) <= 4096:
+            return
+        waiting_ids = {req.request_id for req in self.waiting}
+        stale = [
+            rid for rid in arrivals
+            if rid not in waiting_ids
+            and (rid not in self.requests or self.requests[rid].is_finished())
+        ]
+        for rid in stale:
+            arrivals.pop(rid, None)
+            if misses is not None:
+                misses.pop(rid, None)
+        while len(arrivals) > 4096:
+            rid, _ = arrivals.popitem(last=False)
+            if misses is not None:
+                misses.pop(rid, None)
+
+    def add_request(self, request):
+        if not self._spf or request.request_id in self.requests:
+            return super().add_request(request)
+        if getattr(self, "_spf_arrivals", None) is not None:
+            self._spf_arrivals.pop(request.request_id, None)
+        if getattr(self, "_spf_aged_misses", None) is not None:
+            self._spf_aged_misses.pop(request.request_id, None)
+        result = super().add_request(request)
+        if (request.status != RequestStatus.WAITING or request.resumable
+                or not request.block_hashes or request.num_computed_tokens
+                or request.mm_features or not self.kv_cache_manager.prefix_cache_lookup_enabled(request)):
+            return result
+        started = time.monotonic()
+        coordinator = self.kv_cache_manager.coordinator
+        _, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
+        self._spf_arrivals[request.request_id] = (request.num_prompt_tokens, hit, started)
+        if len(self._spf_arrivals) > 4096:
+            self._prune_spf_arrivals()
+        return result
+
+    def _spf_observations(self):
+        # Cache eviction can turn an apparent short extend into a full prompt.
+        # Recheck the oldest and shortest cached jobs, never the entire 512K queue.
+        arrivals = self._spf_arrivals
+        if len(self.running) > 1 or not isinstance(self.waiting, FCFSRequestQueue):
+            return arrivals
+        cached = []
+        for req in self.waiting:
+            seen = arrivals.get(req.request_id)
+            if seen is None or req.status != RequestStatus.WAITING or req.num_computed_tokens:
+                return arrivals
+            if seen[1] > 0:
+                cached.append(req)
+        if not cached:
+            return arrivals
+        oldest = min(cached, key=lambda req: arrivals[req.request_id][2])
+        cached.sort(key=lambda req: (req is not oldest,
+                    req.num_prompt_tokens - arrivals[req.request_id][1]))
+        estimates = {req.request_id: arrivals[req.request_id] for req in self.waiting}
+        manager = self.kv_cache_manager
+        for index, req in enumerate(cached):
+            size, _, started = arrivals[req.request_id]
+            hit = 0
+            if index < 8 and req.block_hashes and manager.prefix_cache_lookup_enabled(req):
+                _, hit, _ = manager.coordinator.find_longest_cache_hit(
+                    req.block_hashes, req.num_tokens - 1)
+                arrivals[req.request_id] = (size, hit, started)
+            # Unchecked hits cannot reserve short-job budget this step. Keep
+            # their original estimate for reconsideration on later steps.
+            estimates[req.request_id] = (size, hit, started)
+        return estimates
+
+    def finish_requests(self, request_ids, finished_status):
+        if not getattr(self, "_spf", False):
+            return super().finish_requests(request_ids, finished_status)
+        if request_ids is None:
+            targets = None
+        elif isinstance(request_ids, str):
+            targets = (request_ids,)
+        else:
+            targets = tuple(request_ids)
+        finished = super().finish_requests(targets, finished_status)
+        if RequestStatus.is_finished(finished_status):
+            arrivals = getattr(self, "_spf_arrivals", None)
+            misses = getattr(self, "_spf_aged_misses", None)
+            if targets is None:
+                if arrivals is not None:
+                    arrivals.clear()
+                if misses is not None:
+                    misses.clear()
+            else:
+                for rid in targets:
+                    if arrivals is not None:
+                        arrivals.pop(rid, None)
+                    if misses is not None:
+                        misses.pop(rid, None)
+                for req in finished or ():
+                    rid = getattr(req, "request_id", None)
+                    if rid is not None:
+                        if arrivals is not None:
+                            arrivals.pop(rid, None)
+                        if misses is not None:
+                            misses.pop(rid, None)
+        return finished
 
     def schedule(self, throttle_prefills=False):
         if self._prefill_batch_wait and self._should_wait_for_prefill():
@@ -163,9 +392,79 @@ class IndependentScheduler(Scheduler):
             finally:
                 self._pause_state = PauseState.UNPAUSED
         self._prefill_deadline = None
-        return super().schedule(throttle_prefills)
+        if (not getattr(self, "_spf", False) or throttle_prefills
+                or self._pause_state != PauseState.UNPAUSED or self.kv_holding_waiting
+                or self.deferred_waiting or not self.waiting):
+            return super().schedule(throttle_prefills)
+        spec = self.vllm_config.speculative_config
+        slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        budget = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+        max_active = getattr(self, "max_num_active_reqs", None)
+        if max_active is None:
+            max_active = getattr(self, "max_num_running_reqs", None)
+        if max_active is None:
+            max_active = getattr(self.scheduler_config, "max_num_seqs", None)
+        in_flight = len(self.running) + getattr(self, "num_waiting_for_streaming_input", 0)
+        req_slots = None if max_active is None else max(0, max_active - in_flight)
+        plan = _plan_spf(self.waiting, self.running, self._spf_observations(), budget,
+                         slots, self.prefix_replay_tokens, 64, getattr(self, "_spf_max_wait", 0),
+                         req_slots=req_slots, misses=getattr(self, "_spf_aged_misses", None))
+        if plan is None:
+            return super().schedule(throttle_prefills)
+        ordered, cap, _, protected_id = plan
+        config = self.scheduler_config
+        original = tuple(self.waiting)
+        changed = len(ordered) != len(original) or any(
+            earlier is not later for earlier, later in zip(original, ordered))
+        visible = {id(req) for req in ordered}
+        deferred = [req for req in original if id(req) not in visible]
+        if not changed and not cap:
+            return self._record_spf_outcome(super().schedule(throttle_prefills), protected_id)
+        try:
+            if cap:
+                self.scheduler_config = copy(config)
+                self.scheduler_config.long_prefill_token_threshold = cap
+            if changed:
+                self.waiting.clear()
+                self.waiting.extend(ordered)
+            return self._record_spf_outcome(super().schedule(throttle_prefills), protected_id)
+        finally:
+            self.scheduler_config = config
+            if changed:
+                self.waiting.extend(deferred)
+                survivors = {id(req) for req in self.waiting}
+                kept = iter(req for req in original if id(req) in survivors)
+                previous = {id(req) for req in original}
+                restored = [next(kept) if id(req) in previous else req for req in self.waiting]
+                self.waiting.clear()
+                self.waiting.extend(restored)
+
+    def _record_spf_outcome(self, output, protected_id):
+        misses = getattr(self, "_spf_aged_misses", None)
+        if misses is None:
+            return output
+        tokens = getattr(output, "num_scheduled_tokens", None)
+        new_reqs = getattr(output, "scheduled_new_reqs", None)
+        if not isinstance(tokens, dict) and new_reqs is None:
+            return output
+        admitted = set(tokens) if isinstance(tokens, dict) else set()
+        if new_reqs:
+            admitted.update(req.req_id for req in new_reqs)
+        for rid in admitted:
+            misses.pop(rid, None)
+        if protected_id is not None and protected_id not in admitted:
+            misses[protected_id] = misses.get(protected_id, 0) + 1
+        return output
 
     def _update_after_schedule(self, output):
+        arrivals = getattr(self, "_spf_arrivals", None)
+        misses = getattr(self, "_spf_aged_misses", None)
+        if arrivals or misses:
+            for request in output.scheduled_new_reqs:
+                if arrivals:
+                    arrivals.pop(request.req_id, None)
+                if misses:
+                    misses.pop(request.req_id, None)
         # SchedulerOutput is pickled to the local multiprocessing workers.
         # Capture the full allocation after scheduling and before advancing
         # num_computed_tokens. Core's cached-request payload only has deltas.
