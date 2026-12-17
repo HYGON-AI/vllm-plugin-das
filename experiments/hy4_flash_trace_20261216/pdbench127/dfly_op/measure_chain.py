@@ -17,13 +17,21 @@ def chain(file):
         raise ValueError('Projection symbol absent, check the GEMM backend')
     counts, times = Counter(), Counter()
     observed = []
-    for i in projection:
+    for pos,i in enumerate(projection):
         stream = ops[i]['args']['stream']
         nxt = [op for op in ops[i+1:i+100] if op['args']['stream']==stream]
         if not nxt:
             continue
         if '_gather_draft_sampled_kernel' in nxt[0]['name']:
             role = 'target'
+        elif (len(nxt)>=4 and all('index_elementwise_kernel' in t['name'] for t in nxt[:2])
+              and '_temperature_kernel' in nxt[2]['name'] and '_gumbel_sample_kernel' in nxt[3]['name']):
+            # First output sampling is not the target verifying five draft tokens.
+            # Report separately instead of assigning the time to either chain.
+            counts['regular_sampling']+=1
+            times['regular_sampling']+=ops[i]['dur']
+            observed.append('regular')
+            continue
         elif 'ArgMax' in nxt[0]['name']:
             role = 'draft'
         else:
@@ -34,7 +42,16 @@ def chain(file):
         if role != 'draft':
             continue
         times['argmax'] += nxt[0]['dur']
-        pre = [op for op in reversed(ops[max(i-100,0):i]) if op['args']['stream']==stream]
+        floor=projection[pos-1]+1 if pos else 0
+        pre=[op for op in reversed(ops[max(i-100,floor):i]) if op['args']['stream']==stream]
+        fused=[op for op in pre if '_rms_pair' in op['name']]
+        if fused:
+            if len(fused)!=1:
+                raise ValueError('Unexpected paired correction count')
+            counts['pair_fused']+=1
+            counts['pair_launches']+=1
+            times['pair_fused']+=fused[0]['dur']
+            continue
         idx = next((j for j,t in enumerate(pre) if 'CatArrayBatchedCopy' in t['name']), None)
         if idx is None:
             continue

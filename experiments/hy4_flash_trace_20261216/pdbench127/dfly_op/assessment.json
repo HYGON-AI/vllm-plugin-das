@@ -1,0 +1,103 @@
+{
+  "rms_exact": true,
+  "rms_max_abs": 0.0,
+  "rms_elements": 933888,
+  "rms_speedups": {
+    "1": 4.6334607789588675,
+    "2": 5.364885892116183,
+    "5": 5.233647638464152,
+    "11": 5.314835258152174
+  },
+  "projections": [
+    {
+      "batch": 1,
+      "reference_us": 850.53,
+      "matching_logits": {
+        "name": "current",
+        "us": 850.53,
+        "speedup": 1.0,
+        "max_abs": 0.0,
+        "argmax_errors": 0
+      },
+      "quickest": {
+        "name": "(64, 128, 2)",
+        "us": 794.16,
+        "speedup": 1.070980658809308,
+        "max_abs": 1.0967254638671875e-05,
+        "argmax_errors": 0
+      }
+    },
+    {
+      "batch": 2,
+      "reference_us": 856.84,
+      "matching_logits": {
+        "name": "current",
+        "us": 856.84,
+        "speedup": 1.0,
+        "max_abs": 0.0,
+        "argmax_errors": 0
+      },
+      "quickest": {
+        "name": "(64, 128, 2)",
+        "us": 800.91,
+        "speedup": 1.0698330648886891,
+        "max_abs": 1.2874603271484375e-05,
+        "argmax_errors": 0
+      }
+    },
+    {
+      "batch": 5,
+      "reference_us": 855.7,
+      "matching_logits": {
+        "name": "current",
+        "us": 855.7,
+        "speedup": 1.0,
+        "max_abs": 0.0,
+        "argmax_errors": 0
+      },
+      "quickest": {
+        "name": "(64, 128, 2)",
+        "us": 801.02,
+        "speedup": 1.0682629647199822,
+        "max_abs": 1.2874603271484375e-05,
+        "argmax_errors": 0
+      }
+    },
+    {
+      "batch": 6,
+      "reference_us": 856.9,
+      "matching_logits": {
+        "name": "current",
+        "us": 856.9,
+        "speedup": 1.0,
+        "max_abs": 0.0,
+        "argmax_errors": 0
+      },
+      "quickest": {
+        "name": "(64, 128, 2)",
+        "us": 800.93,
+        "speedup": 1.0698812630317256,
+        "max_abs": 1.1920928955078125e-05,
+        "argmax_errors": 0
+      }
+    },
+    {
+      "batch": 11,
+      "reference_us": 863.95,
+      "matching_logits": {
+        "name": "current",
+        "us": 863.95,
+        "speedup": 1.0,
+        "max_abs": 0.0,
+        "argmax_errors": 0
+      },
+      "quickest": {
+        "name": "(64, 128, 2)",
+        "us": 802.5,
+        "speedup": 1.0765732087227415,
+        "max_abs": 1.1920928955078125e-05,
+        "argmax_errors": 0
+      }
+    }
+  ]
+}

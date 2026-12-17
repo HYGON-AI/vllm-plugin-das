@@ -101,7 +101,10 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'segment_pwideencode_256k_p':'在线分词与加宽图',
         'trial_pwide_256k_p':'加宽图',
         'render_prender_256k_p':'四个渲染线程','render_prender_1m_p':'四个渲染线程',
-        'graph_dgraph_256k_d':'草稿图实验'}
+        'graph_dgraph_256k_d':'草稿图实验',
+        'segment_pwideencode_256k_r2_p':'在线分词与加宽图',
+        'trial_dpair_256k_d':'DFly 双 RMSNorm 融合',
+        'trial_dpair_1m_d':'DFly 双 RMSNorm 融合'}
 for path in sorted(root.glob('*/result.json')):
     folder=path.parent
     source=folder.name

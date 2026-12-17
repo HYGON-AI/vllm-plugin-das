@@ -8,6 +8,7 @@ import signal
 import controller as ct
 
 CHOICES={
+   'dpair':('d','HCU_HY4_FLASH_DFLY_PAIR_NORM','1'),
    'precord':('p','HY4_FLASH_MAP_MODE','record'),
    'drecord':('d','HY4_FLASH_MAP_MODE','record'),
    'pmap':('p','HY4_FLASH_MAP_MODE','apply'),
@@ -39,7 +40,10 @@ FIX_PIN='03f7cde13ce859eb2422a352c0371247f51fb8d79226d42b0b589e968f599226'
 COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
 
 
-def inventory(fix=False,combined=False,placement=False):
+PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
+
+
+def inventory(fix=False,combined=False,placement=False,pair=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -48,6 +52,10 @@ def inventory(fix=False,combined=False,placement=False):
     if placement:
         root=ct.N/'variants'/'r0_f610f2e2_51a1d84'
         pin='5606446fde9b7f21ba1ef8b325d3a6262cd1f9cf11fc9122c34a03c0f8fce308'
+    if pair:
+        ct.require(not (fix or combined or placement), 'pair study must stay isolated')
+        root=ct.N/'variants'/'dfly_pair_v1'
+        pin=PAIR_PIN
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -134,6 +142,8 @@ def setup(choice,bucket):
             opts.update(segmented_env())
         else:
             opts['TOKENIZERS_PARALLELISM']='false'
+    elif choice=='dpair':
+        opts['PYTHONPATH']=str(inventory(pair=True))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     elif role=='d' and choice in ('ddpshm','dpacked','dsplit'):
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
     if choice=='pwideencode':
@@ -160,24 +170,46 @@ def setup(choice,bucket):
     return role,opts
 
 
+def tag_for(choice,bucket,attempt=1):
+    """Resuming an interrupted measurement never reuses a run directory."""
+    role,flag,_=CHOICES[choice]
+    ct.require(bucket in ('256k','1m') and type(attempt) is int and attempt>=1,'invalid trial')
+    if flag=='HY4_FLASH_MAP_MODE':
+        ct.require(attempt==1, 'maps have a single, fixed provenance')
+    prefix={'HY4_SEGMENTED_PROMPT':'segment_', 'HY4_PARALLEL_PROMPT':'segment_',
+            'HY4_RENDER_THREADS':'render_', 'HY4_D_KEEP_AFFINITY':'affinity_',
+            'HY4_D_PERIODIC_SWA':'retention_', 'HY4_D_GRAPH_TRIAL':'graph_',
+            'HY4_P_STORAGE_FIX':'fix_'}.get(flag,'trial_')
+    return prefix+choice+'_'+bucket+('' if attempt==1 else '_r'+str(attempt))
+
+
+def check_prior(choice,bucket,attempt):
+    role=CHOICES[choice][0]
+    tag=tag_for(choice,bucket,attempt)
+    ct.require(not (ct.N/tag).exists(), 'trial already exists')
+    if attempt>1:
+        previous=ct.N/tag_for(choice,bucket,attempt-1)
+        state=json.loads((previous/role/'status.json').read_text())
+        ct.require(state.get('phase')=='released','previous role is still running')
+        ct.require(not state.get('results',{}).get(bucket,{}).get('complete'),
+                   'do not silently replace a completed run')
+        ct.require(not (previous/('kit_'+bucket)/'out'/(role+'_only')/'result.json').exists(),
+                   'previous result requires review')
+    return tag
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('choice',choices=CHOICES)
     parser.add_argument('bucket',choices=['256k','1m'])
     parser.add_argument('--start',action='store_true')
+    parser.add_argument('--attempt',type=int,default=1)
     args=parser.parse_args()
+    if args.start:
+        ct.checkpoint()
     ct.check_config()
+    tag=check_prior(args.choice,args.bucket,args.attempt)
     role,opts=setup(args.choice,args.bucket)
-    prefix='segment_' if ('HY4_SEGMENTED_PROMPT' in opts or 'HY4_PARALLEL_PROMPT' in opts) else 'render_' if 'HY4_RENDER_THREADS' in opts else 'trial_'
-    if args.choice=='droute':
-        prefix='affinity_'
-    if args.choice=='dretain':
-        prefix='retention_'
-    if args.choice=='dgraph':
-        prefix='graph_'
-    if args.choice=='pfix':
-        prefix='fix_'
-    tag=prefix+args.choice+'_'+args.bucket
     checked_stage(tag)
     ct.say('Candidate',tag,opts)
     if not args.start: return
@@ -197,6 +229,7 @@ def main():
     with (ct.HERE/'kit.lock').open('a') as lock:
         ct.fcntl.flock(lock,ct.fcntl.LOCK_EX|ct.fcntl.LOCK_NB)
         ct.checkpoint()
+        check_prior(args.choice,args.bucket,args.attempt)
         ct.run_role(tag,role,[args.bucket],opts,True)
 
 

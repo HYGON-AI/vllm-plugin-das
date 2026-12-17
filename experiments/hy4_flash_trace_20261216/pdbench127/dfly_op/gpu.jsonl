@@ -1,0 +1,4 @@
+{"batch": 1, "device": "cuda", "cpu_rne": false, "differing": 0, "count": 49152, "max_abs": 0.0, "native_us": 110.281, "trial_us": 23.801, "replay": "ok"}
+{"batch": 2, "device": "cuda", "cpu_rne": false, "differing": 0, "count": 98304, "max_abs": 0.0, "native_us": 124.122, "trial_us": 23.136, "replay": "ok"}
+{"batch": 5, "device": "cuda", "cpu_rne": false, "differing": 0, "count": 245760, "max_abs": 0.0, "native_us": 123.221, "trial_us": 23.544, "replay": "ok"}
+{"batch": 11, "device": "cuda", "cpu_rne": false, "differing": 0, "count": 540672, "max_abs": 0.0, "native_us": 125.175, "trial_us": 23.552, "replay": "ok"}
