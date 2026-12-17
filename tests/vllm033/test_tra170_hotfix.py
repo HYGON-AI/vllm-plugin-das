@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from hcu_vllm_das import mooncake_layer_split as m
+from hcu_vllm_das import v41_engram as e
 from test_mooncake_layer_split import allocated, bare_worker
 
 
@@ -323,6 +324,253 @@ def test_start_load_kv_async_fence_unblocks_main_thread_and_orders_fifo():
         assert not worker.reqs_need_send['t2'].ready.is_set()
 
     asyncio.run(run())
+
+
+def test_engram_async_prefetch_stream_overlap_and_collective_order():
+    """Verify Layer 1 and Layer 14 share one prefetch stream, record_stream, and wait_event before all_to_all."""
+    c = NS(
+        use_v2_model_runner=True,
+        model_config=NS(enforce_eager=True, hf_config=NS(model_type='deepseek_v41', engram_layer_ids=[1, 14], vision_n_layers=0)),
+        parallel_config=NS(prefill_context_parallel_size=8, decode_context_parallel_size=1,
+                           pipeline_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1,
+                           enable_dbo=False, enable_eplb=False),
+        engram_config=NS(cpu_offload=True, dp_shared_memory=False, embedding_across_dp=False, use_thp=False),
+        scheduler_config=NS(max_num_batched_tokens=8),
+    )
+    events_log = []
+
+    class FakeStream:
+        def __init__(self, device=None, name='prefetch'):
+            self.device = device
+            self.name = name
+        def synchronize(self):
+            pass
+        def wait_stream(self, other):
+            events_log.append(('wait_stream', self.name, other.name))
+        def wait_event(self, ev):
+            events_log.append(('wait_event', self.name, ev.name))
+
+    class FakeEvent:
+        _cnt = 0
+        def __init__(self):
+            FakeEvent._cnt += 1
+            self.name = f'ev{FakeEvent._cnt}'
+        def record(self, stream=None):
+            events_log.append(('record_event', self.name, getattr(stream, 'name', None)))
+
+    class FakeCudaTensor:
+        def __init__(self, t, tag='t'):
+            self._t = t
+            self.tag = tag
+            self.is_cuda = True
+            self.device = torch.device('cuda:0')
+            self.ndim = t.ndim
+            self.dtype = t.dtype
+            self.shape = t.shape
+        def contiguous(self):
+            return self
+        def record_stream(self, stream):
+            events_log.append(('record_stream', self.tag, stream.name))
+
+    main_stream = FakeStream(name='main')
+    created_streams = []
+
+    def make_stream(device=None):
+        s = FakeStream(device=device, name=f'prefetch_{len(created_streams)}')
+        created_streams.append(s)
+        return s
+
+    class FakeStreamCtx:
+        def __init__(self, s):
+            self.s = s
+        def __enter__(self):
+            events_log.append(('enter_stream', self.s.name))
+        def __exit__(self, *a):
+            events_log.append(('exit_stream', self.s.name))
+
+    pcp_group = NS(
+        world_size=8, rank_in_group=0, device_group=object(),
+        all_gather=lambda x, dim: (events_log.append(('all_gather', x.tag)), FakeCudaTensor(torch.zeros(8, 2, dtype=torch.int32), tag=f'gathered_{x.tag}'))[1],
+    )
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(e, 'get_current_vllm_config', return_value=c))
+        stack.enter_context(patch.object(e, 'get_pcp_group', return_value=pcp_group))
+        stack.enter_context(patch.object(e, 'active_prefill_pages', return_value=object()))
+        stack.enter_context(patch.object(e, 'get_forward_context', return_value=NS(batch_descriptor=NS(num_tokens=1))))
+        stack.enter_context(patch.object(e.torch.cuda, 'device', side_effect=lambda d: nullcontext()))
+        stack.enter_context(patch.object(e.native, '_engram_lookup_thresholds', return_value=(None, None)))
+        stack.enter_context(patch.object(e.torch.cuda, 'Stream', side_effect=make_stream))
+        stack.enter_context(patch.object(e.torch.cuda, 'Event', side_effect=FakeEvent))
+        stack.enter_context(patch.object(e.torch.cuda, 'current_stream', return_value=main_stream))
+        stack.enter_context(patch.object(e.torch.cuda, 'stream', side_effect=FakeStreamCtx))
+        stack.enter_context(patch.object(e, 'tensor_model_parallel_all_gather', lambda x, dim: x))
+
+        def record_rows(rows, stream):
+            events_log.append(('record_rows', tuple(rows.shape), stream.name))
+
+        stack.enter_context(patch.object(torch.Tensor, 'record_stream', record_rows))
+
+        def make_engram(idx):
+            obj = e.HcuV41PcpEngram.__new__(e.HcuV41PcpEngram)
+            obj.embed_tokens = NS(
+                cpu_offload=True, _packed=object(), _hcu_pcp_size=8, _hcu_pcp_rank=0,
+                n_hash_cols=2, part_n_hash_cols=1, dim=4, tp_size=1, dp_size=1,
+                lookup=lambda ids, rows, background=False: events_log.append(('lookup', idx, ids.tag, background, tuple(rows.shape))),
+            )
+            obj.staged_rows = torch.zeros(16, 1, 4, dtype=torch.bfloat16)
+            obj._prefetch_stream = None
+            obj._prefetch_done = None
+            obj._hcu_prepared = None
+            return obj
+
+        # Clear module helper caches from any prior run
+        e._engram_prefetch_streams().clear()
+        e._engram_prefetch_events().clear()
+        l1 = make_engram(1)
+        l14 = make_engram(14)
+        ids1 = FakeCudaTensor(torch.zeros(1, 2, dtype=torch.int32), tag='l1')
+        ids14 = FakeCudaTensor(torch.zeros(1, 2, dtype=torch.int32), tag='l14')
+
+        l1.prepare_embeddings(ids1)
+        l14.prepare_embeddings(ids14)
+        # Layers 1 and 14 share a stream and use independent completion events.
+        assert len(created_streams) == 1
+        assert l1._prefetch_stream is None and l1._prefetch_done is None
+        assert l14._prefetch_stream is None and l14._prefetch_done is None
+        assert not hasattr(l1, '_tra170_prefetch_done')
+        assert not hasattr(l14, '_tra170_prefetch_done')
+        events_map = e._engram_prefetch_events()
+        assert events_map[l1][0] is events_map[l14][0]
+
+        with patch.object(e.torch.distributed, 'all_to_all_single',
+                          side_effect=lambda out, src, group=None: events_log.append(('all_to_all', tuple(src.shape)))):
+            out1 = l1.embed(ids1)
+            out14 = l14.embed(ids14)
+            assert out1.shape == (1, 2, 4) and out14.shape == (1, 2, 4)
+        assert len(events_map) == 0
+        assert l1._prefetch_stream is None and l1._prefetch_done is None
+        assert l14._prefetch_stream is None and l14._prefetch_done is None
+
+    # Verify ordering: both all_gathers & background lookups before Layer 1 wait_event + all_to_all!
+    assert events_log == [
+        ('all_gather', 'l1'),
+        ('record_rows', (8, 1, 4), 'prefetch_0'),
+        ('wait_stream', 'prefetch_0', 'main'),
+        ('record_stream', 'gathered_l1', 'prefetch_0'),
+        ('enter_stream', 'prefetch_0'),
+        ('lookup', 1, 'gathered_l1', True, (8, 1, 4)),
+        ('exit_stream', 'prefetch_0'),
+        ('record_event', 'ev1', 'prefetch_0'),
+        ('all_gather', 'l14'),
+        ('record_rows', (8, 1, 4), 'prefetch_0'),
+        ('wait_stream', 'prefetch_0', 'main'),
+        ('record_stream', 'gathered_l14', 'prefetch_0'),
+        ('enter_stream', 'prefetch_0'),
+        ('lookup', 14, 'gathered_l14', True, (8, 1, 4)),
+        ('exit_stream', 'prefetch_0'),
+        ('record_event', 'ev2', 'prefetch_0'),
+        ('wait_event', 'main', 'ev1'),
+        ('all_to_all', (8, 1, 4)),
+        ('wait_event', 'main', 'ev2'),
+        ('all_to_all', (8, 1, 4)),
+    ]
+
+
+def test_engram_non_weakref_fallback_and_weakkey_cleanup():
+    """Non-weakref instances fall back to sync safely; weakref entries auto-clean on GC."""
+    import gc
+    c = NS(
+        use_v2_model_runner=True,
+        model_config=NS(enforce_eager=True, hf_config=NS(model_type='deepseek_v41', engram_layer_ids=[1], vision_n_layers=0)),
+        parallel_config=NS(prefill_context_parallel_size=8, decode_context_parallel_size=1,
+                           pipeline_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1,
+                           enable_dbo=False, enable_eplb=False),
+        engram_config=NS(cpu_offload=True, dp_shared_memory=False, embedding_across_dp=False, use_thp=False),
+        scheduler_config=NS(max_num_batched_tokens=8),
+    )
+
+    class SlotOnly:
+        __slots__ = ('embed_tokens', 'staged_rows', '_prefetch_stream', '_prefetch_done',
+                     '_hcu_prepared', '_group', '_prefetch_lookup', '_ready_rows')
+
+    class FakeCudaTensor:
+        def __init__(self, t):
+            self._t = t
+            self.is_cuda = True
+            self.device = torch.device('cuda:0')
+            self.ndim = t.ndim
+            self.dtype = t.dtype
+            self.shape = t.shape
+        def contiguous(self):
+            return self
+        def record_stream(self, stream):
+            pass
+
+    calls = []
+    pcp_group = NS(
+        world_size=8, rank_in_group=0, device_group=object(),
+        all_gather=lambda x, dim: FakeCudaTensor(torch.zeros(8, 2, dtype=torch.int32)),
+    )
+    e._engram_prefetch_streams().clear()
+    e._engram_prefetch_events().clear()
+
+    slot_obj = SlotOnly()
+    slot_obj.embed_tokens = NS(
+        cpu_offload=True, _packed=object(), _hcu_pcp_size=8, _hcu_pcp_rank=0,
+        n_hash_cols=2, part_n_hash_cols=1, dim=4, tp_size=1, dp_size=1,
+        lookup=lambda ids, rows, background=False: calls.append('bg' if background else 'sync'),
+    )
+    slot_obj.staged_rows = torch.zeros(16, 1, 4, dtype=torch.bfloat16)
+    slot_obj._prefetch_stream = slot_obj._prefetch_done = slot_obj._hcu_prepared = None
+    slot_obj._group = lambda: pcp_group
+    slot_obj._prefetch_lookup = lambda g: e.HcuV41PcpEngram._prefetch_lookup(slot_obj, g)
+    slot_obj._ready_rows = lambda n: slot_obj.staged_rows[:n]
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(e, 'get_current_vllm_config', return_value=c))
+        stack.enter_context(patch.object(e, 'get_pcp_group', return_value=pcp_group))
+        stack.enter_context(patch.object(e, 'active_prefill_pages', return_value=object()))
+        stack.enter_context(patch.object(e, 'get_forward_context', return_value=NS(batch_descriptor=NS(num_tokens=1))))
+        stack.enter_context(patch.object(e.native, '_engram_lookup_thresholds', return_value=(None, None)))
+        stack.enter_context(patch.object(e.torch.distributed, 'all_to_all_single', lambda out, src, group=None: None))
+        ids = FakeCudaTensor(torch.zeros(1, 2, dtype=torch.int32))
+        e.HcuV41PcpEngram.prepare_embeddings(slot_obj, ids)
+        out = e.HcuV41PcpEngram.embed(slot_obj, ids)
+        assert out.shape == (1, 2, 4)
+
+    assert calls == ['sync']
+    assert slot_obj._prefetch_stream is None and slot_obj._prefetch_done is None
+    assert not hasattr(slot_obj, '_tra170_prefetch_done')
+    assert len(e._engram_prefetch_events()) == 0
+
+    # Also verify weakref GC cleans dangling prepare entries without embed()
+    from contextlib import nullcontext
+    temp_obj = e.HcuV41PcpEngram.__new__(e.HcuV41PcpEngram)
+    temp_obj.embed_tokens = slot_obj.embed_tokens
+    temp_obj.staged_rows = slot_obj.staged_rows
+    temp_obj._prefetch_stream = temp_obj._prefetch_done = temp_obj._hcu_prepared = None
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(e, 'get_current_vllm_config', return_value=c))
+        stack.enter_context(patch.object(e, 'get_pcp_group', return_value=pcp_group))
+        stack.enter_context(patch.object(e, 'active_prefill_pages', return_value=object()))
+        stack.enter_context(patch.object(e, 'get_forward_context', return_value=NS(batch_descriptor=NS(num_tokens=1))))
+        stack.enter_context(patch.object(torch.Tensor, 'record_stream', lambda rows, stream: None))
+        stack.enter_context(patch.object(e.torch.cuda, 'device', side_effect=lambda d: nullcontext()))
+        stack.enter_context(patch.object(e.torch.cuda, 'Stream', return_value=NS(
+            device=torch.device('cuda:0'), wait_stream=lambda s: None,
+            synchronize=lambda: calls.append('drain'))))
+        stack.enter_context(patch.object(e.torch.cuda, 'Event', return_value=NS(record=lambda s: None)))
+        stack.enter_context(patch.object(e.torch.cuda, 'current_stream', return_value=NS()))
+        stack.enter_context(patch.object(e.torch.cuda, 'stream', side_effect=lambda s: nullcontext()))
+        stack.enter_context(patch.object(e.native, '_engram_lookup_thresholds', return_value=(None, None)))
+        temp_obj.prepare_embeddings(FakeCudaTensor(torch.zeros(1, 2, dtype=torch.int32)))
+        assert len(e._engram_prefetch_events()) == 1
+        assert temp_obj._prefetch_stream is None and temp_obj._prefetch_done is None
+    del temp_obj
+    gc.collect()
+    assert calls == ['sync', 'bg', 'drain']
+    assert len(e._engram_prefetch_events()) == 0
 
 
 def test_cache_page_count_cache_fallback_and_stop_iteration():

@@ -406,5 +406,115 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.worker.fetch_finished_sending_reqs(), set())
 
 
+class Rows:
+    shape = (8, 2)
+    device = NS(type='cuda', index=0)
+    is_cuda = True
+
+    def __init__(self):
+        self.record_stream = Mock()
+
+    def __getitem__(self, key):
+        return self
+
+
+class PrefetchTests(unittest.TestCase):
+    def setUp(self):
+        self.rows, self.gathered = Rows(), Rows()
+        self.stream = Mock(device=self.gathered.device)
+        self.main, self.done = Mock(), Mock()
+        cuda = NS(device=lambda d: nullcontext(), Stream=Mock(return_value=self.stream), Event=Mock(return_value=self.done),
+                  current_stream=Mock(return_value=self.main), stream=lambda s: nullcontext())
+        self.group = NS(world_size=8, rank_in_group=0, all_gather=Mock(return_value=self.gathered))
+        class NativeEngram:
+            def prepare_embeddings(layer, ids):
+                self.stream.wait_stream(self.main)
+                ids.record_stream(self.stream)
+                layer.embed_tokens.lookup(ids, layer.staged_rows, background=True)
+                layer._prefetch_done.record(layer._prefetch_stream)
+
+            def _finish_prefetch(layer, done):
+                self.main.wait_event(done)
+
+        self.module = load_definitions('v41_engram', {
+            'HcuV41PcpEngram', '_engram_prefetch_streams', '_engram_prefetch_events',
+            '_engram_prefetch_stream', '_wait_prefetch', '_drain_prefetch',
+        }, native=NS(Engram=NativeEngram, _engram_lookup_thresholds=lambda dev: (None, None)), weakref=weakref, torch=NS(cuda=cuda, int32='int32'),
+            _embedding_factory=lambda: None, get_pcp_group=Mock(return_value=self.group),
+            active_prefill_pages=object, logger=Mock(),
+            get_forward_context=lambda: NS(batch_descriptor=NS(num_tokens=1)))
+        self.layer = object.__new__(self.module.HcuV41PcpEngram)
+        self.layer.staged_rows = self.rows
+        self.layer.embed_tokens = NS(_packed=Rows(), cpu_offload=True, n_hash_cols=2,
+                                     _hcu_pcp_size=8, _hcu_pcp_rank=0, lookup=Mock())
+        self.ids = NS(ndim=2, shape=(1, 2), dtype='int32', contiguous=Mock())
+        self.events = self.module._engram_prefetch_events()
+
+    def test_abandoned_prepare_drain_holds_mapped_table(self):
+        self.layer.prepare_embeddings(self.ids)
+        self.rows.record_stream.assert_called_once_with(self.stream)
+        self.gathered.record_stream.assert_called_once_with(self.stream)
+        self.stream.synchronize.assert_not_called()
+        packed = weakref.ref(self.layer.embed_tokens._packed)
+        alive = []
+        self.stream.synchronize.side_effect = lambda: alive.append(packed() is not None)
+        del self.layer
+        gc.collect()
+        self.assertEqual(alive, [True])
+        self.assertIsNone(packed())
+        self.assertEqual(len(self.events), 0)
+
+    def test_failed_teardown_retains_mapped_storage(self):
+        self.layer.prepare_embeddings(self.ids)
+        packed = weakref.ref(self.layer.embed_tokens._packed)
+        self.stream.synchronize.side_effect = RuntimeError('device error')
+        del self.layer
+        gc.collect()
+        self.assertIsNotNone(packed())
+        self.module.logger.exception.assert_called_once()
+        self.assertFalse(self.events)
+
+    def test_repeat_prepare_then_bad_shape(self):
+        self.layer.prepare_embeddings(self.ids)
+        self.layer.prepare_embeddings(self.ids)
+        self.main.wait_event.assert_called_once_with(self.done)
+        with self.assertRaises(ValueError):
+            self.layer.embed(NS(ndim=2, shape=(2, 2)))
+        self.assertEqual(self.main.wait_event.call_count, 2)
+        self.assertEqual(len(self.events), 0)
+        self.stream.synchronize.assert_not_called()
+
+    def test_group_change_consumes_event_before_validation(self):
+        self.layer.prepare_embeddings(self.ids)
+        self.group.rank_in_group = 1
+        with self.assertRaisesRegex(RuntimeError, 'membership'):
+            self.layer.embed(self.ids)
+        self.main.wait_event.assert_called_once_with(self.done)
+        self.assertEqual(len(self.events), 0)
+
+    def test_launch_error_drains_stream(self):
+        self.layer.embed_tokens.lookup.side_effect = ValueError('launch')
+        with self.assertRaisesRegex(ValueError, 'launch'):
+            self.layer.prepare_embeddings(self.ids)
+        self.stream.synchronize.assert_called_once_with()
+        self.assertIsNone(self.layer._prefetch_stream)
+        self.assertIsNone(self.layer._prefetch_done)
+        self.assertIsNone(self.layer._hcu_prepared)
+        self.assertEqual(len(self.events), 0)
+
+    def test_event_record_error_and_failed_drain_block_reuse(self):
+        self.done.record.side_effect = RuntimeError('record')
+        self.stream.synchronize.side_effect = RuntimeError('drain')
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'drain'):
+                self.layer.prepare_embeddings(self.ids)
+        self.layer.embed_tokens.lookup.assert_called_once()
+        self.assertIn(self.layer, self.events)
+        self.stream.synchronize.side_effect = None
+        self.done.record.side_effect = None
+        self.layer.prepare_embeddings(self.ids)
+        self.assertEqual(self.layer.embed_tokens.lookup.call_count, 2)
+
+
 if __name__ == '__main__':
     unittest.main()
