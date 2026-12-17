@@ -104,7 +104,20 @@ def analyze(folder, run, reference, *, tag=TAG, grid_x=192):
         require(match, 'unexpected P step')
         requests, tokens = map(int,match.groups())
         rows = data[0][s*41]['rows']
-        require(tokens<=rows*16<tokens+32*requests,'PCP padding outside expected range')
+        if folder.parent.name.startswith(('fix_p4gmap_','fix_p4goff_')):
+            # A rank with the most work needs at least ceil(tokens/16) rows.
+            # Zigzag splitting adds <32 rows per request across the PCP group.
+            # Only accept a measured width from this trial's explicit capture list.
+            import json as _json
+            argv=_json.loads((folder.parent/'state.json').read_bytes())['argv']
+            cfg=_json.loads(argv[argv.index('--compilation-config')+1])
+            widths=cfg['cudagraph_capture_sizes']
+            require(cfg['cudagraph_mode']=='PIECEWISE' and rows in widths and rows*16>=tokens,
+                    'unverified capture width')
+            previous=max((x for x in widths if x<rows),default=0)
+            require(previous*16<tokens+32*requests, 'padded past the next capture')
+        else:
+            require(tokens<=rows*16<tokens+32*requests,'PCP padding outside expected range')
         if ref:
             require(int(ref['pcp_padded_rows'])==rows and int(ref['requests'])==requests
                     and int(ref['tokens'])==tokens,'independent shape check')
