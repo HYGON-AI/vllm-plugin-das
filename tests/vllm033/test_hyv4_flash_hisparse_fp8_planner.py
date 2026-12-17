@@ -32,20 +32,15 @@ def model_geometry():
 @unittest.skipUnless(find_spec("vllm") and find_spec("hcu_vllm_das"),
                      "requires installed Core033 and Plugin")
 class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
-    def test_64k_dfly_fp8_plan_preserves_cache_geometry(self):
+    def _make_case(self):
         import torch
         from vllm.config import AttentionConfig, CacheConfig, KVTransferConfig, VllmConfig
         from vllm.config import set_current_vllm_config
         from vllm.config.attention import HiSparseConfig
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import connector
         from vllm.model_executor.layers.attention import MLAAttention
-        from vllm.v1.core import kv_cache_config_builder, kv_cache_planning
-        from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+        from vllm.v1.core import kv_cache_planning
         from vllm.v1.hisparse import layout
-        from vllm.v1.kv_cache_interface import (
-            CircularBufferSpec, HiSparseHotSpec, HiSparseResidentSpec,
-            KVCacheGroupRole, SlidingWindowMLASpec, UniformTypeKVCacheSpecs,
-        )
         from vllm.v1.worker.utils import customize_attention_spec
         from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
         from hcu_vllm_das.models.hy_v4_flash.indexpool_cache import IndexPoolCache
@@ -125,6 +120,37 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             name: customize_attention_spec(layer.get_attn_backend(), layer.get_kv_cache_spec(config))
             for name, layer in layers.items()
         }
+        return config, builder_cls(), layers, specs, source_names, window_names
+
+    @patch.dict(os.environ)
+    def test_indexpool_packing_is_opt_in(self):
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+
+        os.environ.pop("HY4_HISPARSE_INDEX_PAGES", None)
+        config, builder, layers, specs, _, _ = self._make_case()
+        worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
+        with patch.object(planner, "_validate_owned", return_value=None):
+            original = builder.get_kv_cache_groups(config, worker_specs)
+            os.environ["HY4_HISPARSE_INDEX_PAGES"] = "1"
+            explicit = builder.get_kv_cache_groups(config, worker_specs)
+        self.assertEqual(original, explicit)
+        indexer, = (g for g in original if g.role.name == "HISPARSE_INDEXER")
+        self.assertEqual(indexer.kv_cache_spec.block_size, 256)
+
+    @patch.dict(os.environ, {"HY4_HISPARSE_INDEX_PAGES": "1"})
+    def test_64k_dfly_fp8_plan_preserves_cache_geometry(self):
+        import torch
+        from vllm.v1.core import kv_cache_config_builder, kv_cache_planning
+        from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+        from vllm.v1.hisparse import layout
+        from vllm.v1.kv_cache_interface import (
+            CircularBufferSpec, HiSparseHotSpec, HiSparseResidentSpec,
+            KVCacheGroupRole, SlidingWindowMLASpec, UniformTypeKVCacheSpecs,
+        )
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+        from hcu_vllm_das.models.hy_v4_flash.swa import FlashSWABackend
+
+        config, builder, layers, specs, source_names, window_names = self._make_case()
         # Keep the unpacked placement as a reference for the memory boundary.
         # HiSparse is selected by the public connector/config; the retired
         # environment flag is not a gate.
@@ -132,7 +158,6 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
         # Exercise the external connector's builder and Core's cross-worker planner.
         # Config admission and process-wide installation are outside this CPU test.
-        builder = builder_cls()
         worker_budgets = [12 << 30] * 4
         worker_maps = [dict(worker_specs) for _ in worker_budgets]
         with (patch.object(planner, "_can_pack_graph_indexpool", return_value=False),
@@ -225,6 +250,82 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
         self.assertEqual(set(window_tensor.layers), window_names)
         self.assertEqual((window_tensor.layer_stride, window_tensor.block_stride), (41984, 1385472))
         self._assert_four_context_plan(config, worker_specs, plan)
+
+    @patch.dict(os.environ, {"HY4_HISPARSE_INDEX_PAGES": "8"})
+    def test_eight_page_indexpool_uses_original_kernel_pages(self):
+        from copy import copy
+        from dataclasses import replace
+        import torch
+        from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+        from vllm.v1.kv_cache_interface import KVCacheGroupRole
+        from vllm.v1.worker.utils import AttentionGroup, allocate_kv_cache
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+        from hcu_vllm_das.models.hy_v4_flash.indexpool_cache import IndexPoolBackend
+
+        config, builder, layers, specs, _, _ = self._make_case()
+        worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
+        with patch.object(planner, "_validate_owned", return_value=None):
+            groups = builder.get_kv_cache_groups(config, worker_specs)
+            plan = builder.get_kv_cache_config_from_groups(config, groups, 7)
+        (group,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
+        names = group.layer_names
+        self.assertEqual(len(names), 12)
+        self.assertEqual(worker_specs[names[0]].block_size, 256)
+        self.assertEqual(group.kv_cache_spec.block_size, 2048)
+        self.assertEqual(resolve_kv_cache_block_sizes(plan, config), (2048, 64))
+        self.assertEqual((plan.hisparse_host_block_stride, plan.hisparse_host_num_blocks),
+                         (503808, 4262))
+        (tensor,) = [t for t in plan.kv_cache_tensors if names[0] in t.layers]
+        self.assertEqual((tensor.layer_stride, tensor.block_stride), (8 * 8448, 1385472))
+
+        # Write all 96 per-block pages via Core's actual worker views. Reorder
+        # block IDs so a dense mapping cannot accidentally pass this check.
+        device = copy(plan)
+        device.kv_cache_tensors = [t for t in plan.kv_cache_tensors if not t.host_resident]
+        caches = allocate_kv_cache(
+            device, torch.device("cpu"), config.cache_config.get_resolved_kv_cache_layout(),
+            [g.kv_cache_spec.block_size for g in groups],
+        )
+        ag = AttentionGroup(IndexPoolBackend, names, group.kv_cache_spec.first_spec,
+                            groups.index(group))
+        ag.create_metadata_builders(config, "cpu", kernel_block_size=2048)
+        # Binding the views sets the physical page stride on AttentionGroup.
+        views = [ag.map_kv_cache_to_kernel_blocks(caches[name]) for name in names]
+        self.assertEqual(ag.kernel_block_stride, 164)
+        ids = torch.tensor([[6, 1, 5], [3, 4, 2]], dtype=torch.int32)
+        slots = ag.map_to_kernel_block_table(ids).reshape(-1, 8)
+        expected = ids.reshape(-1, 1) * 164 + torch.arange(8)
+        self.assertTrue(torch.equal(slots, expected))
+        raw = torch.empty(0, dtype=torch.uint8).set_(
+            caches[names[0]].untyped_storage(), 0, (7, 164, 8448), (1385472, 8448, 1))
+        raw.zero_()
+        for layer, view in enumerate(views):
+            for page in range(8):
+                view[slots[:, page].long()] = layer * 8 + page + 1
+        self.assertTrue((raw[1:, :96] == torch.arange(1, 97)[None, :, None]).all())
+        self.assertFalse(raw[0].any())  # null block
+        self.assertFalse(raw[:, 96:].any())  # unrelated pages
+
+        for bad in (replace(tensor, layer_stride=8448),
+                    replace(tensor, block_stride=tensor.block_stride - 1),
+                    replace(tensor, size=6 * tensor.block_stride)):
+            broken = replace(plan, kv_cache_tensors=[bad])
+            with self.assertRaisesRegex(ValueError, "Invalid physical storage"):
+                planner._check_indexpool_storage(broken)
+
+    def test_indexpool_packing_requires_qualified_geometry(self):
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+
+        config, _, layers, specs, _, _ = self._make_case()
+        with patch.dict(os.environ, {"HY4_HISPARSE_INDEX_PAGES": "2"}):
+            with self.assertRaisesRegex(ValueError, "must be 1 or 8"):
+                planner._resolve_indexpool_specs(config, specs, layers)
+        with patch.dict(os.environ, {"HY4_HISPARSE_INDEX_PAGES": "8"}):
+            for guard in (patch.object(config.cache_config, "enable_prefix_caching", True),
+                          patch.object(config.parallel_config, "tensor_parallel_size", 2),
+                          patch.object(planner, "_can_pack_graph_indexpool", return_value=False)):
+                with guard, self.assertRaisesRegex(ValueError, "requires the 12-layer"):
+                    planner._resolve_indexpool_specs(config, specs, layers)
 
     def _assert_four_context_plan(self, config, worker_specs, legacy):
         from copy import deepcopy

@@ -1,5 +1,46 @@
 # HY4 Flash HiSparse on HCU: experimental integration
 
+## Optional IndexPool packing on the v0.33 HCU graph path
+
+The HCU plugin has a separate TP4 graph path for HY4 Flash. It uses
+`HCUHiSparseConnector` from
+`hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat`, explicit
+`hisparse_config`, `fp8_ds_mla`, DFly5, `FULL_AND_PIECEWISE` and disabled
+prefix caching. On gfx938 (64 CU), use an adapter with the HIP HiSparse
+residency provider and AITER MOE_C W4A8 configurations for this device and
+model geometry. The provider checks both target and draft workspace limits.
+
+To try packing, set this in the launch environment of all processes before
+starting the service. Restart with the variable unset or set to `1` to restore
+the original layout.
+
+```bash
+export HY4_HISPARSE_INDEX_PAGES=8
+```
+
+The planner accepts `1` (default) and `8`. The eight-page option requires
+12 matching FP8 indexed layers with four tokens per compressed state and
+a kernel page of 64 states (8,448 bytes). Each layer uses eight adjacent
+kernel pages in the same physical block. The kernel page, tail ring and
+host KV pool are unchanged. Check the startup log for
+`HY4_INDEX_PACK pages=8` and `manager_tokens=2048`.
+
+| IndexPool per request | Default | Eight pages |
+| --- | ---: | ---: |
+| Input tokens per manager block | 256 | 2,048 |
+| Indexer payload per block across 12 layers (bytes) | 101,376 | 811,008 |
+| Manager blocks for 143,360 input tokens | 560 | 70 |
+
+These counts exclude generation and other cache groups. Short sequences can
+leave part of the final block unused. Measure end-to-end concurrency and
+latency separately for the intended workload.
+
+The design follows the [vLLM v0.35 HiSparse layout](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/hisparse/layout.py#L235-L266)
+with a fixed page count for this v0.33 geometry. The integration notes below
+describe the earlier direct-connector work.
+
+## Historical integration notes
+
 **Status: Draft; plugin model/installation/Graph not qualified.** This is a separate
 HiSparse workstream, stacked on the Flash and Channel W4A8 support changes.
 Existing DFly inference without HiSparse remains unchanged.
