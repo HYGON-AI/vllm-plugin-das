@@ -16,13 +16,19 @@ import torch
 
 
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
-_ARGUMENTS = frozenset((
-    'hidden_states', 'w1', 'w2', 'topk_weights', 'topk_ids', 'activation',
-    'apply_router_weight_on_input', 'use_fp8_w8a8', 'use_int8_w8a8',
-    'use_int8_w8a16', 'use_int4_w4a16', 'per_channel_quant',
-    'global_num_experts', 'expert_map', 'w1_scale', 'w2_scale',
-    'w1_zp', 'w2_zp', 'a1_scale', 'a2_scale', 'block_shape',
-))
+# Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
+# A '?' here means that we actually pass None, so nullability is mandatory.
+_BASE_TYPES = {
+    **dict.fromkeys(('hidden_states', 'w1', 'w2', 'topk_weights', 'topk_ids',
+                     'expert_map', 'w1_scale', 'w2_scale'), 'Tensor'),
+    **dict.fromkeys(('apply_router_weight_on_input', 'use_fp8_w8a8', 'use_int8_w8a8',
+                     'use_int8_w8a16', 'use_int4_w4a16', 'per_channel_quant'), 'bool'),
+    **dict.fromkeys(('w1_zp', 'w2_zp', 'a1_scale', 'a2_scale'), 'Tensor?'),
+    'activation': 'str',
+    'global_num_experts': 'int',
+    'block_shape': 'int[]?',
+}
+_ARGUMENTS = frozenset(_BASE_TYPES)
 _OPTIONAL_ARGUMENTS = {
     'output_dtype': None, 'inplace': False, 'is_gated': None, 'b1': None,
     'b2': None, 'use_int4_w4a8': False, 'no_combine': False,
@@ -114,15 +120,44 @@ def _guard_signature(function):
     schema = torch.ops.boltops.fused_experts_impl.default._schema
     if schema.name != 'boltops::fused_experts_impl':
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported dispatcher schema')
+    if len(schema.returns) != 1 or schema.returns[0].type.kind() != 'TensorType':
+        raise RuntimeError('BoltOps fused_experts_impl must return a single Tensor')
     return inspect.Signature([
         inspect.Parameter(argument.name,
             inspect.Parameter.KEYWORD_ONLY if argument.kwarg_only
             else inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            annotation=argument.type,
+            # The erased dispatcher type also reports ScalarType as int.
+            annotation=getattr(argument, 'real_type', argument.type),
             default=argument.default_value if argument.has_default_value()
             else inspect.Parameter.empty)
         for argument in schema.arguments
     ])
+
+
+def _dispatcher_type(annotation):
+    kind = annotation.kind()
+    if kind == 'OptionalType':
+        return _dispatcher_type(annotation.getElementType()) + '?'
+    if kind == 'ListType':
+        return _dispatcher_type(annotation.getElementType()) + '[]'
+    if kind in ('IntType', 'SymIntType'):
+        return 'int'
+    return {'TensorType': 'Tensor', 'StringType': 'str', 'BoolType': 'bool'}.get(
+        kind, str(annotation))
+
+
+def _check_dispatcher_arguments(parameters):
+    # Signature.bind checks names only. Torch can silently coerce 256 to True
+    # for a bool global_num_experts, so check before a graph or first ASM miss.
+    for name, expected in _BASE_TYPES.items():
+        actual = _dispatcher_type(parameters[name].annotation)
+        accepted = (expected,) if expected.endswith('?') else (expected, expected + '?')
+        if actual in accepted:
+            continue
+        raise RuntimeError(
+            f'BoltOps fused_experts_impl has an unsupported type for {name}: '
+            f'expected {" or ".join(accepted)}, got {actual}'
+        )
 
 
 def _deferred_option_type(annotation):
@@ -180,6 +215,8 @@ def validate_abi(function):
         signature.bind(**dict.fromkeys(_ARGUMENTS))
     except TypeError as error:
         raise RuntimeError('BoltOps fused_experts_impl requires unsupported arguments') from error
+    if dispatcher:
+        _check_dispatcher_arguments(parameters)
     options = {}
     for name, value in _OPTIONAL_ARGUMENTS.items():
         if name not in parameters:

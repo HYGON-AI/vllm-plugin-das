@@ -15,6 +15,19 @@ from hcu_vllm_das.moe import minimax_int8_boltops as owner
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
 
+# Independent of the provider's expected types. Exercise the public dispatcher
+# with the same positional order and optional tensors as the production call.
+BASE_FIELDS = (
+    'Tensor hidden_states', 'Tensor w1', 'Tensor w2', 'Tensor topk_weights',
+    'Tensor topk_ids', 'str activation', 'bool apply_router_weight_on_input',
+    'bool use_fp8_w8a8', 'bool use_int8_w8a8', 'bool use_int8_w8a16',
+    'bool use_int4_w4a16', 'bool per_channel_quant', 'int global_num_experts',
+    'Tensor? expert_map', 'Tensor? w1_scale', 'Tensor? w2_scale',
+    'Tensor? w1_zp', 'Tensor? w2_zp', 'Tensor? a1_scale', 'Tensor? a2_scale',
+    'int[]? block_shape',
+)
+
+
 @pytest.fixture
 def discovery(monkeypatch):
     from functools import cache
@@ -370,14 +383,12 @@ def guarded_function(monkeypatch):
 def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kwargs(
         monkeypatch, guarded_function):
     function = guarded_function
-    schema = SimpleNamespace(name='boltops::fused_experts_impl', arguments=[
-        SimpleNamespace(name=name, kwarg_only=False, default_value=None, type=None,
-                        has_default_value=lambda: False) for name in sorted(owner._ARGUMENTS)])
+    prefix = 'boltops::fused_experts_impl(' + ', '.join(BASE_FIELDS)
+    default = SimpleNamespace(_schema=torch._C.parse_schema(prefix + ') -> Tensor'))
     monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(
-        fused_experts_impl=SimpleNamespace(default=SimpleNamespace(_schema=schema))))
+        fused_experts_impl=SimpleNamespace(default=default)))
     owner.validate_abi(function)
-    schema.arguments.append(SimpleNamespace(name='unknown', kwarg_only=False, type=None,
-                            default_value=None, has_default_value=lambda: True))
+    default._schema = torch._C.parse_schema(prefix + ', bool unknown=False) -> Tensor')
     with pytest.raises(RuntimeError, match='unsupported ABI'):
         owner.validate_abi(function)
     foreign = FunctionType(function.__code__, dict(function.__globals__), closure=function.__closure__)
@@ -488,8 +499,7 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
 
     names = sorted(owner._ARGUMENTS)
     if guarded is True:
-        fields = ', '.join('Tensor ' + name if name in ('hidden_states', 'topk_weights')
-                           else 'Any ' + name for name in names)
+        fields = ', '.join(BASE_FIELDS)
         schema = torch._C.parse_schema('boltops::fused_experts_impl(' + fields +
             ', bool inplace=True, bool no_combine=True, float routed_scaling_factor=2.) -> Tensor')
         kernel.default = SimpleNamespace(_schema=schema)
@@ -534,14 +544,8 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     assert torch.equal(output, original * weights.sum(1, keepdim=True))
 
 
-@pytest.mark.parametrize('declaration,refused', [
-    ('bool is_gated=True', 'is_gated'),
-    ('float gemm1_limit=0.', 'gemm1_limit'),
-    ('float? gemm1_limit=None', None),
-    ('bool routed_scaling_factor=True', 'routed_scaling_factor'),
-])
-def test_dispatcher_checks_pinned_types_before_fallback(
-        monkeypatch, tmp_path, discovery, guarded_function, declaration, refused):
+@pytest.fixture
+def dispatcher_module(monkeypatch, tmp_path, discovery, guarded_function):
     root = tmp_path / 'boltops'
     root.mkdir()
     (root / '__init__.py').touch()
@@ -551,16 +555,57 @@ def test_dispatcher_checks_pinned_types_before_fallback(
     (root / 'kernel.py').touch()
     module.fused_experts_impl = guarded_function
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
-    fields = ['Tensor hidden_states'] + [
-        'Any ' + name for name in sorted(owner._ARGUMENTS - {'hidden_states'})]
+
+
+@pytest.mark.parametrize('field,actual', [
+    ('activation', 'int'), ('global_num_experts', 'bool'),
+    ('global_num_experts', 'ScalarType'), ('use_int8_w8a8', 'int'),
+    ('apply_router_weight_on_input', 'float'), ('topk_ids', 'int[]'),
+    ('expert_map', 'bool?'), ('w1_scale', 'float?'), ('w2_scale', 'Any'),
+    ('a1_scale', 'Tensor'), ('a2_scale', 'Tensor'),
+    ('w1_zp', 'Tensor'), ('w2_zp', 'Tensor'),
+    ('block_shape', 'int[]'), ('block_shape', 'bool[]?'),
+])
+def test_dispatcher_base_drift_refused_during_prepare(dispatcher_module, field, actual):
+    fields = {name: kind for kind, name in (item.split() for item in BASE_FIELDS)}
+    expected = fields[field]
+    fields[field] = actual
+    signature = ', '.join(f'{kind} {name}' for name, kind in fields.items())
+    calls = []
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        library.define(f'fused_experts_impl({signature}) -> Tensor')
+        library.impl('fused_experts_impl', lambda *args: calls.append(args), 'CPU')
+        with pytest.raises(RuntimeError, match='unsupported type for ' + field) as error:
+            owner.prepare()
+        assert f'expected {expected.rstrip("?")}' in str(error.value)
+        assert str(error.value).endswith(f'got {actual}')
+        assert not calls
+
+
+@pytest.mark.parametrize('returns', ['bool', 'Tensor?', '(Tensor, Tensor)'])
+def test_dispatcher_rejects_incompatible_result_before_launch(dispatcher_module, returns):
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        library.define('fused_experts_impl(' + ', '.join(BASE_FIELDS) + ') -> ' + returns)
+        with pytest.raises(RuntimeError, match='single Tensor'):
+            owner.prepare()
+
+
+@pytest.mark.parametrize('declaration,refused', [
+    ('bool is_gated=True', 'is_gated'),
+    ('float gemm1_limit=0.', 'gemm1_limit'),
+    ('float? gemm1_limit=None', None),
+    ('bool routed_scaling_factor=True', 'routed_scaling_factor'),
+])
+def test_dispatcher_checks_pinned_types_before_fallback(dispatcher_module, declaration, refused):
     received = []
 
-    def kernel(hidden_states, *args, gemm1_limit=None):
-        received.append(args[len(fields) - 1] if len(args) >= len(fields) else gemm1_limit)
-        return hidden_states.clone()
+    def kernel(*args):
+        names = [item.split()[1] for item in BASE_FIELDS] + ['gemm1_limit']
+        received.append(dict(zip(names, args)))
+        return args[0].clone()
 
     with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
-        library.define('fused_experts_impl(' + ', '.join([*fields, declaration]) + ') -> Tensor')
+        library.define('fused_experts_impl(' + ', '.join([*BASE_FIELDS, declaration]) + ') -> Tensor')
         library.impl('fused_experts_impl', kernel, 'CPU')
         if refused:
             with pytest.raises(RuntimeError, match='unsupported type for ' + refused):
@@ -569,10 +614,19 @@ def test_dispatcher_checks_pinned_types_before_fallback(
             return
         prepared = owner.prepare()
         hidden = torch.ones(2, 4)
-        output = dispatch._triton_fallback(hidden_states=hidden, w1=None, w2=None,
-            topk_weights=None, topk_ids=None, activation='silu', global_num_experts=256,
-            expert_map=None, quant_config=quant_config(), implementation=prepared)
-        assert received == [None]
+        quant = quant_config()
+        quant.w1_scale, quant.w2_scale = torch.ones(1), torch.ones(1)
+        output = dispatch._triton_fallback(
+            hidden_states=hidden, w1=torch.ones(1, dtype=torch.int8),
+            w2=torch.ones(1, dtype=torch.int8), topk_weights=torch.ones(2, 1),
+            topk_ids=torch.zeros(2, 1, dtype=torch.int32), activation='silu',
+            global_num_experts=256, expert_map=torch.arange(256, dtype=torch.int32),
+            quant_config=quant, implementation=prepared,
+        )
+        call, = received
+        assert call['global_num_experts'] == 256 and call['activation'] == 'silu'
+        assert call['use_int8_w8a8'] is True and call['per_channel_quant'] is True
+        assert call['block_shape'] is None and call.get('gemm1_limit') is None
         assert torch.equal(output, hidden)
 
 

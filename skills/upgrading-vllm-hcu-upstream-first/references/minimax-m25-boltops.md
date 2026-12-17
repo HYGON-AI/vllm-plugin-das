@@ -43,7 +43,12 @@ activations and router-weight-on-input before this selection.
 `moe/minimax_int8_boltops.py` checks the audited vendor callable ABI and binds
 the callable/module/PID. The observed `torch_compile_guard` hides its original
 signature behind `*args/**kwargs`: admit only the actual wrapper code/global
-owner and expected closure, then validate the typed dispatcher schema. Do not
+owner and expected closure, then validate the typed dispatcher schema.
+Before the first launch, check every input type and require one Tensor result.
+The expert count must remain an integer, the activation a string and the
+quantization flags booleans. Zero points, activation scales and block shape
+must accept the explicit nulls used by dynamic, symmetric channel INT8.
+Keep this check scoped to the selected fallback during preparation. Do not
 accept arbitrary generic wrappers or bypass the vendor custom op. Bind the
 audited options present in either signature explicitly, including `inplace=False`,
 `no_combine=False` and `routed_scaling_factor=1.0`, regardless of vendor defaults.
