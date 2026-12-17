@@ -351,15 +351,16 @@ def test_execution_keeps_construction_owner_after_config_context_exits(monkeypat
 
 @pytest.mark.skipif(torch.version.hip is None or not torch.cuda.is_available(),
                     reason="Requires ROCm FP8 and GPU graph capture")
-def test_masked_activation_matches_native_with_new_graph_routing():
+@pytest.mark.parametrize("width,reference_width", [(1280, 1536), (1536, 1536), (2048, 3072)])
+def test_masked_activation_matches_native_with_new_graph_routing(width, reference_width):
     from vllm_hcu.model_executor.layers.fused_moe.ep_fused_moe import (
         ep_masked_swiglustep_quant_deepgemm,
         ep_swiglustep_quant,
     )
 
-    source = torch.randn((3, 8, 3072), dtype=torch.bfloat16, device="cuda") * 12
+    source = torch.randn((3, 8, 2 * width), dtype=torch.bfloat16, device="cuda") * 12
     counts = torch.tensor([0, 2, 8], dtype=torch.int32, device="cuda")
-    q = torch.empty((3, 8, 1536), dtype=torch.float8_e4m3fn, device="cuda")
+    q = torch.empty((3, 8, width), dtype=torch.float8_e4m3fn, device="cuda")
     scale = torch.empty((3, 8, 1), device="cuda")
 
     def launch():
@@ -375,16 +376,27 @@ def test_masked_activation_matches_native_with_new_graph_routing():
         launch()
     for lengths in ([0, 2, 8], [8, 3, 0]):
         source.normal_().mul_(12)
+        q.view(torch.uint8).fill_(97)
+        scale.fill_(-1)
         counts.copy_(torch.tensor(lengths, dtype=torch.int32, device="cuda"))
         stream.wait_stream(torch.cuda.current_stream())
         graph.replay()
         torch.cuda.current_stream().wait_stream(stream)
         valid = torch.cat([source[e, :n] for e, n in enumerate(lengths) if n])
         rows = valid.shape[0]
+        # The native kernel requires three equal power-of-two chunks.
+        # Pad gate and up separately so the products and row maxima are unchanged.
+        if reference_width != width:
+            valid = torch.nn.functional.pad(
+                valid.view(rows, 2, width), (0, reference_width - width)
+            ).view(rows, 2 * reference_width)
         expected_q, expected_scale = ep_swiglustep_quant(
             valid, torch.ones(rows, device="cuda"),
             torch.tensor([rows], dtype=torch.int32, device="cuda"), rows)
         actual_q = torch.cat([q[e, :n] for e, n in enumerate(lengths) if n])
         actual_scale = torch.cat([scale[e, :n] for e, n in enumerate(lengths) if n])
-        assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8)[:, :width])
         torch.testing.assert_close(actual_scale, expected_scale, rtol=0, atol=0)
+        for expert, count in enumerate(lengths):
+            assert (q[expert, count:].view(torch.uint8) == 97).all()
+            assert (scale[expert, count:] == -1).all()

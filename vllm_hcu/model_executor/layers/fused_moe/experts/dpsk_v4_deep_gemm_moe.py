@@ -623,7 +623,13 @@ class DeepEPDeepGemmMaskedExperts(DeepEPDeepGemmContiguousExperts):
         max_tokens = self.max_num_tokens * self.num_dispatchers
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         workspace13 = (local_num_experts, max_tokens, max(K, activation_out_dim))
-        workspace2 = (local_num_experts, max_tokens, max(N, K))
+        workspace2_width = max(N, K)
+        if activation == MoEActivation.SWIGLUSTEP:
+            # G1's BF16 result stays live while producing D FP8 bytes and
+            # an aligned FP32 scale per row. G2 writes to workspace13.
+            activation_bytes = ((activation_out_dim + 3) // 4) * 4 + 4
+            workspace2_width = max(workspace2_width, N + activation_bytes // 2)
+        workspace2 = (local_num_experts, max_tokens, workspace2_width)
         output = (local_num_experts, max_tokens, K)
         return workspace13, workspace2, output
 
@@ -745,12 +751,13 @@ class DeepEPDeepGemmMaskedExperts(DeepEPDeepGemmContiguousExperts):
                 raw = raw[gateup_bytes:]
                 width = self.adjust_N_for_activation(N, activation)
                 q_bytes = local_num_experts * max_tokens * width
+                scale_start = (q_bytes + 3) // 4 * 4
                 scale_bytes = local_num_experts * max_tokens * 4
-                if raw.numel() < q_bytes + scale_bytes:
+                if raw.numel() < scale_start + scale_bytes:
                     raise RuntimeError("Step5 LL activation scratch is too small")
                 q_out = raw[:q_bytes].view(torch.float8_e4m3fn).view(
                     local_num_experts, max_tokens, width)
-                scale_out = raw[q_bytes:q_bytes + scale_bytes].view(torch.float32).view(
+                scale_out = raw[scale_start:scale_start + scale_bytes].view(torch.float32).view(
                     local_num_experts, max_tokens, 1)
                 q_activation, q_activation_scale = ep_masked_swiglustep_quant_deepgemm(
                     gateup_output, expert_num_tokens,

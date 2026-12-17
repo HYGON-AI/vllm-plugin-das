@@ -128,58 +128,6 @@ def _ep_swiglustep_quant_deepgemm_kernel(
 
 
 @triton.jit
-def _ep_masked_swiglustep_quant_deepgemm_kernel(
-    q_ptr, scale_ptr, in_ptr, counts_ptr,
-    T: tl.constexpr, D: tl.constexpr, LIMIT: tl.constexpr,
-    LANES: tl.constexpr, CH: tl.constexpr,
-):
-    expert = tl.program_id(0) // LANES
-    lane = tl.program_id(0) % LANES
-    count = tl.minimum(tl.load(counts_ptr + expert), T)
-    cols = tl.arange(0, CH)
-    # Counts remain GPU values so replay accepts new routing without reading
-    # uninitialized padding. Reuse Step5's post-SiLU clamp and BF16 rounding.
-    for row in range(lane, count, LANES):
-        flat = expert.to(tl.int64) * T + row
-        offs = flat * (2 * D) + cols
-        y0 = _ep_swiglu_chunk(in_ptr, offs, True, LIMIT, D)
-        y1 = _ep_swiglu_chunk(in_ptr, offs + CH, True, LIMIT, D)
-        y2 = _ep_swiglu_chunk(in_ptr, offs + 2 * CH, True, LIMIT, D)
-        amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), 0), tl.max(tl.abs(y1), 0)),
-                          tl.max(tl.abs(y2), 0))
-        scale = tl.maximum(amax.to(tl.float32), 1.0e-10) / 448.0
-        inv = 1.0 / scale
-        out = flat * D + cols
-        tl.store(q_ptr + out, (y0 * inv).to(q_ptr.dtype.element_ty))
-        tl.store(q_ptr + out + CH, (y1 * inv).to(q_ptr.dtype.element_ty))
-        tl.store(q_ptr + out + 2 * CH, (y2 * inv).to(q_ptr.dtype.element_ty))
-        tl.store(scale_ptr + flat, scale)
-
-
-def ep_masked_swiglustep_quant_deepgemm(cache1, counts, limit=7.0, *, q=None, scale=None):
-    """Step5 activation and full-token FP8 quantization in LL expert layout."""
-    if (cache1.dtype != torch.bfloat16 or cache1.ndim != 3
-            or cache1.shape[-1] != 3072 or not cache1.is_contiguous()):
-        raise ValueError("Step5 LL activation requires contiguous BF16 [E,T,3072]")
-    e, t, _ = cache1.shape
-    if (counts.dtype != torch.int32 or counts.shape != (e,)
-            or not counts.is_contiguous() or counts.device != cache1.device):
-        raise ValueError("Step5 LL requires contiguous device per-expert counts")
-    if q is None:
-        q = torch.empty((e, t, 1536), dtype=FP8, device=cache1.device)
-    if scale is None:
-        scale = torch.empty((e, t, 1), dtype=torch.float32, device=cache1.device)
-    if (q.shape != (e, t, 1536) or q.dtype != FP8 or not q.is_contiguous()
-            or scale.shape != (e, t, 1) or scale.dtype != torch.float32
-            or not scale.is_contiguous() or q.device != cache1.device or scale.device != cache1.device):
-        raise ValueError("Step5 LL activation output/scale geometry differs")
-    _ep_masked_swiglustep_quant_deepgemm_kernel[(e * 32,)](
-        q, scale, cache1, counts, T=t, D=1536, LIMIT=float(limit), LANES=32, CH=512,
-        num_warps=4, num_stages=1)
-    return q, scale
-
-
-@triton.jit
 def _ep_masked_moe_sum_kernel(
     out_ptr, in_ptr, ids_ptr, emap_ptr, stride_ids, add_ptr, stride_add, add_start, add_end,
     N: tl.constexpr, TOPK: tl.constexpr, SCALE: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -872,19 +820,28 @@ def _ep_masked_swiglustep_quant_deepgemm_kernel(
     for row in range(lane, count, LANES):
         flat = expert.to(tl.int64) * T + row
         offs = flat * (2 * D) + cols
-        y0 = _ep_swiglu_chunk(in_ptr, offs, True, LIMIT, D)
-        y1 = _ep_swiglu_chunk(in_ptr, offs + CH, True, LIMIT, D)
-        y2 = _ep_swiglu_chunk(in_ptr, offs + 2 * CH, True, LIMIT, D)
-        amax = tl.maximum(
-            tl.maximum(tl.max(tl.abs(y0), 0), tl.max(tl.abs(y1), 0)),
-            tl.max(tl.abs(y2), 0),
-        )
+        if D == 3 * CH:
+            # Preserve the three unmasked 512-column chunks for Step5.
+            y0 = _ep_swiglu_chunk(in_ptr, offs, True, LIMIT, D)
+            y1 = _ep_swiglu_chunk(in_ptr, offs + CH, True, LIMIT, D)
+            y2 = _ep_swiglu_chunk(in_ptr, offs + 2 * CH, True, LIMIT, D)
+            amax = tl.maximum(
+                tl.maximum(tl.max(tl.abs(y0), 0), tl.max(tl.abs(y1), 0)),
+                tl.max(tl.abs(y2), 0),
+            )
+        else:
+            # Mask both gate and up loads. Zero lanes do not affect row amax.
+            y0 = _ep_swiglu_chunk(in_ptr, offs, cols < D, LIMIT, D)
+            amax = tl.max(tl.abs(y0), 0)
         scale = tl.maximum(amax.to(tl.float32), 1.0e-10) / 448.0
         inv = 1.0 / scale
         out = flat * D + cols
-        tl.store(q_ptr + out, (y0 * inv).to(q_ptr.dtype.element_ty))
-        tl.store(q_ptr + out + CH, (y1 * inv).to(q_ptr.dtype.element_ty))
-        tl.store(q_ptr + out + 2 * CH, (y2 * inv).to(q_ptr.dtype.element_ty))
+        if D == 3 * CH:
+            tl.store(q_ptr + out, (y0 * inv).to(q_ptr.dtype.element_ty))
+            tl.store(q_ptr + out + CH, (y1 * inv).to(q_ptr.dtype.element_ty))
+            tl.store(q_ptr + out + 2 * CH, (y2 * inv).to(q_ptr.dtype.element_ty))
+        else:
+            tl.store(q_ptr + out, (y0 * inv).to(q_ptr.dtype.element_ty), mask=cols < D)
         tl.store(scale_ptr + flat, scale)
 
 
@@ -893,11 +850,13 @@ def ep_masked_swiglustep_quant_deepgemm(cache1, counts, limit=7.0, *, q=None, sc
     if (
         cache1.dtype != torch.bfloat16
         or cache1.ndim != 3
-        or cache1.shape[-1] != 3072
+        or cache1.shape[-1] <= 0
+        or cache1.shape[-1] % 2 != 0
         or not cache1.is_contiguous()
     ):
-        raise ValueError("Step5 LL activation requires contiguous BF16 [E,T,3072]")
-    experts, capacity, _ = cache1.shape
+        raise ValueError("Step5 LL activation requires contiguous BF16 [E,T,2*D]")
+    experts, capacity, gate_up = cache1.shape
+    width = gate_up // 2
     if (
         counts.dtype != torch.int32
         or counts.shape != (experts,)
@@ -905,7 +864,7 @@ def ep_masked_swiglustep_quant_deepgemm(cache1, counts, limit=7.0, *, q=None, sc
         or counts.device != cache1.device
     ):
         raise ValueError("Step5 LL requires contiguous GPU per-expert counts")
-    q_shape = (experts, capacity, 1536)
+    q_shape = (experts, capacity, width)
     scale_shape = (experts, capacity, 1)
     if q is None:
         q = torch.empty(q_shape, dtype=FP8, device=cache1.device)
@@ -923,7 +882,8 @@ def ep_masked_swiglustep_quant_deepgemm(cache1, counts, limit=7.0, *, q=None, sc
     ):
         raise ValueError("Step5 LL activation output/scale geometry differs")
     _ep_masked_swiglustep_quant_deepgemm_kernel[(experts * 32,)](
-        q, scale, cache1, counts, T=capacity, D=1536, LIMIT=float(limit),
-        LANES=32, CH=512, num_warps=4, num_stages=1,
+        q, scale, cache1, counts, T=capacity, D=width, LIMIT=float(limit),
+        LANES=32, CH=512 if width == 1536 else triton.next_power_of_2(width),
+        num_warps=4, num_stages=1,
     )
     return q,scale
