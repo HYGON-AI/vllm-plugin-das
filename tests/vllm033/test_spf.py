@@ -176,8 +176,33 @@ def test_reused_request_id_without_prefix_lookup_clears_stale_arrival(monkeypatc
     obj._spf_aged_misses["dup"] = 2
     req = request("dup", 1024)
     obj.add_request(req)
-    assert "dup" not in obj._spf_arrivals
+    size, hit, arrival = obj._spf_arrivals["dup"]
+    assert (size, hit) == (1024, 0)
+    assert arrival > -500
     assert "dup" not in obj._spf_aged_misses
+
+
+@pytest.mark.parametrize("caching", [False, True])
+def test_partial_block_keeps_mixed_queue_in_spf(monkeypatch, caching):
+    obj = scheduler_for(False, False, caching=caching)
+    obj._spf = True
+    manager = obj.kv_cache_manager
+    long, short = request("long", 15040), request("short", 32)
+    long.block_hashes = [b"full"]
+    short.block_hashes = []
+    monkeypatch.setattr(manager, "prefix_cache_lookup_enabled", lambda req: caching)
+    with patch.object(manager.coordinator, "find_longest_cache_hit",
+                      return_value=(None, 0, 0)) as lookup:
+        obj.add_request(long)
+        obj.add_request(short)
+        if caching:
+            lookup.assert_called_once_with(long.block_hashes, long.num_tokens - 1)
+        else:
+            lookup.assert_not_called()
+    assert obj._spf_arrivals["short"][:2] == (32, 0)
+    assert obj._spf_arrivals["long"][:2] == (15040, 0)
+    plan = sched._plan_spf(obj.waiting, [], obj._spf_observations(), 8192, 0, 0, 64)
+    assert [req.request_id for req in plan[0]] == ["short", "long"]
 
 
 def test_evicted_prefix_loses_short_priority_without_resetting_age(monkeypatch):

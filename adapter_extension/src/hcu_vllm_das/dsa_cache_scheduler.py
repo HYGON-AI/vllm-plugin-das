@@ -451,12 +451,15 @@ class IndependentScheduler(Scheduler):
             self._spf_aged_misses.pop(request.request_id, None)
         result = super().add_request(request)
         if (request.status != RequestStatus.WAITING or request.resumable
-                or not request.block_hashes or request.num_computed_tokens
-                or request.mm_features or not self.kv_cache_manager.prefix_cache_lookup_enabled(request)):
+                or request.num_computed_tokens or request.mm_features):
             return result
         started = time.monotonic()
-        coordinator = self.kv_cache_manager.coordinator
-        _, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
+        # A prompt shorter than one cache block has no hashes, but it still
+        # needs an arrival timestamp for SPF, aging and first-token accounting.
+        hit = 0
+        if request.block_hashes and self.kv_cache_manager.prefix_cache_lookup_enabled(request):
+            coordinator = self.kv_cache_manager.coordinator
+            _, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
         self._spf_arrivals[request.request_id] = (request.num_prompt_tokens, hit, started)
         if len(self._spf_arrivals) > 4096:
             self._prune_spf_arrivals()
