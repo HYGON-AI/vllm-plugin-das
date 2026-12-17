@@ -406,6 +406,7 @@ def _patch_qwen4_gdn_state_shape() -> None:
     if getattr(cls, "_qwen4_pcp_head_shapes", False):
         return
     original_shape = cls.get_gdn_mamba_state_shape_from_config.__func__
+    original_specs = cls.get_mamba_specs_from_config.__func__
 
     def state_shape(owner, config):
         size = qwen4_gdn_head_size(config)
@@ -416,6 +417,24 @@ def _patch_qwen4_gdn_state_shape() -> None:
         local.parallel_config.tensor_parallel_size = size
         return original_shape(owner, local)
 
+    @wraps(original_specs)
+    def planning_specs(owner, vllm_config):
+        # Core 0.33 sizes hybrid attention blocks from the largest Mamba
+        # page. Mooncake transfers replicated QSA/PLE pages by block ID,
+        # so use the same logical block size for every PCP width. Only the
+        # sizing query sees full heads. Runtime GDN states stay sharded.
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        if (
+            getattr(transfer, "kv_connector", None) == "MooncakeConnector"
+            and qwen4_gdn_head_size(vllm_config) > 1
+        ):
+            plan = copy.copy(vllm_config)
+            plan.parallel_config = copy.copy(vllm_config.parallel_config)
+            plan.parallel_config.prefill_context_parallel_size = 1
+            return original_specs(owner, plan)
+        return original_specs(owner, vllm_config)
+
+    cls.get_mamba_specs_from_config = classmethod(planning_specs)
     cls.get_gdn_mamba_state_shape_from_config = classmethod(state_shape)
     cls._qwen4_pcp_head_shapes = True
 

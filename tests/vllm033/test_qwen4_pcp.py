@@ -92,6 +92,48 @@ def test_pcp_master_gates_explicit_and_env_modes(monkeypatch, master, env_scan, 
         assert cfg.additional_config["qwen4_pcp_gdn_mode"] == expected
 
 
+@pytest.mark.parametrize("pcp", [2, 4])
+@pytest.mark.parametrize("draft", [0, 2])
+def test_mooncake_pcp_plans_full_pages_but_keeps_local_heads(pcp, draft, monkeypatch):
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM as model
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_HCU_QWEN4_PCP_GDN_PREFIX_SCAN", raising=False)
+    qwen4_pcp._patch_qwen4_gdn_state_shape()
+
+    def config(size, connector):
+        cfg = _make_config(
+            pcp=size,
+            spec=SimpleNamespace(num_speculative_tokens=draft) if draft else None,
+            kv_transfer=SimpleNamespace(kv_connector=connector) if connector else None,
+        )
+        cfg.model_config.dtype = torch.bfloat16
+        cfg.cache_config = SimpleNamespace(
+            mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"
+        )
+        text = cfg.model_config.hf_text_config
+        text.linear_conv_kernel_dim = 4
+        text.ple_conv_kernel_size = 4
+        text.ngram_size = 2
+        text.hc_count = 1
+        text.hidden_size = 2048
+        return cfg
+
+    p = config(pcp, "MooncakeConnector")
+    d = config(1, "MooncakeConnector")
+    full = model.get_mamba_specs_from_config(d)
+    planned = model.get_mamba_specs_from_config(p)
+    assert [s.page_size_bytes for s in planned] == [s.page_size_bytes for s in full]
+    assert planned[0].shapes == full[0].shapes
+    assert p.parallel_config.prefill_context_parallel_size == pcp
+    assert p.parallel_config.tensor_parallel_size == 1
+    local = model.get_gdn_mamba_state_shape_from_config(p)
+    assert local[1][0] * pcp == full[0].shapes[1][0]
+    for other in (None, "OtherConnector"):
+        standalone = model.get_mamba_specs_from_config(config(pcp, other))
+        assert standalone[0].shapes == local
+
+
 def test_pcp_disabled_leaves_mooncake_and_runner_untouched(monkeypatch):
     from hcu_vllm_das import qwen4_pcp_activation
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
