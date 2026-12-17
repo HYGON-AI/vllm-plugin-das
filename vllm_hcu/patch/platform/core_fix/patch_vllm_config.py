@@ -627,11 +627,19 @@ def _resolve_glm53_pcp_mtp_sync(
 
 
 class _ResolvedHcuPayload(dict):
-    """Mark the validated HCU mapping without adding fields or hash inputs.
+    """Keep provenance local to the engine, outside the public hash inputs."""
 
-    Pickle and vLLM's replace() preserve the nested value of additional_config.
-    Plain user dictionaries, including JSON round trips, remain requests.
-    """
+    # A full pickle/deepcopy preserves shared references. vLLM replace() also
+    # carries the compilation config through with_hf_config(). Use its small
+    # custom_ops list as the identity token, not the whole compilation config
+    # (whose static_forward_context can hold model layers).
+    __slots__ = ("owner",)
+
+
+def _policy_owner(vllm_config: object) -> object:
+    compilation = getattr(vllm_config, "compilation_config", None)
+    custom_ops = getattr(compilation, "custom_ops", None)
+    return custom_ops if custom_ops is not None else compilation
 
 
 def apply_qwen3_vl_master(feature_config: HcuFeatureConfig) -> HcuFeatureConfig:
@@ -662,7 +670,11 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     feature_config = get_hcu_config(vllm_config)
     incoming_feature_config = feature_config
     additional = getattr(vllm_config, "additional_config", None) or {}
-    frozen = isinstance(additional.get("hcu"), _ResolvedHcuPayload)
+    payload = additional.get("hcu")
+    frozen = (
+        isinstance(payload, _ResolvedHcuPayload)
+        and getattr(payload, "owner", None) is _policy_owner(vllm_config)
+    )
     if not frozen:
         feature_config = apply_qwen3_vl_master(feature_config)
     feature_config = _normalize_dspark_draft_deepep_topology(
@@ -863,7 +875,9 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     # vLLM replace() treats every attribute in vars(config) as a dataclass
     # field. Keep provenance inside our own sidecar, only after validation.
     additional = vllm_config.additional_config
-    additional["hcu"] = _ResolvedHcuPayload(additional["hcu"])
+    payload = _ResolvedHcuPayload(additional["hcu"])
+    payload.owner = _policy_owner(vllm_config)
+    additional["hcu"] = payload
     return feature_config
 
 

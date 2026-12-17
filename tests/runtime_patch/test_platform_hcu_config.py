@@ -1573,6 +1573,7 @@ def test_real_v0251_set_cudagraph_binds_custom_sp_before_first_adjustment() -> N
 class _ValidationCompilation:
     def __init__(self) -> None:
         # Mirrors CompilationConfig: no attention layers are registered yet.
+        self.custom_ops: list[str] = []
         self.static_forward_context: dict[str, object] = {}
 
 
@@ -2440,6 +2441,27 @@ def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
         assert all(getattr(policy, name) is (master == "1") for name in names)
         assert _vllm_hash(clone.additional_config) == key
         assert _vllm_hash(parent.additional_config) == key
+    # Even a validated sidecar is a request when supplied to a new engine.
+    payload = parent.additional_config
+    for reused in (
+        payload, copy.copy(payload), copy.deepcopy(payload),
+        dataclasses.asdict(parent)["additional_config"],
+    ):
+        inputs.additional_config = reused
+        inputs.compilation_config = _ValidationCompilation()
+        fresh = Config(**vars(inputs))
+        fresh_policy = get_hcu_config(fresh)
+        assert all(getattr(fresh_policy, name) is False for name in names)
+        assert (_vllm_hash(fresh.additional_config) == key) is (master == "0")
+        assert _vllm_hash(parent.additional_config) == key
+    edited = copy.deepcopy(payload)
+    edited["hcu"].update(dict.fromkeys(names, True))
+    inputs.additional_config = edited
+    inputs.compilation_config = _ValidationCompilation()
+    fresh = Config(**vars(inputs))
+    fresh_policy = get_hcu_config(fresh)
+    assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
+
     # Replacing the payload with public input starts a new request.
     fresh = replace(parent, additional_config=request)
     fresh_policy = get_hcu_config(fresh)
