@@ -16,6 +16,38 @@ from ._kvserve_mixhq import MixHQ
 logger = logging.getLogger("vllm.kvserve_store")
 
 
+class _PageSizes(list):
+    """Retain the logical position across Core's dedup, rotation and slicing."""
+
+    def __init__(self, sizes, start):
+        super().__init__(sizes)
+        self.start = start
+
+
+def _install_positioned_layout(db):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+        RankLocalStoreLayout,
+    )
+
+    class PositionedLayout(RankLocalStoreLayout):
+        def prepare_values(self, chunks, block_ids, shard_ids):
+            addresses, sizes, blocks = super().prepare_values(
+                chunks, block_ids, shard_ids
+            )
+            return (
+                addresses,
+                [
+                    _PageSizes(row, start)
+                    for row, (start, _) in zip(sizes, chunks, strict=True)
+                ],
+                blocks,
+            )
+
+    if type(db.store_layout) is not RankLocalStoreLayout:
+        raise ValueError("FP8 prefix requires the rank-local Mooncake layout")
+    db.store_layout = PositionedLayout(db.metadata, db.block_size, db.hash_block_size)
+
+
 class KVServeStoreConnector(MooncakeStoreConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         if (
@@ -29,9 +61,14 @@ class KVServeStoreConnector(MooncakeStoreConnector):
         config = copy.copy(vllm_config)
         transfer = copy.copy(config.kv_transfer_config)
         extra = dict(transfer.kv_connector_extra_config)
-        extra["cache_prefix"] = "kvserve-e5m2-mixhq4-v2:" + str(
-            extra.get("cache_prefix", "")
-        )
+        blocks = extra.pop("kvserve_fp8_prefix_blocks", 0)
+        if type(blocks) is not int or blocks < 0:
+            raise ValueError("kvserve_fp8_prefix_blocks must be a nonnegative integer")
+        self._fp8_prefix_blocks = blocks
+        namespace = "kvserve-e5m2-mixhq4-v2:"
+        if blocks:
+            namespace = f"kvserve-e5m2-mixhq4-v3-fp8-{blocks}:"
+        extra["cache_prefix"] = namespace + str(extra.get("cache_prefix", ""))
         transfer.kv_connector_extra_config = extra
         config.kv_transfer_config = transfer
         super().__init__(config, role, kv_cache_config)
@@ -39,7 +76,7 @@ class KVServeStoreConnector(MooncakeStoreConnector):
     def register_kv_caches(self, kv_caches):
         worker = self.connector_worker
         if not self._capacity_only:
-            worker.store = _CompressedStore(worker, kv_caches)
+            worker.store = _CompressedStore(worker, kv_caches, self._fp8_prefix_blocks)
         super().register_kv_caches(kv_caches)
 
 
@@ -201,10 +238,17 @@ class _DenseLayout(_Layout):
 class _CompressedStore:
     """Only substitute buffers for validated attention pages; Mamba can alias the same storage."""
 
-    def __init__(self, worker, caches):
+    def __init__(self, worker, caches, fp8_prefix_blocks=0):
         self.store = worker.store
         layout = _DenseLayout if len(worker._kv_cache_groups) == 1 else _Layout
         self.layout = layout(worker, caches)
+        self.prefix_tokens = 0
+        if fp8_prefix_blocks:
+            if not isinstance(self.layout, _DenseLayout):
+                raise ValueError("FP8 prefix requires a dense full-attention group")
+            (db,) = worker.token_dbs
+            _install_positioned_layout(db)
+            self.prefix_tokens = fp8_prefix_blocks * db.block_size
         self.device = self.layout.device
         if (
             torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
@@ -227,6 +271,50 @@ class _CompressedStore:
     def _transfer(self, keys, addrs, sizes, config):
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("KVServe batch lengths differ")
+        if self.prefix_tokens:
+            return self._mixed_transfer(keys, addrs, sizes, config)
+        return self._compressed(keys, addrs, sizes, config)
+
+    def _mixed_transfer(self, keys, addrs, sizes, config):
+        # A partial HBM hit or deduplication can remove the beginning of a
+        # request. Never infer position from the order in the Store batch.
+        if not all(isinstance(row, _PageSizes) for row in sizes):
+            raise ValueError("Missing logical position for KVServe FP8 prefix")
+        ids = getattr(config, "group_ids", None)
+        result = []
+        start = 0
+        try:
+            for raw, rows in itertools.groupby(
+                sizes, key=lambda row: row.start < self.prefix_tokens
+            ):
+                part = slice(start, start + sum(1 for _ in rows))
+                if ids:
+                    config.group_ids = ids[part]
+                batch = keys[part], addrs[part], sizes[part]
+                if raw:
+                    for key, addresses, lengths in zip(*batch, strict=True):
+                        self.layout.slab_address(key, addresses, lengths)
+                    if config is None:
+                        status = self.store.batch_get_into_multi_buffers(*batch)
+                    else:
+                        status = self.store.batch_put_from_multi_buffers(*batch, config)
+                else:
+                    status = self._compressed(*batch, config)
+                if len(status) != len(batch[0]):
+                    raise ValueError("Incomplete Mooncake result vector")
+                if raw and config is None:
+                    status = [
+                        n if n < 0 or n == sum(row) else -1
+                        for n, row in zip(status, batch[2], strict=True)
+                    ]
+                result.extend(status)
+                start = part.stop
+        finally:
+            if ids:
+                config.group_ids = ids
+        return result
+
+    def _compressed(self, keys, addrs, sizes, config):
         channel = self.recv if config is None else self.send
         with (
             channel.lock,
@@ -237,6 +325,12 @@ class _CompressedStore:
             ids = getattr(config, "group_ids", None)
             results = []
             try:
+                if (
+                    config is None
+                    and isinstance(self.layout, _DenseLayout)
+                    and len(keys) > MixHQ.capacity
+                ):
+                    return self._load_dense(keys, addrs, sizes)
                 for part in self.layout.batches(keys):
                     if ids:
                         config.group_ids = ids[part]
@@ -248,6 +342,50 @@ class _CompressedStore:
                     config.group_ids = ids
                 channel.stream.synchronize()
             return results
+
+    def _load_dense(self, keys, addrs, sizes):
+        # The two banks share the existing staging budget. Only fence the
+        # bank about to be overwritten, and check all headers once at the end.
+        channel = self.recv
+        width = MixHQ.capacity // 2
+        wire = self.layout.wire_size
+        results = []
+        channel.codec.bad.zero_()
+        for start in range(0, len(keys), width):
+            batch = keys[start : start + width]
+            bank = start // width % 2
+            base = channel.base + bank * width * wire
+            pages = [
+                (
+                    self.layout.slab_address(key, addrs[start + j], sizes[start + j]),
+                    base + j * wire,
+                )
+                for j, key in enumerate(batch)
+            ]
+            event = channel.ready[bank]
+            if start >= MixHQ.capacity:
+                event.synchronize()
+            received = self.store.batch_get_into_multi_buffers(
+                batch, [[addr] for _, addr in pages], [[wire] for _ in batch]
+            )
+            if len(received) != len(batch):
+                raise ValueError("Incomplete Mooncake result vector")
+            valid = []
+            for size, page in zip(received, pages, strict=True):
+                if size == wire:
+                    valid.append(page)
+                results.append(size if size == wire or size < 0 else -1)
+            channel.codec.run(valid, False, channel.stream)
+            event.record(channel.stream)
+        channel.codec.check()
+        logger.info(
+            "KVServe get slabs=%d raw=%d wire=%d failed=%d",
+            len(keys),
+            len(keys) * self.layout.region_size * len(self.layout.bases),
+            len(keys) * wire,
+            sum(s < 0 for s in results),
+        )
+        return results
 
     def _batch(self, keys, addrs, sizes, config):
         channel = self.recv if config is None else self.send
@@ -319,6 +457,7 @@ class _CompressedStore:
 class _Channel:
     def __init__(self, device, store, layout):
         self.lock = threading.Lock()
+        self.ready = (torch.cuda.Event(), torch.cuda.Event())
         self.stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(self.stream):
             self.codec = MixHQ(device, layout.region_size)

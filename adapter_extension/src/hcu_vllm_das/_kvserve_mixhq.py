@@ -3,6 +3,7 @@
 
 import ctypes
 import os
+from array import array
 from pathlib import Path
 
 import torch
@@ -40,16 +41,24 @@ class MixHQ:
             return
         if self.groups:
             stride = 16 + self.groups * 68
-            pairs = [
-                (region, wire + i * stride)
-                for regions, wire in pairs
-                for i, region in enumerate(regions)
-            ]
-        addresses = ctypes.c_void_p * len(pairs)
+            # Build the native arrays directly; avoid an intermediate Python
+            # tuple and a pair of ctypes conversions for every layer and page.
+            pages = array("Q")
+            wires = array("Q")
+            for regions, wire in pairs:
+                pages.extend(regions)
+                wires.extend(range(wire, wire + len(regions) * stride, stride))
+            addresses = ctypes.c_void_p * len(pages)
+            src = addresses.from_buffer(pages)
+            dst = addresses.from_buffer(wires)
+        else:
+            addresses = ctypes.c_void_p * len(pairs)
+            src = addresses(*(p for p, _ in pairs))
+            dst = addresses(*(w for _, w in pairs))
         rc = self.launch(
-            addresses(*(p for p, _ in pairs)),
-            addresses(*(w for _, w in pairs)),
-            len(pairs),
+            src,
+            dst,
+            len(src),
             encode,
             self.bad.data_ptr(),
             stream.cuda_stream,

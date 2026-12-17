@@ -235,3 +235,162 @@ def test_dense_rejects_padding_aliases_and_non_full_specs(mod):
         dense(mod, stride=(4096, 1024, 256, 1))
     with pytest.raises(ValueError, match="complete"):
         dense(mod).slab_address("m@group:1@hash", [16384, 4096], [2048, 2048])
+
+
+def test_dense_load_alternates_banks_and_fences_before_overwrite(mod):
+    proxy = object.__new__(mod._CompressedStore)
+    proxy.layout = dense(mod)
+    events = [Mock(), Mock()]
+    stream = Mock()
+    codec = Mock()
+    proxy.recv = NS(base=65536, stream=stream, codec=codec, ready=events)
+    keys = [f"m@group:0@{i}" for i in range(19)]
+    addrs = [[16384, 4096]] * len(keys)
+    wire = proxy.layout.wire_size
+    batches = []
+
+    def get(batch, addresses, sizes):
+        i = len(batches)
+        assert events[0].synchronize.call_count == int(i == 2)
+        assert events[0].record.call_count == int(i > 0)
+        events[1].synchronize.assert_not_called()
+        assert sizes == [[wire]] * len(batch)
+        assert addresses == [
+            [65536 + (8 * (i % 2) + j) * wire] for j in range(len(batch))
+        ]
+        batches.append(batch)
+        return [wire] * len(batch) if i != 2 else [-3, wire - 1, wire]
+
+    proxy.store = NS(batch_get_into_multi_buffers=get)
+    result = proxy._load_dense(keys, addrs, [[2048, 2048]] * len(keys))
+    assert result == [wire] * 16 + [-3, -1, wire]
+    assert batches == [keys[:8], keys[8:16], keys[16:]]
+    codec.run.assert_called_with([((16384, 4096), 65536 + 2 * wire)], False, stream)
+    assert events[0].record.call_count == 2
+    events[1].record.assert_called_once_with(stream)
+    codec.bad.zero_.assert_called_once()
+    codec.check.assert_called_once()
+
+
+def test_dense_load_rejects_short_vector_and_invalid_header(mod):
+    proxy = object.__new__(mod._CompressedStore)
+    proxy.layout = dense(mod)
+    proxy.recv = NS(base=65536, stream=Mock(), codec=Mock(), ready=[Mock(), Mock()])
+    proxy.store = Mock()
+    get = proxy.store.batch_get_into_multi_buffers
+    keys = ["m@group:0@hash"] * 17
+    args = keys, [[16384, 4096]] * 17, [[2048, 2048]] * 17
+    get.return_value = [proxy.layout.wire_size]
+    with pytest.raises(ValueError, match="Incomplete"):
+        proxy._load_dense(*args)
+    proxy.recv.codec.run.assert_not_called()
+    get.side_effect = lambda batch, *_: [proxy.layout.wire_size] * len(batch)
+    proxy.recv.codec.check.side_effect = ValueError("Invalid header")
+    with pytest.raises(ValueError, match="Invalid header"):
+        proxy._load_dense(*args)
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_native_dense_pointers_preserve_page_gaps_and_layer_order(mod, encode):
+    codec = object.__new__(mod.MixHQ)
+    codec.groups = 16
+    codec.bad = NS(data_ptr=lambda: 17)
+    stride = 16 + 16 * 68
+    first = 1 << 42
+    last = first + 6 * stride
+
+    def launch(pages, wires, count, direction, bad, stream, groups):
+        assert list(pages) == [first + 9, first + 1, first + 4, first + 3]
+        assert list(wires) == [first, first + stride, last, last + stride]
+        assert (count, direction, bad, stream, groups) == (4, encode, 17, 42, 16)
+        return 0
+
+    codec.launch = launch
+    codec.run(
+        [((first + 9, first + 1), first), ((first + 4, first + 3), last)],
+        encode,
+        NS(cuda_stream=42),
+    )
+
+
+def test_prefix_format_isolated_and_validated(mod):
+    def build(blocks):
+        extra = {"cache_prefix": "tenant", "kvserve_fp8_prefix_blocks": blocks}
+        cfg = NS(
+            cache_config=NS(cache_dtype="fp8_e5m2"),
+            parallel_config=NS(world_size=1),
+            kv_transfer_config=NS(kv_connector_extra_config=extra),
+        )
+        obj = mod.KVServeStoreConnector(cfg, None, NS(hisparse_host_num_blocks=None))
+        assert extra["kvserve_fp8_prefix_blocks"] == blocks
+        return obj.config.kv_transfer_config.kv_connector_extra_config["cache_prefix"]
+
+    assert build(0) == "kvserve-e5m2-mixhq4-v2:tenant"
+    assert len({build(0), build(1), build(4)}) == 3
+    for invalid in (True, -1, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative"):
+            build(invalid)
+
+
+def test_fp8_prefix_uses_logical_positions_across_dedup_and_rotation(mod):
+    class Local:
+        def __init__(self, *args):
+            pass
+
+        def prepare_values(self, chunks, block_ids, shard_ids):
+            return (
+                [[16384, 4096]] * len(chunks),
+                [[2048, 2048]] * len(chunks),
+                block_ids,
+            )
+
+    db = NS(store_layout=Local(), metadata=None, block_size=4, hash_block_size=4)
+    name = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data"
+    with patch.dict("sys.modules", {name: NS(RankLocalStoreLayout=Local)}):
+        mod._install_positioned_layout(db)
+    addrs, sizes, _ = db.store_layout.prepare_values(
+        [(0, 4), (8, 12), (12, 16)], [0, 1, 2, 3], [0] * 3
+    )
+    proxy = object.__new__(mod._CompressedStore)
+    proxy.prefix_tokens = 8
+    proxy.layout = dense(mod)
+    proxy.store = Mock()
+    proxy._compressed = Mock(return_value=[2208, -2])
+    keys = [f"m@group:0@{i}" for i in (0, 2, 3)]
+    # Missing first blocks must not turn the first *remaining* page into FP8.
+    assert proxy._transfer(keys[1:], addrs[1:], sizes[1:], None) == [2208, -2]
+    proxy.store.batch_get_into_multi_buffers.assert_not_called()
+    proxy.store.batch_get_into_multi_buffers.return_value = [4095]
+    assert proxy._transfer(keys, addrs, sizes, None) == [-1, 2208, -2]
+    proxy.store.batch_get_into_multi_buffers.return_value = [4096]
+    assert proxy._transfer(keys[::-1], addrs[::-1], sizes[::-1], None) == [
+        2208,
+        -2,
+        4096,
+    ]
+    with pytest.raises(ValueError, match="logical position"):
+        proxy._transfer(keys, addrs, list(map(list, sizes)), None)
+
+
+def test_fp8_prefix_restores_group_ids_after_store_error(mod):
+    proxy = object.__new__(mod._CompressedStore)
+    proxy.prefix_tokens = 4
+    proxy.layout = dense(mod)
+    proxy.store = Mock()
+    cfg = NS(group_ids=[11, 12])
+    keys = ["m@group:0@1", "m@group:0@2"]
+    sizes = [mod._PageSizes([2048, 2048], i) for i in (0, 4)]
+
+    def save(batch, addrs, lens, config):
+        assert batch == keys[:1] and config.group_ids == [11]
+        return [0]
+
+    def compress(batch, addrs, lens, config):
+        assert batch == keys[1:] and config.group_ids == [12]
+        raise RuntimeError("store unavailable")
+
+    proxy.store.batch_put_from_multi_buffers.side_effect = save
+    proxy._compressed = compress
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        proxy._transfer(keys, [[16384, 4096]] * 2, sizes, cfg)
+    assert cfg.group_ids == [11, 12]

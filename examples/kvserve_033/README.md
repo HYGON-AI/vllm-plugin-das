@@ -16,6 +16,10 @@ one GPU and E5M2 device KV. Two layouts are supported:
   (68 bytes per 128 values). The connector gathers regions into one registered
   wire page per key in Core order; the page limit is 16 MiB. Qwen3-8B uses 36
   regions: 4,718,592 bytes become 2,507,328. Staging is 32 wire pages in total.
+  Dense reads longer than 16 pages alternate between two eight-page banks
+  within the existing receive allocation. A stream event fences each bank
+  before RDMA reuses it. The receiver checks the accumulated header error
+  once after the final decode, before returning any results.
 * Hybrid QSA (Qwen4-35B-A3B GPTQ W4A8): BLNHC, 1120 tokens per block, 10 target QSA layers plus one MTP layer. The
 Store layout is one shared allocation. Only the QSA group's dense suffix
 is compressed. The 788,480-byte index prefix, recurrent and PLE groups stay
@@ -134,3 +138,39 @@ The rotation is a separate capacity test, not a full-hit latency test.
 Discard its first two batches (inserts), then compare all six revisits,
 including misses. Check computed tokens, external hits and local hits per
 batch against the same 4 GiB Store budget.
+
+## Optional FP8 prefix for dense attention
+
+Set `KVTransferConfig.kv_connector_extra_config.kvserve_fp8_prefix_blocks`
+to a nonnegative integer (default 0). For example, 4 with block size 64
+keeps the first 256 tokens in the original E5M2 format in Mooncake, then
+compresses later blocks. The cutoff uses absolute prompt positions, even
+after partial GPU hits or deduplicated writes. This requires the rank-local
+Store layout and a single dense group. Each positive cutoff has its own
+cache namespace. Use the same block size and layout for all producers and
+consumers. Shorter prefixes save no space. Mixed reads can require an extra
+Store call. This is still lossy for later blocks; check accuracy per model.
+
+Example for Qwen3-32B W8A8 on gfx936 with the master and library above:
+set `global_segment_size` in the JSON to 25769803776 **before** startup.
+For comparison replace the connector JSON with
+`{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}` and
+use a fresh master. The dev endpoints below are for loopback tests only.
+
+~~~bash
+export VLLM_SERVER_DEV_MODE=1 VLLM_MOONCAKE_STORE_TIER_LOG=1
+export OMP_NUM_THREADS=4 PYTHONHASHSEED=0
+export VLLM_RPC_BASE_PATH=$(mktemp -d)
+vllm serve /model/qwen3/Qwen3-32B.w8a8 \
+  --host 127.0.0.1 --port 49531 --enable-prefix-caching \
+  --kv-transfer-config '{"kv_connector":"KVServeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"kvserve_fp8_prefix_blocks":4},"kv_connector_module_path":"hcu_vllm_das.kvserve_store"}' \
+  --trust-remote-code --gpu-memory-utilization 0.91 --tensor-parallel-size 1 \
+  --max-model-len 18432 --kv-cache-dtype fp8_e5m2 --attention-backend FLASH_ATTN \
+  --block-size 64 --max-num-batched-tokens 8192 --max-num-seqs 256 \
+  --kv-cache-memory-bytes 19327352832 --safetensors-load-strategy eager
+~~~
+
+On this model a 23-block restore must report 118,246,400 bytes in the
+Mooncake tier summary (4 raw and 19 compressed blocks). Only those 19
+appear in the KVServe codec log. A 255-block restore uses 4 raw and 251
+compressed blocks. Compare cold, GPU-resident and external hits separately.
