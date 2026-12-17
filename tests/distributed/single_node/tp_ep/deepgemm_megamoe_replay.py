@@ -228,7 +228,11 @@ def main():
     method.moe = SimpleNamespace(
         experts_per_token=K, hidden_dim=H, activation='swiglustep', swiglu_limit=None,
     )
-    method._buffer, method._weights, method._gather = buffer, packed, gather
+    method._buffer, method._gather = buffer, gather
+    layer = SimpleNamespace(
+        w13_weight=packed[0][0], w13_weight_scale=packed[0][1],
+        w2_weight=packed[1][0], w2_weight_scale=packed[1][1], swiglu_limit=None,
+    )
     method._capacity, method._tp_size, method._tp_rank = CAP, 4, rank % 4
     for rows in (0, 5, 64):
         generator = torch.Generator(device=device).manual_seed(9000 + rank // 4)
@@ -245,7 +249,7 @@ def main():
             local = reference(*(t[start:stop] for t in variant))
             references.append(torch.cat(gather_cpu(local.cpu(), tp_group), dim=1).to(device))
         def run_adapter():
-            return method.apply(SimpleNamespace(swiglu_limit=None), x, weights, ids)
+            return method.apply(layer, x, weights, ids)
         output = run_adapter()
         torch.cuda.synchronize()
         eager = compare_references(output, references[0])

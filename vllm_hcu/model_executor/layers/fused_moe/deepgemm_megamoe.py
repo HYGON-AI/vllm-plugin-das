@@ -113,7 +113,6 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         self.static_input_scales = False
         self.weight_block_size = None
         self._buffer = self._gather = None
-        self._weights = None
 
     @property
     def topk_indices_dtype(self):
@@ -134,7 +133,7 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
         return FusedMoEQuantConfig.make(
             torch.float8_e4m3fn, w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
-            per_act_token_quant=True,
+            per_act_token_quant=True, per_out_ch_quant=True,
             gemm1_clamp_limit=(None if math.isinf(activation_clamp(self.moe, layer))
                               else activation_clamp(self.moe, layer)))
 
@@ -171,10 +170,14 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         packed = mega.transform_weights_for_mega_moe(
             (layer.w13_weight, layer.w13_weight_scale.reshape(-1, 2 * intermediate).float().contiguous()),
             (layer.w2_weight, layer.w2_weight_scale.reshape(-1, hidden).float().contiguous()))
-        # Drop canonical storage; keeping two complete expert copies exceeds HBM.
+        # Core restores the original Parameters after layerwise reload. Keep
+        # the entire kernel layout there, including W6's reordered L1 scales.
+        # A cached tuple here would instead pin temporary reload allocations.
         layer.w13_weight.data, layer.w2_weight.data = packed[0][0], packed[1][0]
-        self._weights = packed
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        layer.w13_weight_scale.data = packed[0][1].view_as(layer.w13_weight_scale)
+        layer.w2_weight_scale.data = packed[1][1].view_as(layer.w2_weight_scale)
+        # RoutedExperts initializes the metadata from the restored Parameters.
+        self.moe_quant_config = None
         self._capacity = math.ceil(int(self.moe.max_num_tokens) / tp.world_size)
         if cache is None:
             cache = ep._hcu_deepgemm_mega_buffers = {}
@@ -222,10 +225,10 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         stop = min(start + local_rows, rows)
         valid = stop - start
         # The HIP preprocess ABI takes raw pointers, no strides. Only pack
-        # this rank's slice. A contiguous BF16 view can still start between
-        # the kernel's 64-bit load boundaries.
+        # this rank's slice. The uint4 loads require 16-byte alignment, even
+        # for imported storage with a zero logical offset.
         local_x = x[start:stop].contiguous()
-        if local_x.storage_offset() % 4:
+        if local_x.data_ptr() % 16:
             local_x = local_x.clone()
         indices = topk_ids[start:stop].contiguous()
         scores = topk_weights[start:stop]
@@ -238,7 +241,9 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
             self._buffer.topk_idx[valid:].fill_(-1)
             self._buffer.topk_weights[valid:].zero_()
         mega.mega_moe_preprocess(local_x, indices, scores.contiguous(), self._buffer, valid)
-        mega.fp8_mega_moe(output[:valid], *self._weights, self._buffer,
+        l1 = (layer.w13_weight, layer.w13_weight_scale.flatten(1))
+        l2 = (layer.w2_weight, layer.w2_weight_scale.flatten(1))
+        mega.fp8_mega_moe(output[:valid], l1, l2, self._buffer,
                           activation_clamp=activation_clamp(self.moe, layer),
                           fast_math=True, tokens_all_ranks=-1)
         if valid < local_rows:

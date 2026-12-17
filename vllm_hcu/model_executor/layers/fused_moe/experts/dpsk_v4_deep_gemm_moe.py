@@ -530,6 +530,22 @@ class DeepEPDeepGemmMaskedExperts(DeepEPDeepGemmContiguousExperts):
 
     WEIGHT_LAYOUT = "masked"
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if not getattr(self, "_step5_ll", False) or self.quant_config.use_int8_w8a8:
+            return
+        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+        kernel_tensors = get_layerwise_info(layer).kernel_tensors
+        if kernel_tensors is not None:
+            # Core copies the new packed values into these graph-visible
+            # Parameters immediately after the post-load callback returns.
+            params, _ = kernel_tensors
+            self._deepgemm_w13 = params["w13_weight"]
+            self._deepgemm_w2 = params["w2_weight"]
+            self.quant_config._w1.scale = params["w13_weight_scale"]
+            self.quant_config._w2.scale = params["w2_weight_scale"]
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
