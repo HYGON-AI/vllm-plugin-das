@@ -33,7 +33,8 @@ def stage(base, dest, src):
     if dest.exists() or base in dest.parents or dest in base.parents:
         raise ValueError("expected new separate output")
     manifest = base/'inventory.json'
-    if digest(manifest) != BASE_SHA:
+    r0 = json.loads(Path(__file__).parents[1].joinpath('p_budget/map_pins.json').read_text())['build']['adapter']
+    if digest(manifest) not in {BASE_SHA,r0}:
         raise ValueError('unreviewed ef0832 tree')
     files = json.loads(manifest.read_bytes())
     if files != all_files(base):
@@ -41,7 +42,7 @@ def stage(base, dest, src):
     path = MOD/'core_moe.py'
     core = (base/path).read_text()
     old = ('import torch\nfrom torch import nn', '            pcp = pcp_enabled(current)\n')
-    hook = """            if pcp and os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') in ('1', 'native'):
+    hook = """            if pcp and os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') in ('1', 'native', 'chunks'):
                 from .packed_ids import prepare_prefill
                 prepare_prefill(current)
 """
@@ -65,7 +66,7 @@ def stage(base, dest, src):
         raise ValueError("unexpected overlay edits")
     inventory_file = dest/'inventory.json'
     inventory_file.write_text(json.dumps(inventory,sort_keys=True,indent=2)+'\n')
-    print(json.dumps(dict(abi=sys.implementation.cache_tag,base=BASE_SHA, inventory=digest(inventory_file),
+    print(json.dumps(dict(abi=sys.implementation.cache_tag,base=digest(manifest), inventory=digest(inventory_file),
                           changes=delta),indent=2))
 
 

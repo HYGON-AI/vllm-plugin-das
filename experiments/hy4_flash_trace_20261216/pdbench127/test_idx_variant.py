@@ -59,3 +59,16 @@ class TestIndexSelection(unittest.TestCase):
                 self.assertEqual(rc.setup('p4boff',profile),rc.setup('p4off',profile))
                 self.assertEqual(rc.MATCHED[rc.FOUR['p4boff']],'p65q256')
             self.assertEqual(gate.call_count,2)
+
+    def test_chunks(self):
+        with patch.object(rc,'inventory',side_effect=lambda **opts:Path('/chunk' if opts.get('chunks') else '/base')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            for profile in ('1m','256k'):
+                _,opts=rc.setup('p4coff',profile)
+                _,base=rc.setup('p4off',profile)
+                self.assertEqual(opts.pop('HCU_HY4_FLASH_P_PACKED_IDS'),'chunks')
+                self.assertEqual(opts['PYTHONPATH'].split(':')[0],'/chunk')
+                opts['PYTHONPATH']=opts['PYTHONPATH'].replace('/chunk:', '/base:')
+                self.assertEqual(opts,base)
+        with self.assertRaises(RuntimeError):
+            rc.inventory(chunks=True)

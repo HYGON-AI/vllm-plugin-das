@@ -43,7 +43,66 @@ def _native_copy_to_uva(pool, x):
     return type(pool).copy_to_uva(pool, x)
 
 
-def bind_packed_ids(runner, *, native=False):
+class _IdChunks:
+    """Stage immutable snapshots. Core 0.33 still owns slot reuse and device writes."""
+    def __init__(self, pack):
+        self.pack = pack
+        self.clear()
+
+    def __len__(self):
+        return self.count
+
+    def clear(self):
+        self.parts = []
+        self.count = 0
+        self.flat = None
+
+    def _fallback(self):
+        if self.flat is None:
+            self.flat = []
+            for part in self.parts:
+                self.flat.extend(part.tolist())
+            self.parts.clear()
+        return self.flat
+
+    def extend(self, row):
+        if self.flat is None and type(row) is list and len(row) >= 8192:
+            data = self.pack(row)
+            if data is not None:
+                self.parts.append(np.frombuffer(data, dtype=np.int32))
+                self.count += len(row)
+                return
+        buf = self._fallback()
+        buf.extend(row)
+        self.count = len(buf)
+
+    def append(self, value):
+        self._fallback().append(value)
+        self.count += 1
+
+    def payload(self):
+        if self.flat is not None:
+            return self.flat
+        if not self.parts:
+            return []
+        if len(self.parts) == 1:
+            return self.parts[0]
+        return np.concatenate(self.parts)
+
+
+def _chunks_to_uva(pool, chunks):
+    if isinstance(chunks, _IdChunks):
+        contents = chunks.payload()
+        if not pool._hy4_pack_seen and isinstance(contents, np.ndarray):
+            print(f'HY4 Flash P int32 chunks pid={os.getpid()} '
+                  f'rows={len(chunks.parts)} tokens={len(contents)}', flush=True)
+            pool._hy4_pack_seen = True
+    else:
+        contents = chunks
+    return type(pool).copy_to_uva(pool, contents)
+
+
+def bind_packed_ids(runner, *, native=False, chunks=False):
     import torch
     from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBufferPool
 
@@ -51,11 +110,19 @@ def bind_packed_ids(runner, *, native=False):
     pool = getattr(target, 'write_contents', None)
     if (type(target) is not StagedWriteTensor or type(pool) is not UvaBufferPool
             or target.dtype != torch.int32 or pool.dtype != torch.int32
-            or array('I').itemsize != 4 or type(target._staged_write_contents) is not list):
+            or array('I').itemsize != 4 or (chunks and native)):
         return False
     hook = _native_copy_to_uva if native else _packed_copy_to_uva
+    if chunks:
+        hook = _chunks_to_uva
     if 'copy_to_uva' in vars(pool):
         return getattr(pool.copy_to_uva, '__func__', None) is hook
+    if type(target._staged_write_contents) is not list or target._staged_write_contents:
+        return False
+    if chunks:
+        from ._hy4_ids import pack
+        target._staged_write_contents = _IdChunks(pack)
+        pool._hy4_pack_seen = False
     if native:
         from ._hy4_ids import pack
         pool._hy4_pack_ids = pack
@@ -75,6 +142,11 @@ def _bind_prefill(context):
             or config.model_config.hf_text_config.model_type != 'hy_v4_flash'
             or p.prefill_context_parallel_size != 16 or p.data_parallel_size != 1
             or p.tensor_parallel_size != 1 or not p.enable_expert_parallel):
+        return
+    if os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') == 'chunks':
+        if not bind_packed_ids(runner, chunks=True):
+            raise RuntimeError('incompatible HY4 Flash P typed chunk staging pool')
+        init_logger(__name__).info_once('HY4 Flash P typed chunk staging bound')
         return
     if os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') == 'native':
         if not bind_packed_ids(runner, native=True):

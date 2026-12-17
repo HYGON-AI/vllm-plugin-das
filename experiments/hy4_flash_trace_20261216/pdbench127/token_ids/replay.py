@@ -18,7 +18,7 @@ from hcu_vllm_das.models.hy_v4_flash import packed_ids as hooks
 
 CORE_SHA = 'e8789b87f4185c0805bd8e2a39b50581e882102bc852ab7e6e1963af7115a475'
 CASES = ((103680,3),(103680,4),(103680,5),(306688,2),(306688,3))
-MODES = ('core','array','native')
+MODES = ('core','array','native','chunks')
 
 
 def pinned(core):
@@ -86,7 +86,7 @@ def runner(stage):
 
 def setup(stage,mode):
     if mode != 'core':
-        if not hooks.bind_packed_ids(runner(stage),native=mode=='native'):
+        if not hooks.bind_packed_ids(runner(stage),native=mode=='native',chunks=mode=='chunks'):
             raise RuntimeError('staging hook rejected')
     return stage
 
@@ -139,6 +139,29 @@ def validate(stage,logger):
     assert pool._hy4_pack_seen and logger.return_value.info.call_count == 1
     untouched = stage().write_contents
     assert 'copy_to_uva' not in vars(untouched)
+    staged = setup(stage(),'chunks')
+    assert hooks.bind_packed_ids(runner(staged),chunks=True)
+    assert not hooks.bind_packed_ids(runner(staged),native=True)
+    src = [5]*10000
+    staged.stage_write(5,3,src)
+    src[0]=777
+    assert staged._staged_write_contents.payload()[0]==5
+    staged.stage_write(4,11,[7]*9000)
+    assert staged._staged_write_contents.payload().tolist()==[5]*10000+[7]*9000
+    assert staged._staged_write_cu_lens==[10000,19000]
+    assert staged._staged_write_starts==[3,11] and staged._staged_write_indices==[5,4]
+    staged._staged_write_contents.append(-1)
+    assert staged._staged_write_contents.payload()[-1]==-1
+    staged.clear_staged_writes()
+    for batch in ([[0]*10000,[1]*9000],[[8]*8193,[3,-7],[9]*8193],[[3]*9000,[False]*9000],
+                  [[7]*20000,[Other(6)]*8193],[[5]*8192, [4.2]*9000], [[0,2**31-1]*8192]):
+        start = staged.write_contents._curr
+        expected = baseline.run(batch)[0]
+        actual = staged.run(batch)[0]
+        assert np.array_equal(actual,expected) and actual.dtype==np.int32
+        assert staged.write_contents._curr==(start+1)%2
+        assert not staged._staged_write_contents
+    assert staged.write_contents._hy4_pack_seen
     a = target.run([[6]*8192])[0]
     b = target.run([[9]*19000])[0]
     assert not np.shares_memory(a,b) and np.all(a==6) and np.all(b==9)

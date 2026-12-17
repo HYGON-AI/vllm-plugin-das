@@ -51,3 +51,11 @@ overlay.py 只在验证过的 N1 目录副本上添加接入点、packed_ids.py 
 - 不设 HCU_HY4_FLASH_P_PACKED_IDS 走原路径，值 1 保留 array 对照，值 native 选择实验扩展。仅对 HY4-Flash MRV2 单 P 的 PCP16、EP16、DP1、TP1 生效。D 原有入口不变。
 - C 扩展只处理至少 8192 项的普通列表，内容须全部为 int32 非负普通整数。其他情况交回 Core。每次只调用一次原池方法，轮转、扩容和设备视图仍由 Core 管理。临时 bytes 峰值约为每个 ID 4 字节。全程保留 GIL。
 - 先核对每个进程的 native int32 first payload 记录和逐 token 正确性。缺少实际命中证据的档位不能计作开启。按相同模型、路由、绑核、预热、APC、并发和调度预算分别跑客户两个 P profile，报告平均及尾部 TTFT、单卡输入和未命中 TPM、排队、失败和抢占。另采 trace 检查早晚 rank 差值，不把 profiler 对照计入正式成绩。
+
+## 12 月 17 日晚增量
+
+在 0.33 的 int32 请求缓冲区局部使用分块拼接。借鉴 [vLLM d3f74133 的 UvaBufferPool 和 StagedWriteTensor](https://github.com/vllm-project/vllm/blob/d3f741338c4aecf9010b6a74943ee06736ad38cb/vllm/v1/worker/gpu/buffer_utils.py#L131-L134) 的分块设计。普通长列表在 stage_write 时通过本地 C 扩展转换为不可变的 int32 字节串，避免再次生成整个 Python 列表。混入特殊对象时恢复列表语义。最终合并后仍调用一次本地 Core 的 copy_to_uva。保留 Core 既有的设备写入、内存归属和复用时序。
+
+基于新的 p_budget_r0_ef0832 和原有 4-wave INT8 配置，使用 Python 3.12 构建 overlay 至 variants/p_ch2_ef0832。HCU_HY4_FLASH_P_PACKED_IDS=chunks 为新开关，默认关闭。p4coff 对照 p4off，p4cmap 对照 p4map。以日志中 16 个进程各自的首次分块写入以及独立 trace 的首段时间为准，不能只查启动变量。
+
+在 CPU 3.12.12 和 NumPy 2.2.6 下两次独立回放。四条 103680 输入合计从 10.80 和 10.31 ms 降到 1.24 和 1.07 ms，三条 306688 合计从 24.08 和 23.12 ms 降到 2.76 和 2.37 ms。每组 3 次预热及 15 次计时的后者中位数。每次验证全部元素。计时包含拼接、类型转换、普通 NumPy 内存拷贝和清空，不含实际 UVA、H2D 或 GPU，不能当成整机实测增幅。

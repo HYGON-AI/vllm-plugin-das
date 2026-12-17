@@ -100,7 +100,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             from .pcp_runtime import enabled as pcp_enabled
 
             pcp = pcp_enabled(current)
-            if pcp and os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') in ('1', 'native'):
+            if pcp and os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') in ('1', 'native', 'chunks'):
                 from .packed_ids import prepare_prefill
                 prepare_prefill(current)
             if native_ht:

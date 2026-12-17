@@ -355,6 +355,12 @@ def run_role(mode,name,buckets,options,hold):
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
             save(path/'segment_activation.json',verified=activated)
             say('Segmented encoder activated',activated)
+        if options.get('HCU_HY4_FLASH_P_PACKED_IDS')=='chunks':
+            log=(path/'services/p16/server.log').read_text(errors='replace')
+            bound=re.findall(r'HY4 Flash P int32 chunks pid=(\d+) rows=(\d+) tokens=(\d+)',log)
+            pids={int(pid) for pid,n,t in bound if int(n)>0 and int(t)>=8192}
+            save(path/'chunks_active.json',verified=len(pids)==16,first_use=bound)
+            require(name=='p' and len(pids)==16, 'missing 16-worker staging evidence')
         extra={'segment_pn1encode_256k':'256k','fix_pmlsencode_256k':'256k',
                'fix_p4map_256k':'256k','fix_p4map_1m':'1m','fix_p4off_1m':'1m'}
         if mode in extra and results.get(extra[mode],{}).get('complete'):
