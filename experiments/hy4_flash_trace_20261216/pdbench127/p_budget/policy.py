@@ -7,6 +7,8 @@ CONFIGS = {
     'p41q256': (40960,256,3072),
     'p65q256': (65536,256,4608),
 }
+# ON and OFF use the same plugin build, N1 placement and tokenizer.
+MATCHED = {f'p{b}{switch}':f'p{b}q256' for b in (41,65) for switch in ('off','map')}
 WIDE = 'HCU_HY4_FLASH_PCP16_65K'
 
 

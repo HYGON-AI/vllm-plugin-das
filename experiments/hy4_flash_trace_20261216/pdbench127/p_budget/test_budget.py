@@ -126,7 +126,7 @@ class Archive(unittest.TestCase):
 
     def test_launchers(self):
         with patch.object(rc.ct,'N',self.lab),patch.object(rc,'prompt_env',return_value={}):
-            for mode in rc.MLS:
+            for mode in ('pmlsencode',*rc.BUDGETS):
                 for bucket in ('256k','1m'):
                     r,opts=rc.setup(mode,bucket)
                     self.assertEqual(r,'p')

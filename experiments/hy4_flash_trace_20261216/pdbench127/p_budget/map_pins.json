@@ -1,0 +1,21 @@
+{
+  "build": {
+    "adapter": "1ce8a39e01839aac920eaba064c8302da24abd3dbe53fbb4913d6ca273c72f1e",
+    "p41map_stage": {
+      "p41map_stage/calibration_policy.py": "9f4522035dca7de593c820f2c268b3a7b652d5756bb235a3bb419cb1fceb1db4",
+      "p41map_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+      "p41map_stage/p.py": "8fe062d604cee09b59203458554bc2cec7d202031bd261b87cee3aa8afd2ba77",
+      "p41map_stage/serve_role.py": "e71200be3e8d3d250b904e76c4f2e1560a15a2905b9eabb2d14a6656f9dc5464"
+    },
+    "p65map_stage": {
+      "p65map_stage/calibration_policy.py": "9f4522035dca7de593c820f2c268b3a7b652d5756bb235a3bb419cb1fceb1db4",
+      "p65map_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+      "p65map_stage/p.py": "9afead49f22e168ab99d447b6bcb2d561608d89fb1244e13011294738fa76a82",
+      "p65map_stage/serve_role.py": "d4e0848f05514dc5dcc5013e3d9bef6c4cead7209bb085483f587014fde9c47d"
+    }
+  },
+  "maps": {
+    "1m": "400d5996db9620b491e782b68046ca8c84507317719de8b2fcc775978fbc7e1b",
+    "256k": "72ce844277723c4f8498870322e880c7bdf3ae559f7ff1d72feca09d23219761"
+  }
+}

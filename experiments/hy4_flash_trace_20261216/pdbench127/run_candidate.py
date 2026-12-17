@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 
 import controller as ct
+from p_budget.policy import MATCHED
 
 CHOICES={
    'dpair':('d','HCU_HY4_FLASH_DFLY_PAIR_NORM','1'),
@@ -51,14 +52,21 @@ PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 
 BUDGETS = ('p41q256','p65q256')
-MLS = ('pmlsencode', *BUDGETS)
+MLS = ('pmlsencode', *BUDGETS, *MATCHED)
+for trial in MATCHED:
+    CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
+                      else ('p','HY4_PARALLEL_PROMPT','1'))
+
+
+def placement_pins():
+    return json.loads(Path(__file__).with_name('p_budget').joinpath('map_pins.json').read_bytes())
 
 
 def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -83,6 +91,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(mls,'budget study must use the pinned P16 MLS adapter')
         root=ct.N/'variants'/'p_budget_ef0832'
         pin=budget_pin('adapter')
+    if matched:
+        ct.require(mls and budget,'P16 matched R0 requires the same MLS budget setup')
+        root=ct.N/'variants'/'p_budget_r0_ef0832'
+        pin=placement_pins()['build']['adapter']
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -121,11 +133,14 @@ def checked_stage(tag):
               'affinity_droute_':'affinity_stage','render_':'render_stage',
               'trial_pcompact_':'render_stage','segment_pcompactencode_':'render_stage'}
     variants.update({'fix_'+c+'_':c+'_stage' for c in BUDGETS})
+    for trial, base in MATCHED.items():
+        variants['fix_'+trial+'_']=(trial if trial.endswith('map') else base)+'_stage'
     key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
     if key is None:
         return ct.N / 'stage'
     stage = ct.N / key
-    pins = (budget_pin(key) if key in {c+'_stage' for c in BUDGETS}
+    pins = (placement_pins()['build'][key] if key in ('p41map_stage','p65map_stage')
+            else budget_pin(key) if key in {c+'_stage' for c in BUDGETS}
             else json.loads(Path(__file__).with_name(key+'.json').read_text()))
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
               for f in stage.rglob('*') if f.is_file() and f.resolve()==f}
@@ -182,7 +197,8 @@ def setup(choice,bucket):
     if role=='p':
         combined=compact or choice=='ppacked'
         if choice in MLS:
-            source=inventory(fix=True,local=True,mls=True,budget=choice in BUDGETS)
+            source=inventory(fix=True,local=True,mls=True,
+                             budget=choice in BUDGETS or choice in MATCHED,matched=choice in MATCHED)
             opts['HY4_P_N1']='1'
         elif choice in ('pn1encode','pn1wideencode'):
             source=inventory(fix=True,local=True)
@@ -195,17 +211,22 @@ def setup(choice,bucket):
         opts.update(HY4_COMPACT_TRIAL='1',HCU_HY4_FLASH_P_MQA='compact')
     if role=='d':
         opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
-    if choice=='pmapencode':
+    if choice=='pmapencode' or (choice in MATCHED and flag=='HY4_FLASH_MAP_MODE'):
         opts.update(prompt_env(),HY4_PARALLEL_PROMPT='1')
     if flag=='HY4_FLASH_MAP_MODE':
         routes=ct.N/('trial_'+role+'record_'+bucket)/role/'routes'
         opts['HY4_FLASH_MAP_SOURCE']=str(routes)
-        opts['PYTHONPATH']=str(inventory(placement=True))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+        if choice not in MATCHED:
+            opts['PYTHONPATH']=str(inventory(placement=True))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
         if value=='apply':
             evidence=json.loads((routes.parent/'calibration_only/evidence.json').read_text())
             ct.require(evidence['role']==role and evidence['bucket']==bucket and evidence['calibration_only']
                        and evidence['plan']['changed_layers']>0, 'no usable placement')
             opts['HY4_FLASH_MAP_SHA256']=evidence['plan']['sha256']
+            if choice in MATCHED:
+                ct.require(routes.resolve()==routes and (routes/'placement.json').resolve()==routes/'placement.json'
+                           and opts['HY4_FLASH_MAP_SHA256']==placement_pins()['maps'][bucket],
+                           'unexpected P16 map for this bucket')
             ct.require(hashlib.sha256((routes/'placement.json').read_bytes()).hexdigest()==opts['HY4_FLASH_MAP_SHA256'],
                        'calibration map changed')
     return role,opts

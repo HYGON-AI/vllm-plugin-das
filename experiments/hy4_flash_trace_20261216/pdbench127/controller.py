@@ -243,12 +243,25 @@ def run_role(mode,name,buckets,options,hold):
     wait_free(name)
     cid=check_config()
     checkpoint()
+    experiment = None
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
     if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_', 'affinity_')):
-        from run_candidate import setup, checked_stage
+        from run_candidate import MLS, setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
-        r,expected=setup(mode.split('_')[1],buckets[0])
+        trial=mode.split('_')[1]
+        r,expected=setup(trial,buckets[0])
+        if trial in MLS:
+            from p_budget.policy import MATCHED
+            require(mode.startswith('fix_') and name=='p', 'P16 trial role mismatch')
+            experiment=MATCHED.get(trial,trial)
+            installed=subprocess.check_output([DOCKER,'exec',cid,'python3','-c',
+                'from importlib.metadata import version;print(version("deepgemm"))'],
+                text=True,timeout=40).strip()
+            require(installed=='2.1.0+dtk2610.torch2130.2612161609.gef0832', 'wrong MLS wheel')
+            save(path/'p16_control.json',trial=trial,control=experiment,release=installed,
+                 placement=options.get('HY4_FLASH_MAP_SHA256'),stage=args[0],
+                 plugin=options['PYTHONPATH'].split(':')[0])
         require(r==name and options==expected, 'unverified trial environment')
         if name=='p':
             require(options.get('HY4_P_STORAGE_FIX')=='1', 'P trial must use the storage fix')
@@ -276,11 +289,10 @@ def run_role(mode,name,buckets,options,hold):
         if name=='d':
             for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
                 declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
-        if mode.startswith(('fix_pmlsencode_', 'fix_p41q256_', 'fix_p65q256_')):
+        if experiment is not None:
             from p_budget.policy import command as budget_argv, validate_active
-            choice=mode.split('_')[1]
-            declared=budget_argv(declared,choice)
-            validate_active(state,(path/'services/p16/server.log').read_text(errors='replace'),choice)
+            declared=budget_argv(declared,experiment)
+            validate_active(state,(path/'services/p16/server.log').read_text(errors='replace'),experiment)
         if options.get('HY4_RENDER_THREADS')=='4':
             declared.extend(['--renderer-num-workers', '4'])
         if options.get('HY4_WIDE_P_GRAPH')=='1':
