@@ -30,7 +30,7 @@ def intersect_length(intervals, start, end):
     return length
 
 
-def load(path):
+def load(path, tag=TAG, grid_x=192):
     with gzip.open(path) as f:
         obj = json.load(f)
     trace = obj['traceEvents']
@@ -39,7 +39,7 @@ def load(path):
                     and x['name'].startswith('execute_context_')),key=by_start)
     work = sorted((x for x in trace if x.get('cat') in ('kernel','gpu_memcpy','gpu_memset')
                    and x.get('dur',0)>0),key=by_start)
-    mega = [x for x in work if TAG in x['name']]
+    mega = [x for x in work if tag in x['name']]
     require(len(steps)==5 and len(mega)==205, f'unexpected counts {len(steps)} {len(mega)}')
     gathers = [x['args'] for x in work if x.get('args',{}).get('Collective name')=='_allgather_base']
     require(len(gathers)==545, 'incomplete allgather data')
@@ -58,7 +58,7 @@ def load(path):
     by_corr = {x['args']['correlation']:x for x in api}
     require(len(by_corr)==len(api)==len(mega) and all(x['name']=='hipLaunchKernel' for x in api),
             'unexpected operator API')
-    times = [(x['ts'],x['ts']+x['dur']) for x in work if TAG not in x['name']]
+    times = [(x['ts'],x['ts']+x['dur']) for x in work if tag not in x['name']]
     pos = 0
     results = []
     for i,m in enumerate(mega):
@@ -69,7 +69,7 @@ def load(path):
         start = m['ts']
         end = start+m['dur']
         require(i==0 or results[-1]['end']<=start,'overlapping MegaMoE calls')
-        require(m['args']['grid']==[192,1,1] and m['args']['block']==[256,1,1], 'launch geometry')
+        require(m['args']['grid']==[grid_x,1,1] and m['args']['block']==[256,1,1], 'launch geometry')
         while pos<len(times) and times[pos][1]<=start:
             pos += 1
         # Clip other device events to this call. Do not count annotations as kernels.
@@ -83,12 +83,12 @@ def load(path):
     return obj['baseTimeNanoseconds'], results
 
 
-def analyze(folder, run, reference):
+def analyze(folder, run, reference, *, tag=TAG, grid_x=192):
     data,clocks={},set()
     for f in sorted((folder/run).glob('*_rank*.pt.trace.json.gz')):
         rank = int(re.search(r'_rank(\d+)\.',f.name)[1])
         require(rank not in data,'duplicate rank')
-        t,data[rank]=load(f)
+        t,data[rank]=load(f,tag,grid_x)
         clocks.add(t)
     require(len(clocks)==1 and set(data)==set(range(16)), 'invalid rank coverage')
     for s in range(5):
