@@ -938,6 +938,31 @@ def ht_finalize_with_buffer_pair(
     return receiver
 
 
+def _check_step5_ll_rdma(buffer, moe, capacity):
+    """Core requests the default top-k layout. Check larger layered layouts."""
+    hint = getattr(buffer, "get_low_latency_rdma_size_hint", None)
+    if not callable(hint):
+        return
+    try:
+        topk = inspect.signature(hint).parameters.get("num_topk")
+    except (TypeError, ValueError):
+        return  # Older native wheels do not expose the keyword ABI.
+    if topk is None or moe.experts_per_token == topk.default:
+        return
+    needed = hint(
+        num_max_dispatch_tokens_per_rank=capacity,
+        hidden=moe.hidden_dim,
+        num_ranks=buffer.group_size,
+        num_experts=moe.num_experts,
+        num_topk=moe.experts_per_token,
+    )
+    if needed <= 0 or needed > buffer.num_rdma_bytes:
+        raise ValueError(
+            f"Step5 LL requires {needed} RDMA bytes for hidden={moe.hidden_dim}, "
+            f"topk={moe.experts_per_token}, allocated {buffer.num_rdma_bytes}"
+        )
+
+
 class _Step5TPTokenBuffer:
     """Send each replicated TP token once; restore full rows after combine."""
 
@@ -984,6 +1009,8 @@ class _Step5TPTokenBuffer:
         n = x.shape[0]
         partition = n > 0 and n % self._size == 0
         if partition:
+            if x.shape[-1] != self._local_output.shape[-1]:
+                raise ValueError("Step5 LL dispatch width differs from the reserved buffer")
             width = n // self._size
             start = self._rank * width
             x, topk_idx, topk_weight = (
@@ -1015,6 +1042,10 @@ class _Step5TPTokenBuffer:
         output = kwargs.pop("out", None)
         if output is None or output.shape != (n, x.shape[-1]) or not output.is_contiguous():
             raise ValueError("Step5 TP partition requires a contiguous caller-owned full output")
+        if x.shape[-1] != self._local_output.shape[-1]:
+            raise ValueError("Step5 LL combine width differs from the reserved buffer")
+        if output.dtype != self._local_output.dtype or output.device != self._local_output.device:
+            raise ValueError("Step5 LL gather requires matching output dtype and device")
         width, start = n // self._size, self._rank * (n // self._size)
         if width > self._local_output.shape[0]:
             raise ValueError("Step5 TP partition exceeds its reserved token capacity")
@@ -1061,27 +1092,14 @@ def ll_init(
     self._vllm_hcu_clean_low_latency_buffer = False
     self._hcu_low_latency_dispatch_abi = _has_hcu_low_latency_dispatch_abi(buffer)
     self._hcu_low_latency_cleanup_topk = _has_topk_low_latency_cleanup_abi(buffer)
-    from vllm_hcu.runtime_compat.step5 import is_step5_tp4_deepep_ll
-    from vllm_hcu.platforms import envs as henvs
-
-    self._hcu_step5_ll_transport = bool(
-        is_step5_tp4_deepep_ll() and henvs.optional_custom_op_enabled(True))
-    if self._hcu_step5_ll_transport:
-        import weakref
-
-        self._vllm_hcu_clean_low_latency_buffer = True
-        reference = getattr(buffer, "_hcu_step5_tp_tokens_proxy", None)
-        proxy = reference() if reference is not None else None
-        if proxy is None:
-            proxy = _Step5TPTokenBuffer(buffer, max_tokens_per_rank, 4096)
-            buffer._hcu_step5_tp_tokens_proxy = weakref.ref(proxy)
-        elif proxy._capacity < max_tokens_per_rank:
-            raise ValueError("Step5 LL shared transport capacity changed after construction")
-        self.buffer = proxy
+    # The constructor is shared with DeepEP auto and has no MoE geometry.
+    self._hcu_step5_ll_transport = False
 
 
 def configure_step5_ll_tp_tokens(prepare, moe):
     """Install the TP adapter after the HCU FP8 dispatch decision."""
+    from vllm_hcu.runtime_compat.step5 import is_step5_tp4_deepep_ll
+
     if henvs.optional_custom_op_enabled(
         os.environ.get("HCU_STEP5_DEEPEP_TP_TOKENS") == "1"
     ):
@@ -1122,6 +1140,36 @@ def configure_step5_ll_tp_tokens(prepare, moe):
             buffer._hcu_step5_tp_tokens_proxy = proxy
         prepare.buffer = proxy
         prepare._hcu_step5_tp_tokens = True
+    elif (
+        henvs.optional_custom_op_enabled(True)
+        and is_step5_tp4_deepep_ll()
+        and not moe.is_sequence_parallel
+        and (
+            prepare._hcu_low_latency_dispatch_abi
+            or henvs.VLLM_HCU_DPSK_V4_DEEPEP_LL_USE_HCU_DISPATCH_API
+        )
+    ):
+        import weakref
+
+        # Core passes this same (possibly rounded-up) width to get_handle.
+        # Allocate before graph capture and share one scratch per LL handle.
+        buffer = prepare.buffer
+        reference = getattr(buffer, "_hcu_step5_ep16_proxy", None)
+        proxy = reference() if reference is not None else None
+        if proxy is None:
+            _check_step5_ll_rdma(buffer, moe, prepare.max_tokens_per_rank)
+            proxy = _Step5TPTokenBuffer(buffer, prepare.max_tokens_per_rank, moe.hidden_dim)
+            proxy._routing = (moe.num_experts, moe.experts_per_token)
+            buffer._hcu_step5_ep16_proxy = weakref.ref(proxy)
+        elif proxy._capacity != prepare.max_tokens_per_rank:
+            raise ValueError("Step5 LL shared transport capacity changed after construction")
+        elif proxy._local_output.shape[1] != moe.hidden_dim:
+            raise ValueError("Step5 LL shared transport width changed after construction")
+        elif proxy._routing != (moe.num_experts, moe.experts_per_token):
+            raise ValueError("Step5 LL shared transport routing layout changed after construction")
+        prepare.buffer = proxy
+        prepare._hcu_step5_ll_transport = True
+        prepare._vllm_hcu_clean_low_latency_buffer = True
 
 
 def ll_do_quant(module, self, x, a1_dtype, quant_config, expert_num_tokens=None):

@@ -84,6 +84,16 @@ def is_step5_tp4_deepep_ll(config=None):
     if config is None or not is_step5_config(config):
         return False
     parallel = getattr(config, "parallel_config", None)
+    # The HCU auto backend presents itself to Core as deepep_low_latency,
+    # but switches between HT and LL on the same buffer. Private attributes
+    # can be lost when the engine config crosses a process boundary.
+    if getattr(parallel, "_vllm_hcu_deepep_auto", False):
+        return False
+    if getattr(config, "additional_config", None):
+        from vllm_hcu.patch.config import get_hcu_config
+
+        if get_hcu_config(config).deepep_auto:
+            return False
     passes = getattr(getattr(config, "compilation_config", None), "pass_config", None)
     return bool(
         parallel is not None
