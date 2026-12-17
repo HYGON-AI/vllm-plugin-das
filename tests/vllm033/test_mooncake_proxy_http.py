@@ -66,6 +66,41 @@ def test_invalid_json_never_starts_a_transfer(proxy, body):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("api", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize(("minimum", "prefill_min"), [
+    ("2", 1), (2.0, 1), (" 2.0 ", 1), ("1", "1"),
+    (2.5, 2.5), ("2.5", "2.5"), ("invalid", "invalid"), (-1, -1),
+])
+def test_prefill_minimum_only_caps_core_integers(
+    proxy, monkeypatch, api, minimum, prefill_min
+):
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_FIRST_TOKEN", "1")
+
+    async def run():
+        seen = {}
+
+        async def backend(req):
+            assert req.method == "POST"
+            seen[req.url.host] = json.loads(req.content)
+            return httpx.Response(200, json={"choices": []})
+
+        payload = {"max_tokens": 8, "min_tokens": minimum, "stream": True}
+        if api == "/v1/completions":
+            payload["prompt"] = "hello"
+        else:
+            payload["messages"] = [{"role": "user", "content": "hello"}]
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post(api, json=payload)
+        assert response.status_code == 200
+        assert seen["p"]["max_tokens"] == 1
+        assert seen["p"]["min_tokens"] == prefill_min
+        assert seen["d"]["max_tokens"] == 8
+        assert seen["d"]["min_tokens"] == minimum
+        assert type(seen["d"]["min_tokens"]) is type(minimum)
+
+    asyncio.run(run())
+
+
 class Body(httpx.AsyncByteStream):
     def __init__(self, chunks):
         self.chunks = chunks
