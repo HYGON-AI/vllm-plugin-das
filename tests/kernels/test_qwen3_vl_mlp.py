@@ -9,6 +9,8 @@ import torch
 @pytest.mark.parametrize("k,n", [(4096, 24576), (12288, 4096)])
 @torch.inference_mode()
 def test_qwen3_vl_mlp(k, n):
+    # Initialize vLLM before platform discovery when this test runs alone.
+    import vllm  # noqa: F401
     from vllm_hcu.platforms.hcu import on_gfx946
 
     if not on_gfx946():
@@ -74,6 +76,7 @@ def test_original_boltops_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "boltops.gemm", SimpleNamespace(gemm_a16w16=gemm))
     mlp._bolt_gemm.cache_clear()
     try:
-        assert mlp._bolt_gemm()(None, None, config={"tile": 16}) == ("triton", {"tile": 16})
+        call = mlp._bolt_gemm()
+        assert call(None, None, config={"tile": 16}) == ("triton", {"tile": 16})
     finally:
         mlp._bolt_gemm.cache_clear()

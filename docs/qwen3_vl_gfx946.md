@@ -15,7 +15,9 @@ vllm-hcu-qwen3-vl serve /data1/models/Qwen3-VL-8B-Instruct \
 The three optional switches enable packed vision RoPE, vision projection bias
 and shape-specific BoltOps MLP dispatch independently. The fused RoPE takes
 priority for supported inputs on HIP, including when FlashAttention rotary
-is installed. If the BoltOps GEMM interface is unavailable, the MLP uses
+is installed. The MLP uses the public BoltOps configuration argument when
+available and the configurable Triton backend on the 20261217-1011 build.
+If neither interface is available, the MLP uses
 `torch.matmul` and logs one warning per process.
 
 Set `VLLM_HCU_USE_CUSTOM_OPS=0` to disable all three operators. The private
@@ -26,6 +28,10 @@ It verifies SHA-256 digests of the gfx946 HSACO and both stock tables in
 `/opt/dtk/lib/rocblas/library_gpu8`. Missing or unknown profiles use system
 defaults. An existing `ROCBLAS_TENSILE_LIBPATH` takes precedence. A generated
 table that fails verification aborts startup.
+
+The 20261214-0613 and 20261217-1011 images have separate input and output
+table hashes for the same gfx946 kernel. Each profile is generated from
+its own installed tables.
 
 The 34 BF16 NN mappings are pinned to the measured `safe8` profile, including
 the gate/up projection at (M, N, K) = (24576, 256, 4096). They affect matching
