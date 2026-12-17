@@ -67,3 +67,47 @@ def pairs(sheet, row, groups, ids, num, dec, pc, hit):
         [None,None,num,dec,dec,pc,dec,dec,pc]+[dec]*4+[hit]*2+[dec]*4)
     for tag, values in diffs:
         row(pairs,ids[tag][:2]+values)
+
+
+def history(root, sheet, row, num, dec, pc):
+    import csv
+    from pathlib import Path
+    ref = Path(__file__).with_name('prior_internal.csv')
+    with ref.open() as src:
+        old = list(csv.DictReader(src))
+    legacy = sheet('历史同档提升','12 月 16 日白天  |  内部脚本，保持并发和负载一致',
+        '此处使用旧版内部 256K 桶 105,985/832、1M 桶 309,249/532 的输入和 D 输出。P 输出 1。每个窗口 1,200 条，每轮一次。不能与本工作簿其他页面的 pdbench 数值直接相除。原记录见压缩包 history。',
+        '分桶|角色|并发|初版 RPS|第二轮 RPS|第三轮 RPS|第三轮比初版|第三轮比第二轮',
+        [13,12,13,18,18,18,22,22],[None,None,num,dec,dec,dec,pc,pc])
+    for r in old:
+        base,mid,new = [float(r[k+'_rps']) for k in ('initial','second','third')]
+        row(legacy,[r['bucket'],r['role'],int(r['concurrency']),base,mid,new,new/base-1,new/mid-1])
+    incomplete = root/'incomplete_base256k_p/latency_c1_c6.csv'
+    if not incomplete.exists():
+        return
+    def read(path):
+        with path.open() as h:
+            records = list(csv.DictReader(h))
+        assert all(int(x['completed'])==80 and not int(x['failed']) for x in records)
+        return {x['tier']:x for x in records}
+    def mean(data,tier,key):
+        return statistics.mean(float(data[f'c{tier}_r{i}'][key]) for i in (1,2))
+    tab=sheet('夜间同档提升','客户 pdbench  |  256K 单 P，首轮已完成的 6 档对照',
+        '首轮在并发 7 预热时中断。各行仅比较同一并发下各两轮完整记录，每轮 80 条。夜间首轮已包括白天的优化。C9 波动详见检查项，表中变化未排除环境波动。未完成组不纳入正式选档。',
+        '对比首轮|并发|首轮 RPS|新 RPS|RPS 变化|首轮 TTFT ms|新 TTFT ms|TTFT 变化|首轮预填 ms|新预填 ms|首轮其他 ms|新其他 ms',
+        [23,10,12,12,13,18,16,14,17,16,17,16],
+        [None,num,dec,dec,pc,dec,dec,pc,dec,dec,dec,dec])
+    baseline=read(incomplete)
+    for mode,label in [('fix_pfix_256k_p','图内存修复'), ('segment_pencode_256k_p','修复与在线分词')]:
+        f=root/mode/'latency.csv'
+        if not f.exists():
+            continue
+        trial=read(f)
+        for tier in range(1,7):
+            values=[label,tier]
+            for key in ('rps','client_ttft_ms','prefill_ms','residual_ms'):
+                v1,v2=mean(baseline,tier,key),mean(trial,tier,key)
+                values.extend([v1,v2])
+                if key in ('rps','client_ttft_ms'):
+                    values.append(v2/v1-1)
+            row(tab, values)

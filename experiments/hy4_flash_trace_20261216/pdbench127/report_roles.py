@@ -174,6 +174,7 @@ for path in sorted(root.glob('*/result.json')):
 if (root/'incomplete_base256k_p').exists():
     row(a,['256K','P','原配置','未完成','并发 7 预热时报 VMFault。并发 1 至 6 完成 960 条，未生成完整结果，未用于选档。'],height=40)
 cv.pairs(sheet,row,groups,identifiers,num,dec,pc,hit)
+cv.history(root,sheet,row,num,dec,pc)
 for ws in book:
     ws.auto_filter.ref=f'A4:{col(ws.max_column)}{ws.max_row}'
     ws.sheet_properties.tabColor='25817F' if ws==s else '45709C'
@@ -184,6 +185,7 @@ assert verify.sheetnames==book.sheetnames
 print('Verified',out.name,[(ws.title,ws.max_row-4) for ws in verify])
 with zipfile.ZipFile(root.with_suffix('.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
     archive.write(out,out.name)
+    archive.write(Path(__file__).with_name('prior_internal.csv'),'history/prior_internal.csv')
     for item in root.glob('*/*'):
         if item.is_file() and not item.is_symlink() and item.suffix in {'.json','.csv','.gz','.md'}:
             archive.write(item,str(item.relative_to(root)))
