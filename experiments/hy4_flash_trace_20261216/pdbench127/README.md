@@ -158,3 +158,11 @@ check_retention.py 在 127 容器读每桶回放集第 1、17、33 条，按聊�
 parallel_prompt.py 在 HfRenderer 初始绑定异步方法之前接入 _tokenize_prompt。只有严格匹配本次分词器校验、版本及调用参数的长文本才并行分词。包括截断、补齐、返回 offset 及额外特殊符号等情况会保留原方法。首个长输入计算完整 ID 列表并和 vLLM 原实现逐个对照，后续请求不缓存结果。客户请求、模板、工具和模型均保持原样。check_render_path.py 使用 OnlineRenderer.preprocess_chat 和 ChatCompletionRequest，检查两个桶的 P 输入及 D 回放，比较除到达时间之外的完整引擎输入。renderer_path_check.txt 保留单进程离线输出，不能作为服务加速数据。
 
 127 上 bench5 的 after_renderer.py 接收原模板实验未启用且已正常退出的情况。旧控制器会报告 no segment activation。验证工作区状态、全局 STOP、独占锁和 16 卡使用情况后，重新测试 segment_pencode_256k 和 segment_pencode_1m。测后保留最后服务等待下一次交接。对外报告应检查 prompt_activation.json，未验证的实验不记作分词优化。D 将使用独立 dencode 入口保留原先的 KV 路由。
+
+## 最高并发与目标差距
+
+capacity_view.py 读取归档的最高实测并发档。假设每个请求的长度与命中率保持不变，所需倍率取该档各项吞吐达成比例中最小值的倒数。所需 RPS 为该档实测 RPS 乘此倍率。按同时在途请求不超过 C 计算，平均客户端耗时必须不高于 C / 所需 RPS 秒。对 D 另假设 TTFT 为零、每次输出恰好 L 个 token，得出 TPOT 理想上限为该耗时除以 L−1。该上限只描述既定负载和并发下满足吞吐要求的必要条件，不能作为客户给出的延迟 SLA。
+
+本版客户工具配套数据集的 P 上限为 8，D 上限为 20。D 以实际 16 卡作分母时，256K 的 848 个输出 token 对应约 34.59 RPS、平均总时长上限 578 ms。1M 的 524 个输出 token 对应约 22.90 RPS、873 ms。即使 TTFT 为零，TPOT 也分别需要在约 0.683 和 1.670 ms 以内。这里不外推硬件能力，也不把内部通过 25 ms 当作达到客户单卡吞吐目标。
+
+报告的在线分词对比只比较同桶、同角色、同并发的完整档位。保留每轮原始结果、命中、两轮 RPS 低值及高值和所有自检信息。服务端预填时间和 TTFT 余量包含预热。余量还包括队列及预填之外的其他处理，不能作为分词独占时间。运行 python3 -B check_capacity_view.py 可离线核验推算和匹配方式。

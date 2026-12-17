@@ -8,6 +8,7 @@ from openpyxl import Workbook,load_workbook
 from openpyxl.styles import Font,Alignment,PatternFill
 from openpyxl.utils import get_column_letter as col
 from report_internal import assess
+import capacity_view as cv
 
 root=Path(sys.argv[1]).resolve()
 book=Workbook()
@@ -88,6 +89,8 @@ z=sheet('D 同步窗口','单 D  |  16 卡均有记录的完整步间隔，每�
     [10,9,23,15,14,14,16,16,12,12,14,14,12,12,14,13],[None]*3+[num]+[dec]*12)
 a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。P 为 PCP16、EP16、MegaMoE，D 为 DP16、EP16、DeepEP LL、DFly5。P、D 分时独立运行。仅用 127。计分口径以实际使用的 16 卡归一化，TP 为 1。',
     '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
+bounds,groups=cv.views(sheet,num,dec,pc,hit)
+identifiers={}
 labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
         'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'图修复，原分词',
         'segment_psegment_256k_p':'模板入口实验','segment_pencode_1m_p':'修复与在线分词',
@@ -118,6 +121,14 @@ for path in sorted(root.glob('*/result.json')):
     with (folder/'latency.csv').open() as h:
         lines=list(csv.DictReader(h))
     assert len(lines)==sum(len(y['repeat']) for y in result['tiers'])
+    identifiers[source]=ids
+    points={x['tier']:x for x in report['tiers']}
+    if points:
+        for x in result['tiers']:
+            tier=x['concurrency']
+            if tier==max(points):
+                row(bounds,ids+cv.budget(x,points[tier]))
+            groups[source][tier]=cv.repeated(x,points[tier],lines)
     dvals={}
     if not p:
         with (folder/'dp_work.csv').open() as h:
@@ -162,6 +173,7 @@ for path in sorted(root.glob('*/result.json')):
     row(a,ids+['单测时间',result['created_at']],height=32)
 if (root/'incomplete_base256k_p').exists():
     row(a,['256K','P','原配置','未完成','并发 7 预热时报 VMFault。并发 1 至 6 完成 960 条，未生成完整结果，未用于选档。'],height=40)
+cv.pairs(sheet,row,groups,identifiers,num,dec,pc,hit)
 for ws in book:
     ws.auto_filter.ref=f'A4:{col(ws.max_column)}{ws.max_row}'
     ws.sheet_properties.tabColor='25817F' if ws==s else '45709C'
