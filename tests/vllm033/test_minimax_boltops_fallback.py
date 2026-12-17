@@ -3,6 +3,7 @@
 from dataclasses import replace
 from functools import update_wrapper
 import inspect
+from pathlib import Path
 from types import CellType, CodeType, FunctionType, MappingProxyType, ModuleType, SimpleNamespace
 import sys
 
@@ -413,18 +414,32 @@ def test_audited_guard_uses_typed_dispatcher_schema_without_accepting_generic_kw
 
 
 def test_prepared_owner_refuses_replacement_and_fork(monkeypatch):
-    module = SimpleNamespace(fused_experts_impl=lambda **kwargs: kwargs)
+    module = SimpleNamespace(fused_experts_impl=lambda hidden_states: hidden_states.clone())
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
     prepared = owner.PreparedFallback(module, module.fused_experts_impl, owner.os.getpid(),
                                       MappingProxyType({}))
-    assert prepared(value=3) == {'value': 3}
+    hidden = torch.ones(2, 4)
+    assert torch.equal(prepared(hidden_states=hidden), hidden)
     module.fused_experts_impl = lambda **kwargs: None
     with pytest.raises(RuntimeError, match='owner changed'):
-        prepared(value=3)
+        prepared(hidden_states=hidden)
     monkeypatch.setattr(module, 'fused_experts_impl', prepared.function)
     monkeypatch.setattr(owner.os, 'getpid', lambda: prepared.pid + 1)
     with pytest.raises(RuntimeError, match='owner changed'):
-        prepared(value=3)
+        prepared(hidden_states=hidden)
+
+
+@pytest.mark.parametrize('result', [
+    None, torch.ones(4), torch.ones(1, 4), torch.ones(2, 4, dtype=torch.float16),
+    torch.empty(2, 4, device='meta'),
+], ids=['non_tensor', 'vector', 'one_token', 'dtype', 'device'])
+def test_boltops_rejects_incompatible_output_before_copy(monkeypatch, result):
+    module = SimpleNamespace(fused_experts_impl=lambda **kwargs: result)
+    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    prepared = owner.PreparedFallback(module, module.fused_experts_impl, owner.os.getpid(),
+                                      MappingProxyType({}))
+    with pytest.raises(RuntimeError, match='BoltOps.*output'):
+        prepared(hidden_states=torch.ones(2, 4))
 
 
 def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, tmp_path, discovery):
@@ -461,10 +476,20 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
         refreshed.validate()
 
 
-@pytest.mark.parametrize('failure', ['scan', 'read', 'validate'])
+def _deny_listing(monkeypatch, directory):
+    scandir = owner.os.scandir
+
+    def checked(path):
+        if not isinstance(path, int) and Path(path) == directory:
+            raise PermissionError('cannot enumerate tuning files')
+        return scandir(path)
+
+    monkeypatch.setattr(owner.os, 'scandir', checked)
+
+
+@pytest.mark.parametrize('failure', ['scan', 'subdirectory', 'read', 'validate'])
 def test_unreadable_optional_package_never_enters_compile_identity(
         monkeypatch, tmp_path, discovery, failure):
-    from pathlib import Path
     from hcu_vllm_das.moe.int8_identity import FrozenFiles
 
     native = tmp_path / 'native.co'
@@ -473,7 +498,8 @@ def test_unreadable_optional_package_never_enters_compile_identity(
     root = tmp_path / 'boltops'
     root.mkdir()
     (root / '__init__.py').touch()
-    tuning = root / 'other_model.csv'
+    tuning = root / 'configs' / 'other_model.csv'
+    tuning.parent.mkdir()
     tuning.write_bytes(b'fixture')
     monkeypatch.syspath_prepend(str(tmp_path))
     original_open = Path.open
@@ -489,6 +515,9 @@ def test_unreadable_optional_package_never_enters_compile_identity(
     with monkeypatch.context() as fault:
         if failure == 'scan':
             fault.setattr(owner, '_package_root', refuse)
+        elif failure == 'subdirectory':
+            _deny_listing(fault, tuning.parent)
+            assert tuning.read_bytes() == b'fixture'
         elif failure == 'read':
             fault.setattr(Path, 'open', checked_open)
         else:
@@ -651,7 +680,7 @@ def test_guard_refuses_overload_added_after_prepare(dispatcher_module):
             prepared()
 
 
-@pytest.mark.parametrize('change', ['replace', 'remove', 'add'])
+@pytest.mark.parametrize('change', ['replace', 'remove', 'add', 'subdirectory'])
 def test_active_package_drift_is_scoped_to_live_fallback(
         dispatcher_module, tmp_path, monkeypatch, change):
     from vllm import envs
@@ -661,6 +690,8 @@ def test_active_package_drift_is_scoped_to_live_fallback(
 
     native = tmp_path / 'native.co'
     native.write_bytes(b'native')
+    directory = tmp_path / 'boltops' / 'configs'
+    directory.mkdir()
     base = owner.include_optional_identity(FrozenFiles.capture({'native': native}))
     monkeypatch.setattr(activation, '_published', SimpleNamespace(
         identity=base, architecture='gfx936', minimax_conflict=None))
@@ -676,6 +707,9 @@ def test_active_package_drift_is_scoped_to_live_fallback(
     helper = kernel.with_name('tuning.py')
     if change == 'add':
         helper.write_text('scale = 3')
+    elif change == 'subdirectory':
+        # An unreadable empty directory would leave the same visible file list.
+        _deny_listing(monkeypatch, directory)
     elif change == 'replace':
         kernel.write_bytes(b'changed')
     else:

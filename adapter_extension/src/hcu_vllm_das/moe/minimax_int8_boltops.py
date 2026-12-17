@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 from pathlib import Path
+import stat
 import sys
 from types import CodeType, MappingProxyType, UnionType
 from typing import Union, get_args, get_origin
@@ -57,14 +58,27 @@ def _package_root():
 
 
 def _package_files(root):
-    return MappingProxyType({
-        'boltops/' + str(path.relative_to(root)): path
-        for path in root.rglob('*')
-        if path.is_file() and path.suffix in (
-            '.py', '.so', '.co', '.hsaco', '.csv', '.json',
-            '.c', '.cpp', '.cu', '.hip', '.h', '.hpp', '.cuh', '.S',
-        )
-    })
+    # Path.rglob may silently skip an unreadable subtree. Propagate enumeration
+    # and stat failures to the optional provider's existing isolation boundary.
+    suffixes = ('.py', '.so', '.co', '.hsaco', '.csv', '.json',
+                '.c', '.cpp', '.cu', '.hip', '.h', '.hpp', '.cuh', '.S')
+    files = {}
+    pending = [(root, ())]
+    while pending:
+        directory, parents = pending.pop()
+        info = directory.stat()
+        target = info.st_dev, info.st_ino
+        if target in parents:
+            raise RuntimeError('BoltOps package contains a directory cycle')
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                mode = entry.stat().st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append((Path(entry.path), (*parents, target)))
+                elif stat.S_ISREG(mode) and entry.name.endswith(suffixes):
+                    path = Path(entry.path)
+                    files['boltops/' + str(path.relative_to(root))] = path
+    return MappingProxyType(files)
 
 
 def _capture_package():
@@ -337,7 +351,13 @@ class PreparedFallback:
         if self.identity is not None:
             _require_healthy(self.identity)
             self.identity.validate_paths()
-        return self.function(**arguments, **self.options)
+        hidden = arguments['hidden_states']
+        expected = hidden.shape, hidden.dtype, hidden.device
+        result = self.function(**arguments, **self.options)
+        # copy_ would silently broadcast a single token or convert the dtype.
+        if not isinstance(result, torch.Tensor) or (result.shape, result.dtype, result.device) != expected:
+            raise RuntimeError('MiniMax BoltOps output must match hidden_states shape, dtype and device')
+        return result
 
 
 def prepare():
