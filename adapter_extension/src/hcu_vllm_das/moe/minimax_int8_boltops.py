@@ -20,6 +20,7 @@ from .int8_identity import FrozenFiles
 
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 _ACTIVE = WeakSet()
+_FAILED_IDENTITY = None
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
 # A '?' here means that we actually pass None, so nullability is mandatory.
 _BASE_TYPES = {
@@ -101,12 +102,32 @@ def _validate_identity(identity):
                            'restart the process') from error
 
 
-def validate_active_identity():
+def _identity_failed(identity):
+    failure = _FAILED_IDENTITY
+    return failure is not None and failure[0] == os.getpid() and failure[1] is identity
+
+
+def _require_healthy(identity):
+    if _identity_failed(identity):
+        raise RuntimeError('MiniMax BoltOps identity check failed; restart the process')
+
+
+def active_identity_healthy():
+    """Remember a failed content check for every layer using this package."""
+    global _FAILED_IDENTITY
     for fallback in _ACTIVE:
         if fallback.pid == os.getpid():
             # Every layer in a worker shares the same frozen package.
-            _validate_identity(fallback.identity)
-            return
+            if _identity_failed(fallback.identity):
+                return False
+            try:
+                _validate_identity(fallback.identity)
+            except RuntimeError as error:
+                _FAILED_IDENTITY = (fallback.pid, fallback.identity)
+                logging.getLogger(__name__).error('%s', str(error))
+                return False
+            break
+    return True
 
 
 def target_geometry(config, architecture):
@@ -304,6 +325,7 @@ class PreparedFallback:
         if self.dispatcher is not None and _only_dispatcher() is not self.dispatcher:
             raise RuntimeError('MiniMax BoltOps dispatcher changed; restart the process')
         if self.identity is not None:
+            _require_healthy(self.identity)
             self.identity.validate_paths()
         return self.function(**arguments, **self.options)
 
@@ -313,6 +335,7 @@ def prepare():
     if identity is None or root is None:
         raise RuntimeError('MiniMax INT8 EP8 requires one readable, stable BoltOps package '
                            'directory at INT8 registration; restart the process')
+    _require_healthy(identity)
     if root != _package_root():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')
     # Recheck at first use, before importing any vendor code. Avoid hashing the

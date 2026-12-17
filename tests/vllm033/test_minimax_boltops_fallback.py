@@ -34,6 +34,7 @@ def discovery(monkeypatch):
     from functools import cache
 
     monkeypatch.setattr(owner, '_discovery', cache(owner._discovery.__wrapped__))
+    monkeypatch.setattr(owner, '_FAILED_IDENTITY', None)
     monkeypatch.delitem(sys.modules, 'boltops', raising=False)
 
 
@@ -650,7 +651,11 @@ def test_guard_refuses_overload_added_after_prepare(dispatcher_module):
             prepared()
 
 
-def test_active_package_drift_is_scoped_to_live_fallback(dispatcher_module, tmp_path, monkeypatch):
+@pytest.mark.parametrize('change', ['replace', 'remove'])
+def test_active_package_drift_is_scoped_to_live_fallback(
+        dispatcher_module, tmp_path, monkeypatch, change):
+    from vllm import envs
+    from vllm.config.utils import normalize_value
     from hcu_vllm_das import int8_activation as activation
     from hcu_vllm_das.moe.int8_identity import FrozenFiles
 
@@ -661,15 +666,33 @@ def test_active_package_drift_is_scoped_to_live_fallback(dispatcher_module, tmp_
         identity=base, architecture='gfx936', minimax_conflict=None))
     monkeypatch.setattr(activation, '_failure', False)
     monkeypatch.setattr(activation, 'require_published', lambda: 'gfx936')
+    monkeypatch.setattr(envs, 'environment_variables', {activation.FACTOR: activation.compile_factor})
     sys.modules[owner._MODULE].fused_experts_impl = _plain_entry
     prepared = owner.prepare()
+    other_layer = owner.prepare()
     factor = activation.compile_factor()
-    (tmp_path / 'boltops' / 'kernel.py').write_bytes(b'changed')
-    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
-        activation.compile_factor()
+    assert envs.compile_factors()[activation.FACTOR] == normalize_value(factor)
+    kernel = tmp_path / 'boltops' / 'kernel.py'
+    if change == 'replace':
+        kernel.write_bytes(b'changed')
+    else:
+        kernel.unlink()
+    # Core catches getter exceptions and silently drops that cache factor.
+    invalid = factor + ':boltops-invalid'
+    assert envs.compile_factors()[activation.FACTOR] == normalize_value(invalid)
+    kernel.write_bytes(b'')  # Restoring the bytes cannot clear a live failure.
+    assert activation.compile_factor() == invalid
+    with pytest.raises(RuntimeError, match='BoltOps identity check failed'):
+        prepared()
+    with pytest.raises(RuntimeError, match='BoltOps identity check failed'):
+        other_layer()
+    with pytest.raises(RuntimeError, match='BoltOps identity check failed'):
+        owner.prepare()
     assert not activation._failure
-    del prepared
+    del prepared, other_layer
     assert activation.compile_factor() == factor
+    with pytest.raises(RuntimeError, match='BoltOps identity check failed'):
+        owner.prepare()
 
 
 @pytest.mark.parametrize('metadata', ['wraps', 'signature'])
