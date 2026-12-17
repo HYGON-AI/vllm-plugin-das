@@ -28,7 +28,9 @@ vLLM 本体不做改动，所有修复在本副本中实现。
 4. 诊断 ``print()`` 全部加 ``flush=True``：经 ``tee`` 落盘时 stdout 是块
    缓冲的，否则故障现场要等缓冲区满才可见。配合启动脚本的 ``python3 -u``。
 
-注意：proxy 启动时会缓存各 P 的 engine_id，**P 重启后必须重启本 proxy**。
+代理每轮探测后等待 1 秒再刷新 P 端 DP 和 engine_id。探测失败的实例暂时
+退出轮询，全部不可用时返回 503。重启到探测完成之间仍有短暂窗口，滚动
+重启前应先排空在途请求。代理不会改写或重放已经选定路由的请求。
 另外起栈前务必确认目标端口没有残留的旧实例前端——vLLM 的 API server 用
 SO_REUSEPORT，残留前端会与新实例一起被内核分发连接，且照常回 /health 200
 （见 BUG-002 §9.7）。
@@ -50,6 +52,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 _READINESS_PROBE_TIMEOUT_S = 5.0
+_REFRESH_INTERVAL_S = 1.0
 
 
 def maybe_wrap_ipv6_address(address: str) -> str:
@@ -66,52 +69,65 @@ def make_http_path(host: str, port: int) -> str:
 
 def prefiller_cycle(prefill_clients: list[Any]):
     while True:
-        for prefill_client in prefill_clients:
-            for i in range(prefill_client["dp_size"]):
-                yield prefill_client, i
+        yielded = False
+        for info in prefill_clients:
+            for rank in range(info["dp_size"]):
+                # A refresh may shrink the map between two yields. Pin the
+                # current map for both legs (and any subsequent cleanup).
+                if rank in info["dp_engine_id"]:
+                    yielded = True
+                    yield info.copy(), rank
+        if not yielded:
+            raise HTTPException(status_code=503, detail="No ready prefiller")
+
+
+async def _probe_prefiller(info):
+    try:
+        async with asyncio.timeout(_READINESS_PROBE_TIMEOUT_S):
+            response = await info["client"].get(
+                "/health", timeout=_READINESS_PROBE_TIMEOUT_S
+            )
+            response.raise_for_status()
+            response = await info["client"].get(
+                info["bootstrap_addr"] + "/query", timeout=_READINESS_PROBE_TIMEOUT_S
+            )
+            response.raise_for_status()
+            data = response.json()
+            engines = {int(rank): entry["engine_id"] for rank, entry in data.items()}
+            if (
+                not engines
+                or set(engines) != set(range(len(data)))
+                or not all(isinstance(v, str) and v.strip() for v in engines.values())
+            ):
+                raise ValueError("invalid bootstrap DP engine map")
+            return engines
+    except Exception as exc:
+        print(f"Prefiller {info['url']} unavailable: {exc!r}", flush=True)
+        return {}
 
 
 async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
-    for prefill_client in prefill_clients:
-        while True:
-            try:
-                # Wait for prefill service to be ready
-                response = await prefill_client["client"].get(
-                    "/health", timeout=_READINESS_PROBE_TIMEOUT_S
-                )
-                response.raise_for_status()
+    if not prefill_clients:
+        raise ValueError("At least one prefill server is required")
+    while True:
+        maps = await asyncio.gather(*(_probe_prefiller(p) for p in prefill_clients))
+        # Publish a complete round without yielding. Never mutate an old map
+        # held by an in-flight request, even when the DP count is unchanged.
+        for info, engines in zip(prefill_clients, maps):
+            if engines != info["dp_engine_id"] or info.get("dp_size") != len(engines):
+                info.update(dp_engine_id=engines, dp_size=len(engines))
+                print(f"Updated prefiller {info['url']}: dp_size={len(engines)}", flush=True)
+        if any(maps):
+            ready.set()
+            return
+        ready.clear()
+        await asyncio.sleep(_REFRESH_INTERVAL_S)
 
-                # The bootstrap /query has to be retried together with
-                # /health: the bootstrap server and the API server come up at
-                # different times, so a transient error here used to leave the
-                # proxy permanently un-ready (every request answered 503 until
-                # the proxy was restarted by hand).
-                response = await prefill_client["client"].get(
-                    prefill_client["bootstrap_addr"] + "/query",
-                    timeout=_READINESS_PROBE_TIMEOUT_S,
-                )
-                response.raise_for_status()
-                data = response.json()
-                engines = {int(rank): entry["engine_id"] for rank, entry in data.items()}
-                if (
-                    not engines
-                    or set(engines) != set(range(len(data)))
-                    or not all(isinstance(value, str) and value.strip() for value in engines.values())
-                ):
-                    raise ValueError("invalid bootstrap DP engine map")
-            except Exception as e:
-                print(f"Waiting for prefiller {prefill_client['url']}: {e!r}", flush=True)
-                await asyncio.sleep(1)
-                continue
-            break
 
-        prefill_client["dp_engine_id"] = engines
-        dp_size = len(engines)
-        prefill_client["dp_size"] = dp_size
-        print(f"Inited prefiller {prefill_client['url']} with dp_size={dp_size}", flush=True)
-
-    ready.set()
-    print("All prefiller instances are ready.", flush=True)
+async def _monitor_prefillers(prefill_clients, ready):
+    while True:
+        await get_prefiller_info(prefill_clients, ready)
+        await asyncio.sleep(_REFRESH_INTERVAL_S)
 
 
 @asynccontextmanager
@@ -119,6 +135,8 @@ async def lifespan(app: FastAPI):
     """
     Lifespan context manager to handle startup and shutdown events.
     """
+    if not global_args.prefill or not global_args.decode:
+        raise ValueError("At least one prefill and one decode server are required")
     # Startup: Initialize client pools for prefiller and decoder services
     app.state.prefill_clients = []
     app.state.decode_clients = []
@@ -141,6 +159,7 @@ async def lifespan(app: FastAPI):
                 "url": url,
                 "bootstrap_addr": make_http_path(hostname, bootstrap_port or 8998),
                 "dp_engine_id": {},
+                "dp_size": 0,
             }
         )
 
@@ -162,7 +181,7 @@ async def lifespan(app: FastAPI):
         )
 
     bootstrap = asyncio.create_task(
-        get_prefiller_info(app.state.prefill_clients, app.state.ready)
+        _monitor_prefillers(app.state.prefill_clients, app.state.ready)
     )
 
     # Initialize round-robin iterators
@@ -198,6 +217,7 @@ def parse_args():
     # For prefiller instances
     parser.add_argument(
         "--prefill",
+        required=True,
         nargs="+",
         action="append",
         dest="prefill_raw",
@@ -214,6 +234,7 @@ def parse_args():
     # For decoder instances
     parser.add_argument(
         "--decode",
+        required=True,
         nargs=1,
         action="append",
         dest="decode_raw",
@@ -569,6 +590,9 @@ async def _handle_completions(api: str, request: Request):
 
     try:
         req_data = await request.json()
+        # The final healthy P may have gone away while reading a slow upload.
+        if not app.state.ready.is_set():
+            raise HTTPException(status_code=503, detail="Service Unavailable")
         _validate_single_request(api, req_data)
         request_id = str(uuid.uuid4())
 
