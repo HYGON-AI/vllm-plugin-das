@@ -47,13 +47,24 @@ def plan(*, enabled=True, samples=240, remaining=38000, age=100, oldest=70000,
     return result, s.stats["medium_plans"]
 
 
+def _request_ids(order):
+    return tuple(req.request_id for req in order)
+
+
+def _plan_signature(result):
+    if result is None:
+        return None
+    order, cap, reserved, protected = result
+    return _request_ids(order), cap, reserved, protected
+
+
 def test_w5_medium_at_risk_first():
     (order, cap, reserved, protected), plans = plan()
     assert plans == 1 and protected is None
     assert [r.request_id for r in order] == ["small", "viable"]
     assert reserved == 1024 + 22848 + 2 * 128
     assert cap == 32768 - reserved
-    assert plan(enabled=False)[0][0] != order
+    assert _request_ids(plan(enabled=False)[0][0]) != _request_ids(order)
     assert plan(age=45)[1] == 1
     assert plan(age=119.99)[1] == 1
 
@@ -68,7 +79,7 @@ def test_w5_medium_at_risk_first():
 def test_falls_back_to_headroom(opts):
     new, plans = plan(**opts)
     assert not plans
-    assert new == plan(enabled=False, **opts)[0]
+    assert _plan_signature(new) == _plan_signature(plan(enabled=False, **opts)[0])
 
 
 @pytest.mark.parametrize("opts", [dict(stale="viable"), dict(wait=18),
