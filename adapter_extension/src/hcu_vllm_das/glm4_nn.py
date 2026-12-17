@@ -15,7 +15,8 @@ _log = logging.getLogger(__name__)
 
 def enabled():
     from .adapter_api import adapter_module
-    return not adapter_module("kill_switch").op_disabled("glm4_linear_nn")
+    from .environment import optional_custom_ops_allowed
+    return optional_custom_ops_allowed() and not adapter_module("kill_switch").op_disabled("glm4_linear_nn")
 
 
 def identity():

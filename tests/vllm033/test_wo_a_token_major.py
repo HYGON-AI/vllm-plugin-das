@@ -10,6 +10,17 @@ import pytest
 from hcu_vllm_das import wo_a_token_major as wo
 
 
+@pytest.mark.parametrize('override', [None, '1'])
+def test_master_off_precedes_wo_a_probe(monkeypatch, override):
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', 'no')
+    if override is None:
+        monkeypatch.delenv(wo._SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(wo._SWITCH, override)
+    monkeypatch.setattr(wo, '_supported_default', Mock(side_effect=AssertionError))
+    assert not wo._enabled()
+
+
 NONE, FULL, PIECEWISE, EAGER = (object() for _ in range(4))
 
 

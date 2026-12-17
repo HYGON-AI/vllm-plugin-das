@@ -40,6 +40,15 @@ def test_unknown_or_replaced_dispatch_keeps_original(shared_fp8_selected_ops, mo
     assert not fusion._activation_contract(act)
 
 
+def test_master_off_skips_both_shared_expert_bindings(monkeypatch):
+    from hcu_vllm_das import shared_expert_int8 as int8
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setenv("HCU_DSV41_SHARED_EXPERT_INT8_FUSION", "1")
+    monkeypatch.setattr(fusion, "bind_shared_expert_fp8", lambda *_: pytest.fail("unexpected FP8 probe"))
+    int8.bind_shared_expert(None, None)
+
+
 @pytest.mark.parametrize("pcp, backend, quantization, max_rows", [
     (1, "deep_gemm", "hcu_dsv41_ct_w4a8", 256),
     (4, "deep_gemm", "hcu_dsv41_ct_w4a8", 256),

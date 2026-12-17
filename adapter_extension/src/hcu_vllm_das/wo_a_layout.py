@@ -57,9 +57,9 @@ def preflight_admitted():
 
 
 def configured(config, device):
-    from .environment import WO_A_TOKEN_MAJOR_SWITCH, _flag
+    from .environment import WO_A_TOKEN_MAJOR_SWITCH, _flag, optional_custom_ops_allowed
 
-    if not _flag(WO_A_TOKEN_MAJOR_SWITCH, default=True):
+    if not optional_custom_ops_allowed() or not _flag(WO_A_TOKEN_MAJOR_SWITCH, default=True):
         return False
 
     from .quantization.ct_w4a8 import HcuDSV41CTW4A8Config

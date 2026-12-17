@@ -56,8 +56,12 @@ def admission(monkeypatch):
 
 
 @pytest.mark.parametrize("layout", ["root", "infra"])
-@pytest.mark.parametrize("disabled", [False, True])
-def test_activation_resolves_adapter_kill_switch(admission, monkeypatch, layout, disabled):
+@pytest.mark.parametrize("master,disabled", [(None, False), ('1', True), ('0', False)])
+def test_activation_resolves_adapter_kill_switch(admission, monkeypatch, layout, master, disabled):
+    if master is None:
+        monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    else:
+        monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
     policy = admission.policy
     admission.envs.environment_variables = {}
     if layout == "infra":
@@ -78,9 +82,12 @@ def test_activation_resolves_adapter_kill_switch(admission, monkeypatch, layout,
     policy.activate(SimpleNamespace(vllm_version="0.33.0"))
     policy.check_health()
 
-    switch.op_disabled.assert_called_with("glm4_linear_nn")
+    if master == '0':
+        switch.op_disabled.assert_not_called()
+    else:
+        switch.op_disabled.assert_called_with("glm4_linear_nn")
     assert admission.envs.environment_variables[policy.FACTOR]() == policy.identity()
-    if disabled:
+    if disabled or master == '0':
         bridge.register_post_model_load.assert_not_called()
     else:
         bridge.register_post_model_load.assert_called_once_with(

@@ -11,7 +11,7 @@ from threading import RLock
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
 from .environment import WO_A_TOKEN_MAJOR_SWITCH as _SWITCH
-from .environment import _flag
+from .environment import _flag, optional_custom_ops_allowed
 _CAPABILITY = "dsv41-wo-a-token-major"
 _PHASE_ROWS = "_das_wo_a_eager_decode_rows"
 _LOCK = RLock()
@@ -30,6 +30,8 @@ def _supported_default():
 
 
 def _enabled():
+    if not optional_custom_ops_allowed():
+        return False
     if _SWITCH in os.environ:
         return _flag(_SWITCH, default=False)
     return _supported_default()

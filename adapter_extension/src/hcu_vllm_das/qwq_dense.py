@@ -2,7 +2,7 @@
 """QwQ-only dense providers; Core retains model, checkpoint and TP ownership."""
 import copy
 import torch
-from .environment import _flag
+from .environment import optional_custom_ops_allowed
 from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.activation import SiluAndMul
@@ -59,7 +59,7 @@ def is_target(config):
 
 class HcuQwQForCausalLM(Qwen2ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
-        target = is_target(vllm_config) and _flag("VLLM_HCU_USE_CUSTOM_OPS", default=True)
+        target = is_target(vllm_config) and optional_custom_ops_allowed()
         from vllm import envs
         if target and envs.VLLM_BATCH_INVARIANT:
             raise RuntimeError("QwQ NN provider is not qualified for batch-invariant mode")
