@@ -61,6 +61,10 @@ from hcu_vllm_das.mooncake_first_token_proxy import (
 
 _READINESS_PROBE_TIMEOUT_S = 5.0
 _REFRESH_INTERVAL_S = 1.0
+# Limit optional first-token admission work. Slow model discovery falls
+# back to the ordinary PD path with the original decoder budget.
+_MODEL_PROBE_TIMEOUT_S = 0.1
+_model_probes: dict[tuple[int, int, str | None], asyncio.Task] = {}
 
 
 def maybe_wrap_ipv6_address(address: str) -> str:
@@ -600,19 +604,38 @@ class _PDResponse(StreamingResponse):
 
 
 async def _model_limit(client_info: dict, model: str | None) -> int | None:
-    """Read the selected backend's effective context limit, including aliases."""
+    """Share an in-flight lookup, never a completed deployment's limit."""
+    # Shallow routing snapshots share the HTTP client and the engine map.
+    # Replacing the latter on a restart isolates new requests immediately.
+    key = (id(client_info["client"]), id(client_info.get("dp_engine_id")), model)
+    task = _model_probes.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_read_model_limit(client_info, model))
+        _model_probes[key] = task
+
+        def retire(done):
+            if _model_probes.get(key) is done:
+                del _model_probes[key]
+
+        task.add_done_callback(retire)
+    # Cancelling one caller must not abort admission for the other waiters.
+    return await asyncio.shield(task)
+
+
+async def _read_model_limit(client_info, model):
     try:
-        response = await client_info["client"].get(
-            "/v1/models",
-            headers={"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"},
-            timeout=_READINESS_PROBE_TIMEOUT_S,
-        )
+        async with asyncio.timeout(_MODEL_PROBE_TIMEOUT_S):
+            response = await client_info["client"].get(
+                "/v1/models",
+                headers={"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"},
+                timeout=_MODEL_PROBE_TIMEOUT_S,
+            )
         try:
             response.raise_for_status()
             payload = response.json()
         finally:
             await response.aclose()
-    except (httpx.HTTPError, ValueError):
+    except (TimeoutError, httpx.HTTPError, ValueError):
         return None
     cards = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(cards, list):

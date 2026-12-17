@@ -539,3 +539,119 @@ def test_proxy_round_robin_and_refresh(proxy, monkeypatch):
         assert all(i["client"].is_closed for i in state.prefill_clients + state.decode_clients)
 
     asyncio.run(asyncio.wait_for(run(), 4))
+
+
+@pytest.mark.parametrize("finish", ["stop", "one", "continue"])
+@pytest.mark.parametrize(("overrides", "status"), [
+    ({"min_tokens": "1"}, 200),
+    ({"return_token_ids": "false"}, 200),
+    ({"stream_options": {"include_usage": "false", "continuous_usage_stats": "false"}}, 200),
+    ({"stream_options": {"include_usage": "not-a-boolean"}}, 400),
+    ({"stream_options": []}, 400),
+])
+def test_noncanonical_first_token_fields_use_core(proxy, first_token, finish, overrides, status):
+    """The ordinary decoder must see the unmodified input for Core validation."""
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    async def run():
+        payload = dict(first_token, max_tokens=1 if finish == "one" else 2, **overrides)
+        if finish == "stop":
+            payload["stop_token_ids"] = [42]
+        calls = []
+
+        async def backend(req):
+            calls.append((req.method, req.url.host))
+            if req.method == "GET":
+                return models()
+            data = json.loads(req.content)
+            assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+            if req.url.host == "p":
+                return httpx.Response(200, json={})
+            for k, v in payload.items():
+                assert data[k] == v
+            if status == 400:
+                return httpx.Response(400, json={"error": {"message": "bad options"}})
+            count = 2 if finish == "continue" else 1
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                text='data: {"choices":[{"text":"x"}]}\n\n' * count + "data: [DONE]\n\n",
+            )
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=payload)
+        assert response.status_code == status
+        assert sorted(calls) == [("POST", "d"), ("POST", "p")]
+        if status == 400:
+            assert response.json()["error"]["message"] == "bad options"
+        else:
+            assert response.text.count('"choices"') == (2 if finish == "continue" else 1)
+            assert "usage" not in response.text and "token_ids" not in response.text
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_concurrent_model_probes_share_only_inflight_results(proxy):
+    async def run():
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+        probes = []
+
+        async def backend(req):
+            probes.append(req.url.host)
+            started.set()
+            await proceed.wait()
+            return models()
+
+        async with clients(proxy, backend, backend):
+            info, _ = next(proxy.app.state.prefill_iterator)
+            other = proxy.app.state.decode_clients[0]
+            tasks = [asyncio.create_task(proxy._model_limit(info.copy(), "q")) for _ in range(16)]
+            await started.wait()
+            tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            extra = [
+                asyncio.create_task(proxy._model_limit(other, "q")),
+                asyncio.create_task(proxy._model_limit(info, "different")),
+                asyncio.create_task(proxy._model_limit(dict(info, dp_engine_id={0: "new"}), "q")),
+            ]
+            await asyncio.sleep(0)
+            proceed.set()
+            assert await asyncio.gather(*tasks[1:]) == [128] * 15
+            assert await asyncio.gather(*extra) == [128, None, 128]
+            assert probes.count("p") == 3 and probes.count("d") == 1
+            assert await proxy._model_limit(info, "q") == 128
+            assert probes.count("p") == 4
+            assert not proxy._model_probes
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_slow_model_lookup_falls_back_before_sampling(proxy, first_token, monkeypatch):
+    from hcu_vllm_das.first_token import FIRST_TOKEN_KEY
+
+    async def run():
+        monkeypatch.setattr(proxy, "_MODEL_PROBE_TIMEOUT_S", 0.02)
+        cancelled = asyncio.Event()
+
+        async def backend(req):
+            if req.method == "GET":
+                if req.url.host == "p":
+                    return models()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            data = json.loads(req.content)
+            assert FIRST_TOKEN_KEY not in data["kv_transfer_params"]
+            if req.url.host == "d":
+                assert data["max_tokens"] == first_token["max_tokens"]
+                return httpx.Response(400, json={"error": "invalid budget"})
+            return httpx.Response(200)
+
+        async with clients(proxy, backend, backend) as client:
+            response = await client.post("/v1/completions", json=first_token)
+        assert response.status_code == 400
+        assert cancelled.is_set() and not proxy._model_probes
+
+    asyncio.run(asyncio.wait_for(run(), 3))
