@@ -767,6 +767,38 @@ class HCUPlatform(Platform):
             
 
     @classmethod
+    def _align_hybrid_block_size(cls, vllm_config, backend_cls):
+        """Use the upstream page planner with a longer reusable prompt prefix."""
+        target = os.getenv("VLLM_HCU_QWEN_PREFIX_PAGE", "")
+        if target != "1216":
+            return super()._align_hybrid_block_size(vllm_config, backend_cls)
+        c, m = vllm_config.cache_config, vllm_config.model_config
+        parallel = vllm_config.parallel_config
+        if not (
+            "Qwen3_5MoeForConditionalGeneration" in (m.architectures or ())
+            and not m.use_mla and m.is_hybrid
+            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and getattr(vllm_config, "speculative_config", None) is None
+            and getattr(vllm_config, "kv_transfer_config", None) is None
+            and c.enable_prefix_caching and c.mamba_cache_mode == "align"
+            and c.prefix_match_unit == 64 and c.block_size == 64
+            and not c.user_specified_block_size and not c.user_specified_mamba_block_size
+            and c.num_gpu_blocks_override is not None
+            and 0 < c.num_gpu_blocks_override <= 19992 // 19
+            and backend_cls.get_supported_kernel_block_sizes() == [64]
+        ):
+            return super()._align_hybrid_block_size(vllm_config, backend_cls)
+        # 19 vendor pages. Leave state padding and all prefix checks to vLLM.
+        c.block_size = 1216
+        super()._align_hybrid_block_size(vllm_config, backend_cls)
+        if c.mamba_block_size != 1216 or c.block_size != 1216:
+            raise ValueError("Unsupported HCU hybrid page alignment")
+        logger.info(
+            "HCU aligned Qwen prefix page=1216 kernel=64 capacity_pages=%d",
+            c.num_gpu_blocks_override * 19,
+        )
+
+    @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
         # Preserve upstream backend/hybrid alignment first. Sparse MLA models
         # also contain an indexer attention layer, which upstream can discover

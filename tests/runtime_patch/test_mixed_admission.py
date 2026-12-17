@@ -177,3 +177,41 @@ def test_invalid_mixed_limit(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "-1")
     with pytest.raises(ValueError, match="mixed step limit"):
         scheduler(monkeypatch)
+
+
+@pytest.mark.parametrize("actual, expected", [(1216, 21952), (1088, 65536)])
+def test_longer_prefix_budget(monkeypatch, actual, expected):
+    monkeypatch.setenv("VLLM_HCU_QWEN_PREFIX_PAGE", "1216")
+    monkeypatch.setenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "18")
+    sched = scheduler(monkeypatch)
+    setattr(sched, patch._MAMBA_BLOCK_SIZE, actual)
+    sched.scheduler_config = NS(enable_chunked_prefill=True, disable_chunked_mm_input=False)
+    sched.schedule()
+    assert sched.seen[1] == expected
+    assert sched.max_num_scheduled_tokens == 65536
+
+
+@pytest.mark.parametrize("mode", ["off", "ok", "too_many", "custom", "spec", "other"])
+def test_hybrid_prefix_block(monkeypatch, mode):
+    from vllm_hcu.platforms.hcu import HCUPlatform, Platform
+
+    monkeypatch.setenv("VLLM_HCU_QWEN_PREFIX_PAGE", "0" if mode == "off" else "1216")
+    c = NS(block_size=64, mamba_cache_mode="align", enable_prefix_caching=True,
+           prefix_match_unit=64, user_specified_block_size=mode == "custom",
+           user_specified_mamba_block_size=False,
+           num_gpu_blocks_override=1053 if mode == "too_many" else 1052)
+    arch = "Qwen3_5MoeForConditionalGeneration" if mode != "other" else "other"
+    cfg = NS(cache_config=c, model_config=NS(architectures=[arch], use_mla=False, is_hybrid=True),
+             parallel_config=NS(tensor_parallel_size=1, pipeline_parallel_size=1),
+             speculative_config=object() if mode == "spec" else None)
+    seen = []
+
+    def upstream(cls, cfg, backend):
+        seen.append(cfg.cache_config.block_size)
+        cfg.cache_config.mamba_block_size = cfg.cache_config.block_size
+
+    monkeypatch.setattr(Platform, "_align_hybrid_block_size", classmethod(upstream))
+    HCUPlatform._align_hybrid_block_size(
+        cfg, NS(get_supported_kernel_block_sizes=lambda: [64])
+    )
+    assert seen == [1216 if mode == "ok" else 64]

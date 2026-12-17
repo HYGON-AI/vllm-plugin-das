@@ -160,6 +160,7 @@ def _install_mixed_admission(scheduler):
     pages = int(os.getenv("VLLM_HCU_MIXED_LIMIT_BLOCKS", "0"))
     if pages and not 12 <= pages <= 32:
         raise ValueError("Expected a mixed step limit of 12 to 32 blocks")
+    page = 1216 if os.getenv("VLLM_HCU_QWEN_PREFIX_PAGE") == "1216" else 1088
     log = logging.getLogger("vllm.hcu.mixed_admission")
     original = scheduler.schedule
 
@@ -198,10 +199,10 @@ def _install_mixed_admission(scheduler):
         if (pages and count >= 8 and not self.skipped_waiting
                 and getattr(self.scheduler_config, "enable_chunked_prefill", False)
                 and not getattr(self.scheduler_config, "disable_chunked_mm_input", False)
-                and getattr(self, _MAMBA_BLOCK_SIZE) == 1088
+                and getattr(self, _MAMBA_BLOCK_SIZE) == page
                 and sum(r.num_computed_tokens >= r.num_prompt_tokens
                         for r in self.running) >= 8):
-            cap = min(limit, pages * 1088 + old)
+            cap = min(limit, pages * page + old)
         self.max_num_scheduled_tokens = cap
         self.max_num_running_reqs = count + slots
         try:
@@ -209,7 +210,7 @@ def _install_mixed_admission(scheduler):
         finally:
             self.max_num_running_reqs = old
             self.max_num_scheduled_tokens = limit
-        if cap < limit and result.total_num_scheduled_tokens >= cap - 1088:
+        if cap < limit and result.total_num_scheduled_tokens >= cap - page:
             hits = getattr(self, "_hcu_mixed_limit_hits", 0) + 1
             self._hcu_mixed_limit_hits = hits
             if hits < 4 or hits % 10 == 0:
