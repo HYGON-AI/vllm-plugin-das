@@ -27,7 +27,7 @@ def writes(path,*,reuse=False):
     bucket=path.name.rsplit('_',1)[1]
     if reuse:
         calls=rows(path/'id_calls.csv')
-        check(len(calls)==80,'incomplete rank samples')
+        check(len(calls) in (64,80),'incomplete rank samples')
         for row in calls:
             for k in ['step','new_rows','rank']:
                 row[k]=int(row[k])
@@ -38,7 +38,8 @@ def writes(path,*,reuse=False):
         save(path/'id_calls.csv',calls)
     match={int(a['step']):a for a in rows(path/'arrival.csv') if a['kind']=='Int'}
     recs=[]
-    for i in range(5):
+    check(len(match)==len(calls)//16,'mismatched Engram steps')
+    for i in range(len(match)):
         g={int(c['rank']):c for c in calls if c['step']==i}
         r=match[i]
         for k in ('first','last'):

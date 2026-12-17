@@ -40,14 +40,16 @@ def load(path, tag=TAG, grid_x=192):
     work = sorted((x for x in trace if x.get('cat') in ('kernel','gpu_memcpy','gpu_memset')
                    and x.get('dur',0)>0),key=by_start)
     mega = [x for x in work if tag in x['name']]
-    require(len(steps)==5 and len(mega)==205, f'unexpected counts {len(steps)} {len(mega)}')
+    require(len(steps)==5, 'check original step window')
+    steps=[s for s in steps if s['name']!='execute_context_0(0)_generation_0(0)']
+    require(len(steps) in (4,5) and len(mega)==41*len(steps), f'unexpected counts {len(steps)} {len(mega)}')
     gathers = [x['args'] for x in work if x.get('args',{}).get('Collective name')=='_allgather_base']
     packed = path.parent.parent.parent.name.startswith(('fix_p4koff_', 'fix_p4kmap_'))
     count=67 if packed else 109
-    require(len(gathers)==count*5, 'incomplete allgather data')
+    require(len(gathers)==count*len(steps), 'incomplete allgather data')
     kv_shapes=[(656,'Byte',42)] if packed else [(64,'BFloat16',42),(512,'BFloat16',42)]
     rows=[]
-    for i in range(5):
+    for i in range(len(steps)):
         seq=gathers[i*count:(i+1)*count]
         n,rem=divmod(int(seq[-1]['In msg nelems']),3072)
         require(not rem and seq[-1]['dtype']=='BFloat16','unexpected last allgather')
@@ -94,7 +96,8 @@ def analyze(folder, run, reference, *, tag=TAG, grid_x=192):
         t,data[rank]=load(f,tag,grid_x)
         clocks.add(t)
     require(len(clocks)==1 and set(data)==set(range(16)), 'invalid rank coverage')
-    for s in range(5):
+    require(len({len(v) for v in data.values()})==1, 'step count differs between ranks')
+    for s in range(len(data[0])//41):
         ref = reference.get((run,s))
         target = data[0][s*41]['context']
         match = re.fullmatch(r'execute_context_(\d+)\((\d+)\)_generation_0\(0\)',target)

@@ -102,7 +102,7 @@ def profile(path):
         b=a+e['dur']
         if cat=='gpu_user_annotation':
             match=TAG.fullmatch(name)
-            if match:
+            if match and (int(match[1]),int(match[2]))!=(0,0):
                 spans[e['tid']].append((a,b,int(match[1]),int(match[2])))
         elif cat in DEVICE:
             devices.append((a,b,(group(name,args),name),args.get('correlation')))

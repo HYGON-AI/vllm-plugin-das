@@ -63,7 +63,7 @@ def report(path):
         calls=list(overlap.analyze(tr.parent,tr.name,{},tag=FOUR,grid_x=256))
         overlap.write(path/'mls_calls.csv',calls)
         per=[]
-        for i in range(5):
+        for i in range(len(calls)//41):
             group = [x for x in calls if x['step']==i]
             per.append(dict(step=i,requests=group[0]['requests'],rows=group[0]['rows'],
                             **{k:mean(r[k] for r in group) for k in

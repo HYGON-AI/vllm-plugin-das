@@ -18,11 +18,13 @@ def read(path):
     ids={e['args']['correlation'] for e in runs}
     calls={e['args']['correlation']:e for e in events if e.get('cat')=='cuda_runtime'
            and e.get('args',{}).get('correlation') in ids}
-    if len(runs) not in (545,335) or len(runs)!=len(ids) or len(calls)!=len(runs):
+    labels=[e['name'] for e in events if e.get('cat')=='user_annotation' and e['name'].startswith('execute_context_')]
+    steps=5-labels.count('execute_context_0(0)_generation_0(0)')
+    if len(labels)!=5 or steps<4 or len(runs) not in (109*steps,67*steps) or len(runs)!=len(ids) or len(calls)!=len(runs):
         raise ValueError(f'{path}: check capture metadata, got {len(runs)} gathers, {len(calls)} launches')
     result=[]
-    per=len(runs)//5
-    for i in range(5):
+    per=len(runs)//steps
+    for i in range(steps):
         group=runs[i*per:i*per+per]
         n,r=divmod(group[-1]['args']['In msg nelems'],3072)
         if n<1 or r:
@@ -80,7 +82,7 @@ def summary(root):
     print(root.name,'per step in ms, mean / before last HIP submit / before last device entry / common')
     for kind in ['all',*sorted({r['kind'] for r in output})]:
         rows=[r for r in output if kind=='all' or r['kind']==kind]
-        print(kind,*(round(sum(r[col] for r in rows)/5000,3) for col in
+        print(kind,*(round(sum(r[col] for r in rows)/(1000*len({r["step"] for r in rows})),3) for col in
               ['mean_us','before_last_host_us','before_last_gpu_us','common_us']),flush=True)
 
 if __name__=='__main__':

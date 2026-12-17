@@ -26,7 +26,9 @@ def analyze(path, bucket):
     ops = sorted((r for r in trace if r.get('cat') == 'cpu_op' and r.get('dur', 0) > 0),
                  key=lambda r:r['ts'])
     hashes = [r for r in ops if r['name'] == 'vllm::hcu_hyv4_flash_engram_hashes']
-    require(len(steps) == len(hashes) == 5 and len(kernels)==len(calls)==25, "unexpected P window")
+    require(len(steps)==5,'check original step window')
+    steps=[s for s in steps if s['name']!='execute_context_0(0)_generation_0(0)']
+    require(4<=len(steps)==len(hashes) and len(kernels)==len(calls)==5*len(steps), "unexpected P window")
     results = []
     for i, (step, anchor) in enumerate(zip(steps, hashes)):
         start, end, tid = step["ts"], anchor["ts"], step["tid"]
@@ -65,8 +67,8 @@ def all_ranks(path, bucket):
         clock, results = analyze(trace, bucket)
         rows.extend(results)
         clocks.add(clock)
-    require(len(clocks) == 1 and len(rows) == 80, "expected five aligned P steps")
-    for i in range(5):
+    require(len(clocks) == 1 and len(rows) in (64,80), "expected aligned P steps")
+    for i in range(len(rows)//16):
         step = [r for r in rows if r['step']==i]
         require({r["rank"] for r in step}==set(range(16)) and
                 len({(r['context'],r['new_rows']) for r in step})==1, "unmatched rank data")

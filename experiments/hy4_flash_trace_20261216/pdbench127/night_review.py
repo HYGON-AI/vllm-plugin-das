@@ -120,7 +120,9 @@ def build(source,dest):
                 def med(k):return median(float(x[k]) for x in ids)/1000 if ids else None
                 ar=[r for r in records(root/'arrival.csv') if r['kind']=='Int'] if (root/'arrival.csv').exists() else []
                 def arr(k):return mean(float(x[k]) for x in ar) if ar else None
-                trace.append([group,label,ms('span_us',5),ms('idle_us',5),ms('between_us',4),
+                steps=int(times[0]['steps'])
+                assert all(int(x['steps'])==steps for x in times)
+                trace.append([group,label,steps,ms('span_us',steps),ms('idle_us',steps),ms('between_us',steps-1),
                               *[stats.get(k) for k in ['MegaMoE/MLS-4w','MLA','MQA','ihc1']],med('ids_host_window_us'),med('pre_hash_us'),
                               arr('call_range_ms'),arr('mean_device_ms'),arr('before_last_cpu_ms'),sum(int(x['hipGraphLaunch_in_trace']) for x in times)])
             sources.append([group,label,root.name,active['control'],active['release'],full['dataset']['fingerprint'],m['tier_selection']])
@@ -148,9 +150,9 @@ def build(source,dest):
           ['桶','实验','阶段','并发 C','请求','平均 TTFT ms','命中率','失败','新增 TTIR','抢占'],warms,
           [11,27,16,12,12,21,16,11,14,13],{6:num,7:'0.0000%'})
     sheet(book,'Trace','独立 torch.profiler   /   毫秒',
-          '每组 16 卡各 5 步，前 7 项时间按每卡每步或步间均值。写入准备、至哈希取 80 个样本中位数。提交极差取每步最早到最晚的差。区间互有重叠，不能相加。',
-          ['桶','实验','GPU 步长','步内空档','步间空档','MegaMoE','MLA','MQA','iHC 前段','写入准备','步首至哈希','提交极差','ID 通信','末卡提交前','Graph 次数'],trace,
-          [11,25,13,12,12,13,12,12,12,13,14,12,12,14,12],{k:num for k in range(3,15)})
+          '16 卡各采 5 步，算子和步间均值仅统计有请求的步骤。写入准备、至哈希取有效样本中位数。提交极差取每步最早到最晚的差。区间互有重叠，不能相加。',
+          ['桶','实验','有效步','GPU 步长','步内空档','步间空档','MegaMoE','MLA','MQA','iHC 前段','写入准备','步首至哈希','提交极差','ID 通信','末卡提交前','Graph 次数'],trace,
+          [11,25,10,13,12,12,13,12,12,12,13,14,12,12,14,12],{k:num for k in range(4,16)})
     sheet(book,'原始目录','版本和原始记录','部署目录在 pod2c2 的 /model_copy/chenhw5_hy4_night_20261216 下。实验配置在 p 下，原版结果在 kit_桶/out/p_only 下。详见原始记录压缩包。',
           ['桶','实验','实验目录','预算控制','DeepGEMM 版本','数据指纹','选档方法'],sources,[10,26,27,16,46,21,24])
     notes=[['门槛','256K','平均 TTFT < 7,000 ms，单卡输入 ≥ 9,100,000 TPM，未命中 ≥ 410,000 TPM。名义输入 103,680，其中共享 98,960。'],

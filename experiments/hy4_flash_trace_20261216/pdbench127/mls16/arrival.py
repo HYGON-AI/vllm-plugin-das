@@ -22,7 +22,9 @@ def one(path, kind="Int"):
                       and e.get("args", {}).get("Collective name") == "all_to_allv"
                       and e["args"]["dtype"] == kind and e["args"]["In msg nelems"] > 0),
                      key=lambda e: e["ts"])
-    require(len(anchors) == 5, "expected five Engram exchanges")
+    labels=[e['name'] for e in trace if e.get('cat')=='user_annotation' and e['name'].startswith('execute_context_')]
+    require(len(labels)==5 and 4<=len(anchors)==5-labels.count('execute_context_0(0)_generation_0(0)'),
+            "expected one Engram exchange per nonempty step")
     corrs = {a["args"]["correlation"] for a in anchors}
     calls = {e["args"]["correlation"]: e for e in trace if e.get("cat") == "cuda_runtime"
              and e.get("args", {}).get("correlation") in corrs}
@@ -74,7 +76,8 @@ def analyze(folder,kind="Int"):
         require(rank not in ranks, "duplicate rank")
         ranks[rank] = rows
     require(set(ranks)==set(range(16)) and len(bases)==1, "incomplete or mixed clocks")
-    for i in range(5):
+    require(len({len(r) for r in ranks.values()})==1,'inconsistent exchanges')
+    for i in range(len(ranks[0])):
         g = [ranks[r][i] for r in range(16)]
         require(len({(r["seq"],r["batch"],r["slots"]) for r in g})==1, "mismatched steps")
         first = min(g, key=lambda r:r["api"])
