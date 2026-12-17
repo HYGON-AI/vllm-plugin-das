@@ -1,0 +1,2 @@
+{"bucket": "256k", "matched": 16, "threads": 8, "parallel_ms": 83.264, "reuse_ms": 32.394, "first_ms": 65.035, "reusable_id_fraction": 0.898024}
+{"bucket": "1m", "matched": 16, "threads": 8, "parallel_ms": 156.733, "reuse_ms": 36.134, "first_ms": 108.894, "reusable_id_fraction": 0.931775}
