@@ -208,6 +208,13 @@ for path in sorted(root.glob('*/result.json')):
         assert plan['sha256']==json.loads((folder/'progress.json').read_text())['options']['HY4_FLASH_MAP_SHA256']
         row(a,ids+['离线 EPLB',f"每卡 32 个专家，重排 {plan['layers_changed']} 层。按各层最忙卡计，采样峰均比 {plan['observed_peak_ratio']:.3f}，重排后估算 {plan['projected_peak_ratio']:.3f}。估算不代表实测提速。"],height=46)
         row(a,ids+['映射 SHA256',plan['sha256']],height=30)
+    if (folder/'runtime.json').is_file():
+        launch=json.loads((folder/'runtime.json').read_bytes())
+        assert p and launch['tag']+'_p'==source and launch['gpus']==','.join(map(str,range(16)))
+        assert launch['flags']['prefill-context-parallel-size']=='16' and launch['ep']
+        assert not launch['dfly'] and launch['flags']['moe-backend']=='deep_gemm_mega_moe'
+        assert launch['offline_eplb_sha256']==json.loads((folder/'progress.json').read_text())['options'].get('HY4_FLASH_MAP_SHA256')
+        row(a,ids+['P 启动参数','单 P，PCP16、EP16、MegaMoE，无 DFly。保留 Mooncake 生产端配置，客户端直连 P。详见 '+source+'/runtime.json'],height=46)
     if source.startswith('segment_pn1'):
         numa=json.loads((folder/'numa_check.json').read_text())
         assert numa['verified'] and len(numa['sample'])==16
