@@ -9,6 +9,7 @@ import torch
 
 @pytest.fixture(params=[("fp8_e4m3", "gfx938"), ("fp8_e5m2", "gfx936")])
 def qsa_layer(monkeypatch, request):
+    monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", "1")
     cache_dtype, arch = request.param
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from vllm.models.qwen4_exp.common import qsa_cache

@@ -40,7 +40,8 @@ def test_real_qwen_core_prefill_checkpoint_and_fallback(monkeypatch):
     gdn_ck.install()
     assert getattr(TestLayer._forward_core, "_hcu_ck_prefill", False)
     assert provider.patch_gdn(module)
-    assert gdn_ck._kernel() is not None
+    assert gdn_ck.prebuilt(torch.device("cuda"), "ck_gdn", "ck_gdn_prefill_slot",
+                           "gdn_ck", "VLLM_HCU_GDN_CK_LIBRARY") or gdn_ck._kernel() is not None
 
     torch.manual_seed(1210)
     device = "cuda"
@@ -113,6 +114,15 @@ def test_real_qwen_core_prefill_checkpoint_and_fallback(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setenv("VLLM_HCU_GDN_CK_PREFILL", "0")
             forward()
+        assert len(fallback_calls) == 4
+        # A failed launch may already have mutated the live state. Never retry.
+        def failed_slot(*args, **kwargs):
+            raise RuntimeError("slot launch failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gdn_ck, "prebuilt", lambda *args: failed_slot)
+            with pytest.raises(RuntimeError, match="slot launch failed"):
+                forward()
         assert len(fallback_calls) == 4
 
 

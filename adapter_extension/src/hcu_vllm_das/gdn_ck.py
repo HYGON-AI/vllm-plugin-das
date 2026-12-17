@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 
 from .environment import gdn_ck_prefill_enabled
 from .gdn_aiter import HCU_CK, requested_prefill_backend
+from .qwen4_aiter_ops import prebuilt
 
 logger = init_logger("vllm.hcu.gdn_ck")
 _CORE_SHA = "1c37fd8f806e6c01ee4d8aec92b33ad81a7ab87953669903831306ddba3f0700"
@@ -86,6 +87,18 @@ def run(metadata, state, q, k, v, g, beta, checkpoint=None):
     if any(item is None or item.device != device or item.shape != shape or item.dtype not in types
            for item, shape, types in fields):
         return None
+    slot = prebuilt(device, "ck_gdn", "ck_gdn_prefill_slot", "gdn_ck", "VLLM_HCU_GDN_CK_LIBRARY")
+    if slot is not None:
+        with torch.cuda.device(device):
+            result = slot(
+                q[0], k[0], v[0], g[0], beta[0], seq.long().contiguous(),
+                indices.long().contiguous(), offsets.long().contiguous(), state,
+                slots.contiguous(), history.contiguous(),
+                checkpoint_offsets=checkpoint.checkpoint_offsets.long().contiguous() if checkpoint is not None else None,
+                checkpoint_slots=checkpoint.state_indices.long().contiguous() if checkpoint is not None else None,
+            )
+        _log_dispatch(checkpoint is not None)
+        return result.unsqueeze(0)
     kernel = _kernel()
     if kernel is None:
         return None

@@ -273,11 +273,15 @@ def _build_qwen4_dmtp_draft_classes():
         _FP8_ATTN_TRIED = True
         if os.environ.get("VLLM_HCU_DMTP_FP8_ATTN", "1") == "0":
             return None
-        kdir = os.environ.get(
-            "VLLM_HCU_DMTP_FP8_ATTN_DIR",
-            "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/dmtp_paged_attn_fp8_e5m2",
-        )
-        if os.path.isdir(kdir):
+        kdir = os.environ.get("VLLM_HCU_DMTP_FP8_ATTN_DIR")
+        if not kdir:
+            from .qwen4_dmtp_ops import flash_attn_provider
+
+            _FP8_ATTN_MOD = flash_attn_provider()
+            if _FP8_ATTN_MOD is not None:
+                logger.info("Qwen4 DMTP using FlashAttention E5M2 paged attention.")
+                return _FP8_ATTN_MOD
+        if kdir and os.path.isdir(kdir):
             import sys as _sys
             if kdir not in _sys.path:
                 _sys.path.insert(0, kdir)
@@ -298,6 +302,10 @@ def _build_qwen4_dmtp_draft_classes():
         return _FP8_ATTN_MOD
 
     def _get_dmtp_fp8_ws(mod, device: torch.device):
+        # FlashAttention allocates split scratch on the current stream; only
+        # the standalone HIP library requires a persistent workspace.
+        if not hasattr(mod, "DMTPAttnWorkspace"):
+            return None
         idx = device.index if device.index is not None else torch.cuda.current_device()
         ws = _FP8_ATTN_WS_CACHE.get(idx)
         if ws is None:
@@ -1132,11 +1140,15 @@ def _patch_dflash2_model_and_speculator() -> None:
 
         def __init__(self, vllm_config, device):
             import copy as _copy
+
             from vllm.config import SpeculativeConfig
+            from vllm.v1.worker.gpu import model_runner
             from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
                 CandidateSampler,
             )
             from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+            from .qwen4_dmtp_ops import install_bounded_cow
 
             spec_cfg = vllm_config.speculative_config
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
@@ -1150,6 +1162,7 @@ def _patch_dflash2_model_and_speculator() -> None:
                 if restored and isinstance(dc, dict):
                     dc["sample_from_anchor"] = True
 
+            install_bounded_cow(model_runner, Qwen4DMTPSpeculator)
             self._dc = dc or {}
             full_scored_slots = list(
                 self._dc.get("scored_query_slots", [1, 2, 3, 4, 5, 6])

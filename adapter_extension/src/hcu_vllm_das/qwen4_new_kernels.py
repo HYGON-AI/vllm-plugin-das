@@ -7,6 +7,7 @@ import functools
 import logging
 import os
 import sys
+from importlib import import_module
 
 import torch
 
@@ -92,12 +93,21 @@ def _load_boltops_hc_combine_norm():
     """
     if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
         return None
-    try:
-        from boltops.generic.triton import hc_combine_norm as mod
-    except Exception as exc:
-        logger.warning("Failed to load boltops hc_combine_norm: %s", exc)
-        return None
-    if not hasattr(mod, "_hc_combine_norm_row_split"):
+    # New wheels export hc_combine_norm as a function, not a module.
+    for name in ("boltops.generic.triton.hc_combine", "boltops.generic.triton.hc_combine_norm"):
+        try:
+            mod = import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name == name:
+                continue
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        if callable(vars(mod).get("_hc_combine_norm_row_split")):
+            break
+    else:
         logger.warning("boltops hc_combine_norm has no row-split (v4) kernel")
         return None
     logger.info(
@@ -643,10 +653,54 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     logger.info("Qwen4 patched QwenGatedDeltaNetAttention -> gdn_conv_ssm_mtp_decode")
 
 
+def _bolt_hc_eligible(hidden, block, injection, norm, down, up, *, with_inj):
+    # The Triton kernels take row strides for the block and previous injection,
+    # but assume unit inner stride. Core pads the merged 256+4 projection to 272.
+    rows = hidden.size(0)
+    return (
+        hidden.is_cuda
+        and 4 <= rows <= 10240
+        and hidden.shape == (rows, 8192)
+        and block.shape == (rows, 2048)
+        and injection.shape == (rows, 4)
+        and norm.numel() in (2048, 8192)
+        and down.shape == (272 if with_inj else 256, 8192)
+        and up.shape == (8192, 256)
+        and block.stride(1) == injection.stride(1) == 1
+        and all(t.is_contiguous() for t in (hidden, norm, down, up))
+        and all(t.device == hidden.device and t.dtype == torch.bfloat16
+                for t in (hidden, block, injection, norm, down, up))
+    )
+
+
+def _load_bolt_hc_mix():
+    from importlib import import_module
+    from inspect import signature
+
+    if not torch.cuda.is_available():
+        return None
+    arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
+                   "gcnArchName", "").split(":")[0]
+    if arch != "gfx936":
+        return None
+    try:
+        mod = import_module("boltops.generic.triton.hc_combine")
+        combine = vars(mod)["hc_combine_and_mix"]
+        signature(combine).bind(*([None] * 6), eps=1e-6, use_combine=True)
+    except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("BoltOPs hc_combine_and_mix unavailable: %s", exc)
+        return None
+    # Leave the first layer's standalone mix on Core; its hidden output aliases
+    # the input and has a different contract from combine_and_mix.
+    return combine, None
+
+
 @functools.lru_cache(maxsize=1)
 def _load_hc_combine_mix_tp1():
     if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
         return None
+    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1") == "boltops":
+        return _load_bolt_hc_mix()
     kdir = os.environ.get(
         "VLLM_HCU_HC_TP1_DIR",
         os.path.join(_NEW_KERNEL_ROOT, "hc_combine_mix_tp1"),
@@ -671,7 +725,14 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     min_batch_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MIN_BATCH_ROWS", "128"))
 
     def _use_hc_tp1(rows: int) -> bool:
-        return rows == 1 or (min_batch_rows <= rows <= max_rows)
+        return hc_mix_tp1 is not None and (rows == 1 or min_batch_rows <= rows <= max_rows)
+
+    def _use_combine(hidden, block, injection, norm, down, up, *, with_inj):
+        if hc_mix_tp1 is None:
+            return _bolt_hc_eligible(hidden, block, injection, norm, down, up,
+                                     with_inj=with_inj)
+        return (_use_hc_tp1(hidden.size(0)) and hidden.is_cuda
+                and hidden.dtype == torch.bfloat16)
 
     if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
         torch.ops.hcu_das_qwen4, "hc_combine_and_mix_with_inj"
@@ -690,8 +751,8 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             w_up: torch.Tensor,
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            rows = hidden_states.size(0)
-            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_combine(hidden_states, prev_block_output, prev_injection,
+                            norm_weight, w_down_inject, w_up, with_inj=True):
                 out_h, out_blk, out_inj = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -744,8 +805,8 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             w_up: torch.Tensor,
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            rows = hidden_states.size(0)
-            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_combine(hidden_states, prev_block_output, prev_injection,
+                            norm_weight, w_down, w_up, with_inj=False):
                 out_h, out_blk, _ = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -874,15 +935,32 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     )
 
 
+def _bolt_hc_mix_enabled():
+    loaded = _load_hc_combine_mix_tp1()
+    return loaded is not None and loaded[1] is None
+
+
 def install_hc_combine_mix_tp1() -> None:
-    """Patch GatedResidual.combine_and_mix & mix to use pure-HIP hc_combine_mix_tp1 for decode
-    (T <= 256) and seamlessly keep BoltOPs v4 / Core for prefill (T > 256).
+    """Select a Qwen4 TP1 backend before graph capture.
+
+    VLLM_HCU_QWEN4_HC_TP1=boltops uses BoltOPs combine_and_mix on gfx936
+    for eligible BF16 batches of 4..10240 rows, leaving standalone mix on
+    Core. Set 0 to disable this patch; the default retains HIP decode.
     """
     if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
         return
     loaded = _load_hc_combine_mix_tp1()
     if loaded is None:
         return
+    if _bolt_hc_mix_enabled():
+        from vllm import envs
+
+        # AOT must not restore these custom ops when the backend is disabled.
+        owner = envs.environment_variables.setdefault(
+            "VLLM_HCU_BOLTOPS_HC_MIX_ENABLED", _bolt_hc_mix_enabled
+        )
+        if owner is not _bolt_hc_mix_enabled:
+            raise RuntimeError("BoltOPs HC mix compile factor already has another owner")
     from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
     if getattr(GatedResidual.combine_and_mix, "_hcu_hc_tp1", False):
@@ -976,6 +1054,9 @@ def install_hc_combine_mix_tp1() -> None:
     fused_combine_and_mix._hcu_hc_tp1 = True
     fused_mix._hcu_hc_tp1 = True
     GatedResidual.combine_and_mix = fused_combine_and_mix
+    if hc_mix_tp1 is None:
+        logger.info("Qwen4 enabled BoltOPs hc_combine_and_mix on gfx936")
+        return
     GatedResidual.mix = fused_mix
     logger.info("Qwen4 patched GatedResidual -> hc_combine_mix_tp1 + boltops v4 full-range dispatch")
 

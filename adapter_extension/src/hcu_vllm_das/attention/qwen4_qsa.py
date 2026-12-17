@@ -30,12 +30,46 @@ _FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 _BF16_FUSED_MIN_ROWS = 512
 _DEFAULT_E5M2_PREPARE_DIR = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/qsa_prepare_fp8_e5m2"
 logger = logging.getLogger(__name__)
+_QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
+
+
+def _uses_e5m2_prepare():
+    return _load_e5m2_fused_prepare() is not None
+
+
+def _resolve_e5m2_prepare():
+    # Core traces two different opaque ops. The non-fused op does not carry
+    # qkv, so loading its cached graph with a fused indexer is invalid.
+    from vllm import envs
+
+    prepare = _load_e5m2_fused_prepare()
+    owner = envs.environment_variables.setdefault(_QSA_PREPARE_FACTOR, _uses_e5m2_prepare)
+    if owner is not _uses_e5m2_prepare:
+        raise RuntimeError("QSA prepare compile factor already has another owner")
+    return prepare
 
 
 @lru_cache(maxsize=1)
 def _load_e5m2_fused_prepare():
-    if os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "1") == "0":
+    mode = os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "1")
+    if mode == "0":
         return None
+    if mode == "flash_attn" and not os.getenv("VLLM_HCU_QSA_PREPARE_DIR"):
+        # Resolve the Python wrapper and native op before any cache writes.
+        try:
+            package = import_module("flash_attn")
+            extension = import_module("flash_attn.flash_attn_interface").flash_attn_cuda
+        except (ImportError, OSError, AttributeError) as exc:
+            logger.warning("FlashAttention QSA prepare unavailable: %s", exc)
+            return None
+        prepare = vars(package).get("qsa_prepare_fp8_func")
+        # A lazy stub may fabricate a callable for an absent native symbol.
+        native = getattr(extension, "__dict__", {}).get("qsa_prepare_fp8")
+        if not callable(prepare) or not callable(native):
+            logger.warning("FlashAttention lacks the FP8 QSA prepare API")
+            return None
+        logger.info("Qwen4Exp QSA enabled FlashAttention qsa_prepare_fp8_func")
+        return prepare
     kernel_dir = os.getenv("VLLM_HCU_QSA_PREPARE_DIR", _DEFAULT_E5M2_PREPARE_DIR)
     if kernel_dir and os.path.isdir(kernel_dir) and kernel_dir not in sys.path:
         sys.path.insert(0, kernel_dir)
@@ -162,7 +196,7 @@ def install():
             self.indexer._hcu_qsa_selector = select
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             e5m2_fused_prepare = (
-                _load_e5m2_fused_prepare()
+                _resolve_e5m2_prepare()
                 if kv_cache_dtype == _E5M2 and getattr(self, "use_fused_qsa_prepare", False)
                 else None
             )
