@@ -1,4 +1,4 @@
-"""Check and time one existing confirmed ef0832 geometry on a dedicated P node."""
+"""Measure matched inputs and timing for each selected ef0832 dispatch path."""
 import json
 import torch
 import torch.distributed as dist
@@ -6,7 +6,8 @@ from flash_ref import H, Layer, errors, require, workload
 
 
 def measure(args, rank, model: Layer, mega, buf, packed):
-    require(args.capacity==64 and args.transport=='ipc', 'only measured 64-row layout')
+    size={"tile64":64,"bf16_256":256,"int8_4w":3072}[args.case]
+    require(args.capacity==size and args.transport=='ipc','bad dispatch or layout')
     target=args.output/f"tile_{rank:02d}.jsonl"
     with target.open('x',buffering=1) as out:
         for i, rows in enumerate((64,296,1218,2074,2562)):
@@ -19,8 +20,8 @@ def measure(args, rank, model: Layer, mega, buf, packed):
             ids=torch.from_numpy(route).cuda()
             weights=torch.from_numpy(weight).cuda()
             y=torch.full_like(x,float('nan'))
-            # Use exactly the validated 64-row capacity. No fabricated routes in the tail.
-            tiles=[(y[s:s+64],x[s:s+64],ids[s:s+64],weights[s:s+64]) for s in range(0,rows,64)]
+            # Use the allocated capacity. No fabricated routes in the tail.
+            tiles=[(y[s:s+size],x[s:s+size],ids[s:s+size],weights[s:s+size]) for s in range(0,rows,size)]
             def run():
                 for dst, hidden, expert_ids, coeff in tiles:
                     mega.mega_moe_preprocess(hidden,expert_ids,coeff,buf,len(hidden),mode='w4a8')

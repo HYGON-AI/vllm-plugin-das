@@ -45,11 +45,20 @@ def prior(ct, cid, path, expected, cap, transport, fingerprints):
 
 def main():
     p = argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile", "profile65", "p19", "tile64"), required=True)
-    p.add_argument("--capacity", type=int, choices=(64, 1280, 2048, 2688, 3072, 4608), required=True)
+    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile", "profile65", "p19", "tile64", "int8_4w", "bf16_256"), required=True)
+    p.add_argument("--capacity", type=int, choices=(64, 256, 1280, 2048, 2688, 3072, 4608), required=True)
     p.add_argument("--transport", choices=("ipc", "fabric"), required=True)
     p.add_argument("--previous", type=Path)
     args = p.parse_args()
+    import datetime as dt
+    if SRC.name=="mls4w":
+        if (args.transport!="ipc" or args.case not in ("layout","int8_4w","bf16_256")
+                or args.capacity not in (256,3072)
+                or args.case=="int8_4w" and args.capacity!=3072
+                or args.case=="bf16_256" and args.capacity!=256):
+            p.error("only approved dispatch controls in the alternate directory")
+    elif args.case in ("int8_4w","bf16_256"):
+        p.error("use an isolated mls4w checkout")
     if args.case in ("trace", "profile") and args.capacity < 2688:
         p.error("capacity too small for this shape set")
     if args.case == "tile64" and args.capacity != 64:
@@ -67,7 +76,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cid = ct.check_config()
         fingerprints = {f: hashlib.sha256((SRC/f).read_bytes()).hexdigest() for f in FILES}
-        needed = {"smoke": "layout","tile64": "layout", "p19": "smoke", "trace": "smoke", "boundary": "smoke", "profile": "trace", "profile65": "profile"}
+        needed = {"int8_4w":"layout", "bf16_256":"layout", "smoke": "layout","tile64": "layout", "p19": "smoke", "trace": "smoke", "boundary": "smoke", "profile": "trace", "profile65": "profile"}
         if args.case in needed:
             prior(ct, cid, args.previous, needed[args.case], args.capacity, args.transport, fingerprints)
         stamp = "mls_check_" + str(time.time_ns())
@@ -77,6 +86,11 @@ def main():
                 time.sleep(3)
             ct.checkpoint()
             ct.require(ct.scan(stamp+"_"+str(i))[0], "busy or unknown, no retry")
+        if SRC.name=="mls4w":
+            now=ct.now()
+            ct.require(dt.datetime(2026,12,17,20,40,tzinfo=ct.TZ)<=now<dt.datetime(2026,12,17,21,45,tzinfo=ct.TZ)
+                       or dt.datetime(2026,12,18,0,30,tzinfo=ct.TZ)<=now<dt.datetime(2026,12,18,7,45,tzinfo=ct.TZ),
+                       "not enough reservation time for a bounded diagnostic")
         dst.mkdir(mode=0o700)
         for name, digest in fingerprints.items():
             shutil.copyfile(SRC/name, dst/name)

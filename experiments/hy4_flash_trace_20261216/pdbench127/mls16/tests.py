@@ -32,6 +32,23 @@ class Contracts(unittest.TestCase):
         x=np.array([1,1+2**-8,1+3*2**-8,-1-3*2**-8],np.float32)
         np.testing.assert_equal(bf16(x),[1,1,1+2**-6,-1-2**-6])
 
+    def test_selectors(self):
+        from probe import alt_env, ALT
+        for case,(size,selector,bf16) in ALT.items():
+            env=alt_env(case,size)
+            self.assertEqual(env["DG_W4A8_MLS_DECODE"],"4")
+            self.assertEqual(env["DG_W4A8_MLS_DECODE_BF16"],"1" if size<=256 else "0")
+            for r in range(WORLD):
+                ns=events(size,case,r)
+                self.assertEqual(ns[:4],[3,17,63,64])
+                self.assertEqual(ns[11],0 if r==13 else 17+r)
+                self.assertEqual(max(ns),size)
+                for n in ns:
+                    self.assertTrue(0<=n<=size)
+            for other in CAPACITIES:
+                if other!=size:
+                    with self.assertRaises(ValueError): events(other,case,0)
+
     def test_schedule(self):
         for cap in CAPACITIES:
             for case in ("layout","smoke","boundary","trace","profile"):

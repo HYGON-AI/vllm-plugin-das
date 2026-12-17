@@ -18,13 +18,29 @@ from flash_ref import (H, E, K, LOCAL, WORLD, Layer, PROJS, TRACE_ROWS, errors,
 VERSION = "2.1.0+dtk2610.torch2130.2612161609.gef0832"
 ROOT = Path("/model_copy/chenhw5_hy4_night_20261216")
 GPU_MODEL = Path("/model_copy/Hy4-flash-Channel-INT4-w4a8")
-CAPACITIES = (64, 1280, 2048, 2688, 3072, 4608)
+CAPACITIES = (64, 256, 1280, 2048, 2688, 3072, 4608)
+
+
+# Runtime selectors in HYGON-AI/deepgemm-das ef0832f, mega_moe_w4a8_mls.cu:407.
+# Preserve large-capacity INT8 combine. BF16 requires a distinct, <=256 row allocation.
+ALT = {"int8_4w": (3072,"4","0"), "bf16_256": (256,"4","1")}
+
+
+def alt_env(case,capacity):
+    expected,mode,bf16=ALT[case]
+    require(capacity==expected and (bf16=="0" or capacity<=256),"unsafe MLS combine layout")
+    return dict(DG_W4A8_MLS_DECODE=mode, DG_W4A8_MLS_DECODE_BF16=bf16)
 
 
 def events(capacity, case, rank):
     require(capacity in CAPACITIES and rank in range(WORLD), "invalid geometry")
     if case == "layout":
         return []
+    if case in ALT:
+        alt_env(case,capacity)
+        return [3,17,63,64,31,32,127,128,129,255,256,
+                0 if rank==13 else 17+rank,0,capacity-1,capacity] + (
+                    list(TRACE_ROWS) if case=="int8_4w" else [])
     if case == "smoke":
         return [3, 17, 63, 64]
     if case == "tile64":
@@ -121,6 +137,11 @@ def run_device(args):
                     DG_W4A8_MLS_CACHED_COMBINE="0", DG_MEGA_PEER_MEMORY=args.transport,
                     MEGAMOE_HCU_PEER_MEMORY=args.transport).items():
         os.environ[k]=v
+    mode={}
+    if args.case in ALT:
+        require(args.transport=="ipc","EP16 IPC only")
+        mode=alt_env(args.case,args.capacity)
+        os.environ.update(mode)
     import torch
     require(torch.__version__.startswith("2.13.0") and torch.cuda.device_count()==WORLD,"runtime mismatch")
     torch.cuda.set_device(rank)
@@ -129,7 +150,7 @@ def run_device(args):
     from deepgemm import mega
     import torch.distributed as dist
     versions=dict(torch=str(torch.__version__),deepgemm=VERSION,hip=str(torch.version.hip))
-    mark("start", versions=versions, capacity=args.capacity, case=args.case, transport=args.transport)
+    mark("start", versions=versions, selector=mode, capacity=args.capacity, case=args.case, transport=args.transport)
     if args.transport == "fabric":
         for name in ("allocate_hip_fabric_buffer", "open_hip_fabric_handles", "close_hip_fabric_handles"):
             require(callable(getattr(mega._C, name, None)), "missing native fabric support")
@@ -166,7 +187,7 @@ def run_device(args):
             ids=torch.from_numpy(route).cuda()
             weights=torch.from_numpy(weight).cuda()
             passes=[("5d",packed)]
-            if args.case=="smoke":
+            if args.case=="smoke" or (args.case in ALT and epoch<4):
                 passes.append(("3d",hipc))
             previous=None
             for fmt,(l1,l2) in passes:
@@ -194,7 +215,7 @@ def run_device(args):
                     torch.testing.assert_close(y,previous,rtol=.01,atol=1e-4)
                 previous=y
                 mark("verified",**meta,**stats)
-        if args.case == "tile64":
+        if args.case == "tile64" or args.case in ALT:
             from tile64 import measure
             measure(args,rank,layer,mega,buf,packed)
         dist.barrier()
@@ -206,7 +227,7 @@ def run_device(args):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--model",type=Path,required=True)
-    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","p19","tile64","boundary"),default="layout")
+    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","p19","tile64","boundary",*ALT),default="layout")
     parser.add_argument("--capacity",type=int,default=64,choices=CAPACITIES)
     parser.add_argument("--transport",choices=("ipc","fabric"))
     parser.add_argument("--output",type=Path)
