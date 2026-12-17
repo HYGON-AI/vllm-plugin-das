@@ -450,6 +450,22 @@ class PrefetchTests(unittest.TestCase):
         self.ids = NS(ndim=2, shape=(1, 2), dtype='int32', contiguous=Mock())
         self.events = self.module._engram_prefetch_events()
 
+    def test_alternating_lookups_drain_once_per_device_stream(self):
+        self.stream.cuda_stream = 42
+        wrappers = [Mock(device=self.gathered.device, cuda_stream=0) for _ in range(8)]
+        for current in wrappers:
+            # current_stream() can return a fresh wrapper for the same handle.
+            self.module.torch.cuda.current_stream.return_value = current
+            for threshold in (None, 1):
+                self.module.native._engram_lookup_thresholds = lambda dev, t=threshold: (None, t)
+                self.layer.prepare_embeddings(self.ids)
+        self.stream.synchronize.assert_not_called()
+        self.assertFalse(any(s.synchronize.called for s in wrappers))
+        del self.layer
+        gc.collect()
+        self.stream.synchronize.assert_called_once_with()
+        self.assertEqual(sum(s.synchronize.call_count for s in wrappers), 1)
+
     def test_abandoned_prepare_drain_holds_mapped_table(self):
         self.layer.prepare_embeddings(self.ids)
         self.rows.record_stream.assert_called_once_with(self.stream)

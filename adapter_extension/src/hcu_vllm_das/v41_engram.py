@@ -217,11 +217,17 @@ class HcuV41PcpEngram(native.Engram):
         else:
             stream = _engram_prefetch_stream(gathered.device)
         packed = self.embed_tokens._packed
-        guard_key = (id(stream), id(packed))
-        if getattr(self, '_hcu_prefetch_guard', None) != guard_key:
+        # current_stream() may rewrap the same device stream on every call.
+        # Finalizers retain both objects until teardown, even across path switches.
+        guards = getattr(self, '_hcu_prefetch_guards', None)
+        if guards is None:
+            self._hcu_prefetch_guards = guards = set()
+        handle = getattr(stream, 'cuda_stream', id(stream))
+        guard_key = (gathered.device.type, gathered.device.index, handle, id(packed))
+        if guard_key not in guards:
             guard = weakref.finalize(self, _drain_prefetch, stream, packed)
             guard.atexit = False
-            self._hcu_prefetch_guard = guard_key
+            guards.add(guard_key)
         # Core owns the stream dependency, lookup policy and event recording.
         # Keep its fields scoped to this call: _ready_rows must not wait twice.
         with torch.cuda.device(gathered.device):
