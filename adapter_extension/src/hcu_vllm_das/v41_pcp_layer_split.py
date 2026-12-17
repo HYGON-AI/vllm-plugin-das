@@ -5,9 +5,17 @@ The base owns native PCP preparation, scoring and query extents. This extension
 only owns cache write filtering, cache broadcasts and placement metadata.
 """
 import copy
+from contextvars import ContextVar
 from functools import cache
 
-from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+    override_forward_context,
+)
+
+
+_short_extend_blocked = ContextVar("hcu_layer_split_short_extend_blocked", default=False)
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from hcu_adapter.kernels import pcp_fork
 from .dsa_prefill_pages import active_prefill_pages
@@ -51,6 +59,24 @@ class LayerSplitAttentionMixin:
         pages = active_prefill_pages()
         return pages.kv_allgather_stream if pages is not None else None
 
+    def _pcp_short_extends_are_prefill(self, attn_metadata):
+        # Only PCP8 mixed short extends were qualified on the producer.
+        state = layer_split_state()
+        if state is None or state[0] != 8 or _short_extend_blocked.get():
+            return False
+        pages = active_prefill_pages()
+        if pages is None or not pages.can_fill_swa(self.swa_cache_layer.prefix, attn_metadata):
+            return False
+        replay = pages.replay_layers.replay_batch if pages.replay_layers is not None else None
+        if is_forward_context_available():
+            current = get_forward_context().attn_metadata
+            if current is not None:
+                if replay is not None and current is replay.forward_context.attn_metadata:
+                    return False
+                if attn_metadata is not current:
+                    return False
+        return replay is None or attn_metadata is not replay.forward_context.attn_metadata
+
     def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
                          attn_metadata, swa_metadata, mxfp8_out=None):
         from .dsv41.prefill_workspace import layer_split_prefill
@@ -86,7 +112,11 @@ class LayerSplitAttentionMixin:
             pages.local_swa_write = (prefix, attn_metadata)
             return query
         metadata = owner_swa_write_metadata(attn_metadata, prefix)
-        return super()._fused_qnorm_rope_kv_insert(q, kv, positions, metadata)
+        token = _short_extend_blocked.set(True)
+        try:
+            return super()._fused_qnorm_rope_kv_insert(q, kv, positions, metadata)
+        finally:
+            _short_extend_blocked.reset(token)
 
     def forward_kv(self, positions, hidden_states):
         # Decoder replay first writes all rows at the cut layer, then reruns
