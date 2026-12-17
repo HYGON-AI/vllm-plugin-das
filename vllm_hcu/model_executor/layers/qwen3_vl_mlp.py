@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in BF16 NN projections for Qwen3-VL-8B on gfx946."""
 
-from functools import cache
+from functools import cache, partial
 import inspect
 import logging
 
@@ -26,13 +26,35 @@ def _bolt_gemm():
     try:
         from boltops.gemm import gemm_a16w16
 
-        inspect.signature(gemm_a16w16).bind(None, None, backend="triton", config={})
+        signature = inspect.signature(gemm_a16w16)
+        if "config" in signature.parameters:
+            signature.bind(None, None, backend="triton", config={})
+            return partial(gemm_a16w16, backend="triton")
+
+        # Newer BoltOps exposes explicit tile settings only on the Triton backend.
+        signature.bind(None, None, backend="triton")
+        from boltops.gemm.triton.gemm_a16w16 import gemm_a16w16 as triton_gemm
+        from boltops.utility.arch_info import get_device_info
+
+        inspect.signature(triton_gemm).bind(
+            None, None, None, bias=None, activation=None, device=None, config={}
+        )
     except (ImportError, OSError, TypeError, ValueError) as exc:
         logging.getLogger(__name__).warning(
             "Qwen3-VL BoltOps GEMM unavailable (%s), using torch.matmul", exc
         )
         return None
-    return gemm_a16w16
+
+    def launch(x, w, *, config):
+        out = x.new_empty((x.shape[0], w.shape[0]))
+        with torch.cuda.device(x.device):
+            triton_gemm(
+                x, w, out, bias=None, activation=None,
+                device=get_device_info(x.device.index), config=config,
+            )
+        return out
+
+    return launch
 
 
 def enabled() -> bool:
@@ -84,7 +106,7 @@ def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         num_stages=2,
         cache_modifier=".ca",
     )
-    return gemm(x, weight.t(), backend="triton", config=config)
+    return gemm(x, weight.t(), config=config)
 
 
 @project.register_fake

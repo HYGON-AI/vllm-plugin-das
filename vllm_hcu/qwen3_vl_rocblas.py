@@ -18,14 +18,24 @@ _PATH = "ROCBLAS_TENSILE_LIBPATH"
 _DATA = "GemmGenerality_AI_MLS.dat"
 _NAMES = "GemmGenerality_SolutionName_AI_MLS.txt"
 # This is a version-specific format. Reject unknown inputs and unexpected output.
-_STOCK = (
-    "1ea118843865ce8d667b6eb86f8fe378a7823ebf8dd8f23d733231d2b8a4847d",
-    "0026b5c2a93f99c6336d04a94649e9c24cf7168d969c1c785243d9791ee030e8",
-)
-_TUNED = (
-    "1dbfb8fed956bc9789459d77ab17f13fb4c6ac3a1d7403027706db333303bdd1",
-    "72435a87ba10c0d6f351dbeb15a2a6ee7b6c4d93e43fed245241122aa1029fc1",
-)
+_PROFILES = {
+    # DTK 27.04, 20261214-0613
+    (
+        "1ea118843865ce8d667b6eb86f8fe378a7823ebf8dd8f23d733231d2b8a4847d",
+        "0026b5c2a93f99c6336d04a94649e9c24cf7168d969c1c785243d9791ee030e8",
+    ): (
+        "1dbfb8fed956bc9789459d77ab17f13fb4c6ac3a1d7403027706db333303bdd1",
+        "72435a87ba10c0d6f351dbeb15a2a6ee7b6c4d93e43fed245241122aa1029fc1",
+    ),
+    # DTK 27.04, 20261217-1011
+    (
+        "206714ca6f4007213b2a24e04a82fcf3b202ccd2af6bed82b485a6214e27d2dd",
+        "4a63a8ede7009007d6d4697757ccc863d9607589ceb4d38ba715ee680df9480a",
+    ): (
+        "ae9b56006113b167afcd9e2e9d9bb579eb98833ebad6b8635954c1cdbf1e2e7e",
+        "de7f1b28d57bf5316dbdb0bc7bdaa525e5c3713ebe9692b1924e736e828f2754",
+    ),
+}
 
 
 def _select(data: bytes, names: bytes) -> tuple[bytes, bytes]:
@@ -79,11 +89,12 @@ def _prepare(source: Path, dest: Path) -> bool:
         names = (source / _NAMES).read_bytes()
     except OSError:
         return False
-    if _hashes(data, names) != _STOCK:
+    expected = _PROFILES.get(_hashes(data, names))
+    if expected is None:
         return False
 
     data, names = _select(data, names)
-    if _hashes(data, names) != _TUNED:
+    if _hashes(data, names) != expected:
         raise RuntimeError("Unexpected Qwen3-VL rocBLAS selection table")
     (dest / _DATA).write_bytes(data)
     (dest / _NAMES).write_bytes(names)

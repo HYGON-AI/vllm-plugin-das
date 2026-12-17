@@ -60,3 +60,20 @@ def test_missing_or_incompatible_boltops(monkeypatch, caplog, missing):
         assert caplog.text.count("using torch.matmul") == 1
     finally:
         mlp._bolt_gemm.cache_clear()
+
+
+def test_original_boltops_config(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_hcu.model_executor.layers import qwen3_vl_mlp as mlp
+
+    def gemm(x, w, *, backend, config):
+        return backend, config
+
+    monkeypatch.setitem(sys.modules, "boltops.gemm", SimpleNamespace(gemm_a16w16=gemm))
+    mlp._bolt_gemm.cache_clear()
+    try:
+        assert mlp._bolt_gemm()(None, None, config={"tile": 16}) == ("triton", {"tile": 16})
+    finally:
+        mlp._bolt_gemm.cache_clear()

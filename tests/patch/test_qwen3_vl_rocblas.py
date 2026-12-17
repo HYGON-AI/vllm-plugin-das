@@ -39,11 +39,11 @@ def stock(tmp_path, monkeypatch):
     names = b"a\nb\nkeep\nlast\ntail\n"
     (tmp_path / profile._DATA).write_bytes(data)
     (tmp_path / profile._NAMES).write_bytes(names)
-    monkeypatch.setattr(profile, "_STOCK", profile._hashes(data, names))
+    original = profile._hashes(data, names)
     header[1] = 3
     tuned = array("i", prefix + header + [0, 1, 2] + other).tobytes()
     expected = b"a\nb\nkeep\nnew\nlast\ntail\n"
-    monkeypatch.setattr(profile, "_TUNED", profile._hashes(tuned, expected))
+    monkeypatch.setattr(profile, "_PROFILES", {original: profile._hashes(tuned, expected)})
     return tmp_path, tuned, expected
 
 
@@ -67,7 +67,7 @@ def test_private_table_lifetime(stock, monkeypatch):
     assert profile._PATH not in os.environ
     assert profile._hashes(
         (root / profile._DATA).read_bytes(), (root / profile._NAMES).read_bytes()
-    ) == profile._STOCK
+    ) in profile._PROFILES
 
 
 def test_override_and_version_guard(stock, monkeypatch):
@@ -92,7 +92,8 @@ def test_non_serve_skips_profile(stock, monkeypatch):
 
 
 def test_reject_unexpected_output(stock, monkeypatch):
-    monkeypatch.setattr(profile, "_TUNED", profile._STOCK)
+    original = next(iter(profile._PROFILES))
+    monkeypatch.setitem(profile._PROFILES, original, original)
     with pytest.raises(RuntimeError, match="Unexpected Qwen3-VL"):
         profile.main()
     assert profile._PATH not in os.environ
@@ -106,6 +107,6 @@ def test_installed_gfx946_profile(tmp_path):
     if not all((root / name).is_file() for name in files):
         pytest.skip("requires DTK inference tables")
     data, names = ((root / name).read_bytes() for name in files)
-    if profile._hashes(data, names) != profile._STOCK:
+    if profile._hashes(data, names) not in profile._PROFILES:
         pytest.skip("requires the measured DTK 27.04 profile")
     assert profile._prepare(root, tmp_path)
