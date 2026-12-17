@@ -47,6 +47,10 @@ OFF overrides managed child switches before GLM4 NN packing, Flash prefill
 gather, WO-A layout qualification, WQ-B INT8 shortcuts and shared-expert
 activation fusion. Existing RMS, GDN and FP8 gates still apply. Install the
 matching adapter for its quantization, scaled-MM, MLA, mHC and RoPE gates.
+V4.1 MXFP4 admission follows the matching Adapter's effective C4 selection.
+With the optional C4 provider disabled, a dormant `native` setting does not
+block the FP4 reader. Older Adapters without this policy API still require
+`HCU_VLLM_SPARSE_INDEXER_IMPL=stock` for FP4 admission.
 This is not a blanket ban on custom ops: explicit MoE backends, communication,
 required cache layouts and compatibility providers retain their own contracts.
 Do not infer K100_AI model support from a CPU policy test.
