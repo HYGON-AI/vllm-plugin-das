@@ -126,5 +126,33 @@ class TestMLS(unittest.TestCase):
             with self.assertRaises(RuntimeError): win.qualified(d.name,'test')
 
 
+
+
+
+class TestFourNight(unittest.TestCase):
+    def test_new_plan(self):
+        with TemporaryDirectory() as tmp, patch.multiple(win.ct,N=Path(tmp)), \
+                patch.object(win,'completed') as done, patch.object(win.rc,'checked_stage'), \
+                patch.object(win.rc,'setup') as setup:
+            log=Path(tmp)/'fix_p4off_256k/p/trace_check/trace_report.json'
+            log.parent.mkdir(parents=True)
+            ranks=[{'top_us':[['w4a8_mls_decode_4w_kernel<false, true>',10]]} for i in range(16)]
+            def save():
+                log.write_text(json.dumps({'n':16,'ranks':ranks}))
+            def opts(c,b):
+                return 'p',{'DG_W4A8_MLS_DECODE':'4','DG_W4A8_MLS_DECODE_BF16':'0',
+                            'HY4_FLASH_MAP_SHA256':'digest' if c.endswith('map') else ''}
+            setup.side_effect=opts
+            save()
+            self.assertEqual(win.four_plan(),[('p4map','256k'),('p4off','1m'),('p4map','1m')])
+            done.assert_called_once_with('p4off','256k')
+            ranks[0]['top_us'][0][0]='w4a8_mls_decode_4w_kernel<true, true>'
+            save()
+            with self.assertRaises(RuntimeError): win.four_plan()
+            ranks.pop(0)
+            save()
+            with self.assertRaises(RuntimeError): win.four_plan()
+
+
 if __name__=='__main__':
     unittest.main()

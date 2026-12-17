@@ -52,7 +52,7 @@ def qualified(name,cid,*,four=False):
                and s['ranks']==16 and s['checks']==(400 if four else 64) and s['transport']=='ipc'
                and s['capacity']==(3072 if four else 64) and 0<=s['worst_relative_l2']<.04
                and s['layout'][str(s['capacity'])]['local_bytes']==(4891876352 if four else 126747136) and s['performance_measured'],
-               'tile64 diagnostics incomplete')
+               'MLS diagnostics incomplete')
     ct.require('HSA_STATUS_ERROR' not in (folder/'console.log').read_text(errors='replace'),'runtime fault')
 
 def released(d,status):
@@ -113,6 +113,29 @@ def night_plan():
         rc.check_prior(choice,bucket,1)
     return plan
 
+FOUR_PLAN=(('p4map','256k'), ('p4off','1m'), ('p4map','1m'))
+
+def four_plan():
+    completed('p4off','256k')
+    # Require a real 4-wave launch, including the large-capacity INT8 combine.
+    d=ct.N/rc.tag_for('p4off','256k')/'p'
+    trace=read(d/'trace_check/trace_report.json')
+    ct.require(trace['n']==len(trace['ranks'])==16 and all(
+        any('w4a8_mls_decode_4w_kernel<false,' in name and us>0 for name,us in r['top_us'])
+        for r in trace['ranks']), 'reference path not observed in all ranks')
+    for choice,bucket in FOUR_PLAN:
+        ct.require(choice in rc.FOUR,'unqualified selector')
+        mode=rc.check_prior(choice,bucket,1)
+        role,opts=rc.setup(choice,bucket)
+        rc.checked_stage(mode)
+        ct.require(role=='p' and opts['DG_W4A8_MLS_DECODE']=='4'
+                   and opts['DG_W4A8_MLS_DECODE_BF16']=='0'
+                   and bool(opts.get('HY4_FLASH_MAP_SHA256'))==choice.endswith('map')
+                   and len(str(ct.N/mode/role/'cc/tmp'/('x'*36)).encode())<=107,
+                   'invalid overnight control')
+    return list(FOUR_PLAN)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('window', choices=PLANS)
@@ -127,12 +150,11 @@ def main():
         cid=ct.check_config()
         qualified(args.evidence,cid,four=args.four)
         plan=PLANS[args.window]
-        if args.four:
-            ct.require(args.window=='evening','use dedicated night plan')
+        if args.four and args.window=='evening':
             completed('ptoff','256k')
             plan=[('p4off','256k')]
         if args.window=='night':
-            plan=night_plan()
+            plan=four_plan() if args.four else night_plan()
             # Only the exact time-based release may be archived.
             resume()
         ct.checkpoint()

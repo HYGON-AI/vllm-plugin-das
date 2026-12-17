@@ -141,6 +141,7 @@ def execute(bucket,tag):
     validate(kit,bucket)
     allowed={'fix_pmlsencode_256k':'256k', 'trial_pmapencode_1m':'1m','segment_pn1encode_256k':'256k',
              'segment_pwideencode_256k_r2':'256k','segment_pcompactencode_1m':'1m'}
+    allowed.update(fix_p4map_256k='256k',fix_p4map_1m='1m',fix_p4off_1m='1m')
     check(allowed.get(tag)==bucket,'invalid scenario')
     path=ROOT/tag/'p'
     args=config(bucket)
