@@ -1,0 +1,167 @@
+"""Reconcile PCP16 MegaMoE timings with other device activity and rank arrivals."""
+import csv
+import gzip
+import json
+import re
+import statistics as st
+from pathlib import Path
+import sys
+
+SAMPLES = ('segment_pencode_1m_p', 'trial_pmapencode_1m_p',
+           'fix_pfix_256k_p', 'trial_pmap_256k_p',
+           'segment_pencode_256k_p', 'segment_pn1encode_256k_p')
+TAG = 'mega_moe_w4a8_kernel_bm64_generic'
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def intersect_length(intervals, start, end):
+    tail = start
+    length = 0.
+    for lo, hi in intervals:
+        if lo >= end:
+            break
+        if hi > tail:
+            length += min(hi, end) - max(lo, tail)
+            tail = hi
+    return length
+
+
+def load(path):
+    with gzip.open(path) as f:
+        obj = json.load(f)
+    trace = obj['traceEvents']
+    by_start = lambda r: r['ts']
+    steps = sorted((x for x in trace if x.get('cat')=='user_annotation'
+                    and x['name'].startswith('execute_context_')),key=by_start)
+    work = sorted((x for x in trace if x.get('cat') in ('kernel','gpu_memcpy','gpu_memset')
+                   and x.get('dur',0)>0),key=by_start)
+    mega = [x for x in work if TAG in x['name']]
+    require(len(steps)==5 and len(mega)==205, f'unexpected counts {len(steps)} {len(mega)}')
+    gathers = [x['args'] for x in work if x.get('args',{}).get('Collective name')=='_allgather_base']
+    require(len(gathers)==545, 'incomplete allgather data')
+    rows=[]
+    for i in range(5):
+        seq=gathers[i*109:(i+1)*109]
+        n,rem=divmod(int(seq[-1]['In msg nelems']),3072)
+        require(not rem and seq[-1]['dtype']=='BFloat16','unexpected last allgather')
+        for scale,dtype,cnt in [(64,'BFloat16',42),(512,'BFloat16',42),(3,'Long',12)]:
+            require(sum(x['In msg nelems']==scale*n and x['dtype']==dtype for x in seq)==cnt,
+                    'inconsistent padded shape')
+        rows.append(n)
+    ids = {x['args']['correlation'] for x in mega}
+    api = [x for x in trace if x.get('cat')=='cuda_runtime'
+           and x.get('args',{}).get('correlation') in ids]
+    by_corr = {x['args']['correlation']:x for x in api}
+    require(len(by_corr)==len(api)==len(mega) and all(x['name']=='hipLaunchKernel' for x in api),
+            'unexpected operator API')
+    times = [(x['ts'],x['ts']+x['dur']) for x in work if TAG not in x['name']]
+    pos = 0
+    results = []
+    for i,m in enumerate(mega):
+        a = by_corr[m['args']['correlation']]
+        step = steps[i//41]
+        require(a['tid']==step['tid'] and step['ts']<=a['ts']<step['ts']+step['dur'],
+                'missing CPU step boundary')
+        start = m['ts']
+        end = start+m['dur']
+        require(i==0 or results[-1]['end']<=start,'overlapping MegaMoE calls')
+        require(m['args']['grid']==[192,1,1] and m['args']['block']==[256,1,1], 'launch geometry')
+        while pos<len(times) and times[pos][1]<=start:
+            pos += 1
+        # Clip other device events to this call. Do not count annotations as kernels.
+        j = pos
+        while j<len(times) and times[j][0]<end:
+            j += 1
+        concurrent = intersect_length(times[pos:j], start, end)
+        require(0<=concurrent<=m['dur']+.01,'invalid stream union')
+        results.append(dict(context=step['name'], rows=rows[i//41], api=a['ts'], start=start,end=end,
+                            duration=m['dur'], other=concurrent))
+    return obj['baseTimeNanoseconds'], results
+
+
+def analyze(folder, run, reference):
+    data,clocks={},set()
+    for f in sorted((folder/run).glob('*_rank*.pt.trace.json.gz')):
+        rank = int(re.search(r'_rank(\d+)\.',f.name)[1])
+        require(rank not in data,'duplicate rank')
+        t,data[rank]=load(f)
+        clocks.add(t)
+    require(len(clocks)==1 and set(data)==set(range(16)), 'invalid rank coverage')
+    for s in range(5):
+        ref = reference.get((run,s))
+        target = data[0][s*41]['context']
+        match = re.fullmatch(r'execute_context_(\d+)\((\d+)\)_generation_0\(0\)',target)
+        require(match, 'unexpected P step')
+        requests, tokens = map(int,match.groups())
+        rows = data[0][s*41]['rows']
+        require(tokens<=rows*16<tokens+32*requests,'PCP padding outside expected range')
+        if ref:
+            require(int(ref['pcp_padded_rows'])==rows and int(ref['requests'])==requests
+                    and int(ref['tokens'])==tokens,'independent shape check')
+        out=[]
+        for layer in range(41):
+            rs=[data[r][s*41+layer] for r in range(16)]
+            require(all(v['context']==target and v['rows']==rows for v in rs),'step not aligned')
+            last = max(x['start'] for x in rs)
+            first_end = min(x['end'] for x in rs)
+            api = max(x['api'] for x in rs)
+            def before(t):
+                return st.mean(max(0,min(t,x['end'])-x['start']) for x in rs)/1000
+            ms = st.mean(x['duration'] for x in rs)/1000
+            other = st.mean(x['other'] for x in rs)/1000
+            out.append(dict(run=run,step=s,call=layer+1,rows=rows,requests=requests,tokens=tokens,
+                            mean_ms=ms,common_ms=max(0,first_end-last)/1000,
+                            before_last_api_ms=before(api),before_last_start_ms=before(last),
+                            concurrent_ms=other,sole_recorded_ms=ms-other,
+                            max_ms=max(x['duration'] for x in rs)/1000))
+        for key,k in (('mean_ms','MegaMoE_mean_ms'),('before_last_start_ms','MegaMoE_before_last_start_ms'),
+                      ('before_last_api_ms','MegaMoE_before_last_cpu_ms'),('common_ms','MegaMoE_overlap_ms')):
+            v = st.mean(x[key] for x in out)
+            if ref:
+                require(abs(v-float(ref[k]))<.0002,f'metric {key} {v} vs {ref[k]}')
+        yield from out
+
+
+def write(path, rows):
+    with path.open('w', newline='') as f:
+        w=csv.DictWriter(f,fieldnames=list(rows[0]),lineterminator='\n')
+        w.writeheader()
+        for r in rows:
+            w.writerow({k:round(v,6) if type(v) is float else v for k,v in r.items()})
+
+
+def main(root, csv_in, output):
+    with csv_in.open() as f:
+        baseline={(x['run'],int(x['step'])):x for x in csv.DictReader(f)}
+    require(len(baseline)==15 and all(name in SAMPLES and 0<=s<5 for name,s in baseline),
+            'missing independent cross-checks')
+    output.mkdir(exist_ok=True,parents=True)
+    complete=[]
+    for name in SAMPLES:
+        complete.extend(analyze(root,name,baseline))
+        print(name,len(complete),flush=True)
+    summary=[]
+    for name in SAMPLES:
+        for s in range(5):
+            group=[x for x in complete if x['run']==name and x['step']==s]
+            require(len(group)==41,'incomplete layer sample')
+            ref=baseline.get((name,s))
+            d=dict(run=name,step=s,rows=group[0]['rows'],requests=group[0]['requests'],
+                   tokens=group[0]['tokens'],span_ms=float(ref['span_ms']) if ref else '')
+            for key in ('mean_ms','common_ms','before_last_api_ms','before_last_start_ms','concurrent_ms','sole_recorded_ms'):
+                d[key]=st.mean(x[key] for x in group)
+            d['mean_p50_ms']=st.median(x['mean_ms'] for x in group)
+            d['mean_p95_ms']=st.quantiles([x['mean_ms'] for x in group],n=100,method='inclusive')[94]
+            d['sole_sum_ms']=d['sole_recorded_ms']*41
+            d['common_ratio']=d['common_ms']/d['mean_ms']
+            summary.append(d)
+    write(output/'calls.csv',complete)
+    write(output/'steps.csv',summary)
+
+
+if __name__=='__main__':
+    main(*map(Path,sys.argv[1:]))
