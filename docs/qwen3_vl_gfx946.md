@@ -22,7 +22,11 @@ If neither interface is available, the MLP uses
 
 Set `VLLM_HCU_USE_CUSTOM_OPS=0` in the engine environment to disable all three
 operators. The engine resolves these switches before computing the compilation
-cache key. Workers use the serialized values even if their environment differs.
+cache key. Each launch applies the master switch to explicit requests in
+`additional_config.hcu`, including when reusing the same engine arguments.
+Workers receiving the validated `VllmConfig` keep its effective values even
+if their environment differs. Passing only its public `additional_config`
+to a new engine starts a new request.
 The private rocBLAS profile is independent. Use ordinary `vllm serve` to skip it.
 
 The launcher prepares a private rocBLAS directory before importing vLLM.

@@ -123,8 +123,8 @@ class HcuFeatureConfig:
     # collectives): opposite-mode restarts sharing a persistent compilation
     # cache would load the other mode's no-guard AOT graph.
     k3_sp_moe: bool = False
-    # None is unresolved. Both True and False are frozen master-and-child
-    # policies after platform validation and must survive worker startup.
+    # None reads the environment at launch. Explicit requests are gated by
+    # the master before the engine serializes its effective booleans.
     vision_rope: bool | None = None
     vision_bias: bool | None = None
     qwen3_vl_mlp: bool | None = None

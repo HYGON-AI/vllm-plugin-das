@@ -2320,6 +2320,115 @@ def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
     assert key("0", "0") == key("0", "1")
 
 
+def _qwen3_vl_config(additional_config):
+    # The upstream EngineArgs passes its additional_config directly to
+    # VllmConfig, whose platform hook resolves the policies before hashing.
+    config = _validation_config(HcuFeatureConfig())
+    config.additional_config = additional_config
+    config.model_config.architectures = ["Qwen3VLForConditionalGeneration"]
+    config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
+    config.parallel_config.tensor_parallel_size = 1
+    patch_vllm_config.validate_and_update_hcu_config(config)
+    return config
+
+
+def _qwen3_vl_arg_utils():
+    module = _make_arg_utils_module()
+
+    def create_engine_config(self, usage_context=None, headless=False):
+        return _qwen3_vl_config(self.additional_config)
+
+    module.EngineArgs.create_engine_config = create_engine_config
+    patch_engine_args.apply_to_module(module)
+    return module
+
+
+@pytest.fixture
+def isolate_qwen3_vl_hash(monkeypatch):
+    # Keep unrelated master-gated hash factors constant across the IPC boundary.
+    for switch in (
+        "USE_FUSED_RMS_ROPE", "QWEN4_EXP_HC_SP", "DP_INT8_ALLGATHER", "K3_SP_MOE",
+    ):
+        monkeypatch.setenv("VLLM_HCU_" + switch, "0")
+
+
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
+@pytest.mark.parametrize("masters", ["010", "101"])
+@pytest.mark.parametrize("entry", [
+    "direct", "EngineArgs", "AsyncEngineArgs", "new_EngineArgs", "new_AsyncEngineArgs",
+])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_qwen3_vl_switch_request_reuse(monkeypatch, masters, entry, explicit):
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    for name in names:
+        monkeypatch.setenv("VLLM_HCU_" + name.upper(), "0" if explicit else "1")
+    request = {"hcu": dict.fromkeys(names, True) if explicit else {}, "other": [7]}
+    original = copy.deepcopy(request)
+    module = _qwen3_vl_arg_utils()
+    args = None
+    configs, hashes = [], []
+    for master in masters:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        if entry == "direct":
+            config = _qwen3_vl_config(request)
+        else:
+            if args is None or entry.startswith("new_"):
+                cls = getattr(module, entry.removeprefix("new_"))
+                args = cls(additional_config=request)
+            config = args.create_engine_config()
+            raw = get_hcu_config(args)
+            expected_request = True if explicit else None
+            assert all(getattr(raw, name) is expected_request for name in names)
+        assert request == original
+        resolved = get_hcu_config(config)
+        assert all(getattr(resolved, name) is (master == "1") for name in names)
+        assert config.additional_config["other"] is request["other"]
+        assert config.additional_config is not request
+        configs.append(config)
+        hashes.append(_vllm_hash(config.additional_config))
+    assert hashes[0] == hashes[2] != hashes[1]
+    for config, master, key in zip(configs, masters, hashes):
+        assert _vllm_hash(config.additional_config) == key
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+        worker = pickle.loads(pickle.dumps(config))
+        policy = patch_vllm_config.validate_and_update_hcu_config(worker)
+        assert all(getattr(policy, name) is (master == "1") for name in names)
+        assert _vllm_hash(worker.additional_config) == key
+        # Reusing a complete, JSON-round-tripped public payload starts a new
+        # engine. Its fields alone must never certify prior validation.
+        fresh = _qwen3_vl_config(json.loads(json.dumps(config.additional_config)))
+        fresh_policy = get_hcu_config(fresh)
+        assert all(getattr(fresh_policy, name) is False for name in names)
+
+
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_qwen3_vl_switch_retention_and_retry(monkeypatch, master):
+    module = _make_arg_utils_module()
+    attempts = 0
+
+    def create_engine_config(self, usage_context=None, headless=False):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("failed launch")
+        config = _qwen3_vl_config(self.additional_config)
+        if attempts == 2:
+            set_hcu_config(config, vision_rope=master == "0")
+        return config
+
+    module.EngineArgs.create_engine_config = create_engine_config
+    patch_engine_args.apply_to_module(module)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    args = module.EngineArgs(additional_config={"hcu": {"vision_rope": True}})
+    with pytest.raises(RuntimeError, match="failed launch"):
+        args.create_engine_config()
+    with pytest.raises(PatchCompatibilityError, match="did not retain.*vision_rope"):
+        args.create_engine_config()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert get_hcu_config(args.create_engine_config()).vision_rope is True
+
+
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
 @pytest.mark.parametrize(
     "master,children",
     [("1", "111"), ("1", "000"), ("0", "111"),
@@ -2341,9 +2450,6 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit
     # Import once, then construct layers under different engine policies.
     names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-    # Hold unrelated master-gated hash factors constant across the IPC boundary.
-    for switch in ("USE_FUSED_RMS_ROPE", "QWEN4_EXP_HC_SP", "DP_INT8_ALLGATHER", "K3_SP_MOE"):
-        monkeypatch.setenv("VLLM_HCU_" + switch, "0")
     requested = {}
     for name, child in zip(names, children):
         if explicit:
@@ -2351,17 +2457,7 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit
             child = "0" if requested[name] else "1"
         monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
 
-    module = _make_arg_utils_module()
-
-    def create_engine_config(self, usage_context=None, headless=False):
-        config = _validation_config(get_hcu_config(self))
-        config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
-        config.parallel_config.tensor_parallel_size = 1
-        patch_vllm_config.validate_and_update_hcu_config(config)
-        return config
-
-    module.EngineArgs.create_engine_config = create_engine_config
-    patch_engine_args.apply_to_module(module)
+    module = _qwen3_vl_arg_utils()
     args = module.EngineArgs(additional_config={"hcu": requested})
     config = args.create_engine_config()
     expected = [master == child == "1" for child in children]

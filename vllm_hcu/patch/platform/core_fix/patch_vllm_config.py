@@ -33,6 +33,7 @@ TARGETS = (
     f"{TARGET_MODULE}.VllmConfig._maybe_enable_breakable_cudagraph",
 )
 _MARKER = "_vllm_hcu_feature_config_patch_applied"
+_QWEN3_VL_SWITCHES = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
 _HCU_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "HYV4ForCausalLM",
@@ -625,6 +626,20 @@ def _resolve_glm53_pcp_mtp_sync(
     return enabled
 
 
+def apply_qwen3_vl_master(feature_config: HcuFeatureConfig) -> HcuFeatureConfig:
+    """Gate explicit requests, leaving unset switches for environment resolution."""
+    from vllm_hcu.platforms.envs import custom_ops_enabled
+
+    if custom_ops_enabled():
+        return feature_config
+    disabled = {
+        name: False
+        for name in _QWEN3_VL_SWITCHES
+        if getattr(feature_config, name) is True
+    }
+    return feature_config.with_updates(**disabled) if disabled else feature_config
+
+
 def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     """Validate cross-config invariants and bind the compilation adapter."""
 
@@ -638,6 +653,11 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     _validate_dspark_pd_scope(vllm_config)
     feature_config = get_hcu_config(vllm_config)
     incoming_feature_config = feature_config
+    # A boolean in public additional_config can be an explicit request. Only
+    # a validated VllmConfig (including its pickled worker copy) is frozen.
+    frozen = getattr(vllm_config, "_vllm_hcu_qwen3_vl_resolved", False) is True
+    if not frozen:
+        feature_config = apply_qwen3_vl_master(feature_config)
     feature_config = _normalize_dspark_draft_deepep_topology(
         vllm_config, feature_config
     )
@@ -687,7 +707,16 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         and getattr(incoming_feature_config, name) != getattr(feature_config, name)
         for name in ("glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync")
     )
-    if glm53_policy_changed or getattr(
+    # Direct VllmConfig construction can share the caller's request too.
+    # Preserve GLM PCP and DSpark's shared mappings for unrelated configs.
+    isolate_request = not frozen and (
+        any(
+            getattr(incoming_feature_config, name) is not None
+            for name in _QWEN3_VL_SWITCHES
+        )
+        or not (is_glm53_pcp(vllm_config) or is_dspark_enabled(vllm_config))
+    )
+    if isolate_request or glm53_policy_changed or getattr(
         getattr(vllm_config, "model_config", None), "architectures", None,
     ) == ["Glm5NextMTPModel"]:
         # Native with_hf_config()/replace() shares the target's additional_config.
@@ -824,6 +853,8 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
                 "KernelConfig.moe_backend must match 'deep_gemm'; got "
                 f"{upstream_backend!r}"
             )
+    # Keep provenance out of user-supplied fields and compilation cache keys.
+    vllm_config._vllm_hcu_qwen3_vl_resolved = True
     return feature_config
 
 
