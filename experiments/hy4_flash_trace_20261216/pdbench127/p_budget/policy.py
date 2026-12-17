@@ -1,14 +1,16 @@
-"""Three P16 controls. No changes to the client, model, EPLB or graph sizes."""
+"""Isolated P16 controls. No changes to the client, model, EPLB or graph sizes."""
 import re
 
 # token budget, scheduler request cap, local padded workspace
 CONFIGS = {
     'pmlsencode': (40960,1024,4608),
+    'p19q32': (19456,32,1280),
     'p41q256': (40960,256,3072),
     'p65q256': (65536,256,4608),
 }
 # ON and OFF use the same plugin build, N1 placement and tokenizer.
 MATCHED = {f'p{b}{switch}':f'p{b}q256' for b in (41,65) for switch in ('off','map')}
+MATCHED.update(p19map='p19q32',p19off='p19q32')
 WIDE = 'HCU_HY4_FLASH_PCP16_65K'
 
 

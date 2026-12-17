@@ -60,8 +60,8 @@ def plan(root, plugin):
     raw = (json.dumps(files,sort_keys=True,indent=2)+'\n').encode()
     pins = {'adapter':sha256(raw).hexdigest()}
     stages = {}
-    for budget in ('41','65'):
-        base = 'p'+budget+'q256_stage'
+    for budget, suffix in [('19','q32'), ('41','q256'), ('65','q256')]:
+        base = 'p'+budget+suffix+'_stage'
         if (root/base).resolve()!=root/base or inventory(root,root/base)!=pinned[base]:
             raise ValueError('changed base launcher')
         name = 'p'+budget+'map_stage'

@@ -84,7 +84,7 @@ def prepare(root, plugin):
     if inventory(root,mls)!=json.loads((HERE.parent/'mls_stage.json').read_bytes()):
         raise ValueError('unrecognized launch stage')
     data = {}
-    for key in ('p41q256','p65q256'):
+    for key in ('p19q32','p41q256','p65q256'):
         name = key+'_stage'
         if (root/name).exists() or (root/name).is_symlink():
             raise ValueError('destination exists')

@@ -26,7 +26,7 @@ class Paired(unittest.TestCase):
         cls.root = Path(tmp.name).resolve()
         cls.lab = Path(os.environ['HY4_LAB']).resolve()
         cls.archive = Path(os.environ['HY4_ARCHIVE']).resolve()
-        for d in (placement.DEST, 'p41map_stage','p65map_stage','p41q256_stage','p65q256_stage'):
+        for d in (placement.DEST, 'p19q32_stage','p19map_stage','p41map_stage','p65map_stage','p41q256_stage','p65q256_stage'):
             shutil.copytree(cls.lab/d,cls.root/d,symlinks=True)
         cls.original=json.loads((cls.archive/'ef0832/state.json').read_bytes())
         cls.reference=json.loads((cls.archive.parent/'long_context/reference.json').read_bytes())['roles']['p']
@@ -57,7 +57,7 @@ class Paired(unittest.TestCase):
 
     def test_pairs(self):
         for bucket in ('256k','1m'):
-            for budget in ('p41','p65'):
+            for budget in ('p19','p41','p65'):
                 off=budget+'off'
                 on=budget+'map'
                 role, baseline=rc.setup(off,bucket)

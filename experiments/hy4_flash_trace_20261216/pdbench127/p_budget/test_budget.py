@@ -55,6 +55,7 @@ class Policy(unittest.TestCase):
     def test_gating(self):
         with patch.dict(os.environ,dict(FLAGS, **{WIDE:'0'}),clear=True):
             validate_config(config('pmlsencode'))
+            validate_config(config('p19q32'))
             validate_config(config('p41q256'))
             with self.assertRaises(ValueError):
                 validate_config(config('p65q256'))

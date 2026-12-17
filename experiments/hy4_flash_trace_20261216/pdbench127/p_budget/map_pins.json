@@ -1,6 +1,12 @@
 {
   "build": {
     "adapter": "1ce8a39e01839aac920eaba064c8302da24abd3dbe53fbb4913d6ca273c72f1e",
+    "p19map_stage": {
+      "p19map_stage/calibration_policy.py": "9f4522035dca7de593c820f2c268b3a7b652d5756bb235a3bb419cb1fceb1db4",
+      "p19map_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",
+      "p19map_stage/p.py": "24539d6411c678ebe3675389b1f331b3116a281c935dba3d68eec6fe77e8ae15",
+      "p19map_stage/serve_role.py": "2f00f4339fc426f53a4dce10554345e585cf322f9731a7d9940a87af42ec54f4"
+    },
     "p41map_stage": {
       "p41map_stage/calibration_policy.py": "9f4522035dca7de593c820f2c268b3a7b652d5756bb235a3bb419cb1fceb1db4",
       "p41map_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6",

@@ -17,6 +17,7 @@ CHOICES={
    'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
    'pmlsencode':('p','HY4_PARALLEL_PROMPT','1'),
+   'p19q32':('p','HY4_PARALLEL_PROMPT','1'),
    'p41q256':('p','HY4_PARALLEL_PROMPT','1'),
    'p65q256':('p','HY4_PARALLEL_PROMPT','1'),
    'pn1encode':('p','HY4_PARALLEL_PROMPT','1'),
@@ -51,7 +52,7 @@ COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
 PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 
-BUDGETS = ('p41q256','p65q256')
+BUDGETS = ('p19q32','p41q256','p65q256')
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -139,7 +140,7 @@ def checked_stage(tag):
     if key is None:
         return ct.N / 'stage'
     stage = ct.N / key
-    pins = (placement_pins()['build'][key] if key in ('p41map_stage','p65map_stage')
+    pins = (placement_pins()['build'][key] if key in ('p19map_stage','p41map_stage','p65map_stage')
             else budget_pin(key) if key in {c+'_stage' for c in BUDGETS}
             else json.loads(Path(__file__).with_name(key+'.json').read_text()))
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
