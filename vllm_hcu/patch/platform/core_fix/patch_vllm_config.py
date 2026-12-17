@@ -633,7 +633,16 @@ class _ResolvedHcuPayload(dict):
     # carries the compilation config through with_hf_config(). Use its small
     # custom_ops list as the identity token, not the whole compilation config
     # (whose static_forward_context can hold model layers).
-    __slots__ = ("owner",)
+    __slots__ = ("owner", "switches")
+
+    def matches(self, vllm_config: object) -> bool:
+        # copy.copy() retains the owner even if the caller edits a switch.
+        # Plain dataclass reconstruction can also omit both private slots.
+        return (
+            getattr(self, "owner", None) is _policy_owner(vllm_config)
+            and getattr(self, "switches", None)
+            == tuple(self.get(name) for name in _QWEN3_VL_SWITCHES)
+        )
 
 
 def _policy_owner(vllm_config: object) -> object:
@@ -671,10 +680,7 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     incoming_feature_config = feature_config
     additional = getattr(vllm_config, "additional_config", None) or {}
     payload = additional.get("hcu")
-    frozen = (
-        isinstance(payload, _ResolvedHcuPayload)
-        and getattr(payload, "owner", None) is _policy_owner(vllm_config)
-    )
+    frozen = isinstance(payload, _ResolvedHcuPayload) and payload.matches(vllm_config)
     if not frozen:
         feature_config = apply_qwen3_vl_master(feature_config)
     feature_config = _normalize_dspark_draft_deepep_topology(
@@ -877,6 +883,7 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     additional = vllm_config.additional_config
     payload = _ResolvedHcuPayload(additional["hcu"])
     payload.owner = _policy_owner(vllm_config)
+    payload.switches = tuple(payload[name] for name in _QWEN3_VL_SWITCHES)
     additional["hcu"] = payload
     return feature_config
 

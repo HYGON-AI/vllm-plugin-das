@@ -2462,7 +2462,23 @@ def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
     fresh_policy = get_hcu_config(fresh)
     assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
 
+    # A shallow copy retains its original compilation owner. An edited
+    # policy is still a new request, even when passed via vLLM replace().
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    disabled = Config(**{**vars(inputs), "additional_config": request})
+    off_key = _vllm_hash(disabled.additional_config)
+    for changed in (names[:1], names):
+        edited = dict(disabled.additional_config)
+        edited["hcu"] = copy.copy(edited["hcu"])
+        edited["hcu"].update(dict.fromkeys(changed, True))
+        clone = replace(disabled, additional_config=edited)
+        policy = get_hcu_config(clone)
+        assert all(getattr(policy, name) is False for name in names)
+        assert _vllm_hash(clone.additional_config) == off_key
+        assert _vllm_hash(disabled.additional_config) == off_key
+
     # Replacing the payload with public input starts a new request.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
     fresh = replace(parent, additional_config=request)
     fresh_policy = get_hcu_config(fresh)
     assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
