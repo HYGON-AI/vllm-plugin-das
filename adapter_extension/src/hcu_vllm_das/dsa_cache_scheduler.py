@@ -146,7 +146,7 @@ def _prefill_batch_wait_ms(config):
 
 
 def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
-                    req_slots=None, misses=None):
+                    req_slots=None, misses=None, cohort=False, known_hits=None):
     if max_wait <= 0 or available <= 0 or not jobs:
         return None
     if req_slots is not None and req_slots <= 0:
@@ -173,6 +173,28 @@ def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
                 break
         else:
             return None
+    if (cohort and budget == 32768 and waited >= max_wait and not misses
+            and jobs[oldest][0] > budget):
+        # Only allow overtakes inside a fixed arrival interval. Newer arrivals
+        # cannot keep pushing the original oldest request back indefinitely.
+        def verified(job):
+            rid = job[2].request_id
+            return known_hits is None or known_hits.get(rid) == arrivals[rid]
+
+        def rank(idx):
+            _, charge, req = jobs[idx]
+            start = arrivals[req.request_id][2]
+            return (start + 1.5 * charge / budget, start, idx)
+
+        if verified(jobs[oldest]):
+            cutoff = min(now - max_wait, arrivals[oldest_id][2] + 8.0)
+            peers = (i for i, job in enumerate(jobs)
+                     if job[0] > budget and verified(job)
+                     and arrivals[job[2].request_id][2] <= cutoff)
+            choice = min(peers, key=rank, default=oldest)
+            if choice != oldest:
+                oldest = choice
+                oldest_id = jobs[choice][2].request_id
     prior_misses = 0 if misses is None else misses.get(oldest_id, 0)
     if prior_misses >= 1:
         position = 0
@@ -191,15 +213,46 @@ def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
             miss, charge, _ = jobs[position]
             room = min(available, budget)
             remaining = room - (room // 2 - allowance)
-            if miss > 4096 and charge + max(4096, budget // 8) <= remaining:
+            young = (cohort and budget == 32768 and miss > budget // 2
+                     and now - arrivals[jobs[position][2].request_id][2] < 10.0)
+            if not young and miss > 4096 and charge + max(4096, budget // 8) <= remaining:
                 position += 1
     if position < oldest:
         jobs.insert(position, jobs.pop(oldest))
     return oldest_id if waited >= max_wait else None
 
 
+def _medium_slot(jobs, arrivals, budget, slots, page, now, age, req_slots=None, min_progress=0):
+    """Admit one aged, single-step prompt past the half-step cutoff."""
+    if req_slots is not None and req_slots <= 0:
+        return None
+    floor = max(budget // 8, min_progress)
+    limit = budget - floor - slots
+    medium = min((j for j in jobs if budget // 2 < j[1] <= limit
+                  and now - arrivals[j[2].request_id][2] >= age),
+                 key=lambda j: arrivals[j[2].request_id][2], default=None)
+    if medium is None:
+        return None
+    # Leave space for this prompt before picking small companion prompts.
+    reserved = medium[1]
+    picked = []
+    for job in jobs:
+        if req_slots is not None and len(picked) + 1 >= req_slots:
+            break
+        if job[1] > budget // 2 or reserved + job[1] > limit:
+            break
+        picked.append(job[2])
+        reserved += job[1]
+    picked.append(medium[2])
+    cap = (budget - reserved - slots) // page * page
+    if cap < floor:
+        return None
+    return picked, cap, reserved
+
+
 def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=0,
-              req_slots=None, misses=None):
+              req_slots=None, misses=None, allow_medium=False,
+              known_hits=None, use_slack=False, fair=False, cohort=False):
     if not isinstance(waiting, FCFSRequestQueue) or not waiting or len(running) > 1:
         return None
     jobs = []
@@ -213,6 +266,22 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
         jobs.append((miss, charge, req))
     jobs.sort(key=lambda job: job[0])
     cap = reserved = admitted = 0
+    spare_medium = False
+    medium_age = min(max_wait, 6.0)
+    if (allow_medium and max_wait > 0 and budget == 32768
+            and page == 64 and (req_slots is None or req_slots > 0)):
+        now = time.monotonic()
+        if fair:
+            age = max((now - arrivals[req.request_id][2]
+                       for miss, _, req in jobs if miss > budget), default=0.0)
+            medium_age = max(max_wait - min(10.0, max_wait / 9),
+                             age - min(8.0, max_wait / 10))
+        # Hand control back to the mandatory aging and escalation path.
+        if any(now - arrivals[j[2].request_id][2] >= max_wait for j in jobs):
+            spare_medium = use_slack
+            allow_medium = False
+    else:
+        allow_medium = False
     if running:
         active, = running
         if (active.status != RequestStatus.RUNNING or active.priority or active.resumable
@@ -220,8 +289,35 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
                 or not 0 < active.num_computed_tokens < active.num_prompt_tokens):
             return None
         remaining = active.num_prompt_tokens - active.num_computed_tokens
+        if spare_medium and remaining > budget:
+            # A continuation consuming a full step leaves no natural admission
+            # boundary. Only borrow room which does not raise the lower bound on
+            # the number of steps needed by that continuation. Preserve retries.
+            oldest = min(jobs, key=lambda j: arrivals[j[2].request_id][2])
+            rid = oldest[2].request_id
+            tail = (remaining - 1) % budget + 1
+            floor = ((tail + page - 1) // page) * page
+            if (oldest[1] > budget // 2 and floor + slots < budget // 2
+                    and not (misses and misses.get(rid, 0))):
+                eligible = jobs if known_hits is None else [
+                    j for j in jobs if arrivals[j[2].request_id] == known_hits[j[2].request_id]]
+                plan = _medium_slot(eligible, arrivals, budget, slots, page, now,
+                                    medium_age, req_slots, min_progress=floor)
+                if plan is not None:
+                    chosen = plan[0][-1].request_id
+                    # Never pass an overdue single-step waiter with another
+                    # medium prompt. An overdue multi-step waiter cannot fit.
+                    if chosen == rid or oldest[0] > budget:
+                        return (*plan, rid if chosen == rid else None)
+        if allow_medium and remaining > budget:
+            plan = _medium_slot(jobs, arrivals, budget, slots, page, now,
+                                medium_age, req_slots)
+            if plan is not None:
+                return (*plan, None)
+        allowance = budget // 2
         for miss, charge, _ in jobs:
-            if (req_slots is not None and admitted >= req_slots) or miss >= remaining or reserved + charge > budget // 2:
+            if ((req_slots is not None and admitted >= req_slots)
+                    or miss >= remaining or reserved + charge > allowance):
                 break
             reserved += charge
             admitted += 1
@@ -236,7 +332,8 @@ def _plan_spf(waiting, running, arrivals, budget, slots, replay, page, max_wait=
         available = budget - remaining - slots if running else budget
         protected_id = _protect_oldest(
             jobs, arrivals, available, budget, max_wait, time.monotonic(),
-            req_slots=req_slots, misses=misses,
+            req_slots=req_slots, misses=misses, cohort=cohort,
+            known_hits=known_hits,
         )
         if protected_id is not None and misses and misses.get(protected_id, 0) >= 2:
             jobs = [job for job in jobs if job[2].request_id == protected_id]
@@ -264,6 +361,10 @@ class IndependentScheduler(Scheduler):
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
+        self._spf_medium = self._spf and os.getenv("AX_SPF_MEDIUM_SLOT") == "1"
+        self._spf_slack = self._spf_medium and os.getenv("AX_SPF_SLACK") == "1"
+        self._spf_fair = self._spf_slack and os.getenv("AX_SPF_FAIR") == "1"
+        self._spf_cohort = self._spf_fair and os.getenv("AX_SPF_COHORT") == "1"
         if self._spf:
             self._spf_max_wait = float(os.getenv("AX_TRA158_WAIT_S", "0"))
             if not 0 <= self._spf_max_wait <= 240:
@@ -340,7 +441,8 @@ class IndependentScheduler(Scheduler):
         for index, req in enumerate(cached):
             size, _, started = arrivals[req.request_id]
             hit = 0
-            if index < 8 and req.block_hashes and manager.prefix_cache_lookup_enabled(req):
+            if (index < 8 and req.block_hashes
+                    and manager.prefix_cache_lookup_enabled(req)):
                 _, hit, _ = manager.coordinator.find_longest_cache_hit(
                     req.block_hashes, req.num_tokens - 1)
                 arrivals[req.request_id] = (size, hit, started)
@@ -382,6 +484,14 @@ class IndependentScheduler(Scheduler):
                             misses.pop(rid, None)
         return finished
 
+    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+        # A global threshold would also split the newly admitted prompt.
+        limit = getattr(self, "_spf_running_limit", None)
+        if limit is not None and request is limit[0]:
+            num_new_tokens = min(num_new_tokens, limit[1])
+        return super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens)
+
     def schedule(self, throttle_prefills=False):
         if self._prefill_batch_wait and self._should_wait_for_prefill():
             # Allow the engine to ingest the next arrivals. Do not reorder the
@@ -399,6 +509,12 @@ class IndependentScheduler(Scheduler):
         spec = self.vllm_config.speculative_config
         slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         budget = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+        allow_medium = (
+            getattr(self, "_spf_medium", False)
+            and budget == 32768 and getattr(self, "_spf_max_wait", 0) > 0
+            and not self.need_mamba_block_aligned_split
+            and self.current_step >= getattr(self, "_spf_next_medium", 0)
+        )
         max_active = getattr(self, "max_num_active_reqs", None)
         if max_active is None:
             max_active = getattr(self, "max_num_running_reqs", None)
@@ -408,10 +524,16 @@ class IndependentScheduler(Scheduler):
         req_slots = None if max_active is None else max(0, max_active - in_flight)
         plan = _plan_spf(self.waiting, self.running, self._spf_observations(), budget,
                          slots, self.prefix_replay_tokens, 64, getattr(self, "_spf_max_wait", 0),
-                         req_slots=req_slots, misses=getattr(self, "_spf_aged_misses", None))
+                         req_slots=req_slots, misses=getattr(self, "_spf_aged_misses", None),
+                         allow_medium=allow_medium,
+                         known_hits=self._spf_arrivals,
+                         use_slack=getattr(self, "_spf_slack", False),
+                         fair=getattr(self, "_spf_fair", False),
+                         cohort=getattr(self, "_spf_cohort", False))
         if plan is None:
             return super().schedule(throttle_prefills)
-        ordered, cap, _, protected_id = plan
+        ordered, cap, reserved, protected_id = plan
+        medium_slot = cap > 0 and reserved > budget // 2
         config = self.scheduler_config
         original = tuple(self.waiting)
         changed = len(ordered) != len(original) or any(
@@ -421,14 +543,22 @@ class IndependentScheduler(Scheduler):
         if not changed and not cap:
             return self._record_spf_outcome(super().schedule(throttle_prefills), protected_id)
         try:
-            if cap:
+            if medium_slot:
+                self._spf_running_limit = (self.running[0], cap)
+            elif cap:
                 self.scheduler_config = copy(config)
                 self.scheduler_config.long_prefill_token_threshold = cap
             if changed:
                 self.waiting.clear()
                 self.waiting.extend(ordered)
-            return self._record_spf_outcome(super().schedule(throttle_prefills), protected_id)
+            result = super().schedule(throttle_prefills)
+            if medium_slot:
+                cooldown = 5 if getattr(self, "_spf_fair", False) else 2
+                self._spf_next_medium = self.current_step + cooldown
+            return self._record_spf_outcome(result, protected_id)
         finally:
+            if medium_slot:
+                self._spf_running_limit = None
             self.scheduler_config = config
             if changed:
                 self.waiting.extend(deferred)
@@ -461,8 +591,7 @@ class IndependentScheduler(Scheduler):
         misses = getattr(self, "_spf_aged_misses", None)
         if arrivals or misses:
             for request in output.scheduled_new_reqs:
-                if arrivals:
-                    arrivals.pop(request.req_id, None)
+                self._spf_arrivals.pop(request.req_id, None)
                 if misses:
                     misses.pop(request.req_id, None)
         # SchedulerOutput is pickled to the local multiprocessing workers.
