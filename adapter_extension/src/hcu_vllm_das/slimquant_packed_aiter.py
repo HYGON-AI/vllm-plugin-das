@@ -3,6 +3,12 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+from functools import cache
+from importlib.metadata import version
+import json
+from weakref import ref
+
 import torch
 from vllm.logger import init_logger
 from vllm.config import get_current_vllm_config_or_none
@@ -14,9 +20,16 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
-from .slimquant_legacy_moec import prepare_legacy_moec
+from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
 
 logger = init_logger("vllm.hcu_vllm_das.slimquant_packed_aiter")
+
+_PACKED_LAYOUTS = (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw"))
+
+
+@cache
+def _aiter_version():
+    return version("aiter")
 
 
 def map_packed_ep_expert_ids(topk_ids, expert_map):
@@ -65,6 +78,8 @@ def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
 
 class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
     """Native AITER moe_c over channel-wise packed SlimQuant weights."""
+
+    supports_pre_processed_weights = True
 
     def __init__(self, moe):
         super().__init__(moe)
@@ -184,8 +199,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             expert_map = layer.expert_map
             if expert_map is None or expert_map.shape != (self.moe.num_experts,):
                 raise ValueError("Packed SlimQuant EP requires Core's expert map")
-            global_to_local = expert_map.tolist()
-            if (
+            # The IPC skeleton has no checkpoint shards to route. Its map
+            # is supplied by the producer, so never read a meta tensor here.
+            global_to_local = None if expert_map.is_meta else expert_map.tolist()
+            if global_to_local is not None and (
                 any(index < -1 for index in global_to_local)
                 or sorted(index for index in global_to_local if index >= 0)
                 != list(range(num_experts))
@@ -229,6 +246,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 _dtype=dtype,
             ):
                 lifecycle.check_health()
+                if self._use_ep and global_to_local is None:
+                    raise ValueError("Cannot load checkpoint shards with a meta expert map")
                 if not 0 <= expert_id < global_experts:
                     raise ValueError("Packed SlimQuant expert ID outside the model")
                 local_id = (
@@ -281,6 +300,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             set_weight_attrs(parameter, attrs)
             layer.register_parameter(name, parameter)
 
+        # Native and strict IPC both run Core's admission check immediately
+        # after construction. Legacy MOE_C has no transferable PreparedMoe.
+        self.supports_pre_processed_weights = not uses_legacy_moec(self.moe, layer)
+
     def process_weights_after_loading(self, layer):
         lifecycle.check_health()
         # Ready weights already use the selected execution layout. A real
@@ -289,6 +312,10 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if layer._slimquant_ready:
             raise ValueError("packed SlimQuant generation is already processed; reload checkpoint weights first")
         layer._slimquant_ready = False
+        if runtime_utils.is_weights_pre_processed():
+            self._restore_prepared(layer)
+            layer._slimquant_ready = True
+            return
         experts, _, _ = layer._slimquant_geometry
         for name, seen in layer._slimquant_loaded.items():
             shards = ("w2",) if name.startswith("w2_") else ("w1", "w3")
@@ -301,6 +328,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if legacy is not None:
             for name, weight in zip(("w13_weight", "w2_weight"), legacy.weights):
                 runtime_utils.replace_parameter(layer, name, weight)
+            # The gfx936 legacy provider has no portable PreparedMoe metadata.
+            self.supports_pre_processed_weights = False
             self._legacy_moec = legacy
             self._prepared = None
             layer._slimquant_ready = True
@@ -325,7 +354,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             backend="auto",
         )
         contract = (prepared.decision.family, prepared.layout)
-        if contract not in (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw")):
+        if contract not in _PACKED_LAYOUTS or prepared.decision.layout != prepared.layout:
             raise RuntimeError(f"unsupported packed SlimQuant AITER layout: {contract}")
         # Rebind storage after preparation. The uint8 representation keeps the
         # logical int4 contract. Retain the PreparedMoe tensor owners, so there
@@ -333,12 +362,89 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         runtime_utils.replace_parameter(layer, "w13_weight", p1)
         runtime_utils.replace_parameter(layer, "w2_weight", p2)
         self._prepared = (p1, p2, prepared)
+        decision = asdict(prepared.decision)
+        decision["feasible"] = sorted(decision["feasible"])
+        meta = {
+            "version": 1,
+            "aiter": _aiter_version(),
+            "arch": prepared.arch,
+            "cu_num": prepared.cu_num,
+            "signature": asdict(prepared.signature),
+            "decision": decision,
+            "geometry": layer._slimquant_geometry,
+            "shapes": [list(p1.shape), list(p2.shape)],
+        }
+        layer.register_buffer(
+            "_slimquant_ipc_meta",
+            torch.tensor(list(json.dumps(meta).encode()), dtype=torch.uint8, device="cpu"),
+            persistent=False,
+        )
+        # Keep the v1 buffer names. AITER owns the prepared scales: raw
+        # retains the input scales, while Marlin has already divided by 16.
+        layer.register_buffer("_slimquant_marlin_scale1", prepared.w1_scale, persistent=False)
+        layer.register_buffer("_slimquant_marlin_scale2", prepared.w2_scale, persistent=False)
         layer._slimquant_ready = True
         # The raw parameter storage is now inactive. Reclaim it before lazy
         # attention and hipBLASLt initialization in a highly occupied rank.
         torch.cuda.empty_cache()
         logger.info("SlimQuant AITER prepared packed INT4: family=%s layout=%s", prepared.decision.family, prepared.layout)
 
+    def _restore_prepared(self, layer):
+        from aiter.fused_moe_layout import (
+            PreparedMoe,
+            PrepareSignature,
+            resolve_runtime_weights,
+        )
+        from aiter.fused_moe_router import LayoutDecision
+
+        metadata = getattr(layer, "_slimquant_ipc_meta", None)
+        if metadata is None or metadata.device.type != "cpu":
+            raise RuntimeError("Missing packed SlimQuant IPC layout metadata")
+        meta = json.loads(bytes(metadata.tolist()))
+        p1, p2 = layer.w13_weight, layer.w2_weight
+        s1, s2 = layer._slimquant_marlin_scale1, layer._slimquant_marlin_scale2
+        decision = meta["decision"]
+        layout = decision["layout"]
+        experts, hidden, width = layer._slimquant_geometry
+        if (
+            meta["version"] != 1
+            or meta["aiter"] != _aiter_version()
+            or tuple(meta["geometry"]) != layer._slimquant_geometry
+            or (decision["family"], layout) not in _PACKED_LAYOUTS
+            or p1.device != p2.device
+            or s1.shape != (experts, 2 * width, 1)
+            or s2.shape != (experts, hidden, 1)
+            or (layout == "raw" and (
+                p1.shape != (experts, 2 * width, hidden // 2)
+                or p2.shape != (experts, hidden, width // 2)
+            ))
+            or meta["shapes"] != [list(p1.shape), list(p2.shape)]
+            or any(t.dtype != torch.uint8 or not t.is_cuda for t in (p1, p2))
+            or any(t.dtype != torch.float32 or t.device != p1.device for t in (s1, s2))
+        ):
+            raise RuntimeError("Incompatible packed SlimQuant IPC layout")
+        decision["feasible"] = frozenset(decision["feasible"])
+        prepared = PreparedMoe(
+            layout=layout,
+            w1_scale=s1,
+            w2_scale=s2,
+            signature=PrepareSignature(**meta["signature"]),
+            decision=LayoutDecision(**decision),
+            arch=meta["arch"],
+            cu_num=meta["cu_num"],
+            _w1_ref=ref(p1),
+            _w2_ref=ref(p2),
+        )
+        resolve_runtime_weights(
+            p1, p2, prepared, None, None,
+            topk=self.moe.experts_per_token,
+            activation="silu",
+            quant_type=self._quant_type,
+            quant_dtype_a=torch.int8,
+            dtype=self.moe.in_dtype,
+        )
+        self._prepared = (p1, p2, prepared)
+        logger.debug("Restored SlimQuant AITER %s weights from IPC", layout)
 
     def apply(
         self,

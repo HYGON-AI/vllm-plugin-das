@@ -16,6 +16,7 @@ PLUGIN_SOURCE_ROOT = (
 
 def run_fake_runtime(
     *,
+    arch: str = "gfx938",
     residual: bool = False,
     compiling: bool = False,
     master: str | None = "1",
@@ -51,6 +52,8 @@ from types import ModuleType, SimpleNamespace
 
 {master_setup}
 os.environ["VLLM_HCU_USE_CUSTOM_RMS_NORM"] = {child!r}
+os.environ["VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM"] = "0"
+os.environ["VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED"] = "0"
 sys.path.insert(0, {os.fspath(PLUGIN_SOURCE_ROOT)!r})
 events = []
 
@@ -80,6 +83,8 @@ def empty_like(value):
 
 torch = ModuleType("torch")
 torch.Tensor = Tensor
+torch.cuda = SimpleNamespace(get_device_properties=lambda device: SimpleNamespace(
+    gcnArchName={arch!r}))
 torch.compiler = SimpleNamespace(is_compiling=lambda: {compiling!r})
 torch.bfloat16 = "bf16"
 torch.empty_like = empty_like
@@ -313,6 +318,17 @@ def test_ordinary_rmsnorm_registers_and_calls_lightop() -> None:
     assert any(event[0] == "ordinary-lightop" for event in report["events"])
     assert next(event for event in report["events"]
                 if event[0] == "ordinary-lightop")[-1] == "ordinary-fake"
+
+
+@pytest.mark.parametrize("width", [128, 2048, 4096, 6144, 8192])
+def test_gfx936_bf16_residual_admission(width):
+    report = run_fake_runtime(arch="gfx936:xnack-", hidden_size=width, residual=True)
+    if width in (4096, 8192):
+        assert report["fused_result_identity"]
+        assert report["provider_admissions"] == ["lightop.norm"]
+    else:
+        assert report["result"] == "native-result"
+        assert report["provider_admissions"] == []
 
 
 def test_fused_add_rmsnorm_returns_mutated_inputs() -> None:

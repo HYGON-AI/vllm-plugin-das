@@ -10,8 +10,12 @@ import pytest
 import torch
 from safetensors import safe_open
 
-pytestmark = pytest.mark.skipif(os.getenv('RUN_HCU_HY4_IHC_GPU') != '1',
-                               reason='explicit HCU component run required')
+pytestmark = [
+    pytest.mark.hcu,
+    pytest.mark.model,
+    pytest.mark.skipif(os.getenv('RUN_HCU_HY4_IHC_GPU') != '1',
+                       reason='explicit HCU component run required'),
+]
 
 
 @pytest.fixture(scope='module', params=[0, 37])
@@ -92,7 +96,7 @@ def close_bf16(actual, expected):
     assert float(difference.abs().max()) <= bound
 
 
-@pytest.mark.parametrize('rows', [0, 1, 12, 32, 378, 1134])
+@pytest.mark.parametrize('rows', [0, 1, 12, 32, 48, 72, 378, 1134])
 @torch.inference_mode()
 def test_real_native_decoder_eager_and_changed_input_graph(weights, rows):
     owned, cfg, gates, norm = weights

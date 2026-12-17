@@ -41,6 +41,12 @@ def w4a8_profile_selected(config):
 
 def _select(worker_cls: str, config) -> str:
     """Replace only Core's own default; a deliberate choice stays untouched."""
+    from .. import dsv4_prefill
+
+    # V4 needs the runner binding independently of V4.1's optional profiling.
+    if dsv4_prefill.is_v4(config):
+        return WORKER if dsv4_prefill.requires_pcp_worker(config) else worker_cls
+
     from ..v41_pcp_activation import pcp_enabled_for
 
     if dsv41_profile_worker_enabled() and pcp_enabled_for(config):

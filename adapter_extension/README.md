@@ -9,6 +9,12 @@ activation dependencies are independent of the optional RMS provider.
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
+Ordinary Qwen Channel FP8/INT8 and BF16 AITER EP4 serving requires no
+manual extension selection. Reinstall the wheel to refresh its entry points.
+Use the checkpoint's matching `--quantization` and `--moe-backend` options.
+Only the [paired strict IPC protocol](../docs/strict-preload-v033.md)
+requires a separate opt-in for these models.
+
 Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.
@@ -303,6 +309,19 @@ performance need their own installed-artifact validation. See the
 HiSparse plus DFly or an unqualified Graph path remains unsupported.
 
 ## DSV4.1 HCU decode defaults
+
+On single-node EP8, the W4A8 DSpark target and draft can share a fixed
+DeepEP low-latency buffer layout. The 384-expert target and 128-expert draft
+keep their own routing and TopK values. EP8 ranks must agree on the token
+capacity before either layout can be used. Eager warmup initializes the shared
+signaling layout once. Each EP rank confirms that its initial clean was
+submitted before either model can skip entry cleans. Older DeepEP builds and
+capture without warmup retain the original cleans on unpinned buffers. If
+layout selection fails before the initial clean, retry eager setup on all
+ranks or rebuild the buffer. A failed initial clean can leave a device barrier
+pending on a subset of ranks. Stop the affected workers and rebuild the EP
+group and buffer before using them again. Other EP widths are unchanged. No
+user setting is required.
 
 Eligible DSpark draft LL receive quantization, INT8 direct GEMM, and Shared
 Expert INT8 fusion default on. Set `HCU_DSV41_DRAFT_LL_LIVE_QUANT=0`,
@@ -697,6 +716,14 @@ defaults. The legacy format does not infer quantized PLE tables. Verify loader
 numerics, changed-input Graph and model accuracy
 for the selected Core/provider/checkpoint combination before deployment.
 
+## Qwen4Exp sparse attention with FP8 KV
+
+For AMD Qwen4Exp QSA, the HCU provider accepts explicit `fp8_e4m3` on
+gfx938 and `fp8_e5m2` on gfx936. The E4M3 path uses the native vLLM cache
+writer and the installed FlashAttention paged FP8 reader with E4M3
+descaling. The selector and the side caches retain BF16. The E4M3 route
+requires the same vendor sparse reader and selector ABI as the E5M2 route.
+
 ## HCU FlashAttention varlen backend
 
 The supported path is BF16/FP16 dense MHA/GQA with head size 64, 128, 192, or
@@ -950,3 +977,69 @@ takeover decision, and base final-wheel gates were recorded in the
 The explicit AITER W8A8 route, public vendor-kernel evidence, Graph replay,
 model smoke, and isolated HumanEval64 result are recorded in the
 [`vLLM 0.32 AITER INT8 MoE validation`](../docs/validation/vllm032-aiter-int8-moe.md).
+
+## Qwen3.5/3.6 GDN & Norm switches
+
+- `VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM` (default `1`): route eligible BF16/FP16 `GemmaRMSNorm` through LightOp.
+- `VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D` (default `1`): route eligible GDN prefill `causal_conv1d_fn` through HCU vendor kernel.
+- `VLLM_HCU_GDN_PREFILL_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN prefill FLA backend selection.
+- `VLLM_HCU_GDN_DECODE_BACKEND` (default `hcu-aiter`, fallback `hcu-boltops` -> `triton`): HCU GDN decode kernel backend selection.
+- `VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED` (default `1`): route verified Qwen3.5/3.6 BF16 gated RMSNorm shapes through LightOp.
+
+Plain RMSNorm, GemmaRMSNorm and gated RMSNorm admit their LightOp APIs
+independently on first eligible use. Default-enabled model optimizations do not
+require unused LightOp exports during extension activation. Explicit requests
+for the advertised RMS capability still receive startup preflight, and a failed
+admission remains visible to aggregate health checks even after disabling a switch.
+
+Gated RMSNorm normalizes the last dimension of Core's
+`[tokens, local_value_heads, head_dim]` inputs. Leading dimensions are flattened
+for the two-dimensional native ABI, strided inputs/gates are made contiguous,
+and the original output shape is restored. The verified row limit applies to
+the product of leading dimensions. Both vendor and fallback outputs are
+contiguous, matching the custom op's fake output metadata.
+Explicit Core `-rms_norm_gated` and `-gemma_rms_norm` directives take precedence
+over the Plugin defaults; Core still validates conflicting directives.
+Gated RMSNorm stores Core's dispatch choice at construction. Ineligible calls
+(including FP16, `swish` and batch-invariant execution) retain that native or
+device implementation even when the LightOp switch is enabled. During graph
+capture the FLA route checks the row whitelist inside the runtime op, without
+specializing the token dimension. Compiled native routes stay native.
+
+HCU decode registers Core's Qwen attention OOT implementation to prevent the
+independent fused MTP frontend from bypassing the selected HCU decode leaves.
+Explicit HCU Triton selection or master OFF retains Core's original fused-MTP
+eligibility. `VLLM_HCU_DAS_GDN_MODEL_ROUTING` is an internal normal/AOT compile
+factor that invalidates graphs using the previous model routes or fake layout.
+
+Activation checks conv1d, prefill and decode before publishing any GDN binding.
+Publication failures restore the previous bindings and OOT slots. A failed
+rollback or failure after irreversible operator registration is fatal to Adapter
+startup rather than leaving an optional, unhealthy extension running.
+
+GDN prefill and decode preflight only the effective fallback chain for each
+stage. Core's per-model `additional_config.gdn_prefill_backend=triton` skips
+both prefill vendors, without changing decode. If no model config exists at
+activation, prefill admission waits for model selection or first use. Dispatch,
+input-specific fallback and compile-cache fingerprints share resolved exports.
+Ordinary AITER prefill accepts the original 16-parameter recurrence or the
+20-parameter checkpoint ABI; only the latter supports AITER checkpoint export.
+With `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1`, `hcu-boltops` prefill defaults to
+Triton checkpoint export. `VLLM_HCU_GDN_CHECKPOINT_BACKEND` independently
+overrides that choice with `auto`, `aiter`/`hcu-aiter`, or `triton`.
+
+Packed vendor decode validates the Core batch, head, device and stride contracts
+before either vendor can write state or output. Indices must be `[B]`, output
+must be contiguous `[B, 1, HV, V]`, and each state slot must have dense
+`[HV, V, K]` dimensions. Padding between slots is allowed.
+
+The causal conv1d wrapper validates the Core ABI before publication, without
+importing the optional vendor. The first eligible GDN call resolves and validates
+the vendor once. A missing or incompatible vendor fails that call and remains
+visible to aggregate health checks; it never silently selects Core's fallback.
+Disabled or ineligible calls keep Core's fallback without resolving the vendor.
+MTP block-table column views are accepted: NULL-to-PAD mapping and contiguous
+index materialization happen on device without modifying the caller's table.
+CUDA Graph capture uses total token capacity as a safe sequence-length upper
+bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
+of this native path remains rejected.

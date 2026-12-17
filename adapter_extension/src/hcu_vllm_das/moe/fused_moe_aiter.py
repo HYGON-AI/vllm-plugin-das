@@ -42,7 +42,7 @@ def _runtime_logger() -> logging.Logger:
 def _load_aiter_api() -> _AiterApi:
     module = import_module("aiter.moe")
 
-    def execute(**arguments):
+    def execute(*, require_asm=False, **arguments):
         output = arguments.pop("output", None)
         fallback_impl = arguments.pop("fallback_impl", None)
         solution = arguments["moe_config"].solution_type
@@ -57,11 +57,6 @@ def _load_aiter_api() -> _AiterApi:
         # device-side conversion. Only CK consumes a binary ownership mask.
         native_arguments = dict(arguments)
         reason = unsupported_reason(native_arguments, native)
-        if reason is None:
-            return execute_asm(
-                native=native, **native_arguments,
-                **({"output": output} if output is not None else {}),
-            )
         hidden, w1, w2, topk = (
             arguments[name] for name in ("hidden_states", "w1", "w2", "topk_ids")
         )
@@ -73,6 +68,15 @@ def _load_aiter_api() -> _AiterApi:
             hidden.shape[1],
             topk.shape[1],
         )
+        if reason is None:
+            event = "selected-vendor-required" if require_asm else "selected"
+            _record_once(logging.INFO, event, problem, solution, arguments["moe_config"])
+            return execute_asm(
+                native=native, **native_arguments,
+                **({"output": output} if output is not None else {}),
+            )
+        if require_asm:
+            raise RuntimeError(f"Required AITER asm cannot execute {problem}: {reason}")
         _record_once(
             logging.WARNING,
             f"fallback:{reason}",
@@ -262,6 +266,7 @@ def apply_aiter_int8_moe(
     expert_map: object,
     output_dtype: object,
     asm_only: bool = False,
+    required_vendor_solution: str | None = None,
     allow_ep_global_profile: bool = False,
     output: object | None = None,
     fallback_impl: Callable[..., object] | None = None,
@@ -295,6 +300,13 @@ def apply_aiter_int8_moe(
                 or config_rejection(moe_config) is not None):
             raise ValueError("AITER INT8 clamp10 requires the exact DeepSeekV4 gfx936/gfx938 EP8 profile")
     problem = (m, e, n1, n2, k, top_k)
+    if asm_only and required_vendor_solution is not None:
+        raise ValueError("AITER ASM and an explicit vendor solution are mutually exclusive")
+    solution_request = "asm" if asm_only else required_vendor_solution
+    if clamped:
+        if solution_request not in (None, "triton"):
+            raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
+        solution_request = "triton"
     api = _load_aiter_api()
     found, selected = api.get_config(
         m,
@@ -308,8 +320,7 @@ def apply_aiter_int8_moe(
         api.quant_type_w8a8,
         activation=activation_name,
         use_shuffle=0,
-        **({"spec_sol_type": "triton"} if clamped else
-           {"spec_sol_type": "asm"} if asm_only else {}),
+        **({"spec_sol_type": solution_request} if solution_request else {}),
     )
     # Actual local lookup remains authoritative. Reuse a global routing
     # profile only for the exact installed-stage qualification, never label it
@@ -411,6 +422,17 @@ def apply_aiter_int8_moe(
                and global_num_experts == 192
                and problem[1:] == (24, 3072, 4096, 4096, 8))
     unsupported_provider = (asm_only and solution != "asm") or hy3_ep8
+    if required_vendor_solution is not None and (
+        not found or unsupported_layout or unsupported_expert_map
+        or unsupported_provider or solution != required_vendor_solution
+        or not isinstance(getattr(selected, "config", None), dict)
+        or not selected.config
+        or getattr(selected, "quant_type", None) != api.quant_type_w8a8
+        or getattr(selected, "dtype", None) not in (None, hidden_states.dtype)
+    ):
+        raise RuntimeError(
+            f"AITER {required_vendor_solution} has no compatible raw W8A8 config for {problem}"
+        )
     if not found or unsupported_layout or unsupported_expert_map or unsupported_provider:
         if clamped:
             raise ValueError("DeepSeekV4 clamp10 has no admissible public AITER Triton plan")
@@ -437,10 +459,14 @@ def apply_aiter_int8_moe(
             implementation=fallback_impl,
         )
 
-    if clamped and solution != "triton":
-        raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
-    _record_once(logging.INFO, "selected:deepseek-v4-clamp10" if clamped else "selected",
-                 problem, solution, selected)
+    # ASM has a second admission check against the actual native stage API.
+    if clamped:
+        if solution != "triton":
+            raise ValueError("DeepSeekV4 clamp10 requires a public AITER Triton plan")
+        _record_once(logging.INFO, "selected:deepseek-v4-clamp10", problem, solution, selected)
+    elif solution != "asm":
+        event = "selected-vendor-required" if required_vendor_solution else "selected"
+        _record_once(logging.INFO, event, problem, solution, selected)
     return api.aiter_moe(
         hidden_states=hidden_states,
         w1=w1,
@@ -463,6 +489,7 @@ def apply_aiter_int8_moe(
         routed_scaling_factor=1.0,
         use_weight_shuffle=False,
         output_dtype=output_dtype,
+        **({"require_asm": True} if required_vendor_solution == "asm" else {}),
         **({"gemm1_limit": clamp_limit} if clamped else {}),
         **({"output": output} if output is not None else {}),
         **({"fallback_impl": fallback_impl} if fallback_impl is not None else {}),

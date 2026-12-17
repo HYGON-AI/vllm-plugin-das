@@ -205,3 +205,51 @@ def test_empty_topk_refuses_before_native():
     a['topk_weights'] = torch.empty((3, 0), dtype=torch.float32)
     native = SimpleNamespace(moe_sorting_fwd=lambda *a: None, asm_fmoe_a8=lambda *a: None)
     assert int8_asm.unsupported_reason(a, native) == 'local-expert-domain'
+
+
+@pytest.mark.parametrize("tokens,missing,reason", [
+    (65535, False, None),
+    (65536, False, "stage-buffer-bound"),
+    (65535, True, "missing-stage-api"),
+])
+@pytest.mark.parametrize("required", [True, False])
+def test_asm_final_admission(monkeypatch, tokens, missing, reason, required):
+    cfg = arguments("meta")["moe_config"]
+    cfg.quant_type, cfg.dtype = "w8a8", torch.bfloat16
+    vendor = SimpleNamespace(
+        MoeQuantType=SimpleNamespace(W8A8=cfg.quant_type),
+        get_aiter_moe_config=lambda *a, **kw: (True, cfg),
+    )
+    native = SimpleNamespace(moe_sorting_fwd=lambda: None)
+    if not missing:
+        native.asm_fmoe_a8 = lambda: None
+    modules = {"aiter.moe": vendor, "aiter": native}
+    monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+    events = []
+    monkeypatch.setattr(provider, "_record_once", lambda level, event, *a: events.append(event))
+    monkeypatch.setattr(int8_asm, "execute", lambda **kw: events.append("asm"))
+    monkeypatch.setattr(provider, "_triton_fallback", lambda **kw: events.append("triton"))
+    with torch.device("meta"):
+        params = dict(
+            hidden_states=torch.empty(tokens, 2048, dtype=torch.bfloat16),
+            w1=torch.empty(256, 1536, 2048, dtype=torch.int8),
+            w2=torch.empty(256, 2048, 768, dtype=torch.int8),
+            topk_ids=torch.empty(tokens, 8, dtype=torch.int32),
+            topk_weights=torch.empty(tokens, 8, dtype=torch.float32),
+            moe_config=SimpleNamespace(num_experts=256),
+            quant_config=SimpleNamespace(
+                use_int8_w8a8=True, w1_scale=torch.ones(256, 1536, 1),
+                w2_scale=torch.ones(256, 2048, 1)),
+            activation="silu", expert_map=None, output_dtype=torch.bfloat16,
+            required_vendor_solution="asm" if required else None,
+        )
+    if required and reason:
+        with pytest.raises(RuntimeError, match=reason):
+            provider.apply_aiter_int8_moe(**params)
+        assert not events
+    else:
+        provider.apply_aiter_int8_moe(**params)
+        if reason:
+            assert events == ["fallback:" + reason, "triton"]
+        else:
+            assert events == ["selected-vendor-required" if required else "selected", "asm"]

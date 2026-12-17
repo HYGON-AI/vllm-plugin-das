@@ -209,13 +209,11 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
             raise ValueError("Flash AITER FP8 is qualified for ordinary TP4/TP8")
         self._intermediate = 1536 // tp_size
         self._prepared = None
-        self._configs = {}
 
     def bind_prepared_weights(self, prepared, config):
         if bool(config.vendor_config.need_shuffle) != self.use_shuffle:
             raise ValueError("Flash AITER expert/weight layout mismatch")
         self._prepared = prepared
-        self._configs = {config.problem.tokens: config}
 
     def apply(
         self,
@@ -269,15 +267,10 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
         self._prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        config = self._configs.get(tokens)
-        if config is None:
-            problem = _problem(tokens, self._intermediate)
-            config = common.get_config(
-                problem,
-                use_shuffle=self.use_shuffle,
-                profiles=_profiles(problem, self.use_shuffle),
-            )
-            self._configs[tokens] = config
+        problem = _problem(tokens, self._intermediate)
+        config = common.shared_config(
+            problem, use_shuffle=self.use_shuffle, profiles=_profiles(problem, self.use_shuffle),
+        )
         common.run(
             hidden_states,
             topk_weights,
@@ -374,7 +367,7 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
         ):
             raise ValueError("Flash AITER requires canonical per-channel FP32 scales")
         problem = _problem(1, intermediate)
-        selected = common.get_config(
+        selected = common.shared_config(
             problem,
             use_shuffle=self._use_shuffle,
             profiles=_profiles(problem, self._use_shuffle),

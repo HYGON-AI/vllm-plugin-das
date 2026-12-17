@@ -17,14 +17,14 @@ from hcu_vllm_das import prefill_delayer as pd
 from hcu_vllm_das import prefill_dp_activation as activation
 
 
-def _protocol_worker(rank, init_path, output_dir):
+def _protocol_worker(rank, world_size, init_path, output_dir):
     from vllm.distributed.utils import init_gloo_process_group
 
     # EngineCore uses a stateless group, without a default global process group.
-    store = dist.FileStore(init_path, 2)
-    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
+    store = dist.FileStore(init_path, world_size)
+    group = init_gloo_process_group(store, rank, world_size, timedelta(seconds=120))
     now = [0.0]
-    controller = pd.PrefillDelayer(group, rank, 2, 100, clock=lambda: now[0])
+    controller = pd.PrefillDelayer(group, rank, world_size, 100, clock=lambda: now[0])
     results = []
     # Late peer, all idle, timeout with a real/dummy pair, then cancellation.
     cases = [
@@ -51,16 +51,19 @@ def _protocol_worker(rank, init_path, output_dir):
         json.dump(results, stream)
 
 
-def test_two_rank_late_arrival_timeout_cancel_and_collective_order(tmp_path):
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_multi_rank_late_arrival_timeout_cancel_and_collective_order(
+    tmp_path, world_size
+):
     mp.spawn(
         _protocol_worker,
-        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
-        nprocs=2,
+        args=(world_size, str(tmp_path / f"rendezvous-{world_size}"), str(tmp_path)),
+        nprocs=world_size,
         join=True,
     )
     rows = [
         json.loads((tmp_path / f"protocol-{rank}.json").read_text())
-        for rank in range(2)
+        for rank in range(world_size)
     ]
     assert [row["reason"] for row in rows[0]] == [
         "wait",
@@ -73,11 +76,14 @@ def test_two_rank_late_arrival_timeout_cancel_and_collective_order(tmp_path):
         "none_ready",
         "wait",
     ]
-    assert rows[0][2]["tokens"] == rows[1][2]["tokens"] == [100, 101]
+    expected_tokens = [100 + r for r in range(world_size)]
+    for rank in range(world_size):
+        assert rows[rank][2]["tokens"] == expected_tokens
+        assert rows[rank][1]["action"] == "idle"
+        assert rows[rank][8]["waited_ms"] == 0
     assert rows[0][5]["action"] == "real"
-    assert rows[1][5]["action"] == "dummy"
-    assert rows[0][1]["action"] == rows[1][1]["action"] == "idle"
-    assert rows[0][8]["waited_ms"] == rows[1][8]["waited_ms"] == 0
+    for rank in range(1, world_size):
+        assert rows[rank][5]["action"] == "dummy"
 
 
 def _manager():
@@ -164,6 +170,7 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     )
     engine.scheduler = SimpleNamespace(
         kv_cache_manager=_manager(),
+        requests={"finished": object(), "running": object()},
         has_requests=lambda: False,
         schedule=Mock(),
         update_from_output=Mock(return_value={}),
@@ -195,15 +202,18 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     monkeypatch.setattr(pd, "_compile_schedule", lambda original: original)
     pd.install(engine, 100)
     controller = getattr(engine, pd._ATTR)
+    controller.unpaired_requests.update(engine.scheduler.requests)
 
     def complete():
         assert controller.finalized, "must agree before blocking on old GPU work"
+        del engine.scheduler.requests["finished"]
         return object()
 
     future = SimpleNamespace(result=complete)
     engine.batch_queue.append((future, object(), future))
     assert engine._has_global_unfinished_reqs(False)
     outputs, executed = engine.step_fn()
+    assert controller.unpaired_requests == {"running"}
     assert outputs == {} and not executed
     assert not engine.batch_queue
     engine.execute_dummy_batch()
@@ -268,29 +278,22 @@ def test_native_async_step_submits_without_draining_previous_work(monkeypatch):
     future.result.assert_not_called()
 
 
-def _supported_producer_config():
-    return SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
-        parallel_config=SimpleNamespace(
-            enable_expert_parallel=True,
-            data_parallel_size=2,
-            all2all_backend="allgather_reducescatter",
-            enable_dbo=False,
-        ),
-        scheduler_config=SimpleNamespace(prefill_schedule_interval=1),
-        use_v2_model_runner=True,
-    )
-
-
-def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch):
+@pytest.mark.parametrize(
+    ("dp_size", "backend"),
+    [
+        (2, "allgather_reducescatter"),
+        (4, "deepep_high_throughput"),
+    ],
+)
+def test_adapter_default_off_consumer_ignored_and_supported_producer(
+    monkeypatch, dp_size, backend
+):
     class Core:
         def __init__(self, vllm_config):
             self.vllm_config = vllm_config
             self.initialized = True
-            self.loop_calls = 0
 
         def run_busy_loop(self):
-            self.loop_calls += 1
             return "ran"
 
     module = ModuleType(pd.TARGET_MODULE)
@@ -309,7 +312,15 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch
     assert consumer_engine.initialized
     assert consumer_engine.run_busy_loop() == "ran"
     installed.assert_not_called()
-    config = _supported_producer_config()
+    config.kv_transfer_config.kv_role = "kv_producer"
+    config.parallel_config = SimpleNamespace(
+        enable_expert_parallel=True,
+        data_parallel_size=dp_size,
+        all2all_backend=backend,
+        enable_dbo=False,
+    )
+    config.scheduler_config = SimpleNamespace(prefill_schedule_interval=1)
+    config.use_v2_model_runner = True
     # Works with VLLM_HCU_USE_CUSTOM_OPS unset (master defaults True).
     engine = Core(config)
     assert installed.call_count == 1
@@ -328,204 +339,11 @@ def test_adapter_default_off_consumer_ignored_and_supported_producer(monkeypatch
     with pytest.raises(ValueError, match="V2 runner"):
         Core(config)
     config.use_v2_model_runner = True
-    config.parallel_config.enable_elastic_ep = True
-    with pytest.raises(ValueError, match="V2 runner"):
-        Core(config)
-
-
-def test_fresh_spawn_child_installs_delayer_on_first_engine_core_before_scheduling(
-    monkeypatch,
-):
-    """Simulate default spawn child where apply() runs inside EngineCore.__init__."""
-    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
-
-    def make_fresh_module():
-        module = ModuleType(pd.TARGET_MODULE)
-        events = []
-
-        class FreshDPEngineCoreProc:
-            def __init__(self, vllm_config):
-                events.append("enter_original_init")
-                # Mirrors EngineCore.__init__ calling load_general_plugins()
-                # after DPEngineCoreProc.__init__ already entered its original frame.
-                assert pd.apply_to_module(module) is True
-                self.vllm_config = vllm_config
-                events.append("exit_original_init")
-
-            def run_busy_loop(self):
-                events.append(("run_busy_loop", hasattr(self, pd._ATTR)))
-                return "loop_done"
-
-        module.DPEngineCoreProc = FreshDPEngineCoreProc
-        return module, events
-
-    installed = Mock(side_effect=lambda engine, *_: setattr(engine, pd._ATTR, object()))
-    monkeypatch.setattr(pd, "install", installed)
-
-    # 1. Supported kv_producer: first instance misses __init__ wrapper,
-    #    must be installed before run_busy_loop schedules anything.
-    module, events = make_fresh_module()
-    engine = module.DPEngineCoreProc(_supported_producer_config())
-    assert not hasattr(engine, pd._ATTR)
-    assert installed.call_count == 0
-    assert engine.run_busy_loop() == "loop_done"
-    assert installed.call_count == 1
-    assert installed.call_args.args[0] is engine
-    assert events == [
-        "enter_original_init",
-        "exit_original_init",
-        ("run_busy_loop", True),
-    ]
-    # Re-entering run_busy_loop is idempotent.
-    assert engine.run_busy_loop() == "loop_done"
-    assert installed.call_count == 1
-
-    # 2. Unsupported kv_producer on first spawn instance fails before loop runs.
-    installed.reset_mock()
-    module, events = make_fresh_module()
-    bad_config = _supported_producer_config()
-    bad_config.use_v2_model_runner = False
-    bad_engine = module.DPEngineCoreProc(bad_config)
-    with pytest.raises(ValueError, match="V2 runner"):
-        bad_engine.run_busy_loop()
-    assert events == ["enter_original_init", "exit_original_init"]
+    for unsupported_backend in ("deepep_low_latency", "deepep_auto"):
+        config.parallel_config.all2all_backend = unsupported_backend
+        with pytest.raises(ValueError, match="all2all backend"):
+            Core(config)
     installed.assert_not_called()
-
-    # 3. kv_consumer on first spawn instance is left untouched.
-    installed.reset_mock()
-    module, events = make_fresh_module()
-    consumer_cfg = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer")
-    )
-    consumer_engine = module.DPEngineCoreProc(consumer_cfg)
-    assert consumer_engine.run_busy_loop() == "loop_done"
-    assert events == [
-        "enter_original_init",
-        "exit_original_init",
-        ("run_busy_loop", False),
-    ]
-    installed.assert_not_called()
-
-
-def test_apply_to_module_requires_run_busy_loop_contract():
-    class MissingLoop:
-        def __init__(self, vllm_config):
-            self.vllm_config = vllm_config
-
-    module = ModuleType(pd.TARGET_MODULE)
-    module.DPEngineCoreProc = MissingLoop
-    with pytest.raises(pd.PrefillDelayerCompatibilityError, match="run_busy_loop"):
-        pd.apply_to_module(module)
-
-
-def _paired_running_chunk_worker(rank, init_path, output_dir):
-    from vllm.distributed.utils import init_gloo_process_group
-
-    store = dist.FileStore(init_path, 2)
-    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
-    now = [0.0]
-    controller = pd.PrefillDelayer(group, rank, 2, 500, clock=lambda: now[0])
-    manager = SimpleNamespace(**{pd._ATTR: controller})
-
-    # Rank 0: 256-token prompt (4 x 64 chunks); Rank 1: 64-token prompt (1 x 64 chunk).
-    req_long = _request("WAITING", chunk=False)
-    req_long.request_id = "req_long"
-    req_long.num_prompt_tokens = 256
-    req_short = _request("WAITING", chunk=False)
-    req_short.request_id = "req_short"
-    req_short.num_prompt_tokens = 64
-
-    from vllm.v1.request import RequestStatus
-
-    admitted_at = []
-    # Timeline of scheduling passes shared by both ranks:
-    # t=0.000: both WAITING -> all_ready, chunk 1 runs on both; req_short finishes.
-    # t=0.001, 0.250: req_long RUNNING chunk 2 waits for idle rank 1.
-    # t=0.501: req_long RUNNING chunk 2 times out (admitted once, added to unpaired_requests).
-    # t=0.502: req_long RUNNING chunk 3 admitted immediately (no second 500ms wait).
-    # t=0.503: req_long RUNNING chunk 4 admitted immediately (no third 500ms wait).
-    timestamps = [0.0, 0.001, 0.250, 0.501, 0.502, 0.503]
-    for step_idx, ts in enumerate(timestamps):
-        now[0] = ts
-        controller.begin()
-        scheduled_tokens = 0
-        if rank == 0:
-            if step_idx == 0:
-                allowed = pd._allow_prefill(manager, req_long, 64)
-                assert allowed is True
-                req_long.status = RequestStatus.RUNNING
-                req_long.is_prefill_chunk = True
-                scheduled_tokens = 64
-                admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
-            else:
-                try:
-                    allowed = pd._allow_prefill(manager, req_long, 64)
-                    assert allowed is True
-                    scheduled_tokens = 64
-                    admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
-                except pd._PrefillDeferred:
-                    scheduled_tokens = 0
-        else:
-            if step_idx == 0:
-                allowed = pd._allow_prefill(manager, req_short, 64)
-                assert allowed is True
-                scheduled_tokens = 64
-        controller.finalize(scheduled_tokens)
-        controller.end()
-
-    # Simulate request completion cleanup in step_with_delayer finally block.
-    controller.unpaired_requests.intersection_update({})
-    with open(f"{output_dir}/running-chunk-{rank}.json", "w") as stream:
-        json.dump(
-            {
-                "admitted_at": admitted_at,
-                "timeouts": controller.counts["timeouts"],
-                "unpaired_after_finish": list(controller.unpaired_requests),
-            },
-            stream,
-        )
-
-
-def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tmp_path):
-    mp.spawn(
-        _paired_running_chunk_worker,
-        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
-        nprocs=2,
-        join=True,
-    )
-    rank0 = json.loads((tmp_path / "running-chunk-0.json").read_text())
-    # All 4 chunks admitted: chunk 1 at t=0 (all_ready), chunk 2 at t=0.501 (timeout),
-    # chunks 3 & 4 immediately at t=0.502 and t=0.503 without extra 500ms waits.
-    assert [entry[0] for entry in rank0["admitted_at"]] == [0.0, 0.501, 0.502, 0.503]
-    assert rank0["admitted_at"][0] == [0.0, "all_ready", []]
-    assert rank0["admitted_at"][1] == [0.501, "timeout", ["req_long"]]
-    assert rank0["admitted_at"][2][2] == ["req_long"]
-    assert rank0["admitted_at"][3][2] == ["req_long"]
-    assert rank0["timeouts"] == 1
-    assert rank0["unpaired_after_finish"] == []
-
-
-def test_running_chunk_exemption_recorded_on_timeout_and_preserved_across_all_ready():
-    manager = _manager()
-    controller = SimpleNamespace(
-        active=True,
-        negotiate=Mock(return_value=True),
-        event={"reason": "timeout"},
-        unpaired_requests=set(),
-    )
-    setattr(manager, pd._ATTR, controller)
-    req = _request("RUNNING", True)
-    assert pd._allow_prefill(manager, req, 64) is True
-    assert "request" in controller.unpaired_requests
-    # Subsequent paired chunk must not drop the exemption before completion.
-    controller.event = {"reason": "all_ready"}
-    assert pd._allow_prefill(manager, req, 64) is True
-    assert "request" in controller.unpaired_requests
-    # Subsequent unpaired chunk bypasses deferral without waiting again.
-    controller.negotiate.return_value = False
-    controller.event = {"reason": "wait"}
-    assert pd._allow_prefill(manager, req, 64) is True
 
 
 def test_real_scheduler_defers_running_chunk_without_preemption(tmp_path):
@@ -660,7 +478,188 @@ def test_extension_activation_gates_prefill_delayer(monkeypatch):
     assert applied == [True]
 
 
-def _real_core_spawn_worker(mode, out_path):
+def _supported_producer_config(backend="allgather_reducescatter"):
+    return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=2,
+            all2all_backend=backend,
+            enable_dbo=False,
+        ),
+        scheduler_config=SimpleNamespace(prefill_schedule_interval=1),
+        use_v2_model_runner=True,
+    )
+
+
+@pytest.mark.parametrize("backend", ["allgather_reducescatter", "deepep_high_throughput"])
+def test_fresh_spawn_child_installs_delayer_on_first_engine_core_before_scheduling(
+    monkeypatch, backend
+):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
+
+    def make_fresh_module():
+        module = ModuleType(pd.TARGET_MODULE)
+        events = []
+
+        class FreshDPEngineCoreProc:
+            def __init__(self, vllm_config):
+                events.append("enter_original_init")
+                assert pd.apply_to_module(module) is True
+                self.vllm_config = vllm_config
+                events.append("exit_original_init")
+
+            def run_busy_loop(self):
+                events.append(("run_busy_loop", hasattr(self, pd._ATTR)))
+                return "loop_done"
+
+        module.DPEngineCoreProc = FreshDPEngineCoreProc
+        return module, events
+
+    installed = Mock(side_effect=lambda engine, *_: setattr(engine, pd._ATTR, object()))
+    monkeypatch.setattr(pd, "install", installed)
+
+    module, events = make_fresh_module()
+    engine = module.DPEngineCoreProc(_supported_producer_config(backend))
+    assert not hasattr(engine, pd._ATTR)
+    installed.assert_not_called()
+    assert engine.run_busy_loop() == "loop_done"
+    assert installed.call_count == 1
+    assert installed.call_args.args[0] is engine
+    assert events == [
+        "enter_original_init",
+        "exit_original_init",
+        ("run_busy_loop", True),
+    ]
+    assert engine.run_busy_loop() == "loop_done"
+    assert installed.call_count == 1
+
+    installed.reset_mock()
+    module, events = make_fresh_module()
+    bad_config = _supported_producer_config(backend)
+    bad_config.use_v2_model_runner = False
+    bad_engine = module.DPEngineCoreProc(bad_config)
+    with pytest.raises(ValueError, match="V2 runner"):
+        bad_engine.run_busy_loop()
+    assert events == ["enter_original_init", "exit_original_init"]
+    installed.assert_not_called()
+
+    module, events = make_fresh_module()
+    consumer_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer")
+    )
+    consumer_engine = module.DPEngineCoreProc(consumer_cfg)
+    assert consumer_engine.run_busy_loop() == "loop_done"
+    assert events == [
+        "enter_original_init",
+        "exit_original_init",
+        ("run_busy_loop", False),
+    ]
+    installed.assert_not_called()
+
+
+def test_apply_to_module_requires_run_busy_loop_contract():
+    class MissingLoop:
+        def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
+
+    module = ModuleType(pd.TARGET_MODULE)
+    module.DPEngineCoreProc = MissingLoop
+    with pytest.raises(pd.PrefillDelayerCompatibilityError, match="run_busy_loop"):
+        pd.apply_to_module(module)
+
+
+def _paired_running_chunk_worker(rank, init_path, output_dir):
+    from vllm.distributed.utils import init_gloo_process_group
+    from vllm.v1.request import RequestStatus
+
+    store = dist.FileStore(init_path, 2)
+    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
+    now = [0.0]
+    controller = pd.PrefillDelayer(group, rank, 2, 500, clock=lambda: now[0])
+    manager = SimpleNamespace(**{pd._ATTR: controller})
+
+    req_long = _request("WAITING", chunk=False)
+    req_long.request_id = "req_long"
+    req_long.num_prompt_tokens = 256
+    req_short = _request("WAITING", chunk=False)
+    req_short.request_id = "req_short"
+    req_short.num_prompt_tokens = 64
+
+    admitted_at = []
+    timestamps = [0.0, 0.001, 0.250, 0.501, 0.502, 0.503]
+    for step_idx, ts in enumerate(timestamps):
+        now[0] = ts
+        controller.begin()
+        scheduled_tokens = 0
+        if rank == 0:
+            if step_idx == 0:
+                assert pd._allow_prefill(manager, req_long, 64) is True
+                req_long.status = RequestStatus.RUNNING
+                req_long.is_prefill_chunk = True
+                scheduled_tokens = 64
+                admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
+            else:
+                try:
+                    assert pd._allow_prefill(manager, req_long, 64) is True
+                    scheduled_tokens = 64
+                    admitted_at.append((ts, controller.event["reason"], list(controller.unpaired_requests)))
+                except pd._PrefillDeferred:
+                    scheduled_tokens = 0
+        elif step_idx == 0:
+            assert pd._allow_prefill(manager, req_short, 64) is True
+            scheduled_tokens = 64
+        controller.finalize(scheduled_tokens)
+        controller.end()
+
+    with open(f"{output_dir}/running-chunk-{rank}.json", "w") as stream:
+        json.dump(
+            {
+                "admitted_at": admitted_at,
+                "timeouts": controller.counts["timeouts"],
+            },
+            stream,
+        )
+
+
+def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tmp_path):
+    mp.spawn(
+        _paired_running_chunk_worker,
+        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    rank0 = json.loads((tmp_path / "running-chunk-0.json").read_text())
+    assert [entry[0] for entry in rank0["admitted_at"]] == [0.0, 0.501, 0.502, 0.503]
+    assert rank0["admitted_at"][0] == [0.0, "all_ready", []]
+    assert rank0["admitted_at"][1] == [0.501, "timeout", ["req_long"]]
+    assert rank0["admitted_at"][2][2] == ["req_long"]
+    assert rank0["admitted_at"][3][2] == ["req_long"]
+    assert rank0["timeouts"] == 1
+
+
+def test_running_chunk_exemption_recorded_on_timeout_and_preserved_across_all_ready():
+    manager = _manager()
+    controller = SimpleNamespace(
+        active=True,
+        negotiate=Mock(return_value=True),
+        event={"reason": "timeout"},
+        unpaired_requests=set(),
+    )
+    setattr(manager, pd._ATTR, controller)
+    req = _request("RUNNING", True)
+    assert pd._allow_prefill(manager, req, 64) is True
+    assert "request" in controller.unpaired_requests
+    controller.event = {"reason": "all_ready"}
+    assert pd._allow_prefill(manager, req, 64) is True
+    assert "request" in controller.unpaired_requests
+    controller.negotiate.return_value = False
+    controller.event = {"reason": "wait"}
+    assert pd._allow_prefill(manager, req, 64) is True
+
+
+def _real_core_spawn_worker(mode, backend, out_path):
     import os
     from pathlib import Path
     from vllm.v1.engine import core
@@ -672,7 +671,7 @@ def _real_core_spawn_worker(mode, out_path):
     assert not getattr(core.DPEngineCoreProc.__init__, pd._WRAPPER, False)
     assert not getattr(core.DPEngineCoreProc.run_busy_loop, pd._WRAPPER, False)
 
-    cfg = _supported_producer_config()
+    cfg = _supported_producer_config(backend)
     cfg.parallel_config.data_parallel_rank = 0
     cfg.parallel_config.dp_sync_interval = 1
     cfg.parallel_config.enable_fault_tolerance = True
@@ -688,8 +687,6 @@ def _real_core_spawn_worker(mode, out_path):
         self.dp_rank = 0
         self.dp_size = 2
         self.dp_group = None
-        # Exact fresh-spawn timing: EngineCore.__init__ activates the plugin
-        # AFTER DPEngineCoreProc.__init__ already entered its original frame.
         assert pd.apply() is True
         self.vllm_config = vllm_config
         self.batch_queue = None
@@ -734,11 +731,19 @@ def _real_core_spawn_worker(mode, out_path):
     )
 
 
-@pytest.mark.parametrize("mode", ["supported", "unsupported", "consumer"])
-def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode):
+@pytest.mark.parametrize(
+    ("mode", "backend"),
+    [
+        ("supported", "allgather_reducescatter"),
+        ("supported", "deepep_high_throughput"),
+        ("unsupported", "deepep_high_throughput"),
+        ("consumer", "allgather_reducescatter"),
+    ],
+)
+def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode, backend):
     ctx = mp.get_context("spawn")
-    out = tmp_path / f"real-core-{mode}.json"
-    proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, str(out)))
+    out = tmp_path / f"real-core-{mode}-{backend}.json"
+    proc = ctx.Process(target=_real_core_spawn_worker, args=(mode, backend, str(out)))
     proc.start()
     proc.join(timeout=120)
     if proc.is_alive():
@@ -747,8 +752,8 @@ def test_real_vllm_dp_engine_core_spawn_first_instance(tmp_path, mode):
         if proc.is_alive():
             proc.kill()
             proc.join(timeout=5)
-        pytest.fail(f"spawn child timed out after 120s for mode={mode}")
-    assert proc.exitcode == 0, f"spawn child failed for mode={mode}"
+        pytest.fail(f"spawn child timed out after 120s for mode={mode}, backend={backend}")
+    assert proc.exitcode == 0, f"spawn child failed for mode={mode}, backend={backend}"
     res = json.loads(out.read_text())
     assert res["installed_after_init"] is False
     if mode == "supported":

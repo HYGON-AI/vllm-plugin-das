@@ -29,6 +29,12 @@ class ImagePolicyTests(unittest.TestCase):
         cls.repository = cls.harbor + '/jenkins/model_test_env/vllm'
         cls.digest = 'sha256:' + 'a' * 64
 
+    def test_check_adapter_before_installed_tiers(self):
+        for job in ('v033-device-gfx936', 'v033-device-gfx938'):
+            block = job_block(self.source, job)
+            command = 'python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter'
+            self.assertLess(block.index(command), block.index('tools/run_v033_ci.py'))
+
     def guard(self, image, harbor=None, runner_mode='', *, candidate='',
               event='workflow_dispatch', manual_authorized='true', pr_number='42'):
         with tempfile.TemporaryDirectory() as directory:
@@ -247,7 +253,7 @@ class ImagePolicyTests(unittest.TestCase):
             self.assertNotIn('volumes:', container)
             for forbidden in ['/dev/kfd', '/dev/dri', '--shm-size', '--privileged', '/opt/hyhal:', 'docker ']:
                 self.assertNotIn(forbidden, block)
-            expected_timeout = 75 if arch == 'gfx936' else 45
+            expected_timeout = 100 if arch == 'gfx936' else 45
             self.assertIn('timeout-minutes: ' + str(expected_timeout), block)
 
     def test_pr_code_jobs_do_not_persist_checkout_credentials(self):

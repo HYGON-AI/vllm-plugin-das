@@ -20,6 +20,11 @@ C = fixtures.C
 BUILD = 'dtk2610.torch2130.2611172048.g1c9448'
 HOST_VERSION = '0.5.22+' + BUILD
 KERNEL_VERSION = '0.0.0+' + BUILD
+SHARED = ('kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py',
+          'operator_contracts.py', 'bridges/vllm_dsv41/replay.py',
+          'bridges/vllm_all2all.py')
+INFRA = ('infra/kill_switch.py', 'infra/runtime_lifecycle.py',
+         'infra/native_namespace.py', 'infra/mapped_host_dtk.py')
 RELOCATED = {
     'fp4_indexer.py': 'features/dsv41/fp4_indexer.py',
     'v41_fp8_indexer.py': 'features/dsv41/v41_fp8_indexer.py',
@@ -45,8 +50,8 @@ def component_wheel(distribution, *, version=None, requirement=None, extra=None,
             b'BACKEND_CATALOG = {"vllm_pcp_q_rope": {"backends": '
             b'{"hcu": {"status": "candidate"}}}}\n')
         payload['sitecustomize.py'] = b'# reviewed bootstrap\n'
-        payload['hcu_adapter/kernels/pcp_rope_policy.py'] = b'# PCP policy companion\n'
-        payload['hcu_adapter/bridges/vllm_cli.py'] = b'# CLI companion\n'
+        for name in SHARED + (INFRA if modern else ()):
+            payload['hcu_adapter/' + name] = b'# required companion\n'
         if modern:
             payload['hcu_adapter/infra/__init__.py'] = b'# must not import\n'
             for old, new in RELOCATED.items():
@@ -118,9 +123,9 @@ class PairedPreparationTests(PairFixture, unittest.TestCase):
             self.assertIn('hcu_adapter/infra/hcu_config.py', host['payload_sha256'])
             self.assertNotIn('hcu_adapter/hcu_config.py', host['payload_sha256'])
 
-    def test_preparation_requires_policy_and_cli_companions_in_both_layouts(self):
+    def test_preparation_requires_collection_and_activation_companions(self):
         for modern in (False, True):
-            for name in ('kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py'):
+            for name in SHARED + (INFRA if modern else ()):
                 with self.subTest(modern=modern, name=name), tempfile.TemporaryDirectory() as directory, self.assertRaises(C.CandidateError):
                     self.prepare(Path(directory), host=component_wheel('hcu-adapter', modern=modern, omit=('hcu_adapter/' + name,)))
 
@@ -233,12 +238,59 @@ class InstalledPairTests(PairFixture, unittest.TestCase):
         return site, report, owners
 
     def inspect(self, report, owners):
-        with patch.object(metadata, 'distributions', return_value=list(owners.values())), \
-             patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \
-             patch.object(C, 'architectures', return_value=['gfx936','gfx938']) as arch:
-            result = C.inspect_image(report)
-        self.assertEqual(arch.call_count, len(C.GPU_LIBRARIES) + 1)
-        return result
+        # Match the image inspector's -I -S process boundary. Adapter startup
+        # or another pytest test may already have imported Torch in the parent;
+        # its module table is not evidence of an import by this inspection.
+        # Keep the production no-Torch guard intact in the fresh interpreter.
+        script = '''import importlib.util, json, sys
+from importlib import metadata
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('candidate', sys.argv[1])
+candidate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(candidate)
+owners = {d.metadata['Name'].replace('_', '-'): d
+          for d in metadata.distributions(path=[sys.argv[2]])}
+expected = json.load(sys.stdin)
+with patch.object(metadata, 'distributions', return_value=list(owners.values())), \\
+     patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \\
+     patch.object(candidate, 'architectures', return_value=['gfx936', 'gfx938']) as arch:
+    try:
+        result = {'report': candidate.inspect_image(expected)}
+    except candidate.CandidateError as error:
+        result = {'error': str(error)}
+    result['architecture_calls'] = arch.call_count
+assert 'torch' not in sys.modules
+print(json.dumps(result))
+'''
+        site = next(iter(owners.values())).locate_file('')
+        child = subprocess.run(
+            [sys.executable, '-I', '-S', '-B', '-c', script,
+             str(Path(C.__file__).resolve()), str(site)],
+            input=json.dumps(report), capture_output=True, text=True, check=True,
+        )
+        result = json.loads(child.stdout)
+        if 'error' in result:
+            raise C.CandidateError(result['error'])
+        self.assertEqual(result['architecture_calls'], len(C.GPU_LIBRARIES) + 1)
+        return result['report']
+
+    def test_pair_inspection_is_independent_of_parent_torch_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            parent_torch = object()
+            with patch.dict(sys.modules, {'torch': parent_torch}):
+                self.assertTrue(self.inspect(report, owners)['prepared_payload_verified'])
+                self.assertIs(sys.modules['torch'], parent_torch)
+
+    def test_direct_inspection_still_refuses_a_process_with_torch_loaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            with patch.dict(sys.modules, {'torch': object()}), \
+                 patch.object(metadata, 'distributions', return_value=list(owners.values())), \
+                 patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \
+                 patch.object(C, 'architectures', return_value=['gfx936', 'gfx938']), \
+                 self.assertRaisesRegex(C.CandidateError, 'unexpectedly imported Torch'):
+                C.inspect_image(report)
 
     def rewrite_record(self, site, distribution):
         record, = site.glob(distribution.replace('-','_') + '-*.dist-info/RECORD')
@@ -274,10 +326,10 @@ class InstalledPairTests(PairFixture, unittest.TestCase):
                 self.inspect(report, owners)
 
     def test_installed_required_seams_must_belong_to_hashed_record(self):
-        for name in ('kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py'):
+        for name in SHARED + INFRA:
             for unhashed in (False, True):
                 with self.subTest(name=name, unhashed=unhashed), tempfile.TemporaryDirectory() as directory:
-                    site, _, owners = self.installed(Path(directory))
+                    site, _, owners = self.installed(Path(directory), host=component_wheel('hcu-adapter', modern=True))
                     record, = site.glob('hcu_adapter-*.dist-info/RECORD')
                     rows = list(csv.reader(io.StringIO(record.read_text())))
                     rows = [([row[0], '', ''] if unhashed else None)
@@ -288,6 +340,27 @@ class InstalledPairTests(PairFixture, unittest.TestCase):
                     with patch.object(metadata, 'distributions', return_value=list(owners.values())), patch.object(metadata, 'distribution', side_effect=owners.__getitem__), patch.object(C, 'architectures') as arch, self.assertRaises(C.CandidateError):
                         C.inspect_image()
                     arch.assert_not_called()
+
+    def test_runner_preflight_lists_all_missing_modules_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site, _, owners = self.installed(Path(directory), host=component_wheel('hcu-adapter', modern=True))
+            with patch.object(metadata, 'distributions', return_value=list(owners.values())):
+                self.assertEqual(C.check_adapter()['version'], HOST_VERSION)
+                record, = site.glob('hcu_adapter-*.dist-info/RECORD')
+                missing = ('operator_contracts.py', 'bridges/vllm_dsv41/replay.py')
+                record.write_text(''.join(line for line in record.read_text().splitlines(True)
+                                          if not any(line.startswith('hcu_adapter/' + p + ',') for p in missing)))
+                with self.assertRaises(C.CandidateError) as error:
+                    C.check_adapter()
+                for name in missing:
+                    self.assertIn(name, str(error.exception))
+
+    def test_runner_requires_infra_imports_even_with_legacy_provider_owners(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, owners = self.installed(Path(directory))
+            with patch.object(metadata, 'distributions', return_value=list(owners.values())):
+                with self.assertRaisesRegex(C.CandidateError, 'infra/runtime_lifecycle.py'):
+                    C.check_adapter()
 
     def test_unrecorded_infra_namespace_cannot_redirect_installed_legacy_owners(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -313,7 +386,7 @@ class InstalledPairTests(PairFixture, unittest.TestCase):
     def test_isolated_inspection_discovers_payload_without_bootstrap_or_pth(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            host = component_wheel('hcu-adapter', extra={
+            host = component_wheel('hcu-adapter', modern=True, extra={
                 'sitecustomize.py': b'raise RuntimeError("bootstrap executed")\n'})
             site, report, _ = self.installed(directory, host=host)
             # Either startup hook would fail if inspection executed it.
@@ -327,6 +400,8 @@ spec = importlib.util.spec_from_file_location('candidate', helper)
 candidate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(candidate)
 candidate.architectures = lambda binary: ['gfx936', 'gfx938']
+sys.argv = [helper, 'check-adapter']
+candidate.main()
 sys.argv = [helper, 'inspect', '--expected', expected]
 candidate.main()
 assert not any(name in sys.modules for name in ('torch','sitecustomize','hcu_adapter','vllm','sgl_kernel'))
@@ -336,7 +411,10 @@ assert not any(name in sys.modules for name in ('torch','sitecustomize','hcu_ada
             result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', wrapper,
                 str(Path(C.__file__).resolve()), str(site), str(expected)],
                 capture_output=True, text=True, check=True)
-            self.assertTrue(json.loads(result.stdout)['prepared_payload_verified'])
+            preflight, full = map(json.loads, result.stdout.splitlines())
+            self.assertEqual(preflight['version'], HOST_VERSION)
+            self.assertFalse(preflight['device_qualified'])
+            self.assertTrue(full['prepared_payload_verified'])
 
     def test_corrupt_installed_record_and_consistently_rewritten_record_are_both_refused(self):
         with tempfile.TemporaryDirectory() as directory:

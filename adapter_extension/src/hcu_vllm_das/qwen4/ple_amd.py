@@ -10,7 +10,7 @@ from math import isfinite
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_etp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -20,9 +20,8 @@ from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.model_executor.parameter import PerTensorScaleParameter
-from vllm.models.qwen4_exp.amd.ple_layer import (
-    Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding,
-)
+from vllm.models.qwen4_exp.amd import ple_layer
+from vllm.models.qwen4_exp.common import ngram_embedding
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
@@ -37,13 +36,80 @@ logger = init_logger(__name__)
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
 
+def _checkpoint_row_names(method, *, broadcast):
+    # Core's exact IPC method validates scale values but not row coverage.
+    # Use the same contract when inferred INT8 is loaded directly from disk.
+    if type(method) is getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None):
+        return ("weight", "weight_scale")
+    if broadcast and hasattr(method, "broadcast_row_names"):
+        return method.broadcast_row_names
+    return getattr(method, "checkpoint_row_names", ())
+
+
+@torch.inference_mode()
+def _clear_broadcast_padding(session):
+    # Local replay bypasses Core's whole-table padding fill. Only after
+    # layerwise finish are the final (possibly inference) parameters live.
+    for table, names in session.get("padding", ()):
+        indices = table.shard_indices
+        rows = indices.org_vocab_end_index - indices.org_vocab_start_index
+        for name in names:
+            param = table.get_parameter(name)
+            if rows < param.shape[0]:
+                param[rows:].zero_()
+
+
 def _validate_checkpoint(model):
-    from .ple import validate_ple_checkpoint
+    from .ple import _validate_row_intervals, validate_ple_checkpoint
 
     validate_ple_checkpoint(model)
+    update = getattr(model, "_hcu_ple_update_state", None)
+    session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
+    broadcast = session.get("broadcast", False)
+    completed = []
+    embeddings = []
     for layer in model.modules():
-        if isinstance(layer, HcuQwen4NGramEmbedding):
-            layer._complete_hash_buffer_reload()
+        if not isinstance(layer, HcuQwen4NGramEmbedding):
+            continue
+        embeddings.append(layer)
+        table = layer.ngram_embedding
+        names = _checkpoint_row_names(table.quant_method, broadcast=broadcast)
+        if names:
+            state = session.get(layer, {})
+            rows = state.get("rows")
+            # The Worker drains all transfers before validation. An invalid
+            # late scale must reject the update before *any* table is replayed.
+            if state.get("invalid_scales") and torch.stack(state["invalid_scales"]).any():
+                raise ValueError("PLE checkpoint has invalid row scales")
+            # A first disk load must supply the entire local table. Later
+            # updates may omit it, but must be complete if they touch it.
+            initial = (
+                update is None
+                and not getattr(table, "_hcu_ple_rows_loaded", False)
+                and not getattr(table, "_host_weight_consumer", False)
+                and get_layerwise_info(table).kernel_tensors is None
+            )
+            if initial or rows is not None:
+                _validate_row_intervals(
+                    table, rows or {name: [] for name in names},
+                    broadcast=broadcast,
+                )
+                completed.append(layer)
+                if broadcast:
+                    session.setdefault("padding", []).append((table, names))
+    # Core can write back as soon as one rank has all its rows. Replay
+    # staged local slices only after checking every touched broadcast table.
+    for layer in completed:
+        for param, value, start in session.get(layer, {}).pop("pending", ()):
+            param.weight_loader(param, value, checkpoint_start=start)
+        layer.ngram_embedding._hcu_ple_rows_loaded = True
+    # Hash-only updates may have no entries in completed. Both a full set
+    # and filling in omitted buffers can trigger immediate Core writeback.
+    for layer in embeddings:
+        pending = session.get(layer, {}).pop("pending_buffers", {})
+        if pending:
+            layer._replay_hash_buffers(pending, session.setdefault("hash_undo", []))
+        layer._complete_hash_buffer_reload()
 
 
 def ple_weight_update(model, action):
@@ -54,7 +120,10 @@ def ple_weight_update(model, action):
         if getattr(model, "_hcu_ple_update_state", None) is not None:
             raise RuntimeError("PLE weight update is already active")
         begin_ple_checkpoint(model)
-        model._hcu_ple_update_state = {}
+        # Dense NCCL broadcasts the same checkpoint to every rank. Disk and
+        # rank-specific transfers must still check only the local partition.
+        config = getattr(get_current_vllm_config_or_none(), "weight_transfer_config", None)
+        model._hcu_ple_update_state = {"broadcast": getattr(config, "backend", None) == "nccl"}
     elif getattr(model, "_hcu_ple_update_state", None) is not None:
         if action == "validate":
             _validate_checkpoint(model)
@@ -62,6 +131,12 @@ def ple_weight_update(model, action):
             try:
                 if action == "abort":
                     restore_pending_reload(model)
+                    # Core may have already finalized a layer before a later
+                    # loader or the Worker finish hook failed.
+                    for buffer, old in model._hcu_ple_update_state.get("hash_undo", ()):
+                        default_weight_loader(buffer, old)
+                elif action == "end":
+                    _clear_broadcast_padding(model._hcu_ple_update_state)
             finally:
                 end_ple_checkpoint(model)
                 del model._hcu_ple_update_state
@@ -110,7 +185,13 @@ def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
     parameter.weight_loader(parameter, loaded_weight)
 
 
-class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
+class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
+    @staticmethod
+    def _pinned_embedding_cls():
+        # Strict preload may install its shared allocator after model import.
+        # Keep the public base class for isinstance checks during loading.
+        return ple_layer.Qwen4ExpPLEPinnedHostEmbedding
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -193,7 +274,7 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             )
         engram_config = get_current_vllm_config().engram_config
         embedding_cls = (
-            Qwen4ExpPLEPinnedHostEmbedding
+            self._pinned_embedding_cls()
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )
@@ -273,6 +354,15 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
         with ple_checkpoint_loading(self):
             return self._load_weights(weights)
 
+    def _replay_hash_buffers(self, pending, undo):
+        kernel = get_layerwise_info(self).kernel_tensors
+        for name, value in pending.items():
+            buffer = self.get_buffer(name)
+            live = kernel[1][name] if kernel is not None else buffer
+            undo.append((live, live.detach().clone()))
+            loader = getattr(buffer, "weight_loader", default_weight_loader)
+            loader(buffer, value)
+
     def _complete_hash_buffer_reload(self):
         """Keep optional, omitted buffers out of uninitialized staging storage."""
         info = get_layerwise_info(self)
@@ -304,7 +394,21 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
         supplied_buffers = load_state.setdefault("buffers", set())
         shard_prefix = "ngram_embedding.shard_"
         embedding = self.ngram_embedding
-        record_rows = getattr(embedding.quant_method, "record_checkpoint_rows", None)
+        broadcast = bool(scale_load and scale_load.get("broadcast"))
+        names = _checkpoint_row_names(embedding.quant_method, broadcast=broadcast)
+        local_record = getattr(embedding.quant_method, "record_checkpoint_rows", None)
+        if names:
+            from .ple import record_row_interval
+
+            def record_rows(table, name, *args):
+                # A non-local shard still touches the table on this rank.
+                if "rows" not in load_state:
+                    load_state["rows"] = {key: [] for key in names}
+                record_row_interval(load_state["rows"], table, name, *args, broadcast=broadcast)
+                if local_record is not None:
+                    local_record(table, name, *args)
+        else:
+            record_rows = local_record
         if isinstance(embedding, Qwen4ExpPLEPinnedHostEmbedding):
             get_layerwise_info(embedding).restore_device = torch.device("cpu")
 
@@ -322,8 +426,13 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                         f"Shape mismatch for {name}: expected "
                         f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
                     )
-                weight_loader = getattr(buffer, "weight_loader", default_weight_loader)
-                weight_loader(buffer, loaded_weight)
+                if broadcast:
+                    # The packed transport can reuse this storage immediately.
+                    pending = load_state.setdefault("pending_buffers", {})
+                    pending[name] = loaded_weight.detach().clone()
+                else:
+                    loader = getattr(buffer, "weight_loader", default_weight_loader)
+                    loader(buffer, loaded_weight)
                 loaded.add(name)
                 continue
             if name.startswith(shard_prefix):
@@ -339,7 +448,6 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                         f"PLE embedding shard index {shard_index} exceeds "
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
-                embedding = self.ngram_embedding
                 parameter = embedding.get_parameter(parameter_name)
                 if isinstance(parameter, PerTensorScaleParameter):
                     _load_scalar_scale(
@@ -359,47 +467,66 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, *parameter.shape[1:])
-                if tuple(loaded_weight.shape) != expected_shape:
-                    raise ValueError(
-                        f"Shape mismatch for PLE embedding shard {shard_index}: "
-                        f"expected {expected_shape}, got "
-                        f"{tuple(loaded_weight.shape)}"
-                    )
-                loaded.add(f"ngram_embedding.{parameter_name}")
-                if record_rows is not None:
-                    record_rows(
-                        embedding, parameter_name, checkpoint_start, expected_rows
-                    )
-                if (
-                    PLEVocabParallelEmbedding._compute_shard_overlap(
-                        embedding,
-                        checkpoint_start=checkpoint_start,
-                        checkpoint_rows=expected_rows,
-                    )
-                    is None
+                description = f"embedding shard {shard_index}"
+            elif (
+                broadcast and leaf_name in names and name == f"ngram_embedding.{leaf_name}"
+            ):
+                parameter_name = leaf_name
+                parameter = embedding.get_parameter(parameter_name)
+                checkpoint_start = 0
+                expected_rows = embedding.org_vocab_size
+                description = parameter_name
+            else:
+                if name == "ngram_embedding.weight_scale" and isinstance(
+                    embedding.weight_scale, PerTensorScaleParameter
                 ):
+                    _load_scalar_scale(
+                        embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
+                    )
+                    loaded.add(name)
                     continue
+                if record_rows is not None and name in (
+                    "ngram_embedding.weight",
+                    "ngram_embedding.weight_scale",
+                ):
+                    parameter_name = name.removeprefix("ngram_embedding.")
+                    record_rows(embedding, parameter_name)
+                regular_weights.append((name, loaded_weight))
+                continue
+
+            expected_shape = (expected_rows, *parameter.shape[1:])
+            if tuple(loaded_weight.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for PLE {description}: "
+                    f"expected {expected_shape}, got {tuple(loaded_weight.shape)}"
+                )
+            loaded.add(f"ngram_embedding.{parameter_name}")
+            if record_rows is not None:
+                record_rows(embedding, parameter_name, checkpoint_start, expected_rows)
+            stage = broadcast and parameter_name in names
+            if stage and parameter_name == "weight_scale":
+                # Check the stored dtype on every rank, including non-local
+                # rows. Defer rejection until the Worker drains the transfer.
+                loaded_weight = loaded_weight.to(dtype=parameter.dtype)
+                invalid = (~torch.isfinite(loaded_weight) | (loaded_weight <= 0)).any()
+                load_state.setdefault("invalid_scales", []).append(invalid)
+            overlap = PLEVocabParallelEmbedding._compute_shard_overlap(
+                embedding, checkpoint_start=checkpoint_start, checkpoint_rows=expected_rows,
+            )
+            if overlap is None:
+                continue
+            if stage:
+                # Packed receive buffers may be reused immediately. Keep
+                # only owned rows, off device, until the transfer drains.
+                local = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
+                load_state.setdefault("pending", []).append((
+                    parameter, local.detach().to("cpu", copy=True),
+                    checkpoint_start + overlap.source_start,
+                ))
+            else:
                 parameter.weight_loader(
-                    parameter,
-                    loaded_weight,
-                    checkpoint_start=checkpoint_start,
+                    parameter, loaded_weight, checkpoint_start=checkpoint_start,
                 )
-                continue
-            if name == "ngram_embedding.weight_scale" and isinstance(
-                embedding.weight_scale, PerTensorScaleParameter
-            ):
-                _load_scalar_scale(
-                    embedding.weight_scale, loaded_weight, "weight_scale", scalar_scales
-                )
-                loaded.add(name)
-                continue
-            if record_rows is not None and name in (
-                "ngram_embedding.weight",
-                "ngram_embedding.weight_scale",
-            ):
-                record_rows(embedding, name.removeprefix("ngram_embedding."))
-            regular_weights.append((name, loaded_weight))
 
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))

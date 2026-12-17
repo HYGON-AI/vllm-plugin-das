@@ -142,6 +142,17 @@ class MiniMax31W4A8MoEMethod(SlimQuantW4A8Int8AiterMoEMethod):
         return (self.quant_config.routed_backend == "deepgemm_hipc_v1"
                 and not is_weights_pre_processed())
 
+    def ipc_packing_matches(self, layer, config, *, processed):
+        # The parsed quantizer can outlive the HF config used to key IPC.
+        backend = config.get("hcu_minimax_routed_backend", "deepgemm_hipc_v1")
+        if backend != self.quant_config.routed_backend:
+            return False
+        if not processed:
+            return True
+        expected = ("signed-high-nibble-first-hipc-split-v1" if backend == "deepgemm_hipc_v1"
+                    else "signed-high-nibble-first-interleaved-v1")
+        return getattr(layer, "_minimax31_expert_layout", None) == expected
+
     def process_weights_after_loading(self, layer):
         activation = getattr(self.moe.activation, "value", self.moe.activation)
         if activation != "swigluoai_uninterleave":

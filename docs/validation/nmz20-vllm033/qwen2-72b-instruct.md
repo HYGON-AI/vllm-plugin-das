@@ -1,0 +1,13 @@
+# Qwen2-72B-Instruct BF16 BW1100 TP2, vLLM 0.33
+
+On nmz30 physical GPUs 4 and 5 (gfx938), the no-thinking HumanEval/0–15 research gate of 14/16 passed at 16/16; isolated canonical control passed 16/16. This limited cohort does not establish general accuracy.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen2-72b-instruct-ifb-bw1100-2x-vllm-0281`: TP2, FLASH_ATTN, E4M3 KV, prefix caching, 16384 batched tokens, 64 sequences, stock ChatML. Default model length 32768; runtime layout LBHNC. FULL and PIECEWISE Graph captured and used. This is a text-only checkpoint; image/video and default thinking are not applicable.
+- Checkpoint `/public/opendas/DL_DATA/llm-models/Qwen/Qwen2-72B-Instruct`: 37 shards, 145412518888 bytes, 963 BF16 indexed tensors matched headers. `Qwen2ForCausalLM`, untied output head. Weights, index, template, metadata and pinned recipe are retained and hashed.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `d28e4b223946d8cd6d6403946be4da787af884ab`. Actual import paths, Core overlay and runtime package hashes verified before and after. No source changes were needed.
+- Strict zero-copy IPC with disk fallback disabled: each producer rank sent 884 tensors plus 79 aliases; both consumer ranks mapped 884 tensors in both engines. Producer process and socket snapshots matched across restart. Both engines returned `2 + 2 equals 4.` with `stop`.
+- Prefix owner, repeat, sibling and salted cold API hits 0/1344/1280/0 matched Prometheus deltas. Same prompt generated `Garden.` cold and `garden` warm in both attempts. The initial harness stopped on byte equality; the independent retry separated prefix accounting from output comparison, recording the discrepancy rather than treating equality as established. No disk control was run, so its cause is undetermined.
+- Frozen greedy HumanEval requests used eight workers, real SSE, 16384 output tokens and `enable_thinking=false`; all 16 contained final content, no reasoning or thinking markers and ended `stop`. Both raw and normalized isolated scores were 16/16. Requests, SSE, finish reasons and per-task scores retained.
+- Engines and supervisor exited 0; intentionally stopped producer exited 241. At 2026-12-09 05:06:22 +08 both cards used 2 MiB and no KFD PID remained. The earlier external PID 869585 was never touched. Logs retain zlib unbundle and HIP discovery warnings.
+
+Evidence: `task_dir/nmz30-vllm033-2gpu/qwen2-72b-instruct.preflight` (initial equality failure) and `task_dir/nmz30-vllm033-2gpu/qwen2-72b-instruct.retry` (independent retry). Adjacent SHA-256 manifest binds their retained files. Fresh GPU and ownership checks are required for future runs.

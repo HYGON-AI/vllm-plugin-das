@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cassert>
 #include <limits>
+#include <type_traits>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/MemoryOverlap.h>
@@ -98,6 +99,41 @@ __global__ __launch_bounds__(kBlockSize, 16) void deepseek_v4_inv_rope_kernel(
   base[lane_id * 2 + 1] = float_to_bf16_rne(out_odd);
 }
 
+// Each thread owns four contiguous BF16 pairs. The production layout has
+// exactly 512 threads per token, so two full blocks need no tail predicate.
+
+template <int Pairs, bool FuseCosine, int Threads>
+__global__ __launch_bounds__(Threads) void deepseek_v4_inv_rope_packed(
+    uint16_t* __restrict__ rope, const int64_t* __restrict__ positions,
+    const float* __restrict__ cos_sin_cache, int64_t max_position) {
+  constexpr int lanes = 32 / Pairs;
+  int const id = blockIdx.x * Threads + threadIdx.x;
+  int const token = id / (64 * lanes);
+  int const col = id % lanes * Pairs;
+  int64_t const pos = positions[token];
+  assert(pos >= 0 && pos < max_position);
+  auto* base = static_cast<uint16_t*>(__builtin_assume_aligned(
+      rope + (id / lanes) * 512 + col * 2, 4 * Pairs));
+  const float* cache = static_cast<const float*>(__builtin_assume_aligned(
+      cos_sin_cache + pos * 64 + col, 4 * Pairs));
+  uint16_t row[Pairs * 2];
+  float cs[Pairs], sn[Pairs];
+  __builtin_memcpy(row, base, sizeof(row));
+  __builtin_memcpy(cs, cache, sizeof(cs));
+  __builtin_memcpy(sn, cache + 32, sizeof(sn));
+#pragma unroll
+  for (int i = 0; i < Pairs; ++i) {
+    float const even = bf16_to_float(row[i * 2]);
+    float const odd = bf16_to_float(row[i * 2 + 1]);
+    float const c = cs[i], s = sn[i];
+    float const out_even = FuseCosine ? fmaf(even, c, odd * s) : even * c + odd * s;
+    float const out_odd = FuseCosine ? fmaf(odd, c, -(even * s)) : odd * c - even * s;
+    row[i * 2] = float_to_bf16_rne(out_even);
+    row[i * 2 + 1] = float_to_bf16_rne(out_odd);
+  }
+  __builtin_memcpy(base, row, sizeof(row));
+}
+
 template <typename PosT, bool FuseCosine>
 void launch_deepseek_v4_inv_rope(torch::Tensor& rope,
                                  torch::Tensor const& positions,
@@ -111,6 +147,20 @@ void launch_deepseek_v4_inv_rope(torch::Tensor& rope,
   int const num_blocks =
       (total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock;
   auto stream = at::cuda::getCurrentCUDAStream();
+
+  if constexpr (std::is_same_v<PosT, int64_t>) {
+    if ((num_tokens == 4096 || num_tokens == 257 || num_tokens == 128) &&
+        num_heads == 64 && rope.stride(0) == 32768 && rope.stride(1) == 512 &&
+        cos_sin_cache.stride(0) == kRopeDim &&
+        reinterpret_cast<uintptr_t>(rope.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr()) % 16 == 0) {
+      deepseek_v4_inv_rope_packed<4, FuseCosine, 256><<<num_tokens * 2, 256, 0, stream>>>(
+          static_cast<uint16_t*>(rope.data_ptr()), positions.data_ptr<int64_t>(),
+          cos_sin_cache.data_ptr<float>(), cos_sin_cache.size(0));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
 
   deepseek_v4_inv_rope_kernel<PosT, FuseCosine><<<num_blocks, kBlockSize, 0, stream>>>(
       rope.data_ptr(), positions.data_ptr<PosT>(),

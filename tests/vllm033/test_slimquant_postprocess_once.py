@@ -19,7 +19,7 @@ def test_duplicate_postprocess_rejects_before_shuffle_or_state_reset():
 
     namespace = dict(lifecycle=NS(check_health=lambda: None),
         prepare_legacy_moec=prepare,
-        runtime_utils=NS(replace_parameter=setattr),
+        runtime_utils=NS(replace_parameter=setattr, is_weights_pre_processed=lambda: False),
         torch=NS(cuda=NS(empty_cache=lambda: None)),
         logger=NS(info=lambda *args: None))
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)

@@ -54,6 +54,8 @@ def test_real_selector_native_constructor_and_off_path(split_chain, monkeypatch,
 @pytest.mark.parametrize('rank', range(8))
 @pytest.mark.parametrize('ratio', [1, 2])
 def test_only_owner_runs_fp4_writer_and_empty_shortcut_broadcasts(split_chain, monkeypatch, rank, ratio):
+    # Core queries capture state even for this CPU-only writer double.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     source = attention(split_chain, ratio).indexer
     monkeypatch.setattr(runtime, '_state', (8, (0,), rank))
     cache = torch.full((2, 1, 64 // ratio, 68), 97, dtype=torch.uint8)

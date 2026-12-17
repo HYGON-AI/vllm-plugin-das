@@ -14,6 +14,7 @@ def config():
     return NS(model_config=NS(hf_config=NS(model_type='hy_v4',hidden_size=6144,
         n_routed_experts=256,num_experts_per_tok=8),dtype=torch.bfloat16,is_multimodal_model=False),
         lora_config=None,use_v2_model_runner=True,compilation_config=NS(mode=0),
+        kernel_config=NS(moe_backend='auto'),
         speculative_config=None,
         parallel_config=NS(tensor_parallel_size=1,pipeline_parallel_size=1,
             prefill_context_parallel_size=1,decode_context_parallel_size=1,
@@ -70,6 +71,25 @@ def test_initial_scope_refuses_untested_execution(monkeypatch,change):
 def test_supported_config(monkeypatch):
     m=owned();monkeypatch.setattr(m,'_device_arch',lambda:'gfx938')
     assert m._supported_config(config())
+
+
+@pytest.mark.parametrize('images,draft_eager,cache,expected', [
+    (0, True, 'auto', True), (1, True, 'auto', False),
+    (0, False, 'auto', False), (0, True, 'fp8_ds_mla', False)])
+def test_standard_vl_text_submodel_reuses_graph_admission(
+        monkeypatch, images, draft_eager, cache, expected):
+    from test_hy4_standard_ll_expected_m_cpu import config as standard_config
+    m=owned(); cfg, _, _, _ = standard_config()
+    for key in ('HCU_VLLM_HY4_STANDARD_DECODE_GRAPH', 'VLLM_USE_BREAKABLE_CUDAGRAPH'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setattr(m, '_device_arch', lambda: 'gfx938')
+    cfg.model_config.hf_config.hidden_size=6144
+    cfg.model_config.hf_config.n_routed_experts=256
+    cfg.model_config.hf_config.num_experts_per_tok=8
+    cfg.model_config.multimodal_config.get_limit_per_prompt=lambda kind: images if kind=='image' else 0
+    cfg.speculative_config.enforce_eager=draft_eager
+    cfg.cache_config.cache_dtype=cache
+    assert m._supported_config(cfg) is expected
 
 
 @pytest.mark.parametrize('mode',['dbo','ubatch','batch_invariant','aiter'])

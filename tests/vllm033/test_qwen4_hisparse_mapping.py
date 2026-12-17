@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate decode metadata before Core copies request IDs into its workspace."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -38,3 +40,100 @@ def test_two_request_mapping_must_cover_every_row(ids):
             reader.decode(*args)
         handle.swap_in.assert_not_called()
         reader.read.assert_not_called()
+
+
+def _config():
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, data_parallel_size=1, pipeline_parallel_size=1,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_match_unit=None,
+            enable_mamba_shared_prefix_checkpoint=False,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+    )
+
+
+@pytest.mark.parametrize("capacity", [True, 2048, 8192, 8204, 8257, 16448])
+def test_hisparse_capacity_accounts_for_mtp_union_and_page_alignment(capacity):
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry
+
+    with pytest.raises(ValueError, match="device_buffer_size"):
+        geometry(_config(), "fp8_e5m2", {"device_buffer_size": capacity})
+
+
+def test_hisparse_config_is_local_and_requires_whole_page_reuse():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry
+
+    options = {"device_buffer_size": 8256}
+    cfg = _config()
+    assert geometry(cfg, "fp8_e5m2", options) == (64, 8256, 4)
+    with pytest.raises(ValueError, match="E5M2"):
+        geometry(cfg, "fp8_e4m3", options)
+    cfg.cache_config.prefix_match_unit = 16
+    with pytest.raises(ValueError, match="whole-block"):
+        geometry(cfg, "fp8_e5m2", options)
+    cfg.cache_config.prefix_match_unit = None
+    cfg.kv_transfer_config = object()
+    with pytest.raises(ValueError, match="local"):
+        geometry(cfg, "fp8_e5m2", options)
+    cfg.kv_transfer_config = None
+    cfg.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="TP1"):
+        geometry(cfg, "fp8_e5m2", options)
+
+
+def test_host_offload_keeps_unselected_and_draft_layers_on_device():
+    from hcu_vllm_das.attention.qwen4_host_cache import geometry, select_layer
+
+    cfg = SimpleNamespace(layer_types=["linear_attention", "indexed_attention",
+                                       "indexed_attention"])
+    opts = {"device_buffer_size": 8256, "offload_layers": [1], "resident_size": 17920}
+    assert geometry(_config(), "fp8_e5m2", opts) == (64, 8256, 4)
+    assert select_layer(opts, cfg, 1)
+    assert not select_layer(opts, cfg, 2)
+    assert not select_layer(opts, cfg, 3)
+    for layers in ([], [0], [-1], [3], [1, 1], [True], "1"):
+        with pytest.raises(ValueError, match="offload_layers"):
+            select_layer(dict(opts, offload_layers=layers), cfg, 1)
+    for size in (0, -64, True, 17):
+        with pytest.raises(ValueError, match="resident_size"):
+            select_layer(dict(opts, resident_size=size), cfg, 1)
+    with pytest.raises(ValueError):
+        geometry(_config(), "fp8_e5m2", {"device_buffer_size": 8256, "resident_size": 64})
+
+
+@pytest.mark.parametrize("failure", ["thread_start", "shutdown"])
+def test_gather_report_failure_does_not_interrupt_prefill(monkeypatch, failure):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    host = object.__new__(cache.QsaHostCache)
+    host.stats = torch.zeros(2, dtype=torch.int64)
+    host.mapped = torch.zeros(1, dtype=torch.int32)
+    host.begin_serving("qsa.39")
+    snapshot = Mock()
+    stream = Mock()
+    warning = Mock()
+    monkeypatch.setattr(cache.logger, "warning", warning)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch, "empty_like", lambda *a, **kw: snapshot)
+    with ThreadPoolExecutor(max_workers=1) as reports:
+        monkeypatch.setattr(cache, "_REPORTS", reports)
+        if failure == "shutdown":
+            reports.shutdown()
+        else:
+            start = Mock(side_effect=RuntimeError("can't start new thread"))
+            monkeypatch.setattr(Thread, "start", start)
+        shutdown = Mock(wraps=reports.shutdown)
+        monkeypatch.setattr(reports, "shutdown", shutdown)
+        host.report_once()
+        shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        host.begin_serving("qsa.40")
+        host.report_once()
+
+    warning.assert_called_once()
+    snapshot.copy_.assert_called_once()
+    stream.record_event.return_value.synchronize.assert_not_called()

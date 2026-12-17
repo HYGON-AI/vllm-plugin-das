@@ -1,0 +1,15 @@
+ff409e251add3308e477b9ac8268072eff06805511e430189e18e8f41a2f2c64  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/profile.sh
+7b8e3cdea2f80cffedf7859046f6fd1c6dc6c1812eeb2af7031bf6d9d897cc27  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/checkpoint-weight.sha256
+bf8cf3cbc79ed69670de2c4cbf151ec7391c856267d5d5381bdfc2343a079675  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/checkpoint-metadata.sha256
+6d62ee3352711ea424e8edcbdecc9eaec69803cf6e5936159bc1ef44e0c0d6cc  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/producer.log
+906cf854ab556e0638540a78ce02d670cb08c5802a474f2d6b69192626746e99  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/first.log
+0363def34e69098d173f40a58c4842440eee048a3c57b523d76552115ac5bb0b  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/restart.log
+0239cf592ccb6abfbf11139072bc68f8eed1ad0af57d965132c67689a4e3a732  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/first.response.json
+6221e30119c99dbd1311a5068aba1782cf28e8e8435f87fe334e78d4a20d2b33  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/restart.response.json
+2de1fd068ded449af86f91b900906946ad66c260943c1a8cfcd41e95406c06c5  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/evaluation/samples.jsonl
+38825937d6e08d0406568c2bb083102b338c36dae9e0234ae4536593edd986da  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/humaneval-results.jsonl
+38825937d6e08d0406568c2bb083102b338c36dae9e0234ae4536593edd986da  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/canonical-current.jsonl
+5d13f50d994abea724c6400d1dd5f3c7e77319a87b1e85c67468353f9d7e0adc  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/prefix-summary.json
+2021f6a432b94a76683e63ac6d522f03d20ba70f6ec38d6d26bba1d90bc56b37  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/features.log
+02a17002d30ec301c643425301865427b05feebbed7e534c60180336543ee796  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/after-cleanup.memory
+d1be1a02f6a4dc15d53583ac12278c779752e5e9477655593b0f549af9b165ea  task_dir/nmz30-vllm033-4gpu/qwen3-235b-channel-fp8.retry1/after-cleanup.pids

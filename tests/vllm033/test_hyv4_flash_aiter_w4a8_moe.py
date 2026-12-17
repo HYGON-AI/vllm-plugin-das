@@ -51,7 +51,7 @@ def fixture(monkeypatch, *, layout='raw'):
     qt = SimpleNamespace(per_Token='token')
     def config(*args, **kwargs):
         calls.append(('config', args, kwargs))
-        return True, SimpleNamespace(solution_type='moe_c', quant_type='w4a8',
+        return True, SimpleNamespace(solution_type='moe_c', quant_type='w4a8', config={},
                                      dtype=torch.bfloat16, need_shuffle=True,
                                      need_shuffle_scale=False)
     def prepare(w1, w2, moe_config=None, **kwargs):
@@ -113,7 +113,7 @@ def test_apply_maps_integer_activation_clipping_and_propagates_vendor_error(monk
     result = method.apply(layer, x, weights, ids, None, None)
     assert result.shape == x.shape
     assert calls[-1][2]['gemm1_limit'] == 10.
-    assert calls[-1][2]['moe_config'] is method._configs[1]
+    assert calls[-1][2]['moe_config'] is method._config_for_tokens(1)
     assert calls[-1][2]['use_weight_shuffle'] is True
     assert calls[-1][2]['w1_scale'] is layer.w13_weight_scale
     assert calls[-1][2]['output_dtype'] is torch.bfloat16
@@ -234,7 +234,7 @@ def test_native_runtime_selects_and_caches_actual_token_count(monkeypatch):
                      torch.ones(7, 2) / 2,
                      torch.tensor([[0, 1]] * 7, dtype=torch.int32), None, None)
     assert [c[1][0] for c in calls if c[0] == 'config'] == [1, 64, 7]
-    assert calls[-1][2]['moe_config'] is method._configs[7]
+    assert calls[-1][2]['moe_config'] is method._config_for_tokens(7)
 
 
 def test_partial_padding_does_not_collide_with_valid_expert_zero(monkeypatch):
