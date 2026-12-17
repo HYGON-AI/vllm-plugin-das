@@ -56,7 +56,8 @@ BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
 INDEX = {"p4ioff":"p41off","p4imap":"p41map"}
 GRAPH = {"p4goff":"p41off","p4gmap":"p41map"}
-FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH}
+LARGE = {"p4boff":"p65off","p4bmap":"p65map"}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -195,8 +196,32 @@ def prefix_executable(src):
     return {'PATH':str(src)+':'+path,'TOKENIZERS_PARALLELISM':'false'}
 
 
+def large_control():
+    # The 3072-row reference cannot qualify a 4608-row workspace.
+    where = ct.HERE/'mls4wide'
+    stamp = (where/'evidence').read_text().strip()
+    ct.require(stamp.startswith('mls_check_') and stamp[10:].isdigit(), 'bad diagnostic name')
+    path = ct.N/stamp
+    ct.require(path.resolve()==path, 'unexpected probe directory')
+    report=json.loads((path/'passed.json').read_bytes())
+    meta=json.loads((path/'launch.json').read_bytes())
+    pins=json.loads(Path(__file__).with_name('p_budget').joinpath('large_probe.json').read_bytes())
+    ct.require(meta['hashes']==pins and meta['container']==ct.check_config(),'wrong 4608 probe')
+    for name,expected in pins.items():
+        for parent in (path,where):
+            ct.require(hashlib.sha256((parent/name).read_bytes()).hexdigest()==expected,'probe changed')
+    ct.require((path/'exit.txt').read_text().strip()=='0' and report['case']=='int8_4w'
+               and report['capacity']==4608 and report['ranks']==16 and report['checks']==464
+               and report['layout']['4608']['local_bytes']==7325133824 and report['transport']=='ipc'
+               and report['performance_measured'] and 0<=report['worst_relative_l2']<.04
+               and 'HSA_STATUS_ERROR' not in (path/'console.log').read_text(errors='replace'),
+               'unqualified 4608-row dispatch')
+
+
 def setup(choice,bucket):
     if choice in FOUR:
+        if choice in LARGE:
+            large_control()
         if choice in GRAPH and bucket!='256k':
             raise ValueError('P16 capture coverage for 1M has not been established')
         role,opts=setup(FOUR[choice],bucket)

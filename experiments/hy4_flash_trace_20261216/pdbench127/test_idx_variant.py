@@ -47,3 +47,15 @@ class TestIndexSelection(unittest.TestCase):
         for c in rc.GRAPH:
             with self.assertRaises(ValueError):
                 rc.setup(c,'1m')
+
+    def test_budget(self):
+        with patch.object(rc,'large_control',side_effect=RuntimeError("not checked")):
+            for name in rc.LARGE:
+                with self.assertRaisesRegex(RuntimeError,"not checked"):
+                    rc.setup(name,'1m')
+        with patch.object(rc,'large_control') as gate, patch.object(rc,'inventory',return_value=Path('/same')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            for profile in ('1m','256k'):
+                self.assertEqual(rc.setup('p4boff',profile),rc.setup('p4off',profile))
+                self.assertEqual(rc.MATCHED[rc.FOUR['p4boff']],'p65q256')
+            self.assertEqual(gate.call_count,2)
