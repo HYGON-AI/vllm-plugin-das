@@ -5,7 +5,7 @@ import msgspec
 import pytest
 
 from hcu_vllm_das import mooncake_layer_split as connector
-from test_mooncake_layer_split import cpu_sender, record_sender_pages, wire_commit, wire_result
+from test_mooncake_layer_split import cpu_sender, record_sender_pages, sender_queue, wire_commit, wire_result
 
 
 def transfer(role, slots):
@@ -23,12 +23,37 @@ def test_default_and_consumers_unchanged():
     assert connector._sender_wait_slots(transfer("kv_consumer", 160)) is None
 
 
+@pytest.mark.parametrize("slots", [1, 32])
+def test_wait_capacity_limits_unpublished_only(cpu_sender, slots):
+    async def run():
+        worker = cpu_sender
+        worker._max_deferred_pulls = connector._sender_wait_slots(transfer("kv_producer", slots))
+        pending = {f"wait{i}": [] for i in range(slots)}
+        await record_sender_pages(worker, **pending, ready=[])
+        await record_sender_pages(worker, ready=[[1]])
+        async with sender_queue(worker) as io:
+            for tid in pending:
+                io.enqueue({tid: (tid, [[2]])})
+            while len(worker._waiting_for_publication) < slots:
+                await asyncio.sleep(0)
+            io.enqueue({"over": ("extra", [[2]]), "fast": ("ready", [[2]])})
+            # Both admission and ready-sibling delivery must precede publication.
+            first = await io.next()
+            assert first.err_reqs == ["over"]
+            assert (await io.next()).ok_reqs == ["fast"]
+            assert len(worker._waiting_for_publication) == slots
+            assert "extra" not in worker.reqs_need_send
+            await record_sender_pages(worker, **{tid: [[1]] for tid in pending})
+            await io.join()
+            assert not worker._waiting_for_publication and not worker._reserved_pull_count
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize("concurrency", [64, 128])
 @pytest.mark.parametrize("slots", [None, 160])
 def test_ready_message_behind_blocked_pulls(cpu_sender, concurrency, slots):
-    # Grant-based senders detach waiting transfers from the queue. Both the
-    # default and expanded pools must serve a ready request without head-of-line
-    # blocking, even when there are more pending pulls than sender tasks.
+    # Publication capacity and the number of queue readers are independent.
     async def exercise():
         worker = cpu_sender
         worker.sender_worker_queue = asyncio.Queue()
@@ -54,8 +79,9 @@ def test_ready_message_behind_blocked_pulls(cpu_sender, concurrency, slots):
             meta = connector.core.MooncakeXferMetadata(
                 "localhost", 1, 1, 0, {ident: (ident, [[2]])}, [], [], [])
             worker.sender_worker_queue.put_nowait((ident, wire_commit(worker, meta)))
-        count = connector._sender_wait_slots(transfer("kv_producer", slots)) or 20
-        tasks = [asyncio.create_task(worker._sender_worker(sock)) for _ in range(count)]
+        if slots is not None:
+            worker._max_deferred_pulls = connector._sender_wait_slots(transfer("kv_producer", slots))
+        tasks = [asyncio.create_task(worker._sender_worker(sock)) for _ in range(20)]
         try:
             await asyncio.wait_for(short_ack.wait(), timeout=5)
             assert acked == {"short"}

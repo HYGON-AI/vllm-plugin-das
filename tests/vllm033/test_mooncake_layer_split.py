@@ -960,11 +960,12 @@ def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
     assert scheduler.loads[reader.request_id].pages == saved
 
 
-def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"hcu_sender_wait_slots": 1}, {"hcu_sender_wait_slots": 160}])
+def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch, options):
     cfg = config()
     cfg.model_config.use_mla = True
     cfg.kv_transfer_config = KVTransferConfig(kv_connector=m.CONNECTOR,
-        kv_connector_module_path=m.MODULE, kv_role='kv_producer')
+        kv_connector_module_path=m.MODULE, kv_role='kv_producer', kv_connector_extra_config=options.copy())
     plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         cfg, hybrid_groups(), 7)
     started = []
@@ -980,7 +981,8 @@ def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch
         monkeypatch.setattr(m, 'get_pcp_group', lambda: NS(rank_in_group=rank))
         worker = m.OwnerWorker(cfg, 'p', plan)
         assert worker.pcp_rank == rank and worker.pcp_size == 8
-        assert cfg.kv_transfer_config.kv_connector_extra_config == {}
+        assert cfg.kv_transfer_config.kv_connector_extra_config == options
+        assert worker._max_deferred_pulls == options.get('hcu_sender_wait_slots', m.MAX_DEFERRED_PULLS)
         worker.shutdown()
     assert len(started) == 1
 

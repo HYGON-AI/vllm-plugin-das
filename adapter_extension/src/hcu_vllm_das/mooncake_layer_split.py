@@ -371,14 +371,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._bootstrap_host, self._bootstrap_port = core.get_mooncake_bootstrap_addr(vllm_config)
         private.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = (
             f'{self._bootstrap_host}:{self._bootstrap_port}')
-        slots = _sender_wait_slots(private.kv_transfer_config)
+        # Queue readers detach transfers. Bound the unpublished reservations
+        # themselves, independently of reader count and concurrent DMA writes.
+        self._max_deferred_pulls = _sender_wait_slots(private.kv_transfer_config) or MAX_DEFERRED_PULLS
         super().__init__(private, engine_id, kv_cache_config)
-        self._write_slots = asyncio.Semaphore(getattr(self, 'num_sender_workers', 1))
-        if slots is not None:
-            default = self.num_sender_tasks
-            self.num_sender_tasks = max(default, slots)
-            core.logger.info("AXKV rank=%d wait_slots=%d previous=%d send_workers=%d",
-                             self.pcp_rank, self.num_sender_tasks, default, self.num_sender_workers)
+        send_workers = getattr(self, 'num_sender_workers', 1)
+        self._write_slots = asyncio.Semaphore(send_workers)
+        if self.is_kv_producer:
+            core.logger.info("AXKV rank=%d wait_slots=%d send_workers=%d",
+                             self.pcp_rank, self._max_deferred_pulls, send_workers)
         if self._physical_blocks_per_logical_kv_block != 1:
             raise ValueError('PCP Mooncake does not support kernel block splitting')
         if self.is_kv_producer and self.pcp_rank == 0:
@@ -1160,11 +1161,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 retry = []
             if not released and not rejected and not retry:
                 # Preserve ready siblings when the unpublished queue is full.
-                if grant is not None:
+                limit = getattr(self, '_max_deferred_pulls', MAX_DEFERRED_PULLS)
+                wait_slots = max(0, limit - len(self._waiting_for_publication))
+                if len(pending) > wait_slots:
                     waiting = [req for req, (tid, _) in pending.items()
                                if tid not in self.reqs_need_send or not self.reqs_need_send[tid].ready.is_set()]
-                    wait_slots = MAX_DEFERRED_PULLS - len(self._waiting_for_publication)
                     rejected = waiting[wait_slots:]
+                if grant is not None:
                     capacity = MAX_RESERVED_PULLS - self._reserved_pull_count
                     if not rejected and len(pending) > capacity:
                         rejected = list(pending)[capacity:]
@@ -1189,8 +1192,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         outstanding = self._reserve_payloads(meta)
         if grant is not None:
             self._reserved_pull_count += len(outstanding)
-            self._waiting_for_publication.update(send.ready for send in outstanding.values()
-                                                 if not send.ready.is_set())
+        self._waiting_for_publication.update(send.ready for send in outstanding.values()
+                                             if not send.ready.is_set())
         batch = _PullBatch(meta, outstanding, grant)
         task = asyncio.create_task(self._send_payloads(identity, sock, batch))
         try:
