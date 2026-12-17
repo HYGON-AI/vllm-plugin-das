@@ -124,6 +124,8 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
         pages=None,
         fwd_ctx=types.SimpleNamespace(attn_metadata=object()),
         super_returns_none_tail=False,
+        custom_ops=True,
+        disabled=set(),
     )
 
     class _BaseNativePcpAttention:
@@ -173,6 +175,7 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
             row_tags=[t + 10.0 for t in x.row_tags],
         )
 
+    triton_mod.SPLIT_K = 8
     triton_mod.supported = _supported
     triton_mod.bf16_to_fp32_mm = _mm
 
@@ -182,6 +185,12 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
 
     stubs = {
         "hcu_adapter": hcu_adapter_pkg,
+        "hcu_adapter.kill_switch": types.SimpleNamespace(
+            op_disabled=state.disabled.__contains__,
+        ),
+        "hcu_vllm_das.environment": types.SimpleNamespace(
+            fp8_fusions_enabled=lambda: state.custom_ops,
+        ),
         "hcu_adapter.kernels": hcu_kernels_pkg,
         "hcu_adapter.kernels.pcp_fork": types.SimpleNamespace(
             build_classes=lambda: {
@@ -350,8 +359,8 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
                     [c[0] for c in calls],
                     [
                         "triton.supported",
-                        "_fused_wqa_wkv_gemm",
                         "triton.bf16_to_fp32_mm",
+                        "_fused_wqa_wkv_gemm",
                         "weights_proj",
                     ],
                 )
@@ -457,6 +466,48 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
             attn._run_parallel_input_projections(_FakeTensor((4096, 5120)))
             self.assertEqual(calls[0][0], "super._run_parallel_input_projections")
 
+    def test_disabled_and_legacy_providers_skip_even_the_support_probe(self):
+        with _load_layer_split_with_stubs() as (_, attn_cls, calls, state):
+            attn = _make_attn(attn_cls, calls)
+            mod = sys.modules["hcu_adapter.kernels.compressor_gemm_triton"]
+            for mode in ("master", "compressor", "wrong_split", "missing_split"):
+                state.custom_ops = mode != "master"
+                state.disabled.clear()
+                if mode == "compressor":
+                    state.disabled.add("vllm_compressor_gemm")
+                if mode == "wrong_split":
+                    mod.SPLIT_K = 4
+                if mode == "missing_split":
+                    del mod.SPLIT_K
+                for rows in (65, 129):
+                    with self.subTest(mode=mode, rows=rows):
+                        calls.clear()
+                        attn._run_parallel_input_projections(_FakeTensor((rows, 5120)))
+                        self.assertEqual(
+                            [c[0] for c in calls], ["super._run_parallel_input_projections"]
+                        )
+
+    def test_provider_decline_falls_back_but_launch_errors_propagate(self):
+        with _load_layer_split_with_stubs() as (_, attn_cls, calls, _state):
+            attn = _make_attn(attn_cls, calls)
+            mod = sys.modules["hcu_adapter.kernels.compressor_gemm_triton"]
+            x = _FakeTensor((65, 5120))
+            for result in (None, NotImplemented):
+                calls.clear()
+                mod.bf16_to_fp32_mm = lambda x, w, value=result: value
+                attn._run_parallel_input_projections(x)
+                self.assertEqual(
+                    [c[0] for c in calls],
+                    ["triton.supported", "super._run_parallel_input_projections"],
+                )
+
+            def fail(x, w):
+                raise RuntimeError("launch failed")
+
+            mod.bf16_to_fp32_mm = fail
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                attn._run_parallel_input_projections(x)
+
     def test_live_code_swap_without_subclass_rebind(self):
         with _load_layer_split_with_stubs() as (ls_mod, attn_cls, calls, _state):
             attn = _make_attn(attn_cls, calls, weight_n=1024)
@@ -487,8 +538,8 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
                     [c[0] for c in calls],
                     [
                         "triton.supported",
-                        "_fused_wqa_wkv_gemm",
                         "triton.bf16_to_fp32_mm",
+                        "_fused_wqa_wkv_gemm",
                         "weights_proj",
                     ],
                 )

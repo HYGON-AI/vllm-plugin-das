@@ -107,11 +107,22 @@ class LayerSplitAttentionMixin:
                 and getattr(self, 'aux_stream_list', None) is None):
             linear = getattr(self.compressor, 'fused_wkv_wgate', None)
             weight = getattr(linear, 'weight', None)
-            from .adapter_api import optional_adapter_module
-            mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
-            if mod is not None and weight is not None and mod.supported(inp, weight):
+            from .adapter_api import adapter_module, optional_adapter_module
+            from .environment import fp8_fusions_enabled
+
+            # Match the FP4 path: older providers change reduction order at M=65/129.
+            mod = None
+            if (weight is not None and fp8_fusions_enabled()
+                    and not adapter_module('kill_switch').op_disabled('vllm_compressor_gemm')):
+                mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
+            supported = getattr(mod, 'supported', None)
+            project = getattr(mod, 'bf16_to_fp32_mm', None)
+            kv_score = None
+            if (getattr(mod, 'SPLIT_K', None) == 8 and callable(supported)
+                    and callable(project) and supported(inp, weight) is True):
+                kv_score = project(inp, weight)
+            if kv_score is not None and kv_score is not NotImplemented:
                 qr_kv = self._fused_wqa_wkv_gemm(inp)
-                kv_score = mod.bf16_to_fp32_mm(inp, weight)
                 indexer = getattr(self, 'indexer', None)
                 indexer_weights = indexer.weights_proj(inp)[0] if indexer is not None else None
                 projected = (qr_kv, kv_score, indexer_weights)
