@@ -247,14 +247,14 @@ def run_role(mode,name,buckets,options,hold):
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
     if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_', 'affinity_')):
-        from run_candidate import MLS, setup, checked_stage
+        from run_candidate import MLS, TILED, setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         trial=mode.split('_')[1]
         r,expected=setup(trial,buckets[0])
-        if trial in MLS:
+        if trial in MLS or trial in TILED:
             from p_budget.policy import MATCHED
             require(mode.startswith('fix_') and name=='p', 'P16 trial role mismatch')
-            experiment=MATCHED.get(trial,trial)
+            experiment=MATCHED.get(TILED.get(trial,trial),trial)
             installed=subprocess.check_output([DOCKER,'exec',cid,'python3','-c',
                 'from importlib.metadata import version;print(version("deepgemm"))'],
                 text=True,timeout=40).strip()
@@ -292,7 +292,8 @@ def run_role(mode,name,buckets,options,hold):
         if experiment is not None:
             from p_budget.policy import command as budget_argv, validate_active
             declared=budget_argv(declared,experiment)
-            validate_active(state,(path/'services/p16/server.log').read_text(errors='replace'),experiment)
+            validate_active(state,(path/'services/p16/server.log').read_text(errors='replace'),experiment,
+                            tiled=trial in TILED)
         if options.get('HY4_RENDER_THREADS')=='4':
             declared.extend(['--renderer-num-workers', '4'])
         if options.get('HY4_WIDE_P_GRAPH')=='1':

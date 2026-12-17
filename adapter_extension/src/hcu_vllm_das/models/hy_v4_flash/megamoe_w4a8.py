@@ -111,6 +111,19 @@ class FlashMegaMoEConfig(HYV4FlashW4A8Config):
                                  layer.moe_config, prefix, self._runtime_config)
 
 
+def flash_p16_capacity(capacity, pcp, ep):
+    # Bound only the MegaMoE tile. W4A8MegaExperts.run splits the common
+    # PCP descriptor and still dispatches an empty tile on shorter ranks.
+    opt = os.getenv('HCU_HY4_FLASH_MLS_TILE64', '0')
+    if opt == '0':
+        return capacity
+    if (opt != '1' or os.getenv('DG_W4A8_MLS') != '1'
+            or os.getenv('W4A8_HANG_FIX') != '0' or (pcp, ep) != (16, 16)
+            or os.getenv('DG_MEGA_PEER_MEMORY') != 'ipc' or capacity < 64):
+        raise ValueError('MLS tile64 requires EP16 PCP16 IPC and no legacy workspace')
+    return 64
+
+
 class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
     supports_static_eplb = False
     supports_swa_bounded_replay = False
@@ -136,6 +149,8 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
             self.short_capacity = 0
         self.buffer_capacity = self._buffer_capacity(config, moe)
         self.buffer_capacity = (self.buffer_capacity + 3) // 4 * 4
+        self.buffer_capacity = flash_p16_capacity(
+            self.buffer_capacity, moe.pcp_size, moe.ep_size)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self._prefix = prefix
         self._processed = False

@@ -28,8 +28,12 @@ def command(control, choice):
     return argv
 
 
-def validate_active(state, log, choice):
+def validate_active(state, log, choice, *, tiled=False):
     tokens, _, cap = CONFIGS[choice]
+    if tiled:
+        if choice!='p41q256':
+            raise ValueError('unsupported tiled experiment')
+        cap=64
     env = state['environment']
     if 'HSA_STATUS_ERROR' in log or 'KERNEL VMFault' in log:
         raise ValueError('device failure reported')

@@ -53,10 +53,15 @@ PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 
 BUDGETS = ('p19q32','p41q256','p65q256')
+TILED = {"ptoff":"p41off","ptmap":"p41map"}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
                       else ('p','HY4_PARALLEL_PROMPT','1'))
+
+
+for name, control in TILED.items():
+    CHOICES[name]=CHOICES[control]
 
 
 def placement_pins():
@@ -67,7 +72,7 @@ def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -96,6 +101,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(mls and budget,'P16 matched R0 requires the same MLS budget setup')
         root=ct.N/'variants'/'p_budget_r0_ef0832'
         pin=placement_pins()['build']['adapter']
+    if tiled:
+        ct.require(matched and mls and budget,'tile test requires the matched setup')
+        root=ct.N/'variants'/'p_tile64_ef0832'
+        pin=Path(__file__).with_name('p_budget').joinpath('tile64.sha256').read_text().strip()
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -123,6 +132,9 @@ def verified_prompt(path):
 
 
 def checked_stage(tag):
+    for name, control in TILED.items():
+        if tag.startswith('fix_'+name+'_'):
+            return checked_stage(tag.replace('fix_'+name+'_','fix_'+control+'_',1))
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
     variants={'fix_pmlsencode_':'mls_stage', 'trial_precord_':'r0_stage','trial_drecord_':'r0_stage',
@@ -174,6 +186,12 @@ def prefix_executable(src):
 
 
 def setup(choice,bucket):
+    if choice in TILED:
+        role,opts=setup(TILED[choice],bucket)
+        source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,tiled=True)
+        opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
+        opts['HCU_HY4_FLASH_MLS_TILE64']='1'
+        return role,opts
     role,flag,value=CHOICES[choice]
     compact=choice in ('pcompact','pcompactencode')
     if compact and bucket!='1m':
@@ -243,7 +261,7 @@ def tag_for(choice,bucket,attempt=1):
             'HY4_RENDER_THREADS':'render_', 'HY4_D_KEEP_AFFINITY':'affinity_',
             'HY4_D_PERIODIC_SWA':'retention_', 'HY4_D_GRAPH_TRIAL':'graph_',
             'HY4_P_STORAGE_FIX':'fix_'}.get(flag,'trial_')
-    if choice in MLS:
+    if choice in MLS or choice in TILED:
         prefix='fix_'
     return prefix+choice+'_'+bucket+('' if attempt==1 else '_r'+str(attempt))
 
