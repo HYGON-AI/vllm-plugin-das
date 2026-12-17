@@ -93,13 +93,40 @@ class LayerSplitAttentionMixin:
         rows = hidden_states.shape[0]
         if (projection_rows is None or rows >= projection_rows
                 or get_forward_context().attn_metadata is not replay.forward_context.attn_metadata):
-            return super()._run_parallel_input_projections(hidden_states)
-        # Preserve the native projection's reduction order while exchanging
-        # only the replay batch's shorter KV and hidden-state buffers.
-        wide = hidden_states.new_zeros((projection_rows, hidden_states.shape[1]))
-        wide[:rows].copy_(hidden_states)
-        projected = super()._run_parallel_input_projections(wide)
-        return tuple(v[:rows] if v is not None else None for v in projected)
+            inp = hidden_states
+            slice_rows = False
+        else:
+            # Preserve the native projection's reduction order while exchanging
+            # only the replay batch's shorter KV and hidden-state buffers.
+            inp = hidden_states.new_zeros((projection_rows, hidden_states.shape[1]))
+            inp[:rows].copy_(hidden_states)
+            slice_rows = True
+
+        projected = None
+        if (getattr(self, 'compressor', None) is not None
+                and getattr(self, 'aux_stream_list', None) is None):
+            linear = getattr(self.compressor, 'fused_wkv_wgate', None)
+            weight = getattr(linear, 'weight', None)
+            from .adapter_api import optional_adapter_module
+            mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
+            if mod is not None and weight is not None and mod.supported(inp, weight):
+                qr_kv = self._fused_wqa_wkv_gemm(inp)
+                kv_score = mod.bf16_to_fp32_mm(inp, weight)
+                indexer = getattr(self, 'indexer', None)
+                indexer_weights = indexer.weights_proj(inp)[0] if indexer is not None else None
+                projected = (qr_kv, kv_score, indexer_weights)
+
+        if projected is None:
+            projected = super()._run_parallel_input_projections(inp)
+
+        if not slice_rows:
+            return projected
+        qr_kv, kv_score, indexer_weights = projected
+        return (
+            qr_kv[:rows] if qr_kv is not None else None,
+            kv_score[:rows] if kv_score is not None else None,
+            indexer_weights[:rows] if indexer_weights is not None else None,
+        )
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         prefix = self.swa_cache_layer.prefix
