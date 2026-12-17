@@ -7,6 +7,8 @@ import inspect
 
 import torch
 
+from vllm_hcu.ops import gdn_layout
+
 from ._gdn_ck_prefill import _resolve
 
 _PLAN = "_hcu_mixed_ranges"
@@ -102,12 +104,16 @@ def execute(qwen, layer, md, mixed_qkv, b, a, out, bounds, backend):
     slots = md.non_spec_state_indices_tensor
     cu = md.non_spec_query_start_loc
     d = md.num_decode_tokens
-    y = qwen.causal_conv1d_fn(
-        mixed_qkv.transpose(0, 1), w.view(w.size(0), w.size(2)), layer.conv1d.bias,
-        activation=layer.activation, conv_states=conv,
-        has_initial_state=md.has_initial_state,
-        cache_indices=slots, query_start_loc=cu, metadata=md,
-    ).transpose(0, 1)
+    y = None
+    if gdn_layout.ENABLED and layer.conv1d.bias is None and layer.activation == "silu":
+        y = gdn_layout.mixed_conv(md, mixed_qkv, w, conv, slots, cu, bounds)
+    if y is None:
+        y = qwen.causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1), w.view(w.size(0), w.size(2)), layer.conv1d.bias,
+            activation=layer.activation, conv_states=conv,
+            has_initial_state=md.has_initial_state,
+            cache_indices=slots, query_start_loc=cu, metadata=md,
+        ).transpose(0, 1)
     prepared = qwen.fused_post_conv_prep(
         conv_output=y[d:], a=a[d:], b=b[d:], A_log=layer.A_log,
         dt_bias=layer.dt_bias, num_k_heads=16, head_k_dim=128, head_v_dim=128,
@@ -154,3 +160,7 @@ def install(qwen):
         return original(self, mixed_qkv, b, a, core_attn_out)
 
     cls._forward_core = forward
+    if gdn_layout.ENABLED:
+        from vllm_hcu.ops.rms_norm_gated import install_grouped_projection
+
+        install_grouped_projection(cls)

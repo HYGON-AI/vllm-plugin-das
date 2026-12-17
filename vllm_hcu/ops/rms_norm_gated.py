@@ -114,6 +114,13 @@ def _hcu_lightop_qwen_rmsnorm_gated_impl(
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
+    if x.ndim == 3 and x.shape[1:] == (32, 128) and z.shape == x.shape and weight.shape == (128,):
+        from vllm_hcu.ops import gdn_layout
+
+        if gdn_layout.ENABLED:
+            return gdn_layout.grouped_norm(
+                x, z, weight, eps, _hcu_lightop_qwen_rmsnorm_gated_impl,
+            )
     if not _is_lightop_runtime_tensor_eligible(x, z, weight):
         return _vllm_qwen_rmsnorm_gated_fallback(x, z, weight, eps)
 
@@ -241,3 +248,40 @@ __all__ = [
     "_is_qwen_gated_rmsnorm_eligible",
     "_lightop_layer_norm_fwd_1pass_opt",
 ]
+
+
+def install_grouped_projection(cls):
+    """Preserve the projection stride through the existing custom-op boundary."""
+    import inspect
+
+    original = getattr(cls, "_output_projection", None)
+    if original is None or tuple(inspect.signature(original).parameters) != (
+        "self", "core_attn_out", "z",
+    ):
+        return
+
+    @functools.wraps(original)
+    def projection(self, core_attn_out, z):
+        x, norm = core_attn_out, self.norm
+        if (
+            self.tp_size == 1 and not self.gqa_interleaved_layout
+            and type(norm) is HcuRMSNormGated
+            and henvs.optional_custom_op_enabled(
+                henvs.VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED
+            )
+            and norm.bias is None and norm.norm_before_gate is True
+            and norm.activation == "silu" and norm.group_size in (None, 128)
+            and norm.weight.shape == (128,) and norm.weight.is_contiguous()
+            and x.ndim == 3 and x.shape[1:] == (32, 128)
+            and z is not None and z.shape == x.shape
+            and x.is_contiguous() and z.stride(-1) == 1
+            and x.is_cuda and x.device == z.device == norm.weight.device
+            and x.dtype == z.dtype == norm.weight.dtype == torch.bfloat16
+        ):
+            u = torch.ops.vllm.hcu_lightop_qwen_rmsnorm_gated(
+                x, z, norm.weight, norm.eps,
+            )
+            return self.out_proj(u.flatten(-2))[0]
+        return original(self, x, z)
+
+    cls._output_projection = projection
