@@ -1090,6 +1090,16 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 self.dsa_source_blocks[transfer_id] = source
 
 
+def _step5_request_token_budget(scheduler) -> int:
+    """Maximum tokens Core can schedule for one waiter in an empty step."""
+    config = scheduler.scheduler_config
+    spec = scheduler.vllm_config.speculative_config
+    draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+    budget = min(scheduler.max_num_scheduled_tokens, config.max_num_batched_tokens - draft_slots)
+    threshold = config.long_prefill_token_threshold
+    return min(budget, threshold) if threshold > 0 else budget
+
+
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     def __init__(
         self,
@@ -1152,12 +1162,13 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
                 # Even a local retry must be able to schedule the final
                 # lookahead rows together, or chunked prefill cannot finish.
                 depth = scheduler.num_prefill_lookahead
-                threshold = scheduler.scheduler_config.long_prefill_token_threshold
-                if scheduler.max_num_scheduled_tokens < depth or 0 < threshold < depth:
+                budget = _step5_request_token_budget(scheduler)
+                if budget < depth:
                     raise ValueError(
-                        f"Step5 MTP prefill lookahead requires at least {depth} scheduled "
-                        "tokens and a long_prefill_token_threshold of zero or at least "
-                        f"{depth}"
+                        f"Step5 MTP prefill lookahead requires at least {depth} tokens "
+                        f"per request, got {budget}. Check max_num_scheduled_tokens, "
+                        "max_num_batched_tokens after drafting slots, and "
+                        "long_prefill_token_threshold."
                     )
                 scheduler._hcu_step5_prepare_imports = state._limit_imported_drafts
         if state._is_hma_required:
@@ -1562,6 +1573,19 @@ class MooncakeConnectorScheduler:
         match = (remote_tokens, remote_tokens > 0)
         if scheduler is None or request.request_id in self._imports:
             return match
+        # Core also pads a *local* one-token prompt when mixing it with
+        # running decodes. A shorter prefill threshold would then truncate
+        # the padded step. Retry without allocating KV or notifying P yet.
+        if (
+            scheduler.running
+            and 0 < scheduler.scheduler_config.long_prefill_token_threshold <= scheduler.num_spec_tokens
+            and request.num_tokens == 1
+            and scheduler.dynamic_sd_lookup is None
+            and scheduler.num_sampled_tokens_per_step > 0
+            and 1 + scheduler.num_spec_tokens + scheduler.num_sampled_tokens_per_step
+            <= scheduler.max_model_len
+        ):
+            return None, False
         if not remote_tokens and not self._imports:
             return match
 
@@ -1598,11 +1622,7 @@ class MooncakeConnectorScheduler:
                 drafts = 0
             # Before the MTP history hook can trim proposals, Core schedules
             # the last imported token plus all static drafts as one unit.
-            threshold = scheduler.scheduler_config.long_prefill_token_threshold
-            if drafts and (
-                scheduler.max_num_scheduled_tokens < 1 + drafts
-                or 0 < threshold < 1 + drafts
-            ):
+            if drafts and _step5_request_token_budget(scheduler) < 1 + drafts:
                 return (None, False) if self._imports else (0, False)
             if drafts or scheduler.num_lookahead_tokens:
                 extra = max(0, pages(length + drafts, scheduler.num_lookahead_tokens) - needed)
@@ -1615,10 +1635,7 @@ class MooncakeConnectorScheduler:
             # retry that only fits its first chunk can repeatedly preempt
             # itself before that import runs. Include final-chunk lookahead
             # even when Core's optional full-sequence reservation is off.
-            chunk = min(length, scheduler.max_num_scheduled_tokens)
-            threshold = scheduler.scheduler_config.long_prefill_token_threshold
-            if threshold > 0:
-                chunk = min(chunk, threshold)
+            chunk = min(length, _step5_request_token_budget(scheduler))
             needed = max(
                 pages(chunk, scheduler.num_lookahead_tokens),
                 pages(length, scheduler.num_lookahead_tokens, admission_cap=True),

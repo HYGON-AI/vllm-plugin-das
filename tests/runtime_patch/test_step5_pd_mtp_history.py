@@ -16,7 +16,8 @@ from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connecto
 from vllm_hcu.patch.platform.framework_opt import patch_scheduler
 
 
-def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512, threshold=0):
+def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512,
+               threshold=0, batched=512, draft_slots=0):
     # Exercise Core's real counter updates, including AsyncScheduler's
     # output placeholders, without constructing device-backed workers.
     monkeypatch.setattr(Scheduler, "_update_after_schedule", Scheduler._update_after_schedule)
@@ -25,7 +26,8 @@ def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512
     sched.use_v2_model_runner, sched.use_pp = v2, False
     sched.num_prefill_lookahead = sched.num_spec_tokens = depth
     sched.max_num_scheduled_tokens = budget
-    sched.scheduler_config = NS(long_prefill_token_threshold=threshold)
+    sched.scheduler_config = NS(long_prefill_token_threshold=threshold, max_num_batched_tokens=batched)
+    sched.vllm_config = NS(speculative_config=NS(max_num_new_slots_for_drafting=draft_slots))
     sched.defer_block_free = sched.enable_return_routed_experts = False
     sched.current_step = sched.pp_size = sched.num_sampled_tokens_per_step = 1
     sched._inflight_prefills = set()
@@ -55,6 +57,13 @@ def test_impossible_mtp_prefill_budget_fails_before_admission(monkeypatch, budge
     with pytest.raises(ValueError, match="prefill lookahead"):
         _scheduler(monkeypatch, Scheduler, budget=budget, threshold=threshold)
     _scheduler(monkeypatch, Scheduler, model="other", budget=budget, threshold=threshold)
+
+
+@pytest.mark.parametrize("batched,draft_slots", [(2, 0), (3, 1)])
+def test_mtp_lookahead_honors_input_slots_even_with_larger_schedule(monkeypatch, batched, draft_slots):
+    with pytest.raises(ValueError, match="prefill lookahead"):
+        _scheduler(monkeypatch, Scheduler, batched=batched, draft_slots=draft_slots)
+    _scheduler(monkeypatch, Scheduler, batched=batched + 1, draft_slots=draft_slots)
 
 
 def _step(scheduler, *, new=False, drafts=3, preempted=False):

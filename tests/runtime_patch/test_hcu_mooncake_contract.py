@@ -2820,7 +2820,8 @@ def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahea
     scheduler.dynamic_sd_lookup = None
     scheduler.max_model_len = 140000
     scheduler.max_num_scheduled_tokens = 512
-    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
+    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0, max_num_batched_tokens=512)
+    scheduler.vllm_config = SimpleNamespace(speculative_config=None)
     scheduler.running = []
     scheduler.scheduler_reserve_full_isl = True
     scheduler._inflight_prefill_reserved_blocks = lambda: 0
@@ -2926,14 +2927,22 @@ def test_step5_mtp_single_import_too_large_uses_local_prefill(mooncake):
     assert connector.get_num_new_matched_tokens(_long_pull(2), 0) == (131072, True)
 
 
-@pytest.mark.parametrize("budget,threshold", [(3, 0), (512, 3), (4, 0), (512, 4)])
-def test_mtp_import_requires_room_for_the_first_padded_step(mooncake, budget, threshold):
+@pytest.mark.parametrize("budget,threshold,batched,slots,can_import", [
+    (3, 0, 512, 0, False), (512, 3, 512, 0, False), (4, 0, 512, 0, True),
+    (512, 4, 512, 0, True), (512, 0, 3, 0, False), (512, 0, 4, 0, True),
+    (512, 0, 4, 1, False), (512, 0, 5, 1, True),
+])
+def test_mtp_import_requires_room_for_the_first_padded_step(
+    mooncake, budget, threshold, batched, slots, can_import,
+):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
     scheduler = _bind_decode_budget(connector, 4096)
     scheduler.max_num_scheduled_tokens = budget
     scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    scheduler.scheduler_config.max_num_batched_tokens = batched
+    scheduler.vllm_config.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=slots)
     req = _long_pull(1, 64)
-    if budget == 3 or threshold == 3:
+    if not can_import:
         assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
         _allocate_pd(connector, req, 0, 0)
         meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
@@ -2948,6 +2957,38 @@ def test_mtp_import_requires_room_for_the_first_padded_step(mooncake, budget, th
     scheduler.dynamic_sd_lookup = None
     scheduler.max_model_len = 65
     assert connector.get_num_new_matched_tokens(_long_pull(3, 64), 0) == (64, True)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("threshold,dynamic,expected", [
+    (3, False, (None, False)), (4, False, (1, True)),
+    (0, False, (1, True)), (3, True, (1, True)),
+])
+def test_one_token_mtp_fallback_avoids_truncating_mixed_decode(
+    mooncake, remote, threshold, dynamic, expected,
+):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    scheduler = _bind_decode_budget(connector, 4096)
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    scheduler.dynamic_sd_lookup = [3] if dynamic else None
+    scheduler.running = [object()]
+    req = _long_pull(1, 1)
+    if not remote:
+        req.kv_transfer_params = None
+        if expected == (1, True):
+            expected = (0, False)
+    assert connector.get_num_new_matched_tokens(req, 0) == expected
+    if expected[0] is None:
+        assert not connector.connector_scheduler._imports
+        scheduler.running.clear()
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        _allocate_pd(connector, req, 0, 0)
+        meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+        if remote:
+            assert not any(meta.reqs_to_recv["remote"][req.request_id].local_block_ids)
+        else:
+            assert not meta.reqs_to_recv
+        assert not connector.connector_scheduler._transfer_owners
 
 
 def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):
