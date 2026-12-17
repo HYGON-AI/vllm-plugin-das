@@ -1860,6 +1860,64 @@ def test_first_bootstrap_uses_live_request_route(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("original,alias,canonical", [
+    ("http://node:8998", "http://NODE:8998", "http://node:8998"),
+    ("http://NODE:80", "http://node", "http://node"),
+    ("https://NODE:443/Case", "https://node/Case", "https://node/Case"),
+    ("http://node/", "http://node", "http://node"),
+])
+def test_throttled_alias_cancel_preserves_original_pull(
+    mooncake, receiver, bootstrap_transport, original, alias, canonical,
+):
+    io = bootstrap_transport
+    producer = _producer_worker(mooncake)
+    io.producers = {"tcp://node-0": producer}
+    receiver.tp_size = 1
+    receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
+    receiver.kv_caches_base_addr = [2000]
+    receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [16]
+    receiver.registered_layer_names = producer.registered_layer_names
+    receiver.registered_layer_indices = receiver.registered_group_indices = [0]
+    receiver.num_blocks_per_layer = [4]
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1)
+    batch = SimpleNamespace(finished_req_ids=set())
+    busy, owner, duplicate = [_pd_request(i) for i in range(3)]
+    _allocate_pd(connector, busy, 0, 5)
+    connector.build_connector_meta(batch)
+    for req, addr in ((owner, original), (duplicate, alias)):
+        req.kv_transfer_params.update(transfer_id="same", remote_bootstrap_addr=addr)
+        connector.on_new_request(req)
+        assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    duplicate.status = mooncake.RequestStatus.FINISHED_ABORTED
+    connector.request_finished_all_groups(duplicate, ())
+
+    async def run():
+        producer.sender_loop = asyncio.get_running_loop()
+        publish = mooncake.MooncakeConnectorMetadata()
+        publish.reqs_to_send["p"] = ("same", [[1]])
+        await producer.record_send_reqs(publish)
+        await _load_first_batch(receiver, connector.build_connector_meta(batch))
+        assert not io.sends
+        assert "same" in producer.reqs_need_send
+        connector.update_connector_output(mooncake.KVConnectorOutput(
+            finished_recving={busy.request_id},
+            kv_connector_worker_meta=mooncake.Step5ImportReleases(
+                {busy.request_id: {(0, 0), (0, 1)}}
+            ),
+        ))
+        assert connector.get_num_new_matched_tokens(owner, 0) == (5, True)
+        _allocate_pd(connector, owner, 1, 5)
+        await _load_first_batch(receiver, connector.build_connector_meta(batch))
+        assert io.queries == [canonical + "/query"]
+        assert ("remote", canonical) in receiver._remote_agents
+        assert await receiver.fetch_finished_recving_reqs() == {owner.request_id}
+        assert not await receiver.fetch_finished_recving_reqs()
+        producer._send_blocks.assert_called_once()
+        assert await producer.fetch_finished_sending_reqs() == {"p"}
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("order", ["cleanup_only", "cleanup_first", "live_first"])
 def test_same_engine_cleanup_reaches_only_its_producer(
@@ -2016,6 +2074,32 @@ def _live_bootstrap_batch(mooncake, hosts):
         assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
         _allocate_pd(connector, req, i, 5)
     return connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+
+
+def test_http_aliases_share_one_live_batch_and_cache(mooncake, receiver, bootstrap_transport):
+    io = bootstrap_transport
+    batch = _live_bootstrap_batch(mooncake, ["NODE:80", "node"])
+
+    async def run():
+        await _load_first_batch(receiver, batch)
+        assert await receiver.fetch_finished_recving_reqs() == {"req-0", "req-1"}
+        assert len(io.sends) == 1
+        assert set(io.sends[0][1]) == {"req-0", "req-1"}
+        await _load_first_batch(receiver, _live_bootstrap_batch(mooncake, ["Node/"]))
+        assert await receiver.fetch_finished_recving_reqs() == {"req-0"}
+        assert io.queries == ["http://node/query"]
+        assert list(receiver._remote_agents) == [("remote", "http://node")]
+
+    asyncio.run(run())
+
+
+def test_invalid_bootstrap_port_does_not_enter_remote_wait(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 1)
+    req = _pd_request(1)
+    req.kv_transfer_params["remote_bootstrap_addr"] = "http://node:invalid"
+    connector.on_new_request(req)
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert not connector.connector_scheduler._transfer_owners
 
 
 def test_same_engine_bootstrap_routes_each_live_pull_to_its_own_host(
@@ -2566,11 +2650,17 @@ def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):
     assert connector.get_num_new_matched_tokens(second, 0) == (131064, True)
 
 
-def test_step5_transfer_ownership_is_scoped_to_the_bootstrap_address(mooncake):
+@pytest.mark.parametrize("first,second", [
+    ("http://a", "http://b"),
+    ("http://node:8998", "http://node:8999"),
+    ("http://node/Case", "http://node/case"),
+    ("http://node", "https://node"),
+])
+def test_step5_transfer_ownership_is_scoped_to_the_bootstrap_address(mooncake, first, second):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
     live, cancel, retry = [_pd_request(i) for i in range(3)]
-    for req, host in ((live, "a"), (cancel, "b"), (retry, "b")):
-        req.kv_transfer_params.update(transfer_id="same", remote_bootstrap_addr=f"http://{host}")
+    for req, addr in ((live, first), (cancel, second), (retry, second)):
+        req.kv_transfer_params.update(transfer_id="same", remote_bootstrap_addr=addr)
         connector.on_new_request(req)
     _allocate_pd(connector, live, 0, 5)
     assert connector.get_num_new_matched_tokens(cancel, 0) == (5, True)

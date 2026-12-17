@@ -14,6 +14,7 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -171,6 +172,16 @@ if TYPE_CHECKING:
 
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
+
+
+@lru_cache(maxsize=256)
+def _canonical_bootstrap_addr(addr: str) -> str:
+    """Use HTTPX's host and default-port rules without folding path case."""
+    url = httpx.URL(addr)
+    if url.fragment:
+        url = url.copy_with(fragment=None)
+    # The caller appends "/query" to the base address.
+    return str(url) if url.query else str(url).rstrip("/")
 
 
 class HCURegisterWorkerPayload(RegisterWorkerPayload):
@@ -1491,6 +1502,14 @@ class MooncakeConnectorScheduler:
         transfer_id = params.get("transfer_id")
         engine = params.get("remote_engine_id") if pull else ""
         addr = params.get("remote_bootstrap_addr") if pull else ""
+        if pull and isinstance(addr, str) and addr.strip():
+            try:
+                # The same params flow into PullReqMeta, endpoint batching,
+                # the topology cache and the HTTP request itself.
+                addr = _canonical_bootstrap_addr(addr)
+                params["remote_bootstrap_addr"] = addr
+            except (httpx.InvalidURL, ValueError):
+                addr = None
         route = (transfer_id, engine, addr) if pull else (transfer_id,)
         if (
             pull != self.is_kv_consumer
