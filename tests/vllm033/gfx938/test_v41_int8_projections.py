@@ -4,6 +4,7 @@ import torch
 
 
 @pytest.mark.hcu
+@pytest.mark.model
 def test_checkpoint_output_projections(tmp_path):
     """Read actual target and draft weights without allocating the full model."""
     import json

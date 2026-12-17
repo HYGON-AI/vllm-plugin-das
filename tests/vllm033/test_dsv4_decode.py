@@ -488,6 +488,8 @@ def test_draft_and_target_use_private_decoder():
 
 
 @pytest.mark.parametrize("width", [1, 6])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_c4_nonzero_pages(monkeypatch, width):
     import torch
     from hcu_vllm_das.models.dsv4_attention import _paged
@@ -545,6 +547,8 @@ def test_decode_plans_scoped_to_step_and_layer_type(monkeypatch):
 
 
 @pytest.mark.parametrize("page", [2, 64])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_dense_graph(monkeypatch, page):
     """Nonzero SWA + compressed pages, masked padding, fresh lengths on replay."""
     import torch
@@ -639,6 +643,8 @@ def test_decode_mhc_policy(monkeypatch, mode, choice, expected):
 
 
 @pytest.mark.parametrize("rows", [6, 48, 384])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_mhc_split_graph(rows):
     import torch
     from hcu_adapter.kernels.mhc_aiter import MhcAiterRuntime, load_provider
@@ -670,6 +676,7 @@ def test_decode_mhc_split_graph(rows):
 
 
 @pytest.mark.parametrize("m", [6, 12, 16, 48])
+@pytest.mark.hcu
 def test_decode_scaled_mm_tiles(m):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec
@@ -694,14 +701,30 @@ def test_decode_scaled_mm_tiles(m):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = run()
+            native = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
         for _ in range(2):
             sa.uniform_(generator=gen)
             graph.replay()
             ref = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
-            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            torch.testing.assert_close(out, native, rtol=0, atol=0)
+            # Different Triton tiles can round the last BF16 bit differently.
+            # Keep Graph parity exact and audit every discrepant eager value
+            # against an independent FP64 dot product and both scales.
+            eager = run()
+            eps = torch.finfo(ref.dtype).eps
+            torch.testing.assert_close(native, ref, rtol=eps, atol=0)
+            torch.testing.assert_close(eager, ref, rtol=eps, atol=0)
+            i, j = torch.where((native != ref) | (eager != ref))
+            if i.numel():
+                lhs = a.view(torch.uint8)[i].view(a.dtype).double()
+                rhs = b.view(torch.uint8)[j].view(b.dtype).double()
+                exact = (lhs * rhs).sum(1) * sa[i, 0].double() * sb[j, 0].double()
+                for value in (native, eager, ref):
+                    torch.testing.assert_close(value[i, j].double(), exact, rtol=eps, atol=0)
 
 
 @pytest.mark.parametrize("n", [512, 1024, 2048])
+@pytest.mark.hcu
 def test_decode_compressor_graph(n):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec
@@ -772,6 +795,8 @@ def test_decode_wo_a_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize("rows", [5, 6, 12, 48, 49])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_decode_wo_a_graph(rows):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec

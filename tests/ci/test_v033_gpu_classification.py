@@ -29,6 +29,26 @@ class HardwareClassificationTests(unittest.TestCase):
                     if other != tier:
                         self.assertNotIn(path, runner.test_files(other))
 
+    def test_hy4_dfly_gpu_modules_reach_gfx938(self):
+        files = runner.test_files('device-gfx938')
+        other = runner.test_files('device') + runner.test_files('portable')
+        for name in ('fused_routing_padding', 'native_activation_hint',
+                     'persistent_native_activation'):
+            path = f'tests/vllm033/test_hy4_{name}_gpu.py'
+            with self.subTest(path=path):
+                self.assertEqual(files.count(path), 1)
+                self.assertNotIn(path, other)
+
+    def test_external_assets_require_explicit_inputs(self):
+        for name, key in runner.EXTERNAL_INPUTS.items():
+            tier = 'portable' if key == 'HY4_PD_PROXY_PATH' else 'device-gfx938'
+            with self.subTest(name=name):
+                self.assertNotIn(name, runner.selected_files(tier, {}))
+                self.assertIn(name, runner.selected_files(tier, {key: '1'}))
+                self.assertNotIn(name, runner.test_files('device'))
+                if tier == 'device-gfx938':
+                    self.assertNotIn(name, runner.test_files('portable'))
+
     def test_workspace_and_masked_experts_are_native_contracts(self):
         for name in ('test_hy4_prefill_workspace_gpu.py', 'test_minimax31_ll_gpu.py'):
             with self.subTest(name=name):

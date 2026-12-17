@@ -4,6 +4,8 @@ import torch
 
 from test_hy4_fused_routing import config, owned, tree
 
+pytestmark = [pytest.mark.hcu, pytest.mark.gfx938]
+
 
 @pytest.mark.parametrize('rows', [48, 66])
 @torch.inference_mode()

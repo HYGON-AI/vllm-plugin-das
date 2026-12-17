@@ -10,8 +10,12 @@ import pytest
 import torch
 from safetensors import safe_open
 
-pytestmark = pytest.mark.skipif(os.getenv('RUN_HCU_HY4_IHC_GPU') != '1',
-                               reason='explicit HCU component run required')
+pytestmark = [
+    pytest.mark.hcu,
+    pytest.mark.model,
+    pytest.mark.skipif(os.getenv('RUN_HCU_HY4_IHC_GPU') != '1',
+                       reason='explicit HCU component run required'),
+]
 
 
 @pytest.fixture(scope='module', params=[0, 37])

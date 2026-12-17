@@ -111,6 +111,24 @@ def pytest_sessionfinish(session, exitstatus):
     _verify_installed_modules()
 
 
+def _check_plugin_origin(module, root_override=None):
+    path = Path(module.__file__).resolve()
+    # Collection can prepend a source tree with its own egg-info. In installed
+    # CI use the wheel RECORD captured before collection, even with an override.
+    owned = _OWNERS.get('hcu_vllm_das')
+    if owned is not None:
+        assert path in owned, f'{path} is not owned by the installed Plugin'
+    if root_override is not None or owned is None:
+        root = (root_override if root_override is not None else
+                metadata.distribution('hcu-vllm-das-plugin').locate_file(''))
+        assert path.is_relative_to(Path(root).resolve()), (path, root)
+    return path
+
+
+def check_plugin_origin():
+    return _check_plugin_origin
+
+
 def shared_fp8_selected_ops(monkeypatch):
     from hcu_adapter.bridges.vllm_input_quant_lightop import _wrap
     from vllm.model_executor.layers.quantization import input_quant_fp8 as module
@@ -135,6 +153,7 @@ def shared_fp8_selected_ops(monkeypatch):
 
 
 # The installed-origin probes import this file with python -S. Register the
-# device-test fixture only when pytest is already running.
+# device-test fixtures only when pytest is already running.
 if "pytest" in sys.modules:
+    check_plugin_origin = sys.modules["pytest"].fixture(scope="session")(check_plugin_origin)
     shared_fp8_selected_ops = sys.modules["pytest"].fixture(shared_fp8_selected_ops)

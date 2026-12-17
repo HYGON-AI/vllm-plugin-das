@@ -308,8 +308,6 @@ class NativeBufferContract:
 
 @pytest.mark.parametrize("clean_before_dispatch", [False, True])
 def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_before_dispatch):
-    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
-    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     import torch
     from hcu_vllm_das.moe.channel_fp8_prepare import HcuChannelFP8LLPrepareAndFinalize
     from vllm.config import VllmConfig
@@ -338,8 +336,6 @@ def test_auto_cleans_shared_ll_buffer_once_per_forward_with_actual_topk(clean_be
 
 
 def test_auto_rejects_cleanup_abi_without_dispatch_topk():
-    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
-    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     from hcu_vllm_das.moe.channel_fp8_prepare import (
         ChannelFP8PrepareError, HcuChannelFP8LLPrepareAndFinalize,
     )
@@ -373,8 +369,6 @@ def test_channel_fp8_auto_rejects_non_linear_placement_before_prepare(requested,
 @pytest.mark.parametrize("tokens", [None, 5, 7])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
 def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens, mode, inplace):
-    pytest.importorskip("hcu_vllm_das.quantization.dsv4_channel_fp8")
-    pytest.importorskip("hcu_vllm_das.moe.channel_fp8_prepare")
     import torch
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig, FusedMoEParallelConfig,

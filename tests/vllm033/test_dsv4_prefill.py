@@ -383,6 +383,8 @@ def test_idle_pcp_rank_skips_empty_attention_only():
 
 
 @pytest.mark.parametrize("rows,columns", [(256, 1024), (4096, 8192), (2304, 12800), (4096, 24576)])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_v4_mqa_window_scores(rows, columns):
     import torch
     if not torch.cuda.is_available() or not torch.version.hip or not getattr(
@@ -427,6 +429,8 @@ def test_flash_ht_does_not_replace_native_permutation():
     assert native.__code__ is flash.__code__ is core.deepgemm_moe_permute.__code__
 
 
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_v4_ht_physical_scatter_activation_and_gather():
     import torch
     if not torch.cuda.is_available() or not torch.version.hip or not getattr(
@@ -504,6 +508,8 @@ def test_flash_ht_uses_core_shared_stream(monkeypatch):
 
 
 @pytest.mark.parametrize("k", [4096, 2048])
+@pytest.mark.hcu
+@pytest.mark.gfx938
 def test_v4_ht_packed_gemm(k):
     import torch
     if not torch.cuda.is_available() or not torch.version.hip or not getattr(
@@ -613,6 +619,7 @@ def test_v4_zeroing_chunk_coverage(chunks):
     assert (count - 1) * width < chunks * 1024 <= count * width
 
 
+@pytest.mark.hcu
 def test_v4_zeroing_masks_mixed_pages():
     import torch
     from vllm.v1.worker.utils import KVBlockZeroer

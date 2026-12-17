@@ -90,11 +90,18 @@ def test_actual_fp8_wo_b_consumes_identical_values(rows, native_config):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = candidate()
+            # Compare both layouts under the same execution mode. The FP8
+            # consumer can round differently in Graph and eager execution.
+            native_captured = layout._O_PROJ(owner, x, None)
         for magnitude in (0., .1, 8.):
             x.normal_().mul_(magnitude)
             graph.replay()
+            torch.testing.assert_close(captured, native_captured, rtol=0, atol=0)
             expected = layout._O_PROJ(owner, x, None)
-            torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+            torch.testing.assert_close(candidate(), expected, rtol=0, atol=0)
+            # Bound Graph/eager drift independently to one BF16 spacing.
+            torch.testing.assert_close(native_captured, expected,
+                                       rtol=torch.finfo(expected.dtype).eps, atol=0)
 
 
 @pytest.mark.parametrize('rows', [128, 256])

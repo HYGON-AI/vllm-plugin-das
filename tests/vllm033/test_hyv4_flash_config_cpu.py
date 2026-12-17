@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import sysconfig
+import site
 import tempfile
 
 import pytest
@@ -21,7 +21,9 @@ import pytest
 def test_installed_hyv4_flash_config(case):
     script = str(Path(__file__).resolve())
     bootstrap = (
-        f"import runpy,sys;sys.path.insert(0,{sysconfig.get_path('purelib')!r});"
+        # A system-site-packages venv installs the Plugin locally but inherits
+        # Core and pytest. Preserve that order without running startup hooks.
+        f"import runpy,sys;sys.path.extend({site.getsitepackages()!r});"
         f"sys.argv=[{script!r},{case!r}];"
         f"runpy.run_path({script!r},run_name='__main__')"
     )

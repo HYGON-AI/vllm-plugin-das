@@ -6,6 +6,8 @@ import torch
 from hcu_vllm_das.hy4_ll_experts import native_activation_ops
 from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops
 
+pytestmark = [pytest.mark.hcu, pytest.mark.gfx938]
+
 
 @pytest.mark.parametrize('amplitude', [1., 5.])
 @pytest.mark.parametrize('limit', [10., 5.])

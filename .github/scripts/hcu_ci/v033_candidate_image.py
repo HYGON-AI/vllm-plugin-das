@@ -25,7 +25,11 @@ ADAPTER_SEAMS = ('kernels/pcp_fork.py', 'fp4_indexer.py', 'v41_fp8_indexer.py',
                  'ct_w4a8_registration.py', 'dsv41_activation.py',
                  'dsv41_channel_fp8.py', 'dsv41_dspark_registration.py',
                  'kernels/pcp_dspark.py', 'hcu_config.py',
-                 'kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py')
+                 'kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py',
+                 'operator_contracts.py', 'bridges/vllm_dsv41/replay.py',
+                 'bridges/vllm_all2all.py')
+INFRA_SEAMS = ('infra/kill_switch.py', 'infra/runtime_lifecycle.py',
+               'infra/native_namespace.py', 'infra/mapped_host_dtk.py')
 RELOCATED_ADAPTER_SEAMS = {
     'fp4_indexer.py': 'features/dsv41/fp4_indexer.py',
     'v41_fp8_indexer.py': 'features/dsv41/v41_fp8_indexer.py',
@@ -185,8 +189,9 @@ def adapter_seams(payload, new_layout=None):
     if new_layout is None:
         new_layout = ('hcu_adapter/infra.py' in payload or any(
             name.startswith('hcu_adapter/infra/') for name in payload))
+    required = ADAPTER_SEAMS + (INFRA_SEAMS if new_layout else ())
     seams = {name: 'hcu_adapter/' + (RELOCATED_ADAPTER_SEAMS.get(name, name)
-                                   if new_layout else name) for name in ADAPTER_SEAMS}
+                                   if new_layout else name) for name in required}
     missing = [path for path in seams.values() if path not in payload]
     if missing:
         raise CandidateError('Adapter lacks required recorded interfaces: ' + ', '.join(missing))
@@ -297,6 +302,45 @@ def architectures(binary, runner=subprocess.run):
     return targets
 
 
+def verified_record(name, distribution):
+    raw = distribution.read_text('RECORD')
+    if not raw:
+        raise CandidateError('installed ' + name + ' lacks RECORD')
+    seen = set()
+    hashed = set()
+    for filename, digest, size in csv.reader(io.StringIO(raw)):
+        if filename in seen:
+            raise CandidateError('duplicate installed RECORD member')
+        seen.add(filename)
+        if digest:
+            payload = Path(distribution.locate_file(filename)).read_bytes()
+            actual = 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b'=').decode()
+            if digest != actual or size != str(len(payload)):
+                raise CandidateError('installed ' + name + ' RECORD differs: ' + filename)
+            hashed.add(filename)
+    return hashed, dict(verified=len(hashed), record_sha256=hashlib.sha256(raw.encode()).hexdigest())
+
+
+def check_adapter():
+    """Check the shared runner image before Plugin installation or collection."""
+    from importlib import metadata
+
+    owners = [d for d in metadata.distributions()
+              if re.sub(r'[-_.]+', '-', d.metadata.get('Name', '').lower()) == 'hcu-adapter']
+    if len(owners) != 1:
+        raise CandidateError('installed hcu-adapter requires one distribution owner')
+    adapter = owners[0]
+    hashed, record = verified_record('hcu-adapter', adapter)
+    # Release tests import infra directly, even when a provider supports legacy layouts.
+    try:
+        seams = adapter_seams(hashed, new_layout=True)
+        adapter_catalog(Path(adapter.locate_file(seams['hcu_config.py'])).read_bytes())
+    except CandidateError as error:
+        raise CandidateError('hcu-adapter ' + adapter.version + ': ' + str(error)
+                             + '. Qualify a matching Adapter/sgl-kernel image.') from error
+    return dict(version=adapter.version, record=record, device_qualified=False)
+
+
 def inspect_image(expected=None):
     # Installed-runtime inspection runs inside the CPython 3.12 image. The
     # download/RECORD preparation path must also load on Python 3.6 builders.
@@ -315,25 +359,7 @@ def inspect_image(expected=None):
     records = {}
     recorded_payloads = {}
     for name, distribution in [('vllm', core), ('hcu-adapter', adapter), ('sgl-kernel', kernel)]:
-        raw = distribution.read_text('RECORD')
-        if not raw:
-            raise CandidateError('installed ' + name + ' lacks RECORD')
-        count = 0
-        seen = set()
-        hashed = set()
-        for filename, digest, size in csv.reader(io.StringIO(raw)):
-            if filename in seen:
-                raise CandidateError('duplicate installed RECORD member')
-            seen.add(filename)
-            if digest:
-                payload = Path(distribution.locate_file(filename)).read_bytes()
-                actual = 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b'=').decode()
-                if digest != actual or size != str(len(payload)):
-                    raise CandidateError('installed ' + name + ' RECORD differs: ' + filename)
-                hashed.add(filename)
-                count += 1
-        records[name] = dict(verified=count, record_sha256=hashlib.sha256(raw.encode()).hexdigest())
-        recorded_payloads[name] = hashed
+        recorded_payloads[name], records[name] = verified_record(name, distribution)
     if expected is not None:
         owners = {'vllm': core, 'hcu-adapter': adapter, 'sgl-kernel': kernel}
         wheels = expected.get('wheels', [])
@@ -368,13 +394,15 @@ def inspect_image(expected=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['prepare', 'inspect'])
+    parser.add_argument('command', choices=['prepare', 'inspect', 'check-adapter'])
     parser.add_argument('--context', type=Path)
     parser.add_argument('--expected', type=Path)
     args = parser.parse_args()
     if args.command == 'prepare' and args.context is None:
         parser.error('prepare requires --context')
-    if args.command == 'inspect' and sys.flags.no_site:
+    if args.command == 'check-adapter' and args.expected:
+        parser.error('--expected requires full image inspection')
+    if args.command in ('inspect', 'check-adapter') and sys.flags.no_site:
         # The image uses system Python. Add its package directories without
         # executing .pth or sitecustomize (Adapter bootstrap probes Torch).
         import sysconfig
@@ -382,6 +410,9 @@ def main():
             path = sysconfig.get_path(key)
             if path not in sys.path:
                 sys.path.append(path)
+    if args.command == 'check-adapter':
+        print(json.dumps(check_adapter(), sort_keys=True))
+        return
     expected = json.loads(args.expected.read_text()) if args.expected else None
     report = prepare(args.context, os.environ) if args.command == 'prepare' else inspect_image(expected)
     print(json.dumps(report, sort_keys=True))

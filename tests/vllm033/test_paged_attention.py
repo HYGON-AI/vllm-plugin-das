@@ -62,6 +62,26 @@ def test_prefill_is_forwarded_without_reindexing():
     assert run_paged_attention(lambda **kw: kw, arguments) == arguments
 
 
+@pytest.mark.parametrize("layout", ("bhsd", "bshd"))
+@pytest.mark.parametrize("dtype,cache_dtype,page,gather", [
+    (torch.float16, torch.float8_e5m2, 64, True),
+    (torch.bfloat16, torch.float8_e5m2, 64, False),
+    (torch.float16, torch.float8_e4m3fn, 64, False),
+    (torch.float16, torch.float8_e5m2, 32, False),
+])
+def test_paged_prefill_gather_scope(monkeypatch, layout, dtype, cache_dtype, page, gather):
+    from hcu_vllm_das.attention import paged_attention as pa
+
+    shape = (2, 1, page, 64) if layout == "bhsd" else (2, page, 1, 64)
+    query = torch.empty(2, 4, 64, dtype=dtype)
+    args = dict(q=query, k=torch.empty(shape, dtype=cache_dtype),
+                v=torch.empty(shape, dtype=cache_dtype), out=torch.empty_like(query),
+                layout=layout, block_table=object(), max_seqlen_q=2)
+    monkeypatch.setattr(pa, "_run_gathered_fallback", lambda vendor, kw: (True, kw["out"]))
+    routed, output = pa.run_paged_attention(lambda **kw: (False, kw["out"]), args)
+    assert routed is gather and output is args["out"]
+
+
 def test_incompatible_page_strides_are_rejected_without_cache_copy():
     from hcu_vllm_das.attention.paged_attention import run_paged_attention
 
@@ -228,8 +248,12 @@ class _CPUBackedCudaCache(torch.Tensor):
 
 
 @pytest.mark.parametrize('layout', ['bhsd', 'bshd'])
-@pytest.mark.parametrize('arch', ['gfx928', 'gfx936:sramecc+:xnack-', 'gfx938', 'gfx950'])
-def test_e5m2_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch):
+@pytest.mark.parametrize('arch', ['gfx928', 'gfx936:sramecc+:xnack-', 'gfx92a', 'gfx938', 'gfx950'])
+@pytest.mark.parametrize('dtype,targets', [
+    (torch.float8_e5m2, ('gfx928', 'gfx936')),
+    (torch.float8_e4m3fn, ('gfx92a', 'gfx938')),
+])
+def test_fp8_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch, dtype, targets):
     from hcu_vllm_das.attention import paged_attention
 
     paged_attention._cache_arch.cache_clear()
@@ -243,7 +267,7 @@ def test_e5m2_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch):
     monkeypatch.setattr(torch.cuda, 'get_device_properties', properties)
     shape = (3, 2, 64, 64) if layout == 'bhsd' else (3, 64, 2, 64)
     # Packed K/V pages expose a dense virtual view with doubled page IDs.
-    key = torch.empty((6, *shape[1:]), dtype=torch.float8_e5m2)[::2]
+    key = torch.empty((6, *shape[1:]), dtype=dtype)[::2]
     key = key.as_subclass(_CPUBackedCudaCache)
     table = torch.tensor([[2], [1]], dtype=torch.int32)
     kwargs = dict(q=torch.empty(2, 4, 64), k=key, v=key,
@@ -263,7 +287,7 @@ def test_e5m2_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch):
         return 'vendor'
 
     monkeypatch.setattr(paged_attention, 'run_stride_aware_paged_attention', stride)
-    expected = 'vendor' if arch.split(':')[0] in ('gfx928', 'gfx936') else 'stride'
+    expected = 'vendor' if arch.split(':')[0] in targets else 'stride'
     assert paged_attention.run_paged_attention(vendor, kwargs) == expected
     assert paged_attention.run_paged_attention(vendor, kwargs) == expected
     assert calls == [expected, expected]
@@ -271,8 +295,8 @@ def test_e5m2_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch):
     paged_attention._cache_arch.cache_clear()
 
 
-@pytest.mark.parametrize('kind', ['cpu', 'e4m3', 'page32', 'unequal', 'prefill'])
-def test_e5m2_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
+@pytest.mark.parametrize('kind', ['cpu', 'bf16', 'page32', 'unequal', 'prefill'])
+def test_fp8_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
     from hcu_vllm_das.attention.paged_attention import run_paged_attention
 
     def unexpected(*args, **kwargs):
@@ -280,7 +304,7 @@ def test_e5m2_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
 
     monkeypatch.setattr(torch.cuda, 'get_device_properties', unexpected)
     page = 32 if kind == 'page32' else 64
-    dtype = torch.float8_e4m3fn if kind == 'e4m3' else torch.float8_e5m2
+    dtype = torch.bfloat16 if kind == 'bf16' else torch.float8_e5m2
     key = torch.empty(3, page, 2, 64, dtype=dtype)
     if kind != 'cpu':
         key = key.as_subclass(_CPUBackedCudaCache)

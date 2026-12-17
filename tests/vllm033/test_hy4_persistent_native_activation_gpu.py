@@ -5,6 +5,8 @@ import torch
 from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops
 from hcu_vllm_das.moe.hy4_native_activation import quantize
 
+pytestmark = [pytest.mark.hcu, pytest.mark.gfx938]
+
 
 @pytest.mark.parametrize('capacity,amplitude,stride', [(1024, 1., 1), (1152, 5., 2)])
 @torch.inference_mode()

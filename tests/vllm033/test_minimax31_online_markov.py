@@ -174,6 +174,7 @@ def _check_sampling(embedding, projection, monkeypatch, *, batch=16):
 
 
 @pytest.mark.hcu
+@pytest.mark.gfx938
 def test_online_markov_route_and_changed_input_graph(device, monkeypatch):
     rng = torch.Generator(device=device).manual_seed(42)
     weights = [
@@ -184,6 +185,7 @@ def test_online_markov_route_and_changed_input_graph(device, monkeypatch):
 
 
 @pytest.mark.hcu
+@pytest.mark.gfx938
 @torch.inference_mode()
 def test_online_markov_falls_back_to_native_loop(device, monkeypatch):
     weight = torch.zeros((128, 256), device=device, dtype=torch.bfloat16)

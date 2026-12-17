@@ -6,8 +6,9 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.hcu
 
-@pytest.mark.hcu
+
 @pytest.mark.parametrize('partner,capability,trigger', [
     ('das_hcu_hy4_dfly', 'hy4-dfly', 'explicit'),
     ('das_hcu_hyv4_flash_model', 'hyv4-flash-model', 'explicit'),

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import sysconfig
+import site
 
 import pytest
 
@@ -30,7 +30,7 @@ def _run(case):
         # Adapter's installed sitecustomize can import Torch before this file.
         # Skip startup hooks to measure imports made by discovery itself.
         bootstrap = (
-            f"import runpy,sys; sys.path.insert(0, {sysconfig.get_path('purelib')!r}); "
+            f"import runpy,sys; sys.path.extend({site.getsitepackages()!r}); "
             f"sys.argv = [{script!r}, {case!r}]; "
             f"runpy.run_path({script!r}, run_name='__main__')"
         )

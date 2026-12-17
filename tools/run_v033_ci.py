@@ -28,6 +28,13 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 DEVICE_TIERS = ('device', 'device-gfx938')
+MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_online_markov.py',
+                      'tests/vllm033/test_dsv4_decode.py',
+                      'tests/vllm033/test_dsv4_prefill.py',
+                      'tests/vllm033/test_hy4_dfly_synthetic_config.py')
+HY4_GFX938_TESTS = ('tests/vllm033/test_hy4_fused_routing_padding_gpu.py',
+                    'tests/vllm033/test_hy4_native_activation_hint_gpu.py',
+                    'tests/vllm033/test_hy4_persistent_native_activation_gpu.py')
 INT8_DEVICE_TESTS = ('tests/vllm033/test_aiter_int8_public_hcu.py',
                     'tests/vllm033/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm033/test_paged_attention_hcu.py',
@@ -62,6 +69,23 @@ def _has_hcu_contracts(path):
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
 
 
+EXTERNAL_INPUTS = {
+    'tests/vllm033/gfx938/test_v41_int8_projections.py': 'DSV41_W4A8_CHECKPOINT',
+    'tests/vllm033/gfx938/test_hy4_ihc_launch_gpu.py': 'RUN_HCU_HY4_IHC_GPU',
+    'tests/vllm033/test_hy4_standard_pd_proxy.py': 'HY4_PD_PROXY_PATH',
+}
+
+
+def selected_files(tier, environment):
+    """External assets are opt-in. Invalid configured paths must still fail."""
+    files = test_files(tier)
+    for name, key in EXTERNAL_INPUTS.items():
+        if name in files and not environment.get(key):
+            print(f'{tier}: {name} requires {key}', file=sys.stderr)
+            files.remove(name)
+    return files
+
+
 def test_files(tier):
     if tier == 'source':
         return SOURCE_TESTS
@@ -69,6 +93,8 @@ def test_files(tier):
     if tier == 'device-gfx938':
         directory = directory / 'gfx938'
     candidates = sorted(directory.glob('test_*.py'))
+    if tier != 'device-gfx938':
+        candidates = [p for p in candidates if p.relative_to(ROOT).as_posix() not in HY4_GFX938_TESTS]
     if tier == 'device':
         candidates.extend(sorted((directory / 'gfx936').glob('test_*.py')))
     if tier == 'device-gfx938':
@@ -76,7 +102,8 @@ def test_files(tier):
         # targets. Retain gfx938's own DeepGEMM suite as well.
         candidates.extend(ROOT / name for name in (
                           *INT8_DEVICE_TESTS, *ATTENTION_DEVICE_TESTS,
-                          *QWEN_DEVICE_TESTS, *DENSE_DEVICE_TESTS)
+                          *QWEN_DEVICE_TESTS, *DENSE_DEVICE_TESTS,
+                          *MIXED_GFX938_TESTS, *HY4_GFX938_TESTS)
                           if (ROOT / name).is_file())
     return [p.relative_to(ROOT).as_posix()
             for p in candidates
@@ -144,7 +171,7 @@ def main():
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--junit', type=Path, default=Path('v033-results.xml'))
     args = parser.parse_args()
-    files = test_files(args.tier)
+    files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
     if not files:
@@ -183,12 +210,13 @@ def main():
                         '--no-build-isolation', '--force-reinstall',
                         str(ROOT / 'adapter_extension')], env=environment, cwd=ROOT, check=True)
         if args.tier == 'portable':
+            environment.pop('HCU_DSV4_PEER_SOURCE', None)
             environment['VLLM_TARGET_ROOT'] = installed_root
             _run_public_selector_cases(environment)
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
-    marker_args = [] if args.tier == 'source' else [
-        '-m', 'hcu' if args.tier in DEVICE_TIERS else 'not hcu']
+    markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
+    marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
     result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *files, *marker_args,
         '--strict-markers', '--junitxml', str(args.junit.resolve()),
         '-o', 'xfail_strict=true', '-o', 'cache_dir=.pytest_cache/v033'], cwd=ROOT, env=environment)

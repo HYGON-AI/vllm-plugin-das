@@ -6,10 +6,13 @@ def standard_spec(tmp_path_factory):
     # Verification policy needs real metadata/config validation, not weights,
     # a tokenizer, a device runner or the site's channel-INT4 checkpoint.
     from vllm.config import ModelConfig, ParallelConfig
+    from vllm.plugins import load_general_plugins
     from vllm.transformers_utils.configs.hy_v4 import HYV4Config
     from hcu_vllm_das.models.hy_v4_flash.dfly_compat import install_compat
     from hcu_vllm_das.models.hy_v4_flash.dfly_config import HCUDFlySpeculativeConfig
 
+    # ParallelConfig queries platform health even when the sampler runs alone.
+    load_general_plugins()
     install_compat()
     root = tmp_path_factory.mktemp('hy4-synthetic-metadata')
     HYV4Config(
@@ -79,6 +82,7 @@ def test_synthetic_fractional_length_reaches_v2_sampler(standard_spec):
     assert sampler.synthetic_conditional_rates.tolist() == [1., 1., .5, 0., 0.]
 
 
+@pytest.mark.hcu
 def test_synthetic_fractional_length_v2_gpu_sampling(standard_spec):
     import torch
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
