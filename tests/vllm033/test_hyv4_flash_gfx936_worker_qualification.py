@@ -139,7 +139,7 @@ class WorkerQualificationTests(unittest.TestCase):
             with self.subTest(tp=tp, arch=arch, cu=cu):
                 parallel = SimpleNamespace(
                     prefill_context_parallel_size=1, decode_context_parallel_size=1)
-                # Only the added gfx936 path may read TP or import its gate.
+                # With HiSparse disabled only the gfx936 path needs the gate.
                 if arch == 'gfx936':
                     parallel.tensor_parallel_size = tp
                 props = SimpleNamespace(gcnArchName=arch, multi_processor_count=cu)
@@ -159,9 +159,30 @@ class WorkerQualificationTests(unittest.TestCase):
                     _install_hisparse_hook=lambda: None)
                 with patch.dict(sys.modules, {
                     'hy4_worker_fixture': ModuleType('hy4_worker_fixture'),
+                    'lightop.kvcache': None,  # optional HCU extension, not a CPU fixture
                     'hy4_worker_fixture.fullgraph_runner': (
                         runner if arch == 'gfx936' else None)}):
                     namespace['__init__'](owner)
+                self.assertEqual(owner._hcu_fp8_ds_mla_writer, arch == 'gfx936')
+                if arch == 'gfx938':
+                    parallel.tensor_parallel_size = tp
+                    cfg = SimpleNamespace(
+                        parallel_config=parallel,
+                        attention_config=SimpleNamespace(hisparse_config=object()),
+                        kv_transfer_config=SimpleNamespace(
+                            kv_connector='HCUHiSparseConnector',
+                            kv_connector_module_path=(
+                                'hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat')),
+                    )
+                    namespace['get_current_vllm_config'] = lambda: cfg
+                    owner.num_heads = 16
+                    with patch.dict(sys.modules, {
+                        'hy4_worker_fixture': ModuleType('hy4_worker_fixture'),
+                        'hy4_worker_fixture.fullgraph_runner': runner,
+                    }):
+                        namespace['__init__'](owner)
+                    self.assertEqual(owner._hcu_fp8_ds_mla_writer, (tp, cu) == (4, 64))
+                    self.assertEqual(owner._hcu_fp8_grouped_batch, (tp, cu) == (4, 64))
                 if expected is None:
                     self.assertIsNone(owner._hcu_small_head_device)
                 else:

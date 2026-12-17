@@ -229,7 +229,8 @@ def _make_residency_check(original, resolved_type):
         device_index = device.index if device.index is not None else torch.cuda.current_device()
         properties = torch.cuda.get_device_properties(device_index)
         arch = str(getattr(properties, "gcnArchName", "")).split(":", 1)[0]
-        if arch != "gfx936" or getattr(properties, "multi_processor_count", None) != 80:
+        if (arch, getattr(properties, "multi_processor_count", None)) not in {
+                ("gfx936", 80), ("gfx938", 64)}:
             return original(device, config)
 
         try:

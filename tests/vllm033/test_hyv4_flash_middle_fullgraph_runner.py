@@ -189,6 +189,26 @@ class RunnerTests(unittest.TestCase):
         )
         self.runner = self.runner_api.runner_class()(self.cfg, "cuda:0")
 
+    def test_hisparse_graph_matches_only_qualified_tp4_devices(self):
+        self.cfg.kv_transfer_config = NS(
+            kv_connector="HCUHiSparseConnector",
+            kv_connector_module_path="hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat",
+        )
+        self.cfg.attention_config = NS(hisparse_config=NS())
+        sys.modules["torch"].cuda.current_device = lambda: 0
+        with patch.object(self.runner_api, "check_health"):
+            for arch, cu, tp, expected in (
+                ("gfx938:sramecc+", 64, 4, True),
+                ("gfx936", 80, 4, True),
+                ("gfx938", 80, 4, False),
+                ("gfx936", 80, 8, False),
+                ("gfx938", 64, 8, False),
+            ):
+                with self.subTest(arch=arch, cu=cu, tp=tp):
+                    self.properties = NS(gcnArchName=arch, multi_processor_count=cu)
+                    self.cfg.parallel_config.tensor_parallel_size = tp
+                    self.assertEqual(self.runner_api.matches(self.cfg), expected)
+
     def test_middle_qualification_default_and_real_validators(self):
         self.assertTrue(self.runner_api.middle_scoring_enabled(self.cfg, "cuda:0"))
         self.assertEqual(self.properties_calls, ["cuda:0"])

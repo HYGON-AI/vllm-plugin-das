@@ -68,7 +68,15 @@ class TestHiSparseResidencyAdmission(unittest.TestCase):
             ("stock", 3, DRAFT), ("stock", 3, TARGET),
         ])
 
+    def test_gfx938_64cu_uses_provider_for_target_and_draft(self):
+        self.properties.gcnArchName = "gfx938:sramecc+"
+        self.properties.multi_processor_count = 64
+        self._assert_target_and_draft_geometry()
+
     def test_target_and_draft_use_exact_provider_geometry(self):
+        self._assert_target_and_draft_geometry()
+
+    def _assert_target_and_draft_geometry(self):
         with PLANNER.hisparse_residency_scope(self.cfg):
             self.check(self.device, TARGET)
             draft_cfg = SimpleNamespace(admitted=False)
