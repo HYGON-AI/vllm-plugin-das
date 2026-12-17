@@ -172,3 +172,11 @@ capacity_view.py 读取归档的最高实测并发档。假设每个请求的长
 compare_profiles.py --cards 16 接收多个客户工具格式的单 P result.json，按并发合并每档汇总。每请求输入量从 input_tpm / qpm 换算。未命中输入量直接使用工具逐轮计算再聚合的 uncached_input_tpm。只输出汇总字段。三个 profile 对应不同负载和吞吐门槛，不按它们的 RPS 比率推断同负载加速。另有直接提交 token ID 的诊断，与 chat 请求分开保留。
 
 同机 16 卡的正式版启动配置可参考 PCP16、EP16、TP1、40,960、MegaMoE、4 个 renderer worker 和关闭异步调度。其运行日志可确认 iHC 4/4 和静态 R16 权重路由映射融合。Flash 的两阶段 iHC 也使用 4 warps。正式版 256 个逻辑专家、272 个物理槽、77 层专家映射与 Flash 512 个逻辑专家、41 层专家不兼容。离线校准必须按模型和角色生成。正式版的 PCP producer 调度器只支持单 token，客户工具的 8-token 自检无法直接套用。保留原始客户自检与模型所属请求路径。
+
+## 单 P 的跨卡抵达时差与分段图实验
+
+prefill_steps.py 接收一轮 16 个 rank 的 trace 目录，匹配主 stream 的完整预填批次。p_arrivals.py 接收同一目录和目标 CSV，用通信序号、消息长度与类型匹配 16 卡的 collective。MegaMoE 按单轮内的层次顺序匹配。只有相同时基和完整对齐的数据可以计算。before_last_cpu_us 表示各卡 kernel 执行期间、最后一个参与者调用 HIP 前的平均时间。这个时间与其他流可能重叠，不能加总为端到端可消除的开销。
+
+256K 分词实验后的 5 个诊断批次里，545 次 AllGather 的各卡平均时长之和为 569.64 ms，其中 457.21 ms 在最后一张卡提交调用前。图回放可能降低各卡 CPU 提交时差，但还没有测出收益。原先的 PIECEWISE 只覆盖到 64，单条新增 4,729 个 token 时 PCP16 局部上限已达 296。pwide 与 pwideencode 分别对应 pfix 与 pencode 的服务，其余配置保持一致，客户工具不变。
+
+用 check_p_graph.py 加已安装的 pcp_manager.py 和 checked_p.json 执行 CPU 对照。522 个分片形状与 PCPManager 结果一致，515 条代表样例的额外补齐小于 4%。未覆盖任意尾块。127 实际 vLLM 参数检查通过，尚需确认设备上图捕获、回放、输出和性能。build_pgraph_stage.py 生成独立启动目录及文件哈希，控制器逐项比对，原启动目录保持不变。

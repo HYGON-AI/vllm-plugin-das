@@ -8,6 +8,8 @@ import signal
 import controller as ct
 
 CHOICES={
+   'pwide':('p','HY4_WIDE_P_GRAPH','1'),
+   'pwideencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pencode':('p','HY4_PARALLEL_PROMPT','1'),
    'dencode':('d','HY4_PARALLEL_PROMPT','1'),
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
@@ -68,7 +70,8 @@ def verified_prompt(path):
 def checked_stage(tag):
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
-    variants={'segment_dsegment_':'dsegment_stage',
+    variants={'trial_pwide_':'pgraph_stage', 'segment_pwideencode_':'pgraph_stage',
+              'segment_dsegment_':'dsegment_stage',
               'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
               'trial_pcompact_':'render_stage'}
@@ -124,6 +127,8 @@ def setup(choice,bucket):
             opts['TOKENIZERS_PARALLELISM']='false'
     elif role=='d' and choice in ('ddpshm','dpacked','dsplit'):
         opts['PYTHONPATH']=str(inventory())+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
+    if choice=='pwideencode':
+        opts['HY4_WIDE_P_GRAPH']='1'
     if role=='p':
         combined=choice in ('pcompact','ppacked')
         opts['PYTHONPATH']=str(inventory(fix=True,combined=combined))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'

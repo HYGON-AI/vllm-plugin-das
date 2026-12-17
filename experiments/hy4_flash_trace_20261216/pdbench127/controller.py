@@ -259,6 +259,9 @@ def run_role(mode,name,buckets,options,hold):
                 declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
         if options.get('HY4_RENDER_THREADS')=='4':
             declared.extend(['--renderer-num-workers', '4'])
+        if options.get('HY4_WIDE_P_GRAPH')=='1':
+            from p_graph_policy import wide_argv
+            declared=wide_argv(declared)
         if options.get('HY4_D_GRAPH_TRIAL')=='1':
             from graph_policy import graph_argv
             declared=graph_argv(declared)
