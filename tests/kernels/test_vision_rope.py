@@ -118,3 +118,34 @@ def test_vision_rope_oot_dispatch(
         op._apply_vision_rope = paths["fused"]
         op(x, table, table)
         assert [path for path, spy in paths.items() if spy.called] == [expected_path]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
+@torch.inference_mode()
+def test_vision_rope_flash_attn_reference():
+    """Measure drift against the actual HIP reference without a tolerance gate."""
+    from vllm_hcu.platforms.hcu import on_gfx946
+
+    if not on_gfx946():
+        pytest.skip("requires gfx946")
+    rotary = pytest.importorskip(
+        "flash_attn.ops.triton.rotary", reason="FlashAttention rotary unavailable"
+    )
+    from vllm_hcu.ops.vision_rope import HcuApplyRotaryEmb
+
+    gen = torch.Generator(device="cuda").manual_seed(687)
+    x = torch.randn(
+        2, 784, 16, 72, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    angles = torch.randn(784, 36, device="cuda", generator=gen)
+    cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
+    reference = rotary.apply_rotary(x, cos, sin, interleaved=False)
+    actual = HcuApplyRotaryEmb._apply_vision_rope(x, cos, sin)
+    assert actual.shape == reference.shape == x.shape
+    assert actual.dtype == reference.dtype == x.dtype
+    delta = (actual.float() - reference.float()).abs()
+    assert torch.isfinite(delta).all()
+    print(
+        f"Vision RoPE vs FlashAttention: changed={delta.count_nonzero().item()}"
+        f"/{delta.numel()} max_abs={delta.max().item()} mean_abs={delta.mean().item()}"
+    )

@@ -626,6 +626,14 @@ def _resolve_glm53_pcp_mtp_sync(
     return enabled
 
 
+class _ResolvedHcuPayload(dict):
+    """Mark the validated HCU mapping without adding fields or hash inputs.
+
+    Pickle and vLLM's replace() preserve the nested value of additional_config.
+    Plain user dictionaries, including JSON round trips, remain requests.
+    """
+
+
 def apply_qwen3_vl_master(feature_config: HcuFeatureConfig) -> HcuFeatureConfig:
     """Gate explicit requests, leaving unset switches for environment resolution."""
     from vllm_hcu.platforms.envs import custom_ops_enabled
@@ -653,9 +661,8 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     _validate_dspark_pd_scope(vllm_config)
     feature_config = get_hcu_config(vllm_config)
     incoming_feature_config = feature_config
-    # A boolean in public additional_config can be an explicit request. Only
-    # a validated VllmConfig (including its pickled worker copy) is frozen.
-    frozen = getattr(vllm_config, "_vllm_hcu_qwen3_vl_resolved", False) is True
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    frozen = isinstance(additional.get("hcu"), _ResolvedHcuPayload)
     if not frozen:
         feature_config = apply_qwen3_vl_master(feature_config)
     feature_config = _normalize_dspark_draft_deepep_topology(
@@ -853,8 +860,10 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
                 "KernelConfig.moe_backend must match 'deep_gemm'; got "
                 f"{upstream_backend!r}"
             )
-    # Keep provenance out of user-supplied fields and compilation cache keys.
-    vllm_config._vllm_hcu_qwen3_vl_resolved = True
+    # vLLM replace() treats every attribute in vars(config) as a dataclass
+    # field. Keep provenance inside our own sidecar, only after validation.
+    additional = vllm_config.additional_config
+    additional["hcu"] = _ResolvedHcuPayload(additional["hcu"])
     return feature_config
 
 

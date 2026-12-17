@@ -2401,6 +2401,52 @@ def test_qwen3_vl_switch_request_reuse(monkeypatch, masters, entry, explicit):
         assert all(getattr(fresh_policy, name) is False for name in names)
 
 
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
+    from vllm.config.utils import config, replace
+
+    # Use the real Pydantic constructor and vLLM copy helpers without weights.
+    @config
+    class Config:
+        additional_config: dict
+        model_config: object
+        compilation_config: object
+        parallel_config: object
+        scheduler_config: object
+        speculative_config: object
+        kernel_config: object
+        kv_transfer_config: object
+
+        def __post_init__(self):
+            patch_vllm_config.validate_and_update_hcu_config(self)
+
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    model = _FakeModelConfig(_FakeHFConfig("vision"))
+    model.architectures = ["Qwen3VLForConditionalGeneration"]
+    model.is_multimodal_model = True
+    request = {"hcu": dict.fromkeys(names, True)}
+    inputs = _validation_config(HcuFeatureConfig())
+    inputs.additional_config = request
+    inputs.model_config = model
+    parent = Config(**vars(inputs))
+    key = _vllm_hash(parent.additional_config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+    text = _FakeHFConfig("text")
+    text.architectures = ["Qwen3ForCausalLM"]
+    for clone in (replace(parent), VllmConfig.with_hf_config(parent, text)):
+        policy = patch_vllm_config.validate_and_update_hcu_config(clone)
+        assert all(getattr(policy, name) is (master == "1") for name in names)
+        assert _vllm_hash(clone.additional_config) == key
+        assert _vllm_hash(parent.additional_config) == key
+    # Replacing the payload with public input starts a new request.
+    fresh = replace(parent, additional_config=request)
+    fresh_policy = get_hcu_config(fresh)
+    assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
+    assert request == {"hcu": dict.fromkeys(names, True)}
+
+
 @pytest.mark.parametrize("master", ["0", "1"])
 def test_qwen3_vl_switch_retention_and_retry(monkeypatch, master):
     module = _make_arg_utils_module()
