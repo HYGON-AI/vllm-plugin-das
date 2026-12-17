@@ -389,8 +389,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def shutdown(self):
         if registration := getattr(self, '_registration', None):
-            registration.close()
+            # Keep sender/receiver loops alive until their completion callbacks
+            # release every write grant. On timeout leave storage registered.
             self._grant_state = _GrantState.CLOSED
+            registration.drain(timeout=min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT))
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -981,6 +983,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if command.engine != self.engine_id:
             await respond(fence.Reply('unknown', ticket))
         elif command.operation == 'open':
+            if self._grant_state is _GrantState.CLOSED and ticket != fence.CLEANUP_OFFER:
+                await respond(fence.Reply('refused', ''))
+                return
             await respond(self._grants.issue(command.data, self._registration,
                                              cleanup_only=ticket == fence.CLEANUP_OFFER))
         elif command.operation == 'cancel':

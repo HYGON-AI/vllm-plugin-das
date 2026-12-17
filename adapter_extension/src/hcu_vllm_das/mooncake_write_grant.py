@@ -112,7 +112,7 @@ class Registration:
     """Interlock registration changes on the main thread with transport workers."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.active = 0
         self.open = True
 
@@ -126,6 +126,16 @@ class Registration:
     def release(self):
         with self.lock:
             self.active -= 1
+            if not self.active:
+                self.lock.notify_all()
+
+    def drain(self, timeout):
+        """Permanently stop admission and wait for confirmed write completions."""
+        with self.lock:
+            self.open = False
+            if not self.lock.wait_for(lambda: not self.active, timeout=timeout):
+                raise RuntimeError(
+                    f'{self.active} Mooncake write grants are not drained; keeping KV storage registered')
 
     def close(self):
         with self.lock:

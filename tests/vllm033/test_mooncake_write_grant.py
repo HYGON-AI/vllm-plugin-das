@@ -369,6 +369,48 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('complete', [True, False])
+def test_shutdown_stops_admission_before_draining_writes(cpu_sender, monkeypatch, complete):
+    async def run():
+        worker = cpu_sender
+        worker.async_zmq_ctx = object()
+        worker._sender_executor = Mock()
+        worker.device_kv_caches = storage = object()
+        registration = worker._registration
+        assert registration.acquire()
+        native = Mock()
+        monkeypatch.setattr(m.core.MooncakeConnectorWorker, 'shutdown', native)
+        monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 5 if complete else 0)
+        stop = asyncio.create_task(asyncio.to_thread(worker.shutdown))
+        try:
+            while registration.open and not stop.done():
+                await asyncio.sleep(0.001)
+            assert not registration.open
+            assert not registration.acquire()
+            native.assert_not_called()
+            worker._sender_executor.shutdown.assert_not_called()
+            if complete:
+                assert not stop.done()
+                registration.release()
+                await stop
+                native.assert_called_once()
+                worker._sender_executor.shutdown.assert_called_once_with(wait=True)
+            else:
+                with pytest.raises(RuntimeError, match='not drained'):
+                    await stop
+                assert registration.active == 1 and worker.device_kv_caches is storage
+                native.assert_not_called()
+                worker._sender_executor.shutdown.assert_not_called()
+                assert not registration.acquire()
+        finally:
+            if registration.active:
+                registration.release()
+            await asyncio.gather(stop, return_exceptions=True)
+            del worker.async_zmq_ctx
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
 def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
     w = cpu_sender
     w.seen_base_addresses, w._kv_data_lens = [123], [4096]
