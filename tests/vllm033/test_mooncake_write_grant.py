@@ -549,18 +549,25 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
         # The real plugin rejects bad at projection. The backend emits no
         # descriptors for noop and exactly one for writer.
         await record_sender_pages(w, bad=[[1], [3]], writer=[[1]], noop=[[1]])
-        async def native_plan(_, ready, *_args):
-            if any(req == 'writer' for req, _ in ready):
-                return [123], [456], [8], [], None
-            return [], [], [], [], None
+        # Exercise the vectorized planner itself. One real region, one
+        # malformed source, and one empty destination for the no-op.
+        def region(base):
+            return SimpleNamespace(layer_name='layer', group_index=0,
+                                   kv_block_len=8, block_len=8, base_addr=base)
+
+        w._prepare_transfer_regions = lambda _: (
+            [region(115)], m.PeerRegions([region(440)], 1), None)
+        w._cache_page_count = lambda name: 4
+        w._get_sender_transfer_plan = lambda **kwargs: (True, 0, 0, 8)
+        w.kv_cache_config.transfer_groups = [SimpleNamespace(kv_cache_spec=None)]
 
         def fail_write(remote, src, dst, sizes):
             assert (src, dst, sizes) == ([123], [456], [8])
             return -1
 
-        monkeypatch.setattr(m.core.MooncakeConnectorWorker, '_build_transfer_params', native_plan)
         w._send_blocks = fail_write
         reqs = {r: (r, [[2]]) for r in ('bad', 'writer', 'noop', 'waiting')}
+        reqs['noop'] = ('noop', [[]])
         meta = m.core.MooncakeXferMetadata('host', 1, 1, 0, reqs, [], [], [])
         encoded = wire_commit(w, meta)
         ticket = msgspec.msgpack.decode(encoded, type=m.fence.Command).ticket

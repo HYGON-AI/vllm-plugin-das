@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import httpx
 import msgspec
+import numpy as np
 import torch
 import zmq
 from fastapi import HTTPException
@@ -38,7 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec, SlidingWindowMLASpec
 
 from . import mooncake_write_grant as fence
 from .layer_split_config import layer_split_enabled
@@ -330,6 +331,15 @@ class _GrantState(Enum):
     CLOSED = auto()
 
 
+def _sender_wait_slots(transfer):
+    if transfer.kv_role != "kv_producer":
+        return None
+    slots = transfer.get_from_extra_config("hcu_sender_wait_slots", None)
+    if slots is not None and (type(slots) is not int or not 1 <= slots <= 512):
+        raise ValueError("hcu_sender_wait_slots must be an integer between 1 and 512")
+    return slots
+
+
 class OwnerWorker(core.MooncakeConnectorWorker):
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
@@ -361,8 +371,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._bootstrap_host, self._bootstrap_port = core.get_mooncake_bootstrap_addr(vllm_config)
         private.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = (
             f'{self._bootstrap_host}:{self._bootstrap_port}')
+        slots = _sender_wait_slots(private.kv_transfer_config)
         super().__init__(private, engine_id, kv_cache_config)
         self._write_slots = asyncio.Semaphore(getattr(self, 'num_sender_workers', 1))
+        if slots is not None:
+            default = self.num_sender_tasks
+            self.num_sender_tasks = max(default, slots)
+            core.logger.info("AXKV rank=%d wait_slots=%d previous=%d send_workers=%d",
+                             self.pcp_rank, self.num_sender_tasks, default, self.num_sender_workers)
         if self._physical_blocks_per_logical_kv_block != 1:
             raise ValueError('PCP Mooncake does not support kernel block splitting')
         if self.is_kv_producer and self.pcp_rank == 0:
@@ -385,6 +401,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap = None
         if hasattr(self, 'async_zmq_ctx'):
             super().shutdown()
+            # Core uses wait=False. Retain the registered storage until all
+            # synchronous writes in the sender pool have actually returned.
+            if hasattr(self, '_sender_executor'):
+                self._sender_executor.shutdown(wait=True)
 
     def close_l3_store(self):
         l3 = getattr(self, '_l3_store', None)
@@ -393,6 +413,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             l3.close()
 
     def unregister_kv_caches(self):
+        self._check_sender()
         self._registration.close()
         # Core leaves _kv_unregistered false on a batch failure. A subsequent
         # no-op restore cannot prove that every address is still registered.
@@ -531,6 +552,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
     def start_load_kv(self, metadata):
+        self._check_sender()
         if self.is_kv_consumer:
             for pulls in metadata.reqs_to_recv.values():
                 for pull in pulls.values():
@@ -565,21 +587,100 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 handoff.retire, retired,
                 [PrefillHandoff(step, tables) for step, tables in fallback.items()],
                 written)
-        if self.is_kv_producer and any(ids for _, ids in metadata.reqs_to_send.values()):
+        if not self.is_kv_producer or not (metadata.reqs_to_send or metadata.reqs_not_processed):
+            return super().start_load_kv(metadata)
+        loop = getattr(self, 'sender_loop', None)
+        running = callable(getattr(loop, 'is_running', None)) and loop.is_running()
+        written = None
+        if any(ids for _, ids in metadata.reqs_to_send.values()):
             # Publishing before the next forward must still wait for stores
             # from the completed request on every owner. This also covers
             # the draft stores enqueued by sample_tokens on rank 0.
             written = torch.cuda.Event()
             written.record()
-            written.synchronize()
-        if self.is_kv_producer and any(not blocks and tid.startswith(SEEDED_TRANSFER_PREFIX)
-                                       for tid, blocks in metadata.reqs_to_send.values()):
-            # Same FIFO submission as Core. Keep its future so a pull on a
-            # backlogged sender loop can distinguish queued from retired.
-            self._seeded_registration = asyncio.run_coroutine_threadsafe(
-                self.record_send_reqs(metadata), self.sender_loop)
-            return
-        return super().start_load_kv(metadata)
+            if not running or not callable(getattr(written, 'query', None)):
+                written.synchronize()
+                written = None
+        if not running:
+            if isinstance(loop, asyncio.AbstractEventLoop):
+                raise RuntimeError('Mooncake sender loop stopped, worker restart required')
+            return super().start_load_kv(metadata)
+        # Include initial empty registrations and cancellations in the same FIFO.
+        self._start_load_kv_async_fence(metadata, written)
+
+    def _check_sender(self):
+        error = getattr(self, '_tra170_send_error', None)
+        if error is not None:
+            # No safe expiry time exists for pages whose last write is unknown.
+            raise RuntimeError('Mooncake sender failed, worker restart required') from error
+        if hasattr(self, '_tra170_send_lock') and not self.sender_loop.is_running():
+            raise RuntimeError('Mooncake sender loop stopped, worker restart required')
+
+    def get_finished(self):
+        self._check_sender()
+        if not self.is_kv_producer:
+            return super().get_finished()
+        # Core's producer poll waits without a deadline. Bound it too in case
+        # the sender loop stops making progress inside a device query.
+        poll = self.fetch_finished_sending_reqs()
+        try:
+            future = asyncio.run_coroutine_threadsafe(poll, self.sender_loop)
+        except BaseException:
+            poll.close()
+            raise
+        try:
+            finished = future.result(timeout=90)
+        except Exception as exc:
+            self._tra170_send_error = exc
+            future.cancel()
+            raise RuntimeError('Mooncake sender poll failed, worker restart required') from exc
+        self._check_sender()
+        return finished or None, None
+
+    def _send_done(self, future):
+        try:
+            future.result()
+        except BaseException as exc:
+            # Also covers cancellation before the coroutine first runs.
+            if getattr(self, '_tra170_send_error', None) is None:
+                self._tra170_send_error = exc
+        finally:
+            self._tra170_publications.discard(future)
+
+    def _start_load_kv_async_fence(self, metadata, written):
+        if not hasattr(self, '_tra170_send_lock'):
+            self._tra170_send_lock = asyncio.Lock()
+            self._tra170_publications = set()
+        timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
+        publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout)
+        try:
+            future = asyncio.run_coroutine_threadsafe(publish, self.sender_loop)
+        except BaseException as exc:
+            publish.close()
+            self._tra170_send_error = exc
+            raise
+        if any(not ids and tid.startswith(SEEDED_TRANSFER_PREFIX)
+               for tid, ids in metadata.reqs_to_send.values()):
+            # Early pulls must wait for the allocation submitted to the FIFO.
+            self._seeded_registration = future
+        self._tra170_publications.add(future)
+        future.add_done_callback(self._send_done)
+
+    async def _record_send_reqs_ordered(self, metadata, written, deadline):
+        async with self._tra170_send_lock:
+            self._check_sender()
+            try:
+                if written is not None:
+                    while not written.query():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Mooncake KV write fence timed out')
+                        await asyncio.sleep(0.0005)
+                self._check_sender()
+                await self.record_send_reqs(metadata)
+            except BaseException as exc:
+                # Latch before releasing the lock, not just in the Future callback.
+                self._tra170_send_error = exc
+                raise
 
     def bind_prefill_handoff(self, endpoints):
         if self._prefill_handoff is None:
@@ -593,6 +694,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self.sender_loop.call_soon_threadsafe(self._prefill_handoff.record_fence, step, written)
 
     async def _publish_prefill_handoff(self, handoff):
+        self._check_sender()
         metadata = core.MooncakeConnectorMetadata()
         metadata.reqs_to_send = handoff.tables
         for req_id, (transfer_id, _) in handoff.tables.items():
@@ -699,6 +801,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # Nothing queued for this semaphore owns transport descriptors or a
         # source read reference. Recheck every reservation after acquisition.
         async with self._write_slots:
+            self._check_sender()
             ready, rejected = [], []
             for req in ids:
                 send = batch.outstanding[req]
@@ -710,12 +813,21 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     send.sending += 1
                     ready.append((req, send))
             ok = []
+            uncertain_legacy = set()
             error = 'Prefill transfer unavailable' if rejected else None
             try:
                 if ready:
                     owners = set()
-                    src, dst, lens, bad, why = await self._build_transfer_params(
-                        ready, batch.meta, *regions, descriptor_owners=owners)
+                    try:
+                        src, dst, lens, bad, why = await self._build_transfer_params(
+                            ready, batch.meta, *regions, descriptor_owners=owners)
+                    except Exception as exc:
+                        # The grant protocol requires an explicit cancellation
+                        # handshake on descriptor errors. Keep its error path.
+                        if batch.grant is not None:
+                            raise
+                        return ([], rejected + [req for req, _ in ready],
+                                f'KV descriptor build failed: {exc}')
                     rejected.extend(bad)
                     bad = set(bad)
                     ok = [req for req, _ in ready if req not in bad]
@@ -727,10 +839,19 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                             rejected.extend(ok)
                             ok = []
                         else:
+                            self._check_sender()
                             if batch.grant:
                                 batch.grant.writers = owners
-                            rc = await self.sender_loop.run_in_executor(
-                                self._sender_executor, self._send_blocks, remote, src, dst, lens)
+                            try:
+                                rc = await self.sender_loop.run_in_executor(
+                                    self._sender_executor, self._send_blocks, remote, src, dst, lens)
+                            except BaseException as exc:
+                                # A cancelled executor Future does not stop DMA. Grants
+                                # already track writers. Legacy pulls need the same pin.
+                                if batch.grant is None:
+                                    self._tra170_send_error = exc
+                                    uncertain_legacy = owners
+                                raise
                             if rc:
                                 if batch.grant is None:
                                     rejected.extend(req for req in ok if req in owners)
@@ -745,7 +866,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                             self.finished_sending_reqs.add(send.p_req_id)
             finally:
                 for req, send in ready:
-                    if batch.grant is not None and req in batch.grant.writers:
+                    if req in uncertain_legacy or (batch.grant is not None and req in batch.grant.writers):
                         # A partial transport failure has no proven local drain either.
                         # Keep the native read reference and block replacement pulls.
                         send.hcu_release_requested = True
@@ -983,6 +1104,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         return released, rejected, retry
 
     async def _dispatch_pull(self, identity, sock, meta, grant):
+        self._check_sender()
         status = core.MooncakeXferResponseStatus
         if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
             response = core.MooncakeXferResponse(status=status.ERROR, err_msg='Expected TP/PP=1 on D')
@@ -1110,91 +1232,255 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                                      *, descriptor_owners=None):
         """Project named layers into matched virtual groups for native transfer.
 
-        P may merge SWA groups while D keeps seven separate block tables. Each
-        layer takes IDs from its own side's group; Core still performs the
-        native suffix alignment and descriptor generation. No shared worker
+        Validates pool bounds and builds coalesced or strided RDMA descriptors
+        with NumPy (offloaded to ``_sender_executor`` when available) to avoid
+        starving the main GPU forward thread on the Python GIL. No shared worker
         state is mutated while concurrent async transfers are active.
         """
         if len(local_regions) != len(remote_regions) or not isinstance(remote_regions, PeerRegions):
             return [], [], [], [r for r, _ in ready_reqs], 'Region count mismatch'
-        virtual_groups = [self.kv_cache_config.transfer_groups[r.group_index]
-                          for r in local_regions]
-        facade = SimpleNamespace(kv_cache_config=SimpleNamespace(transfer_groups=virtual_groups),
-            _logical_to_kernel_block_ids=lambda ids: ids,
-            _get_sender_transfer_plan=self._get_sender_transfer_plan)
-        left = [replace(r, group_index=i) for i, r in enumerate(local_regions)]
-        right = [replace(r, group_index=i) for i, r in enumerate(remote_regions)]
-        prepared, rejected, projected = [], [], {}
+        if not ready_reqs:
+            return [], [], [], [], None
+
+        transfer_groups = self.kv_cache_config.transfer_groups
+        local_group_count = len(transfer_groups)
         remote_group_count = remote_regions.group_count
+        names_match = all(a.layer_name == b.layer_name for a, b in zip(local_regions, remote_regions))
+        page_counts = {r.layer_name: self._cache_page_count(r.layer_name) for r in local_regions}
+
+        region_specs = []
+        local_group_limits = {}
+        draft_pairs = []
+        for local_r, remote_r in zip(local_regions, remote_regions):
+            limit = page_counts[local_r.layer_name]
+            prev = local_group_limits.get(local_r.group_index)
+            local_group_limits[local_r.group_index] = limit if prev is None or limit < prev else prev
+            if local_r.group_index in self._draft_groups:
+                draft_pairs.append((local_r.group_index, remote_r.group_index))
+            should_transfer, src_off, dst_off, xfer_len = self._get_sender_transfer_plan(
+                local_kv_block_len=local_r.kv_block_len,
+                remote_kv_block_len=remote_r.kv_block_len,
+                remote_tp_rank=agent_meta.remote_tp_rank,
+                remote_tp_size=agent_meta.remote_tp_size,
+            )
+            if not should_transfer:
+                continue
+            assert src_off + xfer_len <= local_r.kv_block_len, (
+                'Computed source transfer region exceeds local KV block size.'
+            )
+            assert dst_off + xfer_len <= remote_r.kv_block_len, (
+                'Destination transfer region exceeds remote KV block size.'
+            )
+            can_coalesce = core._can_coalesce_block_transfers(
+                local_region_block_len=local_r.block_len,
+                remote_region_block_len=remote_r.block_len,
+                src_region_offset=src_off,
+                dst_region_offset=dst_off,
+                transfer_len=xfer_len,
+            )
+            is_mamba = isinstance(transfer_groups[local_r.group_index].kv_cache_spec, MambaSpec)
+            region_specs.append((
+                local_r.group_index, remote_r.group_index, is_mamba,
+                local_r.base_addr + src_off, local_r.block_len,
+                remote_r.base_addr + dst_off, remote_r.block_len,
+                xfer_len, can_coalesce,
+            ))
+
+        # Only the sender event loop may inspect reservations. The executor
+        # receives block tables, never mutable request/worker state.
+        req_items, rejected = [], []
         for req_id, send in ready_reqs:
-            transfer_id = send.transfer_id
-            if self.reqs_need_send.get(transfer_id) is not send:
+            if self.reqs_need_send.get(send.transfer_id) is not send:
                 rejected.append(req_id)
                 continue
-            _, remote_ids = agent_meta.req_blocks[req_id]
+            remote_ids = agent_meta.req_blocks[req_id][1]
             if remote_ids and getattr(send, 'hcu_release_requested', False):
-                # Core will report this request as failed and settle D's pull.
                 rejected.append(req_id)
                 continue
-            if len(remote_ids) == 0:
-                # Preserve the signal so Core can ACK the request and release
-                # the producer's blocks without building RDMA descriptors.
-                prepared.append((req_id, send))
-                projected[req_id] = (transfer_id, remote_ids)
-                continue
-            local_ids = send.local_block_ids
-            if (len(local_ids) != len(self.kv_cache_config.transfer_groups)
-                    or len(remote_ids) != remote_group_count
-                    or any(a.layer_name != b.layer_name for a, b in zip(local_regions, remote_regions))):
-                rejected.append(req_id)
-                continue
-            if any(type(i) is not int or i < 0 for ids in remote_ids for i in ids):
-                rejected.append(req_id)
-                continue
-            if any(type(i) is not int or i < 0 or i >= self._cache_page_count(r.layer_name)
-                   for r in local_regions for i in local_ids[r.group_index]):
-                rejected.append(req_id)
-                continue
-            # A partial prefix-cache hit can leave D with a shorter draft
-            # suffix. Core aligns that suffix with the end of P's window.
-            if any(
-                not remote_ids[b.group_index]
-                or len(local_ids[a.group_index]) < len(remote_ids[b.group_index])
-                or 0 in local_ids[a.group_index] or 0 in remote_ids[b.group_index]
-                for a, b in zip(local_regions, remote_regions)
-                if a.group_index in self._draft_groups
-            ):
-                rejected.append(req_id)
-                continue
-            private_send = copy.copy(send)
-            private_send.local_block_ids = [local_ids[r.group_index] for r in local_regions]
-            prepared.append((req_id, private_send))
-            projected[req_id] = (transfer_id, [remote_ids[r.group_index] for r in remote_regions])
-        private_meta = copy.copy(agent_meta)
-        private_meta.req_blocks = projected
-        build = core.MooncakeConnectorWorker._build_transfer_params
-        src, dst, sizes = [], [], []
-        error = 'Invalid pool block table' if rejected else None
-        # Core returns flat descriptor arrays. Attribute each nonempty slice to
-        # its request before merging for a single transport submission.
-        for item in prepared:
-            sources, destinations, lengths, failures, reason = await build(
-                facade, [item], private_meta, left, right)
-            if failures:
-                rejected.extend(failures)
-                error = error or reason
-                continue
-            if sources:
-                if descriptor_owners is not None:
-                    descriptor_owners.add(item[0])
-                src.extend(sources)
-                dst.extend(destinations)
-                sizes.extend(lengths)
-        return src, dst, sizes, rejected, error
+            req_items.append((req_id, send.local_block_ids, remote_ids))
+        executor = getattr(self, '_sender_executor', None)
+        owners = set()
+        args = (
+            req_items, local_group_count, remote_group_count, names_match,
+            local_group_limits, tuple(draft_pairs), tuple(region_specs), owners,
+        )
+        if executor is not None:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(executor, _build_owner_transfer_params_sync, *args)
+        else:
+            result = _build_owner_transfer_params_sync(*args)
+        if descriptor_owners is not None:
+            descriptor_owners.update(owners)
+        src, dst, sizes, failures, error = result
+        if rejected and not error:
+            error = 'Invalid pool block table'
+        return src, dst, sizes, rejected + failures, error
 
     def _cache_page_count(self, name):
-        tensor = next(t for t in self.kv_cache_config.kv_cache_tensors if name in t.layers)
-        return self.kv_cache_config.num_blocks_of(tensor)
+        tensors = self.kv_cache_config.kv_cache_tensors
+        key = (id(tensors), len(tensors))
+        cache = getattr(self, '_tra170_page_counts', None)
+        if cache is None or cache[0] != key:
+            counts = {}
+            for t in tensors:
+                num_blocks = self.kv_cache_config.num_blocks_of(t)
+                for layer in t.layers:
+                    counts[layer] = num_blocks
+            self._tra170_page_counts = (key, counts)
+        else:
+            counts = cache[1]
+        count = counts.get(name)
+        if count is not None:
+            return count
+        for t in tensors:
+            if name in t.layers:
+                return self.kv_cache_config.num_blocks_of(t)
+        raise StopIteration
+
+
+def _as_int64_block_array(ids, max_exclusive=None):
+    """Validate strict Python int lists and convert to int64 array; None if invalid."""
+    if not ids:
+        return np.empty(0, dtype=np.int64)
+    if not (set(map(type, ids)) <= {int}):
+        return None
+    try:
+        arr = np.asarray(ids, dtype=np.int64)
+    except OverflowError:
+        return None
+    if int(arr.min()) < 0:
+        return None
+    if max_exclusive is not None and int(arr.max()) >= max_exclusive:
+        return None
+    return arr
+
+
+def _build_owner_transfer_params_sync(
+    req_items,
+    local_group_count,
+    remote_group_count,
+    names_match,
+    local_group_limits,
+    draft_pairs,
+    region_specs,
+    owners=None,
+):
+    src_ptrs = []
+    dst_ptrs = []
+    lengths = []
+    rejected = []
+    errors = []
+    null_id = core.NULL_BLOCK_ID
+
+    for req_id, local_ids, remote_ids in req_items:
+        if len(remote_ids) == 0:
+            continue
+        if (len(local_ids) != local_group_count
+                or len(remote_ids) != remote_group_count
+                or not names_match):
+            rejected.append(req_id)
+            continue
+
+        if any(
+            not remote_ids[r_g]
+            or len(local_ids[l_g]) < len(remote_ids[r_g])
+            or 0 in local_ids[l_g]
+            or 0 in remote_ids[r_g]
+            for l_g, r_g in draft_pairs
+        ):
+            rejected.append(req_id)
+            continue
+
+        remote_arrs = {}
+        bad = False
+        for g_idx, ids in enumerate(remote_ids):
+            arr = _as_int64_block_array(ids)
+            if arr is None:
+                bad = True
+                break
+            remote_arrs[g_idx] = arr
+        if bad:
+            rejected.append(req_id)
+            continue
+
+        local_arrs = {}
+        for g_idx, limit in local_group_limits.items():
+            arr = _as_int64_block_array(local_ids[g_idx], limit)
+            if arr is None:
+                bad = True
+                break
+            local_arrs[g_idx] = arr
+        if bad:
+            rejected.append(req_id)
+            continue
+
+        if all(len(g) == 0 for g in remote_ids):
+            continue
+
+        # Pre-check P vs D length for every region before emitting descriptors.
+        pair_arrays = {}
+        underflow = False
+        any_nonempty = False
+        for l_g, r_g, is_mamba, *_ in region_specs:
+            key = (l_g, r_g, is_mamba)
+            if key in pair_arrays:
+                continue
+            l_arr = local_arrs[l_g]
+            r_arr = remote_arrs[r_g]
+            if is_mamba:
+                if l_arr.size:
+                    l_arr = l_arr[l_arr != null_id]
+                if r_arr.size:
+                    r_arr = r_arr[r_arr != null_id]
+            n_local = l_arr.size
+            n_remote = r_arr.size
+            if n_local > 0:
+                any_nonempty = True
+            if n_local < n_remote:
+                underflow = True
+                break
+            if n_local > n_remote:
+                l_arr = l_arr[-n_remote:] if n_remote > 0 else l_arr[:0]
+            pair_arrays[key] = (l_arr, r_arr, None)
+
+        if underflow:
+            errors.append(req_id)
+            continue
+        if not any_nonempty:
+            continue
+
+        before = len(src_ptrs)
+        for (l_g, r_g, is_mamba, src_addr, src_stride,
+             dst_addr, dst_stride, xfer_len, can_coalesce) in region_specs:
+            key = (l_g, r_g, is_mamba)
+            l_arr, r_arr, slices = pair_arrays[key]
+            n_blocks = l_arr.size
+            if n_blocks == 0:
+                continue
+            if can_coalesce:
+                if slices is None:
+                    brk = np.where((np.diff(l_arr) != 1) | (np.diff(r_arr) != 1))[0] + 1
+                    starts = np.r_[0, brk]
+                    counts = np.r_[brk, n_blocks] - starts
+                    slices = (l_arr[starts], r_arr[starts], counts)
+                    pair_arrays[key] = (l_arr, r_arr, slices)
+                l_starts, r_starts, counts = slices
+                src_ptrs.extend((src_addr + l_starts * src_stride).tolist())
+                dst_ptrs.extend((dst_addr + r_starts * dst_stride).tolist())
+                lengths.extend((counts * xfer_len).tolist())
+            else:
+                src_ptrs.extend((src_addr + l_arr * src_stride).tolist())
+                dst_ptrs.extend((dst_addr + r_arr * dst_stride).tolist())
+                lengths.extend([xfer_len] * n_blocks)
+        if owners is not None and len(src_ptrs) > before:
+            owners.add(req_id)
+
+    err_msg = None
+    if errors:
+        err_msg = 'P num blocks less than D'
+    elif rejected:
+        err_msg = 'Invalid pool block table'
+    return src_ptrs, dst_ptrs, lengths, rejected + errors, err_msg
 
 
 def draft_transfer_groups(cache_config, enabled):
