@@ -47,6 +47,10 @@ OFF overrides managed child switches before GLM4 NN packing, Flash prefill
 gather, WO-A layout qualification, WQ-B INT8 shortcuts and shared-expert
 activation fusion. Existing RMS, GDN and FP8 gates still apply. Install the
 matching adapter for its quantization, scaled-MM, MLA, mHC and RoPE gates.
+Disabled GLM4 NN, QwQ and Distill-Qwen routes still publish their compile
+policies. Requiring a disabled `glm4-bf16-linear-nn`, `qwq-dense-nn-silu`
+or `distill-qwen-nn` through `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES` fails
+startup. Omit that requirement to use the ordinary fallback.
 V4.1 MXFP4 admission follows the matching Adapter's effective C4 selection.
 With the optional C4 provider disabled, a dormant `native` setting does not
 block the FP4 reader. Older Adapters without this policy API still require

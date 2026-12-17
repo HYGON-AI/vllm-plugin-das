@@ -13,6 +13,47 @@ class _Config(SimpleNamespace):
     pass
 
 
+@pytest.mark.parametrize("master,disabled,required", [
+    ("0", "", False), ("0", "", True), ("1", "", True),
+    ("1", "glm4_linear_nn", True), (None, "", True),
+])
+def test_glm4_required_capability_matches_registration(monkeypatch, master, disabled, required):
+    from hcu_adapter import model_load
+    from hcu_adapter.bridges import vllm as host
+    from hcu_adapter.extensions import (
+        ExtensionContext, ExtensionStatus, RequiredExtensionError, activate_extensions,
+    )
+    from hcu_vllm_das import glm4_nn as owner
+
+    envs = SimpleNamespace(environment_variables={})
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setattr(model_load, "_callbacks", model_load._Callbacks())
+    monkeypatch.setattr(owner, "_active", False)
+    monkeypatch.setattr(owner, "_compile_publication", None)
+    monkeypatch.setattr(owner, "_layout_publications", {})
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("HCU_DISABLE_OPS", disabled)
+    key = "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES"
+    monkeypatch.setenv(key, owner.OWNER if required else "")
+    context = ExtensionContext("0.0.1", "0.33.0", requested_capabilities=host._required_names(key))
+    point = SimpleNamespace(name="das_hcu_glm4_nn", load=lambda: owner.extension_spec)
+    expected = master != "0" and not disabled
+    if required and not expected:
+        with pytest.raises(RequiredExtensionError, match=owner.OWNER) as error:
+            activate_extensions(context, [point])
+        report, = error.value.reports
+    else:
+        report, = activate_extensions(context, [point])
+    assert report.status is ExtensionStatus.ACTIVE
+    assert (owner.OWNER in report.capabilities) == expected
+    assert (owner.OWNER in model_load._callbacks.callbacks) == expected
+    assert envs.environment_variables[owner.FACTOR]().startswith(f"glm4-nn-v1:{expected}:")
+    owner.check_health()
+
+
 @pytest.fixture
 def admission(monkeypatch):
     names = (

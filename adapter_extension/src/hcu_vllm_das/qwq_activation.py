@@ -62,6 +62,6 @@ def install():
 
 def extension_spec():
     return ExtensionSpec(name="das-hcu-qwq-dense", api_version=1, priority=97,
-                         capabilities=frozenset({"qwq-dense-nn-silu"}),
+                         capabilities=frozenset({"qwq-dense-nn-silu"}) if enabled() else frozenset(),
                          activate=lambda context: install(),
                          check_health=check_health)

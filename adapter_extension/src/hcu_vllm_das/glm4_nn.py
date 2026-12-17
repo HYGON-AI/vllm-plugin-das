@@ -297,6 +297,9 @@ def check_health():
 
 
 def extension_spec():
-    return ExtensionSpec(name=OWNER,api_version=1,priority=85,
-        capabilities=frozenset({"glm4-bf16-linear-nn"}),
-        activate=activate,check_health=check_health)
+    # Even when disabled, publish and monitor the OFF compile policy.
+    return ExtensionSpec(
+        name=OWNER, api_version=1, priority=85,
+        capabilities=frozenset({OWNER}) if enabled() else frozenset(),
+        activate=activate, check_health=check_health,
+    )
