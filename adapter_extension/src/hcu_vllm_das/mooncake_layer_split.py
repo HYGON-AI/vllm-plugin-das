@@ -807,6 +807,11 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             else:
                 self._finish_requested_release(tid)
 
+    def _can_write(self, batch, send):
+        return (not batch.stopping and not (batch.grant and batch.grant.cancelled)
+                and self.reqs_need_send.get(send.transfer_id) is send
+                and not getattr(send, 'hcu_release_requested', False) and send.ready.is_set())
+
     async def _write_ready(self, batch, ids, regions):
         # Nothing queued for this semaphore owns transport descriptors or a
         # source read reference. Recheck every reservation after acquisition.
@@ -815,9 +820,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             ready, rejected = [], []
             for req in ids:
                 send = batch.outstanding[req]
-                if (batch.stopping or (batch.grant and batch.grant.cancelled)
-                        or self.reqs_need_send.get(send.transfer_id) is not send
-                        or getattr(send, 'hcu_release_requested', False) or not send.ready.is_set()):
+                if not self._can_write(batch, send):
                     rejected.append(req)
                 else:
                     send.sending += 1
@@ -827,10 +830,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             error = 'Prefill transfer unavailable' if rejected else None
             try:
                 if ready:
-                    owners = set()
+                    spans = {}
                     try:
                         src, dst, lens, bad, why = await self._build_transfer_params(
-                            ready, batch.meta, *regions, descriptor_owners=owners)
+                            ready, batch.meta, *regions, descriptor_spans=spans)
                     except Exception as exc:
                         # The grant protocol requires an explicit cancellation
                         # handshake on descriptor errors. Keep its error path.
@@ -840,35 +843,48 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                                 f'KV descriptor build failed: {exc}')
                     rejected.extend(bad)
                     bad = set(bad)
-                    ok = [req for req, _ in ready if req not in bad]
                     error = why or error
+                    # Descriptor construction yields the loop. A release, replacement
+                    # or cancellation can invalidate just part of the batch. Recheck
+                    # each reservation without yielding again before submission.
+                    stale = set()
+                    for req, send in ready:
+                        if req not in bad:
+                            if self._can_write(batch, send):
+                                ok.append(req)
+                            else:
+                                stale.add(req)
+                                rejected.append(req)
+                    if stale:
+                        error = error or 'Prefill transfer unavailable'
+                        # Each request owns one contiguous range in all three arrays.
+                        # Keep the normal path copy-free and omit stale siblings.
+                        kept = [spans[req] for req in ok if req in spans]
+                        src, dst, lens = ([ptr for span in kept for ptr in values[span]]
+                                          for values in (src, dst, lens))
                     if src:
+                        owners = spans.keys() - stale
                         remote = f'{batch.meta.remote_hostname}:{batch.meta.remote_port}'
-                        # No await between checking the grant and submitting.
-                        if batch.stopping or (batch.grant and batch.grant.cancelled):
-                            rejected.extend(ok)
-                            ok = []
-                        else:
-                            self._check_sender()
-                            if batch.grant:
-                                batch.grant.writers = owners
-                            try:
-                                rc = await self.sender_loop.run_in_executor(
-                                    self._sender_executor, self._send_blocks, remote, src, dst, lens)
-                            except BaseException as exc:
-                                # A cancelled executor Future does not stop DMA. Grants
-                                # already track writers. Legacy pulls need the same pin.
-                                if batch.grant is None:
-                                    self._tra170_send_error = exc
-                                    uncertain_legacy = owners
-                                raise
-                            if rc:
-                                if batch.grant is None:
-                                    rejected.extend(req for req in ok if req in owners)
-                                ok = [req for req in ok if req not in owners]
-                                error = error or f'Mooncake transfer engine returned {rc}'
-                            elif batch.grant:
-                                batch.grant.writers.clear()
+                        self._check_sender()
+                        if batch.grant:
+                            batch.grant.writers = owners
+                        try:
+                            rc = await self.sender_loop.run_in_executor(
+                                self._sender_executor, self._send_blocks, remote, src, dst, lens)
+                        except BaseException as exc:
+                            # A cancelled executor Future does not stop DMA. Grants
+                            # already track writers. Legacy pulls need the same pin.
+                            if batch.grant is None:
+                                self._tra170_send_error = exc
+                                uncertain_legacy = owners
+                            raise
+                        if rc:
+                            if batch.grant is None:
+                                rejected.extend(req for req in ok if req in owners)
+                            ok = [req for req in ok if req not in owners]
+                            error = error or f'Mooncake transfer engine returned {rc}'
+                        elif batch.grant:
+                            batch.grant.writers.clear()
                     successful = set(ok)
                     for req, send in ready:
                         if req in successful and self.reqs_need_send.get(send.transfer_id) is send:
@@ -1239,7 +1255,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         return prepared
 
     async def _build_transfer_params(self, ready_reqs, agent_meta, local_regions, remote_regions,
-                                     *, descriptor_owners=None):
+                                     *, descriptor_spans=None):
         """Project named layers into matched virtual groups for native transfer.
 
         Validates pool bounds and builds coalesced or strided RDMA descriptors
@@ -1309,18 +1325,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 continue
             req_items.append((req_id, send.local_block_ids, remote_ids))
         executor = getattr(self, '_sender_executor', None)
-        owners = set()
+        spans = {}
         args = (
             req_items, local_group_count, remote_group_count, names_match,
-            local_group_limits, tuple(draft_pairs), tuple(region_specs), owners,
+            local_group_limits, tuple(draft_pairs), tuple(region_specs), spans,
         )
         if executor is not None:
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(executor, _build_owner_transfer_params_sync, *args)
         else:
             result = _build_owner_transfer_params_sync(*args)
-        if descriptor_owners is not None:
-            descriptor_owners.update(owners)
+        if descriptor_spans is not None:
+            descriptor_spans.update(spans)
         src, dst, sizes, failures, error = result
         if rejected and not error:
             error = 'Invalid pool block table'
@@ -1373,7 +1389,7 @@ def _build_owner_transfer_params_sync(
     local_group_limits,
     draft_pairs,
     region_specs,
-    owners=None,
+    spans=None,
 ):
     src_ptrs = []
     dst_ptrs = []
@@ -1482,8 +1498,8 @@ def _build_owner_transfer_params_sync(
                 src_ptrs.extend((src_addr + l_arr * src_stride).tolist())
                 dst_ptrs.extend((dst_addr + r_arr * dst_stride).tolist())
                 lengths.extend([xfer_len] * n_blocks)
-        if owners is not None and len(src_ptrs) > before:
-            owners.add(req_id)
+        if spans is not None and len(src_ptrs) > before:
+            spans[req_id] = slice(before, len(src_ptrs))
 
     err_msg = None
     if errors:

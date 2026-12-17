@@ -91,8 +91,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         resume = threading.Event()
         copies = []
 
-        async def descriptors(ready, metadata, *_, descriptor_owners):
-            descriptor_owners.add('old')
+        async def descriptors(ready, metadata, *_, descriptor_spans):
+            descriptor_spans['old'] = slice(0, 1)
             if phase == 'descriptor_exception':
                 raise ValueError('injected descriptor failure')
             dst = metadata.req_blocks['old'][1][0][0]

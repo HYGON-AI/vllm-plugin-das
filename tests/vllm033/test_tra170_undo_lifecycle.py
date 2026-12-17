@@ -272,8 +272,8 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         batch = NS(meta=self.meta, outstanding={'d': self.send}, grant=None, stopping=False)
         return await self.worker._write_ready(batch, ['d'], self.worker._lookup_peer_layout(self.meta))
 
-    async def owned_descriptors(self, *args, descriptor_owners):
-        descriptor_owners.add('d')
+    async def owned_descriptors(self, *args, descriptor_spans):
+        descriptor_spans['d'] = slice(0, 1)
         return self.result
 
     async def assert_expired_once(self):
