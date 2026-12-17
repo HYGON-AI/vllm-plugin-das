@@ -781,6 +781,8 @@ def test_mooncake_pcp_bootstrap_server_registers_and_queries_json():
 
     for overrides in (
         {"dp_rank": 1, "pcp_size": 0},
+        {"dp_rank": 1, "addr": "tcp://10.0.0.1:5999"},
+        {"dp_rank": 1, "engine_id": " ", "addr": "tcp://10.0.0.1:5999"},
         {"dp_rank": 1, "tp_rank": -1},
         {"dp_rank": 1, "addr": " "},
         {"pcp_size": 4},
@@ -902,6 +904,14 @@ def test_mooncake_pcp_bootstrap_publishes_only_complete_queries(monkeypatch):
     asyncio.run(query())
     assert not worker._remote_agents and not worker._tp_size
     assert not worker._remote_pcp_info and not worker._remote_qwen4_head_sharded
+    for ambiguous in (
+        {"0": {"0": "p1"}, "00": {"0": "other"}, "1": {"0": "p2"}},
+        {"0": {"0": "p1", "+0": "other"}, "1": {"0": "p2"}},
+    ):
+        data["1"]["worker_addr"] = ambiguous
+        asyncio.run(query())
+        assert not worker._remote_agents and not worker._tp_size
+        assert not worker._remote_pcp_info and not worker._remote_qwen4_head_sharded
     data["1"]["worker_addr"] = {0: {0: "p1"}, 1: {0: "p2"}}
     asyncio.run(query())
     assert worker._tp_size == {"regular": 1, "sharded": 1}
@@ -910,7 +920,9 @@ def test_mooncake_pcp_bootstrap_publishes_only_complete_queries(monkeypatch):
     assert worker._remote_agents["sharded"] == data["1"]["worker_addr"]
 
 
-@pytest.mark.parametrize("outcome", ["success", "cancel", "exception", "both_cancel"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "cancel", "exception", "both_cancel", "unsettled"]
+)
 def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(outcome, monkeypatch):
     """The worker must own all pending PCP pulls, even across a GC cycle."""
     import asyncio
@@ -931,6 +943,10 @@ def test_mooncake_pcp_receive_kv_fans_out_to_all_pcp_head_owners(outcome, monkey
         waiters[addr] = weakref.ref(waiter)
         worker._complete_pull_task(pull_metas["done"])
         await waiter
+        # Core returns normally on ZMQ ContextTerminated, even when this
+        # peer did not finish the entire batch.
+        if outcome == "unsettled" and addr.endswith(":5001"):
+            return
         worker._complete_pull_task(pull_metas["req-1"])
 
     worker = object.__new__(mooncake_connector.MooncakeConnectorWorker)
@@ -1219,7 +1235,15 @@ def test_mooncake_pcp_bootstrap_rejects_conflicting_worker_addr(
     assert query["0"]["worker_addr"][str(tp_rank)]["0"] == "tcp://10.0.0.1:5000"
 
 
-def test_pcp_duplicate_cached_peer_fails_before_scheduling():
+@pytest.mark.parametrize("agents", [
+    {0: {0: "tcp://p:5000"}, 1: {0: "tcp://p:5000"}},
+    {0: {0: "p0"}, 1: {}},
+    {0: {0: "p0"}},
+    {0: {0: "p0"}, 1: {1: "p1"}},
+    {0: {0: "p0"}, 1: {0: "p1", 1: "p2"}},
+    {0: {0: "p0"}, 1: {0: "p1"}, 2: {0: "p2"}, 3: {0: "p3"}},
+])
+def test_pcp_invalid_cached_peer_fails_before_scheduling(agents):
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 
     qwen4_pcp_pd.apply_mooncake_pcp()
@@ -1230,14 +1254,14 @@ def test_pcp_duplicate_cached_peer_fails_before_scheduling():
     worker._remote_qwen4_head_sharded = {"p": True}
     worker.pp_size, worker.pp_rank = 1, 0
     worker.transfer_topo = SimpleNamespace(handshake_target_ranks=lambda tp: [0])
-    worker._remote_agents = {"p": {0: {0: "tcp://p:5000"}, 1: {0: "tcp://p:5000"}}}
+    worker._remote_agents = {"p": agents}
     worker.receive_kv_from_single_worker = MagicMock()
     worker._handle_failed_recv = MagicMock()
     meta = SimpleNamespace(pull_tasks_count=0)
     worker.receive_kv("p", {"req": meta})
     worker.receive_kv_from_single_worker.assert_not_called()
     worker._handle_failed_recv.assert_called_once()
-    assert "Duplicate" in worker._handle_failed_recv.call_args.args[2]
+    assert worker._handle_failed_recv.call_args.args[1] == ["req"]
     assert meta.pull_tasks_count == 0
 
 
@@ -1427,6 +1451,17 @@ def test_gdn_dtype_change_rejects_cached_and_legacy_pulls(
         (bad, f"{state} dtype mismatch"),
         (pull(dtype, legacy=True), "dtype metadata"),
     ]
+    bad_stride = pull(dtype)
+    bad_stride.block_lens = [128]
+    short_layout = pull(dtype)
+    short_layout.block_lens = []
+    overrun = pull(dtype)
+    overrun.registered_row_offsets = [1]
+    invalid_cases.extend([
+        (bad_stride, "stride"),
+        (short_layout, "metadata length"),
+        (overrun, "stride"),
+    ])
     if heads == 1:
         # Shape changes with identical byte counts bypass length-only checks.
         wrong_shape = pull(dtype)

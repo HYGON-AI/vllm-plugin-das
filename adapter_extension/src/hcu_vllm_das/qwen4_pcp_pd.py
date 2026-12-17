@@ -54,6 +54,24 @@ def _validate_gdn_dtypes(source: GDNLayout, destination: GDNLayout) -> None:
             raise ValueError(f"Qwen4 GDN {state} dtype mismatch: {src} vs {dst}")
 
 
+def _validate_pcp_pages(meta: Any) -> None:
+    """Check the wire layout before Core expands, caches or coalesces it."""
+    count = len(meta.registered_layer_names)
+    required = (meta.kv_caches_base_addr, meta.block_lens, meta.kv_block_lens,
+                meta.registered_layer_indices)
+    optional = (meta.registered_group_indices, meta.registered_shared_group_ids,
+                meta.registered_row_offsets)
+    if any(len(v) != count for v in required) or any(
+        v and len(v) != count for v in optional
+    ):
+        raise ValueError("Inconsistent Mooncake PCP page metadata lengths")
+    for i, (stride, length) in enumerate(zip(meta.block_lens, meta.kv_block_lens)):
+        # Core uses -1 for unpacked pages and omits offsets on older peers.
+        offset = meta.registered_row_offsets[i] if meta.registered_row_offsets else -1
+        if offset < -1 or length <= 0 or max(0, offset) + length > stride:
+            raise ValueError("Mooncake PCP page exceeds physical block stride")
+
+
 def _validate_unsharded_gdn_layouts(worker: Any, meta: Any) -> None:
     """Validate whole GDN pages before Core can coalesce or reuse regions."""
     sources = getattr(worker, "_qwen4_gdn_layouts", {})
@@ -237,6 +255,15 @@ def _validate_head_peers(addresses):
         seen.add(key)
 
 
+def _worker_rank(key: str) -> int:
+    # JSON object keys must round-trip. Otherwise e.g. "0" and "00"
+    # silently overwrite each other when building the routing table.
+    rank = int(key)
+    if rank < 0 or str(rank) != key:
+        raise ValueError("Invalid Mooncake worker rank")
+    return rank
+
+
 def _validate_bootstrap_worker_topology(
     worker_addr: dict[int, dict[int, str]],
     pcp_size: int,
@@ -402,6 +429,11 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
             or (payload.qwen4_gdn_head_sharded and payload.pcp_size == 1)
             or min(payload.dp_rank, payload.tp_rank, payload.pp_rank) < 0
             or not payload.addr.strip()
+            or not payload.engine_id.strip()
+            or any(
+                dp != payload.dp_rank and entry.engine_id == payload.engine_id
+                for dp, entry in self.workers.items()
+            )
         ):
             raise HTTPException(
                 status_code=400, detail="Invalid Mooncake worker metadata"
@@ -666,8 +698,8 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                     ):
                         raise ValueError("Invalid or duplicate Mooncake engine_id")
                     worker_addr = {
-                        int(tp_rank): {
-                            int(pp_rank): addr
+                        _worker_rank(tp_rank): {
+                            _worker_rank(pp_rank): addr
                             for pp_rank, addr in tp_entry.items()
                         }
                         for tp_rank, tp_entry in dp_entry["worker_addr"].items()
@@ -711,31 +743,28 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
                 pull_metas, list(pull_metas), "Missing Mooncake bootstrap metadata"
             )
             return
-        if remote_pcp_size <= 1 or not remote_head_sharded:
+        if not remote_head_sharded:
             return orig_receive_kv(self, remote_engine_id, pull_metas)
-        remote_tp_size = self._tp_size[remote_engine_id]
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
-        virtual_ranks = [
-            tp_rank * remote_pcp_size + pcp_rank
-            for tp_rank in remote_tp_ranks
-            for pcp_rank in range(remote_pcp_size)
-        ]
-        worker_addrs: list[str] = []
-        for virtual_rank in virtual_ranks:
-            pp_to_addr = self._remote_agents[remote_engine_id][virtual_rank]
-            pp_ranks = (
-                [self.pp_rank]
-                if len(pp_to_addr) == self.pp_size
-                else sorted(pp_to_addr)
-            )
-            worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
-        # Also defend against stale cached maps or repeated handshake ranks.
-        # Dropping a duplicate would silently omit the missing GDN shard.
+        # Validate the entire cached topology before scheduling any peer.
+        # An empty PP map would otherwise silently reduce pull_tasks_count.
         try:
-            if not worker_addrs:
-                raise ValueError("No Mooncake PCP peers selected")
-            _validate_head_peers(worker_addrs)
-        except ValueError as exc:
+            remote_tp_size = self._tp_size[remote_engine_id]
+            agents = self._remote_agents[remote_engine_id]
+            _validate_bootstrap_worker_topology(agents, remote_pcp_size, remote_head_sharded)
+            if len(agents) != remote_tp_size * remote_pcp_size:
+                raise ValueError("Mooncake PCP worker count changed after bootstrap")
+            ranks = tuple(self.transfer_topo.handshake_target_ranks(remote_tp_size))
+            if not ranks or len(set(ranks)) != len(ranks):
+                raise ValueError("Empty or repeated Mooncake PCP handshake ranks")
+            worker_addrs: list[str] = []
+            for tp_rank in ranks:
+                for pcp_rank in range(remote_pcp_size):
+                    peers = agents[tp_rank * remote_pcp_size + pcp_rank]
+                    if len(peers) == self.pp_size:
+                        worker_addrs.append(peers[self.pp_rank])
+                    else:
+                        worker_addrs.extend(peers[pp] for pp in sorted(peers))
+        except (KeyError, ValueError) as exc:
             self._handle_failed_recv(pull_metas, list(pull_metas), str(exc))
             return
         count = len(worker_addrs)
@@ -745,18 +774,16 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         # The loop keeps weak references. Each batch also tracks its own
         # peers because multiple batches can be in flight on one worker.
         pending = count
-        interrupted = False
 
         def pull_done(task: asyncio.Task) -> None:
-            nonlocal pending, interrupted
+            nonlocal pending
             self._qwen4_pcp_pull_tasks.discard(task)
             pending -= 1
-            if task.cancelled():
-                interrupted = True
-            elif (exc := task.exception()) is not None:
-                interrupted = True
+            if not task.cancelled() and (exc := task.exception()) is not None:
                 logger.error("Mooncake PCP pull %s failed", task.get_name(), exc_info=exc)
-            if pending or not interrupted:
+            # Core may return normally after ZMQ ContextTerminated without
+            # settling the remaining requests. Check counters on every exit.
+            if pending:
                 return
 
             # Core settles partial replies on a private copy of the mapping.
@@ -855,11 +882,13 @@ def apply_mooncake_pcp(mc_mod=None, utils_mod=None) -> bool:
         # Only a successful validation may enable subsequent compact pulls.
         if meta.layout_id:
             self._layout_by_peer.pop(self._peer_layout_key(meta), None)
-        if not sharded:
-            try:
+        try:
+            _validate_pcp_pages(meta)
+            if not sharded:
                 _validate_unsharded_gdn_layouts(self, meta)
-            except ValueError as exc:
-                return [], [], str(exc)
+        except ValueError as exc:
+            return [], [], str(exc)
+        if not sharded:
             return orig_prepare_regions(self, meta)
 
         cache_key = (
