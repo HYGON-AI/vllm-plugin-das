@@ -15,6 +15,7 @@ CHOICES={
    'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
    'pwideencode':('p','HY4_PARALLEL_PROMPT','1'),
+   'pcompactencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pencode':('p','HY4_PARALLEL_PROMPT','1'),
    'dencode':('d','HY4_PARALLEL_PROMPT','1'),
    'pfix':('p','HY4_P_STORAGE_FIX','1'),
@@ -91,7 +92,7 @@ def checked_stage(tag):
               'segment_dsegment_':'dsegment_stage',
               'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
-              'trial_pcompact_':'render_stage'}
+              'trial_pcompact_':'render_stage','segment_pcompactencode_':'render_stage'}
     key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
     if key is None:
         return ct.N / 'stage'
@@ -129,7 +130,8 @@ def prefix_executable(src):
 
 def setup(choice,bucket):
     role,flag,value=CHOICES[choice]
-    if choice=='pcompact' and bucket!='1m':
+    compact=choice in ('pcompact','pcompactencode')
+    if compact and bucket!='1m':
         raise ValueError('compact is qualified only on long inputs')
     opts={'PYTHONDONTWRITEBYTECODE':'1',flag:value}
     if flag=='HY4_PARALLEL_PROMPT':
@@ -149,11 +151,11 @@ def setup(choice,bucket):
     if choice=='pwideencode':
         opts['HY4_WIDE_P_GRAPH']='1'
     if role=='p':
-        combined=choice in ('pcompact','ppacked')
+        combined=compact or choice=='ppacked'
         opts['PYTHONPATH']=str(inventory(fix=True,combined=combined))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'
         opts['HY4_P_STORAGE_FIX']='1'
-    if choice=='pcompact':
-        opts['HY4_COMPACT_TRIAL']='1'
+    if compact:
+        opts.update(HY4_COMPACT_TRIAL='1',HCU_HY4_FLASH_P_MQA='compact')
     if role=='d':
         opts.update(HY4_D_BUDGET='128',HY4_D_ROUTE='1')
     if flag=='HY4_FLASH_MAP_MODE':

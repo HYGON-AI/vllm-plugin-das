@@ -210,3 +210,9 @@ trace_view.py 在汇总表中分别列出单 P 每批的设备跨度和每次通
 - 设备独占时间可能包含等待。采到的批形状不同，应与 P分批耗时、P跨卡时差联合解读。独立采样不参与客户计分。
 
 `python3 -B check_hotspots.py` 用 500 组整数区间做跨流重叠和边界自检。
+
+### 1M 单 P 的 MQA 实验
+
+使用 `run_candidate.py pcompactencode 1m` 离线核验启动配置。基线为 segment_pencode_1m，保留在线并行分词、40960 的 token 预算、原分段图和 16 卡。使用包含 PCP 存储修复的已校验候选目录，额外候选开关保持关闭。只为 1M 的 P 启用 compact，避免混入 256K 或 D 的测量。使用客户原客户端和两轮测量，不修改请求。
+
+1M 并发 8 的独立 trace 中，rank 0 对同一层执行 5 个 437 行块和末尾 345 行，共 2530 行。日志中的缓存步幅为 2015232 字节。每卡行数可能不同。启动脚本会清除继承的 MQA 选项，所以使用单独的 render_stage 恢复该项。只有原生评分与选择实际返回后才记录 selector=compact。逐卡查验 compact_activation.json 并结合 trace 中的 mask、MQA、TopK、同步和端到端结果解读。未观察到命中时不计算该改动的收益。

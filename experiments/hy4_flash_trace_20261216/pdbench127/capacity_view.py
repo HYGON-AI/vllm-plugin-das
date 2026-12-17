@@ -36,6 +36,11 @@ def repeated(record, point, lines):
 def matched(groups):
     for tag, control in [('segment_pencode_256k_p','fix_pfix_256k_p'),
                          ('segment_pencode_1m_p','segment_psegment_1m_p'),
+                         ('segment_pwideencode_256k_r2_p','segment_pencode_256k_p'),
+                         ('segment_pwideencode_1m_p','segment_pencode_1m_p'),
+                         ('segment_pcompactencode_1m_p','segment_pencode_1m_p'),
+                         ('render_prender_256k_p','fix_pfix_256k_p'),
+                         ('render_prender_1m_p','segment_psegment_1m_p'),
                          ('segment_dencode_1m_d','base1m_d'),('segment_dencode_256k_d','base256k_d')]:
         if tag not in groups or control not in groups:
             continue
@@ -60,13 +65,15 @@ def pairs(sheet, row, groups, ids, num, dec, pc, hit):
     diffs = list(matched(groups))
     if not diffs:
         return
-    pairs = sheet('在线分词对比','在线分词实验  |  各档两轮，按相同角色、分桶与并发对照',
-        'P 对照为图修复后原分词。D 对照为对应分桶原服务，256K 后续另有动态 IndexPool 改动。延迟为 P 的 TTFT 或 D 的 TPOT。预填和其他为含预热的服务端均值。末四列为两轮实测极值。自检情况见检查项。',
-        '分桶|角色|并发|原 RPS|新 RPS|RPS 变化|原延迟 ms|新延迟 ms|延迟变化|原预填 ms|新预填 ms|原其他 ms|新其他 ms|原命中率|新命中率|原 RPS 低|原 RPS 高|新 RPS 低|新 RPS 高',
-        [10,9,9,11,11,13,15,15,13,15,15,15,15,14,14,14,14,14,14],
-        [None,None,num,dec,dec,pc,dec,dec,pc]+[dec]*4+[hit]*2+[dec]*4)
+    pairs = sheet('同档对照','服务实验  |  各档两轮，按相同角色、分桶与并发对照',
+        '图范围与 MQA 试验对照均启用在线并行分词。分词和渲染线程试验对照为原分词。延迟为 P 的 TTFT 或 D 的 TPOT。预填和其他为含预热的服务端均值。末四列为两轮实测极值。自检情况见检查项。',
+        '分桶|角色|改动|并发|原 RPS|新 RPS|RPS 变化|原延迟 ms|新延迟 ms|延迟变化|原预填 ms|新预填 ms|原其他 ms|新其他 ms|原命中率|新命中率|原 RPS 低|原 RPS 高|新 RPS 低|新 RPS 高',
+        [10,9,24,9,11,11,13,15,15,13,15,15,15,15,14,14,14,14,14,14],
+        [None,None,None,num,dec,dec,pc,dec,dec,pc]+[dec]*4+[hit]*2+[dec]*4)
     for tag, values in diffs:
-        row(pairs,ids[tag][:2]+values)
+        label = ('扩大分段图覆盖' if 'wideencode' in tag else 'MQA 页压紧' if 'compactencode' in tag
+                 else '渲染线程设为 4' if 'prender_' in tag else '在线并行分词')
+        row(pairs,ids[tag][:2]+[label]+values)
 
 
 def history(root, sheet, row, num, dec, pc):

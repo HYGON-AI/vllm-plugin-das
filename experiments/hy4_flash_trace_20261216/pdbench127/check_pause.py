@@ -92,6 +92,32 @@ class TestPause(unittest.TestCase):
         build_p(self.root/'pgraph_stage')
         self.assertEqual(trial.checked_stage('segment_pwideencode_256k_r2'),self.root/'pgraph_stage')
 
+    def test_compact_isolation(self):
+        from build_render_stage import render_stage
+        render_stage(self.root/'render_stage')
+        tag=trial.tag_for('pcompactencode','1m')
+        self.assertEqual(trial.checked_stage(tag),self.root/'render_stage')
+        with patch.object(trial,'inventory',return_value=self.root) as fake, \
+             patch.object(trial,'prompt_env',return_value={'PATH':'encoder'}):
+            role,control=trial.setup('pencode','1m')
+            self.assertEqual(role,'p')
+            fake.assert_called_once_with(fix=True,combined=False)
+            role,opts=trial.setup('pcompactencode','1m')
+            fake.assert_called_with(fix=True,combined=True)
+            self.assertEqual(opts,dict(control,HY4_COMPACT_TRIAL='1',HCU_HY4_FLASH_P_MQA='compact'))
+            self.assertEqual(role,'p')
+            with self.assertRaisesRegex(ValueError,'only on long'):
+                trial.setup('pcompactencode','256k')
+        log=self.root/'server.log'
+        line='(Worker_PCP{}_EP{} pid=1234) INFO Flash P16 IndexPool prefix selector=compact stride=2015232\n'
+        log.write_text('Flash P16 IndexPool prefix selector=compact stride=1\n'+line.format(0,0)*2)
+        self.assertEqual(ct.compact_workers(log),{0:2015232})
+        log.write_text(''.join(line.format(i,i) for i in range(16)))
+        self.assertEqual(len(ct.compact_workers(log)),16)
+        log.write_text(line.format(7,6))
+        with self.assertRaisesRegex(RuntimeError,'unexpected MQA'):
+            ct.compact_workers(log)
+
     def test_dpair_isolation(self):
         dest=self.root/'variants/dfly_pair_v1'
         dest.parent.mkdir()

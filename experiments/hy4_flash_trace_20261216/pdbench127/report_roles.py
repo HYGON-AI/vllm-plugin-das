@@ -99,6 +99,8 @@ labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 Index
         'segment_pencode_256k_p':'修复与在线分词','segment_dencode_1m_d':'在线分词',
         'segment_dencode_256k_d':'在线分词',
         'segment_pwideencode_256k_p':'在线分词与加宽图',
+        'segment_pwideencode_1m_p':'在线分词与加宽图',
+        'segment_pcompactencode_1m_p':'MQA 压紧试验',
         'trial_pwide_256k_p':'加宽图',
         'render_prender_256k_p':'四个渲染线程','render_prender_1m_p':'四个渲染线程',
         'graph_dgraph_256k_d':'草稿图实验',
@@ -176,6 +178,12 @@ for path in sorted(root.glob('*/result.json')):
         row(a,ids+['各步采到的卡数',str(alignment['boundary_rank_counts'])+'，见 '+source+'/alignment.json'],height=32)
     if source=='segment_psegment_1m_p':
         row(a,ids+['对照说明','原模板分词开关未命中在线路径，保留图修复和 TOKENIZERS_PARALLELISM=false，作为 1M 第二轮对照。'],height=43)
+    if 'compactencode_' in source:
+        compact=json.loads((folder/'compact_activation.json').read_text())
+        strides=compact['worker_stride']
+        complete=compact['verified'] and set(strides)=={str(i) for i in range(16)}
+        note='16 卡均记录过紧凑页路径，不能说明覆盖所有批次。' if complete else '未验证全部 16 卡命中，不能归因。'
+        row(a,ids+['MQA 路径',note+' 步幅记录见 '+source+'/compact_activation.json'],height=44)
     if 'encode_' in source:
         seen=json.loads((folder/'prompt_activation.json').read_text())
         assert seen['verified']

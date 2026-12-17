@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -219,6 +220,21 @@ def measure(mode,name,bucket,path,proc,owner):
     return data
 
 
+def compact_workers(log):
+    # Log strings are emitted only when score_prefix actually returned indices.
+    expression=re.compile(r'Worker_PCP(\d+)_EP(\d+)\b.*Flash P16 IndexPool prefix selector=compact stride=(\d+)')
+    hits={}
+    with log.open(errors='replace') as h:
+        for line in h:
+            m=expression.search(line)
+            if not m:
+                continue
+            r,ep,stride=map(int,m.groups())
+            require(0<=r<16 and r==ep and stride>0 and hits.get(r,stride)==stride,'unexpected MQA source')
+            hits[r]=stride
+    return hits
+
+
 def run_role(mode,name,buckets,options,hold):
     require(len(buckets)==1, 'one cold start per profile')
     path=N/mode/name
@@ -301,6 +317,11 @@ def run_role(mode,name,buckets,options,hold):
             save(path/'prompt_activation.json',verified=bool(lines),evidence=lines[:4])
             say('Online encoder verified',bool(lines))
             require(bool(lines),'Missing real online encoder evidence')
+        if options.get('HY4_COMPACT_TRIAL')=='1':
+            require(name=='p' and buckets==['1m'],'compact limited to 1M P')
+            hits=compact_workers(path/'services/p16/server.log')
+            save(path/'compact_activation.json',worker_stride=hits,verified=len(hits)==16)
+            say('Compact MQA activation ranks',len(hits))
         if options.get('HY4_SEGMENTED_PROMPT')=='1':
             log=path/'services'/(name+'16')/'server.log'
             activated=any('HY4 segmented prompt IDs verified' in line for line in log.open(errors='replace'))
