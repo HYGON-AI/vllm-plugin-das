@@ -23,10 +23,19 @@ def save(p,items):
         out.writeheader()
         out.writerows(items)
 
-def writes(path):
+def writes(path,*,reuse=False):
     bucket=path.name.rsplit('_',1)[1]
-    calls=trace_writes.all_ranks(path/'profiles/p16',bucket)
-    save(path/'id_calls.csv',calls)
+    if reuse:
+        calls=rows(path/'id_calls.csv')
+        check(len(calls)==80,'incomplete rank samples')
+        for row in calls:
+            for k in ['step','new_rows','rank']:
+                row[k]=int(row[k])
+            for k in ['pre_hash_us','ids_gpu_us','ids_host_window_us']:
+                row[k]=float(row[k])
+    else:
+        calls=trace_writes.all_ranks(path/'profiles/p16',bucket)
+        save(path/'id_calls.csv',calls)
     match={int(a['step']):a for a in rows(path/'arrival.csv') if a['kind']=='Int'}
     recs=[]
     for i in range(5):
@@ -80,9 +89,9 @@ def compare(root,bucket):
 
 if __name__=='__main__':
     mode,*files=sys.argv[1:]
-    if mode=='trace':
+    if mode in ('trace','reuse'):
         for x in files:
-            writes(Path(x))
+            writes(Path(x),reuse=mode=='reuse')
     elif mode=='pair':
         compare(Path(files[0]),files[1])
     else:
