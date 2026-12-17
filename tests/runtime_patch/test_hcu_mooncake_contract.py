@@ -781,6 +781,130 @@ def test_retired_id_fast_path_is_bounded_and_never_confirms_real_kv(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("finish", ["publish", "shutdown"])
+def test_real_waiters_after_continue_do_not_block_ready_transfers(
+    mooncake, sender, monkeypatch, finish,
+):
+    worker, _, _ = sender
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 60)
+    worker.num_sender_tasks = 2
+    worker.hostname = "localhost"
+    worker.register_worker_with_bootstrap = AsyncMock()
+    worker._xfer_meta_decoder = msgspec.msgpack.Decoder(mooncake.MooncakeXferMetadata)
+    worker.async_zmq_ctx = Mock()
+    socket = worker.async_zmq_ctx.socket.return_value
+    status = mooncake.MooncakeXferResponseStatus
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.sender_worker_queue = asyncio.Queue()
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        socket.recv_multipart = incoming.get
+        socket.send_multipart = outgoing.put
+
+        def enqueue(label, requests):
+            for rank in (0, 1):
+                msg = _metadata(
+                    mooncake, remote_tp_rank=rank, req_blocks=requests,
+                    kv_caches_base_addr=[2000], block_lens=[8], kv_block_lens=[8],
+                    registered_layer_names=worker.registered_layer_names,
+                    registered_layer_indices=[0], registered_group_indices=[0],
+                    num_blocks_per_layer=[4],
+                )
+                incoming.put_nowait((f"{label}-{rank}", worker._encoder.encode(msg)))
+
+        async def replies(label, expected, rid):
+            identities = set()
+            for _ in (0, 1):
+                identity, data = await asyncio.wait_for(outgoing.get(), timeout=5)
+                identities.add(identity)
+                response = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferResponse)
+                assert response.status == expected and response.ok_reqs == [rid]
+            assert identities == {f"{label}-0", f"{label}-1"}
+
+        ready = asyncio.Event()
+        listener = asyncio.create_task(worker._mooncake_sender_listener(ready))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+            # Both TP ranks get a partial reply, then wait for slow prefill.
+            enqueue("early", {"first": ("x", [[1]]), "slow": ("slow", [[2]])})
+            await replies("early", status.CONTINUE, "first")
+            assert len(worker.reqs_need_send["slow"].waiters) == 2
+            meta = mooncake.MooncakeConnectorMetadata()
+            meta.reqs_to_send["p-fast"] = ("fast", [[3]])
+            await worker.record_send_reqs(meta)
+            enqueue("later", {"live": ("fast", [[3]])})
+            await replies("later", status.FINISH, "live")
+            assert await worker.fetch_finished_sending_reqs() == {"p", "p-fast"}
+            assert not worker.reqs_need_send["slow"].ready.is_set()
+            # Invalid metadata still gets a response and does not kill dispatch.
+            incoming.put_nowait(("invalid", b"\xc1"))
+            identity, data = await asyncio.wait_for(outgoing.get(), timeout=5)
+            assert identity == "invalid"
+            assert msgspec.msgpack.decode(data, type=mooncake.MooncakeXferResponse).status == status.ERROR
+            if finish == "publish":
+                meta.reqs_to_send = {"p-slow": ("slow", [[1]])}
+                await worker.record_send_reqs(meta)
+                await replies("early", status.FINISH, "slow")
+                assert await worker.fetch_finished_sending_reqs() == {"p-slow"}
+                await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+        await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
+        assert not worker.reqs_need_send and worker._kv_send_error is None
+        socket.close.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_sender_write_limit_tracks_actual_executor_completion(sender):
+    worker, entry, transfer = sender
+    started, resume = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert resume.wait(5)
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        waiting = asyncio.Event()
+
+        class OneSlot(asyncio.BoundedSemaphore):
+            async def acquire(self):
+                if self.locked():
+                    waiting.set()
+                return await super().acquire()
+
+        worker._sender_write_slots = OneSlot(1)
+        first = asyncio.create_task(transfer(0))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(transfer(1))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            worker._send_blocks.assert_called_once()
+            assert entry.sending_ranks == {0, 1}
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            assert entry.sending_ranks == {0}
+            assert worker._sender_write_slots.locked()
+        finally:
+            resume.set()
+        assert (await asyncio.wait_for(transfer(1), timeout=5)).ok_reqs == ["d"]
+        assert not worker._sender_write_slots.locked() and not entry.sending_ranks
+        assert entry.sent_ranks == {1}
+        assert (await transfer(0)).ok_reqs == ["d"]
+        assert worker.finished_sending_reqs == {"p"}
+
+    asyncio.run(run())
+
+
 def test_unknown_cleanup_burst_does_not_exhaust_sender_tasks(mooncake, sender, monkeypatch):
     worker, _, _ = sender
     monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 60)

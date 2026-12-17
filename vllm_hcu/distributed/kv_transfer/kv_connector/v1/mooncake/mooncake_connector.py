@@ -1977,9 +1977,8 @@ class MooncakeConnectorWorker:
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
             "num_workers", 10
         )
-        # Create more tasks than workers to keep the thread pool saturated.
-        # Tasks can await async events, so a surplus (2x is a robust heuristic)
-        # prevents workers from idling.
+        # Keep at most two ready writes per executor thread in flight.
+        # Requests still waiting for prefill do not consume this budget.
         self.num_sender_tasks = self.num_sender_workers * 2
         protocol = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
             "mooncake_protocol", "rdma"
@@ -2297,7 +2296,7 @@ class MooncakeConnectorWorker:
         """
 
         sock = self.async_zmq_ctx.socket(zmq.ROUTER)
-        sender_tasks = []
+        dispatcher = None
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
             logger.debug(
@@ -2308,11 +2307,8 @@ class MooncakeConnectorWorker:
 
             await self.register_worker_with_bootstrap()
 
-            # Create async worker tasks that process items from the queue
-            sender_tasks = [
-                asyncio.create_task(self._sender_worker(sock))
-                for _ in range(self.num_sender_tasks)
-            ]
+            self._sender_write_slots = asyncio.BoundedSemaphore(self.num_sender_tasks)
+            dispatcher = asyncio.create_task(self._sender_worker(sock))
 
             ready_event.set()
             while True:
@@ -2325,33 +2321,54 @@ class MooncakeConnectorWorker:
             logger.exception("Mooncake sender listener failed")
             raise
         finally:
-            # Clean up worker tasks
-            for task in sender_tasks:
-                task.cancel()
-            await asyncio.gather(*sender_tasks, return_exceptions=True)
-            sock.close(linger=0)
+            try:
+                if dispatcher is not None:
+                    dispatcher.cancel()
+                    await asyncio.gather(dispatcher, return_exceptions=True)
+                    # The listener is no longer accepting messages. Account
+                    # for any queued items the dispatcher never picked up.
+                    while not self.sender_worker_queue.empty():
+                        self.sender_worker_queue.get_nowait()
+                        self.sender_worker_queue.task_done()
+            finally:
+                sock.close(linger=0)
 
     async def _sender_worker(self, sock: zmq.asyncio.Socket):
-        while True:
+        # A batch can wait for multiple producer events, including after a
+        # CONTINUE reply. Let later, already-ready requests pass such batches.
+        pending: set[asyncio.Task] = set()
+
+        async def serve(identity, metadata_bytes):
             try:
+                metadata = self._xfer_meta_decoder.decode(metadata_bytes)
+                await self.send_kv_to_decode(identity, sock, metadata)
+            except Exception as exc:
+                logger.error("Error processing Mooncake xfer request: %s", exc)
+                response = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.ERROR, err_msg=str(exc)
+                )
+                await sock.send_multipart((identity, self._encoder.encode(response)))
+
+        def completed(task):
+            # A task cancelled before its first instruction never enters
+            # serve(), so queue accounting belongs in the completion callback.
+            pending.discard(task)
+            self.sender_worker_queue.task_done()
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.error("Failed to send Mooncake error response: %s", error)
+
+        try:
+            while True:
                 identity, metadata_bytes = await self.sender_worker_queue.get()
-                try:
-                    metadata = self._xfer_meta_decoder.decode(metadata_bytes)
-                    await self.send_kv_to_decode(identity, sock, metadata)
-                except Exception as e:
-                    logger.error("Error processing Mooncake xfer request: %s", e)
-                    error_response = MooncakeXferResponse(
-                        status=MooncakeXferResponseStatus.ERROR, err_msg=str(e)
-                    )
-                    await sock.send_multipart(
-                        (identity, self._encoder.encode(error_response))
-                    )
-                finally:
-                    self.sender_worker_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Error in _sender_worker: %s", e)
+                task = asyncio.create_task(serve(identity, metadata_bytes))
+                pending.add(task)
+                task.add_done_callback(completed)
+                if not self.sender_worker_queue.empty():
+                    await asyncio.sleep(0)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
@@ -2626,12 +2643,16 @@ class MooncakeConnectorWorker:
 
         auxiliary = getattr(self, "_step5_aux", None)
         pinned = []
+        slots = getattr(self, "_sender_write_slots", None)
+        acquired = False
 
         def unpin(_future=None):
             for source in pinned:
                 auxiliary.unpin_source(source)
             for _, entry in ready_reqs:
                 entry.sending_ranks.remove(rank)
+            if acquired:
+                slots.release()
 
         writing = None
         try:
@@ -2647,6 +2668,13 @@ class MooncakeConnectorWorker:
                     ):
                         raise RuntimeError("Step5 snapshot changed between consumer ranks")
                     entry.snapshot_generation = source
+            if slots is not None and any(
+                any(meta.req_blocks[rid][1]) for rid, _ in ready_reqs
+            ):
+                # Claim rank and snapshot ownership before yielding. Release
+                # the permit with the actual write, even on task cancellation.
+                await slots.acquire()
+                acquired = True
             (
                 src_ptrs,
                 dst_ptrs,
