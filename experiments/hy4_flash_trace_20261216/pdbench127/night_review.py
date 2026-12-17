@@ -64,9 +64,76 @@ def sheet(book,title,heading,note,header,items,widths,formats=None):
     if title!='测试口径':
         ws.auto_filter.ref=f'A4:{get_column_letter(len(header))}{4+len(items)}'
 
+# Fixed comparison cohorts at 07:25 CST. Later tuning runs are separate.
+REFERENCES={'256k':'segment_pn1encode_256k_p','1m':'trial_pmapencode_1m_p'}
+
+def compare_days(book,source):
+    if not (source/'1217').is_dir():
+        return
+    summary=[]
+    rows=[]
+    for bucket,ref in REFERENCES.items():
+        old=source/'1217'/ref
+        for standard in (True,False):
+            code='p4cmap' if bucket=='1m' and standard else 'p4map'
+            new=source/f'fix_{code}_{bucket}'
+            before,after=[read(p/'result.json') for p in (old,new)]
+            assert before['profile']==after['profile']=='hy4-flash-'+bucket
+            assert before['role']==after['role']=='p'
+            assert before['dataset']==after['dataset']
+            assert before['protocol_version']==after['protocol_version']
+            assert before['repeat']==after['repeat']==2
+            for field in ('hardware.gpu_count','precision.weights','precision.kv_cache','engine.vllm_version'):
+                assert before['declared'][field]==after['declared'][field]
+            assert before['baseline_metrics']['card_count']==after['baseline_metrics']['card_count']==16
+            a,b=before,after
+            if standard:
+                assert a['baseline_metrics']['tier']==b['baseline_metrics']['tier']
+                show={a['baseline_metrics']['tier']}
+                status=[next(c['status'] for c in d['checks'] if c['id']=='C9') for d in (a,b)]
+            else:
+                a=read(old/'extended.json')
+                b=read(new/'extra_p/extended.json')
+                assert a['client_sha256']==b['client_sha256']
+                assert a['original_sha256']==digest(old/'result.json')
+                assert b['original_sha256']==digest(new/'result.json')
+                show={16,32} if bucket=='256k' else {12}
+                status=['独立摸底']*2
+            xt,yt=[{t['concurrency']:t for t in d['tiers']} for d in (a,b)]
+            assert xt.keys()==yt.keys() and show.issubset(xt)
+            for c,x in sorted(xt.items()):
+                y=yt[c]
+                assert x['num_prompts']==y['num_prompts']
+                r1,r2=x['qpm']/60,y['qpm']/60
+                row=[bucket.upper(),'标准' if standard else '扩展',c,r1,r2,r2/r1-1]
+                for key,goal in zip(('single_card_input_tpm','single_card_uncached_input_tpm'),GOALS[bucket],strict=True):
+                    row.extend((x[key]/goal,y[key]/goal,(y[key]-x[key])*100/goal))
+                row.extend([x['mean_ttft_ms'],y['mean_ttft_ms'],*status,LABELS[code],x['num_prompts'],
+                            x['prefix_hit'],y['prefix_hit'],ref,new.name])
+                rows.append(row)
+                if c in show:
+                    summary.append(row)
+    head=['桶','口径','并发','17 日 RPS','18 日 RPS','RPS 变化','原输入达成','新输入达成','输入变化\n百分点',
+          '原未命中达成','新未命中达成','未命中变化\n百分点','原 TTFT ms','新 TTFT ms','原整组 C9','新整组 C9','18 日实验','每轮请求',
+          '原前缀命中','新前缀命中','17 日目录','18 日目录']
+    formats={4:'0.0000',5:'0.0000',6:'+0.00%;-0.00%;0.00%',9:'+0.00;-0.00;0.00',12:'+0.00;-0.00;0.00',13:'#,##0.00',14:'#,##0.00'}
+    formats.update({k:'0.00%' for k in [7,8,10,11,19,20]})
+    for name,items,note in [('昨今对比',sorted(summary,key=lambda r:r[1]!='标准'),
+        '截至 12 月 18 日 07:25。两天原客户端选中同档。扩展行仅供定位。C9 反映整组重复性，吞吐达成率按单卡计算。两天有多项配置差异，不能将变化归因到单个算子。'),
+        ('昨今全档',rows,'同桶同档对比。17 日使用 g1b0abc，18 日使用 ef0832 的 4-wave 路径。1M 标准档与扩展档使用不同实验，见实验列。扩展不参与标准档判定。')]:
+        sheet(book,name,'HY4-Flash W4A8   /   16 卡单 P   /   12 月 17 日与 18 日同并发实测',note,head,items,
+              [11,10,9,13,13,12,13,13,13,14,14,13,14,14,13,13,25,12,14,14,34,26],formats)
+        tab=book[name]
+        tab.freeze_panes='D5'
+        for row in range(5,5+len(items)):
+            for col in (6,9,12):
+                cell=tab.cell(row,col)
+                cell.fill=fill('D2F1E5' if cell.value>0 else 'FFE2D8')
+
 def build(source,dest):
     book=Workbook()
     book.remove(book.active)
+    compare_days(book,source)
     best=[];perf=[];pair=[];latency=[];trace=[];extra=[];warms=[];notes=[];sources=[]
     paths=[]
     for bucket,(total,uncached) in GOALS.items():
@@ -168,7 +235,7 @@ def build(source,dest):
     book.save(out)
     with out.open('rb') as f:
         check=load_workbook(f)
-        assert check.worksheets[0].max_row==4+len(paths) and len(perf)==8*len(paths)
+        assert check['单 P 结果'].max_row==4+len(paths) and len(perf)==8*len(paths)
     print(len(paths),len(perf),len(pair),len(latency),len(extra))
     return paths
 
@@ -185,6 +252,11 @@ def package(source,dest,paths):
             if key in hashes:raise ValueError(key)
             hashes[key]=hashlib.sha256(b).hexdigest()
             z.writestr(key,b)
+        if (source/'1217').is_dir():
+            for folder in REFERENCES.values():
+                for file in ('result.json','extended.json','runtime.json'):
+                    ref=Path('1217')/folder/file
+                    add(ref.as_posix(),source/ref)
         for p in paths:
             name=p.name
             for f in p.iterdir():
@@ -227,7 +299,7 @@ def package(source,dest,paths):
                      'p_budget/kv_probe.py','p_graph_policy.py','p_hotspots.py','four_review.py','extend_p.py'):
             add('source/'+file,HERE/file)
         add('README.txt','HY4-Flash Channel INT4 W4A8 单 P 16 卡\n'
-            '原始客户成绩见各组 p_only/result.json。汇总使用 QPM 除 60，所有档均保留。preheat 是额外预热，extra_p 是独立扩展。'
+            '1217 目录含昨日同档对照和配置。首页对照固定截至 12 月 18 日 07:25。原始客户成绩见各组 p_only/result.json。汇总使用 QPM 除 60，所有档均保留。preheat 是额外预热，extra_p 是独立扩展。'
             'trace_index.txt 记录 127 上 16 个原始文件位置与 SHA256。service_argv.txt 是当时的参数快照，路径绑定到原实验目录。'
             '测试由已有 pod2c2 控制器启动，独立预热与原版 pdbench 分开记录。请勿用相同实验名覆盖归档。'
             '\n在解压目录复核表格，使用 Python 3.11 和 openpyxl，执行 python3 source/night_review.py . report\n'
