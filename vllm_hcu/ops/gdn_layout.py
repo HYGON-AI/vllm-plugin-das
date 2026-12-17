@@ -46,14 +46,44 @@ def _plan(md, bounds, device):
     return data
 
 
+def _conv_weight(weight):
+    # Match patch_gdn_causal_conv1d, including output-last NN parameters.
+    if weight.shape == (8192, 1, 4) and weight.is_contiguous():
+        return weight
+    if weight.shape != (4, 1, 8192) or not weight.is_contiguous():
+        return None
+
+    from vllm_hcu.patch.worker.op_opt._gdn_common import (
+        normalize_nn_conv_weight,
+        use_nn_layout,
+    )
+
+    if not use_nn_layout():
+        return None
+    canonical = normalize_nn_conv_weight(weight.view(4, 8192), 8192, "mixed GDN")
+    return canonical.view(8192, 1, 4)
+
+
+def _trace_layout(w, state, slots, x):
+    if "geometry" not in _logged:
+        _logged.add("geometry")
+        _LOG.info(
+            "GDN layout input weight=%s state=%s strides=%s slots=%d "
+            "dtypes=%s/%s/%s",
+            tuple(w.shape), tuple(state.shape), state.stride(), slots.stride(0),
+            w.dtype, state.dtype, x.dtype,
+        )
+
+
 def mixed_conv(md, x, w, state, slots, cu, bounds):
     # Called only after _gdn_mixed_ck.plan has approved the complete batch.
     # No API retry is safe after a convolution modifies persistent state.
+    if x.is_cuda:
+        _trace_layout(w, state, slots, x)
     if not (
         x.is_cuda and 8192 <= len(x) <= 30100 and x.stride(1) == 1
         and x.dtype == state.dtype == w.dtype == torch.bfloat16
         and state.device == x.device == w.device
-        and w.shape == (8192, 1, 4) and w.is_contiguous()
         and state.ndim == 3 and state.shape[1:] == (8192, 3)
         and state.stride(1) == 1 and state.stride(2) >= 8192
         and slots.is_contiguous() and cu.is_contiguous()
@@ -65,6 +95,9 @@ def mixed_conv(md, x, w, state, slots, cu, bounds):
 
     launch = getattr(op, "_causal_conv1d_fwd_kernel", None)
     if launch is None or not _compatible(launch):
+        return None
+    w = _conv_weight(w)
+    if w is None:
         return None
     blocks = _plan(md, bounds, x.device)
     out = torch.empty((len(x), 8192), dtype=x.dtype, device=x.device)

@@ -50,3 +50,19 @@ def test_unsupported_projection_api():
     original = Other._output_projection
     rms_norm_gated.install_grouped_projection(Other)
     assert Other._output_projection is original
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_weight_layout(monkeypatch, enabled):
+    from vllm_hcu.platforms import envs
+
+    monkeypatch.setattr(envs, "VLLM_USE_NN", enabled)
+    w = torch.arange(8192 * 4).view(8192, 1, 4)
+    assert gdn_layout._conv_weight(w) is w
+    assert gdn_layout._conv_weight(w.transpose(0, 2)) is None
+    assert gdn_layout._conv_weight(w[:, :, :3].contiguous()) is None
+    adapted = gdn_layout._conv_weight(w.transpose(0, 2).contiguous())
+    if enabled:
+        assert torch.equal(adapted, w) and adapted.is_contiguous()
+    else:
+        assert adapted is None
