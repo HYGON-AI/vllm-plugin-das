@@ -18,7 +18,7 @@ from flash_ref import (H, E, K, LOCAL, WORLD, Layer, PROJS, TRACE_ROWS, errors,
 VERSION = "2.1.0+dtk2610.torch2130.2612161609.gef0832"
 ROOT = Path("/model_copy/chenhw5_hy4_night_20261216")
 GPU_MODEL = Path("/model_copy/Hy4-flash-Channel-INT4-w4a8")
-CAPACITIES = (64, 2048, 2688, 4608)
+CAPACITIES = (64, 2048, 2688, 3072, 4608)
 
 
 def events(capacity, case, rank):
@@ -32,11 +32,12 @@ def events(capacity, case, rank):
         return list(TRACE_ROWS)
     if case == "boundary":
         return [0, 0 if rank == 13 else 3+rank, capacity-1, capacity]
-    if case == "profile":
-        # Exercise the 40960 global descriptor as successive local tiles.
-        # This is a diagnostic hypothesis, not a claim of observed launch lengths.
-        require(capacity in (2688, 4608), "profile requires production-sized tiles")
-        return [min(capacity,40960-start) for start in range(0,40960,capacity)]
+    if case in ("profile", "profile65"):
+        # Diagnostic hypotheses for the global MRV2 profile descriptor.
+        budget = 65536 if case == "profile65" else 40960
+        allowed = (4608,) if case == "profile65" else (2688, 3072, 4608)
+        require(capacity in allowed, "profile requires a matching workspace")
+        return [min(capacity,budget-start) for start in range(0,budget,capacity)]
     raise ValueError("unknown case")
 
 
@@ -194,7 +195,7 @@ def run_device(args):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--model",type=Path,required=True)
-    parser.add_argument("--case",choices=("layout","smoke","trace","profile","boundary"),default="layout")
+    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","boundary"),default="layout")
     parser.add_argument("--capacity",type=int,default=64,choices=CAPACITIES)
     parser.add_argument("--transport",choices=("ipc","fabric"))
     parser.add_argument("--output",type=Path)

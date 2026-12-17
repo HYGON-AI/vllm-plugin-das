@@ -276,9 +276,11 @@ def run_role(mode,name,buckets,options,hold):
         if name=='d':
             for flag in ['--max-num-batched-tokens','--max-num-scheduled-tokens']:
                 declared[declared.index(flag)+1]=options.get('HY4_D_BUDGET','128')
-        if mode.startswith('fix_pmlsencode_'):
-            require('SymmBuffer W4A8-MLS' in (path/'services/p16/server.log').read_text(errors='replace'),
-                    'missing activation of MLS MegaMoE')
+        if mode.startswith(('fix_pmlsencode_', 'fix_p41q256_', 'fix_p65q256_')):
+            from p_budget.policy import command as budget_argv, validate_active
+            choice=mode.split('_')[1]
+            declared=budget_argv(declared,choice)
+            validate_active(state,(path/'services/p16/server.log').read_text(errors='replace'),choice)
         if options.get('HY4_RENDER_THREADS')=='4':
             declared.extend(['--renderer-num-workers', '4'])
         if options.get('HY4_WIDE_P_GRAPH')=='1':

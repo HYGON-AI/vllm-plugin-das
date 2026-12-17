@@ -51,6 +51,23 @@ def validate_config(config, *, require_splitting=False, breakable=False):
     # 40960 tokens plus rounding for 1024 requests need at most 4608 rows/rank.
     if large_budget and supernode and backend == MEGAMOE_BACKEND:
         token_limit = 40960
+    # P-only experiment. Protect the existing IPC/Engram ceiling even at
+    # worst-case two-chunk PCP rounding. Do not expand admission on DP or D.
+    if os.environ.get('HCU_HY4_FLASH_PCP16_65K') == '1':
+        from ...dsv41.profile_worker import local_token_bound
+
+        schedule = config.scheduler_config
+        if (not (large_budget and supernode and pcp and backend == MEGAMOE_BACKEND)
+                or schedule.max_num_seqs != 256
+                or schedule.max_num_batched_tokens != 65536
+                or schedule.max_num_scheduled_tokens != 65536
+                or schedule.async_scheduling is not False
+                or additional.get('hyv4_flash_engram_ep16') is not True
+                or max(compilation.cudagraph_capture_sizes or (0,)) > 4608
+                or local_token_bound(65536, 256, p.prefill_context_parallel_size) != 4608):
+            raise ValueError('Flash PCP16 65K requires synchronous MegaMoE P16, '
+                             'Engram EP16, 65536/65536 tokens and 256 sequences')
+        token_limit = 65536
     connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
     topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
     dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)

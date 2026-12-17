@@ -16,6 +16,8 @@ CHOICES={
    'dmap':('d','HY4_FLASH_MAP_MODE','apply'),
    'pwide':('p','HY4_WIDE_P_GRAPH','1'),
    'pmlsencode':('p','HY4_PARALLEL_PROMPT','1'),
+   'p41q256':('p','HY4_PARALLEL_PROMPT','1'),
+   'p65q256':('p','HY4_PARALLEL_PROMPT','1'),
    'pn1encode':('p','HY4_PARALLEL_PROMPT','1'),
    'pn1wideencode':('p','HY4_PARALLEL_PROMPT','1'),
    'pwideencode':('p','HY4_PARALLEL_PROMPT','1'),
@@ -48,7 +50,15 @@ COMBINED_PIN='798953e8cd81f27d6c638ffa8bf33baec624e218d6de40de56f6f8ba1ecaf954'
 PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False):
+BUDGETS = ('p41q256','p65q256')
+MLS = ('pmlsencode', *BUDGETS)
+
+
+def budget_pin(name):
+    return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
+
+
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -69,6 +79,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(local,'MLS requires the known NUMA configuration')
         root=ct.N/'variants'/'p_n1_ef0832'
         pin='15b7ae38a0b57e1072fd6c7b7219adbbae7480d4caed7e13756191d53a609f11'
+    if budget:
+        ct.require(mls,'budget study must use the pinned P16 MLS adapter')
+        root=ct.N/'variants'/'p_budget_ef0832'
+        pin=budget_pin('adapter')
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -106,11 +120,13 @@ def checked_stage(tag):
               'retention_dretain_':'retention_stage','graph_dgraph_':'graph_stage',
               'affinity_droute_':'affinity_stage','render_':'render_stage',
               'trial_pcompact_':'render_stage','segment_pcompactencode_':'render_stage'}
+    variants.update({'fix_'+c+'_':c+'_stage' for c in BUDGETS})
     key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
     if key is None:
         return ct.N / 'stage'
     stage = ct.N / key
-    pins = json.loads(Path(__file__).with_name(key+'.json').read_text())
+    pins = (budget_pin(key) if key in {c+'_stage' for c in BUDGETS}
+            else json.loads(Path(__file__).with_name(key+'.json').read_text()))
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
               for f in stage.rglob('*') if f.is_file() and f.resolve()==f}
     ct.require(stage.resolve()==stage and active==pins and not any(f.is_symlink() for f in stage.rglob('*')),
@@ -165,8 +181,11 @@ def setup(choice,bucket):
         opts['HY4_WIDE_P_GRAPH']='1'
     if role=='p':
         combined=compact or choice=='ppacked'
-        if choice in ('pn1encode','pn1wideencode','pmlsencode'):
-            source=inventory(fix=True,local=True,mls=choice=='pmlsencode')
+        if choice in MLS:
+            source=inventory(fix=True,local=True,mls=True,budget=choice in BUDGETS)
+            opts['HY4_P_N1']='1'
+        elif choice in ('pn1encode','pn1wideencode'):
+            source=inventory(fix=True,local=True)
             opts['HY4_P_N1']='1'
         else:
             source=inventory(fix=True,combined=combined)
@@ -202,6 +221,8 @@ def tag_for(choice,bucket,attempt=1):
             'HY4_RENDER_THREADS':'render_', 'HY4_D_KEEP_AFFINITY':'affinity_',
             'HY4_D_PERIODIC_SWA':'retention_', 'HY4_D_GRAPH_TRIAL':'graph_',
             'HY4_P_STORAGE_FIX':'fix_'}.get(flag,'trial_')
+    if choice in MLS:
+        prefix='fix_'
     return prefix+choice+'_'+bucket+('' if attempt==1 else '_r'+str(attempt))
 
 

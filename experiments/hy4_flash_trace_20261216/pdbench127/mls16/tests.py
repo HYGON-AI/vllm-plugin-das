@@ -45,6 +45,13 @@ class Contracts(unittest.TestCase):
                 if case=="profile":self.assertEqual(sum(schedules[0]),40960)
                 if case=="trace":self.assertEqual(tuple(schedules[0]),TRACE_ROWS)
         self.assertEqual(events(4608,"profile",0),[4608]*8+[4096])
+        self.assertEqual(events(3072,"profile",0),[3072]*13+[1024])
+        for rank in range(WORLD):
+            self.assertEqual(events(4608,"profile65",rank),[4608]*14+[1024])
+        for cap in CAPACITIES:
+            if cap != 4608:
+                with self.assertRaises(ValueError):
+                    events(cap,"profile65",0)
 
     def test_routes(self):
         np.testing.assert_equal(SENTINELS//LOCAL,np.arange(WORLD))
@@ -123,6 +130,15 @@ class Contracts(unittest.TestCase):
             tree=ast.parse(wh.read("deepgemm/mega/mega_moe.py"))
             cls=ast.parse(wh.read("deepgemm/mega/_w4a8_mls.py"))
         defs={n.name:n for n in tree.body if isinstance(n,ast.FunctionDef)}
+        # CPU test only. The build/hardware flag is supplied, never executed.
+        env={'w4a8_mls_build_enabled': lambda tile256: tile256}
+        name='w4a8_mls_enabled_for_config'
+        exec(compile(ast.Module(body=[defs[name]],type_ignores=[]),'shape','exec'),env)
+        for cap in CAPACITIES:
+            self.assertTrue(env[name](512,cap,16,1536,1536,16))
+        for dims in [(512,0,16,1536,1536,16),(512,4608,16,1535,1536,16),
+                     (511,3072,16,1536,1536,16),(512,131073,16,1536,1536,16)]:
+            self.assertFalse(env[name](*dims))
         for func,argc,kwargs in [
                 ("get_symm_buffer_for_mega_moe",6,["quant_mode","peer_memory_mode"]),
                 ("mega_moe_preprocess",5,["mode"]),("fp8_mega_moe",4,["mode","activation_clamp"])]:

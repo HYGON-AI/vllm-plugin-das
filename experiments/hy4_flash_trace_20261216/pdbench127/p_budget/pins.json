@@ -1,0 +1,13 @@
+{
+  "p41q256_stage": {
+    "p41q256_stage/p.py": "37b712a9be2591e49871c9ac5ee9527cc7853701aca2d1fe94d087e0e4973a77",
+    "p41q256_stage/serve_role.py": "56b9ebf99c2cad18937f15cd87fdc41428b63e7fe75fb9a7dd2f50fca14fe457",
+    "p41q256_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6"
+  },
+  "p65q256_stage": {
+    "p65q256_stage/p.py": "250f54f0fdded1095edc0b00e4d6957d8a08606fe03a781723012c402f08b055",
+    "p65q256_stage/serve_role.py": "13cc12a6ff4f6a9533ae7fdd59944e5a7cd2a059647b5ed8cb56ef7a03828fce",
+    "p65q256_stage/cold.py": "8955556889e063644abd421dfdd4cb20de75b168bfd01e7c7da9bbf69c319ff6"
+  },
+  "adapter": "fdae5b034db177bbbd33441ecc3224e56a87ee0f684c5627b4d7aea3c9b21e71"
+}

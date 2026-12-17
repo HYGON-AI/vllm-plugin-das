@@ -45,13 +45,15 @@ def prior(ct, cid, path, expected, cap, transport, fingerprints):
 
 def main():
     p = argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile"), required=True)
-    p.add_argument("--capacity", type=int, choices=(64, 2048, 2688, 4608), required=True)
+    p.add_argument("--case", choices=("layout", "smoke", "trace", "boundary", "profile", "profile65"), required=True)
+    p.add_argument("--capacity", type=int, choices=(64, 2048, 2688, 3072, 4608), required=True)
     p.add_argument("--transport", choices=("ipc", "fabric"), required=True)
     p.add_argument("--previous", type=Path)
     args = p.parse_args()
     if args.case in ("trace", "profile") and args.capacity < 2688:
         p.error("capacity too small for this shape set")
+    if args.case == "profile65" and args.capacity != 4608:
+        p.error("65536/256 requires the 4608-row workspace")
     sys.path.insert(0, str(SRC.parent))
     import controller as ct
     ct.require(ct.HOST == "pod2c2" and ct.HERE == Path("/root/chenhw5-hy4-20261216")
@@ -61,7 +63,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cid = ct.check_config()
         fingerprints = {f: hashlib.sha256((SRC/f).read_bytes()).hexdigest() for f in FILES}
-        needed = {"smoke": "layout", "trace": "smoke", "boundary": "smoke", "profile": "trace"}
+        needed = {"smoke": "layout", "trace": "smoke", "boundary": "smoke", "profile": "trace", "profile65": "profile"}
         if args.case in needed:
             prior(ct, cid, args.previous, needed[args.case], args.capacity, args.transport, fingerprints)
         stamp = "mls_check_" + str(time.time_ns())
