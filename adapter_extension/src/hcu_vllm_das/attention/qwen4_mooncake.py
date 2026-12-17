@@ -32,6 +32,7 @@ class MooncakeConnector(_MooncakeConnector):
         groups = self._kv_cache_config.transfer_group_index_by_layer
         layers = self._vllm_config.compilation_config.static_forward_context
         mirrors = {}
+        bindings = []
         for name, layer in layers.items():
             host = getattr(getattr(layer, "impl", None), "_hcu_hisparse", None)
             if host is None:
@@ -39,9 +40,14 @@ class MooncakeConnector(_MooncakeConnector):
             if host.resident_size or name not in groups or name not in kv_caches:
                 raise ValueError(f"Missing transferable Qwen4 GPU mirror for {name}")
             mirrors.setdefault(groups[name], []).append(host)
+            bindings.append((host, kv_caches[name]))
         if not mirrors:
             raise ValueError("No Qwen4 HiSparse mirrors registered for Mooncake")
         super().register_kv_caches(kv_caches)
+        # Eager V2 can receive before any local forward. Registration is the
+        # only quiescent boundary where a still-live GPU tensor may be replaced.
+        for host, cache in bindings:
+            host.bind(cache, from_registration=True)
         self._mirrors = mirrors
 
     def start_load_kv(self, forward_context, **kwargs):

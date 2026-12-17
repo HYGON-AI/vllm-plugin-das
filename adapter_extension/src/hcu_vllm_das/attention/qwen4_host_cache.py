@@ -206,7 +206,7 @@ class QsaHostCache:
         valid = match[:, self.first[:size]] & match[:, self.last[:size]]
         return torch.where(valid, self.resident[:nr, :size], 0).contiguous()
 
-    def bind(self, cache):
+    def bind(self, cache, *, from_registration=False):
         from hcu_adapter.infra.mapped_host_dtk import (
             _engram_registered_device_ptr,
             _wrap_mapped_host_as_cuda_tensor,
@@ -223,7 +223,7 @@ class QsaHostCache:
             # V2 discards its profiling graphs and installs a different KV
             # tensor for serving. No address, mapping or profiling counters
             # may cross that boundary, even if the allocator reuses an address.
-            if self.bound_cache() is not None:
+            if self.bound_cache() is not None and not from_registration:
                 raise RuntimeError("Qwen4 HiSparse cannot replace a live cache")
             torch.cuda.current_stream().synchronize()
             self.mapped.fill_(-1)

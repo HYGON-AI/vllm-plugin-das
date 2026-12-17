@@ -174,7 +174,8 @@ def test_mooncake_only_admits_explicit_consumer_mirror():
             geometry(cfg, "fp8_e5m2", options)
 
 
-def test_mooncake_replaces_hot_slots_only_for_successful_pulls(monkeypatch):
+@pytest.fixture
+def mooncake_receiver(monkeypatch):
     import importlib.util
     import sys
     from pathlib import Path
@@ -182,6 +183,9 @@ def test_mooncake_replaces_hot_slots_only_for_successful_pulls(monkeypatch):
     from hcu_vllm_das.attention import qwen4_host_cache as cache
 
     class Receiver:
+        def register_kv_caches(self, kv_caches):
+            self.registered = kv_caches
+
         def start_load_kv(self, *args, **kwargs):
             self._connector_metadata.reqs_to_recv.clear()
 
@@ -196,6 +200,69 @@ def test_mooncake_replaces_hot_slots_only_for_successful_pulls(monkeypatch):
     spec = importlib.util.spec_from_file_location(_MOONCAKE, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    groups = [None, SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]
+    connector = object.__new__(module.MooncakeConnector)
+    connector._kv_cache_config = SimpleNamespace(
+        transfer_groups=groups, num_blocks=2, kv_cache_groups=groups,
+        transfer_group_index_by_layer={"qsa": 1},
+    )
+    connector._pending = {}
+    connector._mirrors = {}
+    connector._reported = False
+    return connector
+
+
+@pytest.mark.parametrize("replace_live", [False, True], ids=["cold", "reregister"])
+def test_mooncake_receives_before_first_forward(mooncake_receiver, monkeypatch, replace_live):
+    import sys
+
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    # Model mapped host memory with CPU storage, retaining real bind/publish/invalidate.
+    host = object.__new__(cache.QsaHostCache)
+    host.host = host.receipt = None
+    host.resident_size = 0
+    host.capacity = 3
+    host.stats = torch.zeros(2, dtype=torch.int64)
+    host.mapped = torch.full((1, 3), -1, dtype=torch.int32)
+    monkeypatch.setitem(sys.modules, "hcu_adapter.infra.mapped_host_dtk", SimpleNamespace(
+        _engram_registered_device_ptr=lambda ptr: ptr,
+        _wrap_mapped_host_as_cuda_tensor=lambda *args: (host.host, None),
+    ))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))
+    connector = mooncake_receiver
+    layer = SimpleNamespace(impl=SimpleNamespace(_hcu_hisparse=host))
+    connector._vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(
+        static_forward_context={"qsa": layer},
+    ))
+    gpu = torch.zeros((4, 2, 2, 512), dtype=torch.uint8)
+    if replace_live:
+        old = torch.full_like(gpu, 17)
+        connector.register_kv_caches({"qsa": old})
+        host.bind(old)  # Prior forward; keep the old Tensor alive across registration.
+        host.mapped.fill_(1)
+        with pytest.raises(RuntimeError, match="live cache"):
+            host.bind(gpu)
+    connector.register_kv_caches({"qsa": gpu})
+    pull = SimpleNamespace(local_block_ids=[[], [1]])
+    connector._connector_metadata = SimpleNamespace(reqs_to_recv={"p": {"ok": pull}})
+    connector.start_load_kv(None)
+    with pytest.raises(RuntimeError, match="during a Mooncake receive"):
+        connector.register_kv_caches({"qsa": torch.zeros_like(gpu)})
+    connector.registered["qsa"][2:].fill_(93)
+    connector.result = SimpleNamespace(finished_recving={"ok"}, failed_recving=set())
+    connector.get_transfer_results(set())
+    assert host.host[4:8].eq(93).all()
+    assert host.bound_cache() is gpu
+    assert host.mapped.eq(-1).all()
+
+
+def test_mooncake_replaces_hot_slots_only_for_successful_pulls(mooncake_receiver):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
     host = object.__new__(cache.QsaHostCache)
     gpu = torch.arange(8, dtype=torch.uint8).view(4, 1, 2, 1).expand(-1, 2, -1, 512)
     host.host = host.alias = torch.full((9, 1024), 42, dtype=torch.uint8)
@@ -204,12 +271,8 @@ def test_mooncake_replaces_hot_slots_only_for_successful_pulls(monkeypatch):
     host.page = 2
     host.bound_cache = lambda: gpu
     host.mapped = torch.tensor([[0, 4, 6], [7, 1, -1]])
-    groups = [None, SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]
-    connector = object.__new__(module.MooncakeConnector)
-    connector._kv_cache_config = SimpleNamespace(transfer_groups=groups, num_blocks=2)
-    connector._pending = {}
+    connector = mooncake_receiver
     connector._mirrors = {1: [host]}
-    connector._reported = False
     pulls = {"ok": SimpleNamespace(local_block_ids=[[0], [1]]),
              "bad": SimpleNamespace(local_block_ids=[[1], [0]]),
              "release": SimpleNamespace(local_block_ids=[])}

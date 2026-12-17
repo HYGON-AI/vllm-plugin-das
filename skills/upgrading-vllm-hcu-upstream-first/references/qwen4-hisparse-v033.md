@@ -60,6 +60,13 @@ limits the extra hot pool to about 516 MiB at 64 sequences; neither mode
 frees the GPU copy. Do not combine this with `resident_size` or
 `offload_layers`: the producer cannot write full blocks into descriptors.
 
+For a cold-receive check, start D with `--enforce-eager` and send the first
+request through P, without a local D generation warmup. The receiver binds
+each mirror at KV registration, before a forward can run. Verify that the
+first pull publishes the transferred blocks. Re-register only with no
+pending pulls; the new tensor must replace even a still-live old cache and
+invalidate its hot mappings. Ordinary forwards cannot change a live binding.
+
 Verify with a long prompt and a fresh D prefix. Check D's external KV
 token counter, the `mirrored ... received Mooncake blocks` log and the
 host gather receipt (a later local prefill samples the decode counters).
