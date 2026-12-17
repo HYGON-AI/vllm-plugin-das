@@ -5,6 +5,18 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+MiMo-V2-Flash Channel INT8 on BW1000: trace `TRITON_ATTN_DIFFKV` via the
+Core registry even when the outer command names `FLASH_ATTN`. Do not change
+the global platform FP8 default. For E5M2 both the packed writer and reader
+must view the same bytes as E5M2, keep Q unquantized and propagate the Core
+V width. Verify separate K/V scales, prefix reuse, MTP3 and Graph replay;
+check `tests/vllm033/test_bw1000_diffkv.py` before the full service run.
+Earlier isolated Core edits do not qualify the Plugin implementation.
+With the Plugin on the 1216 image, TP8/EP8 and MTP3 returned 42 and scored
+96/100 on HumanEval 0–99 (no request errors or truncation), matching the
+same-image isolated Core run in score, not in failed IDs. The older 1215
+run scored 98/100. Record AITER unsupported-layout fallbacks separately.
+
 For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
 [the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
 Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.

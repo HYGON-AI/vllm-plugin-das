@@ -66,6 +66,7 @@ das_hcu_qwen3_channel_fp8 = "hcu_vllm_das.qwen3_channel_fp8_activation:extension
 das_hcu_qwen25_vl_channel_int8 = "hcu_vllm_das.qwen25_vl_channel_int8_activation:extension_spec"
 das_hcu_qwen3_channel_int8 = "hcu_vllm_das.qwen3_channel_int8_activation:extension_spec"
 das_hcu_aiter_ep4 = "hcu_vllm_das.ep4_activation:extension_spec"
+das_hcu_diffkv_e5m2 = "hcu_vllm_das.diffkv_activation:extension_spec"
 das_hcu_strict_preload = "hcu_vllm_das.strict_preload.activation:extension_spec"
 
 [tool.setuptools.packages.find]
