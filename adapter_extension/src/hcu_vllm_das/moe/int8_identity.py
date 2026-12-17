@@ -58,6 +58,12 @@ class FrozenFiles:
         digest = hashlib.sha256(repr(records).encode()).hexdigest()
         return cls(digest, tuple(stamps), tuple(targets.items()))
 
+    def combine(self, other):
+        """Keep both sets of checks without reopening either provider."""
+        digest = hashlib.sha256(f'{self.digest}:{other.digest}'.encode()).hexdigest()
+        return FrozenFiles(digest, self.stamps + other.stamps,
+                           self.path_targets + other.path_targets)
+
     def validate_paths(self):
         for path, expected in self.path_targets:
             if _stamp(path.stat())[:2] != expected:

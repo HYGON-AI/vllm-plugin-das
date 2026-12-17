@@ -1,6 +1,7 @@
 """CPU contracts for the model-scoped complete BoltOps fallback."""
 
 from dataclasses import replace
+from functools import update_wrapper
 import inspect
 from types import CellType, CodeType, FunctionType, MappingProxyType, ModuleType, SimpleNamespace
 import sys
@@ -282,22 +283,36 @@ def test_conflicting_oot_owner_only_blocks_fp32(monkeypatch, fp32):
         assert int8_experts.HcuAiterInt8Experts(target_config(), quant)._triton_fallback is None
 
 
-def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
-    parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                  for name in sorted(owner._ARGUMENTS)]
+def _plain_entry(hidden_states, w1, w2, topk_weights, topk_ids, activation,
+                 apply_router_weight_on_input, use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16,
+                 use_int4_w4a16, per_channel_quant, global_num_experts, expert_map, w1_scale,
+                 w2_scale, w1_zp, w2_zp, a1_scale, a2_scale, block_shape):
+    raise AssertionError('signature fixture must not be called')
+
+
+def test_abi_rejects_required_tail_and_disguised_generic_wrappers():
+    def required(hidden_states, w1, w2, topk_weights, topk_ids, activation,
+                 apply_router_weight_on_input, use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16,
+                 use_int4_w4a16, per_channel_quant, global_num_experts, expert_map, w1_scale,
+                 w2_scale, w1_zp, w2_zp, a1_scale, a2_scale, block_shape, output_dtype):
+        pass
 
     def function(**arguments):
         return arguments
 
-    function.__signature__ = inspect.Signature(parameters)
-    owner.validate_abi(function)
-    for tail in ('unknown_optional', 'output_dtype'):
-        function.__signature__ = inspect.Signature(parameters + [
-            inspect.Parameter(tail, inspect.Parameter.POSITIONAL_OR_KEYWORD)])
-        with pytest.raises(RuntimeError, match='unsupported'):
-            owner.validate_abi(function)
-    del function.__signature__
-    with pytest.raises(RuntimeError, match='unsupported ABI'):
+    owner.validate_abi(_plain_entry)
+    with pytest.raises(RuntimeError, match='requires unsupported arguments'):
+        owner.validate_abi(required)
+    required.__signature__ = inspect.signature(_plain_entry)
+    with pytest.raises(RuntimeError, match='signature override'):
+        owner.validate_abi(required)
+    with pytest.raises(RuntimeError, match='unsupported ABI wrapper'):
+        owner.validate_abi(function)
+    update_wrapper(function, _plain_entry)
+    with pytest.raises(RuntimeError, match='unsupported ABI wrapper'):
+        owner.validate_abi(function)
+    function.__signature__ = inspect.signature(_plain_entry)
+    with pytest.raises(RuntimeError, match='unsupported ABI wrapper'):
         owner.validate_abi(function)
 
 
@@ -317,14 +332,14 @@ def test_abi_rejects_unknown_or_required_tail_and_generic_wrappers():
     (inspect.Parameter.empty, None, True),
 ])
 def test_python_gating_option_requires_nullable_contract(annotation, default, accepted):
-    def kernel(**kwargs):
-        return kwargs
+    def kernel(hidden_states, w1, w2, topk_weights, topk_ids, activation,
+               apply_router_weight_on_input, use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16,
+               use_int4_w4a16, per_channel_quant, global_num_experts, expert_map, w1_scale,
+               w2_scale, w1_zp, w2_zp, a1_scale, a2_scale, block_shape, is_gated=default):
+        pass
 
-    parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                  for name in sorted(owner._ARGUMENTS)]
-    parameters.append(inspect.Parameter('is_gated', inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                        default=default, annotation=annotation))
-    kernel.__signature__ = inspect.Signature(parameters)
+    if annotation is not inspect.Parameter.empty:
+        kernel.__annotations__ = {'is_gated': annotation}
     if accepted:
         assert owner.validate_abi(kernel)['is_gated'] is None
     else:
@@ -425,13 +440,66 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
                           'boltops/sorting.cu', 'boltops/sorting.h'}
     from hcu_vllm_das.moe.int8_identity import FrozenFiles
 
-    frozen = FrozenFiles.capture(files)
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = FrozenFiles.capture({'native': native})
+    frozen = owner.include_optional_identity(base)
+    assert frozen.digest != base.digest
+    frozen.validate()
     (root / 'kernel.py').write_text('changed')
     with pytest.raises(RuntimeError, match='files changed'):
         frozen.validate()
-    refreshed = FrozenFiles.capture(files)
+    owner._discovery.cache_clear()
+    refreshed = owner.include_optional_identity(base)
     assert refreshed.digest != frozen.digest
     refreshed.validate()
+    native.write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='files changed'):
+        refreshed.validate()
+
+
+@pytest.mark.parametrize('failure', ['scan', 'read', 'validate'])
+def test_unreadable_optional_package_never_enters_compile_identity(
+        monkeypatch, tmp_path, discovery, failure):
+    from pathlib import Path
+    from hcu_vllm_das.moe.int8_identity import FrozenFiles
+
+    native = tmp_path / 'native.co'
+    native.write_bytes(b'native')
+    base = FrozenFiles.capture({'native': native})
+    root = tmp_path / 'boltops'
+    root.mkdir()
+    (root / '__init__.py').touch()
+    tuning = root / 'other_model.csv'
+    tuning.write_bytes(b'fixture')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    original_open = Path.open
+
+    def checked_open(path, *args, **kwargs):
+        if path == tuning:
+            raise PermissionError('unreadable optional CSV')
+        return original_open(path, *args, **kwargs)
+
+    def refuse(*args):
+        raise RuntimeError('unstable optional package')
+
+    with monkeypatch.context() as fault:
+        if failure == 'scan':
+            fault.setattr(owner, '_package_root', refuse)
+        elif failure == 'read':
+            fault.setattr(Path, 'open', checked_open)
+        else:
+            fault.setattr(FrozenFiles, 'validate', refuse)
+        assert owner.include_optional_identity(base) is base
+    # Recovering the file after registration cannot enable an untracked entry.
+    assert owner.include_optional_identity(base) is base
+    assert not owner.identity_files()
+    with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+        owner.prepare()
+    base.validate()
+    native.write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='files changed'):
+        base.validate()
 
 
 @pytest.mark.parametrize('layout', ['missing', 'module', 'namespace'])
@@ -487,9 +555,14 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
 
     calls = []
 
-    def kernel(hidden_states, topk_weights, inplace=True, no_combine=True,
-               routed_scaling_factor=2.0, is_gated=True, gemm1_limit=1.0, **kwargs):
-        calls.append(dict(hidden_states=hidden_states, topk_weights=topk_weights, **kwargs))
+    def kernel(hidden_states, w1, w2, topk_weights, topk_ids, activation,
+               apply_router_weight_on_input, use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16,
+               use_int4_w4a16, per_channel_quant, global_num_experts, expert_map, w1_scale,
+               w2_scale, w1_zp, w2_zp, a1_scale, a2_scale, block_shape, inplace=True,
+               no_combine=True, routed_scaling_factor=2.0,
+               is_gated=True if guarded else None, gemm1_limit=1.0 if guarded else None):
+        arguments = locals()
+        calls.append({name: arguments[name] for name in owner._ARGUMENTS})
         if isinstance(guarded, str):
             assert is_gated is None and gemm1_limit is None
         if inplace:
@@ -497,7 +570,6 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
         weighted = hidden_states[:, None, :] * topk_weights[:, :, None]
         return (weighted if no_combine else weighted.sum(1)) * routed_scaling_factor
 
-    names = sorted(owner._ARGUMENTS)
     if guarded is True:
         fields = ', '.join(BASE_FIELDS)
         schema = torch._C.parse_schema('boltops::fused_experts_impl(' + fields +
@@ -506,8 +578,6 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
         monkeypatch.setattr(torch.ops, 'boltops', SimpleNamespace(fused_experts_impl=kernel))
         module.fused_experts_impl = guarded_function
     else:
-        parameters = [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                      for name in names]
         annotations = {'inplace': 'bool', 'no_combine': 'bool',
                        'routed_scaling_factor': 'float', 'is_gated': 'bool | None',
                        'gemm1_limit': 'Optional[float]'}
@@ -516,10 +586,6 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
                                gemm1_limit='typing.Union[float, None]')
         if isinstance(guarded, str):
             kernel.__annotations__ = annotations
-        options = annotations if isinstance(guarded, str) else (
-            'inplace', 'no_combine', 'routed_scaling_factor')
-        kernel.__signature__ = inspect.Signature(parameters + [
-            inspect.signature(kernel).parameters[name] for name in options])
         module.fused_experts_impl = kernel
     prepared = owner.prepare()
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -555,6 +621,30 @@ def dispatcher_module(monkeypatch, tmp_path, discovery, guarded_function):
     (root / 'kernel.py').touch()
     module.fused_experts_impl = guarded_function
     monkeypatch.setitem(sys.modules, owner._MODULE, module)
+
+
+@pytest.mark.parametrize('metadata', ['wraps', 'signature'])
+@pytest.mark.parametrize('expert_type,result', [('bool', 'Tensor'), ('int', 'bool'),
+                                                ('int', 'Tensor')])
+def test_decorated_guard_checks_real_dispatcher(dispatcher_module, guarded_function,
+                                                metadata, expert_type, result):
+    if metadata == 'wraps':
+        update_wrapper(guarded_function, _plain_entry)
+    else:
+        guarded_function.__signature__ = inspect.signature(_plain_entry)
+    assert inspect.signature(guarded_function) == inspect.signature(_plain_entry)
+    fields = [field.replace('int global_num_experts', expert_type + ' global_num_experts')
+              for field in BASE_FIELDS]
+    with torch.library._scoped_library('boltops', 'FRAGMENT') as library:
+        library.define('fused_experts_impl(' + ', '.join(fields) + ') -> ' + result)
+        if expert_type == 'bool':
+            with pytest.raises(RuntimeError, match='unsupported type for global_num_experts'):
+                owner.prepare()
+        elif result == 'bool':
+            with pytest.raises(RuntimeError, match='single Tensor'):
+                owner.prepare()
+        else:
+            assert owner.prepare().function is guarded_function
 
 
 @pytest.mark.parametrize('field,actual', [

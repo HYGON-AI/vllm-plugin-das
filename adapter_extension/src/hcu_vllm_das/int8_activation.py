@@ -168,7 +168,6 @@ def _prepare_identity(native, moe, architecture):
 
         files[minimax_precision.__name__] = minimax_precision.__file__
         files[minimax_int8_boltops.__name__] = minimax_int8_boltops.__file__
-        files.update(minimax_int8_boltops.identity_files())
     asm_dir = _getenv(b'AITER_ASM_DIR')
     if (not asm_dir or not os.path.isabs(asm_dir) or not asm_dir.endswith(b'/')
             or asm_dir != os.fsencode(jit.get_asm_dir())):
@@ -192,6 +191,8 @@ def _prepare_identity(native, moe, architecture):
     if not asm.load_and_cache_csv_for_quant(asm.MoeQuantType.INT8_W8A8_C, 0):
         raise RuntimeError("INT8 ASM channel config is unavailable")
     identity.validate()
+    if architecture == _MINIMAX_ARCHITECTURE:
+        identity = minimax_int8_boltops.include_optional_identity(identity)
     return identity, bindings, chip_info, asm_dir
 
 

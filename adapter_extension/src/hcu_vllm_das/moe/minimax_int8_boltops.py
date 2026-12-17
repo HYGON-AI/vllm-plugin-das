@@ -14,6 +14,8 @@ from typing import Union, get_args, get_origin
 
 import torch
 
+from .int8_identity import FrozenFiles
+
 
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
@@ -51,13 +53,11 @@ def _package_root():
     return root if root.is_dir() else None
 
 
-@cache
-def _discovery():
-    """Freeze discovery, including absence, for the lifetime of the INT8 provider."""
+def _capture_package():
     root = _package_root()
     if root is None:
-        return None, MappingProxyType({})
-    return root, MappingProxyType({
+        return None, MappingProxyType({}), None
+    files = MappingProxyType({
         'boltops/' + str(path.relative_to(root)): path
         for path in root.rglob('*')
         if path.is_file() and path.suffix in (
@@ -65,10 +65,30 @@ def _discovery():
             '.c', '.cpp', '.cu', '.hip', '.h', '.hpp', '.cuh', '.S',
         )
     })
+    identity = FrozenFiles.capture(files) if files else None
+    if identity is not None:
+        identity.validate()
+    return root, files, identity
+
+
+@cache
+def _discovery():
+    """Freeze success or failure before publishing the shared INT8 backend."""
+    try:
+        return _capture_package()
+    except (OSError, RuntimeError) as error:
+        logging.getLogger(__name__).warning(
+            'MiniMax BoltOps fallback unavailable at INT8 registration: %s', error)
+        return None, MappingProxyType({}), None
 
 
 def identity_files():
     return _discovery()[1]
+
+
+def include_optional_identity(base):
+    identity = _discovery()[2]
+    return base if identity is None else base.combine(identity)
 
 
 def target_geometry(config, architecture):
@@ -96,7 +116,9 @@ def enabled_for_model(hf_config):
 
 
 def _guard_signature(function):
-    if getattr(function, '__module__', None) != 'boltops.utility.torch_guard':
+    # functools.wraps copies __module__ from the decorated entry. The actual
+    # globals, code object and closure still have to belong to torch_guard.
+    if function.__globals__.get('__name__') != 'boltops.utility.torch_guard':
         raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI wrapper')
     guard = import_module('boltops.utility.torch_guard')
 
@@ -200,11 +222,17 @@ def _accepts_option(parameter, value, *, dispatcher):
 def validate_abi(function):
     if not callable(function):
         raise RuntimeError('BoltOps fused_experts_impl is not callable')
-    signature = inspect.signature(function)
-    dispatcher = any(parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-                     for parameter in signature.parameters.values())
+    if not inspect.isfunction(function):
+        raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI wrapper')
+    # inspect.signature follows __wrapped__ and also honors __signature__ even
+    # with follow_wrapped=False. Classify the executing code before inspection.
+    dispatcher = bool(function.__code__.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
     if dispatcher:
         signature = _guard_signature(function)
+    else:
+        if getattr(function, '__signature__', None) is not None:
+            raise RuntimeError('BoltOps fused_experts_impl has an unsupported ABI signature override')
+        signature = inspect.signature(function, follow_wrapped=False)
     parameters = signature.parameters
     if not _ARGUMENTS.issubset(parameters) or not set(parameters).issubset(
         _ARGUMENTS | _OPTIONAL_ARGUMENTS.keys()
@@ -242,9 +270,9 @@ class PreparedFallback:
 
 
 def prepare():
-    root, files = _discovery()
-    if not files or root is None:
-        raise RuntimeError('MiniMax INT8 EP8 requires one concrete BoltOps package '
+    root, files, identity = _discovery()
+    if identity is None or root is None:
+        raise RuntimeError('MiniMax INT8 EP8 requires one readable, stable BoltOps package '
                            'directory at INT8 registration; restart the process')
     if root != _package_root():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')

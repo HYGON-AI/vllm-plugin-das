@@ -299,15 +299,28 @@ def _scenario_native_identity(layout=None):
                         Path(directory).mkdir()
                     if layout == 'module':
                         (Path(paths[0]) / 'boltops.py').touch()
+                    elif layout == 'unreadable':
+                        package = Path(paths[0]) / 'boltops'
+                        package.mkdir()
+                        (package / '__init__.py').touch()
+                        (package / 'other_model.csv').touch()
                     else:
                         for directory in paths:
                             (Path(directory) / 'boltops').mkdir()
                     spec = PathFinder.find_spec('boltops', paths)
                     assert spec is not None
+                    original_open = Path.open
+
+                    def checked_open(path, *args, **kwargs):
+                        if layout == 'unreadable' and path == package / 'other_model.csv':
+                            raise PermissionError('unreadable optional CSV')
+                        return original_open(path, *args, **kwargs)
+
                     with patch.object(bolt, 'find_spec', return_value=spec), \
                          patch.dict(sys.modules, {chip.__name__: chip}), \
                          patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, 'gfx936', '')):
-                        owner.activate(ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0'))
+                        with patch.object(Path, 'open', checked_open):
+                            owner.activate(ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0'))
                         assert owner.require_published() == 'gfx936'
                         assert owner.compile_factor().startswith('int8-asm-v1:gfx936:')
                         with pytest.raises(RuntimeError, match='requires.*BoltOps'):
@@ -326,7 +339,7 @@ def test_route_program_source_changes_invalidate_prepared_content_identity():
     assert _run_scenario('_scenario_native_identity')['route_source_drift_refused']
 
 
-@pytest.mark.parametrize('layout', ['module', 'namespace'])
+@pytest.mark.parametrize('layout', ['module', 'namespace', 'unreadable'])
 def test_unsupported_boltops_does_not_prevent_int8_registration(layout):
     assert _run_scenario('_scenario_native_identity', layout)['registered']
 

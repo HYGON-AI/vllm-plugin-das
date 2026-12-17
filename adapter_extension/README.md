@@ -579,6 +579,13 @@ keeps Core loading/routing and does not change the public AITER or
 attention backend, KV precision, prefix caching or Graph configuration. Other
 models/topologies keep the existing Core fallback. See the
 [migration scope and validation boundaries](../skills/upgrading-vllm-hcu-upstream-first/references/minimax-m25-boltops.md).
+On gfx936, an unreadable or unstable BoltOps package at registration keeps
+the shared AITER INT8 backend available. Selecting the unavailable fallback
+then fails during expert construction. Repair the package and restart the
+workers, or use `--hf-overrides '{"minimax_int8_boltops_fallback":false}'`.
+For decorated BoltOps dispatchers, preparation checks the actual Torch
+schema even when the decorator publishes the original Python signature.
+
 The historical complete candidate scores 150/164 HumanEval versus the fresh v0.28 baseline's
 152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat
 comparison also fails. Keep this candidate unqualified for release.
