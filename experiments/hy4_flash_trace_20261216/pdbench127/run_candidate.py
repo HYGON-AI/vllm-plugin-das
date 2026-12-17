@@ -55,7 +55,8 @@ PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
 INDEX = {"p4ioff":"p41off","p4imap":"p41map"}
-FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX}
+GRAPH = {"p4goff":"p41off","p4gmap":"p41map"}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -139,7 +140,7 @@ def verified_prompt(path):
 
 def checked_stage(tag):
     for name, control in {**TILED,**FOUR}.items():
-        if tag.startswith('fix_'+name+'_'):
+        if name not in GRAPH and tag.startswith('fix_'+name+'_'):
             return checked_stage(tag.replace('fix_'+name+'_','fix_'+control+'_',1))
     if tag.startswith('segment_dencode_'):
         return verified_prompt('dencode_stage')
@@ -154,11 +155,14 @@ def checked_stage(tag):
     variants.update({'fix_'+c+'_':c+'_stage' for c in BUDGETS})
     for trial, base in MATCHED.items():
         variants['fix_'+trial+'_']=(trial if trial.endswith('map') else base)+'_stage'
+    variants.update({'fix_'+c+'_':c+'_stage' for c in GRAPH})
     key=next((stage for prefix,stage in variants.items() if tag.startswith(prefix)),None)
     if key is None:
         return ct.N / 'stage'
     stage = ct.N / key
-    pins = (placement_pins()['build'][key] if key in ('p19map_stage','p41map_stage','p65map_stage')
+    pins = (json.loads(Path(__file__).with_name('p_budget').joinpath('graph_pins.json').read_bytes())[key]
+            if key in {c+'_stage' for c in GRAPH}
+            else placement_pins()['build'][key] if key in ('p19map_stage','p41map_stage','p65map_stage')
             else budget_pin(key) if key in {c+'_stage' for c in BUDGETS}
             else json.loads(Path(__file__).with_name(key+'.json').read_text()))
     active = {str(f.relative_to(ct.N)):hashlib.sha256(f.read_bytes()).hexdigest()
@@ -193,7 +197,11 @@ def prefix_executable(src):
 
 def setup(choice,bucket):
     if choice in FOUR:
+        if choice in GRAPH and bucket!='256k':
+            raise ValueError('P16 capture coverage for 1M has not been established')
         role,opts=setup(FOUR[choice],bucket)
+        if choice in GRAPH:
+            opts['HY4_WIDE_P_GRAPH']='1'
         if choice in INDEX:
             source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,indexed=True)
             opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]

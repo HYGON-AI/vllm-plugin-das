@@ -36,3 +36,14 @@ class TestIndexSelection(unittest.TestCase):
             rc.inventory(indexed=True)
         with self.assertRaises(RuntimeError):
             rc.inventory(fix=True,local=True,mls=True,budget=True,matched=True,tiled=True,indexed=True)
+
+    def test_graph_trial(self):
+        with patch.object(rc,'inventory',return_value=Path('/old')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            p,base=rc.setup('p4off','256k')
+            role,opts=rc.setup('p4goff','256k')
+            self.assertEqual(role,p)
+            self.assertEqual(opts,dict(base,HY4_WIDE_P_GRAPH='1'))
+        for c in rc.GRAPH:
+            with self.assertRaises(ValueError):
+                rc.setup(c,'1m')
