@@ -2066,6 +2066,8 @@ def test_first_bootstrap_uses_live_request_route(
 @pytest.mark.parametrize("original,alias,canonical", [
     ("http://node:8998", "http://NODE:8998", "http://node:8998"),
     ("http://NODE:80", "http://node", "http://node"),
+    ("HTTP://NODE:80", "http://node", "http://node"),
+    ("HtTpS://NODE:443/", "https://node", "https://node"),
     ("https://NODE:443/Case", "https://node/Case", "https://node/Case"),
     ("http://node/", "http://node", "http://node"),
 ])
@@ -2296,13 +2298,81 @@ def test_http_aliases_share_one_live_batch_and_cache(mooncake, receiver, bootstr
     asyncio.run(run())
 
 
-def test_invalid_bootstrap_port_does_not_enter_remote_wait(mooncake):
+@pytest.mark.parametrize("addr", [
+    "node:8998", "node", "http:///node", "ftp://node:8998", "//node:8998",
+    "http://node:invalid", "http://node:0", "https://node:65536",
+])
+@pytest.mark.parametrize("abort", [False, True])
+def test_invalid_bootstrap_does_not_claim_transfer_or_enter_remote_wait(
+    mooncake, receiver, bootstrap_transport, addr, abort,
+):
     connector = _pd_scheduler(mooncake, "kv_consumer", 1)
     req = _pd_request(1)
-    req.kv_transfer_params["remote_bootstrap_addr"] = "http://node:invalid"
+    req.kv_transfer_params["remote_bootstrap_addr"] = addr
     connector.on_new_request(req)
-    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
-    assert not connector.connector_scheduler._transfer_owners
+    scheduler = connector.connector_scheduler
+    assert not scheduler._transfer_owners and not scheduler._request_transfers
+    assert not req.kv_transfer_params["do_remote_prefill"]
+    if abort:
+        req.status = mooncake.RequestStatus.FINISHED_ABORTED
+        assert connector.request_finished_all_groups(req, ()) == (False, None)
+    else:
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        _allocate_pd(connector, req, 1, 0)
+    batch = SimpleNamespace(finished_req_ids=set())
+    assert not connector.build_connector_meta(batch).reqs_to_recv
+    assert not scheduler._imports
+
+    valid = _pd_request(2)
+    valid.kv_transfer_params.update(
+        remote_bootstrap_addr="http://node:8998", transfer_id=req.kv_transfer_params["transfer_id"],
+    )
+    connector.on_new_request(valid)
+    assert connector.get_num_new_matched_tokens(valid, 0) == (5, True)
+    _allocate_pd(connector, valid, 2, 5)
+    live = connector.build_connector_meta(batch)
+    pulls = live.reqs_to_recv["remote"]
+    assert list(pulls) == [valid.request_id]
+    assert pulls[valid.request_id].transfer_id == "xfer-1"
+
+    async def run():
+        await _load_first_batch(receiver, live)
+        assert bootstrap_transport.queries == ["http://node:8998/query"]
+        assert await receiver.fetch_finished_recving_reqs() == {valid.request_id}
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("address,canonical,endpoint", [
+    ("HTTP://NODE:80/Case/?tenant=x&v=2#ignored",
+     "http://node/Case?tenant=x&v=2", "http://node/Case/query?tenant=x&v=2"),
+    ("https://NODE:443/Case%2FPart/?key=a%23b&key=c/",
+     "https://node/Case%2FPart?key=a%23b&key=c/",
+     "https://node/Case%2FPart/query?key=a%23b&key=c/"),
+    ("http://NODE/?#", "http://node", "http://node/query"),
+    ("http://node/#part", "http://node", "http://node/query"),
+])
+def test_bootstrap_query_suffix_precedes_query_and_ignores_fragment(
+    mooncake, receiver, bootstrap_transport, address, canonical, endpoint,
+):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 2)
+    for i, route in enumerate((address, canonical)):
+        req = _pd_request(i)
+        req.kv_transfer_params["remote_bootstrap_addr"] = route
+        connector.on_new_request(req)
+        assert req.kv_transfer_params["remote_bootstrap_addr"] == canonical
+        assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+        _allocate_pd(connector, req, i, 5)
+    batch = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+
+    async def run():
+        await _load_first_batch(receiver, batch)
+        assert bootstrap_transport.queries == [endpoint]
+        assert list(receiver._remote_agents) == [("remote", canonical)]
+        assert await receiver.fetch_finished_recving_reqs() == {"req-0", "req-1"}
+
+    asyncio.run(run())
 
 
 def test_same_engine_bootstrap_routes_each_live_pull_to_its_own_host(
@@ -2655,7 +2725,7 @@ def _pd_request(i, *, producer=False):
         request_id=f"req-{i}", prompt_token_ids=list(range(5)), num_prompt_tokens=5,
         kv_transfer_params=dict(
             transfer_id=f"xfer-{i}", remote_engine_id="remote",
-            remote_bootstrap_addr="bootstrap", do_remote_prefill=not producer,
+            remote_bootstrap_addr="http://bootstrap", do_remote_prefill=not producer,
             do_remote_decode=producer,
         ),
     )

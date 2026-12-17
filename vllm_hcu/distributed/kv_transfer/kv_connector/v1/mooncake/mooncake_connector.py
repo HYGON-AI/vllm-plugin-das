@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 import msgspec
@@ -176,12 +177,18 @@ TransferId = str  # KV transfer coordination ID (shared by P/D)
 
 @lru_cache(maxsize=256)
 def _canonical_bootstrap_addr(addr: str) -> str:
-    """Use HTTPX's host and default-port rules without folding path case."""
-    url = httpx.URL(addr)
-    if url.fragment:
-        url = url.copy_with(fragment=None)
-    # The caller appends "/query" to the base address.
-    return str(url) if url.query else str(url).rstrip("/")
+    """Require an absolute HTTP(S) base before reserving the transfer ID."""
+    # HTTPX normalizes host names and default ports but also accepts relative
+    # references. urlsplit.port validates the numeric range of explicit ports.
+    scheme, _, rest = addr.partition(":")
+    if scheme.lower() not in ("http", "https"):
+        raise ValueError("Mooncake bootstrap requires HTTP(S)")
+    # Some HTTPX releases look up default ports before lowercasing the scheme.
+    parsed = httpx.URL(f"{scheme.lower()}:{rest}")
+    url = urlsplit(str(parsed))
+    if not parsed.host or not url.hostname or url.port == 0:
+        raise ValueError("Mooncake bootstrap requires an HTTP(S) host and valid port")
+    return url._replace(path=url.path.rstrip("/"), fragment="").geturl()
 
 
 class HCURegisterWorkerPayload(RegisterWorkerPayload):
@@ -3520,8 +3527,10 @@ class MooncakeConnectorWorker:
         )
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str) -> dict:
+        base = urlsplit(remote_bootstrap_addr)
+        endpoint = base._replace(path=base.path.rstrip("/") + "/query", fragment="")
         async with httpx.AsyncClient() as client:
-            response = await client.get(remote_bootstrap_addr + "/query")
+            response = await client.get(endpoint.geturl())
             response.raise_for_status()
             return response.json()
 
