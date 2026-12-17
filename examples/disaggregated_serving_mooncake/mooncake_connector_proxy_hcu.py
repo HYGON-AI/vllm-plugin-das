@@ -50,8 +50,10 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import TypeAdapter, ValidationError
 
 
+_MIN_TOKENS = TypeAdapter(int)
 _READINESS_PROBE_TIMEOUT_S = 5.0
 _REFRESH_INTERVAL_S = 1.0
 
@@ -395,9 +397,16 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
-    min_tokens = req_data.get("min_tokens")
-    if isinstance(min_tokens, int) and not isinstance(min_tokens, bool) and min_tokens > 1:
-        req_data["min_tokens"] = 1
+    if "min_tokens" in req_data:
+        # Both Core request models use a Pydantic int. Match their coercion
+        # without truncating fractional values or changing D's original input.
+        try:
+            minimum = _MIN_TOKENS.validate_python(req_data["min_tokens"])
+        except ValidationError:
+            pass  # Leave invalid inputs for Core's normal error response.
+        else:
+            if minimum > 1:
+                req_data["min_tokens"] = 1
     # Ordinary PD discards P's dummy token; force length-capped completion so
     # MooncakeConnectorScheduler always registers the KV send task even when
     # the placeholder token matches client stop criteria or EOS.
