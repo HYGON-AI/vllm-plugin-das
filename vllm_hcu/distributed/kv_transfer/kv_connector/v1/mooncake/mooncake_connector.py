@@ -3302,6 +3302,9 @@ class MooncakeConnectorWorker:
                 send_meta.p_req_id
                 and send_meta.expire_time < now
                 and not send_meta.sending_ranks
+                # A later item in the same batch can become ready while
+                # an earlier write is still running. It already has a peer.
+                and not send_meta.waiters
             ):
                 logger.warning(
                     "Request %s timed out after %d seconds without "

@@ -858,6 +858,85 @@ def test_real_waiters_after_continue_do_not_block_ready_transfers(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("finish", ["complete", "cancel", "error"])
+def test_ready_waiter_survives_expiry_during_an_earlier_write_in_same_batch(
+    mooncake, sender, finish,
+):
+    worker, _, transfer = sender
+    started, resume = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert resume.wait(5)
+        if finish == "error":
+            raise RuntimeError("write failed")
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        worker._sender_write_slots = asyncio.BoundedSemaphore(1)
+        requests = {"a": ("x", [[1]]), "b": ("y", [[2]])}
+        batch = asyncio.create_task(transfer(0, requests))
+        try:
+            # A's first response is still in flight. B has a real waiter
+            # but cannot enter the next response until that write returns.
+            assert await asyncio.to_thread(started.wait, 5)
+            meta = mooncake.MooncakeConnectorMetadata()
+            meta.reqs_to_send = {"p-b": ("y", [[2]]), "idle": ("z", [[3]])}
+            await worker.record_send_reqs(meta)
+            later = worker.reqs_need_send["y"]
+            assert later.ready.is_set() and later.waiters == {0: 1}
+            assert not later.sending_ranks
+            later.expire_time = worker.reqs_need_send["z"].expire_time = 0
+            assert await worker.fetch_finished_sending_reqs() == {"idle"}
+            assert worker.reqs_need_send["y"] is later
+            worker._step5_aux.release.assert_called_once_with("z", None)
+            if finish == "cancel":
+                batch.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await batch
+        finally:
+            resume.set()
+            await asyncio.gather(batch, return_exceptions=True)
+        assert not later.waiters
+        if finish == "complete":
+            assert batch.result().ok_reqs == ["b"]
+            assert later.sent_ranks == {0}
+            await transfer(1, requests)
+            assert await worker.fetch_finished_sending_reqs() == {"p", "p-b"}
+            assert worker._send_blocks.call_count == 3
+        else:
+            if finish == "error":
+                with pytest.raises(RuntimeError, match="write failed"):
+                    batch.result()
+            # An abandoned waiter must not make an expired snapshot immortal.
+            assert await worker.fetch_finished_sending_reqs() == {"p-b"}
+            assert "y" not in worker.reqs_need_send
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
+def test_timed_out_waiter_does_not_prevent_later_snapshot_expiry(mooncake, sender, monkeypatch):
+    worker, _, transfer = sender
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.02)
+
+    async def run():
+        meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["p-b"] = ("y", [])
+        await worker.record_send_reqs(meta)
+        assert (await transfer(0, {"b": ("y", [[2]])})).err_reqs == ["b"]
+        assert not worker.reqs_need_send["y"].waiters
+        meta.reqs_to_send["p-b"] = ("y", [[2]])
+        await worker.record_send_reqs(meta)
+        worker.reqs_need_send["y"].expire_time = 0
+        assert await worker.fetch_finished_sending_reqs() == {"p-b"}
+        worker._step5_aux.release.assert_called_once_with("y", None)
+
+    asyncio.run(run())
+
+
 def test_sender_write_limit_tracks_actual_executor_completion(sender):
     worker, entry, transfer = sender
     started, resume = threading.Event(), threading.Event()
