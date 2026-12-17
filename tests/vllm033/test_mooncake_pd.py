@@ -435,6 +435,18 @@ def test_prefill_failure_between_chunks_closes_decode_before_next_read():
     asyncio.run(run())
 
 
+def test_disabled_mooncake_does_not_require_a_visible_hcu(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    context = SimpleNamespace(vllm_version="0.33.0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    activation.extension_spec().activate(context)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    with pytest.raises(RuntimeError, match="requires the HCU platform"):
+        activation.extension_spec().activate(context)
+
+
 def test_extension_activation_respects_master_kill_switch(monkeypatch):
     from vllm.platforms import current_platform
 
