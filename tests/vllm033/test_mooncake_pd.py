@@ -175,6 +175,26 @@ def test_watch_bg_coroutine_logs_failure(caplog):
     assert "boom-bg" in caplog.text
 
 
+@pytest.mark.parametrize("name", ["recv", "send"])
+def test_completed_poll_timeout_is_not_a_pending_poll(name):
+    worker = SimpleNamespace()
+    mooncake_pd._ensure_worker_state(worker)
+    failed = CFuture()
+    failed.set_exception(TimeoutError("transport timeout"))
+    worker._hcu_pending_polls[name] = failed
+    worker._hcu_poll_started_at[name] = 1.0
+    worker._hcu_poll_stall_logged_at[name] = 2.0
+    with pytest.raises(TimeoutError, match="transport timeout"):
+        mooncake_pd._collect_poll(worker, name)
+    assert not worker._hcu_pending_polls
+    assert not worker._hcu_poll_started_at
+    assert not worker._hcu_poll_stall_logged_at
+    retry = CFuture()
+    retry.set_result({"next"})
+    worker._hcu_pending_polls[name] = retry
+    assert mooncake_pd._collect_poll(worker, name) == {"next"}
+
+
 def test_nonblocking_get_finished_reuses_pending_future_across_steps(monkeypatch):
     mod = _make_fake_mooncake_module()
     mooncake_pd.apply_to_module(mod)
