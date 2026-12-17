@@ -9,6 +9,7 @@ from openpyxl.styles import Font,Alignment,PatternFill
 from openpyxl.utils import get_column_letter as col
 from report_internal import assess
 import capacity_view as cv
+import trace_view as tv
 
 root=Path(sys.argv[1]).resolve()
 book=Workbook()
@@ -90,12 +91,17 @@ z=sheet('D 同步窗口','单 D  |  16 卡均有记录的完整步间隔，每�
 a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。P 为 PCP16、EP16、MegaMoE，D 为 DP16、EP16、DeepEP LL、DFly5。P、D 分时独立运行。仅用 127。计分口径以实际使用的 16 卡归一化，TP 为 1。',
     '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
 bounds,groups=cv.views(sheet,num,dec,pc,hit)
+views=tv.sheets(sheet,num,dec,pc)
 identifiers={}
 labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
         'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'图修复，原分词',
         'segment_psegment_256k_p':'模板入口实验','segment_pencode_1m_p':'修复与在线分词',
         'segment_pencode_256k_p':'修复与在线分词','segment_dencode_1m_d':'在线分词',
-        'segment_dencode_256k_d':'在线分词'}
+        'segment_dencode_256k_d':'在线分词',
+        'segment_pwideencode_256k_p':'在线分词与加宽图',
+        'trial_pwide_256k_p':'加宽图',
+        'render_prender_256k_p':'四个渲染线程','render_prender_1m_p':'四个渲染线程',
+        'graph_dgraph_256k_d':'草稿图实验'}
 for path in sorted(root.glob('*/result.json')):
     folder=path.parent
     source=folder.name
@@ -148,6 +154,8 @@ for path in sorted(root.glob('*/result.json')):
         if failure['id']=='C5' and not p:
             detail='低于 99.9% 的轮次  '+', '.join(f"{x['tier']} {float(x['prefix_hit']):.5%}" for x in lines if float(x['prefix_hit'])<.999)
         row(c,ids+[total,errors,str(b.get('tier','无')),failure['id']+' '+failure['status'],detail],height=48)
+    if p:
+        tv.add(views,row,folder,ids)
     trace=folder/'breakdown.json'
     if trace.exists():
         j=json.loads(trace.read_text())
