@@ -38,22 +38,45 @@ def resume():
     ct.require(stamp.lstat().st_ino==ino.st_ino and stamp.read_bytes()==MARK,'stop changed')
     stamp.unlink()
 
-def qualified(name,cid):
+def qualified(name,cid,*,four=False):
     ct.require(re.fullmatch('mls_check_[0-9]{18,20}',name) is not None,'invalid diagnostic')
     folder=ct.N/name
     meta=read(folder/'launch.json')
     ct.require(folder.resolve()==folder and meta['container']==cid,'wrong diagnostic')
     for f in ('tile64.py','probe.py','verify.py','flash_ref.py'):
-        digest=hashlib.sha256((ct.HERE/'mls16'/f).read_bytes()).hexdigest()
+        digest=hashlib.sha256((ct.HERE/('mls4w' if four else 'mls16')/f).read_bytes()).hexdigest()
         ct.require(digest==meta['hashes'][f]==hashlib.sha256((folder/f).read_bytes()).hexdigest(),
                    'different probe')
     s=read(folder/'passed.json')
-    ct.require((folder/'exit.txt').read_text().strip()=='0' and s['case']=='tile64'
-               and s['ranks']==16 and s['checks']==64 and s['transport']=='ipc'
-               and s['capacity']==64 and 0<=s['worst_relative_l2']<.04
-               and s['layout']['64']['local_bytes']==126747136 and s['performance_measured'],
+    ct.require((folder/'exit.txt').read_text().strip()=='0' and s['case']==('int8_4w' if four else 'tile64')
+               and s['ranks']==16 and s['checks']==(400 if four else 64) and s['transport']=='ipc'
+               and s['capacity']==(3072 if four else 64) and 0<=s['worst_relative_l2']<.04
+               and s['layout'][str(s['capacity'])]['local_bytes']==(4891876352 if four else 126747136) and s['performance_measured'],
                'tile64 diagnostics incomplete')
     ct.require('HSA_STATUS_ERROR' not in (folder/'console.log').read_text(errors='replace'),'runtime fault')
+
+def released(d,status):
+    if status['phase']!='released':
+        return False
+    if status['idle16']:
+        return True
+    from handover import free_cards
+    report=d/'handover_recheck.json'
+    if not report.is_file() or report.is_symlink():
+        return False
+    proof=read(report)
+    if (proof['prior']!=status['at'] or not proof['idle16'] or
+        proof['container']!=ct.check_config() or len(set(proof['audit']))!=2 or
+        not dt.datetime.fromisoformat(proof['at'])>dt.datetime.fromisoformat(status['at'])):
+        return False
+    for filename in proof['audit']:
+        audit=ct.HERE/filename
+        if audit.resolve()!=audit or audit.parent!=ct.HERE:
+            return False
+        raw=audit.read_text()
+        if not free_cards(raw,raw,raw):
+            return False
+    return True
 
 def completed(choice,bucket):
     # A repeatability check (e.g. C9) can block submission, but is not a GPU fault.
@@ -62,7 +85,7 @@ def completed(choice,bucket):
     d=ct.N/mode/'p'
     status=read(d/'status.json')
     log=(d/'services/p16/server.log').read_text(errors='replace')
-    ct.require(status['phase']=='released' and status['idle16'] and
+    ct.require(released(d,status) and
                status['results'][bucket]['complete'] and
                status['results'][bucket]['client_exit'] in (0,1),
                'incomplete prior run')
@@ -94,6 +117,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('window', choices=PLANS)
     parser.add_argument('evidence')
+    parser.add_argument('--four',action='store_true')
     args=parser.parse_args()
     for sig in (signal.SIGTERM,signal.SIGINT):
         signal.signal(sig,ct.cancel_session)
@@ -101,8 +125,12 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         ct.require(check_window(args.window,ct.now()),'outside reservation')
         cid=ct.check_config()
-        qualified(args.evidence,cid)
+        qualified(args.evidence,cid,four=args.four)
         plan=PLANS[args.window]
+        if args.four:
+            ct.require(args.window=='evening','use dedicated night plan')
+            completed('ptoff','256k')
+            plan=[('p4off','256k')]
         if args.window=='night':
             plan=night_plan()
             # Only the exact time-based release may be archived.

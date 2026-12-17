@@ -247,14 +247,14 @@ def run_role(mode,name,buckets,options,hold):
     args=[str(N/'stage'/(name+'.py')),'--run-dir',str(path)]
     env=[]
     if mode.startswith(('trial_', 'render_', 'segment_', 'fix_', 'graph_', 'retention_', 'affinity_')):
-        from run_candidate import MLS, TILED, setup, checked_stage
+        from run_candidate import MLS, TILED, FOUR, setup, checked_stage
         args[0] = str(checked_stage(mode)/(name+'.py'))
         trial=mode.split('_')[1]
         r,expected=setup(trial,buckets[0])
-        if trial in MLS or trial in TILED:
+        if trial in MLS or trial in TILED or trial in FOUR:
             from p_budget.policy import MATCHED
             require(mode.startswith('fix_') and name=='p', 'P16 trial role mismatch')
-            experiment=MATCHED.get(TILED.get(trial,trial),trial)
+            experiment=MATCHED.get(FOUR.get(trial,TILED.get(trial,trial)),trial)
             installed=subprocess.check_output([DOCKER,'exec',cid,'python3','-c',
                 'from importlib.metadata import version;print(version("deepgemm"))'],
                 text=True,timeout=40).strip()
@@ -379,6 +379,11 @@ def run_role(mode,name,buckets,options,hold):
             terminate_owned(cid,args)
         require(server.wait(timeout=170) is not None,'launcher still active')
         idle=verify_release('kit_after_'+name,cid)
+        for attempt in (1,2,3):
+            if idle:
+                break
+            time.sleep(5)
+            idle=verify_release(f'{mode}_after_{name}_{attempt}_',cid)
         save(path/'status.json',phase='released',results=results,idle16=idle)
     return results
 

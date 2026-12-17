@@ -54,13 +54,14 @@ PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
+FOUR = {"p4off":"p41off","p4map":"p41map"}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
                       else ('p','HY4_PARALLEL_PROMPT','1'))
 
 
-for name, control in TILED.items():
+for name, control in {**TILED,**FOUR}.items():
     CHOICES[name]=CHOICES[control]
 
 
@@ -132,7 +133,7 @@ def verified_prompt(path):
 
 
 def checked_stage(tag):
-    for name, control in TILED.items():
+    for name, control in {**TILED,**FOUR}.items():
         if tag.startswith('fix_'+name+'_'):
             return checked_stage(tag.replace('fix_'+name+'_','fix_'+control+'_',1))
     if tag.startswith('segment_dencode_'):
@@ -186,6 +187,10 @@ def prefix_executable(src):
 
 
 def setup(choice,bucket):
+    if choice in FOUR:
+        role,opts=setup(FOUR[choice],bucket)
+        opts.update(DG_W4A8_MLS_DECODE="4", DG_W4A8_MLS_DECODE_BF16="0")
+        return role,opts
     if choice in TILED:
         role,opts=setup(TILED[choice],bucket)
         source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,tiled=True)
@@ -261,7 +266,7 @@ def tag_for(choice,bucket,attempt=1):
             'HY4_RENDER_THREADS':'render_', 'HY4_D_KEEP_AFFINITY':'affinity_',
             'HY4_D_PERIODIC_SWA':'retention_', 'HY4_D_GRAPH_TRIAL':'graph_',
             'HY4_P_STORAGE_FIX':'fix_'}.get(flag,'trial_')
-    if choice in MLS or choice in TILED:
+    if choice in MLS or choice in TILED or choice in FOUR:
         prefix='fix_'
     return prefix+choice+'_'+bucket+('' if attempt==1 else '_r'+str(attempt))
 
