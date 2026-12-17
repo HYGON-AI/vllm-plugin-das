@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-layer MLA projections with Flash's SWA/IndexPool selection."""
 
+import os
 from copy import deepcopy
 from weakref import ref
 
@@ -302,6 +303,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
             sliding_window=config.sliding_window if self.is_window_layer else None,
             sinks=self.learnable_sink_param,
         )
+        if os.getenv("HCU_HY4_FLASH_P_KV_GATHER_656") == "1":
+            from .pcp_kv_exchange import install
+            install(self.mla_attn, vllm_config)
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, config.rms_norm_eps)
             if config.sandwich_norm

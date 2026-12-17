@@ -72,3 +72,23 @@ class TestIndexSelection(unittest.TestCase):
                 self.assertEqual(opts,base)
         with self.assertRaises(RuntimeError):
             rc.inventory(chunks=True)
+
+    def test_kv(self):
+        with patch('p_budget.kv_exchange.qualify',side_effect=ValueError('no result')), \
+                patch.object(rc,'inventory',return_value=Path('/base')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            with self.assertRaisesRegex(ValueError,'no result'):
+                rc.setup('p4koff','1m')
+        with patch('p_budget.kv_exchange.qualify') as probe, \
+                patch.object(rc,'inventory',side_effect=lambda **opts:Path('/packed' if opts.get('packed_kv') else '/base')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+            for profile in ('1m','256k'):
+                _,opts=rc.setup('p4koff',profile)
+                _,base=rc.setup('p4off',profile)
+                self.assertEqual(opts.pop('HCU_HY4_FLASH_P_KV_GATHER_656'),'1')
+                self.assertEqual(opts['PYTHONPATH'].split(':')[0],'/packed')
+                opts['PYTHONPATH']=opts['PYTHONPATH'].replace('/packed:', '/base:')
+                self.assertEqual(opts,base)
+            self.assertEqual(probe.call_count,2)
+        with self.assertRaises(RuntimeError):
+            rc.inventory(packed_kv=True)

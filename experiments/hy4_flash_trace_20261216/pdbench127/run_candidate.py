@@ -56,9 +56,10 @@ BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
 INDEX = {"p4ioff":"p41off","p4imap":"p41map"}
 GRAPH = {"p4goff":"p41off","p4gmap":"p41map"}
+KV = {"p4koff":"p41off","p4kmap":"p41map"}
 CHUNKS = {"p4coff":"p41off","p4cmap":"p41map"}
 LARGE = {"p4boff":"p65off","p4bmap":"p65map"}
-FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -77,7 +78,7 @@ def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False,packed_kv=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -118,6 +119,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(matched and mls and budget and not (tiled or indexed),'need a matched ID-staging control')
         root=ct.N/'variants'/'p_ch2_ef0832'
         pin=Path(__file__).with_name('p_budget').joinpath('chunks.sha256').read_text().strip()
+    if packed_kv:
+        ct.require(matched and mls and budget and not (tiled or indexed or chunks),'need matched KV reference')
+        root=ct.N/'variants'/'p_kv_ef0832'
+        pin=Path(__file__).with_name('p_budget').joinpath('kv.sha256').read_text().strip()
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -236,6 +241,12 @@ def setup(choice,bucket):
         role,opts=setup(FOUR[choice],bucket)
         if choice in GRAPH:
             opts['HY4_WIDE_P_GRAPH']='1'
+        if choice in KV:
+            from p_budget.kv_exchange import qualify
+            qualify(ct)
+            source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,packed_kv=True)
+            opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
+            opts['HCU_HY4_FLASH_P_KV_GATHER_656']='1'
         if choice in CHUNKS:
             source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,chunks=True)
             opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
