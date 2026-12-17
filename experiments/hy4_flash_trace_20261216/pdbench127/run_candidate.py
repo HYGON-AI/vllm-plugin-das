@@ -54,7 +54,8 @@ PAIR_PIN='1966131717d11fe2f0771fd007594819724b825989ff4aa826e33ea91f5255a5'
 
 BUDGETS = ('p19q32','p41q256','p65q256')
 TILED = {"ptoff":"p41off","ptmap":"p41map"}
-FOUR = {"p4off":"p41off","p4map":"p41map"}
+INDEX = {"p4ioff":"p41off","p4imap":"p41map"}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -73,7 +74,7 @@ def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -106,6 +107,10 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(matched and mls and budget,'tile test requires the matched setup')
         root=ct.N/'variants'/'p_tile64_ef0832'
         pin=Path(__file__).with_name('p_budget').joinpath('tile64.sha256').read_text().strip()
+    if indexed:
+        ct.require(matched and mls and budget and not tiled,'IndexPool requires matched 4-wave service')
+        root=ct.N/'variants'/'p_idx_ef0832'
+        pin=Path(__file__).with_name('p_budget').joinpath('index.sha256').read_text().strip()
     src=root/'adapter_extension/src'
     files=root/'inventory.json'
     ct.require(hashlib.sha256(files.read_bytes()).hexdigest()==pin,'unknown adapter inventory')
@@ -189,6 +194,9 @@ def prefix_executable(src):
 def setup(choice,bucket):
     if choice in FOUR:
         role,opts=setup(FOUR[choice],bucket)
+        if choice in INDEX:
+            source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,indexed=True)
+            opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
         opts.update(DG_W4A8_MLS_DECODE="4", DG_W4A8_MLS_DECODE_BF16="0")
         return role,opts
     if choice in TILED:

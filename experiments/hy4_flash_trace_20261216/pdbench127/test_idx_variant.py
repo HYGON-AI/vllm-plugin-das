@@ -1,0 +1,38 @@
+"""Exercise run selection safely with isolated metadata. No connections or hardware."""
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+import run_candidate as rc
+
+
+class TestIndexSelection(unittest.TestCase):
+    def test_identical_options(self):
+        for profile in ('256k','1m'):
+            with patch.object(rc,'inventory',side_effect=lambda **kw:
+                              Path('/idx' if kw.get('indexed') else '/old')), \
+                    patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
+                old = rc.setup('p4off',profile)
+                cur = rc.setup('p4ioff',profile)
+                self.assertEqual(old[0],cur[0])
+                self.assertTrue(old[1]['PYTHONPATH'].startswith('/old:'))
+                self.assertTrue(cur[1]['PYTHONPATH'].startswith('/idx:'))
+                self.assertEqual(old[1].pop('PYTHONPATH')[4:],cur[1].pop('PYTHONPATH')[4:])
+                self.assertEqual(old,cur)
+                self.assertEqual(cur[1]['DG_W4A8_MLS_DECODE'],'4')
+                self.assertEqual(cur[1]['DG_W4A8_MLS_DECODE_BF16'],'0')
+
+    def test_names(self):
+        for candidate,base in rc.INDEX.items():
+            self.assertEqual(rc.CHOICES[candidate],rc.CHOICES[base])
+            self.assertEqual(rc.FOUR[candidate],base)
+            for b in ('256k','1m'):
+                tag=rc.tag_for(candidate,b)
+                self.assertEqual(tag,'fix_'+candidate+'_'+b)
+                self.assertLessEqual(len(str(rc.ct.N/tag/'p/cc/tmp'/('x'*36)).encode()),107)
+
+    def test_unsupported(self):
+        with self.assertRaises(RuntimeError):
+            rc.inventory(indexed=True)
+        with self.assertRaises(RuntimeError):
+            rc.inventory(fix=True,local=True,mls=True,budget=True,matched=True,tiled=True,indexed=True)
