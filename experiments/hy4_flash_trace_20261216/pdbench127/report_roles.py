@@ -227,6 +227,28 @@ if (root/'incomplete_base256k_p').exists():
     row(a,['256K','P','原配置','未完成','并发 7 预热时报 VMFault。并发 1 至 6 完成 960 条，未生成完整结果，未用于选档。'],height=40)
 cv.pairs(sheet,row,groups,identifiers,num,dec,pc,hit)
 cv.history(root,sheet,row,num,dec,pc)
+calibrations=sorted(root.glob('trial_?map_*_?/evidence.json'))
+if calibrations:
+    from placement_report import audit
+    from openpyxl.formatting.rule import DataBarRule
+    routing=sheet('EPLB 路由','Flash 离线 EPLB  |  按层核对 16 卡专家分配，无冗余副本',
+        '每层 512 个专家，每卡 32 个。峰均比为同一层最忙卡的路由数除以 16 卡平均路由数。预测值由采样集重新分配后计算，不包含通信、计算和映射耗时。实测性能看「同档对照」。',
+        '分桶|角色|MoE 层|原最忙卡|有效 token|原峰均比|预估峰均比|跨卡移动专家|原最多路由|预估最多路由|预计峰值降幅',
+        [10,9,11,13,16,18,18,17,16,18,20],[None,None,num,num,num,dec,dec,num,num,num,pc])
+    for evidence in calibrations:
+        folder=evidence.parent
+        _,tag,bucket,role=folder.name.split('_')
+        assert tag==role+'map'
+        plan=audit(folder,role,bucket)
+        for layer in json.loads((folder/'placement.summary.json').read_text())['layers']:
+            old=layer['identity_rank_load']
+            new=layer['proposed_rank_load_estimate']
+            row(routing,[bucket.upper(),role.upper(),layer['layer'],old.index(max(old)),
+                         plan['routed_tokens_per_layer'],layer['identity_max_over_mean'],
+                         layer['proposed_max_over_mean_estimate'],layer['moved_experts'],
+                         max(old),max(new),1-max(new)/max(old)])
+    routing.conditional_formatting.add(f'F5:F{routing.max_row}',
+        DataBarRule(start_type='num',start_value=1,end_type='max',color='FABD76',showValue=True))
 for ws in book:
     ws.auto_filter.ref=f'A4:{col(ws.max_column)}{ws.max_row}'
     ws.sheet_properties.tabColor='25817F' if ws==s else '45709C'
