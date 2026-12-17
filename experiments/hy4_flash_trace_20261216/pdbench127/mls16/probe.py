@@ -18,7 +18,7 @@ from flash_ref import (H, E, K, LOCAL, WORLD, Layer, PROJS, TRACE_ROWS, errors,
 VERSION = "2.1.0+dtk2610.torch2130.2612161609.gef0832"
 ROOT = Path("/model_copy/chenhw5_hy4_night_20261216")
 GPU_MODEL = Path("/model_copy/Hy4-flash-Channel-INT4-w4a8")
-CAPACITIES = (64, 2048, 2688, 3072, 4608)
+CAPACITIES = (64, 1280, 2048, 2688, 3072, 4608)
 
 
 def events(capacity, case, rank):
@@ -27,6 +27,11 @@ def events(capacity, case, rank):
         return []
     if case == "smoke":
         return [3, 17, 63, 64]
+    if case == "p19":
+        require(capacity == 1280, "P19 requires capacity 1280")
+        # Local rows in previous profiles up to 1190; 1216 rows plus PCP rounding.
+        # The final 16 calls also exercise the larger MRV2 dummy input.
+        return [296, 888, 1190, 1216, 1218, 1279, 1280] + [1280]*15 + [256]
     if case == "trace":
         require(capacity >= max(TRACE_ROWS), "trace shapes would exceed capacity")
         return list(TRACE_ROWS)
@@ -195,7 +200,7 @@ def run_device(args):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--model",type=Path,required=True)
-    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","boundary"),default="layout")
+    parser.add_argument("--case",choices=("layout","smoke","trace","profile","profile65","p19","boundary"),default="layout")
     parser.add_argument("--capacity",type=int,default=64,choices=CAPACITIES)
     parser.add_argument("--transport",choices=("ipc","fabric"))
     parser.add_argument("--output",type=Path)

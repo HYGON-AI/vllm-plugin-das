@@ -44,6 +44,12 @@ class Contracts(unittest.TestCase):
                 self.assertTrue(all(0<=n<=cap for phase in schedules for n in phase))
                 if case=="profile":self.assertEqual(sum(schedules[0]),40960)
                 if case=="trace":self.assertEqual(tuple(schedules[0]),TRACE_ROWS)
+        for r in range(WORLD):
+            seq=events(1280,"p19",r)
+            self.assertEqual(sum(seq[-16:]),19456)
+            self.assertEqual(max(seq),1280)
+            with self.assertRaises(ValueError):
+                events(3072,"p19",r)
         self.assertEqual(events(4608,"profile",0),[4608]*8+[4096])
         self.assertEqual(events(3072,"profile",0),[3072]*13+[1024])
         for rank in range(WORLD):
