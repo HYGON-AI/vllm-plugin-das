@@ -257,30 +257,6 @@ def fused_qwen4_exp_ple_enabled() -> bool:
     return custom_ops_enabled()
 
 
-def vision_rope_enabled(resolved: bool | None = None) -> bool:
-    if resolved is not None:
-        return resolved
-    return optional_custom_op_enabled(
-        _environment_flag(os.getenv("VLLM_HCU_VISION_ROPE", "0"))
-    )
-
-
-def vision_bias_enabled(resolved: bool | None = None) -> bool:
-    if resolved is not None:
-        return resolved
-    return optional_custom_op_enabled(
-        _environment_flag(os.getenv("VLLM_HCU_VISION_BIAS", "0"))
-    )
-
-
-def qwen3_vl_mlp_enabled(resolved: bool | None = None) -> bool:
-    if resolved is not None:
-        return resolved
-    return optional_custom_op_enabled(
-        _environment_flag(os.getenv("VLLM_HCU_QWEN3_VL_MLP", "0"))
-    )
-
-
 def fused_qwen3_rms_rope_enabled() -> bool:
     """Resolve Qwen3 fused Q/K RMSNorm plus RoPE under the master switch."""
 

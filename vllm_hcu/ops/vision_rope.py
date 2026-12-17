@@ -7,7 +7,6 @@ from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.triton_utils import tl, triton
 
 from vllm_hcu.patch.config import get_hcu_config
-from vllm_hcu.platforms.envs import vision_rope_enabled
 from vllm_hcu.platforms.hcu import on_gfx946
 
 
@@ -49,10 +48,10 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
         compilation = getattr(config, "compilation_config", None)
         model = getattr(config, "model_config", None)
         hf_config = getattr(model, "hf_config", None)
-        # Default native dispatch still supports the opt-in fusion. An explicit
+        # Default native dispatch supports fusion. An explicit
         # exclusion vetoes fusion even when ViT forces upstream HIP dispatch.
         self._vision_rope = (
-            vision_rope_enabled(policy.vision_rope)
+            policy.vision_rope is True
             and (model is None or getattr(hf_config, "model_type", None) == "qwen3_vl")
             and f"-{self.name}" not in getattr(compilation, "custom_ops", ())
         )

@@ -1909,8 +1909,7 @@ def test_non_deepseek_dspark_does_not_gain_mooncake_pd_support() -> None:
 
 @pytest.fixture
 def qwen3_vl_defaults(monkeypatch):
-    for name in ("USE_CUSTOM_OPS", "VISION_ROPE", "VISION_BIAS", "QWEN3_VL_MLP"):
-        monkeypatch.delenv("VLLM_HCU_" + name, raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
 
 
 @pytest.mark.usefixtures("qwen3_vl_defaults")
@@ -2310,15 +2309,27 @@ def test_dp_int8_allgather_effective_policy_partitions_persistent_cache(
 def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
     def key(master, child):
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-        monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
-        config = _validation_config(HcuFeatureConfig())
-        patch_vllm_config.validate_and_update_hcu_config(config)
-        assert getattr(get_hcu_config(config), name) == (master == child == "1")
+        config = _qwen3_vl_config({} if child is None else {"hcu": {name: child}})
+        assert getattr(get_hcu_config(config), name) is (
+            master == "1" and child is not False
+        )
         return _vllm_hash(config.additional_config)
 
-    off, on, restored = [key("1", value) for value in ("0", "1", "0")]
+    off, on, restored = [key("1", value) for value in (False, None, False)]
     assert off == restored != on
-    assert key("0", "0") == key("0", "1")
+    assert on == key("1", True)
+    assert key("0", False) == key("0", None) == key("0", True)
+
+
+@pytest.mark.usefixtures("qwen3_vl_defaults")
+def test_qwen3_vl_switch_defaults_are_model_specific():
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    target = get_hcu_config(_qwen3_vl_config({}))
+    assert all(getattr(target, name) is True for name in names)
+    other = _validation_config(HcuFeatureConfig())
+    other.model_config.hf_config = SimpleNamespace(model_type="llama")
+    policy = patch_vllm_config.validate_and_update_hcu_config(other)
+    assert all(getattr(policy, name) is False for name in names)
 
 
 def _qwen3_vl_config(additional_config):
@@ -2361,8 +2372,6 @@ def isolate_qwen3_vl_hash(monkeypatch):
 @pytest.mark.parametrize("explicit", [True, False])
 def test_qwen3_vl_switch_request_reuse(monkeypatch, masters, entry, explicit):
     names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
-    for name in names:
-        monkeypatch.setenv("VLLM_HCU_" + name.upper(), "0" if explicit else "1")
     request = {"hcu": dict.fromkeys(names, True) if explicit else {}, "other": [7]}
     original = copy.deepcopy(request)
     module = _qwen3_vl_arg_utils()
@@ -2404,7 +2413,8 @@ def test_qwen3_vl_switch_request_reuse(monkeypatch, masters, entry, explicit):
 
 @pytest.mark.usefixtures("isolate_qwen3_vl_hash")
 @pytest.mark.parametrize("master", ["0", "1"])
-def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master, explicit):
     from vllm.config.utils import config, replace
 
     # Use the real Pydantic constructor and vLLM copy helpers without weights.
@@ -2425,9 +2435,11 @@ def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
     names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     model = _FakeModelConfig(_FakeHFConfig("vision"))
+    model.hf_config.model_type = "qwen3_vl"
     model.architectures = ["Qwen3VLForConditionalGeneration"]
     model.is_multimodal_model = True
-    request = {"hcu": dict.fromkeys(names, True)}
+    request = {"hcu": dict.fromkeys(names, True)} if explicit else {}
+    original = copy.deepcopy(request)
     inputs = _validation_config(HcuFeatureConfig())
     inputs.additional_config = request
     inputs.model_config = model
@@ -2482,7 +2494,7 @@ def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master):
     fresh = replace(parent, additional_config=request)
     fresh_policy = get_hcu_config(fresh)
     assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
-    assert request == {"hcu": dict.fromkeys(names, True)}
+    assert request == original
 
 
 @pytest.mark.parametrize("master", ["0", "1"])
@@ -2527,7 +2539,6 @@ def test_qwen3_vl_switch_vision_rope_same_process(monkeypatch, masters):
         custom_op, "current_platform", SimpleNamespace(is_rocm=lambda: True)
     )
     monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
-    monkeypatch.setenv("VLLM_HCU_VISION_ROPE", "1")
     args = _qwen3_vl_arg_utils().EngineArgs()
     instances = []
     for master in masters:
@@ -2552,10 +2563,10 @@ def test_qwen3_vl_switch_vision_rope_same_process(monkeypatch, masters):
 @pytest.mark.usefixtures("isolate_qwen3_vl_hash")
 @pytest.mark.parametrize(
     "master,children",
-    [("1", "111"), ("1", "000"), ("0", "111"),
+    [(None, "111"), ("1", "111"), ("1", "000"), ("0", "111"),
      ("1", "100"), ("1", "010"), ("1", "001")],
 )
-@pytest.mark.parametrize("explicit", [False, True], ids=["env", "engine_args"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["defaults", "engine_args"])
 @torch.no_grad()
 def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit):
     import importlib.util
@@ -2570,13 +2581,16 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit
 
     # Import once, then construct layers under different engine policies.
     names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-    requested = {}
-    for name, child in zip(names, children):
-        if explicit:
-            requested[name] = child == "1"
-            child = "0" if requested[name] else "1"
-        monkeypatch.setenv("VLLM_HCU_" + name.upper(), child)
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+        master = "1"
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    # Leave enabled fields unset to test defaults alongside individual opt-outs.
+    requested = {
+        name: child == "1" for name, child in zip(names, children)
+        if explicit or child == "0"
+    }
 
     module = _qwen3_vl_arg_utils()
     args = module.EngineArgs(additional_config={"hcu": requested})
@@ -2585,9 +2599,7 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit
     engine_policy = get_hcu_config(config)
     assert [getattr(engine_policy, name) for name in names] == expected
     worker = pickle.loads(pickle.dumps(config))
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if all(expected) else "1")
-    for name, enabled in zip(names, expected):
-        monkeypatch.setenv("VLLM_HCU_" + name.upper(), "0" if enabled else "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
     policy = patch_vllm_config.validate_and_update_hcu_config(worker)
     assert [getattr(policy, name) for name in names] == expected
     assert _vllm_hash(worker.additional_config) == _vllm_hash(config.additional_config)

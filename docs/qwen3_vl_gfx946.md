@@ -1,23 +1,31 @@
 # Qwen3-VL-8B-Instruct on gfx946
 
-Use this opt-in profile for single-card BF16 inference with DTK 27.04 and
+Use this optional rocBLAS profile for single-card BF16 inference with DTK 27.04 and
 vLLM 0.28.1. Reinstall the plugin to register the launcher. Keep the rest
 of your usual serve arguments.
 
 ```bash
 export HIP_VISIBLE_DEVICES=0 VLLM_USE_NN=1
 export TORCH_BLAS_PREFER_HIPBLASLT=0 DISABLE_ADDMM_CUDA_LT=1
-export VLLM_HCU_VISION_ROPE=1 VLLM_HCU_VISION_BIAS=1 VLLM_HCU_QWEN3_VL_MLP=1
 vllm-hcu-qwen3-vl serve /data1/models/Qwen3-VL-8B-Instruct \
     --dtype bfloat16 --tensor-parallel-size 1
 ```
 
-The three optional switches enable packed vision RoPE, vision projection bias
-and shape-specific BoltOps MLP dispatch independently. The fused RoPE takes
+Both `vllm serve` and the launcher enable packed vision RoPE, vision projection
+bias and TP1 BoltOps MLP dispatch by default for Qwen3-VL. Only supported
+gfx946 BF16 inputs use the optimized kernels. The two linear optimizations
+require the existing NN layout (enabled by default).
+
+To disable individual optimizations, pass only the relevant fields, for example
+`--additional-config '{"hcu":{"vision_bias":false}}'`. To disable all three
+without affecting other custom ops, pass
+`--additional-config '{"hcu":{"vision_rope":false,"vision_bias":false,"qwen3_vl_mlp":false}}'`.
+
+The fused RoPE takes
 priority for supported inputs on HIP, including when FlashAttention rotary
 is installed. An explicit `-apply_rotary_emb` in `custom_ops` disables this
 fusion even when the vision tower forces upstream device dispatch. The default
-native path remains eligible for the opt-in fusion.
+native path remains eligible for fusion.
 
 The MLP uses the public BoltOps configuration argument when
 available and the configurable Triton backend on the 20261217-1011 build.
@@ -56,8 +64,9 @@ directory on normal exit.
 
 Set `VLLM_USE_AOT_COMPILE=1`, `VLLM_HCU_USE_CUSTOM_OPS=1` and a fresh
 `VLLM_CACHE_ROOT`. Keep this directory for three successive launches with
-the same model, server flags and launcher. Set all three operator switches
-to `0`, then `1`, then `0`. Send an image request and stop the server between
+the same model and launcher. Disable all three operators using the JSON above,
+omit that option on the second launch and restore it on the third.
+Send an image request and stop the server between
 launches. Check `$VLLM_CACHE_ROOT/torch_compile_cache/torch_aot_compile` for
 two distinct graph keys. The last launch should log a direct AOT load from
 the first key. The per-switch tests also exercise the master-off cases.

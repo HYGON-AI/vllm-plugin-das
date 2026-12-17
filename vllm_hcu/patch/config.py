@@ -123,7 +123,7 @@ class HcuFeatureConfig:
     # collectives): opposite-mode restarts sharing a persistent compilation
     # cache would load the other mode's no-guard AOT graph.
     k3_sp_moe: bool = False
-    # None reads the environment at launch. Explicit requests are gated by
+    # None selects the Qwen3-VL model default. Explicit requests are gated by
     # the master before the engine serializes its effective booleans.
     vision_rope: bool | None = None
     vision_bias: bool | None = None

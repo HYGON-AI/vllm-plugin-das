@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in BF16 NN projections for Qwen3-VL-8B on gfx946."""
+"""BF16 NN projections for Qwen3-VL-8B on gfx946."""
 
 from functools import cache, partial
 import inspect

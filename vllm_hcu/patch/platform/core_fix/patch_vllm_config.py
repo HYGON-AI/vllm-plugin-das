@@ -652,7 +652,7 @@ def _policy_owner(vllm_config: object) -> object:
 
 
 def apply_qwen3_vl_master(feature_config: HcuFeatureConfig) -> HcuFeatureConfig:
-    """Gate explicit requests, leaving unset switches for environment resolution."""
+    """Gate explicit requests, leaving model defaults for platform validation."""
     from vllm_hcu.platforms.envs import custom_ops_enabled
 
     if custom_ops_enabled():
@@ -705,9 +705,6 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         # across restarts cannot load the opposite mode's AOT graph (on mode
         # rewires o_proj.reduce_results and registers the hcu_k3_sp_* ops).
         "k3_sp_moe": hcu_envs.k3_sp_moe_enabled(),
-        "vision_rope": hcu_envs.vision_rope_enabled(feature_config.vision_rope),
-        "vision_bias": hcu_envs.vision_bias_enabled(feature_config.vision_bias),
-        "qwen3_vl_mlp": hcu_envs.qwen3_vl_mlp_enabled(feature_config.qwen3_vl_mlp),
         # This changes KDA parameter/state shapes and adds PCP reductions.
         # Freeze the effective mode before hashing, including feature-off.
         # Revalidation of a serialized worker config keeps its frozen value.
@@ -722,6 +719,18 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         ),
         "dp_int8_allgather": hcu_envs.dp_int8_allgather_enabled(),
     }
+    if not frozen:
+        # Resolve defaults only on the original engine. Workers and text-only
+        # with_hf_config() clones inherit the policy used for the AOT key.
+        model = getattr(vllm_config, "model_config", None)
+        hf_config = getattr(model, "hf_config", None)
+        default = (
+            getattr(hf_config, "model_type", None) == "qwen3_vl"
+            and hcu_envs.custom_ops_enabled()
+        )
+        for name in _QWEN3_VL_SWITCHES:
+            if getattr(feature_config, name) is None:
+                updates[name] = default
     if feature_config.hcu_flash_attn_mode is None:
         # Persist the resolved sub-mode before vLLM computes compilation cache
         # hashes. Classic, CUTLASS, and CUSTOM do not share a KV-cache ABI.

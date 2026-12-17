@@ -220,12 +220,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         self._vl_mlp = None
         config = get_current_vllm_config_or_none()
         policy = get_hcu_config(getattr(config, "additional_config", None))
-        if henvs.qwen3_vl_mlp_enabled(policy.qwen3_vl_mlp):
+        if policy.qwen3_vl_mlp:
             from . import qwen3_vl_mlp
 
             if qwen3_vl_mlp.enabled():
                 self._vl_mlp = qwen3_vl_mlp
-        self._vision_bias = henvs.vision_bias_enabled(policy.vision_bias)
+        self._vision_bias = bool(policy.vision_bias)
 
     def create_weights(
         self,
