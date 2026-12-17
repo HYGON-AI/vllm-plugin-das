@@ -263,6 +263,20 @@ if calibrations:
                          max(old),max(new),1-max(new)/max(old)])
     routing.conditional_formatting.add(f'F5:F{routing.max_row}',
         DataBarRule(start_type='num',start_value=1,end_type='max',color='FABD76',showValue=True))
+if any(root.glob('*/scope.csv')):
+    window=sheet('P 连续窗口','单 P  |  并发 8 的独立 torch.profiler 采样，包含批次间隔',
+        '每卡从第一个完整步骤开始计到最后一个完整步骤结束，合并所有流后按 16 卡累计时长计算。空闲为未记录设备活动的区间。通信及融合算子可包含同步等待。多流重叠单列。只用于定位，不代表完整压测。',
+        '分桶|试验|窗口 ms|批内空闲|批间空闲|MegaMoE|AllGather|其他 RCCL|MLA|MQA|其他 GEMM|I8 GEMM|其余|多流重叠',
+        [10,29,15,14,14,14,14,14,13,13,15,14,13,13],[None,None,dec]+[pc]*11)
+    for path in sorted(root.glob('*/scope.csv')):
+        keys=['within_idle','between_idle','MegaMoE','AllGather','other_RCCL','MLA','MQA',
+              'GEMM other','GEMM I8','others','overlap']
+        with path.open() as stream:
+            records={x['item']:x for x in csv.DictReader(stream)}
+        shares=[float(records[k]['share']) for k in keys]
+        assert abs(sum(shares)-1)<1e-5
+        bucket,role,tag=identifiers[path.parent.name]
+        row(window,[bucket,tag,float(records['span']['mean_ms'])]+shares)
 if any(root.glob('*/extended.json')):
     import extra_report
     extra_report.add(root,identifiers,sheet,row,num,dec,pc,hit)
