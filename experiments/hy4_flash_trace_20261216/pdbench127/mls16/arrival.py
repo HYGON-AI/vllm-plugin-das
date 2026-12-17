@@ -13,16 +13,16 @@ def require(ok, msg):
         raise ValueError(msg)
 
 
-def one(path):
+def one(path, kind="Int"):
     rank = int(re.search(r"_rank(\d+)\.", path.name)[1])
     with gzip.open(path) as f:
         meta = json.load(f)
     trace = meta["traceEvents"]
     anchors = sorted((e for e in trace if e.get("cat") == "kernel"
                       and e.get("args", {}).get("Collective name") == "all_to_allv"
-                      and e["args"]["dtype"] == "Int" and e["args"]["In msg nelems"] == 294912),
+                      and e["args"]["dtype"] == kind and e["args"]["In msg nelems"] > 0),
                      key=lambda e: e["ts"])
-    require(len(anchors) == 5, "expected five ID exchanges")
+    require(len(anchors) == 5, "expected five Engram exchanges")
     corrs = {a["args"]["correlation"] for a in anchors}
     calls = {e["args"]["correlation"]: e for e in trace if e.get("cat") == "cuda_runtime"
              and e.get("args", {}).get("correlation") in corrs}
@@ -55,17 +55,20 @@ def one(path):
             if op_event["ts"] + op_event["dur"] > end:
                 end = op_event["ts"] + op_event["dur"]
                 previous = op_event["name"]
-        rows.append(dict(gap=gap, rank=rank, seq=event["args"]["Seq"], batch=step["name"],
+        nelem = event["args"]["In msg nelems"]
+        unit = 64 * (1 if kind=="Int" else 96)
+        require(nelem % unit == 0 and event["args"]["Out msg nelems"]==nelem,"bad all_to_all shape")
+        rows.append(dict(gap=gap, rank=rank, slots=nelem//unit, seq=event["args"]["Seq"], batch=step["name"],
                          step=step["ts"], hashes=hashes[0]["ts"], op=op["ts"], api=t,
                          gpu=event["ts"], end=event["ts"] + event["dur"]))
     return meta["baseTimeNanoseconds"], rows
 
 
-def analyze(folder):
+def analyze(folder,kind="Int"):
     ranks = {}
     bases = set()
     for path in sorted(folder.glob("*.pt.trace.json.gz")):
-        base, rows = one(path)
+        base, rows = one(path,kind)
         bases.add(base)
         rank = rows[0]["rank"]
         require(rank not in ranks, "duplicate rank")
@@ -73,7 +76,7 @@ def analyze(folder):
     require(set(ranks)==set(range(16)) and len(bases)==1, "incomplete or mixed clocks")
     for i in range(5):
         g = [ranks[r][i] for r in range(16)]
-        require(len({(r["seq"],r["batch"]) for r in g})==1, "mismatched steps")
+        require(len({(r["seq"],r["batch"],r["slots"]) for r in g})==1, "mismatched steps")
         first = min(g, key=lambda r:r["api"])
         last = max(g, key=lambda r:r["api"])
         def spread(name):
@@ -82,7 +85,7 @@ def analyze(folder):
             return spread(b)-spread(a)
         def avg(fn):
             return statistics.mean(fn(row) for row in g)/1000
-        yield dict(sample=folder.name,step=i,seq=first["seq"],first=first["rank"],last=last["rank"],
+        yield dict(sample=folder.name,step=i,seq=first["seq"],kind=kind,slots=first["slots"],first=first["rank"],last=last["rank"],
                    call_range_ms=spread("api"),step_entry_delta_ms=spread("step"),
                    before_hash_delta_ms=interval("step","hashes"),
                    hash_to_op_delta_ms=interval("hashes","op"),op_to_call_delta_ms=interval("op","api"),
