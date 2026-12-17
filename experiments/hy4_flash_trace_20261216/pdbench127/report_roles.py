@@ -92,6 +92,10 @@ a=sheet('记录来源','测试口径和追溯路径','2026-12-16 夜间预约。
     '分桶|角色|试验|条目|说明',[10,9,23,22,110],[None]*5)
 bounds,groups=cv.views(sheet,num,dec,pc,hit)
 views=tv.sheets(sheet,num,dec,pc)
+kv_sheet=sheet('KV采样','KV 容量与抢占  |  按服务端日志采样，P、D 分时运行',
+    '只取每轮指标抓取时间之间的整秒，含预热。显示每个引擎定期记录的最大值，可能错过瞬时峰值。0% 不代表未使用缓存。等待时占用只在该引擎同时采到等待请求时统计，空白表示无该样本。抢占来自整轮计数差。',
+    '分桶|角色|试验|轮次|日志条数|引擎数|KV 使用率最高|同时运行最多|同时等待最多|等待时 KV 最高|抢占次数',
+    [10,9,26,14,14,12,18,17,17,20,13],[None]*4+[num,num,pc,num,num,pc,num])
 identifiers={}
 labels={'base1m_p':'原配置','base256k_d':'原配置','base1m_d':'动态 IndexPool',
         'fix_pfix_256k_p':'图内存修复','segment_psegment_1m_p':'图修复，原分词',
@@ -137,6 +141,16 @@ for path in sorted(root.glob('*/result.json')):
         lines=list(csv.DictReader(h))
     assert len(lines)==sum(len(y['repeat']) for y in result['tiers'])
     identifiers[source]=ids
+    if (folder/'kv_samples.json').is_file():
+        kv=json.loads((folder/'kv_samples.json').read_text())
+        assert kv['case']==source and set(kv['tiers'])=={x['tier'] for x in lines}
+        assert kv['preemptions']==sum(int(x['preemptions']) for x in lines)
+        for entry in lines:
+            measure=kv['tiers'][entry['tier']]
+            def pct(key):
+                return None if measure[key] is None else measure[key]/100
+            row(kv_sheet,ids+[entry['tier'],measure['n'],measure['engines'],pct('max_kv_pct'),
+                measure['max_running'],measure['max_waiting'],pct('max_kv_while_waiting'),int(entry['preemptions'])])
     points={x['tier']:x for x in report['tiers']}
     if points:
         for x in result['tiers']:
