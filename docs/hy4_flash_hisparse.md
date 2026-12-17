@@ -39,6 +39,56 @@ The design follows the [vLLM v0.35 HiSparse layout](https://github.com/vllm-proj
 with a fixed page count for this v0.33 geometry. The integration notes below
 describe the earlier direct-connector work.
 
+### Check the Indexer scorer before comparing performance
+
+Packing can change the paged MQA kernel in both prefill and decode. Setting
+the same AITER MoE backend for both runs does not pin the Indexer scorer.
+The following limits apply to the [adapter-das AITER dispatcher at cb4b463e](https://github.com/HYGON-AI/adapter-das/blob/cb4b463e618b1c602543d8f75974f63367393a74/hcu_adapter/kernels/vllm_paged_mqa_aiter.py#L38-L79).
+
+For `B` GPU manager blocks (`gpu_blocks` in the final plan), the single-page
+uint8 view has `B * 8448` elements with a page stride of 1,385,472. Core
+maps the packed view with a page stride of 8,448. It spans other layers'
+pages between blocks, so `cache.numel()` becomes
+`((B - 1) * 164 + 8) * 8448`. The block table skips those gaps. The view
+shares the existing storage and creates no additional KV allocation.
+
+- **gfx938, 64 CU, TP4.** The strided single-page view requires AITER's
+  `supports_page_stride=True`. With eight pages, the view grows from
+  2,146,163,712 elements at 1,550 blocks to 2,147,549,184 at 1,551. The
+  latter exceeds `INT32_MAX`, so the adapter routes normal paged MQA calls
+  to its Triton fallback even with stride support. Smaller views still
+  have to pass all other device, shape and alignment checks.
+- **gfx936, 80 CU, TP4.** The [LightOp long-prefill gate](../adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/long_prefill_mqa_lightop.py)
+  requires non-graph execution, the original stride of 1,385,472 and
+  matching query/table geometry. Eight pages fail the stride check. The
+  regular paged MQA provider then makes its own dispatch decision.
+
+For a diagnostic run, set the adapter log level **before** starting the
+server. Save both stdout and stderr, warm up, then run long prompts through
+prefill and decode. The following command filters the worker and engine logs.
+
+```bash
+export HCU_ADAPTER_LOG=2
+# Start the server with the selected page count and save its logs to server.log.
+grep -E 'HY4_INDEX_PACK|HCU paged MQA provider=|HYV4 long prefill uses LightOp' server.log
+```
+
+| Log text | Interpretation |
+| --- | --- |
+| `HY4_INDEX_PACK` | For the eight-page plan, `kernel_view_numel` and `exceeds_int32` show the size check. `page_stride` counts pages between manager blocks. `kernel_page_stride` is the uint8 view stride. |
+| `aiter.paged_mqa_logits` | The adapter selected the AITER scorer. |
+| `triton (AITER lacks page-stride support)` | AITER cannot consume the non-contiguous view on this path. |
+| `triton (unsupported AITER layout/device)` | Check the final view size, dtype, alignment, shape and device. Several guards share this message. |
+| `HYV4 long prefill uses LightOp` | A qualifying long-prefill call selected LightOp. |
+
+Provider messages are deduplicated per process and may include small profiling
+allocations before the final pool is created. A missing message or a single
+warmup line cannot identify the backend for every request. Use a kernel trace
+to resolve ambiguous calls, including possible further fallbacks. For a
+controlled comparison, keep the same cards, NUMA placement, software versions,
+KV budget, host pool, requests and concurrency. Record the scorer, TTFT,
+decode TPOT, output tokens/s and peak device memory after warmup.
+
 ## Historical integration notes
 
 **Status: Draft; plugin model/installation/Graph not qualified.** This is a separate

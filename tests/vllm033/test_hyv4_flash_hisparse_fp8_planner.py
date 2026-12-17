@@ -313,6 +313,108 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid physical storage"):
                 planner._check_indexpool_storage(broken)
 
+    def _kernel_view(self, pages, blocks):
+        """Use Core's actual mapping without allocating multi-GiB pools."""
+        from dataclasses import replace
+        import torch
+        from vllm.v1.kv_cache_interface import KVCacheGroupRole
+        from vllm.v1.worker.utils import (
+            AttentionGroup, allocate_kv_cache, map_kv_caches_to_kernel_blocks,
+        )
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+        from hcu_vllm_das.models.hy_v4_flash.indexpool_cache import IndexPoolBackend
+
+        config, builder, layers, specs, _, _ = self._make_case()
+        with (patch.dict(os.environ, {"HY4_HISPARSE_INDEX_PAGES": str(pages)}),
+              patch.object(planner, "_validate_owned", return_value=None)):
+            worker_specs = planner._resolve_indexpool_specs(config, specs, layers)
+            groups = builder.get_kv_cache_groups(config, worker_specs)
+            plan = builder.get_kv_cache_config_from_groups(config, groups, blocks)
+
+        group, = (g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER)
+        spec = group.kv_cache_spec.first_spec
+        device_plan = replace(plan, kv_cache_tensors=[
+            t for t in plan.kv_cache_tensors if not t.host_resident
+        ])
+        caches = allocate_kv_cache(
+            device_plan, torch.device("meta"), config.cache_config.get_resolved_kv_cache_layout(),
+            [g.kv_cache_spec.block_size for g in groups],
+        )
+        ag = AttentionGroup(IndexPoolBackend, group.layer_names, spec, groups.index(group))
+        ag.create_metadata_builders(config, "cpu", kernel_block_size=spec.block_size)
+        name = group.layer_names[0]
+        return map_kv_caches_to_kernel_blocks({name: caches[name]}, [ag])[name].squeeze(1)
+
+    def test_packed_view_int32_boundary(self):
+        from vllm.logger import init_logger
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+
+        logger = init_logger(f"vllm.{planner.__name__}")
+        single = self._kernel_view(1, 9300)
+        self.assertEqual(single.numel(), 78_566_400)
+        self.assertEqual(single.stride(), (1_385_472, 132, 1))
+        for blocks, numel in (
+            (1550, 2_146_163_712),
+            (1551, 2_147_549_184),
+            (9300, 12_883_571_712),
+        ):
+            with self.subTest(blocks=blocks):
+                with self.assertLogs(logger, level="INFO") as log:
+                    view = self._kernel_view(8, blocks)
+                self.assertEqual(view.numel(), numel)
+                self.assertEqual(view.stride(), (8448, 132, 1))
+                self.assertIn(f"kernel_view_numel={numel} exceeds_int32={blocks >= 1551}",
+                              "\n".join(log.output))
+
+    @unittest.skipUnless(find_spec("hcu_adapter"), "requires the HCU paged MQA adapter")
+    def test_gfx938_paged_mqa_dispatch_at_int32_boundary(self):
+        """Exercise the adapter dispatcher with fake hardware and vendor leaves."""
+        from contextlib import nullcontext
+        import sys
+        from unittest.mock import Mock
+        import torch
+        from hcu_adapter.kernels import (
+            _paged_mqa_mask_triton, vllm_paged_mqa_aiter, vllm_paged_mqa_triton,
+        )
+
+        class HcuTensor(torch.Tensor):
+            device = torch.device("cuda", 0)
+
+            def data_ptr(self):
+                return 4096  # Aligned placeholder for the meta view.
+
+        q = torch.empty(1, 1, 32, 128, dtype=torch.float8_e4m3fn).as_subclass(HcuTensor)
+        weights = torch.ones(1, 32).as_subclass(HcuTensor)
+        lengths = torch.ones(1, 1, dtype=torch.int32).as_subclass(HcuTensor)
+        table = torch.zeros(1, 64, dtype=torch.int32).as_subclass(HcuTensor)
+        aiter = "aiter.paged_mqa_logits"
+        stride = "triton (AITER lacks page-stride support)"
+        layout = "triton (unsupported AITER layout/device)"
+        for pages, blocks, stride_support, expected in (
+            (1, 9300, True, aiter),
+            (1, 9300, False, stride),
+            (8, 1550, True, aiter),
+            (8, 1551, True, layout),
+            (8, 9300, True, layout),
+        ):
+            cache = self._kernel_view(pages, blocks).unsqueeze(2).as_subclass(HcuTensor)
+            vendor = Mock(return_value="aiter", supports_page_stride=stride_support)
+            props = SimpleNamespace(gcnArchName="gfx938", multi_processor_count=64)
+            with (self.subTest(pages=pages, blocks=blocks, stride_support=stride_support),
+                  patch.dict(sys.modules, {"aiter": SimpleNamespace(paged_mqa_logits=vendor)}),
+                  patch.object(torch.version, "hip", "test"),
+                  patch.object(torch.cuda, "get_device_properties", return_value=props),
+                  patch.object(torch.cuda, "device", return_value=nullcontext()),
+                  patch.object(_paged_mqa_mask_triton, "owned_logits_mask", lambda x, _: x),
+                  patch.object(vllm_paged_mqa_aiter, "_report_provider") as report,
+                  patch.object(vllm_paged_mqa_triton, "fp32_paged_mqa_logits",
+                               return_value="triton")):
+                result = vllm_paged_mqa_aiter.fp32_paged_mqa_logits(
+                    (q, None), cache, weights, lengths, table, None, max_model_len=4096,
+                )
+                self.assertEqual(result, "aiter" if expected == aiter else "triton")
+                report.assert_called_once_with(expected, cache.stride(0))
+
     def test_indexpool_packing_requires_qualified_geometry(self):
         from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
 

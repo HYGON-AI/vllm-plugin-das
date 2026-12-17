@@ -354,7 +354,7 @@ def _pack_indexpool_pages(config, indexers, packed):
 
     # The graph predicate checked the original 256-token / 8448-byte pages.
     # Retain that alignment so the worker can split a manager block into
-    # subpages without changing the IndexPool kernel or the tail ring.
+    # subpages with the original page geometry. The scorer can still change.
     return {name: spec.copy_with_new_block_size(spec.block_size * pages)
             for name, spec in indexers.items()}
 
@@ -385,11 +385,17 @@ def _check_indexpool_storage(plan):
             or tensor.block_stride * plan.num_blocks > tensor.size
             or plan.num_blocks * stride >= 2**31):
         raise ValueError("Invalid physical storage for HY4 IndexPool x8")
+    # Core's uint8 kernel view spans the gaps between manager blocks. Its
+    # numel can exceed the adapter's signed int32 limit even when all page
+    # IDs fit. Report the layout here and leave dispatch to the provider.
+    view_numel = max(0, (plan.num_blocks - 1) * tensor.block_stride + tensor.layer_stride)
     init_logger(f"vllm.{__name__}").info(
         "HY4_INDEX_PACK pages=8 layers=%d manager_tokens=%d kernel_tokens=256 "
-        "layer_bytes=%d block_bytes=%d page_stride=%d gpu_blocks=%d host_blocks=%d",
+        "layer_bytes=%d block_bytes=%d page_stride=%d gpu_blocks=%d host_blocks=%d "
+        "kernel_view_numel=%d exceeds_int32=%s kernel_page_stride=%d",
         len(tensor.layers), spec.block_size, tensor.layer_stride, tensor.block_stride,
         stride, plan.num_blocks, plan.hisparse_host_num_blocks,
+        view_numel, view_numel >= 2**31, page_bytes,
     )
 
 
