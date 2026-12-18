@@ -1,8 +1,9 @@
 """Verify a 128K handoff through the same proxy used by the SLO run."""
 from concurrent.futures import ThreadPoolExecutor
+from ipaddress import IPv6Address
 from itertools import cycle
 import json
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import urllib.request
 
 
@@ -15,7 +16,11 @@ def _endpoint_key(base):
     if url.scheme not in ('http', 'https') or not url.hostname or url.query or url.fragment:
         raise ValueError("Expected an HTTP(S) server base URL")
     port = url.port if url.port is not None else (443 if url.scheme == 'https' else 80)
-    return url.scheme, url.hostname, port, url.path.rstrip('/')
+    # urllib.request unquotes the authority. Normalize IPv6 spelling without
+    # folding case-sensitive interface names or changing the request path.
+    host = unquote(url.hostname, errors='strict')
+    host = IPv6Address(host).compressed if ':' in host else host.lower()
+    return url.scheme, host, port, url.path.rstrip('/')
 
 
 def verify(groups, endpoint, output_dir, port, model, *, reference_endpoint=None):

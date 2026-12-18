@@ -33,18 +33,26 @@ def handoff(monkeypatch, tmp_path):
         group = request.get_header("X-step5-validation-group")
         if request.host == "prefill":
             tokens = [10]
-        elif request.host == "reference":
-            tokens = state.baseline
-        else:
-            assert request.host == "proxy" and group
+            key = "prefill"
+        elif group:
+            assert request.full_url == state.endpoint.rstrip("/") + "/v1/completions"
             tokens = state.pd[len(state.prompts.get(group, []))]
-        state.prompts.setdefault(group or request.host, []).append(payload["prompt"])
+            key = group
+        else:
+            assert request.full_url == state.reference.rstrip("/") + "/v1/completions"
+            tokens = state.baseline
+            key = "reference"
+        state.prompts.setdefault(key, []).append(payload["prompt"])
         assert payload["max_tokens"] == (1 if request.host == "prefill" else 8)
         data = {"choices": [{"token_ids": tokens}], "usage": {"prompt_tokens": 131072}}
         return io.BytesIO(json.dumps(data).encode())
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *a: SimpleNamespace(open=reply))
-    state.run = lambda **kw: verify(groups, "http://proxy", tmp_path, 80, "model", **kw)
+    def run(*, endpoint="http://proxy", reference_endpoint=None):
+        state.endpoint, state.reference = endpoint, reference_endpoint
+        return verify(groups, endpoint, tmp_path, 80, "model", reference_endpoint=reference_endpoint)
+
+    state.run = run
     state.record = lambda kind: json.loads((tmp_path / f"{kind}-80-p0.json").read_text())[0]
     return state
 
@@ -91,10 +99,33 @@ def test_invalid_group_list_rejected_before_requests(handoff, names):
     assert not handoff.prompts
 
 
-def test_proxy_cannot_be_its_own_reference(handoff):
-    with pytest.raises(ValueError):
-        handoff.run(reference_endpoint="http://PROXY:80/")
+@pytest.mark.parametrize("endpoint,reference", [
+    ("http://proxy", "http://PROXY:80/"),
+    ("http://proxy", "http://%50roxy/"),
+    ("http://[2001:db8::1]:8080", "http://[2001:0db8:0:0:0:0:0:1]:8080"),
+    ("http://[2001:0db8:0:0:0:0:0:1]:8080", "http://[2001:db8::1]:8080"),
+    ("https://[FE80::1%25eth0]/Case", "https://[fe80:0:0::1%25eth0]:443/Case/"),
+    ("http://[::ffff:192.0.2.1]", "http://[::ffff:c000:201]"),
+])
+def test_proxy_cannot_be_its_own_reference(handoff, tmp_path, endpoint, reference):
+    handoff.baseline = handoff.pd[0]
+    with pytest.raises(ValueError, match="cannot be the PD proxy"):
+        handoff.run(endpoint=endpoint, reference_endpoint=reference)
     assert not handoff.prompts
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("reference", [
+    "https://[fe80::2%25eth0]/Case",
+    "https://[fe80::1%25eth1]/Case",
+    "https://[fe80::1%25Eth0]/Case",
+    "https://[fe80::1%25eth0]:8443/Case",
+    "https://[fe80::1%25eth0]/case",
+])
+def test_distinct_ipv6_reference_checks_the_continuation(handoff, reference):
+    with pytest.raises(AssertionError):
+        handoff.run(endpoint="https://[fe80::1%25eth0]/Case", reference_endpoint=reference)
+    assert handoff.record("golden")["exact"] is False
 
 
 @pytest.mark.parametrize("tokens", [[11] * 8, [10] * 7, "01234567", [10] + [None] * 7])
