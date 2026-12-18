@@ -2566,9 +2566,9 @@ def test_qwen3_vl_switch_vision_rope_same_process(monkeypatch, masters):
     [(None, "111"), ("1", "111"), ("1", "000"), ("0", "111"),
      ("1", "100"), ("1", "010"), ("1", "001")],
 )
-@pytest.mark.parametrize("explicit", [False, True], ids=["defaults", "engine_args"])
+@pytest.mark.parametrize("request_kind", ["defaults", "engine_args", "nested"])
 @torch.no_grad()
-def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit):
+def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, request_kind):
     import importlib.util
     from unittest.mock import Mock
 
@@ -2589,13 +2589,19 @@ def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, explicit
     # Leave enabled fields unset to test defaults alongside individual opt-outs.
     requested = {
         name: child == "1" for name, child in zip(names, children)
-        if explicit or child == "0"
+        if request_kind == "engine_args" or child == "0"
     }
+    expected = [master == child == "1" for child in children]
+    additional = {"hcu": requested} if requested else {}
+    if request_kind == "nested":
+        # An unrelated nested mapping must never override the effective policy.
+        additional["additional_config"] = {
+            "hcu": {name: not value for name, value in zip(names, expected)}
+        }
 
     module = _qwen3_vl_arg_utils()
-    args = module.EngineArgs(additional_config={"hcu": requested})
+    args = module.EngineArgs(additional_config=additional)
     config = args.create_engine_config()
-    expected = [master == child == "1" for child in children]
     engine_policy = get_hcu_config(config)
     assert [getattr(engine_policy, name) for name in names] == expected
     worker = pickle.loads(pickle.dumps(config))

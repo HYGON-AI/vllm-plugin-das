@@ -219,7 +219,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         self._bolt_gemm = select_bolt_gemm(current_platform)
         self._vl_mlp = None
         config = get_current_vllm_config_or_none()
-        policy = get_hcu_config(getattr(config, "additional_config", None))
+        policy = get_hcu_config(config)
         if policy.qwen3_vl_mlp:
             from . import qwen3_vl_mlp
 

@@ -8,6 +8,48 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("lengths", [(784, 196), (196, 784)])
+def test_vision_rope_dynamic_length(monkeypatch, lengths):
+    import vllm  # noqa: F401
+    from vllm_hcu.ops import vision_rope
+
+    # Trace the production launch path on CPU. Expose its tile through the
+    # output so both eager and compiled execution have observable results.
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(x, cos, sin, out, length, *, BLOCK, num_warps):
+                out.fill_(BLOCK)
+                out[0, 0, 0, 0] = num_warps
+
+            return launch
+
+    monkeypatch.setattr(vision_rope, "_vision_rope", Kernel())
+    monkeypatch.setattr(
+        vision_rope, "triton", SimpleNamespace(cdiv=lambda n, d: (n + d - 1) // d)
+    )
+    graphs = []
+
+    def backend(graph, inputs, **kwargs):
+        graphs.append(graph)
+        return graph.forward
+
+    run = vision_rope.HcuApplyRotaryEmb._apply_vision_rope
+    compiled = torch.compile(run, backend=backend, fullgraph=True, dynamic=False)
+    for length in lengths:
+        x = torch.empty(2, length, 16, 72, dtype=torch.bfloat16)
+        cos, sin = (torch.empty(length, 36, dtype=x.dtype) for _ in range(2))
+        for tensor, dim in ((x, 1), (cos, 0), (sin, 0)):
+            torch._dynamo.mark_dynamic(tensor, dim)
+        eager = run(x, cos, sin)
+        result = compiled(x, cos, sin)
+        assert result.shape == x.shape
+        assert result[0, 0, 0, :2].tolist() == [8, 2048]
+        assert eager[0, 0, 0, :2].tolist() == (
+            [2, 512] if length == 784 else [8, 2048]
+        )
+    assert len(graphs) == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
 @pytest.mark.parametrize("length", [4, 17, 196, 784, 3136])
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])

@@ -3,6 +3,7 @@
 
 import sys
 from contextlib import contextmanager, nullcontext
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,19 +11,55 @@ import pytest
 import torch
 
 
+# Expected dispatch is independent of the production tile table.
+# (M, K, N) -> (block M, block N, block K, K partitions, warps)
+_EXPECTED_TILES = {
+    (16, 4096, 24576): (16, 256, 64, 1, 4),
+    (16, 12288, 4096): (16, 64, 64, 4, 4),
+    (64, 12288, 4096): (64, 64, 64, 4, 4),
+    (256, 12288, 4096): (128, 256, 32, 6, 8),
+}
+
+
+def _expected_config(m, k, n):
+    bm, bn, bk, split, warps = _EXPECTED_TILES[m, k, n]
+    return dict(
+        BLOCK_SIZE_M=bm,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        NUM_KSPLIT=split,
+        SPLITK_BLOCK_SIZE=k // split,
+        GROUP_SIZE_M=1,
+        num_warps=warps,
+        num_stages=2,
+        cache_modifier=".ca",
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
 @pytest.mark.parametrize("k,n", [(4096, 24576), (12288, 4096)])
 @torch.inference_mode()
-def test_qwen3_vl_mlp(k, n):
+def test_qwen3_vl_mlp(k, n, monkeypatch):
     # Initialize vLLM before platform discovery when this test runs alone.
     import vllm  # noqa: F401
     from vllm_hcu.platforms.hcu import on_gfx946
 
     if not on_gfx946():
         pytest.skip("requires gfx946")
-    pytest.importorskip("boltops.gemm")
+    if find_spec("boltops") is None:
+        pytest.skip("BoltOps is not installed")
     from vllm_hcu.model_executor.layers import qwen3_vl_mlp as mlp
 
+    gemm = mlp._bolt_gemm()
+    assert gemm is not None, "Installed BoltOps has no compatible GEMM interface"
+    calls = []
+
+    def tracked_gemm(x, w, *, config):
+        # Snapshot before passing the config to the actual installed backend.
+        calls.append(dict(config))
+        return gemm(x, w, config=config)
+
+    monkeypatch.setattr(mlp, "_bolt_gemm", lambda: tracked_gemm)
     generator = torch.Generator(device="cuda").manual_seed(42)
     options = dict(device="cuda", dtype=torch.bfloat16, generator=generator)
     weight = torch.randn(k, n, **options)
@@ -33,7 +70,12 @@ def test_qwen3_vl_mlp(k, n):
         assert not mlp.eligible(x, weight.t())
         assert not mlp.eligible(x[:, ::2], weight)
 
+        calls.clear()
         actual = mlp.project(x, weight)
+        if (rows, k, n) in _EXPECTED_TILES:
+            assert calls == [_expected_config(rows, k, n)]
+        else:
+            assert not calls
         assert actual.shape == (rows, n)
         assert actual.dtype == x.dtype
         ref = x.float() @ weight.float()
@@ -159,12 +201,7 @@ def test_projection_dispatch(mlp, monkeypatch, legacy):
         _install_backend(monkeypatch, triton, info)
 
     # Exercise the registered op on CPU. The spies never read the large weights.
-    for m, k, n, bm, bn, bk, split, warps in (
-        (16, 4096, 24576, 16, 256, 64, 1, 4),
-        (16, 12288, 4096, 16, 64, 64, 4, 4),
-        (64, 12288, 4096, 64, 64, 64, 4, 4),
-        (256, 12288, 4096, 128, 256, 32, 6, 8),
-    ):
+    for m, k, n in _EXPECTED_TILES:
         x = torch.empty(m, k, dtype=torch.bfloat16)
         weight = torch.empty(k, n, dtype=x.dtype)
         # Eager dispatch must reject mismatches before either BoltOps API.
@@ -178,11 +215,7 @@ def test_projection_dispatch(mlp, monkeypatch, legacy):
         arg, w, config = calls.pop()
         assert arg is x and w.data_ptr() == weight.data_ptr()
         assert w.shape == (n, k) and w.stride() == (1, n)
-        assert config == dict(
-            BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk,
-            NUM_KSPLIT=split, SPLITK_BLOCK_SIZE=k // split,
-            GROUP_SIZE_M=1, num_warps=warps, num_stages=2, cache_modifier=".ca",
-        )
+        assert config == _expected_config(m, k, n)
 
     # Avoid computing a large reference GEMM for the non-target row count.
     fallback = Mock(return_value=torch.empty(17, n, dtype=x.dtype))

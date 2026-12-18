@@ -44,7 +44,7 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
         super().__init__(*args, **kwargs)
         # Registration precedes model construction and may serve multiple engines.
         config = get_current_vllm_config_or_none()
-        policy = get_hcu_config(getattr(config, "additional_config", None))
+        policy = get_hcu_config(config)
         compilation = getattr(config, "compilation_config", None)
         model = getattr(config, "model_config", None)
         hf_config = getattr(model, "hf_config", None)
@@ -95,7 +95,10 @@ class HcuApplyRotaryEmb(ApplyRotaryEmb):
     @staticmethod
     def _apply_vision_rope(x, cos, sin):
         out = torch.empty_like(x)
-        block, warps = (512, 2) if x.shape[1] == 784 else (2048, 8)
+        # Dynamo must not specialize the encoder's dynamic token dimension.
+        block, warps = 2048, 8
+        if not torch.compiler.is_compiling() and x.shape[1] == 784:
+            block, warps = 512, 2
         grid = (triton.cdiv(x.numel() // 2, block),)
         _vision_rope[grid](x, cos, sin, out, x.shape[1], BLOCK=block, num_warps=warps)
         return out
