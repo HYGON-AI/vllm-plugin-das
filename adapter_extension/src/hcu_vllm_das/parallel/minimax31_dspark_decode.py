@@ -59,10 +59,14 @@ class DSparkDecodeRuntime:
         from triton_tmp_dir.minimax31_hisparse_triton import prepare_dspark
         if prefix.shape != (self.requests,):
             raise ValueError("one prefix length per DSpark request is required")
+        if not prefix.is_contiguous():
+            raise ValueError("DSpark prefix must be contiguous")
         prepare_dspark(prefix,self.positions,self.kv_indices)
 
     def attend(self,a,index,positions,hidden):
-        if hidden.shape!=(self.requests*self.width,6144) or positions.data_ptr()!=self.positions.data_ptr():
+        if (hidden.shape != (self.requests * self.width, 6144)
+                or positions.data_ptr() != self.positions.data_ptr()
+                or positions.shape != self.positions.shape or not positions.is_contiguous()):
             raise ValueError('DSpark requires stable request and gamma7 metadata')
         qkv,_=a.qkv_proj(hidden)
         q,k,v=qkv.split([8192,512,512],dim=-1)
@@ -79,6 +83,8 @@ class DSparkDecodeRuntime:
         rows = self.requests * (self.width + 1)
         if positions.numel() != rows or accepted.numel() != self.requests:
             raise ValueError("Verify8 context metadata does not match the DSpark batch")
+        if not positions.is_contiguous() or not accepted.is_contiguous():
+            raise ValueError("DSpark positions and accepted counts must be contiguous")
         if len(aux_hidden)!=5 or any(t.shape!=(rows,6144) for t in aux_hidden):
             raise ValueError('all five trained target auxiliary states are required')
         context=self.draft.model.fc(torch.cat(aux_hidden,dim=-1))

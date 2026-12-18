@@ -311,7 +311,11 @@ class Verify8Runtime:
 
         def forward(decoder, positions, hidden_states, residual):
             norm = decoder.input_layernorm
-            if not supports_gemma_quant(hidden_states, residual, norm.weight, verify_rows=self.requests * 8):
+            rows = self.requests * 8
+            # The transposed projection has its own batch support. Fall back
+            # before quantizing when the standard projection cannot consume it.
+            if ((self.qkv_column_major is None and not kernel.supports_prequantized_qkv_rows(rows))
+                    or not supports_gemma_quant(hidden_states, residual, norm.weight, verify_rows=rows)):
                 return original(positions, hidden_states, residual)
             progress = getattr(self, "gpu_progress", None)
             if progress:

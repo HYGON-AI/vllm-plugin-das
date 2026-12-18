@@ -54,6 +54,71 @@ def test_reject_stale_context(count):
         DSparkDecodeRuntime.update_context(state, [], torch.empty(count * 8), torch.empty(count))
 
 
+@pytest.mark.parametrize("name", ["prefix", "positions", "accepted"])
+def test_dspark_rejects_strided_metadata(name):
+    state = SimpleNamespace(requests=2, width=7)
+    sliced = torch.arange(32)[::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        if name == "prefix":
+            DSparkDecodeRuntime.prepare(state, sliced[:2])
+        else:
+            positions = sliced if name == "positions" else sliced.contiguous()
+            accepted = sliced[:2] if name == "accepted" else sliced[:2].contiguous()
+            DSparkDecodeRuntime.update_context(state, [], positions, accepted)
+
+
+def test_dspark_rejects_strided_alias_of_internal_positions():
+    storage = torch.arange(28)
+    state = SimpleNamespace(requests=2, width=7, positions=storage[:14])
+    hidden = torch.empty(14, 6144, device="meta")
+    with pytest.raises(ValueError, match="stable request"):
+        DSparkDecodeRuntime.attend(state, None, 0, storage[::2], hidden)
+
+
+@pytest.mark.parametrize("rows", [64, 80, 96, 128, 144])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_qkv_fallback_before_quantization(monkeypatch, rows, transposed):
+    import sys
+
+    from hcu_vllm_das.parallel import minimax31_attention_w8a8 as ops
+    from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
+
+    monkeypatch.setitem(sys.modules, "vllm.models.minimax_m3.amd.model", SimpleNamespace(
+        fused_allreduce_gemma_rms_norm=lambda x, residual, norm: (x, residual)))
+    kernel = object.__new__(MiniMax31HipBlasLtInt8Kernel)
+    calls = []
+    hidden = torch.empty(rows, 6144, dtype=torch.bfloat16, device="meta")
+    decoder = SimpleNamespace(
+        input_layernorm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
+        self_attn=SimpleNamespace(qkv_proj=None), post_attention_layernorm=None,
+        is_moe_layer=False, mlp=lambda x: x,
+    )
+
+    def quantize(*args):
+        calls.append("quantize")
+        return hidden, None, None
+
+    def original(*args):
+        calls.append("original")
+        return hidden, None
+
+    monkeypatch.setattr(ops, "supports_gemma_quant", lambda *a, verify_rows: verify_rows == rows)
+    monkeypatch.setattr(ops, "gemma_rmsnorm_quant", quantize)
+    monkeypatch.setattr(kernel, "apply_prequantized_qkv", lambda *a: calls.append("standard"))
+    state = SimpleNamespace(
+        requests=rows // 8, attend=lambda *a, **kw: hidden,
+        qkv_column_major=(lambda *a: calls.append("transposed")) if transposed else None,
+    )
+    forward = attention_expanded.Verify8Runtime._qkv_forward(state, original, 0, kernel)
+    forward(decoder, None, hidden, None)
+    if transposed:
+        assert calls == ["quantize", "transposed"]
+    elif rows in (64, 128):
+        assert calls == ["quantize", "standard"]
+    else:
+        assert calls == ["original"]
+
+
 @pytest.mark.parametrize("module", [attention_bs128, attention_expanded])
 def test_flash_mla_requires_explicit_span_contract(module, monkeypatch):
     monkeypatch.delenv("M31_VERIFY8_ATTN_IMPL", raising=False)

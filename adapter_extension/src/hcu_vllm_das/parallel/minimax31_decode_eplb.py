@@ -115,9 +115,43 @@ class DecodeEplb:
         self.next_update = self.window
         self.receipts.clear()
 
+    def _shared_placement(self, load):
+        # Replay policy is local to EP rank zero. Publish both sides of the
+        # migration so a stale rank cannot skip a collective its peers enter.
+        old = self.placement
+        plan = torch.stack((old, old))
+        new = plan[1]
+        error = None
+        if self.ep.rank_in_group == 0:
+            try:
+                policy = self.placement_policy
+                candidate = policy(self.step_number) if policy is not None else None
+                if candidate is None:
+                    from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
+
+                    candidate = DefaultEplbPolicy.rebalance_experts(
+                        load, 128, 1, 1, 8, old_global_expert_indices=old
+                    )
+                if (candidate.device != old.device or candidate.dtype != old.dtype
+                        or candidate.shape != old.shape):
+                    raise ValueError("incompatible expert placement")
+                new.copy_(candidate)
+            except Exception as exc:
+                # Still enter the broadcast so every rank rejects this step.
+                error = exc
+                new.fill_(-1)
+        group = self.ep.cpu_group
+        dist.broadcast(plan, src=self.ep.ranks[0], group=group)
+        if not torch.equal(new.sort(dim=1).values, torch.arange(128, device="cpu").expand_as(old)):
+            raise RuntimeError("EPLB policy returned an invalid 128-slot mapping") from error
+        stale = torch.tensor([int(not torch.equal(old, plan[0]))], device="cpu")
+        dist.all_reduce(stale, group=group)
+        if stale.item():
+            raise RuntimeError("EP ranks disagree on the current expert placement")
+        return new
+
     @torch.inference_mode()
     def _rebalance(self):
-        from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
         from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 
         self.pause()
@@ -128,18 +162,7 @@ class DecodeEplb:
         if (load.sum(dim=1) <= 0).any():
             raise RuntimeError("EPLB window did not collect every target MoE layer")
         old = self.placement
-        # Offline replay can inject a measured placement at a step boundary.
-        new = None
-        if self.placement_policy is not None:
-            new = self.placement_policy(self.step_number)
-        if new is None:
-            new = DefaultEplbPolicy.rebalance_experts(
-                load, 128, 1, 1, 8, old_global_expert_indices=old
-            )
-        elif new.device != old.device or new.dtype != old.dtype or new.shape != old.shape:
-            raise ValueError("incompatible replay expert placement")
-        if not torch.equal(new.sort(dim=1).values, torch.arange(128).expand_as(old)):
-            raise RuntimeError("EPLB policy returned an invalid 128-slot mapping")
+        new = self._shared_placement(load)
         moved = int((old.argsort(dim=1) // 16 != new.argsort(dim=1) // 16).sum())
         torch.cuda.synchronize(self.device)
         transfer = time.perf_counter()
