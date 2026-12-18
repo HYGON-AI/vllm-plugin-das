@@ -30,6 +30,36 @@ def intersect_length(intervals, start, end):
     return length
 
 
+def step_layout(trial, steps, gathers, mega_count):
+    """Validate both the original P16 traces and post-score extended diagnostics."""
+    reuse = trial.startswith(('fix_p4rmap_', 'fix_p4drmap_', 'fix_p4jmap_'))
+    extended = reuse or trial.startswith(('fix_p4dmap_', 'fix_p4wmap_', 'fix_p4cmap_'))
+    packed = trial.startswith(('fix_p4koff_', 'fix_p4kmap_'))
+    slots = len(steps)
+    live = [s for s in steps if s['name'] != 'execute_context_0(0)_generation_0(0)']
+    # Keep historical five-slot samples with one empty step available for
+    # analysis. New IndexPool candidates must always have five live steps.
+    if extended and (slots != 5 or reuse or trial.startswith('fix_p4dmap_')):
+        require(5 <= len(live) <= slots <= 8, 'incomplete extended step window')
+    else:
+        require(slots == 5 and len(live) in (4,5), 'check original step window')
+    require(mega_count == 41*len(live), 'unexpected MegaMoE count')
+    kv = [(656,'Byte',42)] if packed else [(64,'BFloat16',42),(512,'BFloat16',42)]
+    signature = kv + [(3,'Long',1 if reuse else 12),(128,'BFloat16',12)]
+    count = 1 + sum(n for _,_,n in signature)
+    require(len(gathers)==count*len(live), 'incomplete allgather data')
+    rows=[]
+    for i in range(len(live)):
+        seq=gathers[i*count:(i+1)*count]
+        n,rem=divmod(int(seq[-1]['In msg nelems']),3072)
+        require(n>0 and not rem and seq[-1]['dtype']=='BFloat16','unexpected last allgather')
+        for scale,dtype,cnt in signature:
+            require(sum(x['In msg nelems']==scale*n and x['dtype']==dtype for x in seq)==cnt,
+                    'inconsistent padded shape')
+        rows.append(n)
+    return live, rows
+
+
 def load(path, tag=TAG, grid_x=192):
     with gzip.open(path) as f:
         obj = json.load(f)
@@ -40,23 +70,8 @@ def load(path, tag=TAG, grid_x=192):
     work = sorted((x for x in trace if x.get('cat') in ('kernel','gpu_memcpy','gpu_memset')
                    and x.get('dur',0)>0),key=by_start)
     mega = [x for x in work if tag in x['name']]
-    require(len(steps)==5, 'check original step window')
-    steps=[s for s in steps if s['name']!='execute_context_0(0)_generation_0(0)']
-    require(len(steps) in (4,5) and len(mega)==41*len(steps), f'unexpected counts {len(steps)} {len(mega)}')
     gathers = [x['args'] for x in work if x.get('args',{}).get('Collective name')=='_allgather_base']
-    packed = path.parent.parent.parent.name.startswith(('fix_p4koff_', 'fix_p4kmap_'))
-    count=67 if packed else 109
-    require(len(gathers)==count*len(steps), 'incomplete allgather data')
-    kv_shapes=[(656,'Byte',42)] if packed else [(64,'BFloat16',42),(512,'BFloat16',42)]
-    rows=[]
-    for i in range(len(steps)):
-        seq=gathers[i*count:(i+1)*count]
-        n,rem=divmod(int(seq[-1]['In msg nelems']),3072)
-        require(not rem and seq[-1]['dtype']=='BFloat16','unexpected last allgather')
-        for scale,dtype,cnt in kv_shapes+[(3,'Long',12),(128,'BFloat16',12)]:
-            require(sum(x['In msg nelems']==scale*n and x['dtype']==dtype for x in seq)==cnt,
-                    'inconsistent padded shape')
-        rows.append(n)
+    steps, rows = step_layout(path.parent.parent.parent.name, steps, gathers, len(mega))
     ids = {x['args']['correlation'] for x in mega}
     api = [x for x in trace if x.get('cat')=='cuda_runtime'
            and x.get('args',{}).get('correlation') in ids]
