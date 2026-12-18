@@ -1,0 +1,12 @@
+--- a/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
++++ b/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+@@ -84,7 +84,8 @@
+                     base_url=url,
+                     limits=httpx.Limits(
+                         max_connections=None,
+-                        max_keepalive_connections=None,
++                        # Experimental: never reuse idle producer sockets.
++                        max_keepalive_connections=0,
+                     ),
+                 ),
+                 "url": url,

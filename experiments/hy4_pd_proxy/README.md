@@ -20,3 +20,19 @@ python3 -m pytest -q experiments/hy4_pd_proxy/test_owned_stream.py tests/vllm033
 ```
 
 Before serving customer traffic, evaluate the candidate on a separate proxy. Validate native transfers, disconnects and error reporting, then compare the unmodified and patched arms with identical requests and full-length outputs. Preserve the original proxy for rollback.
+
+## Optional fresh prefill connections
+
+Apply `fresh_prefill_connection.patch` for a separate experiment on the same upstream revision. The patch sets the prefill HTTPX pool's idle connection count to zero and keeps the active connection limit, decoder pool, timeouts and payloads unchanged. It can be used with `owned_stream.patch`. The response handling and socket policy are separate changes. An experiment including both measures the combined behavior.
+
+The experimental arm tests whether reusing idle producer connections contributes to intermittent prefill read errors. It may add TCP setup overhead, and it cannot prevent server-side failures. Do not merge failed requests into successful runs or retry a partial generation.
+
+To test the combined arm after applying the first patch, in the plugin checkout run
+
+```bash
+git -C "$VLLM_TREE" apply "$PWD/experiments/hy4_pd_proxy/fresh_prefill_connection.patch"
+export HY4_PD_FRESH_PROXY_PATH="$HY4_PD_PROXY_PATH"
+python3 -m pytest -q experiments/hy4_pd_proxy/test_owned_stream.py experiments/hy4_pd_proxy/test_fresh_prefill_connection.py tests/vllm033/test_hy4_standard_pd_proxy.py
+```
+
+The socket test opens a private loopback HTTP/1.1 listener and checks that three sequential producer requests use separate connections while three decoder requests share one.
