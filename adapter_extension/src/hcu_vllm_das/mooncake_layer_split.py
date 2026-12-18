@@ -483,6 +483,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if self._grant_state is _GrantState.SUSPENDED:
             # Leave pre-sleep and mid-sleep tickets bound to the closed generation.
             self._registration = fence.Registration()
+            self._grants.rotate()
             self._grant_state = _GrantState.ACTIVE
 
     def register_kv_caches(self, kv_caches):

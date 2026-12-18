@@ -30,6 +30,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from .layer_split_config import layer_split_enabled
+from .environment import custom_ops_enabled
 
 from .dsa_prefill_pages import active_prefill_pages
 
@@ -566,6 +567,8 @@ def _broadcast_pages(local_cache, pcp, owner_rank, device_ids, num_blocks,
             region = raw_pages[:, column:column + width]
             selected_ids = device_ids[start:start + rows]
             use_triton = (
+                custom_ops_enabled()
+                and
                 HAS_TRITON
                 and rows > 0
                 and width > 0

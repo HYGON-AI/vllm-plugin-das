@@ -349,7 +349,9 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
         assert not w._kv_unregistered
         for offer in stale:
             assert offer.state == 'issued'
-            assert (await message('commit', offer.ticket)).state == 'closed'
+            # Restoring KV storage starts a new ticket generation. A stale
+            # ticket must not be accepted against the new registration.
+            assert (await message('commit', offer.ticket)).state == 'unknown'
 
         # D sends a nonempty table even to a PCP peer with no local regions.
         await record_sender_pages(w, x=[])
