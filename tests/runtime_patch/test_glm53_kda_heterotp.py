@@ -249,11 +249,16 @@ def test_capability_is_limited_to_requested_topology(
 @pytest.mark.parametrize("conv_dtype,width", [
     (torch.float32, 6), (torch.bfloat16, 5), (torch.bfloat16, 6),
 ])
-def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, conv_dtype, width):
+@pytest.mark.parametrize("verify", [False, True])
+def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, conv_dtype, width, verify):
     from vllm.model_executor.layers.mamba import mamba_utils
 
     monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: "SD")
-    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    env = "VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR"
+    if verify:
+        monkeypatch.setenv(env, "diagnostic-only")
+    else:
+        monkeypatch.delenv(env, raising=False)
     worker = _worker(mooncake, blocks_first=False, tp_size=1)
     worker._has_mamba = True
     worker.block_size = 128
@@ -278,7 +283,12 @@ def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, 
     assert worker.glm53_kda_tp2_to_tp1 is supported
     assert worker.glm53_kda_tp4_to_tp1 is supported
     expected = set(caches) if supported else set()
-    assert set(worker.glm53_kda_layouts) == set(worker._glm53_kda_verify_caches) == expected
+    assert set(worker.glm53_kda_layouts) == expected
+    assert set(worker._glm53_kda_verify_caches) == (expected if verify else set())
+    monkeypatch.setenv(env, "changed-after-registration")
+    assert worker._glm53_kda_verify_dir == ("diagnostic-only" if verify else None)
+    if not verify and supported:
+        worker._verify_glm53_kda_page("P", "d", name, 1, 1, 0, [(0, 0, 4)])
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr, worker.block_len_per_layer, worker.kv_block_len_per_layer,
         worker.registered_layer_names, worker.registered_layer_indices,
@@ -380,7 +390,8 @@ def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer
     worker._layer_group_indices = {"layer": 0}
     calls = []
     worker._verify_glm53_kda_page = lambda *arguments: calls.append(arguments)
-    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    worker._glm53_kda_verify_dir = "diagnostic-only"
+    monkeypatch.delenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", raising=False)
     pull = mooncake.PullReqMeta("d", "x", blocks, "engine", "bootstrap", pull_tasks_count=producer_tp_size)
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     for rank in range(producer_tp_size - 1):
@@ -556,7 +567,7 @@ def _kda_sender(mooncake, monkeypatch, failure=None):
         registered_layer_indices=[0], registered_group_indices=[0], num_blocks_per_layer=[4],
         glm53_kda_tp4_to_tp1=True, glm53_kda_layouts={name: remote.metadata()},
     )
-    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    worker._glm53_kda_verify_dir = "diagnostic-only"
     worker._verify_glm53_kda_page = Mock()
     if failure == "digest":
         worker._verify_glm53_kda_page.side_effect = [None, PermissionError("digest denied")]
@@ -701,6 +712,108 @@ def test_same_batch_children_share_one_source_hold(mooncake, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_concurrent_children_pin_source_until_last_write(mooncake, monkeypatch, cancel_first):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+    worker.reqs_need_send.pop("y")
+    send = worker.reqs_need_send["x"]
+    sock = SimpleNamespace(send_multipart=reply)
+    meta.req_blocks = {"d0": ("x", [[2]])}
+
+    async def run():
+        submitted = asyncio.Event()
+        pending = asyncio.get_running_loop().create_future()
+
+        def submit(*args):
+            if not submitted.is_set():
+                submitted.set()
+                return pending
+            assert send.sending == 2
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(0)
+            return future
+
+        worker.sender_loop = SimpleNamespace(run_in_executor=submit)
+        first = asyncio.create_task(worker.send_kv_to_decode(b"first", sock, meta))
+        await asyncio.wait_for(submitted.wait(), 5)
+        second = worker._xfer_meta_decoder.decode(worker._encoder.encode(meta))
+        second.req_blocks = {"d1": ("x", [[2]])}
+        await worker.send_kv_to_decode(b"overlap", sock, second)
+        assert replies[-1].err_reqs == ["d1"]
+        second.req_blocks = {"d1": ("x", [[3]])}
+        await worker.send_kv_to_decode(b"sibling", sock, second)
+        assert replies[-1].ok_reqs == ["d1"]
+        assert send.sending == send.sent == send.need_send == 1
+        assert not await worker.fetch_finished_sending_reqs()
+        if cancel_first:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not await worker.fetch_finished_sending_reqs()
+        pending.set_result(0)
+        if cancel_first:
+            await asyncio.sleep(0)
+        else:
+            await first
+            assert replies[-1].ok_reqs == ["d0"]
+        assert send.sending == 0 and send.sent == 1
+        assert await worker.fetch_finished_sending_reqs() == {"px"}
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
+def test_reused_transfer_id_cannot_rebind_or_abort_source(mooncake, monkeypatch):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+    worker.reqs_need_send.clear()
+    worker._pcp_dummy_sender = False
+    meta.req_blocks = {"d": ("x", [[2]])}
+
+    async def register(request_id, blocks):
+        data = mooncake.MooncakeConnectorMetadata()
+        data.reqs_to_send[request_id] = ("x", blocks)
+        await worker.record_send_reqs(data)
+
+    async def run():
+        await register("p0", [])
+        await register("p1", [])
+        aborted = mooncake.MooncakeConnectorMetadata()
+        aborted.reqs_not_processed.add("x")
+        aborted.aborted_req_ids.add("p1")
+        await worker.record_send_reqs(aborted)
+        send = worker.reqs_need_send["x"]
+        assert send.p_req_id == "p0"
+        await register("p0", [[1]])
+        submitted = asyncio.Event()
+        pending = asyncio.get_running_loop().create_future()
+
+        def submit(*args):
+            submitted.set()
+            return pending
+
+        worker.sender_loop = SimpleNamespace(run_in_executor=submit)
+        task = asyncio.create_task(worker.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta))
+        await asyncio.wait_for(submitted.wait(), 5)
+        await register("p2", [[3]])
+        await register("p0", [[2]])
+        assert send.p_req_id == "p0" and send.local_block_ids == [[1]]
+        assert send.sending == 1
+        assert await worker.fetch_finished_sending_reqs() == {"p2"}
+        pending.set_result(0)
+        await task
+        assert replies[-1].ok_reqs == ["d"]
+        assert await worker.fetch_finished_sending_reqs() == {"p0"}
+        assert not worker.reqs_need_send
+        await register("late", [[3]])
+        assert await worker.fetch_finished_sending_reqs() == {"late"}
+        assert not worker.reqs_need_send
+        await register("p1", [])
+        await worker.record_send_reqs(aborted)
+        assert not worker.reqs_need_send
+
+    asyncio.run(run())
+
+
 def test_only_distinct_tp_consumers_complete_a_send(mooncake):
     worker = _worker(mooncake, blocks_first=True, tp_size=1)
     worker._has_mamba = False
@@ -771,7 +884,8 @@ def test_verification_digest_covers_transferred_bytes_only(mooncake, monkeypatch
     worker.shutdown = lambda: None
     worker.dp_rank, worker.tp_rank = 0, 1
     worker._glm53_kda_verify_caches = {"layer": torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 16)}
-    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", str(tmp_path))
+    worker._glm53_kda_verify_dir = str(tmp_path)
+    monkeypatch.delenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", raising=False)
     worker._verify_glm53_kda_page("P", "request", "layer", 0, 4, 1, [(2, 8, 6)])
     records = [json.loads(line) for line in (tmp_path / "P.dp0.tp1.jsonl").read_text().splitlines()]
     assert len(records) == 1

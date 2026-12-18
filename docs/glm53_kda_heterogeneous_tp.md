@@ -70,12 +70,21 @@ Planning, submission and transfer failures release the batch's reservations so
 expired requests can be reclaimed. If the sender coroutine is cancelled during
 a synchronous transfer, its source pages stay reserved until the executor finishes.
 
-Each producer counts a consumer TP rank once per transfer. Children of one
-batched pull can share a source page and write to separate destinations.
-A separate pull for the same rank while its write is in flight or already
-counted is rejected. A failed write can be retried once it has stopped and
-the source is still available. An early pull that times out or is cancelled
-leaves no placeholder after the last waiter exits unless P claimed it.
+The first P request to claim a transfer ID owns its source pages until release.
+A conflicting registration or abort cannot change the page table or release
+the owner's blocks. Each producer counts a consumer TP rank once per transfer.
+Children in one batch share a source hold. Concurrent pulls from distinct
+children can use disjoint destination pages while the source is still held.
+P rejects retries that overlap an active write or target an already counted
+rank. An early pull that times out or is cancelled leaves no placeholder after
+the last waiter exits unless P claimed it.
+
+Route children sharing a transfer ID to the same D scheduler. It dispatches
+the first batch together and uses local prefill for queued siblings and for
+later arrivals within the receive timeout. This decision precedes external
+block allocation. The scheduler remembers the producer engine and transfer ID
+for `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60` seconds after dispatch.
+Independent D schedulers and new requests must use unique transfer IDs.
 
 The consumer tracks outstanding request IDs separately on each producer
 connection. Duplicate or unknown IDs and an incomplete `FINISH` trigger the
@@ -102,7 +111,9 @@ consumer prefix-hit suffixes and real planner memmoves. These fixture dimensions
 are not a substitute for checking the selected vendor backend's live geometry.
 
 For bounded live validation only, set
-`VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR` to a unique directory on each node.
+`VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR` to a unique directory on each node
+before cache registration. Each worker keeps that setting until it registers
+its caches again.
 P records SHA-256 hashes of actual source segments before sending; D records
 corresponding destination segments after all producers acknowledge and before
 decode is released. Match request/layer/destination-slot/rank/offset/length keys.
