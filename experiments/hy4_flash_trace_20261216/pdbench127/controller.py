@@ -384,6 +384,9 @@ def run_role(mode,name,buckets,options,hold):
             healthy(server,owner)
             rc=command(['/bin/bash',str(N/'trace.sh'),name,mode,str(path)],path/'trace.log',server,owner)
             say('Separate diagnostic profile',name,rc)
+            if mode.startswith(('fix_p4dmap_', 'fix_p4rmap_', 'fix_p4drmap_', 'fix_p4jmap_',
+                                'fix_p4wmap_', 'fix_p4cmap_')):
+                require(rc==0, 'incomplete P diagnostic, preserve scored runs and inspect trace_check')
         if options.get('HY4_PARALLEL_PROMPT')=='1':
             log=path/'services'/(name+'16')/'server.log'
             lines=[l.strip() for l in log.open(errors='replace') if 'HY4 online prompt IDs verified' in l]
@@ -413,8 +416,8 @@ def run_role(mode,name,buckets,options,hold):
             from p_budget.communications import run as check_comm
             require(name=='p' and trial in ('p4rmap','p4drmap','p4jmap') and __debug__,
                     'IndexPool step trial requires P16 with trace checks enabled')
-            check_comm(path/'profiles/p16',path/'index_step_comm',index_step=True)
-            save(path/'index_step_active.json',verified=True,workers=16,steps=5,
+            steps=check_comm(path/'profiles/p16',path/'index_step_comm',index_step=True)
+            save(path/'index_step_active.json',verified=True,workers=16,steps=steps,
                  positions_per_step=1,index_keys_per_step=12,allgather_per_step=98)
         if options.get('HY4_COMPACT_TRIAL')=='1':
             require(name=='p' and buckets==['1m'],'compact limited to 1M P')

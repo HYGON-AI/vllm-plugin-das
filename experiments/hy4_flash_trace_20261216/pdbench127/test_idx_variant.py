@@ -219,6 +219,12 @@ class TestIndexStep(unittest.TestCase):
                  ('KV latent','BFloat16'),('K RoPE','BFloat16')] + [('Hidden','BFloat16')]
         events = [dict(step=s,site=kind,dtype=dtype) for s in range(5) for kind,dtype in calls]
         validate_index_step(events)
+        extended = [dict(step=s,site=kind,dtype=dtype) for s in range(9) for kind,dtype in calls]
+        for count in range(5,9):
+            validate_index_step(extended[:100*count])
+        for case in (events[:400], extended[:799], extended, extended[:400]+extended[500:]):
+            with self.assertRaises(ValueError):
+                validate_index_step(case)
         for idx in [3, 107, 201, 395, 499]:
             with self.assertRaises(ValueError):
                 validate_index_step(events[:idx]+events[idx+1:])
@@ -226,3 +232,31 @@ class TestIndexStep(unittest.TestCase):
             validate_index_step(events+[events[3]])
         with self.assertRaises(ValueError):
             validate_index_step(events[:3]+[dict(events[3],dtype='Int')]+events[4:])
+
+class TestProfileCoverage(unittest.TestCase):
+    def test_diagnostic_slots(self):
+        import ast
+        import json
+        import hashlib
+        import re
+        root=Path(__file__).parent
+        source=(root/'trace_only.py').read_bytes()
+        self.assertEqual(hashlib.sha256(source).hexdigest(),
+                         json.loads((root/'kit_sources.json').read_bytes())['trace_only.py'])
+        # Keep the post-score wrapper offline: load only its pure context check.
+        fn=next(n for n in ast.parse(source).body if getattr(n,'name','')=='validate_contexts')
+        ns={'re':re}
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),'context_check','exec'),ns)
+        ctx='execute_context_5(23680)_generation_0(0)'
+        empty='execute_context_0(0)_generation_0(0)'
+        def build(names):
+            return [dict(path=str(i),contexts=list(names)) for i in range(16)]
+        verify=ns['validate_contexts']
+        for n in range(5,9):
+            verify(build([empty]*(8-n)+[ctx]*n),8)
+        mismatch=build([ctx]*8)
+        mismatch[12]['contexts'][1]=empty
+        for bad in (build([empty]+[ctx]*4),build([ctx]*9),mismatch,build([ctx]*6)[:-1],
+                    build([ctx]*6+['execute_context_0(0)_generation_5(30)'])):
+            with self.assertRaises(ValueError):
+                verify(bad,8)

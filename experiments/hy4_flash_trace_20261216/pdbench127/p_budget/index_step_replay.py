@@ -85,10 +85,13 @@ def exercise(core, model, lens):
              use_v2_model_runner=True, attention_config=NS(hisparse_config=None),
              kv_transfer_config=NS(kv_role='kv_producer'), cache_config=NS(cache_dtype='fp8_ds_mla'),
              speculative_config=None)
-    types = ['indexed_attention' if i % 3 == 0 and i < 36 else 'sliding_attention' for i in range(42)]
+    # W4A8 config.json text_config.layer_types, also matched by the captured CPU leaves.
+    indexed = {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41}
+    types = ['deepseek_sparse_attention' if i in indexed else 'sliding_attention' for i in range(42)]
     with patch.dict(os.environ, HY4_P_INDEX_STEP='1'):
         layers = [NS(_index_order=mod.resolve_order(cfg, types, f'model.layers.{i}.self_attn.indexer'))
-                  for i, t in enumerate(types) if t == 'indexed_attention']
+                  for i, t in enumerate(types) if t != 'sliding_attention']
+    check([l._index_order for l in layers] == [(i,12) for i in range(12)], 'wrong index order')
     ctx = NS(additional_kwargs={})
     km = NS(pcp=mapping)
     counts = [0, 0]

@@ -15,8 +15,8 @@ def read(f, *, index_step=False):
     corr={e['args']['correlation']:e for e in t if e.get('cat')=='cuda_runtime' and 'correlation' in e['args']}
     steps=sorted([e for e in t if e.get('cat')=='user_annotation' and e['name'].startswith('execute_context_') and not e['name'].startswith('execute_context_0')],key=lambda e:e['ts'])
     count = 100 if index_step else 111
-    if len(steps)!=5 or len(kernels)!=len(ranges) or len(kernels)!=count*len(steps):
-        raise ValueError(f'{f.name}: expected 5 steps with {count} collectives each')
+    if not 5<=len(steps)<=8 or len(kernels)!=len(ranges) or len(kernels)!=count*len(steps):
+        raise ValueError(f'{f.name}: expected 5 to 8 live steps with {count} collectives each')
     wrappers=('vllm::hcu_hyv4_flash_indexer_and_attn','vllm::unified_mla_kv_cache_update','vllm::hcu_hyv4_flash_engram_ep16','vllm::all_gather','c10d::alltoall_base_','c10d::_allgather_base_')
     ops=[e for e in t if e.get('cat')=='cpu_op' and e['name'] in wrappers]
     events=[]
@@ -27,6 +27,13 @@ def read(f, *, index_step=False):
         kind=args['Collective name']
         group=args['Process Group Name']
         api=corr[args['correlation']]
+        # PCPManager.restore_for_sampling issues the final hidden AllGather
+        # after execute_context returns, before the next model invocation.
+        limit=steps[step]['ts']+steps[step]['dur']
+        if j==count-1:
+            limit=steps[step+1]['ts'] if step+1<len(steps) else float('inf')
+        if not steps[step]['ts'] <= api['ts'] < limit:
+            raise ValueError(f'collective outside P step {step} at index {j}')
         assert api['name'] in ('hipExtLaunchKernel','hipLaunchKernel')
         assert args['Group size']==16 and label['name']==OPS[kind] and k['tid']==label['tid']
         end=k['ts']+k['dur']
@@ -44,6 +51,8 @@ def read(f, *, index_step=False):
             required={wrappers[3],wrappers[5]}
             if site!='Hidden':required.add(wrappers[0])
             if site in ('KV latent','K RoPE'):required.add(wrappers[1])
+        if (site=='Hidden')!=(j==count-1):
+            raise ValueError('expected a single final hidden AllGather')
         owners=sorted([o['name'] for o in ops if o['tid']==api['tid'] and o['ts']<=api['ts']<o['ts']+o['dur']])
         assert required.issubset(owners),(rank,j,required,owners)
         events.append(dict(step=step,idx=j,rows=n,context=ctx,site=site,group=group,seq=args['Seq'],collective=kind,
@@ -60,7 +69,10 @@ def validate_index_step(events):
                 ('Index keys', 'BFloat16'): 12, ('Index positions', 'Long'): 1,
                 ('KV latent', 'BFloat16'): 42, ('K RoPE', 'BFloat16'): 42,
                 ('Hidden', 'BFloat16'): 1}
-    for step in range(5):
+    steps = sorted({x['step'] for x in events})
+    if not 5 <= len(steps) <= 8 or steps != list(range(len(steps))):
+        raise ValueError('expected 5 to 8 consecutive active P steps')
+    for step in steps:
         row = [x for x in events if x['step'] == step]
         names = [x['site'] for x in row]
         if (collections.Counter((x['site'], x['dtype']) for x in row) != expected
@@ -76,6 +88,9 @@ def run(src,out, *, index_step=False):
         assert r not in rs
         clocks.add(base);rs[r]=events
     assert len(clocks)==1 and set(rs)==set(range(16))
+    if len({len(rows) for rows in rs.values()})!=1:
+        raise ValueError('P rank step counts differ')
+    steps = len({x['step'] for x in rs[0]})
     out.mkdir(exist_ok=True,parents=True)
     def dump(name,rows):
         with (out/name).open('w') as h:
@@ -102,9 +117,10 @@ def run(src,out, *, index_step=False):
     dump('aligned.csv',items)
     dump('per_rank.csv',[e for r in range(16) for e in rs[r]])
     dump('files.csv',[dict(file=f.name,sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in sorted(src.glob('*.pt.trace.json.gz'))])
-    for j in range(5):
+    for j in range(steps):
         these=[x for x in items if x['step']==j]
         print(out.name,j,these[0]['context'],*[round(sum(x[k] for x in these),2) for k in ('rank0_ms','mean_ms','pre_api_ms','pre_gpu_ms','common_ms')],flush=True)
+    return steps
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()

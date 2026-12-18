@@ -17,6 +17,11 @@ import uuid
 N=Path(os.environ['N'])
 role,experiment,instance=sys.argv[1:]
 path=Path(instance)
+# P diagnostic only. A five-iteration capture can contain an empty scheduler
+# iteration. Record more slots instead of lowering the five-live-step minimum.
+extended=role=='p' and experiment.startswith((
+    'fix_p4dmap_', 'fix_p4rmap_', 'fix_p4drmap_', 'fix_p4jmap_', 'fix_p4wmap_', 'fix_p4cmap_'))
+slots=8 if extended else 5
 state=json.loads((path/'state.json').read_text())
 assert role==state['role'] and state['phase']=='service_starting' and path==N/experiment/role
 url='http://127.0.0.1:'+str(state['http_port'])
@@ -69,9 +74,9 @@ with (out/'client.log').open('x') as f:
             if count-initial>=warm+conc and (role=='p' or running>=conc//2):
                 print('Diagnostic trigger',running,count-initial,flush=True)
                 try:
-                    api('start_profile',dict(profile_prefix=prefix,max_iterations=5))
+                    api('start_profile',dict(profile_prefix=prefix,max_iterations=slots))
                     triggered=True
-                    time.sleep(9 if role=='p' else 3)
+                    time.sleep(16 if extended else 9 if role=='p' else 3)
                 finally:
                     api('stop_profile',{})
                 break
@@ -98,8 +103,26 @@ for item in files:
     for a,b in busy:
         if a>end: gaps.append(a-end)
         end=max(end,b)
-    stats.append(dict(path=str(item),span_ms=(end-busy[0][0])/1000,gap_ms=sum(gaps)/1000,
+    contexts=[e['name'] for e in sorted((x for x in events if x.get('cat')=='user_annotation'
+              and x['name'].startswith('execute_context_')),key=lambda e:e['ts'])]
+    stats.append(dict(path=str(item),contexts=contexts,span_ms=(end-busy[0][0])/1000,gap_ms=sum(gaps)/1000,
                       long_gap_ms=sum(g for g in gaps if g>1000)/1000,top_us=times.most_common(25)))
-(out/'trace_report.json').write_text(json.dumps(dict(role=role,bucket=bucket,n=len(stats),ranks=stats),indent=2))
+(out/'trace_report.json').write_text(json.dumps(dict(role=role,bucket=bucket,slots=slots,n=len(stats),ranks=stats),indent=2))
 print('Ranks captured',len(stats))
 assert len(stats)==16
+def validate_contexts(stats, slots):
+    if len(stats)!=16:
+        raise ValueError('need all 16 P ranks')
+    for entry in stats:
+        contexts=entry['contexts']
+        live=[s for s in contexts if re.fullmatch(r'execute_context_[1-9]\d*\([1-9]\d*\)_generation_0\(0\)',s)]
+        if len(contexts)>slots or len(live)<5:
+            raise ValueError(('incomplete P diagnostic',entry['path'],contexts))
+        if not all(s in live or s=='execute_context_0(0)_generation_0(0)' for s in contexts):
+            raise ValueError('unexpected P context')
+        if contexts!=stats[0]['contexts']:
+            raise ValueError('P rank steps differ')
+
+
+if extended:
+    validate_contexts(stats, slots)
