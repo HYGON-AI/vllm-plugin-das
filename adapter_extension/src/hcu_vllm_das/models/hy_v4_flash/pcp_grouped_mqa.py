@@ -63,8 +63,8 @@ def admit(mode, km, q, cache, width, budget):
 @triton.jit
 def _score(Q, KV, SC, W, LENS, OWNERS, TABLE, OUT, VALID,
            PITCH, WIDTH, BT_STRIDE, PAGES):
-    group = tl.program_id(0)
-    tile = tl.program_id(1)
+    group = tl.program_id(1)
+    tile = tl.program_id(0)
     rows = group * 4 + tl.arange(0, 4)
     lens = tl.load(LENS + rows)
     own = tl.load(OWNERS + rows)
@@ -128,7 +128,7 @@ def grouped_logits(q, cache, weights, upper, owner, table, width):
     flat = cache.as_strided((cache.shape[0], 8448), (cache.stride(0), 1))
     logits = torch.empty((n, width), device=q.device, dtype=torch.float32)
     valid = torch.ones(1, device=q.device, dtype=torch.int32)
-    _score[(n // 4, width // 64)](
+    _score[(width // 64, n // 4)](
         q, flat.view(q.dtype), flat.view(torch.float32), weights.contiguous(),
         upper.contiguous(), owner.contiguous(), table, logits, valid,
         flat.stride(0), width, table.stride(0), cache.shape[0],
