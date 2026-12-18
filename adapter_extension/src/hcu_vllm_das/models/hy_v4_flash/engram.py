@@ -437,12 +437,48 @@ def _project_packed(
     return out.flatten(0, 1)
 
 
+# Bound the merged BF16 message to the validated AITER range. Crossing
+# into PyNccl changes summation order even when the GEMMs match bitwise.
+_PACKED_BYTES = 8 * 1024 * 1024
+
+
+def _supports_packed_ar():
+    from vllm.distributed import get_tp_group
+
+    comm = get_tp_group().device_communicator
+    if not getattr(comm, "use_aiter_allreduce", False):
+        return False
+    ar = comm.aiter_ar_comm
+    if ar is None or ar.disabled:
+        return False
+    # Ask the live provider once, before the TP vote. Do not infer its
+    # effective capacity from the environment or a rank-local forward check.
+    probe = torch.empty((_PACKED_BYTES // 2,), device="cuda", dtype=torch.bfloat16)
+    return ar.should_custom_ar(probe)
+
+
+def _project_reduce(
+    x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
+) -> torch.Tensor:
+    # Keep the concrete row count inside the op. The compiled backbone
+    # uses the same dynamic graph for both sides of the size boundary.
+    shape = (len(weights), x.shape[0], weights[0].shape[0])
+    if shape[0] * shape[1] * shape[2] * x.element_size() <= _PACKED_BYTES:
+        return tensor_model_parallel_all_reduce(_project_packed(x, weights, biases))
+
+    out = x.new_empty(shape)
+    for idx, (weight, bias) in enumerate(zip(weights, biases, strict=True)):
+        partial = torch.nn.functional.linear(x, weight, bias)
+        out[idx].copy_(tensor_model_parallel_all_reduce(partial))
+    return out.flatten(0, 1)
+
+
 def _project_packed_fake(x, weights, biases):
     return x.new_empty((len(weights) * x.shape[0], weights[0].shape[0]))
 
 
 direct_register_custom_op(
-    "hcu_hyv4_flash_engram_project", _project_packed, fake_impl=_project_packed_fake
+    "hcu_hyv4_flash_engram_project_reduce", _project_reduce, fake_impl=_project_packed_fake
 )
 
 
@@ -502,6 +538,7 @@ class FlashEngram(nn.Module):
             and _all_shards_have_width(
                 sizes, self.multi_head_embedding.tp_size, layout.head_dim, 384
             ),
+            check_ar=_supports_packed_ar,
         )
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(
@@ -537,10 +574,9 @@ class FlashEngram(nn.Module):
         packed = None
         if self._pack_projections and x.dtype == torch.bfloat16 and not torch.is_grad_enabled():
             projections = [*self.key_projs, self.value_proj]
-            partial = torch.ops.vllm.hcu_hyv4_flash_engram_project(
+            packed = torch.ops.vllm.hcu_hyv4_flash_engram_project_reduce(
                 x, [p.weight for p in projections], [p.bias for p in projections]
             )
-            packed = tensor_model_parallel_all_reduce(partial)
             packed = packed.view(self.hc_mult + 1, x.shape[0], self.hidden_size)
         gates = []
         for channel in range(self.hc_mult):

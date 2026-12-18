@@ -36,9 +36,11 @@ class NativeEngramBoundaryContracts(unittest.TestCase):
 
 def _check_packed_projection(torch, production):
     # Exercise the installed schema and fake kernel in a process with no GPU.
-    name = "hcu_hyv4_flash_engram_project"
+    from unittest.mock import patch
+
+    name = "hcu_hyv4_flash_engram_project_reduce"
     library = torch.library.Library("vllm", "IMPL", "CPU")
-    library.impl(name, production._project_packed)
+    library.impl(name, production._project_reduce)
     graphs = []
 
     def backend(graph, inputs):
@@ -46,21 +48,28 @@ def _check_packed_projection(torch, production):
         return graph.forward
 
     def project(x, weights, biases):
-        return torch.ops.vllm.hcu_hyv4_flash_engram_project(x, weights, biases)
+        return torch.ops.vllm.hcu_hyv4_flash_engram_project_reduce(x, weights, biases)
 
-    with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+    def reduce(tensor):
+        calls.append(tuple(tensor.shape))
+        return tensor + 1
+
+    with (torch.inference_mode(), torch.random.fork_rng(devices=[]),
+          patch.object(production, "tensor_model_parallel_all_reduce", reduce)):
         torch.random.default_generator.manual_seed(123)
-        weights = [torch.randn(64, 32, dtype=torch.bfloat16) for _ in range(5)]
-        biases = [torch.randn(64, dtype=torch.bfloat16) for _ in weights]
+        weights = [torch.randn(3072, 32, dtype=torch.bfloat16) for _ in range(5)]
+        biases = [torch.randn(3072, dtype=torch.bfloat16) for _ in weights]
         compiled = torch.compile(project, backend=backend, fullgraph=True, dynamic=True)
-        for rows in (6, 96, 768, 24):
+        for rows in (6, 273, 274, 384, 768, 24):
+            calls = []
             x = torch.randn(rows, 32, dtype=torch.bfloat16)
             weights[-1] = torch.randn_like(weights[-1])
             biases[0].add_(1)
             actual = compiled(x, weights, biases)
             expected = torch.cat([torch.nn.functional.linear(x, w, b)
                                   for w, b in zip(weights, biases, strict=True)])
-            assert actual.is_contiguous() and torch.equal(actual, expected)
+            assert actual.is_contiguous() and torch.equal(actual, expected + 1)
+            assert calls == ([(5 * rows, 3072)] if rows <= 273 else [(rows, 3072)] * 5)
         assert len(graphs) == 1
 
     # Keep the CPU implementation registered while exercising real forward.
@@ -109,6 +118,7 @@ def _check_tp4_collectives(torch, production):
     hashes = torch.zeros(6, 16, dtype=torch.int32)
     with (torch.inference_mode(), torch.random.fork_rng(devices=[]),
           patch.object(production, "FlashEmbedding", Embedding),
+          patch.object(production, "_supports_packed_ar", return_value=True) as ar,
           patch.object(production, "tensor_model_parallel_all_reduce", reduce),
           patch.object(torch.cuda, "is_available", return_value=True),
           patch.object(torch.cuda, "current_device", return_value=0),
@@ -121,6 +131,7 @@ def _check_tp4_collectives(torch, production):
             ([149] * 16, [384] * 4, "uniform"),
             ([149] * 16, [384] * 4, "mixed"),
             ([149] * 16, [384] * 4, "off"),
+            ([149] * 16, [384] * 4, "low_capacity"),
         ):
             all_eligible = mode == "uniform"
             expected = [(30, 3072)] if all_eligible else [(6, 3072)] * 5
@@ -130,11 +141,12 @@ def _check_tp4_collectives(torch, production):
             layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
             for rank, width in enumerate(widths):
                 calls, votes = [], []
+                ar.return_value = mode != "low_capacity" or rank != 3
                 props.gcnArchName = "gfx938" if mode == "mixed" and rank == 3 else "gfx936"
                 with patch.object(production, "get_tensor_model_parallel_rank", return_value=rank):
                     model = production.FlashEngram(config, layout, 0, "engram").bfloat16()
                     assert model.stop - model.start == width
-                    local = all_eligible or (mode == "mixed" and rank != 3)
+                    local = all_eligible or (mode in ("mixed", "low_capacity") and rank != 3)
                     assert votes == [int(local)], (mode, rank, votes)
                     model(hidden, hashes)
                 assert len(votes) == 1

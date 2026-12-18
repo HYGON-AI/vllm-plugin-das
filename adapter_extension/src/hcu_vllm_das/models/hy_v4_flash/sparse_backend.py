@@ -641,7 +641,10 @@ class FlashSparseImpl(CoreSinkImpl):
             from vllm.forward_context import get_forward_context, is_forward_context_available
 
             context = get_forward_context() if is_forward_context_available() else None
-            if context is not None and context.cudagraph_runtime_mode.name == "FULL":
+            # V2 passes NONE to both warmup and FULL capture. Only the
+            # latter runs on a capturing stream. PIECEWISE has its own scope.
+            mode = context.cudagraph_runtime_mode.name if context is not None else None
+            if mode == "FULL" or (mode == "NONE" and torch.cuda.is_current_stream_capturing()):
                 schedules = context.additional_kwargs.setdefault("hcu_hyv4_fp8_schedules", {})
                 stream = torch.cuda.current_stream(q.device)
                 key = (q.device.index, stream.cuda_stream, tuple(q.shape), pages.shape[1], width)

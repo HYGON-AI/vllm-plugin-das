@@ -265,6 +265,39 @@ class SmallHeadContracts(unittest.TestCase):
             self.assertIsNot(first, schedule(window))
             context.cudagraph_runtime_mode.name = "PIECEWISE"
             self.assertIsNot(schedule(window), schedule(window))
+            # Core V2 invokes forward_fn(NONE) both for a warmup and inside
+            # the stream capture of a FULL descriptor. Replay runs no Python.
+            desc = NS(cg_mode=NS(name="FULL"))
+            capturing = False
+            self.cuda.is_current_stream_capturing = lambda: capturing
+
+            def forward_fn(mode):
+                context.cudagraph_runtime_mode = mode
+                context.additional_kwargs = {}
+                return (schedule(window), schedule(window),
+                        schedule(resident), schedule(resident))
+
+            def v2_forward(desc, capture):
+                nonlocal capturing
+                capturing = capture and desc.cg_mode.name == "FULL"
+                try:
+                    return forward_fn(NS(name="NONE"))
+                finally:
+                    capturing = False
+
+            warmup = v2_forward(desc, False)
+            self.assertIsNot(warmup[0], warmup[1])
+            self.assertIsNot(warmup[2], warmup[3])
+            count = len(self.provider.fresh)
+            captured = v2_forward(desc, True)
+            self.assertEqual(len(self.provider.fresh) - count, 2)
+            self.assertIs(captured[0], captured[1])
+            self.assertIs(captured[2], captured[3])
+            self.assertIsNot(captured[0], captured[2])
+            second = v2_forward(desc, True)
+            self.assertIsNot(second[0], captured[0])
+            self.assertIsNot(second[2], captured[2])
+            self.assertIsNot(schedule(window), schedule(window))
             forward.is_forward_context_available = lambda: False
             self.assertIsNot(schedule(window), schedule(window))
 
