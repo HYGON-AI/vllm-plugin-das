@@ -137,3 +137,34 @@ def test_no_new_cache_probes_on_long_queue(monkeypatch):
         observed = e._spf_observations()
     assert lookup.call_count == 8
     assert observed["11"][1] == 0 and e._spf_arrivals["11"][1] == 128
+
+
+def test_live_arrivals_survive_large_queue_and_repeated_refills():
+    from test_dsa_cache_pools import request
+
+    e = engine()
+    for i in range(4096):
+        e.add_request(request(str(i), 128))
+    oldest = e._spf_arrivals["0"]
+    e._spf_aged_misses["0"] = 1
+    for i in range(3):
+        rid = f"short-{i}"
+        e.add_request(request(rid, 20))
+        assert len(e.waiting) == len(e._spf_arrivals) == 4097
+        assert e._spf_arrivals["0"] == oldest and e._spf_aged_misses["0"] == 1
+        plan = plugin._plan_spf(e.waiting, [], e._spf_observations(), 32768, 0, 0, 64, 90)
+        assert plan[0][0].request_id == rid
+        e.finish_requests(rid, RequestStatus.FINISHED_ABORTED)
+        assert rid not in e._spf_arrivals
+
+    started = plugin.time.monotonic() - 100
+    e._spf_arrivals["0"] = (128, 0, started)
+    e._spf_aged_misses["0"] = 2
+    e.add_request(request("short", 20))
+    assert e.schedule().num_scheduled_tokens == {"0": 128}
+    assert e._spf_slo.starts["0"] == started
+    assert "0" not in e._spf_aged_misses
+    e.finish_requests("0", RequestStatus.FINISHED_ABORTED)
+    assert "0" not in e._spf_slo.starts
+    e.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not e._spf_arrivals and not e._spf_aged_misses

@@ -437,10 +437,6 @@ class IndependentScheduler(Scheduler):
             arrivals.pop(rid, None)
             if misses is not None:
                 misses.pop(rid, None)
-        while len(arrivals) > 4096:
-            rid, _ = arrivals.popitem(last=False)
-            if misses is not None:
-                misses.pop(rid, None)
 
     def add_request(self, request):
         if not self._spf or request.request_id in self.requests:
@@ -461,7 +457,10 @@ class IndependentScheduler(Scheduler):
             coordinator = self.kv_cache_manager.coordinator
             _, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
         self._spf_arrivals[request.request_id] = (request.num_prompt_tokens, hit, started)
-        if len(self._spf_arrivals) > 4096:
+        # Arrival time and aging retries belong to each live request until
+        # admission or finish. Only sweep on excess metadata, not on every
+        # enqueue into a large live queue.
+        if len(self._spf_arrivals) > max(4096, len(self.requests)):
             self._prune_spf_arrivals()
         return result
 
