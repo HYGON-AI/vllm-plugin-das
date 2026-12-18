@@ -95,24 +95,37 @@ def _gemm(layer, x, w, bias=None):
 def install():
     from vllm import envs
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-    from vllm.models.qwen4_exp.amd.model import Qwen4ExpDecoderLayer
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpDecoderLayer, Qwen4ExpModel
 
     envs.environment_variables.setdefault("VLLM_HCU_QWEN4_STABLE_PREFIX", requested)
     original = Qwen4ExpDecoderLayer.__init__
     if getattr(original, "_hcu_stable", False):
         return
 
-    @wraps(original)
-    def init(self, vllm_config, *args, **kwargs):
-        original(self, vllm_config, *args, **kwargs)
-        if not eligible(vllm_config):
-            return
-        for layer in self.modules():
+    def stabilize(module):
+        for layer in module.modules():
             method = getattr(layer, "quant_method", None)
             if type(method) is UnquantizedLinearMethod:
                 layer._qwen4_original_gemm = method._gemm_impl
                 layer.quant_method = copy(method)
                 layer.quant_method._gemm_impl = _gemm
 
+    @wraps(original)
+    def init(self, vllm_config, *args, **kwargs):
+        original(self, vllm_config, *args, **kwargs)
+        if eligible(vllm_config):
+            stabilize(self)
+
+    # The last PP rank owns a separate mixer outside the decoder layers.
+    model_init = Qwen4ExpModel.__init__
+
+    @wraps(model_init)
+    def init_model(self, *, vllm_config, **kwargs):
+        model_init(self, vllm_config=vllm_config, **kwargs)
+        mixer = self.hyper_connection_mixer
+        if mixer is not None and eligible(vllm_config):
+            stabilize(mixer)
+
+    Qwen4ExpModel.__init__ = init_model
     init._hcu_stable = True
     Qwen4ExpDecoderLayer.__init__ = init

@@ -189,6 +189,9 @@ def install_fast_qsa_select() -> None:
     @functools.wraps(prev_select)
     def fast_select(self, query, metadata, out):
         global _HIT_LOGGED, _MISS_LOGGED
+        # The independent HIP selector has no deterministic tie-breaking ABI.
+        if getattr(self, "_hcu_stable_prefix", False):
+            return prev_select(self, query, metadata, out)
         if query.is_cuda and not torch.cuda.is_current_stream_capturing():
             _get_workspace(query.device)
         reason = _can_use_fast_select_reason(self, query, metadata, out)

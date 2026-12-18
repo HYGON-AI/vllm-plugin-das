@@ -275,6 +275,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert select.call_args.args[2] is compressed_pages
     assert select.call_args.kwargs["out"] is idx
     active = stable and cache_dtype == "fp8_e5m2"
+    assert getattr(layer.indexer, "_hcu_stable_prefix", False) is active
     assert select.call_args.kwargs["deterministic"] is active
     indexer._select(SimpleNamespace(), index_query, side, idx)
     original_select.assert_called_once()
@@ -449,3 +450,60 @@ def test_qwen4_bf16_native_selector_ignores_flash_attention_stubs(monkeypatch):
         assert provider._load_native_selector() is None
     finally:
         provider._load_native_selector.cache_clear()
+
+
+def test_fast_hip_selector_defers_to_stable_indexer(monkeypatch):
+    from hcu_vllm_das import qwen4_fast_qsa_select as fast
+    from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+    from vllm.models.qwen4_exp.common.qsa_cache import QSACompressedKeyCache
+
+    previous = Mock()
+
+    def select(self, query, metadata, out):
+        return previous(self, query, metadata, out)
+
+    probe = Mock(return_value="unsupported")
+    monkeypatch.setattr(QSAIndexer, "_select", select)
+    monkeypatch.setattr(QSACompressedKeyCache, "bind_kv_cache", Mock())
+    monkeypatch.setenv("VLLM_HCU_FAST_QSA_SELECT", "1")
+    monkeypatch.setattr(fast, "_load_fast_qsa_select_lib", lambda: Mock())
+    monkeypatch.setattr(fast, "_can_use_fast_select_reason", probe)
+    fast.install_fast_qsa_select()
+    indexer = SimpleNamespace(_hcu_stable_prefix=True)
+    query = torch.zeros(4, 4, 128)
+    assert QSAIndexer._select(indexer, query, None, None) is previous.return_value
+    previous.assert_called_once_with(indexer, query, None, None)
+    probe.assert_not_called()
+    indexer._hcu_stable_prefix = False
+    QSAIndexer._select(indexer, query, None, None)
+    probe.assert_called_once()
+
+
+def test_final_mixer_stable_scope(monkeypatch):
+    from hcu_vllm_das import qwen4_stable_prefix as stable
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.amd import model
+
+    class Decoder:
+        pass
+
+    class Model:
+        def __init__(self, *, vllm_config, mixer):
+            self.hyper_connection_mixer = mixer
+
+    monkeypatch.setattr(model, "Qwen4ExpDecoderLayer", Decoder)
+    monkeypatch.setattr(model, "Qwen4ExpModel", Model)
+    monkeypatch.setattr(stable, "eligible", bool)
+    method = object.__new__(UnquantizedLinearMethod)
+    method._gemm_impl = Mock()
+    projections = [SimpleNamespace(quant_method=method) for _ in range(2)]
+    mixer = SimpleNamespace(modules=lambda: iter(projections))
+    stable.install()
+    stable.install()
+    Model(vllm_config=True, mixer=None)
+    Model(vllm_config=False, mixer=mixer)
+    assert all(p.quant_method is method for p in projections)
+    Model(vllm_config=True, mixer=mixer)
+    for proj in projections:
+        assert proj.quant_method._gemm_impl is stable._gemm
+        assert proj._qwen4_original_gemm is method._gemm_impl

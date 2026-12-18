@@ -226,6 +226,7 @@ def install():
             self.indexer._hcu_qsa_selector = select
             if stable:
                 self.indexer._hcu_qsa_selector = _prefix_selector(select, cache)
+                self.indexer._hcu_stable_prefix = True
                 self.impl._stable_prefix = True
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             e5m2_fused_prepare = (
