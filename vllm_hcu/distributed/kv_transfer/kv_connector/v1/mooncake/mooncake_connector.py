@@ -176,6 +176,29 @@ ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
 
 
+_ATTEMPT_PREFIX = "step5-attempt:"
+
+
+def _step5_wire_id(params: dict[str, Any]) -> str | None:
+    """P and D must share a fresh transfer_id for every attempt, including retries.
+
+    Proxies that reuse a business ID must also supply the same fresh
+    transfer_attempt_id on both legs. Never derive it from local request IDs
+    or counters: either endpoint can miss a previous request entirely.
+    """
+    tid = params.get("transfer_id")
+    if not isinstance(tid, str) or not tid.strip() or tid.startswith(_ATTEMPT_PREFIX):
+        return None
+    if "transfer_attempt_id" not in params:
+        return tid
+    attempt = params["transfer_attempt_id"]
+    if not isinstance(attempt, str) or not attempt.strip():
+        return None
+    # Length framing keeps arbitrary delimiters unambiguous. Reserve the
+    # prefix above so a legacy transfer cannot impersonate a scoped one.
+    return f"{_ATTEMPT_PREFIX}{len(tid)}:{tid}{attempt}"
+
+
 @lru_cache(maxsize=256)
 def _canonical_bootstrap_addr(addr: str) -> str:
     """Require an absolute HTTP(S) base before reserving the transfer ID."""
@@ -1386,6 +1409,9 @@ class MooncakeConnectorScheduler:
             # still belongs to the original request until ACK or cancellation.
             self._transfer_owners: dict[tuple[EngineId, str, TransferId], ReqId] = {}
             self._request_transfers: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
+            # Reject accidental recent reuse at admission. Correctness across
+            # cache eviction or restart requires the proxy's one-shot IDs.
+            self._retired_routes: OrderedDict[tuple[EngineId, str, TransferId], None] = OrderedDict()
             self._decode_scheduler = None
             self._drain_for_one_token = False
             self._scheduled_running = False
@@ -1555,7 +1581,7 @@ class MooncakeConnectorScheduler:
         send = bool(params.get("do_remote_decode"))
         if not (pull or send):
             return True
-        transfer_id = params.get("transfer_id")
+        transfer_id = _step5_wire_id(params)
         engine = params.get("remote_engine_id") if pull else ""
         addr = params.get("remote_bootstrap_addr") if pull else ""
         if pull and isinstance(addr, str) and addr.strip():
@@ -1581,6 +1607,13 @@ class MooncakeConnectorScheduler:
         # Two independent producers can advertise the same engine ID.
         # Scope cancellation and admission to the same route as the worker.
         key = (engine, addr, transfer_id)
+        if key in self._retired_routes:
+            logger.warning(
+                "Step5 KV transfer already retired for %s. Use a fresh transfer_id "
+                "or shared transfer_attempt_id on retry.", request.request_id,
+            )
+            params["do_remote_prefill"] = params["do_remote_decode"] = False
+            return True
         if self._transfer_owners.setdefault(key, request.request_id) != request.request_id:
             return False
         self._request_transfers[request.request_id] = key
@@ -1590,6 +1623,9 @@ class MooncakeConnectorScheduler:
         key = self._request_transfers.pop(req_id, None)
         if key is not None and self._transfer_owners.get(key) == req_id:
             del self._transfer_owners[key]
+            self._retired_routes[key] = None
+            if len(self._retired_routes) > 4096:
+                self._retired_routes.popitem(last=False)
         if req_id not in self._imports:
             self._import_headroom.pop(req_id, None)
 
@@ -1840,7 +1876,7 @@ class MooncakeConnectorScheduler:
             else:
                 # Add an empty list to worker to create event.
                 if self._needs_step5_aux:
-                    self._snapshots[request.request_id] = params["transfer_id"]
+                    self._snapshots[request.request_id] = self._request_transfers[request.request_id][2]
                 self._reqs_need_send[request.request_id] = (request, [])
 
     def update_connector_output(self, output: KVConnectorOutput) -> None:
@@ -1868,6 +1904,17 @@ class MooncakeConnectorScheduler:
                 if len(released) == expected:
                     del self._imports[req_id]
                     self._import_headroom.pop(req_id, None)
+
+    def _wire_params(self, request: "Request") -> dict[str, Any]:
+        # Use exactly the identity claimed at admission, also for pre-allocation
+        # cancellation and DSA snapshots. Preserve the caller's business ID.
+        params = request.kv_transfer_params
+        assert params is not None
+        if self._needs_step5_aux:
+            wire_id = self._request_transfers[request.request_id][2]
+            if wire_id != params["transfer_id"]:
+                return dict(params, transfer_id=wire_id)
+        return params
 
     def build_connector_meta(
         self,
@@ -1902,7 +1949,7 @@ class MooncakeConnectorScheduler:
                 meta.add_new_req(
                     request_id=req_id,
                     local_block_ids=block_ids,
-                    kv_transfer_params=req.kv_transfer_params,
+                    kv_transfer_params=self._wire_params(req),
                 )
                 if self._needs_step5_aux and not any(block_ids):
                     self._forget_step5_transfer(req_id)
@@ -1914,7 +1961,7 @@ class MooncakeConnectorScheduler:
                 meta.add_new_req(
                     request_id=req_id,
                     local_block_ids=block_ids,
-                    kv_transfer_params=req.kv_transfer_params,
+                    kv_transfer_params=self._wire_params(req),
                     load_remote_cache=False,
                 )
             self._reqs_need_send.clear()
@@ -1971,11 +2018,12 @@ class MooncakeConnectorScheduler:
             return False, None
 
         assert not self.is_kv_consumer
+        wire_id = self._wire_params(request)["transfer_id"]
 
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Also include the case of a P/D Prefill request with immediate
             # block free (eg abort). Stop tracking this request.
-            self._reqs_not_processed.add(params["transfer_id"])
+            self._reqs_not_processed.add(wire_id)
             if self._needs_step5_aux:
                 self._snapshots.pop(request.request_id, None)
                 self._reqs_need_send.pop(request.request_id, None)
@@ -1993,7 +2041,7 @@ class MooncakeConnectorScheduler:
         elif self._needs_step5_aux:
             self._snapshots.pop(request.request_id, None)
             self._reqs_need_send.pop(request.request_id, None)
-            self._reqs_not_processed.add(params["transfer_id"])
+            self._reqs_not_processed.add(wire_id)
 
         return delay_free_blocks, None
 
@@ -2569,6 +2617,9 @@ class MooncakeConnectorWorker:
         cleanups: dict[TransferId, set[ReqId]] = defaultdict(set)
         for rid, (transfer_id, destinations) in meta.req_blocks.items():
             if any(destinations):
+                if getattr(self, "_step5_pd", False) and transfer_id in self._retired_transfers:
+                    await reject_metadata("Step5 KV transfer attempt already retired")
+                    return
                 if self._retired_transfers.completed(transfer_id, rid):
                     await reject_metadata("Mooncake consumer already completed this transfer")
                     return
@@ -3837,7 +3888,11 @@ class MooncakeConnectorWorker:
             current = self.reqs_need_send.get(transfer_id)
             if current is not None and current.p_req_id and current.p_req_id != p_req_id:
                 raise ValueError(f"Mooncake transfer {transfer_id} already has an active producer")
-            self._retired_transfers.discard(transfer_id)
+            if getattr(self, "_step5_pd", False):
+                if transfer_id in self._retired_transfers:
+                    raise ValueError("Cannot reopen a retired Step5 KV transfer attempt")
+            else:
+                self._retired_transfers.discard(transfer_id)
             if block_ids and self._pcp_dummy_sender:
                 # Only CP rank zero transfers the replicated cache.
                 self.reqs_need_send.pop(transfer_id, None)

@@ -2792,9 +2792,199 @@ def test_step5_transfer_id_has_one_producer_until_cleanup(mooncake, finish):
         connector.update_connector_output(mooncake.KVConnectorOutput(
             finished_sending={first.request_id},
         ))
+    # An ambiguous retry can run locally, but must not publish new KV under
+    # the old identity. A first-ever message from the old D may still arrive.
     assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
     _allocate_pd(connector, retry, 8, 0)
-    assert connector.build_connector_meta(batch).dsa_source_blocks == {"same": [[9]]}
+    stale = connector.build_connector_meta(batch)
+    assert not stale.reqs_to_send and not stale.dsa_source_blocks
+    retry.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
+    assert connector.request_finished_all_groups(retry, ([9],)) == (False, None)
+    fresh = _pd_request(3, producer=True)
+    fresh.kv_transfer_params.update(transfer_id="same", transfer_attempt_id="retry")
+    _allocate_pd(connector, fresh, 8, 0)
+    fresh_meta = connector.build_connector_meta(batch)
+    tid, _ = fresh_meta.reqs_to_send[fresh.request_id]
+    assert tid != "same"
+    assert fresh_meta.dsa_source_blocks == {tid: [[9]]}
+
+
+def test_step5_worker_never_reopens_a_cancelled_attempt(mooncake):
+    worker = _producer_worker(mooncake)
+    worker._step5_pd = True
+
+    async def run():
+        cancel = mooncake.MooncakeConnectorMetadata()
+        cancel.reqs_not_processed.add("retired")
+        await worker.record_send_reqs(cancel)
+        publication = mooncake.MooncakeConnectorMetadata()
+        publication.reqs_to_send["p2"] = ("retired", [[3]])
+        with pytest.raises(ValueError, match="retired"):
+            await worker.record_send_reqs(publication)
+        assert "retired" in worker._retired_transfers
+        assert not worker.reqs_need_send
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("producer", [False, True])
+@pytest.mark.parametrize("attempt", [None, "", " ", 1, []])
+def test_invalid_step5_attempt_does_not_fall_back_to_business_id(mooncake, producer, attempt):
+    connector = _pd_scheduler(mooncake, "kv_producer" if producer else "kv_consumer", 2)
+    req = _pd_request(1, producer=producer)
+    req.kv_transfer_params["transfer_attempt_id"] = attempt
+    connector.on_new_request(req)
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    _allocate_pd(connector, req, 1, 0)
+    req.status = mooncake.RequestStatus.FINISHED_ABORTED
+    assert connector.request_finished_all_groups(req, ()) == (False, None)
+    meta = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+    assert not (meta.reqs_to_send or meta.reqs_to_recv or meta.reqs_not_processed)
+    assert not connector.connector_scheduler._transfer_owners
+
+
+def test_step5_attempts_keep_overlapping_snapshots_and_cancellation_separate(mooncake):
+    producer = _pd_scheduler(mooncake, "kv_producer", 4)
+    batch = SimpleNamespace(finished_req_ids=set(), num_scheduled_tokens={})
+    requests = []
+    for i, (business, attempt) in enumerate([("a", "b:c"), ("a:b", "c"), ("a", "c")]):
+        req = _pd_request(i, producer=True)
+        req.kv_transfer_params.update(transfer_id=business, transfer_attempt_id=attempt)
+        producer.on_new_request(req)
+        _allocate_pd(producer, req, i, 0)
+        assert req.kv_transfer_params["transfer_id"] == business
+        requests.append(req)
+    start = producer.build_connector_meta(batch)
+    ids = [start.reqs_to_send[req.request_id][0] for req in requests]
+    assert len(set(ids)) == 3
+    assert start.dsa_source_blocks == {tid: [[i + 1]] for i, tid in enumerate(ids)}
+    assert mooncake._step5_wire_id({"transfer_id": ids[0]}) is None
+    requests[0].status = mooncake.RequestStatus.FINISHED_ABORTED
+    producer.request_finished_all_groups(requests[0], ())
+    batch.preempted_req_ids = {requests[1].request_id}
+    cancelled = producer.build_connector_meta(batch)
+    assert cancelled.reqs_not_processed == {ids[0]}
+    assert cancelled.dsa_preempted == {ids[1]}
+    assert producer.connector_scheduler._snapshots == {requests[2].request_id: ids[2]}
+
+
+def test_distinct_attempts_are_safe_after_retirement_history_eviction(mooncake, sender, monkeypatch):
+    worker, _, transfer = sender
+    worker._step5_pd = True
+    old, fresh = [
+        mooncake._step5_wire_id({"transfer_id": "key", "transfer_attempt_id": attempt})
+        for attempt in ("old", "fresh")
+    ]
+    history = worker._retired_transfers = mooncake._RetiredTransfers(capacity=1)
+    history.add(old)
+    history.add("unrelated")
+    assert old not in history
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.02)
+
+    async def run():
+        publication = mooncake.MooncakeConnectorMetadata()
+        publication.reqs_to_send["second"] = (fresh, [[3]])
+        await worker.record_send_reqs(publication)
+        await transfer(0, {"late-release": (old, [])})
+        result = await transfer(0, {"late-data": (old, [[1]])})
+        assert result.err_reqs == ["late-data"]
+        assert not worker.finished_sending_reqs
+        worker._step5_aux.release.assert_not_called()
+        worker._send_blocks.assert_not_called()
+        for rank in (0, 1):
+            result = await transfer(rank, {"new": (fresh, [[2]])})
+            assert result.ok_reqs == ["new"]
+        assert worker.finished_sending_reqs == {"second"}
+        assert worker._send_blocks.call_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+@pytest.mark.parametrize("reuse_business_id", [False, True])
+def test_late_first_decode_message_cannot_take_replacement_kv(
+    mooncake, receiver, bootstrap_transport, monkeypatch, cleanup, reuse_business_id,
+):
+    import copy
+
+    io = bootstrap_transport
+    worker = _producer_worker(mooncake)
+    worker._step5_pd = True
+    io.producers = {"tcp://bootstrap-0": worker}
+    receiver.tp_size = 1
+    receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
+    receiver.kv_caches_base_addr = [2000]
+    receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [16]
+    receiver.registered_layer_names = worker.registered_layer_names
+    receiver.registered_layer_indices = receiver.registered_group_indices = [0]
+    receiver.num_blocks_per_layer = [4]
+    # The cancelled producer's real consumer must still report missing KV.
+    # Use an independent D for the retry, without clearing any worker error.
+    other = copy.copy(receiver)
+    other.finished_recving_reqs = set()
+    other._remote_agents, other._pending_bootstrap_queries = {}, {}
+    producer = _pd_scheduler(mooncake, "kv_producer", 4)
+    batch = SimpleNamespace(finished_req_ids=set(), num_scheduled_tokens={})
+
+    def request(i, send):
+        req = _pd_request(i, producer=send)
+        if reuse_business_id:
+            req.kv_transfer_params.update(transfer_id="shared", transfer_attempt_id=f"try-{i}")
+        return req
+
+    def pull(i, cancel):
+        decoder = _pd_scheduler(mooncake, "kv_consumer", 4)
+        req = request(i, False)
+        decoder.on_new_request(req)
+        if cancel:
+            req.status = mooncake.RequestStatus.FINISHED_ABORTED
+            decoder.request_finished_all_groups(req, ())
+        else:
+            assert decoder.get_num_new_matched_tokens(req, 0) == (5, True)
+            _allocate_pd(decoder, req, i, 5)
+        return decoder.build_connector_meta(batch)
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        first = request(0, True)
+        _allocate_pd(producer, first, 0, 0)
+        await worker.record_send_reqs(producer.build_connector_meta(batch))
+        io.started, io.gate = asyncio.Event(), asyncio.Event()
+        await receiver._start_load_kv(pull(0, cleanup).reqs_to_recv)
+        await asyncio.wait_for(io.started.wait(), 2)
+        assert not io.sends
+        first.status = mooncake.RequestStatus.FINISHED_ABORTED
+        producer.request_finished_all_groups(first, ())
+        cancel = producer.build_connector_meta(batch)
+        await worker.record_send_reqs(cancel)
+        second = request(1, True)
+        _allocate_pd(producer, second, 2, 0)
+        second.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
+        assert producer.request_finished_all_groups(second, ([3],)) == (True, None)
+        publish = producer.build_connector_meta(batch)
+        tid, _ = publish.reqs_to_send[second.request_id]
+        assert publish.dsa_source_blocks == {tid: [[3]]}
+        await worker.record_send_reqs(publish)
+        monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.1)
+        io.gate.set()
+        await _drain_bootstrap(receiver)
+        worker._send_blocks.assert_not_called()
+        worker._step5_aux.release.assert_not_called()
+        assert not await worker.fetch_finished_sending_reqs()
+        assert worker.reqs_need_send[tid].p_req_id == second.request_id
+        if cleanup:
+            assert not await receiver.fetch_finished_recving_reqs()
+        else:
+            with pytest.raises(RuntimeError):
+                await receiver.fetch_finished_recving_reqs()
+        await _load_first_batch(other, pull(1, False))
+        assert await other.fetch_finished_recving_reqs() == {"req-1"}
+        assert await worker.fetch_finished_sending_reqs() == {second.request_id}
+        worker._send_blocks.assert_called_once()
+        assert worker._send_blocks.call_args.args[1:] == ([1048], [2032], [16])
+        worker._step5_aux.release.assert_called_once_with(tid, worker._step5_aux.pin_source.return_value)
+
+    asyncio.run(run())
 
 
 def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahead=0,
@@ -3113,7 +3303,12 @@ def test_step5_transfer_ownership_is_scoped_to_the_bootstrap_address(mooncake, f
     pulls = meta.reqs_to_recv["remote"]
     assert pulls[cancel.request_id].local_block_ids == []
     assert pulls[live.request_id].local_block_ids == [[1]]
-    assert connector.get_num_new_matched_tokens(retry, 0) == (5, True)
+    assert connector.get_num_new_matched_tokens(retry, 0) == (0, False)
+    assert not retry.kv_transfer_params["do_remote_prefill"]
+    fresh = _pd_request(4)
+    fresh.kv_transfer_params.update(transfer_id="same", remote_bootstrap_addr=second,
+                                    transfer_attempt_id="retry")
+    assert connector.get_num_new_matched_tokens(fresh, 0) == (5, True)
     duplicate = _pd_request(3)
     duplicate.kv_transfer_params.update(live.kv_transfer_params, do_remote_prefill=True)
     assert connector.get_num_new_matched_tokens(duplicate, 0) == (None, False)
