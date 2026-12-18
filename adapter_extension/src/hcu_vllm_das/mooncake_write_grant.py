@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
 import secrets
@@ -303,6 +304,65 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
             settle(req, 'Mooncake transfer ended without a confirmed result')
         return not remaining
 
+    def release_ids(frame):
+        ids = msgspec.msgpack.decode(frame.result, type=list[str])
+        if (not ids or len(set(ids)) != len(ids)
+                or any(req not in remaining or remaining[req].local_block_ids for req in ids)):
+            raise ValueError('Invalid retryable Mooncake release IDs')
+        return ids
+
+    def settle_result(frame):
+        if frame.state != 'result':
+            raise ValueError(f'Mooncake grant result unavailable: {frame.state}')
+        result = worker._xfer_resp_decoder.decode(frame.result)
+        if result.status not in (core.MooncakeXferResponseStatus.FINISH,
+                                 core.MooncakeXferResponseStatus.CONTINUE):
+            raise ValueError(result.err_msg or 'Invalid Mooncake transfer layout')
+        ok, errors = result.ok_reqs or [], result.err_reqs or []
+        ids = ok + errors
+        if len(set(ids)) != len(ids) or not set(ids).issubset(remaining):
+            raise ValueError('Invalid request IDs in Mooncake grant result')
+        if not ids or (result.status == core.MooncakeXferResponseStatus.FINISH
+                       and len(ids) != len(remaining)):
+            raise ValueError('Incomplete Mooncake grant result')
+        for req in ok:
+            settle(req)
+        for req in errors:
+            settle(req, result.err_msg or 'KV load failed')
+
+    async def cancel_committed():
+        # The owner may have sent FINISH just before shutting down. The
+        # original DEALER is the only connection that can receive it.
+        with handoff:
+            try:
+                await send(sock, 'cancel', engine, ticket)
+                frame = await pending
+                while True:
+                    if frame.state == 'closed':
+                        return True
+                    if frame.state == 'unknown':
+                        if frame.result:
+                            writers = msgspec.msgpack.decode(frame.result, type=set[str])
+                            if writers:
+                                return settle_unsubmitted(writers)
+                        return False
+                    if frame.state == 'retry_releases':
+                        for req in release_ids(frame):
+                            settle(req, 'Mooncake receive cancelled')
+                    else:
+                        settle_result(frame)
+                    if not remaining_writes:
+                        return True
+                    frame = await reply(sock, ticket)
+            except (zmq.ZMQError, ValueError, msgspec.DecodeError):
+                return False
+            finally:
+                # A send failure can leave the shielded receive outstanding.
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    handoff = None
     has_pages = bool(remaining_writes)
     receiver = None
     exposed = False
@@ -313,7 +373,8 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
         # handshake, or for cleanup-only traffic at any stage.
         raw = worker._encoder.encode(worker._build_pull_metadata(remaining, include_layout=has_pages))
         awaiting_offer = True
-        with dealer(worker, addr) as sock:
+        with ExitStack() as connection:
+            sock = connection.enter_context(dealer(worker, addr))
             # Do not shorten the timeout for data-only pulls or for COMMIT.
             async with asyncio.timeout_at(open_deadline if len(remaining) > remaining_writes else None):
                 await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
@@ -348,40 +409,31 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
             finally:
                 del raw
             while remaining:
-                frame = await reply(sock, ticket)
+                if exposed:
+                    # Do not discard a reply already delivered to the receive
+                    # future when shutdown cancels this task.
+                    pending = asyncio.create_task(reply(sock, ticket))
+                    try:
+                        frame = await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        handoff = connection.pop_all()
+                        raise
+                else:
+                    frame = await reply(sock, ticket)
                 if frame.state == 'closed':
                     exposed = False
                     raise ValueError('Owner closed grant without a result')
                 if frame.state == 'retry_releases':
                     # P did not record these no-page releases. Their retry
                     # must not wait for any unrelated writes in this grant.
-                    ids = msgspec.msgpack.decode(frame.result, type=list[str])
-                    if (not ids or len(set(ids)) != len(ids)
-                            or any(req not in remaining or remaining[req].local_block_ids for req in ids)):
-                        raise ValueError('Invalid retryable Mooncake release IDs')
+                    ids = release_ids(frame)
                     releases = {req: remaining.pop(req) for req in ids}
                     if not remaining:
                         exposed = False
                         return releases
                     defer_cleanup(releases)
                     continue
-                if frame.state != 'result':
-                    raise ValueError(f'Mooncake grant result unavailable: {frame.state}')
-                result = worker._xfer_resp_decoder.decode(frame.result)
-                if result.status not in (core.MooncakeXferResponseStatus.FINISH,
-                                         core.MooncakeXferResponseStatus.CONTINUE):
-                    raise ValueError(result.err_msg or 'Invalid Mooncake transfer layout')
-                ok, errors = result.ok_reqs or [], result.err_reqs or []
-                ids = ok + errors
-                if len(set(ids)) != len(ids) or not set(ids).issubset(remaining):
-                    raise ValueError('Invalid request IDs in Mooncake grant result')
-                if not ids or (result.status == core.MooncakeXferResponseStatus.FINISH
-                               and len(ids) != len(remaining)):
-                    raise ValueError('Incomplete Mooncake grant result')
-                for req in ok:
-                    settle(req)
-                for req in errors:
-                    settle(req, result.err_msg or 'KV load failed')
+                settle_result(frame)
                 if receiver is not None and not remaining_writes:
                     registration.receivers.discard(receiver)
                     receiver = None
@@ -419,7 +471,8 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
             # Cancellation during COMMIT/receive/recovery must not free pages.
             # The worker keeps recovery alive independently of the request.
             async def recover():
-                await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
+                if handoff is None or not await cancel_committed():
+                    await wait_closed(worker, addr, engine, ticket, settle_unsubmitted)
                 for req in tuple(remaining):
                     settle(req, 'Mooncake receive cancelled')
                 registration.release()
