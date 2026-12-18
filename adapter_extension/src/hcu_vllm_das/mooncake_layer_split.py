@@ -1028,18 +1028,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                                              cleanup_only=ticket == fence.CLEANUP_OFFER))
         elif command.operation == 'cancel':
             reply = self._grants.cancel(ticket)
-            if reply.state != 'pending':
+            grant = self._grants.live.get(ticket)
+            if grant is None or grant.task is None:
                 await respond(reply)
                 return
 
-            # A committed pull with no writers is unwinding. Reply on this
-            # connection: once the sender drains, a retry may never reach it.
-            grant = self._grants.live[ticket]
+            # Even an 'unknown' reply can be provisional while a write runs.
+            # Wait on this connection: a retry may outlive the sender. After
+            # finish(), only a confirmed write can have cleared its writers.
             transfer = grant.task
             registration = grant.registration
-            if transfer is None:
-                await respond(reply)
-                return
 
             async def confirm_cancel():
                 try:
