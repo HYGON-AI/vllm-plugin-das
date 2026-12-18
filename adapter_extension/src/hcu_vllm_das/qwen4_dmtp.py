@@ -154,7 +154,9 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
     Qwen4ExpDecoderLayer.forward = wrapped_layer_forward  # type: ignore[method-assign]
 
     # Patch Qwen4ExpModel.forward to collect aux hidden states when configured.
-    orig_model_forward = Qwen4ExpModel.forward
+    # AOT pickles the forward closure. The displaced method no longer
+    # resolves by its original qualified name, so bind it on the class.
+    Qwen4ExpModel._hcu_pre_dmtp_forward = Qwen4ExpModel.forward
 
     def wrapped_model_forward(
         self,
@@ -168,8 +170,7 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
     ):
         aux_layers: tuple[int, ...] = getattr(self, "_aux_hidden_state_layers", ())
         if not aux_layers:
-            return orig_model_forward(
-                self,
+            return self._hcu_pre_dmtp_forward(
                 input_ids,
                 positions,
                 intermediate_tensors,
@@ -193,8 +194,7 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
                 self.layers[lid]._hcu_dmtp_capture_sink = sink
 
         try:
-            out = orig_model_forward(
-                self,
+            out = self._hcu_pre_dmtp_forward(
                 input_ids,
                 positions,
                 intermediate_tensors,
