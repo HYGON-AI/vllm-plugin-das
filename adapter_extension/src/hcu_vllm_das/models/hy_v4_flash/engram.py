@@ -540,6 +540,14 @@ class FlashEngram(nn.Module):
             ),
             check_ar=_supports_packed_ar,
         )
+        # The compiled forward specializes on this TP-wide decision. A peer
+        # can change it without any change to this rank's own environment.
+        # Both normal and AOT compilation hash additional_config with sorted
+        # keys. Replace (never mutate) a potentially shared caller dictionary.
+        vllm_config.additional_config = {
+            **(getattr(vllm_config, "additional_config", None) or {}),
+            f"_hcu_hyv4_engram_pack_v2_layer_{layer_id}": self._pack_projections,
+        }
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(
                 projection.weight, {"weight_loader": self._load_projection}

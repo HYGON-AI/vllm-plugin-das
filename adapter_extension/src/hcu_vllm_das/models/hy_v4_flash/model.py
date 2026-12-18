@@ -245,6 +245,19 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
                 )
+            # A user-specified ordinary cache directory bypasses Core's
+            # automatic hash-based directory. Isolate these policies too.
+            compilation = vllm_config.compilation_config
+            if compilation.cache_dir:
+                from pathlib import Path
+
+                policy = "-".join(
+                    f"{i}_{int(self.layers[i - 1].engram_layer._pack_projections)}"
+                    for i in sorted(self.config.engram_layer_ids)
+                )
+                compilation.cache_dir = str(
+                    Path(compilation.cache_dir) / f"hyv4-engram-v2-{policy}"
+                )
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.engram_hash is not None else 0
         )

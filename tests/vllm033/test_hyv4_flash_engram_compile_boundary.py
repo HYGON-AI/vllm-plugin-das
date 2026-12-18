@@ -80,11 +80,29 @@ def _check_tp4_collectives(torch, production):
     from types import SimpleNamespace as NS
     from unittest.mock import patch
 
-    config = NS(
-        model_config=NS(hf_text_config=NS(hidden_size=3072, hc_mult=4)),
-        load_config=NS(load_format="auto"),
-        additional_config={"hyv4_flash_engram_cpu_offload": True},
-    )
+    from vllm.compilation.caching import aot_compile_hash_factors
+    from vllm.config import VllmConfig
+
+    class Config(NS):
+        # Keep unrelated Core factors constant while exercising both real hashes.
+        compute_hash = VllmConfig.compute_hash
+
+        def __getattr__(self, key):
+            return None
+
+    fixed = NS(compute_hash=lambda: "fixed")
+    options = {"hyv4_flash_engram_cpu_offload": True}
+
+    def make_config():
+        return Config(
+            model_config=NS(hf_text_config=NS(hidden_size=3072, hc_mult=4),
+                            compute_hash=fixed.compute_hash),
+            load_config=NS(load_format="auto", compute_hash=fixed.compute_hash),
+            aux_output_config=fixed, observability_config=fixed,
+            additional_config=options,
+        )
+
+    cache = {}
 
     class Embedding(torch.nn.Module):
         # Keep the production partitioner, avoiding pinned allocations on CPU.
@@ -129,6 +147,8 @@ def _check_tp4_collectives(torch, production):
         for sizes, widths, mode in (
             ([199] * 6 + [149] * 4 + [101] * 6, [288, 288, 384, 576], "uneven"),
             ([149] * 16, [384] * 4, "uniform"),
+            ([149] * 16, [384] * 4, "one_off"),
+            ([149] * 16, [384] * 4, "uniform"),
             ([149] * 16, [384] * 4, "mixed"),
             ([149] * 16, [384] * 4, "off"),
             ([149] * 16, [384] * 4, "low_capacity"),
@@ -140,17 +160,31 @@ def _check_tp4_collectives(torch, production):
                 os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
             layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
             for rank, width in enumerate(widths):
+                config = make_config()
+                if mode == "one_off" and rank == 3:
+                    os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
                 calls, votes = [], []
                 ar.return_value = mode != "low_capacity" or rank != 3
                 props.gcnArchName = "gfx938" if mode == "mixed" and rank == 3 else "gfx936"
                 with patch.object(production, "get_tensor_model_parallel_rank", return_value=rank):
                     model = production.FlashEngram(config, layout, 0, "engram").bfloat16()
                     assert model.stop - model.start == width
-                    local = all_eligible or (mode in ("mixed", "low_capacity") and rank != 3)
+                    local = all_eligible or (mode in ("mixed", "low_capacity", "one_off")
+                                             and rank != 3)
                     assert votes == [int(local)], (mode, rank, votes)
                     model(hidden, hashes)
                 assert len(votes) == 1
                 assert calls == expected, (widths, rank, calls)
+                # Retain per-rank decisions across new instances, just like
+                # guard-free AOT reuse. Ranks 0-2 have identical local settings.
+                normal = config.compute_hash()
+                # Match Core's serialization before hashing. Mega AOT can
+                # include nested dictionaries among the Inductor factors.
+                aot = str(aot_compile_hash_factors(config))
+                for kind, key in (("normal", normal), ("aot", aot)):
+                    prior = cache.setdefault((rank, kind, key), calls)
+                    assert prior == expected, (kind, mode, rank, prior, expected)
+                assert options == {"hyv4_flash_engram_cpu_offload": True}
 
 
 def _native_cpu_child():
