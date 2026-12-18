@@ -11,7 +11,9 @@ def _selector_accepts_device(selector) -> bool:
     if selector is cached_fn:
         return cached_accepts
     try:
-        accepts = "device" in inspect.signature(selector).parameters
+        device = inspect.signature(selector).parameters.get("device")
+        accepts = device is not None and device.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     except (TypeError, ValueError):
         accepts = False
     _LAST_SELECTOR = (selector, accepts)
