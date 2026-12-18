@@ -388,9 +388,20 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._owner_bootstrap = OwnerBootstrap('0.0.0.0', self._bootstrap_port)
             self._owner_bootstrap.start()
 
+    def _publication_condition(self):
+        # Also initialize workers constructed before a live code update.
+        gate = getattr(self, '_publication_gate', None)
+        if gate is None:
+            gate = self.__dict__.setdefault('_publication_gate', threading.Condition())
+        return gate
+
     def shutdown(self):
         if getattr(self, '_shutdown_complete', False):
             return
+        deadline = time.monotonic() + min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
+        gate = self._publication_condition()
+        with gate:
+            self._publications_closed = True
         if registration := getattr(self, '_registration', None):
             # Keep sender/receiver loops alive until their completion callbacks
             # release every write grant. On timeout leave storage registered.
@@ -402,7 +413,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             receiver_loop = getattr(self, 'receiver_loop', None)
             if active and receiver_loop is not None and receiver_loop.is_running():
                 receiver_loop.call_soon_threadsafe(registration.cancel_receivers)
-            registration.drain(timeout=min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT))
+            registration.drain(timeout=max(0, deadline - time.monotonic()))
+        # A publication can precede the first pull and own no write grant.
+        # Keep Core's loop alive through the last Future completion callback.
+        with gate:
+            while getattr(self, '_tra170_publications', None):
+                self._check_sender()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('Mooncake KV publications not drained; keeping KV storage registered')
+                gate.wait(remaining)
+            if getattr(self, '_tra170_send_error', None) is not None:
+                self._check_sender()
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -435,6 +457,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def unregister_kv_caches(self):
         self._check_sender(unregister=True)
+        if getattr(self, '_publications_closed', False) and getattr(self, '_tra170_publications', None):
+            raise RuntimeError('Mooncake KV publications not drained; keeping KV storage registered')
         self._registration.close()
         # Core leaves _kv_unregistered false on a batch failure. A subsequent
         # no-op restore cannot prove that every address is still registered.
@@ -573,6 +597,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
     def start_load_kv(self, metadata):
+        if getattr(self, '_publications_closed', False):
+            raise RuntimeError('Mooncake publication admission closed')
         self._check_sender()
         if self.is_kv_consumer:
             for pulls in metadata.reqs_to_recv.values():
@@ -671,26 +697,33 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if getattr(self, '_tra170_send_error', None) is None:
                 self._tra170_send_error = exc
         finally:
-            self._tra170_publications.pop(future, None)
+            gate = self._publication_condition()
+            with gate:
+                self._tra170_publications.pop(future, None)
+                gate.notify_all()
 
     def _start_load_kv_async_fence(self, metadata, written):
-        if not hasattr(self, '_tra170_send_lock'):
-            self._tra170_send_lock = asyncio.Lock()
-            self._tra170_publications = {}
-        timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
-        publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout)
-        try:
-            future = asyncio.run_coroutine_threadsafe(publish, self.sender_loop)
-        except BaseException as exc:
-            publish.close()
-            self._tra170_send_error = exc
-            raise
-        registrations = frozenset(tid for tid, ids in metadata.reqs_to_send.values() if not ids)
-        if any(tid.startswith(SEEDED_TRANSFER_PREFIX) for tid in registrations):
-            # Early pulls must wait for the allocation submitted to the FIFO.
-            self._seeded_registration = future
-        self._tra170_publications[future] = registrations
-        future.add_done_callback(self._send_done)
+        # Serialize admission with shutdown, including immediate completion.
+        with self._publication_condition():
+            if getattr(self, '_publications_closed', False):
+                raise RuntimeError('Mooncake publication admission closed')
+            if not hasattr(self, '_tra170_send_lock'):
+                self._tra170_send_lock = asyncio.Lock()
+                self._tra170_publications = {}
+            timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
+            publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout)
+            try:
+                future = asyncio.run_coroutine_threadsafe(publish, self.sender_loop)
+            except BaseException as exc:
+                publish.close()
+                self._tra170_send_error = exc
+                raise
+            registrations = frozenset(tid for tid, ids in metadata.reqs_to_send.values() if not ids)
+            if any(tid.startswith(SEEDED_TRANSFER_PREFIX) for tid in registrations):
+                # Early pulls must wait for the allocation submitted to the FIFO.
+                self._seeded_registration = future
+            self._tra170_publications[future] = registrations
+            future.add_done_callback(self._send_done)
 
     async def _record_send_reqs_ordered(self, metadata, written, deadline):
         async with self._tra170_send_lock:

@@ -1077,7 +1077,9 @@ def test_stopped_sender_cannot_unregister_unconfirmed_writes(cpu_sender, monkeyp
         w.unregister_kv_caches()
     w._registration.release()
     w._tra170_publications = {Mock(): frozenset()}
-    w.shutdown()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.shutdown()
+    assert not getattr(w, '_shutdown_complete', False)
     with pytest.raises(RuntimeError, match='sender loop stopped'):
         w.unregister_kv_caches()
     w._tra170_publications.clear()
@@ -1085,3 +1087,4 @@ def test_stopped_sender_cannot_unregister_unconfirmed_writes(cpu_sender, monkeyp
     with pytest.raises(RuntimeError, match='sender failed'):
         w.unregister_kv_caches()
     w.engine.batch_unregister_memory.assert_not_called()
+    w._tra170_send_error = None  # Allow the synthetic worker to be destroyed.

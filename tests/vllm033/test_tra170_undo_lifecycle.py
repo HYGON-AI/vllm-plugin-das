@@ -80,7 +80,7 @@ def worker_fixture():
     module = load_definitions('mooncake_layer_split', {
         'OwnerWorker', 'PeerRegions', '_as_int64_block_array', '_build_owner_transfer_params_sync',
     }, core=core, torch=NS(cuda=cuda), time=clock, envs=envs, asyncio=asyncio,
-       copy=copy, SEEDED_TRANSFER_PREFIX='seed:')
+       copy=copy, threading=threading, SEEDED_TRANSFER_PREFIX='seed:')
     worker = object.__new__(module.OwnerWorker)
     worker.is_kv_producer, worker.is_kv_consumer = True, False
     worker.reqs_need_send = {'p': send_meta('p'), 'q': send_meta('q')}

@@ -374,6 +374,7 @@ def test_fast_handoff_skips_unrelated_registrations_and_shields_matching_ones():
         worker.reqs_need_send = {}
         registration = Future()
         worker._tra170_publications = {registration: frozenset({'b'})}
+        registration.add_done_callback(worker._send_done)
         waiting = NS(step=1, tables={'pb': ('b', [[1]])})
         other = NS(step=2, tables={'pc': ('c', [[2]])})
 
