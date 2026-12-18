@@ -54,7 +54,7 @@ def test_independent_prefill_switches(monkeypatch):
     ops = SimpleNamespace(rotate_prefill=lambda *args: rotated, slots_for_prefill=lambda *args: slots)
 
     def resolve(name):
-        assert name == 'hcu_adapter.kernels.dsv41_prefill_ops'
+        assert name == 'hcu_adapter.kernels.dsv41_prefill_ops_triton'
         return ops
 
     monkeypatch.setattr(reader, 'optional_adapter_module', resolve)

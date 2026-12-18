@@ -404,7 +404,7 @@ def rotate_bf16(q, positions, rope):
     if rope.ndim != 2 or rope.shape[1] != 64:
         raise ValueError('FP4 GPT-J RoPE table requires 64 columns')
     if q.is_cuda and os.getenv("HCU_DSV41_PREFILL_ROPE") == "1":
-        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops")
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
         rotate = getattr(ops, "rotate_prefill", None)
         if rotate is not None:
             rotated = rotate(q, positions, rope)
@@ -477,7 +477,7 @@ def _validate(layer, meta, hidden, cache, query, weights):
 
 def _gather_prefill_chunk(flat, chunk, page_records, gather):
     if flat.is_cuda and os.getenv("HCU_DSV41_PREFILL_SLOTS") == "1":
-        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops")
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
         lookup = getattr(ops, "slots_for_prefill", None)
         if lookup is not None:
             slots = lookup(chunk, flat.device, page_records)
