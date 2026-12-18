@@ -1,0 +1,10 @@
+{
+  "p4drmap": {
+    "1m": "3fa45b20df19c272eaad0aa0e66127289391fddb442ff941fce0aa59dd1af22c",
+    "256k": "a71dc953416c2fe7eac32e1adac0d0d2da995c75f71ad89d067eb98404c69bb3"
+  },
+  "p4rmap": {
+    "1m": "e3a9677108408db2ca7f753999b5455581ba418eefa46b4a60a8f5cb314d8198",
+    "256k": "97f40dbfd996beb25cc24a67a025550d819553a31d8bbd3e8b92ae20b5b1ea15"
+  }
+}

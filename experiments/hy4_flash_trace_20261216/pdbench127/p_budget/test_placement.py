@@ -84,6 +84,37 @@ class Paired(unittest.TestCase):
                     opts=json.loads(actual[actual.index('--additional-config')+1])
                     self.assertEqual('hy4_flash_static_eplb' in opts,name==on)
 
+    def test_index_step_variants(self):
+        if not (self.lab/'variants/p4rmap_256k_ef0832').exists():
+            self.skipTest('build index step variants first')
+        for bucket in ('256k','1m'):
+            for candidate in (f'p4rmap_{bucket}_ef0832',f'p4drmap_{bucket}_ef0832',
+                              f'p_dgmqa_{bucket}_ef0832_v2'):
+                shutil.copytree(self.lab/'variants'/candidate,self.root/'variants'/candidate,symlinks=True)
+            if bucket=='1m':
+                shutil.copytree(self.lab/'variants/p_ch2_ef0832',self.root/'variants/p_ch2_ef0832',symlinks=True)
+            for name in ('p4rmap','p4drmap'):
+                base='p4dmap' if name=='p4drmap' else ('p4cmap' if bucket=='1m' else 'p4map')
+                role, env=rc.setup(name,bucket)
+                _, control=rc.setup(base,bucket)
+                self.assertEqual(role, 'p')
+                stage=rc.checked_stage(rc.tag_for(name,bucket))
+                self.assertEqual(stage,rc.checked_stage(rc.tag_for(base,bucket)))
+                self.assertEqual(env['HY4_FLASH_MAP_SHA256'],rc.placement_pins()['maps'][bucket])
+                fn=runpy.run_path(str(stage/'p.py'))['expected_argv']
+                run=fn.__globals__['ROOT']/(rc.tag_for(name,bucket)+'/p')
+                fn.__globals__['CACHE']=run/'cc'
+                with patch.dict(os.environ,env,clear=True):
+                    actual=fn(self.reference,run,False)
+                original = [x.replace('/fix_pmlsencode_256k/p/', '/'+rc.tag_for(name,bucket)+'/p/')
+                            for x in self.original['argv']]
+                expected=cp.update_argv(command(original,MATCHED['p41map']),'p',env)
+                self.assertEqual(actual,expected)
+                self.assertEqual(env.pop('HY4_P_INDEX_STEP'),'1')
+                self.assertIn(f'{name}_{bucket}_ef0832',env.pop('PYTHONPATH'))
+                control.pop('PYTHONPATH')
+                self.assertEqual(env,control)
+
     def test_inverse_permutation(self):
         for bucket in ('256k','1m'):
             _,opts=rc.setup('p41map',bucket)

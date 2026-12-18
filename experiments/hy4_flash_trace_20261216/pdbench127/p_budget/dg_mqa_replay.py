@@ -53,7 +53,7 @@ def forward(model, ns):
     return ns['replay']
 
 
-def run(model, wheel, width):
+def run(model, wheel, width, step=None):
     torch.manual_seed(412)
     spec=importlib.util.spec_from_file_location('dgmqa',model/'indexpool_deepgemm.py')
     mod=importlib.util.module_from_spec(spec)
@@ -76,7 +76,7 @@ def run(model, wheel, width):
     ctx=NS(cudagraph_runtime_mode=1)
     metadata=NS(block_table=table,pcp=object())
     flags=[]
-    ns=dict(torch=torch,F=F,INDEX_DIM=128,FP8_MAX=448.0,km=metadata,tokens=rows,
+    ns=dict(step=step,torch=torch,F=F,INDEX_DIM=128,FP8_MAX=448.0,km=metadata,tokens=rows,
             get_forward_context=lambda:ctx,context=ctx,CUDAGraphMode=modes,POOL_PAGE_SIZE=64,
             cdiv=lambda a,b:(a+b-1)//b,scoring_max_seq_len=lambda self,n:n,max_seq_len=width*4,
             score_deepgemm=mod.score_deepgemm,report_deepgemm=lambda *args:flags.append(args),

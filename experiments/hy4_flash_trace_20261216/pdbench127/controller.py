@@ -374,15 +374,28 @@ def run_role(mode,name,buckets,options,hold):
             save(path/'prompt_activation.json',verified=bool(lines),evidence=lines[:4])
             say('Online encoder verified',bool(lines))
             require(bool(lines),'Missing real online encoder evidence')
+        if options.get('HY4_P_INDEX_STEP')=='1' and options.get('HY4_P_DG_MQA')!='prefix':
+            from p_budget.dg_mqa_trace import review as review_index
+            stats=review_index(path/'profiles/p16')['ranks']
+            save(path/'index_step_aiter.json',workers=stats)
+            require(set(stats)==set(range(16)) and all(v['aiter']['count'] and
+                    not v['deepgemm']['count'] for v in stats.values()),'inspect AITER control kernels')
         if options.get('HY4_P_DG_MQA')=='prefix':
             hits=deepgemm_workers(path/'services/p16/server.log')
             save(path/'deepgemm_mqa_active.json',workers=hits,verified=len(hits)==16)
             from p_budget.dg_mqa_trace import review as review_dg
             evidence=review_dg(path/'profiles/p16')
             save(path/'deepgemm_mqa_trace.json',**evidence)
-            require(name=='p' and trial=='p4dmap' and len(hits)==16,
+            require(name=='p' and trial in ('p4dmap','p4drmap') and len(hits)==16,
                     'missing native DeepGEMM MQA evidence on one or more ranks')
             require(evidence['verified'],'inspect native DeepGEMM and residual AITER launches')
+        if options.get('HY4_P_INDEX_STEP')=='1':
+            from p_budget.communications import run as check_comm
+            require(name=='p' and trial in ('p4rmap','p4drmap') and __debug__,
+                    'IndexPool step trial requires P16 with trace checks enabled')
+            check_comm(path/'profiles/p16',path/'index_step_comm',index_step=True)
+            save(path/'index_step_active.json',verified=True,workers=16,steps=5,
+                 positions_per_step=1,index_keys_per_step=12,allgather_per_step=98)
         if options.get('HY4_COMPACT_TRIAL')=='1':
             require(name=='p' and buckets==['1m'],'compact limited to 1M P')
             hits=compact_workers(path/'services/p16/server.log')

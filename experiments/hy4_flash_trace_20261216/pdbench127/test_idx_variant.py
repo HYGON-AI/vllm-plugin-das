@@ -172,3 +172,40 @@ class TestTraceReview(unittest.TestCase):
             self.assertFalse(review(path)['verified'])
             emit(15,symbol)
             self.assertTrue(review(path)['verified'])
+
+
+class TestIndexStep(unittest.TestCase):
+    def test_only_switch_overlay_and_step(self):
+        aliases = {key:'p41off' for key in ('p4map','p4cmap','p4dmap','p4rmap','p4drmap')}
+        with patch.object(rc,'inventory',side_effect=lambda **kw: Path('/reuse' if kw.get('index_step') else '/orig')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}), patch.dict(rc.FOUR, aliases):
+            for name in ('p4rmap','p4drmap'):
+                for bucket in ('256k','1m'):
+                    ref = 'p4dmap' if name == 'p4drmap' else ('p4map' if bucket=='256k' else 'p4cmap')
+                    _, control = rc.setup(ref, bucket)
+                    role, test = rc.setup(name, bucket)
+                    self.assertEqual(role, 'p')
+                    self.assertEqual('fix_'+name+'_'+bucket, rc.tag_for(name, bucket))
+                    self.assertEqual(test.pop('HY4_P_INDEX_STEP'), '1')
+                    self.assertEqual(test.pop('PYTHONPATH'),control.pop('PYTHONPATH').replace('/orig:', '/reuse:'))
+                    self.assertEqual(control,test)
+        for name in rc.REUSE:
+            self.assertEqual(rc.FOUR[name],'p41map')
+            self.assertEqual(rc.CHOICES[name],rc.CHOICES['p41map'])
+        with self.assertRaises(RuntimeError):
+            rc.inventory(index_step=True)
+
+    def test_require_all_position_and_key_calls(self):
+        from p_budget.communications import validate_index_step
+        calls = [('Engram ID','Int'),('Engram rows','BFloat16'),('Index keys','BFloat16'),
+                 ('Index positions','Long')] + 11*[('Index keys','BFloat16')] + 42*[
+                 ('KV latent','BFloat16'),('K RoPE','BFloat16')] + [('Hidden','BFloat16')]
+        events = [dict(step=s,site=kind,dtype=dtype) for s in range(5) for kind,dtype in calls]
+        validate_index_step(events)
+        for idx in [3, 107, 201, 395, 499]:
+            with self.assertRaises(ValueError):
+                validate_index_step(events[:idx]+events[idx+1:])
+        with self.assertRaises(ValueError):
+            validate_index_step(events+[events[3]])
+        with self.assertRaises(ValueError):
+            validate_index_step(events[:3]+[dict(events[3],dtype='Int')]+events[4:])
