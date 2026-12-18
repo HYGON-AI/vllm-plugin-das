@@ -492,17 +492,16 @@ class FlashEngram(nn.Module):
         self.start = self.multi_head_embedding.head_start * layout.head_dim
         self.stop = self.multi_head_embedding.head_end * layout.head_dim
         self.rank = get_tensor_model_parallel_rank()
-        self._pack_projections = (
+        from .tp_policy import agree_tp4_fast_path
+
+        self._pack_projections = agree_tp4_fast_path(
+            self.multi_head_embedding.tp_size,
             cpu_offload
-            and self.multi_head_embedding.tp_size == 4
             and self.hc_mult == 4
             and self.hidden_size == 3072
             and _all_shards_have_width(
                 sizes, self.multi_head_embedding.tp_size, layout.head_dim, 384
-            )
-            and torch.cuda.is_available()
-            and getattr(torch.cuda.get_device_properties(), "gcnArchName", "").split(":")[0]
-            == "gfx936"
+            ),
         )
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(

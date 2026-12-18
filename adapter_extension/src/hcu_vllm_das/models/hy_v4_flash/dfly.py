@@ -584,15 +584,13 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.logits_processor.use_all_gather = True
         # Resolve hardware once, outside the captured draft loop. The 120832
         # token head has four equal 30208-token shards without padding.
-        self._wide_local_argmax = False
-        if (is_hcu_platform() and self.config.vocab_size == 120832
-                and vllm_config.parallel_config.tensor_parallel_size == 4
-                and torch.cuda.is_available()):
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self._wide_local_argmax = (
-                props.gcnArchName.split(":")[0] == "gfx936"
-                and props.multi_processor_count == 80
-            )
+        from .tp_policy import agree_tp4_fast_path
+
+        self._wide_local_argmax = agree_tp4_fast_path(
+            vllm_config.parallel_config.tensor_parallel_size,
+            is_hcu_platform() and self.config.vocab_size == 120832,
+            require_80_cu=True,
+        )
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:

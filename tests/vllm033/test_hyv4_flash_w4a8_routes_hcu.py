@@ -19,6 +19,7 @@ def test_hy4_graph_all_top16_padding_masks(dtype):
     from hcu_vllm_das.moe.packed_routes import prepare_routes
 
     method = HYV4FlashAiterW4A8Method.__new__(HYV4FlashAiterW4A8Method)
+    method._use_packed_routes = True  # This kernel fixture bypasses create_weights.
     batch = 4096
     x = torch.randn(batch, 1536, dtype=torch.bfloat16, device="cuda")
     weights = torch.rand(batch, 16, dtype=torch.float32, device=x.device)

@@ -63,7 +63,8 @@ def test_dispatch(api, mode, rows, width, expected):
     assert not allowed()
 
 
-def test_optional_provider_and_overrides(api, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_optional_provider_and_overrides(api, monkeypatch, legacy):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     config = NS(cache_config=NS(cache_dtype="fp8_ds_mla"),
                 parallel_config=NS(tensor_parallel_size=4),
@@ -75,7 +76,11 @@ def test_optional_provider_and_overrides(api, monkeypatch):
     ops = {}
     for name in ("hcu_adapter.infra", "hcu_adapter._base", "deepgemm", "deepgemm.version"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    sys.modules["hcu_adapter.infra"].hcu_config = NS(load=lambda: {"ops": ops})
+    owner = "hcu_adapter.infra.hcu_config"
+    if legacy:
+        monkeypatch.setitem(sys.modules, "hcu_adapter.infra", None)
+        owner = "hcu_adapter.hcu_config"
+    monkeypatch.setitem(sys.modules, owner, NS(load=lambda: {"ops": ops}))
     sentinel = type("Missing", (), {"__call__": lambda self: None})
     sys.modules["hcu_adapter._base"].Missing = sentinel
     version = sys.modules["deepgemm.version"]

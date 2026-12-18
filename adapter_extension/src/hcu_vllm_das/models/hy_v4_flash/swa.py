@@ -115,6 +115,9 @@ def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Te
 class FlashWindowIndexer(nn.Module):
     def __init__(self, window: int, topk_indices_buffer, attention_prefix: str):
         super().__init__()
+        from ...environment import fp8_fusions_enabled
+
+        self._use_window_rows = fp8_fusions_enabled()
         self.window = window
         self.topk_indices_buffer = topk_indices_buffer
         self.attention_prefix = attention_prefix
@@ -133,7 +136,8 @@ class FlashWindowIndexer(nn.Module):
             return output.fill_(-1)
         starts = meta.query_start_loc
         if (
-            self.window == 512 and output.ndim == 2 and output.shape[1] == 2048
+            self._use_window_rows
+            and self.window == 512 and output.ndim == 2 and output.shape[1] == 2048
             and 0 < output.shape[0] <= 8192 and output.dtype == torch.int32
             and output.is_cuda and output.is_contiguous()
             and starts.device == meta.seq_lens.device == output.device

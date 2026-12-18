@@ -23,10 +23,10 @@ def resolve_deepgemm_scorer(config, heads, ratio, budget):
     if (props.gcnArchName.split(":")[0], props.multi_processor_count) != ("gfx936", 80):
         return None
 
-    from hcu_adapter.infra import hcu_config
+    from hcu_vllm_das.adapter_api import adapter_module
 
     # Respect explicit Adapter backend selection, including an explicit AITER.
-    if "vllm_paged_mqa_logits" in hcu_config.load()["ops"]:
+    if "vllm_paged_mqa_logits" in adapter_module("hcu_config").load()["ops"]:
         return None
     try:
         from deepgemm import paged_mqa_logits

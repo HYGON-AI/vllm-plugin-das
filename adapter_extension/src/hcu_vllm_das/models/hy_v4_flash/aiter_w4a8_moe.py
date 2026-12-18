@@ -126,6 +126,8 @@ def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type,
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
+    _use_packed_routes = False
+
     def _check_graph_worker(self, device):
         from .fullgraph_runner import _require_qualified_graph_worker
 
@@ -141,7 +143,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if self.moe.moe_backend != 'aiter':
             raise ValueError('Flash AITER W4A8 requires explicit moe_backend=aiter')
         from vllm.config import get_current_vllm_config
+        from ...environment import fp8_fusions_enabled
         from .quantization import _validate_aiter_w4a8_weight_residency
+
+        self._use_packed_routes = fp8_fusions_enabled()
 
         # Core only guarantees its current config while constructing weights.
         self._raw_offload = _validate_aiter_w4a8_weight_residency(
@@ -239,7 +244,8 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
 
     def _prepare_routes(self, x, topk_weights, topk_ids, experts):
         if (
-            experts == 512 and x.shape[1] == 1536 and topk_ids.shape[1] == 16
+            self._use_packed_routes
+            and experts == 512 and x.shape[1] == 1536 and topk_ids.shape[1] == 16
             and 0 < x.shape[0] < 2**20 and x.is_cuda
             and x.is_contiguous() and topk_weights.is_contiguous() and topk_ids.is_contiguous()
             and torch.cuda.get_device_properties(x.device).gcnArchName.split(':')[0] == 'gfx936'
