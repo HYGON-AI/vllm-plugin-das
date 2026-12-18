@@ -38,6 +38,7 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from .indexpool_deepgemm import resolve_deepgemm, score_deepgemm
 from .indexpool_scored_prefix import resolve_scored_prefix, score_prefix
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
@@ -135,6 +136,7 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
+        self._dg_mqa = resolve_deepgemm(vllm_config, self)
         self._prefix_scorer = resolve_scored_prefix(vllm_config, self)
         self._lightop_prefill_scorer = (
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
@@ -244,6 +246,26 @@ class FlashCompressedIndexer(nn.Module):
             query, positions[..., :tokens], self.rope_dim, self.rope_parameters
         )
         quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
+        if (self._dg_mqa is not None and km.pcp is not None
+                and context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
+                and not torch.cuda.is_current_stream_capturing()):
+            # Use the actual 16 heads. Keep the original 32-head padding below
+            # for the stock provider, including FULL graph replay.
+            width = cdiv(scoring_max_seq_len(self, max_seq_len),
+                         self.ratio * POOL_PAGE_SIZE) * POOL_PAGE_SIZE
+            weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
+            weights = weights * (self.num_heads**-0.5 * 128**-0.5)
+            weights = weights * scales_q.reshape(tokens, self.num_heads)
+            selected, calls = score_deepgemm(
+                self._dg_mqa, quant_q.reshape(tokens, 1, self.num_heads, 128),
+                cache, weights.contiguous(), km.block_table, owner, upper, width,
+                self.logits_budget // width, select_groups,
+            )
+            if calls:
+                logger.info_once("Flash P16 IndexPool DeepGEMM prefix heads=16 stride=%d rows=%d width=%d",
+                                 cache.stride(0), tokens, width)
+            output[:tokens].copy_(expand_groups(selected, logical, self.ratio, active=live))
+            return output
         heads = 32 if self.num_heads <= 32 else 64
         quant_q = F.pad(
             quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128),

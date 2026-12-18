@@ -60,6 +60,35 @@ class TestIndexSelection(unittest.TestCase):
                 self.assertEqual(rc.MATCHED[rc.FOUR['p4boff']],'p65q256')
             self.assertEqual(gate.call_count,2)
 
+    def test_deepgemm(self):
+        with self.assertRaises(RuntimeError):
+            rc.inventory(dg_mqa=True)
+        with patch.object(rc,'inventory',side_effect=lambda **kw: Path('/dg' if kw.get('dg_mqa') else '/base')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}), \
+                patch.dict(rc.FOUR,{'p4dmap':'p41off','p4cmap':'p41off','p4map':'p41off'}):
+            for bucket,base in (('256k','p4map'),('1m','p4cmap')):
+                role,control=rc.setup(base,bucket)
+                trial,options=rc.setup('p4dmap',bucket)
+                self.assertEqual(role,trial)
+                self.assertEqual(options.pop('HY4_P_DG_MQA'),'prefix')
+                self.assertEqual(options.pop('PYTHONPATH'),control.pop('PYTHONPATH').replace('/base:', '/dg:'))
+                self.assertEqual(options,control)
+        self.assertEqual(rc.FOUR['p4dmap'],'p41map')
+
+    def test_deepgemm_evidence(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            log=Path(tmp)/'server.log'
+            lines=[f'(Worker_PCP{i}_EP{i} pid={500+i}) INFO Flash P16 IndexPool DeepGEMM prefix heads=16 stride=2015232 rows=298 width=25920\n'
+                   for i in range(16)]
+            log.write_text(''.join(lines[:-1]+lines[:1]))
+            self.assertEqual(len(rc.ct.deepgemm_workers(log)),15)
+            log.write_text(''.join(lines))
+            self.assertEqual(len(rc.ct.deepgemm_workers(log)),16)
+            log.write_text(lines[0].replace('EP0','EP1'))
+            with self.assertRaises(RuntimeError):
+                rc.ct.deepgemm_workers(log)
+
     def test_long_compact(self):
         with self.assertRaises(RuntimeError):
             rc.inventory(mqa=True)
@@ -117,3 +146,23 @@ class TestIndexSelection(unittest.TestCase):
             for profile in ('256k','1m'):
                 self.assertEqual(rc.setup('p4woff',profile),rc.setup('p4off',profile))
                 self.assertEqual(rc.tag_for('p4woff',profile),'fix_p4woff_'+profile)
+
+class TestTraceReview(unittest.TestCase):
+    def test_require_all_workers(self):
+        from p_budget.dg_mqa_trace import review
+        import gzip
+        import json
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            def emit(i,name):
+                with gzip.open(path/f'torch_rank{i}.42.pt.trace.json.gz','wt') as stream:
+                    json.dump({'traceEvents':[{'name':name,'cat':'kernel','dur':3}]},stream)
+            symbol='deepgemm::paged_mqa_logits_prefill_fp8_kernel<16, 64, false, true>'
+            for r in range(15):
+                emit(r,symbol)
+            self.assertFalse(review(path)['verified'])
+            emit(15,'aiter_paged_mqa_hcu::paged_mqa_mls_single')
+            self.assertFalse(review(path)['verified'])
+            emit(15,symbol)
+            self.assertTrue(review(path)['verified'])

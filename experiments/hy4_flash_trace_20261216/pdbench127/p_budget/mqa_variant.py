@@ -15,6 +15,17 @@ PINS = {
 }
 
 
+def legacy_source(plugin, name):
+    text = (plugin/MOD/name).read_text()
+    if name == 'compressed_indexer.py' and 'from .indexpool_deepgemm import' in text:
+        if __package__:
+            from .dg_mqa_variant import split_hooks
+        else:
+            from dg_mqa_variant import split_hooks
+        text, _ = split_hooks(text)
+    return text
+
+
 def build(base, dest, plugin):
     if (dest.exists() or dest.resolve()!=dest or base.resolve()!=base or
             base in dest.parents or dest in base.parents):
@@ -25,13 +36,13 @@ def build(base, dest, plugin):
     if files != json.loads((base/'inventory.json').read_bytes()):
         raise ValueError('base drift')
     for name, pin in PINS.items():
-        if digest(plugin/MOD/name) != pin:
+        if sha256(legacy_source(plugin, name).encode()).hexdigest() != pin:
             raise ValueError(name)
     if str(MOD/'indexpool_scored_prefix.py') in files:
         raise ValueError('control already includes selector')
     shutil.copytree(base, dest, symlinks=True)
     for name in PINS:
-        text = (plugin/MOD/name).read_text()
+        text = legacy_source(plugin, name)
         if name == 'indexpool_scored_prefix.py':
             # The p41map stage clears inherited HCU_HY4_FLASH_P_MQA.
             # The trial-specific flag must be explicit. Never enable direct/strided here.

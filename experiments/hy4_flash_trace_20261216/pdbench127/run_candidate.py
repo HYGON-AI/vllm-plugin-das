@@ -60,7 +60,7 @@ WARM = {"p4woff":"p41off","p4wmap":"p41map"}
 KV = {"p4koff":"p41off","p4kmap":"p41map"}
 CHUNKS = {"p4coff":"p41off","p4cmap":"p41map"}
 LARGE = {"p4boff":"p65off","p4bmap":"p65map"}
-FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV,**WARM,"p4qmap":"p41map"}
+FOUR = {"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV,**WARM,"p4qmap":"p41map","p4dmap":"p41map"}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
     CHOICES[trial] = (('p','HY4_FLASH_MAP_MODE','apply') if trial.endswith('map')
@@ -79,7 +79,7 @@ def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False,packed_kv=False,mqa=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False,packed_kv=False,mqa=False,dg_mqa=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -124,6 +124,12 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(chunks and not packed_kv,'compact trial requires p4cmap')
         root=ct.N/'variants'/'p_q4_ef0832'
         pin=Path(__file__).with_name('p_budget').joinpath('mqa.sha256').read_text().strip()
+    if dg_mqa:
+        ct.require(matched and mls and budget and not (indexed or mqa or tiled or packed_kv),
+                   'DeepGEMM MQA requires the matched control')
+        bucket='1m' if chunks else '256k'
+        root=ct.N/'variants'/f'p_dgmqa_{bucket}_ef0832'
+        pin=Path(__file__).with_name('p_budget').joinpath(f'dg_mqa_{bucket}.sha256').read_text().strip()
     if packed_kv:
         ct.require(matched and mls and budget and not (tiled or indexed or chunks),'need matched KV reference')
         root=ct.N/'variants'/'p_kv_ef0832'
@@ -252,6 +258,15 @@ def setup(choice,bucket):
             source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,packed_kv=True)
             opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
             opts['HCU_HY4_FLASH_P_KV_GATHER_656']='1'
+        if choice=='p4dmap':
+            if bucket not in ('256k','1m'):
+                raise ValueError('unknown profile for DeepGEMM')
+            source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,
+                             chunks=bucket=='1m',dg_mqa=True)
+            opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
+            opts['HY4_P_DG_MQA']='prefix'
+            if bucket=='1m':
+                opts['HCU_HY4_FLASH_P_PACKED_IDS']='chunks'
         if choice=='p4qmap':
             if bucket!='1m':
                 raise ValueError('only the long PCP16 profile is qualified')

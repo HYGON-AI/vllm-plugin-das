@@ -220,6 +220,20 @@ def measure(mode,name,bucket,path,proc,owner):
     return data
 
 
+def deepgemm_workers(log):
+    expression=re.compile(r'Worker_PCP(\d+)_EP(\d+)\b.*Flash P16 IndexPool DeepGEMM prefix heads=16 stride=(\d+) rows=(\d+) width=(\d+)')
+    hits={}
+    with log.open(errors='replace') as stream:
+        for line in stream:
+            match=expression.search(line)
+            if match:
+                rank,ep,stride,rows,width=map(int,match.groups())
+                require(0<=rank<16 and ep==rank and stride>=8448 and rows>0
+                        and 0<width<=81920 and width%64==0,'unexpected DeepGEMM source')
+                hits[rank]=dict(stride=stride,rows=rows,width=width)
+    return hits
+
+
 def compact_workers(log):
     # Log strings are emitted only when score_prefix actually returned indices.
     expression=re.compile(r'Worker_PCP(\d+)_EP(\d+)\b.*Flash P16 IndexPool prefix selector=compact stride=(\d+)')
@@ -356,6 +370,15 @@ def run_role(mode,name,buckets,options,hold):
             save(path/'prompt_activation.json',verified=bool(lines),evidence=lines[:4])
             say('Online encoder verified',bool(lines))
             require(bool(lines),'Missing real online encoder evidence')
+        if options.get('HY4_P_DG_MQA')=='prefix':
+            hits=deepgemm_workers(path/'services/p16/server.log')
+            save(path/'deepgemm_mqa_active.json',workers=hits,verified=len(hits)==16)
+            require(name=='p' and trial=='p4dmap' and len(hits)==16,
+                    'missing native DeepGEMM MQA evidence on one or more ranks')
+            from p_budget.dg_mqa_trace import review as review_dg
+            evidence=review_dg(path/'profiles/p16')
+            save(path/'deepgemm_mqa_trace.json',**evidence)
+            require(evidence['verified'],'inspect native DeepGEMM and residual AITER launches')
         if options.get('HY4_COMPACT_TRIAL')=='1':
             require(name=='p' and buckets==['1m'],'compact limited to 1M P')
             hits=compact_workers(path/'services/p16/server.log')
