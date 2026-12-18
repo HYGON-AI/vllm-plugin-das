@@ -103,6 +103,8 @@ def service(folder, bucket):
                 math.isclose(t['uncached_input_tpm']/16,t['single_card_uncached_input_tpm'],rel_tol=1e-8), 'TPM')
         for i,record in enumerate(t['repeat'],1):
             raw=read(folder/'p_only'/f'c{c}_r{i}.json')
+            require(raw['completed']+raw['failed']==80 and raw['total_output_tokens']==raw['completed'],
+                    'unexpected request or output count')
             require(math.isclose(raw['mean_ttft_ms'],record['mean_ttft_ms'],rel_tol=1e-7)
                     and math.isclose(raw['request_throughput'],record['qpm']/60,rel_tol=1e-7), 'raw mismatch')
             repeat.append([bucket.upper(),ctl['trial'],c,i,raw['completed'],raw['failed'],raw['duration'],
@@ -116,6 +118,14 @@ def service(folder, bucket):
     return result,ctl,repeat,selected
 
 
+def launch_config(folder):
+    state = read(folder / 'state.json')
+    # Trials differ in the paths used for caches, HF config and profile output.
+    effective = {key:state[key] for key in ('role','replica','verification','engram_mode',
+                                            'gpus','prefill_opts','argv','environment')}
+    return json.dumps(effective,sort_keys=True).replace('/'+folder.name+'/', '/<trial>/')
+
+
 def render_runs(wb, history, live, buckets):
     summary, tiers, rounds, checks, warmup=[],[],[],[],[]
     for bucket in buckets:
@@ -125,6 +135,7 @@ def render_runs(wb, history, live, buckets):
         a,ca,ra,ta=service(old,bucket)
         b,cb,rb,tb=service(new,bucket)
         require(a['dataset']==b['dataset'] and ca['placement']==cb['placement']
+                and launch_config(old)==launch_config(new)
                 and ca['stage']==cb['stage'] and ca['trial']==ref.split('_')[1]
                 and cb['trial']=='p4jmap' and a['declared']['engine.vllm_version']==b['declared']['engine.vllm_version']
                 and read(old/'preheat/inputs.json')==read(new/'preheat/inputs.json'), 'unmatched inputs/placement')
@@ -183,11 +194,15 @@ def main():
     for name in ('live','variants','history','out'):
         parser.add_argument(name,type=Path)
     parser.add_argument('--buckets',nargs='+',choices=CONTROLS,default=[])
+    parser.add_argument('--profiles', action='store_true')
     args=parser.parse_args()
     wb=Workbook()
     wb.remove(wb.active)
     if args.buckets:
         render_runs(wb,args.history,args.live,args.buckets)
+        if args.profiles:
+            from mqa_trace_sheets import render
+            render(wb,args.live,args.history,CONTROLS,args.buckets)
     render_micro(wb,args.live,args.variants)
     wb.save(args.out)
     saved=load_workbook(args.out,read_only=True)
