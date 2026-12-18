@@ -613,6 +613,19 @@ def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path,
         construct()
 
 
+def _mock_entry_import(monkeypatch, module):
+    # Populate the cache at the guarded import boundary, just like Python.
+    original = owner.import_module
+
+    def load(name):
+        if name == owner._MODULE:
+            monkeypatch.setitem(sys.modules, name, module)
+            return module
+        return original(name)
+
+    monkeypatch.setattr(owner, 'import_module', load)
+
+
 @pytest.mark.parametrize('guarded', [False, True, 'deferred', 'union'])
 def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path, discovery,
                                                          guarded_function, guarded):
@@ -626,7 +639,7 @@ def test_vendor_defaults_cannot_mutate_scale_or_uncombine(monkeypatch, tmp_path,
     module.__file__ = str(root / 'kernel.py')
     (root / 'kernel.py').touch()
     assert owner.identity_files()
-    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    _mock_entry_import(monkeypatch, module)
 
     calls = []
 
@@ -697,7 +710,8 @@ def dispatcher_module(monkeypatch, tmp_path, discovery, guarded_function):
     (root / 'kernel.py').touch()
     module.fused_experts_impl = guarded_function
     assert owner.identity_files()
-    monkeypatch.setitem(sys.modules, owner._MODULE, module)
+    _mock_entry_import(monkeypatch, module)
+    return module
 
 
 @pytest.mark.parametrize('other_first', [True, False])
@@ -742,7 +756,7 @@ def test_active_package_drift_is_scoped_to_live_fallback(
     monkeypatch.setattr(activation, '_failure', False)
     monkeypatch.setattr(activation, 'require_published', lambda: 'gfx936')
     monkeypatch.setattr(envs, 'environment_variables', {activation.FACTOR: activation.compile_factor})
-    sys.modules[owner._MODULE].fused_experts_impl = _plain_entry
+    dispatcher_module.fused_experts_impl = _plain_entry
     prepared = owner.prepare()
     other_layer = owner.prepare()
     factor = activation.compile_factor()
@@ -987,6 +1001,74 @@ def lazy_package(monkeypatch, tmp_path, discovery):
         yield helper
 
 
+@pytest.mark.parametrize('cached', ['boltops', 'boltops.helper', owner._MODULE])
+def test_import_between_discovery_and_first_bind_is_refused(lazy_package, monkeypatch, cached):
+    from importlib import import_module
+
+    monkeypatch.setattr(sys, 'dont_write_bytecode', True)
+    assert owner.identity_files()
+    original = lazy_package.read_bytes()
+    lazy_package.write_text('def scale(x): return x * 3\n')
+    module = import_module(cached)
+    lazy_package.write_bytes(original)
+    if cached == 'boltops.helper':
+        assert module.scale(2) == 6
+        # A consumer may have dropped just the parent package.
+        del sys.modules['boltops']
+    with pytest.raises(RuntimeError, match='already imported'):
+        owner.prepare()
+    assert sys.modules[cached] is module
+    assert owner.active_identity_healthy()
+
+
+def test_initial_import_and_two_layers_share_verified_source(lazy_package, monkeypatch):
+    root = lazy_package.parent
+    entry = root / 'fused_moe' / 'triton' / 'fused_moe.py'
+    entry.write_text('from boltops.helper import scale\n' + entry.read_text())
+    assert owner.identity_files()
+    first = owner.prepare()
+    for name in ('boltops', 'boltops.helper', owner._MODULE):
+        assert isinstance(sys.modules[name].__loader__, owner._FrozenSourceLoader)
+    second = owner.prepare()
+    assert first.module is second.module and first.function is second.function
+    args = dict.fromkeys(inspect.signature(_plain_entry).parameters)
+    args['hidden_states'] = torch.tensor([1., 2.])
+    assert first(**args).tolist() == second(**args).tolist() == [2., 4.]
+    monkeypatch.setitem(sys.modules, owner._MODULE, ModuleType(owner._MODULE))
+    with pytest.raises(RuntimeError, match='owner changed'):
+        owner.prepare()
+
+
+def test_inactive_verified_package_can_bind_again(lazy_package):
+    import gc
+
+    first = owner.prepare()
+    module = first.module
+    del first
+    gc.collect()
+    assert owner._live_identity() is None
+    assert owner.prepare().module is module
+
+
+def test_first_bind_rechecks_helper_source_and_restores_finder(lazy_package, monkeypatch):
+    entry = lazy_package.parent / 'fused_moe' / 'triton' / 'fused_moe.py'
+    entry.write_text('from boltops.helper import scale\n' + entry.read_text())
+    assert owner.identity_files()
+    original = owner.import_module
+
+    def load(name):
+        # The source can change after the package scan but before import.
+        lazy_package.write_text('def scale(x): return x * 3\n')
+        return original(name)
+
+    monkeypatch.setattr(owner, 'import_module', load)
+    previous = list(sys.meta_path)
+    with pytest.raises(RuntimeError, match='BoltOps source changed'):
+        owner.prepare()
+    assert previous == sys.meta_path
+    assert 'boltops.helper' not in sys.modules and owner.active_identity_healthy()
+
+
 @pytest.mark.parametrize('package', [False, True])
 def test_sourceless_module_is_not_admitted(lazy_package, tmp_path, package):
     import py_compile
@@ -1086,7 +1168,7 @@ def test_late_import_guard_rejects_unregistered_code(lazy_package, change):
 
 
 def test_ignore_unrelated_bytecode_and_preserve_entry_path_check(dispatcher_module, tmp_path):
-    module = sys.modules[owner._MODULE]
+    module = dispatcher_module
     module.fused_experts_impl = _plain_entry
     assert owner.identity_files()
     (tmp_path / 'boltops' / 'ignored.pyc').touch()

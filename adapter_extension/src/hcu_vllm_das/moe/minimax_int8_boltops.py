@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from threading import RLock
 from types import CodeType, MappingProxyType, UnionType
 from typing import Union, get_args, get_origin
 from weakref import WeakSet
@@ -23,6 +24,7 @@ from .int8_identity import FrozenFiles
 
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 _ACTIVE = WeakSet()
+_BIND_LOCK = RLock()
 _FAILED_IDENTITY = None
 _VERIFIED_CACHES = {}
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
@@ -92,6 +94,19 @@ def _package_files(root):
     return MappingProxyType(files)
 
 
+def _reject_unverified_imports(identity=None):
+    # Cached modules bypass meta_path. An inactive, previously bound model
+    # may have left verified Python modules in this process.
+    for name, module in sys.modules.copy().items():
+        if module is None or not (name == 'boltops' or name.startswith('boltops.')):
+            continue
+        loader = getattr(module, '__loader__', None)
+        if (identity is not None and isinstance(loader, _FrozenSourceLoader)
+                and loader.identity is identity and loader.pid == os.getpid()):
+            continue
+        raise RuntimeError(f'{name} already imported before verified BoltOps binding')
+
+
 def _capture_package():
     root = _package_root()
     if root is None:
@@ -100,12 +115,7 @@ def _capture_package():
     identity = FrozenFiles.capture(files) if files else None
     if identity is not None:
         identity.validate()
-        # import_module reuses cached code even if the files at the same
-        # paths were replaced. Check the entire package once, including
-        # helpers imported while we were freezing the on-disk identity.
-        for name, module in sys.modules.copy().items():
-            if module is not None and (name == 'boltops' or name.startswith('boltops.')):
-                raise RuntimeError(f'{name} already imported before BoltOps identity was frozen')
+        _reject_unverified_imports()
     return root, files, identity
 
 
@@ -201,6 +211,7 @@ class _FrozenSourceLoader(SourceFileLoader):
     def __init__(self, name, path, identity):
         super().__init__(name, path)
         self.identity = identity
+        self.pid = os.getpid()
 
     def get_code(self, fullname):
         global _FAILED_IDENTITY
@@ -216,11 +227,13 @@ class _FrozenSourceLoader(SourceFileLoader):
 
 
 class _LazyImports:
+    binding = None
+
     def find_spec(self, fullname, path=None, target=None):
         global _FAILED_IDENTITY
-        if not fullname.startswith('boltops.'):
+        if fullname != 'boltops' and not fullname.startswith('boltops.'):
             return None
-        identity = _live_identity()
+        identity = self.binding or _live_identity()
         if identity is None:
             return None
         spec = PathFinder.find_spec(fullname, path, target)
@@ -474,6 +487,11 @@ class PreparedFallback:
 
 
 def prepare():
+    with _BIND_LOCK:
+        return _prepare_locked()
+
+
+def _prepare_locked():
     root, files, identity = _discovery()
     if identity is None or root is None:
         raise RuntimeError('MiniMax INT8 EP8 requires one readable, stable BoltOps package '
@@ -482,10 +500,31 @@ def prepare():
     _require_healthy(identity)
     if root != _package_root():
         raise RuntimeError('MiniMax BoltOps package changed; restart the process')
-    # Recheck at first use, before importing any vendor code. Avoid hashing the
-    # entire package for every layer of the same model.
-    if _live_identity() is not identity:
-        _validate_identity(identity)
+    live = next((item for item in _ACTIVE if item.pid == os.getpid()), None)
+    if live is not None:
+        if (live.identity is not identity or _LAZY_IMPORTS not in sys.meta_path
+                or sys.modules.get(_MODULE) is not live.module
+                or getattr(live.module, 'fused_experts_impl', None) is not live.function):
+            raise RuntimeError('MiniMax BoltOps fallback owner changed; restart the process')
+        return _bind_entry(root, files, identity)
+
+    # Registration and expert construction can be far apart. Install the
+    # source guard before checking for intervening imports, including __init__.
+    _validate_identity(identity)
+    _LAZY_IMPORTS.binding = identity
+    installed = _LAZY_IMPORTS not in sys.meta_path
+    if installed:
+        sys.meta_path.insert(0, _LAZY_IMPORTS)
+    try:
+        _reject_unverified_imports(identity)
+        return _bind_entry(root, files, identity)
+    finally:
+        _LAZY_IMPORTS.binding = None
+        if installed and _live_identity() is None and _LAZY_IMPORTS in sys.meta_path:
+            sys.meta_path.remove(_LAZY_IMPORTS)
+
+
+def _bind_entry(root, files, identity):
     try:
         module = import_module(_MODULE)
     except ImportError as error:
@@ -505,7 +544,5 @@ def prepare():
         _MODULE + '.fused_experts_impl', module.__file__,
     )
     prepared = PreparedFallback(module, function, os.getpid(), options, identity, dispatcher)
-    if _LAZY_IMPORTS not in sys.meta_path:
-        sys.meta_path.insert(0, _LAZY_IMPORTS)
     _ACTIVE.add(prepared)
     return prepared
