@@ -28,6 +28,8 @@ _MARKER = "_hcu_deepep_ht_sm_applied"
 _WRAPPER = "_hcu_deepep_ht_sm_wrapper"
 _QUANT_MARKER = "_hcu_deepep_ht_per_token_quant_applied"
 _QUANT_WRAPPER = "_hcu_deepep_ht_per_token_quant_wrapper"
+_EMPTY_SENDER_MARKER = "_hcu_deepep_ht_empty_sender_applied"
+_EMPTY_SENDER_WRAPPER = "_hcu_deepep_ht_empty_sender_wrapper"
 
 
 class DeepEPHTSMCompatibilityError(RuntimeError):
@@ -184,8 +186,9 @@ def apply_ht_per_token_quant_to_module(module: ModuleType) -> bool:
                 quant_config,
                 True,
             )
-            expert_x_scale = None
-            if expert_x.numel() != 0:
+            # The core receiver also requantizes non-block inputs unless
+            # deferred. Keep the transported scales for pre-quantized tokens.
+            if not has_scales and expert_x.numel() != 0:
                 expert_x, expert_x_scale = module.moe_kernel_quantize_input(
                     expert_x,
                     a1_scale,
@@ -218,6 +221,66 @@ def apply_ht_per_token_quant_to_module(module: ModuleType) -> bool:
     setattr(receiver, _QUANT_WRAPPER, True)
     cls._receiver = receiver
     setattr(module, _QUANT_MARKER, True)
+    return True
+
+
+def apply_ht_empty_sender_fix_to_module(module: ModuleType) -> bool:
+    """Normalize empty-sender top-k tensor storage in DeepEP HT prepare_async.
+
+    Under PCP/EP (and MTP), an empty slice/expand can keep a non-null storage
+    pointer while its freshly allocated counterpart has a null pointer. DeepEP
+    HT asserts that topk_ids and topk_weights agree on nullness even when this
+    rank sends zero tokens (it still participates in peer combine).
+    """
+    if not isinstance(module, ModuleType) or module.__name__ != HT_PREPARE_MODULE:
+        raise DeepEPHTSMCompatibilityError(
+            f"DeepEP HT empty-sender fix requires module {HT_PREPARE_MODULE}"
+        )
+    cls = getattr(module, "DeepEPHTPrepareAndFinalize", None)
+    if not isinstance(cls, type):
+        raise DeepEPHTSMCompatibilityError(
+            f"{HT_PREPARE_MODULE}.DeepEPHTPrepareAndFinalize is unavailable"
+        )
+    orig_prepare = getattr(cls, "prepare_async", None)
+    if not callable(orig_prepare):
+        raise DeepEPHTSMCompatibilityError(
+            f"{HT_PREPARE_MODULE}.DeepEPHTPrepareAndFinalize.prepare_async is unavailable"
+        )
+    if getattr(module, _EMPTY_SENDER_MARKER, False) and getattr(
+        orig_prepare, _EMPTY_SENDER_WRAPPER, False
+    ):
+        return False
+
+    @functools.wraps(orig_prepare)
+    def prepare_async(
+        self,
+        a1,
+        topk_weights,
+        topk_ids,
+        num_experts,
+        expert_map,
+        apply_router_weight_on_input,
+        quant_config,
+        defer_input_quant=False,
+    ):
+        if _flag(_MASTER_SWITCH, default=True) and topk_ids.size(0) == 0:
+            topk_ids = topk_ids.new_empty(topk_ids.shape)
+            topk_weights = topk_weights.new_empty(topk_weights.shape)
+        return orig_prepare(
+            self,
+            a1,
+            topk_weights,
+            topk_ids,
+            num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            quant_config,
+            defer_input_quant,
+        )
+
+    setattr(prepare_async, _EMPTY_SENDER_WRAPPER, True)
+    cls.prepare_async = prepare_async
+    setattr(module, _EMPTY_SENDER_MARKER, True)
     return True
 
 
@@ -393,3 +456,19 @@ def apply_ht_per_token_quant(module: ModuleType | None = None) -> bool:
     else:
         target = module
     return apply_ht_per_token_quant_to_module(target)
+
+
+def apply_ht_empty_sender_fix(module: ModuleType | None = None) -> bool:
+    if module is None:
+        try:
+            target = import_module(HT_PREPARE_MODULE)
+        except ModuleNotFoundError as exc:
+            if _is_missing_deep_ep(exc):
+                logger.debug(
+                    "Optional deep_ep package is unavailable; skipping DeepEP HT empty-sender fix"
+                )
+                return False
+            raise
+    else:
+        target = module
+    return apply_ht_empty_sender_fix_to_module(target)
