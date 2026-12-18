@@ -6,6 +6,32 @@ from collections import Counter
 
 class QuantizationAuditWorker:
 
+    def qwen4_kv_capacity(self, prompt_tokens=8192, output_tokens=1024):
+        """Describe rank-local cache pools without touching model/cache tensors."""
+        import torch
+        from vllm.distributed import get_tp_group
+        from .cache_capacity import describe_cache_capacity
+
+        runner = self.model_runner
+        report = describe_cache_capacity(
+            self.vllm_config, runner.kv_cache_config,
+            prompt_tokens, output_tokens,
+        )
+        report["tp_rank"] = get_tp_group().rank_in_group
+        report["torch_allocated_bytes"] = torch.cuda.memory_allocated()
+        report["torch_reserved_bytes"] = torch.cuda.memory_reserved()
+        report["engram_cpu_offload"] = bool(
+            self.vllm_config.engram_config.cpu_offload)
+        report["enforce_eager"] = self.vllm_config.model_config.enforce_eager
+        manager = getattr(runner, "cudagraph_manager", None)
+        report["cudagraph_mode"] = str(self.vllm_config.compilation_config.cudagraph_mode)
+        report["capture_complete"] = bool(getattr(manager, "_graphs_captured", False))
+        report["captured_graph_count"] = len(getattr(manager, "graphs", {}))
+        import os
+        report["gfx936_qsa_profile"] = os.getenv("HCU_QWEN4_GFX936_QSA_PROFILE", "0")
+        report["gfx936_tp2_head"] = os.getenv("HCU_QWEN4_GFX936_TP2_HEAD", "0")
+        return report
+
     def qwen4_target_draft_pairs_export(self):
         from .low_latency_target_draft_pair_diagnostic import export
         return export()
@@ -181,7 +207,76 @@ class QuantizationAuditWorker:
             "prefill_graph_manager": type(getattr(speculator, "prefill_cudagraph_manager", None)).__name__,
             "advance_draft_positions": getattr(speculator, "advance_draft_positions", None),
         }
+        from vllm.distributed import get_tp_group
+        communicator = get_tp_group().device_communicator
+        communication = {"class": type(communicator).__name__}
+        for key in ("use_custom_allreduce", "use_aiter_allreduce"):
+            communication[key] = bool(getattr(communicator, key, False))
+        for key in ("aiter_ar_comm", "ca_comm", "qr_comm", "pynccl_comm"):
+            backend = getattr(communicator, key, None)
+            communication[key] = None if backend is None else {
+                "class": type(backend).__name__,
+                "disabled": bool(getattr(backend, "disabled", True)),
+            }
+        if draft_decode is not None:
+            manager = getattr(speculator, "decode_cudagraph_manager", None)
+            draft_decode["capture_complete"] = bool(getattr(manager, "_graphs_captured", False))
+            draft_decode["captured_graph_count"] = len(getattr(manager, "graphs", {}))
         return {
+            "communication": communication,
+            "gfx936_qsa_indexer_buckets": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_qsa_indexer"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_qsa_indexer" in sys.modules else None
+            ),
+            "gfx936_qsa_precomputed_bounds": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_qsa_prefill"].precomputed_bounds_audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_qsa_prefill" in sys.modules else None
+            ),
+            "gfx936_qsa_flash_attention": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_qsa_flash_attn"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_qsa_flash_attn" in sys.modules else None
+            ),
+            "gfx936_gdn_output": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_gdn_output"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_gdn_output" in sys.modules else None
+            ),
+            "gfx936_hc_prefill": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_hc_prefill"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_hc_prefill" in sys.modules else None
+            ),
+            "gfx936_qsa_const_split": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_qsa_prefill"].const_split_audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_qsa_prefill" in sys.modules else None
+            ),
+            "gfx936_int8_dense": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_int8_dense"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_int8_dense" in sys.modules else None
+            ),
+            "gfx936_int8_dense_modules": sum(
+                type(getattr(getattr(layer, "scheme", None), "kernel", None)).__name__
+                == "Gfx936DecodeInt8Kernel"
+                for _, model in models for layer in model.modules()
+            ),
+            "gfx936_bf16_head_dispatch": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_head"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_head" in sys.modules else None
+            ),
+            "gfx936_bf16_head_modules": sum(
+                bool(getattr(layer, "_hcu_gfx936_bf16_head_buckets", False))
+                for _, model in models for layer in model.modules()
+            ),
+            "gfx936_hc_dispatch": (
+                sys.modules["hcu_vllm_das.qwen4.low_latency_gfx936_hc"].audit()
+                if "hcu_vllm_das.qwen4.low_latency_gfx936_hc" in sys.modules else None
+            ),
+            "gfx936_hc_fusion_modules": sum(
+                bool(getattr(layer, "_hcu_gfx936_hc_fusion", False))
+                for _, model in models for layer in model.modules()
+            ),
+            "gfx936_shared_silu_modules": sum(
+                hasattr(layer, "_hcu_shared_silu_original")
+                for _, model in models for layer in model.modules()
+            ),
             "draft_decode": draft_decode,
             "decode_fusions": {
                 "dense_int8": sum(
