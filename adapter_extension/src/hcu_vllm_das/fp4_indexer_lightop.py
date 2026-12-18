@@ -591,7 +591,11 @@ def execute(layer, hidden, query, weights):
                 else:
                     wide = logits.shape[1] > 32768
                     compact = False
-                    if wide and logits.shape[0] >= 2 and layer.topk_tokens == 512:
+                    master = __import__('os').environ.get(
+                        'VLLM_HCU_USE_CUSTOM_OPS', '1').strip().lower()
+                    if (master not in ('0', 'false', 'no', 'off') and wide
+                            and logits.shape[0] >= 2
+                            and layer.topk_tokens == 512):
                         kernel = optional_adapter_module(
                             'hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
                         compact = kernel is not None and kernel.select_wide_prefill_topk(

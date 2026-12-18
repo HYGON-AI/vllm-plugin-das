@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the Plugin's FP4 execute loop without Torch or a checkout of Adapter."""
 import ast
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -18,7 +19,8 @@ class Tra169WidePrefillDispatchTests(unittest.TestCase):
         execute = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'execute')
         cls.code = compile(ast.Module(body=[execute], type_ignores=[]), str(FP4_LIGHTOP), 'exec')
 
-    def run_prefill(self, width, budget, pages, *, k=512, wide_ok=True, candidate=False):
+    def run_prefill(self, width, budget, pages, *, k=512, wide_ok=True,
+                    candidate=False, custom_ops=True):
         capacity = budget * 1024**2 // (4 * max(width, 32768))
         total = capacity + 1
         layer = SimpleNamespace(
@@ -48,10 +50,20 @@ class Tra169WidePrefillDispatchTests(unittest.TestCase):
         )
         exec(self.code, ns)
         with patch.dict(sys.modules, {'tra169_test.v41_indexer': SimpleNamespace(_select=fallback)}):
-            ns['execute'](layer, MagicMock(shape=(total, 1)), MagicMock(), MagicMock())
+            with patch.dict(os.environ, {
+                    'VLLM_HCU_USE_CUSTOM_OPS': '1' if custom_ops else '0'}):
+                ns['execute'](layer, MagicMock(shape=(total, 1)), MagicMock(), MagicMock())
         self.assertEqual(provider.prefill.call_count, 2)
         self.assertEqual(ns['_zero_starts'].call_count, 2)
         return wide, fallback, scores
+
+    def test_master_switch_disables_fp4_wide_topk(self):
+        wide, fallback, scores = self.run_prefill(
+            524288, 128, None, custom_ops=False)
+        wide.assert_not_called()
+        self.assertEqual(fallback.call_count, 2)
+        for logits in scores:
+            logits.masked_fill_.assert_called_once()
 
     def test_real_chunk_loop_masks_only_declined_wide_rows(self):
         for budget in (32, 128):
