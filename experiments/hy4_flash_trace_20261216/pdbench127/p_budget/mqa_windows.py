@@ -27,6 +27,33 @@ def category(event):
     return next((family for symbol,family in SYMBOLS if symbol in event['name']),'other')
 
 
+def preparation(launches, first):
+    """Measure the observed same-stream prefix including all work before scoring.
+
+    The CPU wait for a copy may overlap previously submitted device work.
+    Never treat this span as an additive estimate of the cost of packing.
+    """
+    stream = first['tid']
+    events = [(e,a) for e,a in launches if e['tid']==stream and e['ts']<first['ts']]
+    check(events,'missing attention prefix')
+    copies = [(e,a) for e,a in events if e.get('cat')=='gpu_memcpy' and
+              (e.get('args',{}).get('kind')=='DtoH' or 'DtoH' in e['name'])]
+    spans = [(e['ts'], min(first['ts'],e['ts']+e['dur'])) for e,_ in events]
+    end = start = spans[0][0]
+    gap = largest = 0
+    for a,b in spans:
+        gap += max(0,a-end)
+        largest = max(largest,a-end)
+        end = max(end,b)
+    gap += max(0,first['ts']-end)
+    largest = max(largest,first['ts']-end)
+    return dict(prefix_ms=(first['ts']-start)/1000, prefix_gap_ms=gap/1000,
+                prefix_max_gap_ms=largest/1000,
+                dtoh_count=len(copies),dtoh_bytes=sum(e['args']['bytes'] for e,_ in copies),
+                dtoh_device_ms=sum(e['dur'] for e,_ in copies)/1000,
+                dtoh_api_ms=sum(a['dur'] for _,a in copies)/1000)
+
+
 def rank_data(path):
     rank = int(re.search(r'_rank(\d+)\.',path.name)[1])
     with gzip.open(path) as stream:
@@ -86,13 +113,26 @@ def rank_data(path):
         totals['overlap']=max(0.0,raw+totals['gap']-totals['span'])
         totals['first_lead']=first['ts']-api['ts']
         observations.append(dict(rank=rank,step=step,req=req,tokens=tokens,layer=layer,calls=n,
-                            first_us=first['ts'],end_us=end,
+                            first_us=first['ts'],end_us=end, **preparation(launches,first),
                             **{k:totals[k]/1000 for k in METRICS}))
     sparse = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41]
     check([(r['step'],r['layer']) for r in observations]==
           [(j,i) for j in range(len(steps)) for i in sparse],
           'sparse scoring sites differ from the 42-layer W4A8 model')
     return trace['baseTimeNanoseconds'],[e['name'] for e in timeline],observations
+
+
+def prefix_report(all_ranks):
+    """Keep per-step, per-rank data so a late worker is visible in the output."""
+    for rank, rows in sorted(all_ranks.items()):
+        for step in sorted({r['step'] for r in rows}):
+            batch=[r for r in rows if r['step']==step]
+            totals={k:sum(r[k] for r in batch) for k in
+                    ('prefix_ms','prefix_gap_ms','dtoh_count','dtoh_bytes','dtoh_device_ms',
+                     'dtoh_api_ms','span','gap','calls','deepgemm','aiter')}
+            yield dict(rank=rank,step=step,req=batch[0]['req'],tokens=batch[0]['tokens'],
+                       **totals,max_gap_ms=max(r['prefix_max_gap_ms'] for r in batch),
+                       dtoh_layers=' '.join(str(r['layer']) for r in batch if r['dtoh_count']))
 
 
 def review(src,out):
@@ -127,7 +167,7 @@ def review(src,out):
                        **{k:sum(r[k] for r in rows) for k in ['calls']+METRICS[:-1]},
                        **{k+'_mean':mean(r[k] for r in rows) for k in ('start_spread','end_spread','first_lead')}))
     out.mkdir(parents=True, exist_ok=True)
-    for key,rows in [('samples',samples),('layers',aligned),('ranks',[x for rows in all_ranks.values() for x in rows]),('files',files)]:
+    for key,rows in [('samples',samples),('prefix',list(prefix_report(all_ranks))),('layers',aligned),('ranks',[x for rows in all_ranks.values() for x in rows]),('files',files)]:
         with (out/(key+'.csv')).open('w') as h:
             w=csv.DictWriter(h,fieldnames=list(rows[0]))
             w.writeheader()
