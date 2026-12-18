@@ -7,10 +7,21 @@ import torch
 
 from hcu_vllm_das.qwen4_dmtp import (
     _allow_private_ring,
+    _draft_windows,
     _mask_ring_overwrites,
     _ring_blocks_per_req,
     _ring_page_table,
 )
+
+
+@pytest.mark.parametrize("limit,expected", [(None, None), ("0", None), ("2048", 2048)])
+def test_full_layer_window(monkeypatch, limit, expected):
+    key = "VLLM_HCU_DMTP_FULL_LAYER_RING_WIN"
+    if limit is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, limit)
+    assert _draft_windows([2048, None, 4096]) == [2048, expected, 4096]
 
 
 @pytest.mark.parametrize("override", [None, "0", "1"])
@@ -30,7 +41,7 @@ def test_prefix_reuse_requires_core_owned_draft_pages(monkeypatch, override):
 
 @pytest.mark.parametrize("windows", [(4096, None), (None, 4096), (2048, None)])
 def test_shared_ring_covers_last_request(windows):
-    stride = _ring_blocks_per_req(windows, 256, 2048)
+    stride = _ring_blocks_per_req(windows, 256)
     assert stride == (18 if 4096 in windows else 10)
     table = _ring_page_table(2, 1026, stride, "cpu")
     for req in range(2):

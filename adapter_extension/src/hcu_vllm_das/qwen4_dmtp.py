@@ -35,9 +35,16 @@ def _allow_private_ring(cache_config):
     )
 
 
-def _ring_blocks_per_req(windows, block_size, full_window):
+def _draft_windows(windows):
+    # Truncating full attention is an explicit approximation, independent
+    # of prefix reuse and the physical owner of each layer's KV.
+    limit = int(os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "0"))
+    return [limit if w is None and limit > 0 else w for w in windows]
+
+
+def _ring_blocks_per_req(windows, block_size):
     # One shared page table requires the same physical stride for every layer.
-    largest = max((full_window if w is None else w for w in windows), default=0)
+    largest = max((w for w in windows if w is not None), default=0)
     return (max(0, largest) + block_size - 1) // block_size + 2
 
 
@@ -67,6 +74,36 @@ def _is_qwen4_dmtp_draft_config(hf_config: Any) -> bool:
     return bool(dc.get("use_hc", False) and dc.get("mtp_prefix", False))
 
 
+def _has_native_mtp_prefix(spec):
+    if spec.method != "dflash":
+        return False
+    target = getattr(spec.target_model_config, "hf_config", None)
+    draft = getattr(spec.draft_model_config, "hf_config", None)
+    return (
+        getattr(target, "model_type", None) in ("qwen4_exp", "qwen4_moe")
+        and _is_qwen4_dmtp_draft_config(draft)
+    )
+
+
+def _patch_dmtp_prefix_dependency():
+    from functools import wraps
+
+    from vllm.config.speculative import SpeculativeConfig
+
+    original = SpeculativeConfig.needs_eagle_block_drop
+    if getattr(original, "_hcu_dmtp_prefix", False):
+        return
+
+    @wraps(original)
+    def needs_eagle_block_drop(self):
+        # Stage 1 shifts IDs left. Let Core hash token p+1 or drop the
+        # trailing match when lookahead hashes are unavailable.
+        return _has_native_mtp_prefix(self) or original(self)
+
+    needs_eagle_block_drop._hcu_dmtp_prefix = True
+    SpeculativeConfig.needs_eagle_block_drop = needs_eagle_block_drop
+
+
 def _patch_qwen4_config_verification() -> None:
     from vllm.model_executor.models.config import (
         Qwen4ExpForConditionalGenerationConfig,
@@ -85,6 +122,14 @@ def _patch_qwen4_config_verification() -> None:
             and spec_config.draft_model_config is not None
             and _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
         ):
+            if (
+                vllm_config.cache_config.enable_prefix_caching
+                and spec_config.disable_eagle_block_drop
+            ):
+                raise ValueError(
+                    "Qwen4 DMTP prefix caching requires disable_eagle_block_drop=False "
+                    "to protect Native MTP's next-token dependency"
+                )
             # Temporarily hide speculative_config while running the rest of
             # Qwen4Exp's verification (PP/PLE/MRoPE checks), then restore.
             vllm_config.speculative_config = None
@@ -499,22 +544,12 @@ def _build_qwen4_dmtp_draft_classes():
                     draft_cache_config.cache_dtype = os.environ.get(
                         "VLLM_HCU_QWEN4_DMTP_KV_DTYPE", "auto"
                     )
-            full_layer_ring_win = int(
-                os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "2048")
-            )
-            effective_ring_win = (
-                sliding_window
-                if sliding_window is not None
-                else (full_layer_ring_win if full_layer_ring_win > 0 else None)
-            )
             self._use_self_managed_kv = (
                 self._use_fp8_e5m2_attn
                 and self._fp8_attn_mod is not None
-                and effective_ring_win is not None
+                and sliding_window is not None
                 and _allow_private_ring(cache_config)
             )
-            if self._use_self_managed_kv and self.sliding_window is None:
-                self.sliding_window = effective_ring_win
             self._ring_block_size = _RING_BLOCK_SIZE
             self._ring_blocks_per_req = ring_blocks_per_req
             self._self_k_cache: torch.Tensor | None = None
@@ -898,14 +933,11 @@ def _build_qwen4_dmtp_draft_classes():
             # layer 40 (model.layers.40.self_attn.attn) without static_forward_context collision.
             dflash_start_id = start_layer_id + 1
             full_ids = set(dc.get("full_attention_layer_ids", []))
-            windows = [
+            windows = _draft_windows([
                 None if i in full_ids else _resolve_layer_attention(self.config, i)[0]
                 for i in range(self.config.num_hidden_layers)
-            ]
-            ring_blocks = _ring_blocks_per_req(
-                windows, _RING_BLOCK_SIZE,
-                int(os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "2048")),
-            )
+            ])
+            ring_blocks = _ring_blocks_per_req(windows, _RING_BLOCK_SIZE)
             self.layers = nn.ModuleList(
                 [
                     Qwen4DMTPDecoderLayer(
@@ -1896,6 +1928,7 @@ def install_qwen4_dmtp() -> None:
         return
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
+    _patch_dmtp_prefix_dependency()
     _patch_qwen4_config_verification()
     _patch_qwen4_target_aux_hidden_states()
     _patch_dflash2_model_and_speculator()
