@@ -4,7 +4,8 @@ set -euo pipefail
 case "${1:-}" in
     --help)
         cat <<'EOF'
-Start the single-node Step5 DeepEP / WASP128 prefill service.
+Start the standalone single-node Step5 DeepEP / WASP128 prefill benchmark.
+This profile does not configure Mooncake KV transfer.
 
 Required environment:
   STEP5_MODEL_DIR        Step5 Channel-FP8 model
@@ -91,6 +92,7 @@ command=("$python" -m vllm.entrypoints.cli.main serve "$model"
     --additional-config '{"hcu":{"hcu_flash_attn_mode":"cutlass"}}' --api-server-count 1)
 
 if [[ "${1:-}" == --dry-run ]]; then
+    printf 'Standalone prefill benchmark (Mooncake KV transfer disabled)\n' >&2
     printf '%s\n' "$comm"
     printf '%q ' "${command[@]}"
     printf '\n'

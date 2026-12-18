@@ -65,7 +65,12 @@ command=(vllm serve "$MODEL_DIR" --tokenizer "$TOKENIZER_DIR" --served-model-nam
   --compilation-config "$STEP5_COMPILATION_CONFIG" --limit-mm-per-prompt '{"image":0}'
   --worker-extension-cls vllm_hcu.v1.step5_source_identity.Step5SourceIdentityExtension
   "${phase[@]}" "${role[@]}")
-if [[ "$dry_run" == 1 ]]; then printf '%q ' "${command[@]}"; printf '\n'; exit 0; fi
+if [[ "$dry_run" == 1 ]]; then
+  printf 'Standalone %s benchmark (Mooncake KV transfer disabled)\n' "$mode" >&2
+  printf '%q ' "${command[@]}"
+  printf '\n'
+  exit 0
+fi
 [[ -r "$MODEL_DIR/config.json" && -r "$TOKENIZER_DIR/tokenizer.json" ]] || { echo 'Model or tokenizer missing' >&2; exit 2; }
 mkdir -p "$cache_base" "$TRITON_CACHE_DIR"
 exec 9>"$cache_base/service.lock"
