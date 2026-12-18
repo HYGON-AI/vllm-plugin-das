@@ -24,17 +24,21 @@ for bucket in 256k 1m; do
 done
 ```
 
+另外运行 `python3 -B p_budget/dg_mqa_replay.py "$VARIANTS" "$WHEEL"`，其中 WHEEL 是原始 ef0832 wheel 的完整路径。回放提取两个实际候选的 Python 前向打分段、FP8 量化、Top511 和索引展开逻辑，通过 wheel 的原始 Python 封装调用 CPU 替身。覆盖多段、乱序物理页、共享前缀、部分尾部、无效行、FULL 和 PIECEWISE、捕获及非 PCP。检查 16 头路径与 32 头补零路径的输出，无法验证实际设备上的 FP8 指令、舍入、驱动和耗时。
+
+候选目录使用 ef0832_v2 后缀。独立 PID 日志与按 rank 检查内核的 trace 分开保存，避免依赖插件的 info_once 日志过滤设置。
+
 ## 节点可用后验证
 
 先把两棵新目录原样放入原共享挂载目录的 variants 下。启动器在 127 专用工作区运行，沿用已有的控制脚本、部署锁、节点预约和停止检查。客户 kit 与请求体保持原样。先在空闲容器内跑精度和速度对比。新算子和 AITER 分别预热三次，按随机次序交替计时，检查完整 Top511、零长度、页界、尾部和污染页表。出现差异保留失败记录，先定位数值原因。
 
 ```bash
 N=/model_copy/chenhw5_hy4_night_20261216
-SOURCE="$N/variants/p_dgmqa_256k_ef0832/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/indexpool_deepgemm.py"
+SOURCE="$N/variants/p_dgmqa_256k_ef0832_v2/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/indexpool_deepgemm.py"
 python3 -Bu p_budget/check_dg_mqa.py "$SOURCE" --device 0 --repeat 7 > dg_micro.jsonl
 ```
 
-回到 127 主机对应控制目录。先单独预检，再按 256K、1M 顺序各自起服务，单次只运行一个角色。脚本会检查独立预热与正式输出、16 个 worker 激活日志及单独的诊断 trace。检查预热的编译、缓存和延迟记录后再采信测量结果。出现 AITER 残留或缺失原生 kernel 时排查，不纳入新路径成绩。客户验收另看 kit 的 submission_grade 和精度要求。
+回到 127 主机对应控制目录。先单独预检，再按 256K、1M 顺序各自起服务，单次只运行一个角色。脚本会检查独立预热与正式输出、16 个 worker 的独立 PID、PCP 和 EP 激活记录及单独的诊断 trace。检查预热的编译、缓存和延迟记录后再采信测量结果。出现 AITER 残留或缺失原生 kernel 时排查，不纳入新路径成绩。客户验收另看 kit 的 submission_grade 和精度要求。
 
 ```bash
 python3 -B run_candidate.py p4dmap 256k

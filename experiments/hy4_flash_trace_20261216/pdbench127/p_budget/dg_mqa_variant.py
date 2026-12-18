@@ -37,7 +37,7 @@ def split_hooks(text):
 def build(variants, bucket, plugin):
     base_name, pin = BASES[bucket]
     base = variants / base_name
-    dest = variants / f'p_dgmqa_{bucket}_ef0832'
+    dest = variants / f'p_dgmqa_{bucket}_ef0832_v2'
     if variants.resolve() != variants or dest.is_symlink() or base.is_symlink():
         raise ValueError('unexpected variant path')
     if digest(base / 'inventory.json') != pin:

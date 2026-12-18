@@ -128,7 +128,7 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         ct.require(matched and mls and budget and not (indexed or mqa or tiled or packed_kv),
                    'DeepGEMM MQA requires the matched control')
         bucket='1m' if chunks else '256k'
-        root=ct.N/'variants'/f'p_dgmqa_{bucket}_ef0832'
+        root=ct.N/'variants'/f'p_dgmqa_{bucket}_ef0832_v2'
         pin=Path(__file__).with_name('p_budget').joinpath(f'dg_mqa_{bucket}.sha256').read_text().strip()
     if packed_kv:
         ct.require(matched and mls and budget and not (tiled or indexed or chunks),'need matched KV reference')

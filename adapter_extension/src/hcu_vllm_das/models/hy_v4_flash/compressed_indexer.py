@@ -38,7 +38,7 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
-from .indexpool_deepgemm import resolve_deepgemm, score_deepgemm
+from .indexpool_deepgemm import report_deepgemm, resolve_deepgemm, score_deepgemm
 from .indexpool_scored_prefix import resolve_scored_prefix, score_prefix
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
@@ -262,8 +262,7 @@ class FlashCompressedIndexer(nn.Module):
                 self.logits_budget // width, select_groups,
             )
             if calls:
-                logger.info_once("Flash P16 IndexPool DeepGEMM prefix heads=16 stride=%d rows=%d width=%d",
-                                 cache.stride(0), tokens, width)
+                report_deepgemm(cache.stride(0), tokens, width)
             output[:tokens].copy_(expand_groups(selected, logical, self.ratio, active=live))
             return output
         heads = 32 if self.num_heads <= 32 else 64

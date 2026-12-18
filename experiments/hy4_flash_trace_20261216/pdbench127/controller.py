@@ -221,16 +221,20 @@ def measure(mode,name,bucket,path,proc,owner):
 
 
 def deepgemm_workers(log):
-    expression=re.compile(r'Worker_PCP(\d+)_EP(\d+)\b.*Flash P16 IndexPool DeepGEMM prefix heads=16 stride=(\d+) rows=(\d+) width=(\d+)')
+    expression=re.compile(r'HY4 P DeepGEMM MQA pid=(\d+) pcp=(\d+) ep=(\d+) heads=16 '
+                          r'stride=(\d+) rows=(\d+) width=(\d+)\b')
     hits={}
+    pids={}
     with log.open(errors='replace') as stream:
         for line in stream:
             match=expression.search(line)
             if match:
-                rank,ep,stride,rows,width=map(int,match.groups())
-                require(0<=rank<16 and ep==rank and stride>=8448 and rows>0
+                pid,rank,ep,stride,rows,width=map(int,match.groups())
+                require(pid>0 and 0<=rank<16 and ep==rank and stride>=8448 and rows>0
                         and 0<width<=81920 and width%64==0,'unexpected DeepGEMM source')
-                hits[rank]=dict(stride=stride,rows=rows,width=width)
+                require(pids.setdefault(pid,rank)==rank and hits.get(rank,{}).get('pid',pid)==pid,
+                        'DeepGEMM PID or rank changed')
+                hits[rank]=dict(pid=pid,stride=stride,rows=rows,width=width)
     return hits
 
 
@@ -373,11 +377,11 @@ def run_role(mode,name,buckets,options,hold):
         if options.get('HY4_P_DG_MQA')=='prefix':
             hits=deepgemm_workers(path/'services/p16/server.log')
             save(path/'deepgemm_mqa_active.json',workers=hits,verified=len(hits)==16)
-            require(name=='p' and trial=='p4dmap' and len(hits)==16,
-                    'missing native DeepGEMM MQA evidence on one or more ranks')
             from p_budget.dg_mqa_trace import review as review_dg
             evidence=review_dg(path/'profiles/p16')
             save(path/'deepgemm_mqa_trace.json',**evidence)
+            require(name=='p' and trial=='p4dmap' and len(hits)==16,
+                    'missing native DeepGEMM MQA evidence on one or more ranks')
             require(evidence['verified'],'inspect native DeepGEMM and residual AITER launches')
         if options.get('HY4_COMPACT_TRIAL')=='1':
             require(name=='p' and buckets==['1m'],'compact limited to 1M P')

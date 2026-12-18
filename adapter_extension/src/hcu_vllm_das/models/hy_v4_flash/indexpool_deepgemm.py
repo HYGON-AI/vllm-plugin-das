@@ -5,6 +5,24 @@ import os
 import torch
 
 
+_reported_pid = None
+
+
+def report_deepgemm(stride, rows, width):
+    """Log once per live worker independently of the plugin logger's filters."""
+    global _reported_pid
+    pid = os.getpid()
+    if _reported_pid == pid:
+        return
+    from vllm.distributed import get_ep_group, get_pcp_group
+
+    pcp = get_pcp_group().rank_in_group
+    ep = get_ep_group().rank_in_group
+    print(f"HY4 P DeepGEMM MQA pid={pid} pcp={pcp} ep={ep} heads=16 "
+          f"stride={stride} rows={rows} width={width}", flush=True)
+    _reported_pid = pid
+
+
 def resolve_deepgemm(config, indexer):
     mode = os.getenv("HY4_P_DG_MQA", "off")
     if mode == "off":

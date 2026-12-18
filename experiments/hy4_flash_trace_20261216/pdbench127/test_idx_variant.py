@@ -79,13 +79,19 @@ class TestIndexSelection(unittest.TestCase):
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as tmp:
             log=Path(tmp)/'server.log'
-            lines=[f'(Worker_PCP{i}_EP{i} pid={500+i}) INFO Flash P16 IndexPool DeepGEMM prefix heads=16 stride=2015232 rows=298 width=25920\n'
+            lines=[f'HY4 P DeepGEMM MQA pid={500+i} pcp={i} ep={i} heads=16 stride=2015232 rows=298 width=25920\n'
                    for i in range(16)]
             log.write_text(''.join(lines[:-1]+lines[:1]))
             self.assertEqual(len(rc.ct.deepgemm_workers(log)),15)
             log.write_text(''.join(lines))
             self.assertEqual(len(rc.ct.deepgemm_workers(log)),16)
-            log.write_text(lines[0].replace('EP0','EP1'))
+            log.write_text(lines[0]+lines[1].replace('pid=501','pid=500'))
+            with self.assertRaises(RuntimeError):
+                rc.ct.deepgemm_workers(log)
+            log.write_text(lines[0]+lines[0].replace('pid=500','pid=600'))
+            with self.assertRaises(RuntimeError):
+                rc.ct.deepgemm_workers(log)
+            log.write_text(lines[0].replace('ep=0','ep=1'))
             with self.assertRaises(RuntimeError):
                 rc.ct.deepgemm_workers(log)
 

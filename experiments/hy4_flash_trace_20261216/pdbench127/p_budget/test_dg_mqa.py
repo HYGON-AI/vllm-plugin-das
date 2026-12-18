@@ -102,6 +102,24 @@ class TestMqa(unittest.TestCase):
             self.invoke(0)
         self.assertFalse(self.calls)
 
+    def test_worker_receipt(self):
+        import io
+        import sys
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace as NS
+
+        group=NS(rank_in_group=5)
+        dist=NS(get_pcp_group=lambda:group,get_ep_group=lambda:group)
+        receipt=io.StringIO()
+        with patch.dict(sys.modules,{'vllm.distributed':dist}), patch.object(mod,'_reported_pid',None), \
+                patch.object(os,'getpid',side_effect=[212,212,215]), redirect_stdout(receipt):
+            for _ in range(3):
+                mod.report_deepgemm(2015232,298,25920)
+        lines=receipt.getvalue().splitlines()
+        self.assertEqual(len(lines),2)
+        self.assertIn('pid=212 pcp=5 ep=5 heads=16',lines[0])
+        self.assertIn('pid=215 pcp=5 ep=5 heads=16',lines[1])
+
     def test_disabled(self):
         with patch.dict(os.environ,{'HY4_P_DG_MQA':'off'}):
             self.assertIsNone(mod.resolve_deepgemm(None,None))
