@@ -597,6 +597,56 @@ qualification is not full-model accuracy or performance acceptance.
 
 ## AITER INT8 backend
 
+MiniMax M2.5 Channel-INT8 on gfx936 with linear EP8 can retain the v0.28
+complete BoltOps fallback on a vendor configuration miss. This scoped candidate
+keeps Core loading/routing and does not change the public AITER or
+attention backend, KV precision, prefix caching or Graph configuration. Other
+models/topologies keep the existing Core fallback. See the
+[migration scope and validation boundaries](../skills/upgrading-vllm-hcu-upstream-first/references/minimax-m25-boltops.md).
+With `VLLM_HCU_USE_CUSTOM_OPS=0`, registration skips BoltOps discovery even
+if `minimax_int8_boltops_fallback` is true. Explicit AITER and ASM hits are
+unchanged; misses use Core Triton. The FP32 reduction option is independent.
+Otherwise on gfx936, register INT8 before importing BoltOps or any of its submodules.
+Previously imported code can differ from the files used for the compile key.
+If BoltOps is already imported, unreadable or unstable at registration, the
+shared AITER INT8 backend stays available. Selecting the unavailable fallback
+then fails during expert construction. Check the package and import order,
+then restart the workers in fresh processes, or use
+`--hf-overrides '{"minimax_int8_boltops_fallback":false}'`.
+When available and allowed, the shared compile key includes the frozen BoltOps digest. Only workers using
+the fallback revalidate its files at first use and during compile checks.
+Install BoltOps with Python sources. A standalone executable `.pyc` without
+its source makes the optional fallback unavailable. At first use and during
+compile checks the worker verifies the interpreter's cache against the
+sources, including package initializers and helpers. A matching cache keeps
+the same key. While a fallback is live, an import guard loads deferred
+`boltops.*` Python modules directly from the verified source bytes. There
+is no package scan per token. If stale bytecode is reported, rebuild the
+BoltOps cache from the installed sources and restart the workers.
+A later BoltOps file error leaves the shared AITER health state intact.
+Decorated BoltOps dispatchers must have exactly one default overload. The
+fallback checks its actual Torch schema and refuses a changed dispatcher
+or additional overloads before calling the vendor wrapper.
+
+The historical complete candidate scores 150/164 HumanEval versus the fresh v0.28 baseline's
+152/164; accuracy parity is not accepted. A post-generation exact prefix-repeat
+comparison also fails. Keep this candidate unqualified for release.
+MiniMax uses the original BF16 TP reductions by default. For cold/warm prefix
+consistency, select `--moe-backend aiter` and opt in with
+`--hf-overrides '{"minimax_int8_fp32_reduce":true}'`. This promotes only qualified
+attention/MoE reductions to FP32, independently of the BoltOps fallback, retaining
+BF16 outputs. Switching to `auto` or `triton` restores Core's BF16 reductions even
+if the override is still set. On gfx936, if another extension
+owns either `RowParallelLinear` or `MoERunner`, both MiniMax overrides are skipped
+and AITER INT8 remains available. Requesting FP32 on a qualified MiniMax AITER
+deployment then fails at expert construction and names the conflicting layer.
+gfx938 keeps Core's original row and MoE classes so V4.1 shared-expert and
+WO-B fusion remain eligible. It does not disable prefix caching,
+Graph or E5M2 KV. With FP32 enabled, the December 14 run passed the prefix,
+concurrency and context checks but scored 148/164 (90.2439%) on HumanEval,
+below the previous 150/164 and baseline 152/164. This is not release acceptance;
+see the migration record for separate historical and post-repair evidence.
+
 MiniMax M2.5 Channel INT8 TP8 historical (identity-unbound) HumanEval observation and Triton
 fallback boundaries: [validation record](../docs/validation/vllm033-minimax-m25-int8-tp8.md).
 
@@ -652,7 +702,8 @@ quant config, prepare/finalize and reductions. Preprocessed weights retain the
 official method's default refusal.
 
 Plugin composes native ASM GEMMs with Core quantization/activation semantics.
-A shape/config miss uses the official whole-call Triton fallback, including its
+A shape/config miss outside the scoped MiniMax BoltOps route uses the official
+whole-call Triton fallback, including its
 own quantization and scratch allocation. Native launch failures propagate.
 The extension publishes a content fingerprint for normal/AOT compile factors,
 binding its source, loaded native modules, ASM objects and channel config before

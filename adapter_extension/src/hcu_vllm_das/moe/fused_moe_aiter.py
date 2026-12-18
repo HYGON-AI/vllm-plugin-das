@@ -44,6 +44,7 @@ def _load_aiter_api() -> _AiterApi:
 
     def execute(*, require_asm=False, **arguments):
         output = arguments.pop("output", None)
+        fallback_impl = arguments.pop("fallback_impl", None)
         solution = arguments["moe_config"].solution_type
         if solution != "asm":
             if solution == "ck":
@@ -107,6 +108,7 @@ def _load_aiter_api() -> _AiterApi:
                     )
                 }
             ),
+            implementation=fallback_impl,
         )
 
     return _AiterApi(
@@ -203,8 +205,10 @@ def _triton_fallback(
     global_num_experts: int,
     expert_map: object,
     quant_config: object,
+    implementation: Callable[..., object] | None = None,
 ) -> object:
-    return _load_triton_fallback()(
+    fallback = _load_triton_fallback() if implementation is None else implementation
+    return fallback(
         hidden_states=hidden_states,
         w1=w1,
         w2=w2,
@@ -265,8 +269,9 @@ def apply_aiter_int8_moe(
     required_vendor_solution: str | None = None,
     allow_ep_global_profile: bool = False,
     output: object | None = None,
+    fallback_impl: Callable[..., object] | None = None,
 ) -> object:
-    """Execute a native-layout AITER W8A8 config or official Triton fallback."""
+    """Execute native-layout AITER W8A8 or the prepared whole-call fallback."""
 
     if not bool(getattr(quant_config, "use_int8_w8a8", False)):
         raise ValueError("AITER INT8 MoE requires an INT8 W8A8 quant config")
@@ -451,6 +456,7 @@ def apply_aiter_int8_moe(
             global_num_experts=global_num_experts,
             expert_map=expert_map,
             quant_config=quant_config,
+            implementation=fallback_impl,
         )
 
     # ASM has a second admission check against the actual native stage API.
@@ -486,6 +492,7 @@ def apply_aiter_int8_moe(
         **({"require_asm": True} if required_vendor_solution == "asm" else {}),
         **({"gemm1_limit": clamp_limit} if clamped else {}),
         **({"output": output} if output is not None else {}),
+        **({"fallback_impl": fallback_impl} if fallback_impl is not None else {}),
     )
 
 

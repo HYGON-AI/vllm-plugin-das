@@ -144,7 +144,38 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
              patch.object(torch.cuda, "_lazy_init", forbidden), \
              patch.object(torch.cuda, "current_device", forbidden), \
              patch.object(torch.cuda, "get_device_properties", forbidden):
-            if case == "optional-unavailable":
+            if case in {"RowParallelLinear", "MoERunner"}:
+                from vllm.model_executor.custom_op import op_registry_oot
+                from hcu_vllm_das import minimax_precision as precision
+
+                op_registry_oot[case] = object()
+                before = op_registry_oot.copy()
+                reports = discover()
+                assert all(r.status is ExtensionStatus.ACTIVE for r in reports)
+                assert calls == ["prepare", "register", "later"]
+                assert registry.get_int8_moe_backend("aiter") is not None
+                assert owner.compile_factor().endswith(":no-minimax-oot")
+                with patch.object(precision, "enabled", return_value=False):
+                    owner.check_minimax_fp32_request()
+                with patch.object(precision, "enabled", return_value=True):
+                    with pytest.raises(RuntimeError, match=f"minimax_int8_fp32_reduce.*{case}"):
+                        owner.check_minimax_fp32_request()
+                owner.activate(context)
+                owner.check_health()
+                assert not owner._failure and not owner._unavailable
+                assert op_registry_oot == before
+            elif case == "partial-oot":
+                from hcu_vllm_das import minimax_precision as precision
+                from vllm.model_executor.custom_op import op_registry_oot
+
+                with patch.object(precision.MoERunner, "register_oot", side_effect=failure):
+                    with pytest.raises(ExtensionCommitError):
+                        discover()
+                assert op_registry_oot["RowParallelLinear"] is precision.HcuMiniMaxRowParallelLinear
+                assert calls == ["prepare"] and owner._failure
+                with pytest.raises(ExtensionCommitError):
+                    owner.activate(context)
+            elif case == "optional-unavailable":
                 assert not context.requested_capabilities and not context.requested_extensions
                 reports = discover()
                 unavailable = next(r for r in reports if r.entry_point_name == point.name)
@@ -275,6 +306,16 @@ def test_default_discovery_publishes_without_private_requirements(case, architec
 def test_optional_preparation_failure_keeps_other_backends_available(architecture, error_kind):
     assert _run("optional-unavailable", error_kind, activation="automatic",
                 architecture=architecture)["register_calls"] == 0
+
+
+@pytest.mark.parametrize("layer", ["RowParallelLinear", "MoERunner"])
+@pytest.mark.parametrize("activation", ["automatic", "required", "extension"])
+def test_minimax_oot_conflict_preserves_int8_backend(layer, activation):
+    assert _run(layer, activation=activation, architecture="gfx936")["register_calls"] == 1
+
+
+def test_partial_minimax_oot_registration_is_fatal_even_when_optional():
+    assert _run("partial-oot", activation="automatic", architecture="gfx936")["register_calls"] == 0
 
 
 @pytest.mark.parametrize("phase", ["register", "health"])

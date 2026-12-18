@@ -20,7 +20,14 @@ def digest_file(path):
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         after = os.fstat(stream.fileno())
     stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-    if stamp(before) != stamp(after) or stamp(after) != stamp(path.stat()):
+    # Windows path.stat() may expose creation time as ctime, whereas fstat()
+    # reports change time. Reopen the path just as the INT8 provider does.
+    if os.name == 'nt':
+        with path.open('rb') as current:
+            path_stat = os.fstat(current.fileno())
+    else:
+        path_stat = path.stat()
+    if stamp(before) != stamp(after) or stamp(after) != stamp(path_stat):
         raise RuntimeError('Asset changed during capture: ' + path.name)
     return dict(size=after.st_size, sha256=digest)
 

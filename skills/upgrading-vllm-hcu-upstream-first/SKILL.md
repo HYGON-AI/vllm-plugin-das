@@ -136,6 +136,17 @@ for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
 validated server commands, provider ownership and the evidence to repeat after
 a Core, Adapter, Plugin or DTK upgrade.
 
+For MiniMax M2.5 Channel-INT8 EP8, compare the actual AITER fallback, not just
+the backend name. The v0.28 vendor dispatch uses complete BoltOps Triton MoE;
+Core's v0.33 fallback has different SiLU/INT8 rounding semantics. The scoped
+[BoltOps migration](references/minimax-m25-boltops.md) retains official loading,
+routing. Its prefix repair uses scoped public OOT layers to promote attention
+and final routed-expert TP reductions to FP32 while retaining BF16 outputs;
+do not mistake batch-shape-dependent BF16 reduction drift for KV corruption.
+Keep activation-only diagnostics distinct from a full
+fallback port, and require original-command service/Graph and complete HumanEval
+evidence before accepting the candidate. Kernel agreement alone is insufficient.
+
 ## v0.33 hybrid Mamba prefix caching
 
 For the official v0.33.0 release line, do not use the historical
