@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .tiles import Q4_ROWS
+
 
 @triton.heuristics(
     {
@@ -213,13 +215,7 @@ def fused_sigmoid_gating_delta_rule_update(
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
 
-    assert (
-        B == 1
-        and H == 16
-        and HV == 48
-        and K == V == 128
-        and T in [4, 8, 16, 32, 64, 128]
-    )
+    assert B == 1 and H == 16 and HV == 48 and K == V == 128 and T in Q4_ROWS
     assert q.shape == k.shape and v.shape == (1, T, 48, 128)
     assert q.stride(1) == k.stride(1) == v.stride(1) and q.stride(1) in (10240, 16384)
     assert all(

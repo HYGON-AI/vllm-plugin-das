@@ -14,10 +14,9 @@ import torch
 
 from vllm_hcu.platforms import envs
 
-from .tiles import HEAD
+from .tiles import DRAFT_ROWS, HEAD, Q4_ROWS
 
 logger = logging.getLogger("vllm.hcu.shaobo_qwen35")
-ROWS = (4, 8, 16, 32, 64, 128)
 
 
 @lru_cache(maxsize=128)
@@ -97,12 +96,12 @@ def _draft(spec, stock):
     from .head import argmax
 
     def sample(hidden_states):
-        if spec.use_local_argmax_reduction or hidden_states.shape[0] not in (16, 32):
+        if spec.use_local_argmax_reduction or hidden_states.shape[0] not in DRAFT_ROWS:
             return stock(hidden_states)
         logits = spec.model.compute_logits(hidden_states)
         if (
             logits.ndim == 2
-            and logits.size(0) in (16, 32)
+            and logits.size(0) == hidden_states.shape[0]
             and logits.size(1) == 248320
             and logits.is_cuda
             and logits.is_contiguous()
@@ -125,7 +124,7 @@ def _quant(stock):
             and not args
             and not kwargs
             and x.ndim == 2
-            and x.size(0) in ROWS
+            and x.size(0) in Q4_ROWS
         ):
             result = quant_pair(x)
             if result is not None:
@@ -160,7 +159,7 @@ def _attention(layer, stock):
 
     def forward(positions, hidden_states):
         # Use the stock attention and projection for all unmeasured buckets.
-        if hidden_states.shape[0] not in ROWS:
+        if hidden_states.shape[0] not in Q4_ROWS:
             return stock(positions, hidden_states)
         qkv, _ = layer.qkv_proj(hidden_states)
         q, k, v, g = layer._project_qkv_gate(qkv, positions)

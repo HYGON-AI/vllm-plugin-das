@@ -2,6 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Measured (M,N,K) -> ((BM,BN,BK,warps,stages), split K)."""
 
+# MTP3 verification uses one target token plus three drafts per sequence.
+# Map the captured sequence count to (BV, num_warps).
+GDN_Q4 = {
+    1: (8, 1),
+    2: (64, 4),
+    4: (16, 1),
+    8: (16, 1),
+    16: (16, 1),
+    32: (32, 1),
+    64: (32, 1),
+}
+Q4_ROWS = tuple(4 * requests for requests in GDN_Q4)
+DRAFT_ROWS = (16, 32, 64)
+
 HEAD = {
     1: (16, 64, 128, 4, 1),
     2: (16, 64, 128, 4, 1),

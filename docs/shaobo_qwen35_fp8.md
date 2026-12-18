@@ -1,4 +1,4 @@
-# Shaobo Qwen3.5 channel-FP8 decoding
+# Shaobo Qwen3.5 channel-FP8 serving
 
 This plugin option targets the dense Qwen3.5 text architecture used by Qwen3.8-27B-Channel-FP8. Enable it in the HCU worker environment before startup.
 
@@ -16,8 +16,9 @@ The tested configuration uses gfx946, HcuGPUModelRunnerV2, one rank, compressed-
 
 - Per-instance channel FP8 kernels select measured tiles, Split-K, or the existing HCU backend. The 1771-row QKVZ case duplicates one activation row and scale outside capture, then discards its output.
 - The output gate uses packed QKV and preserves the BF16 rounding steps before per-token quantization.
-- The recurrent path uses direct strided QKV and BA reads only for pure four-token verification. It checks metadata before any state mutation. Mixed requests and prefill retain standard GDN dispatch.
-- The logits processor selects the BF16 head by row count. Greedy MTP uses a two-stage argmax for 16 or 32 rows. Local reduction and probabilistic sampling stay on their existing paths.
+- The recurrent path uses direct strided QKV and BA reads only for pure four-token verification. It checks metadata before any state mutation. The 64-sequence configuration uses 256 target rows, BV 32 and one warp.
+- With 16 to 64 prefill sequences, the plugin gathers FP32 state and zeroes masked rows in a single kernel. It writes the final state to the distinct slots assigned by the metadata builder. Speculative requests in the same step use the existing recurrent operator. The chunk kernels and scheduler stay unchanged. Batches containing ordinary decode requests use the stock GDN core.
+- The logits processor selects the BF16 head by row count. Greedy MTP uses a two-stage argmax for 16, 32 or 64 rows. The 256-row target projection, local reduction and probabilistic sampling stay on their existing paths.
 
 ## Verification
 
@@ -25,6 +26,8 @@ The tested configuration uses gfx946, HcuGPUModelRunnerV2, one rank, compressed-
 python3 -m pytest -q tests/model_executor/test_shaobo_qwen35.py
 ```
 
-Check worker logs for `Shaobo Qwen3.5 plugin bindings` and `shaobo-dispatch`. These records include graph capture. Verify replay in a separate profiler run. A full steady decode step should contain 4 small heads, 48 strided recurrent updates and 268 FP8 projections across stock, tuned and split kernels. Count each split reduction separately. For 16 and 32 requests expect three partial argmax kernels and three combines per full step.
+Check worker logs for `Shaobo Qwen3.5 plugin bindings` and `shaobo-dispatch`. These records include graph capture. Verify replay in a separate profiler run. A full steady decode step should contain 4 vocabulary projections, 48 strided recurrent updates and 268 FP8 projections across stock, tuned and split kernels. Count each split reduction separately. For 16, 32 and 64 requests expect three partial argmax kernels and three combines per full step.
 
-Warm up mixed and decode sizes before timing. Compare fixed-length requests at 1, 2, 4, 8, 16 and 32 concurrent sequences. Keep throughput, TTFT, TPOT, draft acceptance and output checks separate from profiler timings.
+For BS64 set `--max-num-seqs 64 --max-cudagraph-capture-size 256` with MTP3. A full step runs three 64-row draft projections and one native 256-row target projection. Check for `q4 64`, `gate-quant 256` and `draft-argmax 64` dispatch records. Look for `_copy_state` in a separate batched prefill window.
+
+Warm up mixed and decode sizes before timing. Compare fixed-length requests at 1, 2, 4, 8, 16, 32 and 64 concurrent sequences. Keep throughput, TTFT, TPOT, draft acceptance and output checks separate from profiler timings.

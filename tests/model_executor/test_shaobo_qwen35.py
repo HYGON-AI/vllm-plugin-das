@@ -157,7 +157,8 @@ def test_splitk_unmasked_loads_are_in_bounds():
             assert m % tm == n % tn == k % tk == 0
 
 
-def test_attention_keeps_validated_kernel_after_binding(monkeypatch):
+@pytest.mark.parametrize("rows", [4, 256])
+def test_attention_keeps_validated_kernel_after_binding(monkeypatch, rows):
     from vllm_hcu.model_executor.layers.shaobo_qwen35 import quant
 
     kernel = type("ChannelWiseTorchFP8ScaledMMLinearKernel", (), {})()
@@ -174,7 +175,7 @@ def test_attention_keeps_validated_kernel_after_binding(monkeypatch):
         None,
     )
     out = NS(scheme=NS(fp8_linear=kernel), bias=None, tp_size=1)
-    t = torch.empty((4, 6144), device="meta", dtype=torch.bfloat16)
+    t = torch.empty((rows, 6144), device="meta", dtype=torch.bfloat16)
     layer = NS(
         o_proj=out,
         qkv_proj=lambda x: (x, None),
@@ -188,18 +189,20 @@ def test_attention_keeps_validated_kernel_after_binding(monkeypatch):
     kernel.apply_scaled_mm.assert_called_once()
 
 
-def test_q4_passes_packed_ba_and_delegates_mixed(monkeypatch):
+@pytest.mark.parametrize("requests", [2, 32, 64])
+def test_q4_passes_packed_ba_and_delegates_mixed(monkeypatch, requests):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     from vllm_hcu.model_executor.layers.shaobo_qwen35.gdn import packed_forward
 
+    rows = requests * 4
     meta = gdn.GDNAttentionMetadata.__new__(gdn.GDNAttentionMetadata)
     for k, v in {
         "spec_sequence_masks": True,
         "num_prefills": 0,
         "num_decodes": 0,
-        "num_actual_tokens": 8,
-        "num_spec_decodes": 2,
+        "num_actual_tokens": rows,
+        "num_spec_decodes": requests,
     }.items():
         object.__setattr__(meta, k, v)
     monkeypatch.setattr(
@@ -219,15 +222,122 @@ def test_q4_passes_packed_ba_and_delegates_mixed(monkeypatch):
         key_dim=2048,
         value_dim=6144,
         head_v_dim=128,
-        in_proj_qkvz=lambda x: (x.new_empty((8, 16384)), None),
-        in_proj_ba=lambda x: (x.new_empty((8, 96)), None),
+        in_proj_qkvz=lambda x: (x.new_empty((rows, 16384)), None),
+        in_proj_ba=lambda x: (x.new_empty((rows, 96)), None),
         _output_projection=lambda x, z: x,
     )
     old = Mock()
     f = packed_forward(layer, old)
-    x = torch.empty(8, 5120, dtype=torch.bfloat16)
+    x = torch.empty(rows, 5120, dtype=torch.bfloat16)
     f(x)
     object.__setattr__(meta, "num_prefills", 1)
     f(x)
     old.assert_called_once_with(x)
     assert calls == [(16384, 96, 96)]
+
+
+def test_bs64_greedy_draft_and_fallback(monkeypatch):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import head
+
+    logits = Mock(ndim=2, is_cuda=True, dtype=torch.bfloat16)
+    logits.size.side_effect = (64, 248320).__getitem__
+    logits.is_contiguous.return_value = True
+    model = NS(compute_logits=Mock(return_value=logits))
+    spec = NS(use_local_argmax_reduction=False, model=model)
+    stock, reduce = Mock(), Mock()
+    monkeypatch.setattr(head, "argmax", reduce)
+    sample = binding._draft(spec, stock)
+    x = torch.empty(64, 5120, dtype=torch.bfloat16)
+    assert sample(x) is reduce.return_value
+    reduce.assert_called_once_with(logits, 4096, 4)
+    stock.assert_not_called()
+
+    assert sample(x[:63]) is stock.return_value
+    spec.use_local_argmax_reduction = True
+    assert sample(x) is stock.return_value
+    model.compute_logits.assert_called_once_with(x)
+
+
+def test_bs64_per_token_quant_and_fallback(monkeypatch):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import quant
+
+    stock, pair = Mock(), Mock()
+    monkeypatch.setattr(quant, "quant_pair", pair)
+    apply = binding._quant(stock)
+    x = torch.empty(256, 5120, dtype=torch.bfloat16)
+    assert apply(x) is pair.return_value
+    assert apply(x[:252]) is stock.return_value
+    pair.assert_called_once_with(x)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_prefill_keeps_token_order_and_writes_once(monkeypatch, mixed):
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import state
+    from vllm_hcu.model_executor.layers.shaobo_qwen35.gdn import _prefill
+
+    # Distinct rows expose swapped inputs and incorrect reassembly.
+    x = torch.arange(20.0).reshape(-1, 1)
+    out = torch.full_like(x, -1)
+    slots = torch.arange(1, 17)
+    active = slots % 2 == 0
+    pool = object()
+    meta = NS(
+        num_actual_tokens=20 if mixed else 16,
+        spec_sequence_masks=mixed if mixed else None,
+        spec_token_indx=torch.tensor([2, 3, 4, 5]),
+        non_spec_token_indx=torch.tensor([0, 1, *range(6, 20)]),
+        num_spec_decodes=1,
+        spec_state_indices_tensor=torch.ones(1, 4, dtype=torch.int32),
+        num_accepted_tokens=torch.ones(1),
+        spec_query_start_loc=torch.tensor([0, 4]),
+        has_initial_state=active,
+        non_spec_state_indices_tensor=slots,
+        non_spec_query_start_loc=None,
+        prefill_query_start_loc=None,
+        prefill_state_indices=slots,
+        prefill_has_initial_state=active,
+        chunk_indices=None,
+        chunk_offsets=None,
+    )
+    gather, scatter = Mock(), Mock()
+    final = object()
+    monkeypatch.setattr(state, "gather", gather)
+    monkeypatch.setattr(state, "scatter", scatter)
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn, "causal_conv1d_update", lambda x, *a, **kw: x)
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", lambda x, *a, **kw: x)
+    monkeypatch.setattr(
+        gdn, "fused_sigmoid_gating_delta_rule_update", lambda q, **kw: (q + 100, None)
+    )
+    monkeypatch.setattr(
+        gdn, "fused_post_conv_prep", lambda conv_output, **kw: (conv_output,) * 5
+    )
+
+    def chunk(q, initial_state, **kwargs):
+        assert initial_state is gather.return_value
+        return q + 10, final
+
+    layer = NS(
+        kv_cache=(None, pool),
+        conv1d=NS(weight=torch.empty(1, 1, 1), bias=None),
+        activation=None,
+        A_log=None,
+        dt_bias=None,
+        num_k_heads=16,
+        tp_size=1,
+        head_k_dim=128,
+        head_v_dim=128,
+        rearrange_mixed_qkv=lambda t: (t.unsqueeze(0),) * 3,
+        chunk_gated_delta_rule=chunk,
+    )
+    _prefill(layer, meta, x, x, x, out)
+    expected = x + 10
+    if mixed:
+        expected[2:6] = x[2:6] + 100
+    else:
+        expected[16:] = -1
+    torch.testing.assert_close(out, expected)
+    gather.assert_called_once_with(pool, slots, active)
+    scatter.assert_called_once_with(pool, slots, final)
