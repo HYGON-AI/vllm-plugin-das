@@ -1,0 +1,207 @@
+"""Process-local hooks for the three binary vision fusions."""
+
+import ast
+import contextvars
+import functools
+import importlib
+import inspect
+
+import torch
+
+from .aot import BinaryUnavailable
+from .model import Policy, _compile, _name, _source, eager
+
+
+_PREQUANT = contextvars.ContextVar("gfx936_vision_prequant", default=None)
+
+
+class UnusedPrequant(RuntimeError):
+    pass
+
+
+def _use_prequant(input, packed):
+    # A ROI scope is created only for an explicit packed operand. Normal
+    # text projections must not read Python ContextVars during fullgraph tracing.
+    if packed is None or torch.compiler.is_compiling():
+        return False
+    context = _PREQUANT.get()
+    if context is None or packed is not context[1]:
+        return False
+    carrier = context[0]
+    if (input.shape != carrier.shape or input.device != carrier.device
+            or input.data_ptr() != carrier.data_ptr()):
+        return False
+    context[2] = True
+    return True
+
+
+def _patch_int8_runtime(module):
+    native = module.apply_int8_linear
+    tree, lineno = _source(native)
+    matches = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+               and any(_name(t, "use_fused_input") for t in n.targets)]
+    if len(matches) != 1:
+        raise RuntimeError("HCU prequantized linear call site changed")
+    guard = ast.parse("_gfx936_vision_use_prequant(input, x_and_scale_quanted)", mode="eval").body
+    matches[0].value = ast.BoolOp(op=ast.Or(), values=[guard, matches[0].value])
+    replacement = _compile(native, tree, lineno, {"_gfx936_vision_use_prequant": _use_prequant})
+    # Schemes can hold an imported alias to the public function.
+    native.__code__ = replacement.__code__
+
+
+def _supports_packed(layer):
+    scheme = getattr(layer, "scheme", None)
+    return (getattr(layer, "tp_size", None) == 1
+            and callable(getattr(scheme, "supports_quanted_inputs", None))
+            and scheme.supports_quanted_inputs()
+            and getattr(layer, "weight", None) is not None
+            and layer.weight.dtype == torch.int8)
+
+
+def _linear(layer, x, packed, bias=True):
+    bias_value = layer.bias if bias and not layer.skip_bias_add else None
+    if packed is None:
+        return layer.quant_method.apply(layer, x, bias_value)
+    marker = [x, packed, False]
+    token = _PREQUANT.set(marker)
+    try:
+        result = layer.quant_method.apply(layer, x, bias_value, x_and_scale_quanted=packed)
+    finally:
+        _PREQUANT.reset(token)
+    if marker[2]:
+        return result
+    raise UnusedPrequant("The vision linear did not consume its prequantized input")
+
+
+class Vision:
+    def __init__(self, policy, activation_name):
+        self.policy = policy
+        self.activation_name = activation_name
+
+    def run_mlp(self, mlp, x, packed=None):
+        rows = x.numel() // x.shape[-1]
+        fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+        supported = (_supports_packed(fc1) and _supports_packed(fc2)
+                     and self.activation_name == "gelu_pytorch_tanh"
+                     and not fc1.skip_bias_add and fc1.bias is not None
+                     and fc1.bias.dtype == torch.bfloat16 and fc1.bias.numel() == 4304
+                     and not fc1.return_bias and not fc2.return_bias)
+        if not (eager(x) and supported):
+            if packed is not None:
+                return fc2(mlp.act_fn(_linear(fc1, x, packed)))
+            return self.original_mlp(mlp, x)
+        cfg = self.policy.config("gelu", rows)
+        if cfg:
+            from .vision_kernels import gelu_quant
+
+            unbiased = _linear(fc1, x, packed, bias=False)
+            try:
+                quant = gelu_quant(unbiased, fc1.bias, mlp.act_fn, cfg)
+                out = _linear(fc2, unbiased, quant)
+            except (BinaryUnavailable, UnusedPrequant):
+                return fc2(mlp.act_fn(unbiased + fc1.bias))
+            self.policy.observe("gelu", rows)
+            return out
+        if packed is not None:
+            return fc2(mlp.act_fn(_linear(fc1, x, packed)))
+        return self.original_mlp(mlp, x)
+
+    def install_vision(self, block):
+        block_cls, mlp_cls, attention_cls = type(block), type(block.mlp), type(block.attn)
+        self.original_mlp = mlp_cls.forward
+        original_block = block_cls.forward
+        hooks = self
+
+        @functools.wraps(self.original_mlp)
+        def mlp_forward(layer, x):
+            return hooks.run_mlp(layer, x)
+
+        @functools.wraps(original_block)
+        def block_forward(layer, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                          max_seqlen, sequence_lengths):
+            m = x.numel() // x.shape[-1]
+            cfg = hooks.policy.config("norm_add", m)
+            if (not cfg or not eager(x) or not x.is_contiguous()
+                    or x.shape[-1] != 1152 or not _supports_packed(layer.mlp.linear_fc1)
+                    or not isinstance(layer.norm2, torch.nn.LayerNorm)
+                    or layer.norm2.normalized_shape != (1152,) or layer.norm2.bias is None):
+                return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,
+                                      rotary_pos_emb_sin, max_seqlen, sequence_lengths)
+            attention = layer.attn(
+                layer.norm1(x), cu_seqlens=cu_seqlens,
+                rotary_pos_emb_cos=rotary_pos_emb_cos,
+                rotary_pos_emb_sin=rotary_pos_emb_sin,
+                max_seqlen=max_seqlen, sequence_lengths=sequence_lengths)
+            norm = layer.norm2
+            hip = "hip_quant" in cfg
+            if (attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
+                    or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
+                                    or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
+                residual = x + attention
+                return residual + layer.mlp(norm(residual))
+            from .vision_kernels import norm_add_quant
+
+            try:
+                residual, packed = norm_add_quant(x, attention, norm.weight, norm.bias, norm.eps, cfg)
+            except BinaryUnavailable:
+                residual = x + attention
+                return residual + layer.mlp(norm(residual))
+            try:
+                output = hooks.run_mlp(layer.mlp, residual, packed)
+            except UnusedPrequant:
+                return residual + layer.mlp(norm(residual))
+            hooks.policy.observe("norm_add", m)
+            return residual + output
+
+        mlp_cls.forward = mlp_forward
+        block_cls.forward = block_forward
+        # Read and rebuild the same function even when legacy vision wraps it.
+        native = inspect.unwrap(attention_cls.forward)
+        tree, lineno = _source(native)
+        branches = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                    and any(isinstance(child, ast.Name) and child.id == "qk_reshaped"
+                            for statement in n.body for child in ast.walk(statement))]
+        if len(branches) != 1:
+            raise RuntimeError("The vision QKV layout call site changed")
+        block = branches[0]
+        assign = ast.parse(
+            "_roi_result = _gfx936_vision_rope(self, x, rotary_pos_emb_cos, rotary_pos_emb_sin)"
+        ).body[0]
+        branch = ast.parse("if _roi_result is None:\n    pass\nelse:\n    q, k, v = _roi_result").body[0]
+        branch.body = block.body
+        block.body = [assign, branch]
+        attention_cls.forward = _compile(native, tree, lineno, {"_gfx936_vision_rope": self.vision_rope})
+
+    def vision_rope(self, layer, packed, cosine, sine):
+        if packed.ndim != 3:
+            return None
+        rows = packed.shape[0] * packed.shape[1]
+        cfg = self.policy.config("rope", rows)
+        rotary = layer.apply_rotary_emb
+        if (not cfg or not eager(packed) or not packed.is_contiguous()
+                or packed.size(-1) != 3 * 16 * 72 or not rotary.is_neox_style
+                or rotary.enable_fp32_compute or cosine.shape != (packed.shape[0], 36)
+                or sine.shape != cosine.shape or not cosine.is_contiguous()
+                or not sine.is_contiguous() or cosine.device != packed.device
+                or sine.device != packed.device or cosine.dtype != sine.dtype
+                or rotary.apply_rotary_emb_flash_attn is None):
+            return None
+        from .vision_kernels import rope_pack
+
+        try:
+            result = rope_pack(packed, cosine, sine, cfg)
+        except BinaryUnavailable:
+            return None
+        self.policy.observe("rope", rows)
+        return result
+
+
+def install(module, model, audit):
+    int8 = importlib.import_module("vllm_hcu.model_executor.layers.quantization.int8_runtime")
+    vision = importlib.import_module("vllm.model_executor.models.qwen3_vl")
+    rope = importlib.import_module("vllm.model_executor.models.qwen2_5_vl")
+    activation = importlib.import_module("vllm.model_executor.layers.activation")
+    policy = Policy("vision", audit)
+    policy.verify((module, int8, vision, rope, activation))
+    _patch_int8_runtime(int8)
+    Vision(policy, model.config.vision_config.hidden_act).install_vision(model.visual.blocks[0])
