@@ -29,6 +29,15 @@ def draft_head_copy(target):
     head._modules = target._modules.copy()
     head._non_persistent_buffers_set = target._non_persistent_buffers_set.copy()
     head.quant_method = methods[type(target.quant_method)]()
+    import torch
+    if (os.getenv("HCU_QWEN4_GFX936_DRAFT_INT8_HEAD", "0") == "1"
+            and target.weight.is_cuda
+            and torch.cuda.get_device_properties(target.weight.device).gcnArchName.split(":", 1)[0] == "gfx936"):
+        head._hcu_private_gfx936_draft = True
+        head._hcu_head_fallback_buckets = bool(
+            getattr(target, "_hcu_gfx936_bf16_head_buckets", False))
+        head._hcu_head_fallback_native = type(target.quant_method) in (
+            UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
     prepare_loaded_head(head)
     head._hcu_draft_int8_head = True
     if os.getenv('HCU_QWEN4_DRAFT_INT4_HEAD', '0') == '1':
@@ -54,6 +63,18 @@ def install_draft_int8_head():
     )
 
     config = get_current_vllm_config_or_none()
+    import torch
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] == "gfx936":
+        from .ct_w4a8 import Qwen4CTW4A8Config
+        if (os.getenv("HCU_QWEN4_GFX936_DRAFT_INT8_HEAD", "0") != "1"
+                or config is None or type(config.quant_config) is not Qwen4CTW4A8Config
+                or config.lora_config is not None
+                or config.parallel_config.enable_expert_parallel
+                or config.speculative_config is None
+                or config.speculative_config.num_speculative_tokens != 3
+                or "Qwen4ExpForConditionalGeneration" not in (
+                    getattr(config.model_config.hf_config, "architectures", None) or [])):
+            return False
     if not isinstance(
         getattr(config, "quant_config", None),
         (SlimQuantConfig, CompressedTensorsConfig),
