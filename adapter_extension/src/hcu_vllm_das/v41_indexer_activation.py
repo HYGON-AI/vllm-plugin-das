@@ -137,11 +137,17 @@ def _uses_fp4_cache(cfg=None):
 
 
 def _prepare_fp4():
+    hcu_env = _adapter_module('hcu_env')
+    # Registration and admission must agree on whether C4 will claim the key.
+    # Older adapters may still publish native C4 with the master switch off.
+    policy = getattr(hcu_env, 'vllm_sparse_indexer_mode', None)
+    mode = (policy() if policy is not None else
+            hcu_env.resolve('HCU_VLLM_SPARSE_INDEXER_IMPL', host='vllm')[0])
+    if mode != 'stock':
+        raise RuntimeError('C4 and V41 FP4 cannot own the same OOT key')
     from . import fp4_packer
     from .fp4_indexer_lightop import load_providers
-    hcu_env = _adapter_module('hcu_env')
-    if hcu_env.resolve('HCU_VLLM_SPARSE_INDEXER_IMPL', host='vllm')[0] != 'stock':
-        raise RuntimeError('C4 and V41 FP4 cannot own the same OOT key')
+
     fp4_packer.check_health()
     if fp4_packer._state is None or fp4_packer._state['mode'] != 'triton':
         raise RuntimeError('FP4 requires published triton lowering')

@@ -44,8 +44,8 @@ def module(monkeypatch, name, **attributes):
 @pytest.mark.parametrize('blas_overridden', [False, True])
 def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind, blas_overridden):
     ct, fp8 = type('CT', (), {}), type('FP8', (), {})
-    module(monkeypatch, 'hcu_vllm_das.environment',
-           WO_A_TOKEN_MAJOR_SWITCH='layout', _flag=lambda *a, **k: True)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setenv('HCU_VLLM_WO_A_TOKEN_MAJOR', '1')
     module(monkeypatch, 'hcu_vllm_das.quantization.ct_w4a8', HcuDSV41CTW4A8Config=ct)
     module(monkeypatch, 'hcu_vllm_das.adapter_api',
            adapter_module=lambda _: NS(HcuDSV41ChannelFP8Config=fp8))
@@ -61,6 +61,9 @@ def test_bf16_layout_has_no_dp_count_gate(monkeypatch, dp_size, quant_kind, blas
                                    tensor_parallel_size=1, pipeline_parallel_size=1,
                                    prefill_context_parallel_size=1))
     assert code.configured(config, 'cuda:0')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    assert not code.configured(config, 'cuda:0')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
     qualify.assert_called_once_with('cuda:0')
     qualify.return_value = False
     assert not code.configured(config, 'cuda:0')

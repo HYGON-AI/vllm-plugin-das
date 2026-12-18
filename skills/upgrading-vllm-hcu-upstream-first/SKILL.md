@@ -16,6 +16,17 @@ For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
 geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
 
+## K100_AI fallback on vLLM 0.33
+
+Port the 0.28 `VLLM_HCU_USE_CUSTOM_OPS=0` startup policy, not its platform
+class. Use `optional_custom_ops_allowed()` before optional probes, packing
+and publication; keep `custom_ops_enabled()` for explicit master opt-ins.
+Preserve the actual worker variable and normalized compilation factors.
+Keep mandatory ABI providers and explicit MoE backends outside the switch.
+See `adapter_extension/README.md` for scope. Compare fresh default/OFF
+processes with identical inputs on the target hardware; record startup and
+accuracy separately from CPU routing checks.
+
 ## Serial model queue and handoff
 
 For the shared nmz20 two-card queue, handle one model per Codex conversation.

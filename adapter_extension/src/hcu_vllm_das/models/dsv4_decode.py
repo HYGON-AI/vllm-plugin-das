@@ -22,7 +22,7 @@ from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 
 from .. import dsv4_decode as scope
 from .. import wo_a_layout
-from ..environment import WO_A_TOKEN_MAJOR_SWITCH, _flag
+from ..environment import WO_A_TOKEN_MAJOR_SWITCH, _flag, optional_custom_ops_allowed
 from ..hy4_constructor import bind_constructor
 from ..quantization.channel_fp8_moe import create_channel_fp8_moe_method
 from .dsv4_attention import _Indexer, _forward_mqa, _prefill
@@ -169,6 +169,8 @@ class _CompressorOps:
 
 
 def _allow_wo_a_layout(transfer):
+    if not optional_custom_ops_allowed():
+        return False
     # The offline benchmark can opt in without changing real KV handoffs.
     if transfer is None:
         return _flag(WO_A_TOKEN_MAJOR_SWITCH, default=True)

@@ -55,15 +55,20 @@ def _flag(name: str, *, default: bool) -> bool:
     )
 
 
+def optional_custom_ops_allowed() -> bool:
+    """Allow existing defaults unless the process explicitly requests rollback."""
+    return _flag(_MASTER_SWITCH, default=True)
+
+
 def custom_ops_enabled() -> bool:
-    """Return the process-wide rollback state for DAS custom operators."""
+    """Require explicit master opt-in for historically gated operators."""
 
     return _flag(_MASTER_SWITCH, default=False)
 
 
 def distill_qwen_nn_enabled() -> bool:
     """Retain the v0.28 NN switch for the admitted Distill profile."""
-    master = _flag(_MASTER_SWITCH, default=True)
+    master = optional_custom_ops_allowed()
     nn_enabled = _flag("VLLM_USE_NN", default=True)
     return master and nn_enabled
 
@@ -83,7 +88,7 @@ def gemma_rms_norm_enabled() -> bool:
     values retain the official path without changing other operator defaults.
     """
 
-    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    master_enabled = optional_custom_ops_allowed()
     child_enabled = _flag(_GEMMA_RMS_NORM_SWITCH, default=True)
     return master_enabled and child_enabled
 
@@ -94,7 +99,7 @@ def rms_norm_gated_enabled() -> bool:
     Enabled by default for Qwen3.5/3.6 GDN; explicit master or child OFF
     values retain Core's original dispatch.
     """
-    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    master_enabled = optional_custom_ops_allowed()
     child_enabled = _flag(_RMS_NORM_GATED_SWITCH, default=True)
     return master_enabled and child_enabled
 
@@ -106,14 +111,14 @@ def causal_conv1d_enabled() -> bool:
     or child OFF values retain the official implementation.
     """
 
-    master_enabled = _flag(_MASTER_SWITCH, default=True)
+    master_enabled = optional_custom_ops_allowed()
     child_enabled = _flag(_CAUSAL_CONV1D_SWITCH, default=True)
     return master_enabled and child_enabled
 
 
 def gdn_master_enabled() -> bool:
     """Return whether the process-wide custom-ops master gate allows GDN routing."""
-    return _flag(_MASTER_SWITCH, default=True)
+    return optional_custom_ops_allowed()
 
 
 def gdn_prefill_backend() -> str:
@@ -122,7 +127,7 @@ def gdn_prefill_backend() -> str:
     Defaults to ``hcu-aiter`` (with runtime fallback to ``hcu-boltops`` then
     official ``triton``). Explicit master OFF rolls back to ``triton``.
     """
-    if not _flag(_MASTER_SWITCH, default=True):
+    if not optional_custom_ops_allowed():
         return "triton"
     raw = os.environ.get(_GDN_PREFILL_BACKEND_SWITCH)
     if raw is None:
@@ -149,7 +154,7 @@ def gdn_decode_backend() -> str:
     Defaults to ``hcu-aiter`` (with runtime fallback to ``hcu-boltops`` then
     official ``triton``). Explicit master OFF rolls back to ``triton``.
     """
-    if not _flag(_MASTER_SWITCH, default=True):
+    if not optional_custom_ops_allowed():
         return "triton"
     raw = os.environ.get(_GDN_DECODE_BACKEND_SWITCH)
     if raw is None:
@@ -186,7 +191,7 @@ def fp8_fusions_enabled() -> bool:
     Unlike the opt-in migrated RMSNorm path, these fusions already default to
     enabled. The same effective policy must control binding and cache identity.
     """
-    return _flag(_MASTER_SWITCH, default=True)
+    return optional_custom_ops_allowed()
 
 
 def shared_expert_overlap_mode() -> str:
@@ -210,7 +215,7 @@ def dsv41_profile_worker_enabled() -> bool:
 
 def prefill_gather_enabled() -> bool:
     """Explicit opt-in; restart the server to change attention policy."""
-    return _flag(_PREFILL_GATHER_SWITCH, default=False)
+    return optional_custom_ops_allowed() and _flag(_PREFILL_GATHER_SWITCH, default=False)
 
 
 def validate_prefill_compile_factor(vllm_envs: object) -> None:
@@ -261,6 +266,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
         # Ray DP forwards registered variable names from the driver's
         # environment. Register the actual switch with the normalized getter.
+        _MASTER_SWITCH: optional_custom_ops_allowed,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
     }
@@ -272,7 +278,7 @@ def register_compile_factors(vllm_envs: object) -> None:
     registry.update(factors)
 
 
-__all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
+__all__ = ["custom_ops_enabled", "optional_custom_ops_allowed", "dsv41_profile_worker_enabled",
            "rms_norm_enabled", "gemma_rms_norm_enabled", "rms_norm_gated_enabled",
            "causal_conv1d_enabled", "gdn_master_enabled",
            "gdn_prefill_backend", "gdn_prefill_compile_identity",
@@ -288,7 +294,7 @@ def prefill_ep_idle_enabled() -> bool:
     VLLM_HCU_PREFILL_EP_IDLE is true unless VLLM_HCU_USE_CUSTOM_OPS is
     explicitly set to false.
     """
-    return _flag(_MASTER_SWITCH, default=True) and _flag(
+    return optional_custom_ops_allowed() and _flag(
         _PREFILL_EP_IDLE_SWITCH, default=False
     )
 
@@ -300,7 +306,7 @@ def prefill_delayer_enabled() -> bool:
     VLLM_HCU_PREFILL_DELAYER is true unless VLLM_HCU_USE_CUSTOM_OPS is
     explicitly set to false.
     """
-    return _flag(_MASTER_SWITCH, default=True) and _flag(
+    return optional_custom_ops_allowed() and _flag(
         _PREFILL_DELAYER_SWITCH, default=False
     )
 
@@ -323,7 +329,7 @@ def deepep_num_sms() -> int | None:
     DeepEP asserts even SM counts and multiples of 3 on internode HT paths, so
     explicit values must be positive multiples of 6.
     """
-    if not _flag(_MASTER_SWITCH, default=True):
+    if not optional_custom_ops_allowed():
         return None
     raw = os.environ.get(_DEEPEP_NUM_SMS_ENV)
     if raw is None or not raw.strip():
@@ -347,7 +353,7 @@ def mamba_prefill_checkpoint_enabled() -> bool:
 
     Disabled by default; honors VLLM_HCU_USE_CUSTOM_OPS=0 as a master kill switch.
     """
-    return _flag(_MASTER_SWITCH, default=True) and _flag(
+    return optional_custom_ops_allowed() and _flag(
         _MAMBA_PREFILL_CHECKPOINT_SWITCH, default=False
     )
 

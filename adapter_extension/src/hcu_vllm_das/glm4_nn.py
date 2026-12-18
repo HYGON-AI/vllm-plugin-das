@@ -15,7 +15,8 @@ _log = logging.getLogger(__name__)
 
 def enabled():
     from .adapter_api import adapter_module
-    return not adapter_module("kill_switch").op_disabled("glm4_linear_nn")
+    from .environment import optional_custom_ops_allowed
+    return optional_custom_ops_allowed() and not adapter_module("kill_switch").op_disabled("glm4_linear_nn")
 
 
 def identity():
@@ -296,6 +297,9 @@ def check_health():
 
 
 def extension_spec():
-    return ExtensionSpec(name=OWNER,api_version=1,priority=85,
-        capabilities=frozenset({"glm4-bf16-linear-nn"}),
-        activate=activate,check_health=check_health)
+    # Even when disabled, publish and monitor the OFF compile policy.
+    return ExtensionSpec(
+        name=OWNER, api_version=1, priority=85,
+        capabilities=frozenset({OWNER}) if enabled() else frozenset(),
+        activate=activate, check_health=check_health,
+    )

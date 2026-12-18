@@ -205,7 +205,7 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
     # MRO routes native AMD super().__init__ to our private common constructor;
     # Its post-init, attention/forward and loading stay native.
     def __init__(self, *args, **kwargs):
-        from .environment import _flag
+        from .environment import _flag, optional_custom_ops_allowed
 
         cfg = args[0] if args else kwargs['vllm_config']
         super().__init__(*args, **kwargs)
@@ -215,11 +215,12 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
         self._hcu_wo_a_layout = wo_a_layout.configured(cfg, self.wo_a.weight.device)
         self._int8_wq_b_device = None
         self._int8_wq_b_direct = None
-        if type(self) is Fp4Attention and _flag('HCU_DSV41_WQ_B_INT8_DIRECT', default=True):
+        allow_custom = optional_custom_ops_allowed()
+        if allow_custom and type(self) is Fp4Attention and _flag('HCU_DSV41_WQ_B_INT8_DIRECT', default=True):
             from .int8_wq_b import configure_direct_gemm
 
             self._int8_wq_b_direct = configure_direct_gemm(cfg)
-        if _flag('VLLM_HCU_DSV41_INT8_WQ_B', default=True) and type(self.indexer) is Fp4Indexer:
+        if allow_custom and _flag('VLLM_HCU_DSV41_INT8_WQ_B', default=True) and type(self.indexer) is Fp4Indexer:
             from .int8_wq_b import configured_device
 
             self._int8_wq_b_device = configured_device(self.indexer.vllm_config)
