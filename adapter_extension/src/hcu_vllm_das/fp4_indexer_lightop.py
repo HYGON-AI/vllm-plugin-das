@@ -573,7 +573,7 @@ def execute(layer, hidden, query, weights):
                     False, prefill_width, None, None)
                 # LightOp columns are relative to each query's K window.
                 lengths = ke - ks
-                starts = torch.zeros_like(lengths)
+                starts = _zero_starts(lengths.shape[0], lengths.device)
                 bank = None if candidates is None else candidates[row_start:row_end]
                 selected = out[row_start:row_end]
                 if bank is not None:
@@ -589,13 +589,24 @@ def execute(layer, hidden, query, weights):
                     _select(logits, starts, lengths, selected, bank,
                             layer.candidate_block_size, layer.candidate_write, bounded=True)
                 else:
+                    wide = logits.shape[1] > 32768
                     compact = False
-                    if pages is not None and pages.has_cached_prefix:
+                    master = __import__('os').environ.get(
+                        'VLLM_HCU_USE_CUSTOM_OPS', '1').strip().lower()
+                    if (master not in ('0', 'false', 'no', 'off') and wide
+                            and logits.shape[0] >= 2
+                            and layer.topk_tokens == 512):
                         kernel = optional_adapter_module(
                             'hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
                         compact = kernel is not None and kernel.select_wide_prefill_topk(
                             logits, starts, lengths, selected)
                     if not compact:
+                        if wide:
+                            # Mask unwritten columns without opting into ragged TopK.
+                            # Single rows and other K retain torch.topk tie selection.
+                            columns = torch.arange(logits.shape[1], dtype=lengths.dtype,
+                                                   device=logits.device)
+                            logits.masked_fill_(columns[None, :] >= lengths[:, None], -float('inf'))
                         _select(logits, starts, lengths, selected, None,
                                 layer.candidate_block_size, False)
                 del logits, lengths, starts

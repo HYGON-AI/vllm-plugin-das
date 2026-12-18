@@ -383,3 +383,8 @@ def mamba_prefill_checkpoint_backend() -> str:
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
     return _flag("VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL", default=False)
+
+
+def compressor_prefill_enabled() -> bool:
+    """Opt in to a different reduction order only on qualified prefill workers."""
+    return _flag("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", default=False)
