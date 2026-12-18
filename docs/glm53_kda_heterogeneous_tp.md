@@ -70,6 +70,18 @@ Planning, submission and transfer failures release the batch's reservations so
 expired requests can be reclaimed. If the sender coroutine is cancelled during
 a synchronous transfer, its source pages stay reserved until the executor finishes.
 
+Each producer counts a consumer TP rank once per transfer. Children of one
+batched pull can share a source page and write to separate destinations.
+A separate pull for the same rank while its write is in flight or already
+counted is rejected. A failed write can be retried once it has stopped and
+the source is still available. An early pull that times out or is cancelled
+leaves no placeholder after the last waiter exits unless P claimed it.
+
+The consumer tracks outstanding request IDs separately on each producer
+connection. Duplicate or unknown IDs and an incomplete `FINISH` trigger the
+connector's KV load error path. One producer cannot acknowledge another
+producer's shard.
+
 ## Validation
 
 ```bash

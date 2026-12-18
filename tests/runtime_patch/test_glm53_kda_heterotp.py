@@ -423,8 +423,7 @@ def test_replicated_pcp_receives_all_tp_shards_from_pcp_zero(mooncake, producer_
     assert pull.pull_tasks_count == producer_tp_size
 
 
-@pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
-def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch, producer_tp_size):
+def _pull_receiver(mooncake, monkeypatch, producer_tp_size):
     from contextlib import nullcontext
     from unittest.mock import AsyncMock, MagicMock
 
@@ -436,18 +435,63 @@ def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch,
     worker.registered_layer_names = worker.registered_layer_indices = []
     worker.registered_group_indices = worker.num_blocks_per_layer = []
     worker.async_zmq_ctx = MagicMock()
+    worker.xfer_stats = MagicMock()
     worker._encoder = msgspec.msgpack.Encoder()
     worker._xfer_resp_decoder = msgspec.msgpack.Decoder(type=mooncake.MooncakeXferResponse)
-    response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     socket = MagicMock()
     socket.send = AsyncMock()
-    socket.recv = AsyncMock(return_value=msgspec.msgpack.encode(response))
+    socket.recv = AsyncMock()
     monkeypatch.setattr(mooncake, "make_zmq_socket", MagicMock(return_value=nullcontext(socket)))
+    return worker, socket
+
+
+@pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
+def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch, producer_tp_size):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, producer_tp_size)
+    response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
+    socket.recv.return_value = msgspec.msgpack.encode(response)
     pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap", pull_tasks_count=1)
     asyncio.run(worker.receive_kv_from_single_worker("endpoint", {"d": pull}))
     meta = msgspec.msgpack.decode(socket.send.await_args.args[0], type=mooncake.MooncakeXferMetadata)
     assert meta.glm53_kda_tp2_to_tp1 is (producer_tp_size == 2)
     assert meta.glm53_kda_tp4_to_tp1 is (producer_tp_size == 4)
+
+
+@pytest.mark.parametrize("last_ids", [["a", "b"], ["b", "b"], ["unknown"], []])
+def test_peer_must_ack_each_request_once(mooncake, monkeypatch, last_ids):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
+    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2)
+             for key in ("a", "b")}
+    status = mooncake.MooncakeXferResponseStatus
+    socket.recv.side_effect = [
+        msgspec.msgpack.encode(mooncake.MooncakeXferResponse(status=status.CONTINUE, ok_reqs=["a"])),
+        msgspec.msgpack.encode(mooncake.MooncakeXferResponse(status=status.FINISH, ok_reqs=last_ids)),
+    ]
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    assert [pull.pull_tasks_count for pull in pulls.values()] == [1, 2]
+    assert not worker.finished_recving_reqs
+    with pytest.raises(RuntimeError, match="Duplicate|missing"):
+        asyncio.run(worker.fetch_finished_recving_reqs())
+    worker.xfer_stats.record_failed_recv.assert_called_once()
+
+
+def test_two_peers_can_ack_the_same_requests_in_different_orders(mooncake, monkeypatch):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
+    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2)
+             for key in ("a", "b")}
+    status = mooncake.MooncakeXferResponseStatus
+    socket.recv.side_effect = [
+        msgspec.msgpack.encode(mooncake.MooncakeXferResponse(status=state, ok_reqs=[key]))
+        for order in ("ab", "ba") for state, key in zip((status.CONTINUE, status.FINISH), order)
+    ]
+
+    async def run():
+        await worker.receive_kv_from_single_worker("p0", pulls)
+        assert not await worker.fetch_finished_recving_reqs()
+        await worker.receive_kv_from_single_worker("p1", pulls)
+        assert await worker.fetch_finished_recving_reqs() == {"a", "b"}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("ranks", [(0, 2), (0, 2, 4), (0, 2, 4, 6)])
@@ -478,8 +522,7 @@ def test_incomplete_tp4_fanout_cannot_release_partial_state(mooncake, ranks):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["digest", "submit", "write", "cancel", "expired"])
-def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeypatch, failure):
+def _kda_sender(mooncake, monkeypatch, failure=None):
     from unittest.mock import Mock
 
     name = "model.layers.0.self_attn"
@@ -526,6 +569,13 @@ def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeyp
 
     async def reply(parts):
         replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
+
+    return worker, meta, reply, replies
+
+
+@pytest.mark.parametrize("failure", ["digest", "submit", "write", "cancel", "expired"])
+def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeypatch, failure):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch, failure)
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -579,6 +629,136 @@ def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeyp
         assert all(m.sending == m.sent == 0 for m in worker.reqs_need_send.values())
         assert await worker.fetch_finished_sending_reqs() == {"px", "py"}
         assert not worker.reqs_need_send
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_duplicate_pull_cannot_retire_inflight_pages(mooncake, monkeypatch, cancel):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+    sock = SimpleNamespace(send_multipart=reply)
+
+    async def run():
+        submitted = asyncio.Event()
+        transfer = asyncio.get_running_loop().create_future()
+        held = list(worker.reqs_need_send.values())
+
+        def submit(*args):
+            assert not submitted.is_set()
+            submitted.set()
+            return transfer
+
+        worker.sender_loop = SimpleNamespace(run_in_executor=submit)
+        first = asyncio.create_task(worker.send_kv_to_decode(b"first", sock, meta))
+        await asyncio.wait_for(submitted.wait(), 5)
+        if cancel:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        await worker.send_kv_to_decode(b"retry", sock, meta)
+        assert len(replies) == 1 and not replies[0].ok_reqs
+        assert set(replies[0].err_reqs) == {"dx", "dy"}
+        assert not await worker.fetch_finished_sending_reqs()
+        assert all(send.sending == 1 and send.sent == 0 for send in held)
+        transfer.set_result(0)
+        if cancel:
+            await asyncio.sleep(0)
+            assert all(send.sending == send.sent == 0 for send in held)
+            submitted.clear()
+            await worker.send_kv_to_decode(b"retry-after-stop", sock, meta)
+        else:
+            await first
+        assert all(send.sending == 0 and send.sent == 1 for send in held)
+        assert await worker.fetch_finished_sending_reqs() == {"px", "py"}
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
+def test_same_batch_children_share_one_source_hold(mooncake, monkeypatch):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+    meta.req_blocks = {"a": ("x", [[2]]), "b": ("x", [[3]])}
+    send = worker.reqs_need_send["x"]
+    worker.reqs_need_send.pop("y")
+    writes = []
+
+    def submit(executor, fn, session, sources, destinations, lengths):
+        assert send.sending == 1
+        writes.extend(destinations)
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(0)
+        return future
+
+    async def run():
+        worker.sender_loop = SimpleNamespace(run_in_executor=submit)
+        await worker.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+        assert set(replies[0].ok_reqs) == {"a", "b"}
+        base, stride = meta.kv_caches_base_addr[0], meta.block_lens[0]
+        assert {(addr - base) // stride for addr in writes} == {2, 3}
+        assert send.sent == 1 and send.sending == 0
+        assert await worker.fetch_finished_sending_reqs() == {"px"}
+
+    asyncio.run(run())
+
+
+def test_only_distinct_tp_consumers_complete_a_send(mooncake):
+    worker = _worker(mooncake, blocks_first=True, tp_size=1)
+    worker._has_mamba = False
+    worker.kv_caches_base_addr = worker.block_len_per_layer = worker.kv_block_len_per_layer = []
+    worker.registered_layer_names = worker.registered_layer_indices = []
+    worker.registered_group_indices = worker.num_blocks_per_layer = []
+    worker.finished_sending_reqs = set()
+    worker._encoder = msgspec.msgpack.Encoder()
+    send = mooncake.SendBlockMeta("p", "x", [[1]], asyncio.Event())
+    send.ready.set()
+    worker.reqs_need_send = {"x": send}
+    replies = []
+
+    async def reply(parts):
+        replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
+
+    async def run():
+        for rank in (0, 0, 1):
+            meta = _metadata(mooncake, remote_tp_rank=rank, req_blocks={"d": ("x", [])})
+            await worker.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+            assert await worker.fetch_finished_sending_reqs() == ({"p"} if rank else set())
+        assert [resp.ok_reqs for resp in replies] == [["d"], None, ["d"]]
+        assert replies[1].err_reqs == ["d"]
+        assert send.sent == send.need_send == 2
+
+    asyncio.run(run())
+
+
+def test_timeout_discards_only_orphaned_pull_events(mooncake, monkeypatch):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+    worker.reqs_need_send.clear()
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0)
+    sock = SimpleNamespace(send_multipart=reply)
+
+    async def run():
+        await worker.send_kv_to_decode(b"timeout", sock, meta)
+        assert set(replies[0].err_reqs) == {"dx", "dy"}
+        assert not worker.reqs_need_send
+
+        monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 60)
+        waiting = [asyncio.create_task(worker.send_kv_to_decode(name, sock, meta))
+                   for name in (b"first", b"second")]
+        await asyncio.sleep(0)
+        original = worker.reqs_need_send.copy()
+        assert set(original) == {"x", "y"}
+        waiting[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting[0]
+        assert all(worker.reqs_need_send[key] is item for key, item in original.items())
+        # P claims x before the final D waiter leaves. Only y is orphaned.
+        alloc = mooncake.MooncakeConnectorMetadata()
+        alloc.reqs_to_send["px"] = ("x", [])
+        await worker.record_send_reqs(alloc)
+        waiting[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting[1]
+        assert worker.reqs_need_send == {"x": original["x"]}
+        assert original["x"].p_req_id == "px"
 
     asyncio.run(run())
 
