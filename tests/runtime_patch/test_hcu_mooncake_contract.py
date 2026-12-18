@@ -2797,7 +2797,8 @@ def test_step5_transfer_id_has_one_producer_until_cleanup(mooncake, finish):
     assert connector.build_connector_meta(batch).dsa_source_blocks == {"same": [[9]]}
 
 
-def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahead=0):
+def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahead=0,
+                        threshold=0, dynamic=False):
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
     from vllm.v1.core.single_type_kv_cache_manager import (
         FullAttentionManager, SlidingWindowManager,
@@ -2830,20 +2831,27 @@ def _bind_decode_budget(connector, free, *, sliding_groups=0, drafts=3, lookahea
         pass
 
     scheduler = Scheduler()
+    manager.allocate_slots = lambda *args, **kwargs: object()
     scheduler.kv_cache_manager = manager
     scheduler.num_spec_tokens = drafts
     scheduler.num_lookahead_tokens = lookahead
     scheduler.num_sampled_tokens_per_step = 1
-    scheduler.dynamic_sd_lookup = None
+    scheduler.dynamic_sd_lookup = [drafts] if dynamic else None
     scheduler.max_model_len = 140000
     scheduler.max_num_scheduled_tokens = 512
-    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0, max_num_batched_tokens=512)
+    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=threshold, max_num_batched_tokens=512)
     scheduler.vllm_config = SimpleNamespace(speculative_config=None)
     scheduler.running = []
     scheduler.scheduler_reserve_full_isl = True
     scheduler._inflight_prefill_reserved_blocks = lambda: 0
     connector._bind_step5_kv_admission(scheduler)
     return scheduler
+
+
+def _schedule_running_decode(mooncake, scheduler):
+    active = SimpleNamespace(status=mooncake.RequestStatus.RUNNING, is_prefill_chunk=False)
+    scheduler.running = [active]
+    scheduler.kv_cache_manager.allocate_slots(active, 1)
 
 
 def _long_pull(i, n=131072):
@@ -2980,15 +2988,16 @@ def test_mtp_import_requires_room_for_the_first_padded_step(
 @pytest.mark.parametrize("threshold,dynamic,expected", [
     (3, False, (None, False)), (4, False, (1, True)),
     (0, False, (1, True)), (3, True, (1, True)),
+    (32, False, (1, True)),
 ])
 def test_one_token_mtp_fallback_avoids_truncating_mixed_decode(
     mooncake, remote, threshold, dynamic, expected,
 ):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
-    scheduler = _bind_decode_budget(connector, 4096)
-    scheduler.scheduler_config.long_prefill_token_threshold = threshold
-    scheduler.dynamic_sd_lookup = [3] if dynamic else None
-    scheduler.running = [object()]
+    scheduler = _bind_decode_budget(connector, 4096, threshold=threshold, dynamic=dynamic)
+    if threshold == 0 or threshold > 3 or dynamic:
+        assert not hasattr(scheduler.kv_cache_manager.allocate_slots, "__wrapped__")
+    _schedule_running_decode(mooncake, scheduler)
     req = _long_pull(1, 1)
     if not remote:
         req.kv_transfer_params = None
@@ -2997,6 +3006,7 @@ def test_one_token_mtp_fallback_avoids_truncating_mixed_decode(
     assert connector.get_num_new_matched_tokens(req, 0) == expected
     if expected[0] is None:
         assert not connector.connector_scheduler._imports
+        connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
         scheduler.running.clear()
         assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
         _allocate_pd(connector, req, 0, 0)
@@ -3014,9 +3024,8 @@ def test_one_token_fallback_drains_running_decodes_without_starving(
     mooncake, remote, cancel,
 ):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
-    scheduler = _bind_decode_budget(connector, 4096)
-    scheduler.scheduler_config.long_prefill_token_threshold = 3
-    scheduler.running = [object()]
+    scheduler = _bind_decode_budget(connector, 4096, threshold=3)
+    _schedule_running_decode(mooncake, scheduler)
     first, later = _long_pull(1, 1), _long_pull(2, 2)
     if not remote:
         first.kv_transfer_params = later.kv_transfer_params = None
@@ -3046,13 +3055,12 @@ def test_one_token_fallback_drains_running_decodes_without_starving(
 
 def test_one_token_drain_does_not_block_an_existing_import(mooncake):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
-    scheduler = _bind_decode_budget(connector, 4096)
-    scheduler.scheduler_config.long_prefill_token_threshold = 3
+    scheduler = _bind_decode_budget(connector, 4096, threshold=3)
     # Core can import at the context limit without padding any drafts.
     imported = _long_pull(0, scheduler.max_model_len - 1)
     assert connector.get_num_new_matched_tokens(imported, 0) == (imported.num_tokens, True)
     _allocate_pd(connector, imported, 0, imported.num_tokens)
-    scheduler.running = [object()]
+    _schedule_running_decode(mooncake, scheduler)
     assert connector.get_num_new_matched_tokens(_long_pull(1, 1), 0) == (None, False)
     assert connector.get_num_new_matched_tokens(imported, 0) == (0, False)
 

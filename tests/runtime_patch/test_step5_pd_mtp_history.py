@@ -5,9 +5,13 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector,
@@ -26,6 +30,9 @@ def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512
     sched.use_v2_model_runner, sched.use_pp = v2, False
     sched.num_prefill_lookahead = sched.num_spec_tokens = depth
     sched.max_num_scheduled_tokens = budget
+    sched.dynamic_sd_lookup = None
+    sched.max_model_len = 1024
+    sched.kv_cache_manager = Mock()
     sched.scheduler_config = NS(long_prefill_token_threshold=threshold, max_num_batched_tokens=batched)
     sched.vllm_config = NS(speculative_config=NS(max_num_new_slots_for_drafting=draft_slots))
     sched.defer_block_free = sched.enable_return_routed_experts = False
@@ -50,6 +57,81 @@ def _scheduler(monkeypatch, kind, *, model="step5", depth=3, v2=True, budget=512
         connector.connector_scheduler._imports["new"] = set()
     connector._bind_step5_kv_admission(sched)
     return sched
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("initial,prompts", [
+    ("empty", (1, 1, 1, 1)),
+    ("empty", (2, 1, 2, 2)),
+    ("skipped", (1, 2)),
+    ("prefill", (1, 2)),
+    ("decode", (1, 2)),
+])
+def test_small_threshold_uses_core_scheduled_running_batch(monkeypatch, remote, initial, prompts):
+    # Run both Core loops. A waiter enters running immediately, but only
+    # requests scheduled by the first loop participate in decode padding.
+    sched = _scheduler(monkeypatch, Scheduler, threshold=3)
+    sched.connector.connector_scheduler._imports.clear()
+    sched.requests.clear()
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.skipped_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.policy = SchedulingPolicy.FCFS
+    sched.running = []
+    sched._pause_state = PauseState.UNPAUSED
+    sched.max_num_running_reqs = 4
+    sched.num_lookahead_tokens = 3
+    sched.block_size = 64
+    sched.num_waiting_for_streaming_input = sched.max_num_encoder_input_tokens = 0
+    sched.ec_connector = sched.lora_config = sched.connector_prefix_cache_stats = None
+    sched.model_uses_mrope = sched.model_uses_xdrope = sched.is_encoder_decoder = False
+    sched.need_mamba_block_aligned_split = sched.needs_kv_cache_zeroing = False
+    sched.scheduler_config.enable_chunked_prefill = sched.scheduler_reserve_full_isl = True
+    sched.log_stats = False
+    sched.kv_cache_config = NS(kv_cache_groups=[])
+    sched.encoder_cache_manager = Mock()
+    sched.encoder_cache_manager.get_freed_mm_hashes.return_value = []
+    sched.encoder_cache_manager.get_manager_metadata.return_value = None
+    sched.finished_req_ids, sched.reset_preempted_req_ids = set(), set()
+    kv = sched.kv_cache_manager
+    kv.block_pool.num_gpu_blocks = 32
+    kv.coordinator.get_num_blocks_to_allocate.return_value = 1
+    kv.take_boundary_state_offloads.return_value = {}
+    kv.take_kv_cache_block_copies.return_value = ([], [])
+    kv.get_num_common_prefix_blocks.return_value = []
+    kv.get_block_ids.return_value = ([1],)
+    kv.get_blocks.return_value.get_block_ids.return_value = ([1],)
+    sched._get_local_prefix_cache_hit = lambda req: (kv.empty_kv_cache_blocks, 0, 0, False)
+    if initial != "empty":
+        active = Request("active", [7, 8], SamplingParams(max_tokens=8), None)
+        active.status = RequestStatus.RUNNING
+        active.num_computed_tokens = 1
+        active.is_prefill_chunk = initial == "prefill"
+        if initial == "skipped":
+            active.next_decode_eligible_step = 8
+        sched.running.append(active)
+        sched.requests["active"] = active
+    for index, count in enumerate(prompts):
+        rid = f"wait-{index}"
+        req = Request(rid, [7] * count, SamplingParams(max_tokens=8), None)
+        if remote:
+            req.kv_transfer_params = dict(do_remote_prefill=True, do_remote_decode=False,
+                                          remote_engine_id="p", remote_bootstrap_addr="http://p",
+                                          transfer_id=rid)
+        sched.connector.on_new_request(req)
+        sched.requests[rid] = req
+        sched.waiting.add_request(req)
+    output = sched.schedule()
+    if initial == "decode":
+        assert output.num_scheduled_tokens == {"active": 1}
+        assert not output.kv_connector_metadata.reqs_to_recv
+        sched.running.clear()
+        output = sched.schedule()
+    assert not output.scheduled_spec_decode_tokens
+    assert [item.req_id for item in output.scheduled_new_reqs] == [
+        f"wait-{index}" for index in range(len(prompts))
+    ]
+    assert [output.num_scheduled_tokens[f"wait-{i}"] for i in range(len(prompts))] == list(prompts)
+    assert not sched.connector.connector_scheduler._transfer_owners
 
 
 @pytest.mark.parametrize("budget,threshold", [(1, 0), (2, 0), (512, 1), (512, 2)])

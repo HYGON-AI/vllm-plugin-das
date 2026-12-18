@@ -1189,6 +1189,13 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
                         "long_prefill_token_threshold."
                     )
                 scheduler._hcu_step5_prepare_imports = state._limit_imported_drafts
+            if (
+                getattr(scheduler, "num_spec_tokens", 0) > 0
+                and 0 < scheduler.scheduler_config.long_prefill_token_threshold <= scheduler.num_spec_tokens
+                and scheduler.dynamic_sd_lookup is None
+                and scheduler.num_sampled_tokens_per_step > 0
+            ):
+                state._track_step5_running_batch(scheduler.kv_cache_manager)
         if state._is_hma_required:
             state._retain_step5_replay_window(scheduler)
 
@@ -1381,6 +1388,8 @@ class MooncakeConnectorScheduler:
             self._request_transfers: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
             self._decode_scheduler = None
             self._drain_for_one_token = False
+            self._scheduled_running = False
+            self._prefill_scheduled = False
             self._import_headroom: dict[ReqId, int] = {}
             self._draft_history: dict[ReqId, int] = {}
         self.block_size = vllm_config.cache_config.block_size
@@ -1584,6 +1593,25 @@ class MooncakeConnectorScheduler:
         if req_id not in self._imports:
             self._import_headroom.pop(req_id, None)
 
+    def _track_step5_running_batch(self, manager) -> None:
+        """Observe successful allocations only on the affected D instance."""
+        from functools import wraps
+
+        allocate = manager.allocate_slots
+
+        @wraps(allocate)
+        def allocate_slots(request, *args, **kwargs):
+            blocks = allocate(request, *args, **kwargs)
+            # Core records the same two flags before considering waiters.
+            # A newly admitted waiter is still WAITING/PREEMPTED here, even
+            # though Core appends it to running before the next admission.
+            if blocks is not None and request.status == RequestStatus.RUNNING:
+                self._scheduled_running = True
+                self._prefill_scheduled |= request.is_prefill_chunk
+            return blocks
+
+        manager.allocate_slots = allocate_slots
+
     def _step5_match_with_capacity(
         self, request: "Request", remote_tokens: int
     ) -> tuple[int | None, bool]:
@@ -1598,11 +1626,9 @@ class MooncakeConnectorScheduler:
         # running decodes. A shorter prefill threshold would then truncate
         # the padded step. Retry without allocating KV or notifying P yet.
         if (
-            scheduler.running
-            and 0 < scheduler.scheduler_config.long_prefill_token_threshold <= scheduler.num_spec_tokens
+            self._scheduled_running
+            and not self._prefill_scheduled
             and request.num_tokens == 1
-            and scheduler.dynamic_sd_lookup is None
-            and scheduler.num_sampled_tokens_per_step > 0
             and 1 + scheduler.num_spec_tokens + scheduler.num_sampled_tokens_per_step
             <= scheduler.max_model_len
         ):
@@ -1852,6 +1878,8 @@ class MooncakeConnectorScheduler:
             # This ends the admission pass. A cancelled waiter must never
             # hold the next step, even if another decode is still running.
             self._drain_for_one_token = False
+            self._scheduled_running = False
+            self._prefill_scheduled = False
             preempted = getattr(scheduler_output, "preempted_req_ids", None) or set()
             if self._imports:
                 retired = scheduler_output.finished_req_ids | preempted
