@@ -593,39 +593,41 @@ def _broadcast_pages(local_cache, pcp, owner_rank, device_ids, num_blocks,
                 selected_ids = selected_ids.to(torch.int64)
             if pcp.rank_in_group == owner_rank:
                 if use_triton:
-                    _copy_pages_u64_kernel[grid](
-                        region_i64,
-                        wire_i64,
-                        selected_ids,
-                        rows,
-                        cols_i64,
-                        stride_i64,
-                        cols_i64,
-                        1,
-                        0,
-                        BLOCK_COLS=512,
-                        num_warps=4,
-                        num_stages=1,
-                    )
+                    with torch.cuda.device(region.device):
+                        _copy_pages_u64_kernel[grid](
+                            region_i64,
+                            wire_i64,
+                            selected_ids,
+                            rows,
+                            cols_i64,
+                            stride_i64,
+                            cols_i64,
+                            1,
+                            0,
+                            BLOCK_COLS=512,
+                            num_warps=4,
+                            num_stages=1,
+                        )
                 else:
                     torch.index_select(region, 0, selected_ids, out=wire)
             pcp.broadcast(wire.view(-1), src=owner_rank)
             if pcp.rank_in_group != owner_rank:
                 if use_triton:
-                    _copy_pages_u64_kernel[grid](
-                        wire_i64,
-                        region_i64,
-                        selected_ids,
-                        rows,
-                        cols_i64,
-                        cols_i64,
-                        stride_i64,
-                        0,
-                        1,
-                        BLOCK_COLS=512,
-                        num_warps=4,
-                        num_stages=1,
-                    )
+                    with torch.cuda.device(region.device):
+                        _copy_pages_u64_kernel[grid](
+                            wire_i64,
+                            region_i64,
+                            selected_ids,
+                            rows,
+                            cols_i64,
+                            cols_i64,
+                            stride_i64,
+                            0,
+                            1,
+                            BLOCK_COLS=512,
+                            num_warps=4,
+                            num_stages=1,
+                        )
                 else:
                     region.index_copy_(0, selected_ids, wire)
 

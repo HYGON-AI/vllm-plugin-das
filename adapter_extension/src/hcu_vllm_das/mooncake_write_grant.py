@@ -155,6 +155,14 @@ class Registration:
             self.active += 1
             return True
 
+    def retain_for_reply(self):
+        """Keep a draining sender alive without reopening write admission."""
+        with self.lock:
+            if not self.active:
+                return False
+            self.active += 1
+            return True
+
     def release(self):
         with self.lock:
             self.active -= 1

@@ -1027,7 +1027,35 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             await respond(self._grants.issue(command.data, self._registration,
                                              cleanup_only=ticket == fence.CLEANUP_OFFER))
         elif command.operation == 'cancel':
-            await respond(self._grants.cancel(ticket))
+            reply = self._grants.cancel(ticket)
+            if reply.state != 'pending':
+                await respond(reply)
+                return
+
+            # A committed pull with no writers is unwinding. Reply on this
+            # connection: once the sender drains, a retry may never reach it.
+            grant = self._grants.live[ticket]
+            transfer = grant.task
+            registration = grant.registration
+            if transfer is None:
+                await respond(reply)
+                return
+
+            async def confirm_cancel():
+                try:
+                    # Let finish() retire the grant first. Cancelling this
+                    # waiter must not propagate into the transfer's cleanup.
+                    await asyncio.wait((transfer,))
+                    await respond(self._grants.cancel(ticket))
+                except Exception:
+                    core.logger.exception('Mooncake cancel reply failed for grant %s', ticket)
+
+            # Keep the command reader available to other tickets. Release
+            # even if the reply task is cancelled before its first step.
+            task = asyncio.create_task(confirm_cancel())
+            if registration.retain_for_reply():
+                task.add_done_callback(lambda _: registration.release())
+            return task
         elif command.operation == 'commit':
             grant, reply = self._grants.commit(ticket, command.data)
             if grant is None:
@@ -1911,5 +1939,5 @@ class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):
                 self.connector_scheduler._l3_store = None
                 store.close()
         if self.connector_worker is not None:
-            self.connector_worker.close_l3_store()
+            self.connector_worker.shutdown()
         super().shutdown()

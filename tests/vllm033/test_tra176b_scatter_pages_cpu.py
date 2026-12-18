@@ -63,6 +63,16 @@ class _FakeCudaModule:
 
     def __init__(self, real_torch):
         self._real = real_torch
+        self.current = 1
+        self.cuda = types.SimpleNamespace(device=self._switch_device)
+
+    @contextmanager
+    def _switch_device(self, device):
+        previous, self.current = self.current, device.index
+        try:
+            yield
+        finally:
+            self.current = previous
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -284,6 +294,7 @@ def test_triton_gather_and_scatter_parity_real_widths(width, ids_dtype, whole_pa
     def tracked_getitem(self, grid):
         runner = orig_getitem(self, grid)
         def wrapped(*args, **kwargs):
+            assert runtime.torch.current == 0
             assert args[2].dtype == ids_dtype
             launch_calls.append((grid, args[7], args[8], args[4]))
             return runner(*args, **kwargs)
@@ -308,6 +319,7 @@ def test_triton_gather_and_scatter_parity_real_widths(width, ids_dtype, whole_pa
                 peer_proxy, types.SimpleNamespace(rank_in_group=1, broadcast=peer_bcast),
                 0, ids_proxy, num_blocks, byte_offset, byte_stride, width, wire_offset, capacity,
             )
+            assert runtime.torch.current == 1
 
     assert launch_calls and not wire_queue
     assert any(c[1] == 1 and c[2] == 0 for c in launch_calls)

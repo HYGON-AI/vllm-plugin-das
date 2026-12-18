@@ -100,8 +100,9 @@ def check_swap(tmp_path, exercise):
         assert analysis["new_error"] is None
         assert analysis["new_fields"] == analysis["removed"] == []
         assert analysis["resolved"] == targets
+        kernel_line = candidate[:candidate.index("@triton.jit\ndef _copy_pages_u64_kernel(")].count("\n") + 1
         assert [(item["q"], item["line"]) for item in analysis["added"]] == [
-            ("_copy_pages_u64_kernel", 633)
+            ("_copy_pages_u64_kernel", kernel_line)
         ]
         assert [item["names"] for item in analysis["imports"] if item["changed"]] == [
             ["HAS_TRITON", "tl", "triton"]
