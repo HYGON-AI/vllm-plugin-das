@@ -38,6 +38,9 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_groups, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from .paged_mqa_deepgemm import (
+    resolve_deepgemm_scorer, select_deepgemm_groups, use_deepgemm_scorer,
+)
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
 )
@@ -99,6 +102,10 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
+        self._deepgemm_scorer = (
+            resolve_deepgemm_scorer(vllm_config, self.num_heads, self.ratio, self.group_budget)
+            if is_hcu_platform() and not self.use_mx_scales else None
+        )
         self._lightop_prefill_scorer = (
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
@@ -192,21 +199,6 @@ class FlashCompressedIndexer(nn.Module):
             query, positions[..., :tokens], self.rope_dim, self.rope_parameters
         )
         quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
-        heads = 32 if self.num_heads <= 32 else 64
-        quant_q = F.pad(
-            quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128),
-            (0, 0, 0, heads - self.num_heads),
-        ).view(torch.float8_e4m3fn)
-        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
-        weights = weights * (self.num_heads**-0.5 * 128**-0.5)
-        weights = F.pad(
-            weights * scales_q.reshape(tokens, self.num_heads),
-            (0, heads - self.num_heads),
-        )
-        quant_q = quant_q[:, None]
-        mx_scales = None
-        if self.use_mx_scales:
-            mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
         score_max_seq_len = scoring_max_seq_len(self, max_seq_len)
         width = max(
             POOL_PAGE_SIZE,
@@ -220,6 +212,27 @@ class FlashCompressedIndexer(nn.Module):
             scorer, get_forward_context().cudagraph_runtime_mode, cache,
             km.block_table, tokens, width,
         )
+        deepgemm = self._deepgemm_scorer
+        use_deepgemm = use_deepgemm_scorer(
+            deepgemm, context.cudagraph_runtime_mode, cache, km.block_table,
+            tokens, width, chunk,
+        )
+        if use_deepgemm:
+            logger.info_once("HYV4 HiSparse uses DeepGEMM H16 paged MQA (width=%d)", width)
+        heads = 32 if self.num_heads <= 32 else 64
+        quant_q = quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128)
+        if not use_deepgemm:
+            quant_q = F.pad(quant_q, (0, 0, 0, heads - self.num_heads))
+        quant_q = quant_q.view(torch.float8_e4m3fn)
+        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
+        weights = weights * (self.num_heads**-0.5 * 128**-0.5)
+        weights = weights * scales_q.reshape(tokens, self.num_heads)
+        if not use_deepgemm:
+            weights = F.pad(weights, (0, heads - self.num_heads))
+        quant_q = quant_q[:, None]
+        mx_scales = None
+        if self.use_mx_scales:
+            mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
             # Core shares the IndexPool metadata across the layers of this group.
@@ -233,10 +246,16 @@ class FlashCompressedIndexer(nn.Module):
             bounds = upper[begin:end]
             lengths = bounds.clamp_min(1).int()[:, None].contiguous()
             table = km.block_table[owner[begin:end]]
-            if use_lightop:
+            if use_deepgemm:
+                recalled = select_deepgemm_groups(
+                    deepgemm, quant_q[begin:end], cache, weights[begin:end],
+                    lengths, table, width, bounds,
+                )
+            elif use_lightop:
                 logits = scorer(quant_q[begin:end], cache.unsqueeze(2), weights[begin:end],
                                 lengths, table, width, schedules,
                                 (*schedule_prefix, begin, end))
+                recalled = select_groups(logits, bounds, self.group_budget)
             else:
                 indices = owner[begin:end].int().contiguous() if self.varlen else None
                 schedule = self._paged_metadata(
@@ -255,7 +274,7 @@ class FlashCompressedIndexer(nn.Module):
                     max_model_len=width,
                     indices=indices,
                 )
-            recalled = select_groups(logits, bounds, self.group_budget)
+                recalled = select_groups(logits, bounds, self.group_budget)
             output[begin:end].copy_(
                 expand_groups(
                     recalled,
