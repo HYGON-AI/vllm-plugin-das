@@ -353,6 +353,10 @@ def test_non_hcu_keeps_inherited_leaf(setup):
 
 @pytest.mark.parametrize("batch,queries", [(1,6), (4,6), (33,6), (128,6)])
 def test_resident_hisparse_h8_uses_native_heads(setup, monkeypatch, batch, queries):
+    context = ModuleType("vllm.forward_context")
+    context.is_forward_context_available = lambda: False
+    context.get_forward_context = lambda: pytest.fail("no forward scope in leaf tests")
+    monkeypatch.setitem(sys.modules, context.__name__, context)
     setup.cuda.current = 0
     setup.attention.hisparse_config = NS()
     setup.namespace['fp8_fusions_enabled'] = lambda: True

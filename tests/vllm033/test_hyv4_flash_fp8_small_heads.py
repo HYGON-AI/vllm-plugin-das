@@ -227,6 +227,47 @@ class SmallHeadContracts(unittest.TestCase):
         obj, q, cache, indices, metadata = values
         return obj._fp8_flash_mla_kernel(q, cache, indices, metadata)
 
+    def test_full_schedule_is_scoped_to_forward_stream_and_effective_shape(self):
+        context = NS(cudagraph_runtime_mode=NS(name="FULL"), additional_kwargs={})
+        forward = ModuleType("vllm.forward_context")
+        forward.get_forward_context = lambda: context
+        forward.is_forward_context_available = lambda: True
+        stream = NS(cuda_stream=7)
+        self.cuda.current_stream = lambda _: stream
+        window = self.make(16, 2048, window=True)
+        window[0]._hcu_fp8_grouped_batch = True
+        other = self.make(16, 2048, window=True)
+        other[0]._hcu_fp8_grouped_batch = True
+        resident = self.make(8, 2048)
+        resident[0]._hcu_h8_decode = resident[0]._hcu_use_resident_hisparse = True
+        resident[0].num_heads = 8
+        resident[1] = Tensor((2, 6, 8, 576))
+        resident[3] = Tensor((2, 6, 2048), "int32")
+
+        def schedule(args):
+            self.invoke(args)
+            return self.provider.calls[-1]["tile_scheduler_metadata"]
+
+        with patch.dict(sys.modules, {"vllm.forward_context": forward}):
+            first = schedule(window)
+            self.assertIs(first, schedule(other))
+            self.assertIsNot(first, window[-1].scheduler_metadata)
+            short = schedule(resident)
+            self.assertIsNot(first, short)
+            self.assertIs(short, schedule(resident))
+            other[1] = Tensor((1, 6, 16, 576))
+            other[3] = Tensor((1, 6, 2048), "int32")
+            self.assertIsNot(first, schedule(other))
+            stream.cuda_stream = 8
+            self.assertIsNot(first, schedule(window))
+            stream.cuda_stream = 7
+            context.additional_kwargs = {}
+            self.assertIsNot(first, schedule(window))
+            context.cudagraph_runtime_mode.name = "PIECEWISE"
+            self.assertIsNot(schedule(window), schedule(window))
+            forward.is_forward_context_available = lambda: False
+            self.assertIsNot(schedule(window), schedule(window))
+
     def test_real_heads_and_independent_scheduler(self):
         for heads, width in ((8, 2048), (16, 512)):
             with self.subTest(heads=heads, width=width):

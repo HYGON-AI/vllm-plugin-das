@@ -61,8 +61,14 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._use_compact_prefill = False
+        # Core disables mixed metadata globally under HiSparse. The SWA
+        # builder restores it after this constructor: its pages are GPU-only.
+        self._compact_window = (
+            self.use_hisparse and getattr(self, "_window_owned_kv", False)
+            and vllm_config.parallel_config.tensor_parallel_size == 4
+        )
         if (
-            self.fp8_use_mixed_batch and is_hcu_platform()
+            (self.fp8_use_mixed_batch or self._compact_window) and is_hcu_platform()
             and vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
             and fp8_fusions_enabled()
             and vllm_config.parallel_config.decode_context_parallel_size == 1
@@ -100,6 +106,10 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
         if offsets is None:
             return metadata
         rows = offsets[-1]
+        # A sliding request with a previous prefix may have evicted blocks.
+        # Only gather complete prompts; keep prefix/chunk extensions on FP8.
+        if self._compact_window and rows != metadata.num_actual_tokens - metadata.num_decode_tokens:
+            return metadata
         starts = torch.tensor(offsets[:-1], dtype=torch.int32, pin_memory=True).to(
             self.device, non_blocking=True
         )
@@ -442,6 +452,15 @@ class FlashSparseImpl(CoreSinkImpl):
         pages, block_stride_rows = _fp8_kv_pages(cache, block_size)
         if not self._use_fp8_small_heads(q.unsqueeze(0), pages, topk_indices.unsqueeze(0)):
             return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
+        if not pages.is_contiguous():
+            # Core leaves 64-token caches strided. LightOp requires dense
+            # pages, so expose the physical span and remap slots below.
+            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+            flat, block_stride_rows = flat_kv_row_view(cache, block_size)
+            pages = flat.view(-1, 64, 656)
+            if flat.shape[0] > torch.iinfo(torch.int32).max:
+                return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
         gather = _get_compact_prefill_gather()
         _, workspace, *_ = current_workspace_manager().get_simultaneous(*self.workspace_specs)
         if gather is None or prefill.slots.numel() > workspace.shape[0]:
@@ -612,6 +631,25 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.stride(-1) == 1
         )
 
+    def _small_head_schedule(self, q, pages, width):
+        # Sparse FP8 without topk_length uses a shape-only schedule. Keep its
+        # allocation inside the current FULL capture, never on the layer or
+        # Core's shared (possibly H64) metadata. No table or lengths are used.
+        if ((self._hcu_fp8_grouped_batch and q.shape[2] == 16 and width == 512)
+                or (self._hcu_use_resident_hisparse and self._hcu_h8_decode
+                    and q.shape[2] == 8 and width == 2048)):
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is not None and context.cudagraph_runtime_mode.name == "FULL":
+                schedules = context.additional_kwargs.setdefault("hcu_hyv4_fp8_schedules", {})
+                stream = torch.cuda.current_stream(q.device)
+                key = (q.device.index, stream.cuda_stream, tuple(q.shape), pages.shape[1], width)
+                if key not in schedules:
+                    schedules[key], _ = self._hcu_ops.get_metadata()
+                return schedules[key]
+        return self._hcu_ops.get_metadata()[0]
+
     def _fp8_flash_mla_kernel(
         self,
         q: torch.Tensor,
@@ -642,9 +680,11 @@ class FlashSparseImpl(CoreSinkImpl):
         # IndexGroup paths may deliberately omit kernel metadata. A fresh
         # vendor scheduler is valid for sparse decode (no dummy tables needed).
         if kernel_metadata is None or use_small_heads:
-            # Core may already have initialized its shared scheduler for H64
-            # or a different top-k width. Never mutate/reuse it for real heads.
-            scheduler, _ = self._hcu_ops.get_metadata()
+            width = 512 if use_window_prefix else topk_indices.shape[-1]
+            scheduler = (
+                self._small_head_schedule(q, kv_c_and_k_pe_cache, width)
+                if use_small_heads else self._hcu_ops.get_metadata()[0]
+            )
             table = lengths = None
         else:
             scheduler = kernel_metadata.scheduler_metadata
