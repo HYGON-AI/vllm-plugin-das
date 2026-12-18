@@ -25,6 +25,9 @@ _FEATURE_FIELDS = (
     "fused_qwen3_rms_rope",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
+    "vision_rope",
+    "vision_bias",
+    "qwen3_vl_mlp",
     "glm53_kda_cp_head_shard",
     "glm53_pcp_mtp_sync",
     "dp_int8_allgather",
@@ -120,6 +123,11 @@ class HcuFeatureConfig:
     # collectives): opposite-mode restarts sharing a persistent compilation
     # cache would load the other mode's no-guard AOT graph.
     k3_sp_moe: bool = False
+    # None selects the Qwen3-VL model default. Explicit requests are gated by
+    # the master before the engine serializes its effective booleans.
+    vision_rope: bool | None = None
+    vision_bias: bool | None = None
+    qwen3_vl_mlp: bool | None = None
     # None means unresolved at the EngineArgs boundary. Platform validation
     # freezes the effective CP-head mode to bool before compilation hashing;
     # workers consume that serialized value instead of their local environment.
@@ -144,7 +152,10 @@ class HcuFeatureConfig:
     eplb_static_dispatch_policy: str = "nearest"
 
     def __post_init__(self) -> None:
-        for name in ("glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync"):
+        for name in (
+            "vision_rope", "vision_bias", "qwen3_vl_mlp",
+            "glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync",
+        ):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise TypeError(f"HCU config field {name!r} must be bool or None")

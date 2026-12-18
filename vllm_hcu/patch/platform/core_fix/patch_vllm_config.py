@@ -33,6 +33,7 @@ TARGETS = (
     f"{TARGET_MODULE}.VllmConfig._maybe_enable_breakable_cudagraph",
 )
 _MARKER = "_vllm_hcu_feature_config_patch_applied"
+_QWEN3_VL_SWITCHES = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
 _HCU_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "HYV4ForCausalLM",
@@ -625,6 +626,45 @@ def _resolve_glm53_pcp_mtp_sync(
     return enabled
 
 
+class _ResolvedHcuPayload(dict):
+    """Keep provenance local to the engine, outside the public hash inputs."""
+
+    # A full pickle/deepcopy preserves shared references. vLLM replace() also
+    # carries the compilation config through with_hf_config(). Use its small
+    # custom_ops list as the identity token, not the whole compilation config
+    # (whose static_forward_context can hold model layers).
+    __slots__ = ("owner", "switches")
+
+    def matches(self, vllm_config: object) -> bool:
+        # copy.copy() retains the owner even if the caller edits a switch.
+        # Plain dataclass reconstruction can also omit both private slots.
+        return (
+            getattr(self, "owner", None) is _policy_owner(vllm_config)
+            and getattr(self, "switches", None)
+            == tuple(self.get(name) for name in _QWEN3_VL_SWITCHES)
+        )
+
+
+def _policy_owner(vllm_config: object) -> object:
+    compilation = getattr(vllm_config, "compilation_config", None)
+    custom_ops = getattr(compilation, "custom_ops", None)
+    return custom_ops if custom_ops is not None else compilation
+
+
+def apply_qwen3_vl_master(feature_config: HcuFeatureConfig) -> HcuFeatureConfig:
+    """Gate explicit requests, leaving model defaults for platform validation."""
+    from vllm_hcu.platforms.envs import custom_ops_enabled
+
+    if custom_ops_enabled():
+        return feature_config
+    disabled = {
+        name: False
+        for name in _QWEN3_VL_SWITCHES
+        if getattr(feature_config, name) is True
+    }
+    return feature_config.with_updates(**disabled) if disabled else feature_config
+
+
 def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     """Validate cross-config invariants and bind the compilation adapter."""
 
@@ -638,6 +678,11 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     _validate_dspark_pd_scope(vllm_config)
     feature_config = get_hcu_config(vllm_config)
     incoming_feature_config = feature_config
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    payload = additional.get("hcu")
+    frozen = isinstance(payload, _ResolvedHcuPayload) and payload.matches(vllm_config)
+    if not frozen:
+        feature_config = apply_qwen3_vl_master(feature_config)
     feature_config = _normalize_dspark_draft_deepep_topology(
         vllm_config, feature_config
     )
@@ -674,6 +719,18 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         ),
         "dp_int8_allgather": hcu_envs.dp_int8_allgather_enabled(),
     }
+    if not frozen:
+        # Resolve defaults only on the original engine. Workers and text-only
+        # with_hf_config() clones inherit the policy used for the AOT key.
+        model = getattr(vllm_config, "model_config", None)
+        hf_config = getattr(model, "hf_config", None)
+        default = (
+            getattr(hf_config, "model_type", None) == "qwen3_vl"
+            and hcu_envs.custom_ops_enabled()
+        )
+        for name in _QWEN3_VL_SWITCHES:
+            if getattr(feature_config, name) is None:
+                updates[name] = default
     if feature_config.hcu_flash_attn_mode is None:
         # Persist the resolved sub-mode before vLLM computes compilation cache
         # hashes. Classic, CUTLASS, and CUSTOM do not share a KV-cache ABI.
@@ -684,7 +741,16 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         and getattr(incoming_feature_config, name) != getattr(feature_config, name)
         for name in ("glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync")
     )
-    if glm53_policy_changed or getattr(
+    # Direct VllmConfig construction can share the caller's request too.
+    # Preserve GLM PCP and DSpark's shared mappings for unrelated configs.
+    isolate_request = not frozen and (
+        any(
+            getattr(incoming_feature_config, name) is not None
+            for name in _QWEN3_VL_SWITCHES
+        )
+        or not (is_glm53_pcp(vllm_config) or is_dspark_enabled(vllm_config))
+    )
+    if isolate_request or glm53_policy_changed or getattr(
         getattr(vllm_config, "model_config", None), "architectures", None,
     ) == ["Glm5NextMTPModel"]:
         # Native with_hf_config()/replace() shares the target's additional_config.
@@ -821,6 +887,13 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
                 "KernelConfig.moe_backend must match 'deep_gemm'; got "
                 f"{upstream_backend!r}"
             )
+    # vLLM replace() treats every attribute in vars(config) as a dataclass
+    # field. Keep provenance inside our own sidecar, only after validation.
+    additional = vllm_config.additional_config
+    payload = _ResolvedHcuPayload(additional["hcu"])
+    payload.owner = _policy_owner(vllm_config)
+    payload.switches = tuple(payload[name] for name in _QWEN3_VL_SWITCHES)
+    additional["hcu"] = payload
     return feature_config
 
 

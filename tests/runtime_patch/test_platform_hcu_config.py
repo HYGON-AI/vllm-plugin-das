@@ -334,10 +334,6 @@ def _make_arg_utils_module() -> ModuleType:
     return module
 
 
-def _child_sidecar(payload: object, queue: multiprocessing.Queue) -> None:
-    queue.put(get_hcu_config(payload).to_dict())
-
-
 def test_hcu_platform_supports_multiple_kv_caches_per_layer_index() -> None:
     from vllm_hcu.platforms.hcu import HCUPlatform
 
@@ -1577,6 +1573,7 @@ def test_real_v0251_set_cudagraph_binds_custom_sp_before_first_adjustment() -> N
 class _ValidationCompilation:
     def __init__(self) -> None:
         # Mirrors CompilationConfig: no attention layers are registered yet.
+        self.custom_ops: list[str] = []
         self.static_forward_context: dict[str, object] = {}
 
 
@@ -1910,6 +1907,12 @@ def test_non_deepseek_dspark_does_not_gain_mooncake_pd_support() -> None:
         )
 
 
+@pytest.fixture
+def qwen3_vl_defaults(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+
+
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
     feature_config = HcuFeatureConfig(
         enable_lightly_cp=True,
@@ -1921,7 +1924,10 @@ def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
     )
     config = _validation_config(feature_config)
     assert patch_vllm_config.validate_and_update_hcu_config(config) == (
-        feature_config.with_updates(glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False)
+        feature_config.with_updates(
+            vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+            glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+        )
     )
     # CompilationConfig has no duplicate serialized sidecar; the process-local
     # binding is derived again from authoritative additional_config after IPC.
@@ -1939,6 +1945,7 @@ def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
 
 
 @pytest.mark.parametrize("flash_attn_mode", ["cutlass", "varlen"])
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_compilation_binding_is_recreated_after_pickle(
     flash_attn_mode: str,
 ) -> None:
@@ -1950,7 +1957,10 @@ def test_compilation_binding_is_recreated_after_pickle(
     patch_vllm_config.validate_and_update_hcu_config(config)
     restored = pickle.loads(pickle.dumps(config))
     assert "_vllm_hcu_feature_config" not in vars(restored.compilation_config)
-    expected = feature_config.with_updates(glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False)
+    expected = feature_config.with_updates(
+        vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+        glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+    )
     assert get_hcu_config(restored) == expected
     assert patch_vllm_config.validate_and_update_hcu_config(restored) == expected
 
@@ -2293,6 +2303,353 @@ def test_dp_int8_allgather_effective_policy_partitions_persistent_cache(
 
     assert cache_key("0", "0") == cache_key("0", "1")
     assert cache_key("1", "0") != cache_key("1", "1")
+
+
+@pytest.mark.parametrize("name", ["vision_rope", "vision_bias", "qwen3_vl_mlp"])
+def test_qwen3_vl_switch_partitions_aot_cache(monkeypatch, name):
+    def key(master, child):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        config = _qwen3_vl_config({} if child is None else {"hcu": {name: child}})
+        assert getattr(get_hcu_config(config), name) is (
+            master == "1" and child is not False
+        )
+        return _vllm_hash(config.additional_config)
+
+    off, on, restored = [key("1", value) for value in (False, None, False)]
+    assert off == restored != on
+    assert on == key("1", True)
+    assert key("0", False) == key("0", None) == key("0", True)
+
+
+@pytest.mark.usefixtures("qwen3_vl_defaults")
+def test_qwen3_vl_switch_defaults_are_model_specific():
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    target = get_hcu_config(_qwen3_vl_config({}))
+    assert all(getattr(target, name) is True for name in names)
+    other = _validation_config(HcuFeatureConfig())
+    other.model_config.hf_config = SimpleNamespace(model_type="llama")
+    policy = patch_vllm_config.validate_and_update_hcu_config(other)
+    assert all(getattr(policy, name) is False for name in names)
+
+
+def _qwen3_vl_config(additional_config):
+    # The upstream EngineArgs passes its additional_config directly to
+    # VllmConfig, whose platform hook resolves the policies before hashing.
+    config = _validation_config(HcuFeatureConfig())
+    config.additional_config = additional_config
+    config.model_config.architectures = ["Qwen3VLForConditionalGeneration"]
+    config.model_config.hf_config = SimpleNamespace(model_type="qwen3_vl")
+    config.parallel_config.tensor_parallel_size = 1
+    patch_vllm_config.validate_and_update_hcu_config(config)
+    return config
+
+
+def _qwen3_vl_arg_utils():
+    module = _make_arg_utils_module()
+
+    def create_engine_config(self, usage_context=None, headless=False):
+        return _qwen3_vl_config(self.additional_config)
+
+    module.EngineArgs.create_engine_config = create_engine_config
+    patch_engine_args.apply_to_module(module)
+    return module
+
+
+@pytest.fixture
+def isolate_qwen3_vl_hash(monkeypatch):
+    # Keep unrelated master-gated hash factors constant across the IPC boundary.
+    for switch in (
+        "USE_FUSED_RMS_ROPE", "QWEN4_EXP_HC_SP", "DP_INT8_ALLGATHER", "K3_SP_MOE",
+    ):
+        monkeypatch.setenv("VLLM_HCU_" + switch, "0")
+
+
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
+@pytest.mark.parametrize("masters", ["010", "101"])
+@pytest.mark.parametrize("entry", [
+    "direct", "EngineArgs", "AsyncEngineArgs", "new_EngineArgs", "new_AsyncEngineArgs",
+])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_qwen3_vl_switch_request_reuse(monkeypatch, masters, entry, explicit):
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    request = {"hcu": dict.fromkeys(names, True) if explicit else {}, "other": [7]}
+    original = copy.deepcopy(request)
+    module = _qwen3_vl_arg_utils()
+    args = None
+    configs, hashes = [], []
+    for master in masters:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        if entry == "direct":
+            config = _qwen3_vl_config(request)
+        else:
+            if args is None or entry.startswith("new_"):
+                cls = getattr(module, entry.removeprefix("new_"))
+                args = cls(additional_config=request)
+            config = args.create_engine_config()
+            raw = get_hcu_config(args)
+            expected_request = True if explicit else None
+            assert all(getattr(raw, name) is expected_request for name in names)
+        assert request == original
+        resolved = get_hcu_config(config)
+        assert all(getattr(resolved, name) is (master == "1") for name in names)
+        assert config.additional_config["other"] is request["other"]
+        assert config.additional_config is not request
+        configs.append(config)
+        hashes.append(_vllm_hash(config.additional_config))
+    assert hashes[0] == hashes[2] != hashes[1]
+    for config, master, key in zip(configs, masters, hashes):
+        assert _vllm_hash(config.additional_config) == key
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+        worker = pickle.loads(pickle.dumps(config))
+        policy = patch_vllm_config.validate_and_update_hcu_config(worker)
+        assert all(getattr(policy, name) is (master == "1") for name in names)
+        assert _vllm_hash(worker.additional_config) == key
+        # Reusing a complete, JSON-round-tripped public payload starts a new
+        # engine. Its fields alone must never certify prior validation.
+        fresh = _qwen3_vl_config(json.loads(json.dumps(config.additional_config)))
+        fresh_policy = get_hcu_config(fresh)
+        assert all(getattr(fresh_policy, name) is False for name in names)
+
+
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
+@pytest.mark.parametrize("master", ["0", "1"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen3_vl_switch_survives_vllm_replace(monkeypatch, master, explicit):
+    from vllm.config.utils import config, replace
+
+    # Use the real Pydantic constructor and vLLM copy helpers without weights.
+    @config
+    class Config:
+        additional_config: dict
+        model_config: object
+        compilation_config: object
+        parallel_config: object
+        scheduler_config: object
+        speculative_config: object
+        kernel_config: object
+        kv_transfer_config: object
+
+        def __post_init__(self):
+            patch_vllm_config.validate_and_update_hcu_config(self)
+
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    model = _FakeModelConfig(_FakeHFConfig("vision"))
+    model.hf_config.model_type = "qwen3_vl"
+    model.architectures = ["Qwen3VLForConditionalGeneration"]
+    model.is_multimodal_model = True
+    request = {"hcu": dict.fromkeys(names, True)} if explicit else {}
+    original = copy.deepcopy(request)
+    inputs = _validation_config(HcuFeatureConfig())
+    inputs.additional_config = request
+    inputs.model_config = model
+    parent = Config(**vars(inputs))
+    key = _vllm_hash(parent.additional_config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+    text = _FakeHFConfig("text")
+    text.architectures = ["Qwen3ForCausalLM"]
+    for clone in (replace(parent), VllmConfig.with_hf_config(parent, text)):
+        policy = patch_vllm_config.validate_and_update_hcu_config(clone)
+        assert all(getattr(policy, name) is (master == "1") for name in names)
+        assert _vllm_hash(clone.additional_config) == key
+        assert _vllm_hash(parent.additional_config) == key
+    # Even a validated sidecar is a request when supplied to a new engine.
+    payload = parent.additional_config
+    for reused in (
+        payload, copy.copy(payload), copy.deepcopy(payload),
+        dataclasses.asdict(parent)["additional_config"],
+    ):
+        inputs.additional_config = reused
+        inputs.compilation_config = _ValidationCompilation()
+        fresh = Config(**vars(inputs))
+        fresh_policy = get_hcu_config(fresh)
+        assert all(getattr(fresh_policy, name) is False for name in names)
+        assert (_vllm_hash(fresh.additional_config) == key) is (master == "0")
+        assert _vllm_hash(parent.additional_config) == key
+    edited = copy.deepcopy(payload)
+    edited["hcu"].update(dict.fromkeys(names, True))
+    inputs.additional_config = edited
+    inputs.compilation_config = _ValidationCompilation()
+    fresh = Config(**vars(inputs))
+    fresh_policy = get_hcu_config(fresh)
+    assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
+
+    # A shallow copy retains its original compilation owner. An edited
+    # policy is still a new request, even when passed via vLLM replace().
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    disabled = Config(**{**vars(inputs), "additional_config": request})
+    off_key = _vllm_hash(disabled.additional_config)
+    for changed in (names[:1], names):
+        edited = dict(disabled.additional_config)
+        edited["hcu"] = copy.copy(edited["hcu"])
+        edited["hcu"].update(dict.fromkeys(changed, True))
+        clone = replace(disabled, additional_config=edited)
+        policy = get_hcu_config(clone)
+        assert all(getattr(policy, name) is False for name in names)
+        assert _vllm_hash(clone.additional_config) == off_key
+        assert _vllm_hash(disabled.additional_config) == off_key
+
+    # Replacing the payload with public input starts a new request.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+    fresh = replace(parent, additional_config=request)
+    fresh_policy = get_hcu_config(fresh)
+    assert all(getattr(fresh_policy, name) is (master == "0") for name in names)
+    assert request == original
+
+
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_qwen3_vl_switch_retention_and_retry(monkeypatch, master):
+    module = _make_arg_utils_module()
+    attempts = 0
+
+    def create_engine_config(self, usage_context=None, headless=False):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("failed launch")
+        config = _qwen3_vl_config(self.additional_config)
+        if attempts == 2:
+            set_hcu_config(config, vision_rope=master == "0")
+        return config
+
+    module.EngineArgs.create_engine_config = create_engine_config
+    patch_engine_args.apply_to_module(module)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    args = module.EngineArgs(additional_config={"hcu": {"vision_rope": True}})
+    with pytest.raises(RuntimeError, match="failed launch"):
+        args.create_engine_config()
+    with pytest.raises(PatchCompatibilityError, match="did not retain.*vision_rope"):
+        args.create_engine_config()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert get_hcu_config(args.create_engine_config()).vision_rope is True
+
+
+@pytest.mark.parametrize("masters", ["010", "101"])
+@torch.no_grad()
+def test_qwen3_vl_switch_vision_rope_same_process(monkeypatch, masters):
+    from unittest.mock import Mock
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm_hcu.ops import vision_rope
+
+    monkeypatch.setattr(
+        custom_op, "current_platform", SimpleNamespace(is_rocm=lambda: True)
+    )
+    monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
+    args = _qwen3_vl_arg_utils().EngineArgs()
+    instances = []
+    for master in masters:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        config = args.create_engine_config()
+        config.compilation_config = CompilationConfig(custom_ops=["all"])
+        with set_current_vllm_config(config):
+            instances.append(ApplyRotaryEmb(enforce_enable=True))
+
+    # Exercise all instances after the final switch, outside the config context.
+    with FakeTensorMode():
+        x = torch.empty(2, 4, 16, 72, device="cuda:0", dtype=torch.bfloat16)
+        table = torch.empty(4, 36, device=x.device, dtype=x.dtype)
+        for master, op in zip(masters, instances):
+            op._apply_vision_rope = Mock(return_value=x)
+            op.apply_rotary_emb_flash_attn = Mock(return_value=x)
+            op(x, table, table)
+            assert op._apply_vision_rope.call_count == int(master)
+            assert op.apply_rotary_emb_flash_attn.call_count == 1 - int(master)
+
+
+@pytest.mark.usefixtures("isolate_qwen3_vl_hash")
+@pytest.mark.parametrize(
+    "master,children",
+    [(None, "111"), ("1", "111"), ("1", "000"), ("0", "111"),
+     ("1", "100"), ("1", "010"), ("1", "001")],
+)
+@pytest.mark.parametrize("request_kind", ["defaults", "engine_args", "nested"])
+@torch.no_grad()
+def test_qwen3_vl_switch_worker_dispatch(monkeypatch, master, children, request_kind):
+    import importlib.util
+    from unittest.mock import Mock
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm_hcu.model_executor.layers import qwen3_vl_mlp as mlp
+    from vllm_hcu.ops import vision_bias, vision_rope
+
+    # Import once, then construct layers under different engine policies.
+    names = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+        master = "1"
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    # Leave enabled fields unset to test defaults alongside individual opt-outs.
+    requested = {
+        name: child == "1" for name, child in zip(names, children)
+        if request_kind == "engine_args" or child == "0"
+    }
+    expected = [master == child == "1" for child in children]
+    additional = {"hcu": requested} if requested else {}
+    if request_kind == "nested":
+        # An unrelated nested mapping must never override the effective policy.
+        additional["additional_config"] = {
+            "hcu": {name: not value for name, value in zip(names, expected)}
+        }
+
+    module = _qwen3_vl_arg_utils()
+    args = module.EngineArgs(additional_config=additional)
+    config = args.create_engine_config()
+    engine_policy = get_hcu_config(config)
+    assert [getattr(engine_policy, name) for name in names] == expected
+    worker = pickle.loads(pickle.dumps(config))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if master == "1" else "1")
+    policy = patch_vllm_config.validate_and_update_hcu_config(worker)
+    assert [getattr(policy, name) for name in names] == expected
+    assert _vllm_hash(worker.additional_config) == _vllm_hash(config.additional_config)
+
+    # Native linear layers may already own these names in the test process.
+    spec = importlib.util.spec_from_file_location(
+        "vllm_hcu.model_executor.layers._test_linear",
+        REPO / "vllm_hcu/model_executor/layers/linear.py",
+    )
+    linear = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as registration:
+        registration.setattr(custom_op, "op_registry", {})
+        spec.loader.exec_module(linear)
+    monkeypatch.setattr(linear.henvs, "VLLM_USE_NN", True)
+    monkeypatch.setattr(linear.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(mlp, "on_gfx946", lambda: True)
+    monkeypatch.setattr(mlp, "_bolt_gemm", Mock())
+    monkeypatch.setattr(vision_rope, "on_gfx946", lambda: True)
+    worker.compilation_config = CompilationConfig()
+    with set_current_vllm_config(worker):
+        method = linear.UnquantizedLinearMethod()
+        op = ApplyRotaryEmb(enforce_enable=True)
+
+    project, add_bias, fused = Mock(), Mock(), Mock()
+    monkeypatch.setattr(mlp, "project", project)
+    monkeypatch.setattr(vision_bias, "add_vision_bias", add_bias)
+    monkeypatch.setattr(op, "_apply_vision_rope", fused)
+    fallback = Mock()
+    monkeypatch.setattr(ApplyRotaryEmb, "forward_hip", fallback)
+    monkeypatch.setattr(ApplyRotaryEmb, "forward_native", fallback)
+    with FakeTensorMode():
+        def tensor(*shape):
+            return torch.empty(*shape, device="cuda:0", dtype=torch.bfloat16)
+
+        method.apply(SimpleNamespace(weight=tensor(4096, 24576)), tensor(16, 4096))
+        method.apply(SimpleNamespace(weight=tensor(8, 1152)), tensor(4, 1, 8), tensor(1152))
+        x, table = tensor(2, 4, 16, 72), tensor(4, 36)
+        op.forward_hip(x, table, table)
+        op.forward_native(x, table, table)
+    rope, bias, mlp_enabled = expected
+    assert project.call_count == int(mlp_enabled)
+    assert add_bias.call_count == int(bias)
+    assert fused.call_count == (2 if rope else 0)
+    assert fallback.call_count == (0 if rope else 2)
 
 
 def test_fused_qwen3_rms_rope_effective_policy_partitions_persistent_cache(
@@ -3045,6 +3402,7 @@ def test_attention_selection_preserves_third_party_override(
     assert selected_path == third_party_path
 
 
+@pytest.mark.usefixtures("qwen3_vl_defaults")
 def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> None:
     config = _validation_config(HcuFeatureConfig(hcu_flash_attn_mode="cutlass"))
     config.kv_transfer_config = SimpleNamespace(
@@ -3053,29 +3411,31 @@ def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> Non
     )
 
     assert patch_vllm_config.validate_and_update_hcu_config(config) == (
-        HcuFeatureConfig(hcu_flash_attn_mode="cutlass", glm53_kda_cp_head_shard=False,
-                         glm53_pcp_mtp_sync=False)
+        HcuFeatureConfig(
+            hcu_flash_attn_mode="cutlass",
+            vision_rope=False, vision_bias=False, qwen3_vl_mlp=False,
+            glm53_kda_cp_head_shard=False, glm53_pcp_mtp_sync=False,
+        )
     )
 
 
 def test_sidecar_changes_upstream_hash_and_crosses_serialization_boundaries() -> None:
     disabled = {"hcu": HcuFeatureConfig().to_dict()}
-    enabled = {"hcu": HcuFeatureConfig(enable_custom_sp=True).to_dict()}
+    enabled = {"hcu": HcuFeatureConfig(
+        enable_custom_sp=True, vision_rope=True, vision_bias=True, qwen3_vl_mlp=True
+    ).to_dict()}
     assert _vllm_hash(disabled) != _vllm_hash(enabled)
 
     assert json.loads(json.dumps(enabled)) == enabled
     assert pickle.loads(pickle.dumps(enabled)) == enabled
 
     context = multiprocessing.get_context("spawn")
-    queue = context.Queue()
-    process = context.Process(
-        target=_child_sidecar,
-        args=(SimpleNamespace(additional_config=enabled), queue),
-    )
-    process.start()
-    process.join(timeout=30)
-    assert process.exitcode == 0
-    assert queue.get(timeout=5) == enabled["hcu"]
+    # Spawn the config reader directly. A target defined in this test module
+    # also imports the entire vLLM runtime before it can deserialize the config.
+    payload = SimpleNamespace(additional_config=enabled)
+    with context.Pool(1) as pool:
+        result = pool.apply_async(get_hcu_config, (payload,))
+        assert result.get(timeout=30).to_dict() == enabled["hcu"]
 
 
 @pytest.mark.parametrize(
@@ -3194,8 +3554,7 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
     """The create-engine-config retainment check must skip exactly the
     fields the platform hook re-resolves from the environment
     (validate_and_update_hcu_config's updates dict, minus the env
-    hcu_flash_attn_mode, glm53_kda_cp_head_shard and glm53_pcp_mtp_sync which are skipped
-    conditionally while unresolved). A new
+    fields skipped conditionally while unresolved). A new
     master-gated field added to the updates dict without joining this
     skip list rejects every launch that flips it (f6399dc follow-up:
     k3_sp_moe launch failure).
@@ -3222,11 +3581,17 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
         "fused_qwen3_rms_rope",
         "qwen4_exp_hc_sp",
         "k3_sp_moe",
+        "vision_rope",
+        "vision_bias",
+        "qwen3_vl_mlp",
         "glm53_kda_cp_head_shard",
         "glm53_pcp_mtp_sync",
         "dp_int8_allgather",
     }
-    assert skip_list == persisted - {"glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync"}
+    assert skip_list == persisted - {
+        "vision_rope", "vision_bias", "qwen3_vl_mlp",
+        "glm53_kda_cp_head_shard", "glm53_pcp_mtp_sync",
+    }
 
 
 def _glm53_head_hash_config(pcp=8, speculative=False):

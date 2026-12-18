@@ -527,8 +527,9 @@ def _wrap_constructor(owner: type) -> None:
             kwargs,
         )
         original(self, *args, **kwargs)
-        # The upstream generated constructor has now initialized
-        # additional_config.  Store a plain dict for hash/pickle/JSON support.
+        # A caller may use the same request mapping for several engines.
+        # set_hcu_config replaces the HCU payload, so a shallow copy suffices.
+        self.additional_config = dict(self.additional_config or {})
         set_hcu_config(self, feature_config)
 
     setattr(owner, "_vllm_hcu_original_init", original)
@@ -667,16 +668,28 @@ def apply_to_module(module: ModuleType) -> bool:
 
     @functools.wraps(create_engine_config)
     def hcu_create_engine_config(self, *args: Any, **kwargs: Any):
-        feature_config = _normalise_existing_engine_args(self)
-        config = create_engine_config(self, *args, **kwargs)
+        from .patch_vllm_config import (
+            apply_qwen3_vl_master,
+            normalize_glm53_feature_scope,
+        )
+
+        # Upstream passes additional_config by reference. Keep launch-time
+        # updates (including platform validation) off the reusable request.
+        request = _normalise_existing_engine_args(self)
+        feature_config = apply_qwen3_vl_master(request)
+        original = self.additional_config
+        try:
+            self.additional_config = dict(original)
+            set_hcu_config(self, feature_config)
+            config = create_engine_config(self, *args, **kwargs)
+        finally:
+            self.additional_config = original
         resolved_config = get_hcu_config(config)
         # VllmConfig.__post_init__ calls the platform hook before returning
         # here. That hook resolves graph-affecting values (for example the
         # effective Qwen3 fusion policy and FlashAttention sub-mode). Keep its
         # serialized result authoritative instead of replacing it with the
         # pre-validation EngineArgs sidecar.
-        from .patch_vllm_config import normalize_glm53_feature_scope
-
         # Compare effective requests, not GLM-only flags that are no-ops for
         # this model/topology. Do not broadly skip retention of explicit flags
         # in supported GLM PCP configurations.
@@ -694,6 +707,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 "dp_int8_allgather",
             ) or (
                 name in (
+                    "vision_rope", "vision_bias", "qwen3_vl_mlp",
                     "hcu_flash_attn_mode", "glm53_kda_cp_head_shard",
                     "glm53_pcp_mtp_sync",
                 )

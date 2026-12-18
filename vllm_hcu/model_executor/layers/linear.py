@@ -3,7 +3,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
-import os
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
@@ -16,7 +15,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 from typing_extensions import TypeIs
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -49,6 +48,7 @@ from vllm.model_executor.parameter import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
+from vllm_hcu.patch.config import get_hcu_config
 from vllm_hcu.patch.worker.op_opt.patch_layers_utils import select_bolt_gemm
 
 logger = init_logger(__name__)
@@ -217,6 +217,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def __init__(self):
         super().__init__()
         self._bolt_gemm = select_bolt_gemm(current_platform)
+        self._vl_mlp = None
+        config = get_current_vllm_config_or_none()
+        policy = get_hcu_config(config)
+        if policy.qwen3_vl_mlp:
+            from . import qwen3_vl_mlp
+
+            if qwen3_vl_mlp.enabled():
+                self._vl_mlp = qwen3_vl_mlp
+        self._vision_bias = bool(policy.vision_bias)
 
     def create_weights(
         self,
@@ -283,9 +292,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
             if bias is not None:
                 if len(x.shape) == 2: 
                     return torch.addmm(bias, x, layer.weight)
-                else:
-                    return torch.matmul(x, layer.weight) + bias
+                if self._vision_bias:
+                    from vllm_hcu.ops.vision_bias import add_vision_bias
+
+                    return add_vision_bias(torch.matmul(x, layer.weight), bias)
+                return torch.matmul(x, layer.weight) + bias
             else:
+                if self._vl_mlp is not None and self._vl_mlp.eligible(x, layer.weight):
+                    return self._vl_mlp.project(x, layer.weight)
                 return torch.matmul(x, layer.weight)
         else:
             return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
