@@ -116,6 +116,39 @@ assert not introduced, introduced
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux HIP wheel")
+def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
+    # Exercise the build backend on CPU CI without requiring DTK.
+    compiler = tmp_path / "hipcc"
+    compiler.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'while [ "$1" != "-o" ]; do shift; done\n'
+        'echo gfx936 > "$2"\n',
+        encoding="utf-8",
+    )
+    compiler.chmod(0o755)
+    subprocess.run(
+        [
+            sys.executable, "-m", "pip", "wheel", "--no-deps",
+            "--no-build-isolation", "--no-index", "-w", str(tmp_path),
+            str(PROJECT_ROOT),
+        ],
+        env=dict(os.environ, HCU_BUILD_QWEN4_GFX936="1", HIPCC=str(compiler)),
+        check=True,
+        timeout=120,
+    )
+    wheel, = tmp_path.glob("*.whl")
+    assert "-py3-none-linux_" in wheel.name
+    with ZipFile(wheel) as archive:
+        libraries = [name for name in archive.namelist() if name.endswith(".so")]
+        assert len(libraries) == 3
+        assert {"/".join(name.split("/")[-3:]) for name in libraries} == {
+            f"hcu_vllm_das/_gfx936/lib{name}_v1.so"
+            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt")
+        }
+        assert all(archive.read(name) == b"gfx936\n" for name in libraries)
+
+
 def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> None:
     wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir()
@@ -133,6 +166,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
             os.fspath(PROJECT_ROOT),
         ],
         cwd=REPO_ROOT,
+        env=dict(os.environ, HCU_BUILD_QWEN4_GFX936="0"),
         check=False,
         capture_output=True,
         text=True,

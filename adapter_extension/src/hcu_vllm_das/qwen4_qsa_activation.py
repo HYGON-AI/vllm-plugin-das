@@ -24,6 +24,17 @@ def activate(context):
             "",
         ).split(":")[0]
         if arch == "gfx936":
+            from pathlib import Path
+
+            directory = Path(__file__).parent / "_gfx936"
+            for key, name in (
+                ("VLLM_HCU_FAST_METADATA_LIB", "fast_metadata"),
+                ("VLLM_HCU_SKINNY_LM_HEAD_LIB", "skinny_lm_head"),
+                ("VLLM_HCU_GDN_NT_SSM_LIB", "gdn_conv_ssm_mtp_nt"),
+            ):
+                library = directory / f"lib{name}_v1.so"
+                if library.is_file():
+                    os.environ.setdefault(key, str(library))
             os.environ.setdefault("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "1")
 
     from .attention.qwen4_qsa import install
