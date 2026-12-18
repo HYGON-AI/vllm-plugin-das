@@ -60,6 +60,24 @@ class TestIndexSelection(unittest.TestCase):
                 self.assertEqual(rc.MATCHED[rc.FOUR['p4boff']],'p65q256')
             self.assertEqual(gate.call_count,2)
 
+    def test_long_compact(self):
+        with self.assertRaises(RuntimeError):
+            rc.inventory(mqa=True)
+        with patch.object(rc,'inventory',side_effect=lambda **kw: Path('/compact' if kw.get('mqa') else '/base')), \
+                patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}), \
+                patch.object(rc.ct,'N',Path('/nowhere')), \
+                patch.dict(rc.FOUR,{'p4qmap':'p41off','p4cmap':'p41off'}):
+            with self.assertRaises(ValueError):
+                rc.setup('p4qmap','256k')
+            p,control=rc.setup('p4cmap','1m')
+            role,trial=rc.setup('p4qmap','1m')
+            self.assertEqual(p,role)
+            self.assertEqual(trial.pop('HY4_COMPACT_TRIAL'),'1')
+            self.assertEqual(trial.pop('PYTHONPATH'),control.pop('PYTHONPATH').replace('/base:', '/compact:'))
+            self.assertEqual(trial,control)
+            self.assertEqual(trial['HCU_HY4_FLASH_P_PACKED_IDS'],'chunks')
+        self.assertEqual(rc.FOUR['p4qmap'],'p41map')
+
     def test_chunks(self):
         with patch.object(rc,'inventory',side_effect=lambda **opts:Path('/chunk' if opts.get('chunks') else '/base')), \
                 patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}):
