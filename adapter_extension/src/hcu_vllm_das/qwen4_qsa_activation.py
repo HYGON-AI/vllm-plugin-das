@@ -9,6 +9,7 @@ def activate(context):
     import torch
     from packaging.version import Version
     from vllm.platforms import current_platform
+    from .environment import qwen4_optional_ops_enabled
 
     if Version(context.vllm_version).release[:2] != (0, 33):
         raise RuntimeError("HCU QSA requires vLLM 0.33")
@@ -17,7 +18,8 @@ def activate(context):
 
     # On gfx936, SharedExperts aux_stream inside FULL HIP graphs serializes with
     # routed MoE and adds ~27 us/layer (~1.16 ms/step) of inter-stream barriers.
-    if torch.cuda.is_available():
+    optional = qwen4_optional_ops_enabled()
+    if optional and torch.cuda.is_available():
         arch = getattr(
             torch.cuda.get_device_properties(torch.cuda.current_device()),
             "gcnArchName",
@@ -57,6 +59,11 @@ def activate(context):
     )
 
     install()
+    # Register the resolved GDN mode even when the master switch disables it.
+    install_gdn_conv_ssm_mtp_decode()
+    if not optional:
+        install_qwen4_dmtp()
+        return
     install_bf16_reader()
     install_fast_qsa_select()
     install_qwen4_packed_dp_router()
@@ -67,7 +74,6 @@ def activate(context):
     install_moe_shared_expert_gated()
     install_hc_combine_norm_boltops()
     install_hc_combine_mix_tp1()
-    install_gdn_conv_ssm_mtp_decode()
     install_moe_router_topk()
     install_qsa_output_gate()
     install_mtp_share_qsa_indices()

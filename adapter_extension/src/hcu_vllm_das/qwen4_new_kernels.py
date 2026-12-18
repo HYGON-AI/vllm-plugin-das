@@ -11,6 +11,8 @@ from importlib import import_module
 
 import torch
 
+from .environment import qwen4_optional_ops_enabled
+
 try:  # route through vLLM's handler so install receipts land in serve.log
     from vllm.logger import init_logger
 
@@ -91,7 +93,7 @@ def _load_boltops_hc_combine_norm():
     is statistically inert (decode always falls back to Core, prefill's HC
     share is under this machine's run-to-run spread).
     """
-    if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
         return None
     # New wheels export hc_combine_norm as a function, not a module.
     for name in ("boltops.generic.triton.hc_combine", "boltops.generic.triton.hc_combine_norm"):
@@ -273,7 +275,7 @@ def _get_gdn_nt_workspace(
 
 
 def _load_gdn_conv_ssm_mtp_nt():
-    if os.environ.get("VLLM_HCU_GDN_NT_SSM", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_GDN_NT_SSM", "1") == "0":
         return None
     import ctypes
     import math
@@ -443,12 +445,13 @@ def _load_gdn_conv_ssm_mtp_nt():
         return out
 
     logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
+    fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt = True
     return fused_gdn_conv_ssm_mtp_nt_decode
 
 
 @functools.lru_cache(maxsize=1)
 def _load_gdn_conv_ssm_mtp_decode():
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
         return None
     nt_fn = _load_gdn_conv_ssm_mtp_nt()
     if nt_fn is not None:
@@ -468,6 +471,25 @@ def _load_gdn_conv_ssm_mtp_decode():
     return fused_gdn_conv_ssm_mtp_decode
 
 
+_GDN_FACTOR = "VLLM_HCU_QWEN4_GDN_DECODE_PROVIDER"
+
+
+def _gdn_provider():
+    fn = _load_gdn_conv_ssm_mtp_decode()
+    if fn is None:
+        return "core"
+    return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
+
+
+def _resolve_gdn_decode():
+    from vllm import envs
+
+    owner = envs.environment_variables.setdefault(_GDN_FACTOR, _gdn_provider)
+    if owner is not _gdn_provider:
+        raise RuntimeError("GDN decode compile factor already has another owner")
+    return _load_gdn_conv_ssm_mtp_decode()
+
+
 def install_gdn_conv_ssm_mtp_decode() -> None:
     """Patch QwenGatedDeltaNetAttention to use 3-stage fused HIP MTP decode.
 
@@ -475,9 +497,7 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     (eliminating separate causal_conv1d_update, hcu-aiter SSM, and RMSNormGated)
     while leaving prefill (hcu-ck / hcu-aiter) and mixed batches untouched.
     """
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
-        return
-    fused_fn = _load_gdn_conv_ssm_mtp_decode()
+    fused_fn = _resolve_gdn_decode()
     if fused_fn is None:
         return
 
@@ -705,7 +725,7 @@ def _load_bolt_hc_mix():
     from importlib import import_module
     from inspect import signature
 
-    if not torch.cuda.is_available():
+    if not qwen4_optional_ops_enabled() or not torch.cuda.is_available():
         return None
     arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                    "gcnArchName", "").split(":")[0]
@@ -725,7 +745,7 @@ def _load_bolt_hc_mix():
 
 @functools.lru_cache(maxsize=1)
 def _load_hc_combine_mix_tp1():
-    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
         return None
     if os.environ.get("VLLM_HCU_QWEN4_HC_TP1") == "boltops":
         return _load_bolt_hc_mix()

@@ -27,6 +27,15 @@ def wheel(tmp_path, monkeypatch):
     ops.prebuilt.cache_clear()
 
 
+def test_master_overrides_available_aiter_wheel(wheel, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QWEN4_AITER_OPS", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    assert resolve() is wheel[2].masked_moe_sum
+    ops.prebuilt.cache_clear()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert resolve() is None
+
+
 def resolve():
     return ops.prebuilt(
         torch.device("cuda:0"), "moe_op", "masked_moe_sum", "masked_moe_sum",

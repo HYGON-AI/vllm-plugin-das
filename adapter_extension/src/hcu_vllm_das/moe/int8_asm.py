@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+from ..environment import qwen4_optional_ops_enabled
 from ..qwen4_aiter_ops import prebuilt
 
 _LOG = logging.getLogger(f"vllm.{__name__}")
@@ -313,11 +314,12 @@ def execute(
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
 
+    optional = not qwen4_ops or qwen4_optional_ops_enabled()
     sort_op = None
-    if qwen4_ops and os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0":
+    if optional and qwen4_ops and os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0":
         sort_op = prebuilt(device, "moe_sorting", "moe_map_and_sort_fwd", "moe_map_sort",
                            "VLLM_HCU_MOE_MAP_SORT_LIB")
-    fused_sort = None if sort_op or not topk_ids.is_cuda else _load_moe_map_sort()
+    fused_sort = None if not optional or sort_op or not topk_ids.is_cuda else _load_moe_map_sort()
     default_max_m = "192" if domain <= 128 else "128"
     max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
     can_sort = m <= max_fused_m and global_num_experts <= 256 and domain <= 256 and topk_ids.is_cuda
@@ -407,7 +409,7 @@ def execute(
         0,
         0,
     )
-    use_aq = output_dtype == torch.bfloat16 and first.is_cuda and os.getenv("VLLM_HCU_DPEP_ACT_QUANT", "1") != "0"
+    use_aq = optional and output_dtype == torch.bfloat16 and first.is_cuda and os.getenv("VLLM_HCU_DPEP_ACT_QUANT", "1") != "0"
     # AITER rounds differently from Core's two-step quantization. Only opt in
     # explicitly; keep the existing external library policy for old installs.
     quant_op = None
@@ -436,7 +438,7 @@ def execute(
         torch.ops._C.silu_and_mul(activated, first)
         bridge_q, bridge_scale = per_token_quant_int8(activated)
 
-    use_mask = (w2.shape[1] & 7) == 0 and first.is_cuda and os.getenv("VLLM_HCU_MASKED_MOE_SUM", "1") != "0"
+    use_mask = optional and (w2.shape[1] & 7) == 0 and first.is_cuda and os.getenv("VLLM_HCU_MASKED_MOE_SUM", "1") != "0"
     sum_op = None
     if qwen4_ops and use_mask:
         sum_op = prebuilt(device, "moe_op", "masked_moe_sum", "masked_moe_sum",

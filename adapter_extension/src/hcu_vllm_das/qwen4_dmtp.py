@@ -18,9 +18,38 @@ from torch import nn
 
 from vllm.logger import init_logger
 
+from .environment import qwen4_optional_ops_enabled
+
 logger = init_logger(__name__)
 
 _INSTALLED = False
+
+
+def _ring_blocks_per_req(windows, block_size, full_window):
+    # One shared page table requires the same physical stride for every layer.
+    largest = max((full_window if w is None else w for w in windows), default=0)
+    return (max(0, largest) + block_size - 1) // block_size + 2
+
+
+def _ring_page_table(num_reqs, width, stride, device):
+    # Block zero is reserved. Every layer owns the same span per request.
+    states = torch.arange(num_reqs, dtype=torch.int32, device=device)
+    pages = torch.arange(width, dtype=torch.int32, device=device)
+    return 1 + states[:, None] * stride + pages % stride
+
+
+def _mask_ring_overwrites(slots, query_start_loc, rejected, capacity, pad):
+    """Keep the last valid ring of contiguous context rows per request."""
+    if slots.numel() <= capacity or query_start_loc.numel() < 2:
+        return
+    # Use Core's device offsets: scheduled counts can be upper bounds during
+    # adaptive verification. No row in the last capacity entries can wrap.
+    ends = query_start_loc[1:]
+    valid_ends = ends - rejected[:ends.numel()]
+    old = slots[:-capacity]
+    rows = torch.arange(old.numel(), device=slots.device, dtype=ends.dtype)
+    req = torch.bucketize(rows, ends[:-1], right=True)
+    old.masked_fill_(rows + capacity < valid_ends.index_select(0, req), pad)
 
 
 def _is_qwen4_dmtp_draft_config(hf_config: Any) -> bool:
@@ -369,6 +398,7 @@ def _build_qwen4_dmtp_draft_classes():
             head_dim: int,
             rms_norm_eps: float,
             sliding_window: int | None,
+            ring_blocks_per_req: int,
             causal: bool,
             is_neox_style: bool,
             use_output_gate: bool,
@@ -476,12 +506,7 @@ def _build_qwen4_dmtp_draft_classes():
             if self._use_self_managed_kv and self.sliding_window is None:
                 self.sliding_window = effective_ring_win
             self._ring_block_size = _RING_BLOCK_SIZE
-            self._ring_blocks_per_req = (
-                ((int(effective_ring_win) + _RING_BLOCK_SIZE - 1) // _RING_BLOCK_SIZE)
-                + 2
-                if effective_ring_win is not None
-                else 10
-            )
+            self._ring_blocks_per_req = ring_blocks_per_req
             self._self_k_cache: torch.Tensor | None = None
             self._self_v_cache: torch.Tensor | None = None
             self._bound_ring_bt: torch.Tensor | None = None
@@ -489,12 +514,7 @@ def _build_qwen4_dmtp_draft_classes():
             self._bound_query_sm: torch.Tensor | None = None
 
             if self._use_self_managed_kv:
-                # Keep all 5 DFlash2 sliding-window layers completely outside
-                # vLLM's hybrid KV cache pool! Each request slot gets a tiny
-                # fixed ring of 10 x 256 = 2560 fp8_e5m2 slots (~0.82 GiB total
-                # across all 5 layers for 64 seqs), reclaiming ~4-5 GiB of
-                # shared KV pool for Target + Native MTP AND preserving
-                # fine-grained prefix caching (--prefix-match-unit 32) on P.
+                # The allocation stride is shared, the attention window is per layer.
                 dev = torch.device(f"cuda:{torch.cuda.current_device()}")
                 num_ring_blocks = 1 + int(max_num_seqs) * self._ring_blocks_per_req
                 self._self_k_cache = torch.zeros(
@@ -673,6 +693,8 @@ def _build_qwen4_dmtp_draft_classes():
             *,
             config,
             layer_idx: int,
+            sliding_window: int | None,
+            ring_blocks_per_req: int,
             cache_config: CacheConfig | None = None,
             quant_config: QuantizationConfig | None = None,
             prefix: str = "",
@@ -712,9 +734,6 @@ def _build_qwen4_dmtp_draft_classes():
                 **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
             )
 
-            sliding_window, _ = _resolve_layer_attention(config, layer_idx)
-            if layer_idx in set(dc.get("full_attention_layer_ids", [])):
-                sliding_window = None
             causal = _dflash_layer_causal(config, layer_idx)
 
             rope_params = dict(getattr(config, "rope_parameters", None) or {})
@@ -745,6 +764,7 @@ def _build_qwen4_dmtp_draft_classes():
                 head_dim=config.head_dim,
                 rms_norm_eps=config.rms_norm_eps,
                 sliding_window=sliding_window,
+                ring_blocks_per_req=ring_blocks_per_req,
                 causal=causal,
                 is_neox_style=bool(dc.get("rope_is_neox_style", True)),
                 use_output_gate=bool(dc.get("use_attn_output_gate", True)),
@@ -867,12 +887,23 @@ def _build_qwen4_dmtp_draft_classes():
             # Shift DFlash2 layer names by +1 (41..45) so Native MTP can own
             # layer 40 (model.layers.40.self_attn.attn) without static_forward_context collision.
             dflash_start_id = start_layer_id + 1
+            full_ids = set(dc.get("full_attention_layer_ids", []))
+            windows = [
+                None if i in full_ids else _resolve_layer_attention(self.config, i)[0]
+                for i in range(self.config.num_hidden_layers)
+            ]
+            ring_blocks = _ring_blocks_per_req(
+                windows, _RING_BLOCK_SIZE,
+                int(os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "2048")),
+            )
             self.layers = nn.ModuleList(
                 [
                     Qwen4DMTPDecoderLayer(
                         current_vllm_config,
                         config=self.config,
                         layer_idx=layer_idx,
+                        sliding_window=windows[layer_idx],
+                        ring_blocks_per_req=ring_blocks,
                         cache_config=current_vllm_config.cache_config,
                         quant_config=self.quant_config,
                         prefix=maybe_prefix(
@@ -1162,7 +1193,8 @@ def _patch_dflash2_model_and_speculator() -> None:
                 if restored and isinstance(dc, dict):
                     dc["sample_from_anchor"] = True
 
-            install_bounded_cow(model_runner, Qwen4DMTPSpeculator)
+            if qwen4_optional_ops_enabled():
+                install_bounded_cow(model_runner, Qwen4DMTPSpeculator)
             self._dc = dc or {}
             full_scored_slots = list(
                 self._dc.get("scored_query_slots", [1, 2, 3, 4, 5, 6])
@@ -1315,17 +1347,18 @@ def _patch_dflash2_model_and_speculator() -> None:
                 first_attn = self._self_managed_layers[0]
                 bs = first_attn._ring_block_size
                 bpr = first_attn._ring_blocks_per_req
+                if any(
+                    (sa._ring_block_size, sa._ring_blocks_per_req) != (bs, bpr)
+                    for sa in self._self_managed_layers
+                ):
+                    raise ValueError("DMTP ring layers must share one page-table stride")
                 self._ring_block_size = bs
                 self._ring_blocks_per_req = bpr
+                self._ring_capacity = bs * bpr * self.dcp_size
                 max_ring_blocks = (self.max_model_len + bs - 1) // bs + 2
-                s_idx = torch.arange(
-                    self.max_num_reqs, dtype=torch.int32, device=self.device
-                ).unsqueeze(1)
-                b_idx = torch.arange(
-                    max_ring_blocks, dtype=torch.int32, device=self.device
-                ).unsqueeze(0)
-                # Block 0 is reserved as null block; state s owns [1 + s*bpr .. s*bpr + bpr].
-                self._ring_bt_by_state = (1 + s_idx * bpr + (b_idx % bpr)).contiguous()
+                self._ring_bt_by_state = _ring_page_table(
+                    self.max_num_reqs, max_ring_blocks, bpr, self.device
+                )
                 self._active_ring_bt = self._ring_bt_by_state.clone()
                 self._ring_context_sm = torch.full(
                     (self.max_num_tokens,),
@@ -1577,6 +1610,20 @@ def _patch_dflash2_model_and_speculator() -> None:
                         PAD_SLOT_ID
                     )
                     self._ring_context_sm[: input_batch.num_tokens].fill_(PAD_SLOT_ID)
+                elif (
+                    input_batch.num_tokens > self._ring_capacity
+                    and input_batch.num_scheduled_tokens[:num_reqs].max(initial=0)
+                    > self._ring_capacity
+                ):
+                    # FULL stores the tail before replaying the prefix. Remove
+                    # stale aliases before either write, including eager batches.
+                    _mask_ring_overwrites(
+                        self._ring_context_sm[:input_batch.num_tokens],
+                        input_batch.query_start_loc[:num_reqs + 1],
+                        num_rejected,
+                        self._ring_capacity,
+                        PAD_SLOT_ID,
+                    )
 
             # Stage 2: DFlash2 conditioned on [A, T1 + cond(h_MTP), MASK x 6]
             if self._all_self_managed_kv:

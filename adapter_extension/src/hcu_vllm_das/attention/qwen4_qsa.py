@@ -14,6 +14,7 @@ from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
 
 from hcu_vllm_das.attention import qwen4_graph_dispatch
+from hcu_vllm_das.environment import qwen4_optional_ops_enabled
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 from hcu_vllm_das.attention.qwen4_mixed_prefill import (
     MIN_QUERY_LENGTH,
@@ -52,7 +53,7 @@ def _resolve_e5m2_prepare():
 @lru_cache(maxsize=1)
 def _load_e5m2_fused_prepare():
     mode = os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "1")
-    if mode == "0":
+    if not qwen4_optional_ops_enabled() or mode == "0":
         return None
     if mode == "flash_attn" and not os.getenv("VLLM_HCU_QSA_PREPARE_DIR"):
         # Resolve the Python wrapper and native op before any cache writes.

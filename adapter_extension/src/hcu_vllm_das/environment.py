@@ -49,6 +49,11 @@ def custom_ops_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=False)
 
 
+def qwen4_optional_ops_enabled() -> bool:
+    """Respect the master veto without changing mandatory FP8 or MoE backends."""
+    return _flag(_MASTER_SWITCH, default=True)
+
+
 def gdn_ck_prefill_enabled() -> bool:
     """Allow the ``hcu-ck`` GDN prefill kernel; set ``VLLM_HCU_GDN_CK_PREFILL=0`` to veto it."""
 

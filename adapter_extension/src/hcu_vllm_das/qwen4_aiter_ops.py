@@ -9,12 +9,14 @@ from pathlib import Path
 
 import torch
 
+from .environment import qwen4_optional_ops_enabled
+
 _LOG = logging.getLogger(__name__)
 
 
 @cache
 def prebuilt(device, module, op, library, override):
-    if device.type != "cuda" or os.getenv(override):
+    if not qwen4_optional_ops_enabled() or device.type != "cuda" or os.getenv(override):
         return None
     if os.getenv("VLLM_HCU_QWEN4_AITER_OPS", "1") == "0":
         return None
