@@ -16,9 +16,33 @@ def _tensor(*dims, inner=1, dtype=torch.bfloat16):
                            is_contiguous=tensor.is_contiguous)
 
 
+@pytest.fixture
+def tp_group(monkeypatch):
+    from vllm.distributed import parallel_state
+
+    group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(parallel_state, "_PP", SimpleNamespace(world_size=1))
+    return group
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_hc_mix_requires_initialized_tp1(tp_group, inject, monkeypatch):
+    from vllm.distributed import parallel_state
+
+    inputs = [_tensor(24, 8192), _tensor(24, 2048), _tensor(24, 4),
+              _tensor(8192), _tensor(272 if inject else 256, 8192), _tensor(8192, 256)]
+    # HC projections are replicated, so tensor shapes cannot distinguish TP1/TP2.
+    assert hc._bolt_hc_eligible(*inputs, with_inj=inject)
+    tp_group.world_size = 2
+    assert not hc._bolt_hc_eligible(*inputs, with_inj=inject)
+    monkeypatch.setattr(parallel_state, "_TP", None)
+    assert not hc._bolt_hc_eligible(*inputs, with_inj=inject)
+
+
 @pytest.mark.parametrize("rows", [1, 4, 24, 8704, 10240, 10241])
 @pytest.mark.parametrize("inject", [True, False])
-def test_hc_mix_layout(rows, inject):
+def test_hc_mix_layout(rows, inject, tp_group):
     inputs = [_tensor(rows, 8192), _tensor(rows, 2048), _tensor(rows, 4),
               _tensor(8192), _tensor(272 if inject else 256, 8192), _tensor(8192, 256)]
     assert hc._bolt_hc_eligible(*inputs, with_inj=inject) == (4 <= rows <= 10240)

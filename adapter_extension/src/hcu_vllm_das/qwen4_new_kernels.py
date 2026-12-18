@@ -669,6 +669,17 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     logger.info("Qwen4 patched QwenGatedDeltaNetAttention -> gdn_conv_ssm_mtp_decode")
 
 
+def _hc_tp1_active() -> bool:
+    # Hooks can be installed before distributed initialization. HC projections
+    # are replicated, so check the live TP group inside the opaque op.
+    from vllm.distributed import parallel_state
+
+    return (
+        parallel_state.model_parallel_is_initialized()
+        and parallel_state.get_tensor_model_parallel_world_size() == 1
+    )
+
+
 def _bolt_hc_eligible(hidden, block, injection, norm, down, up, *, with_inj):
     # The Triton kernels take row strides for the block and previous injection,
     # but assume unit inner stride. Core pads the merged 256+4 projection to 272.
@@ -676,6 +687,7 @@ def _bolt_hc_eligible(hidden, block, injection, norm, down, up, *, with_inj):
     return (
         hidden.is_cuda
         and 4 <= rows <= 10240
+        and _hc_tp1_active()
         and hidden.shape == (rows, 8192)
         and block.shape == (rows, 2048)
         and injection.shape == (rows, 4)
@@ -741,7 +753,11 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     min_batch_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MIN_BATCH_ROWS", "128"))
 
     def _use_hc_tp1(rows: int) -> bool:
-        return hc_mix_tp1 is not None and (rows == 1 or min_batch_rows <= rows <= max_rows)
+        return (
+            hc_mix_tp1 is not None
+            and (rows == 1 or min_batch_rows <= rows <= max_rows)
+            and _hc_tp1_active()
+        )
 
     def _use_combine(hidden, block, injection, norm, down, up, *, with_inj):
         if hc_mix_tp1 is None:
