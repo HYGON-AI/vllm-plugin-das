@@ -2457,12 +2457,27 @@ class MooncakeConnectorWorker:
                 if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
                     from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 
-                    layout = state_layout(layer_spec.shapes, layer_spec.dtypes, get_conv_state_layout())
-                    if layout["heads"] != 64 // self.tp_size or layout["head_dim"] != 128 or layout["conv_width"] != 6:
-                        raise ValueError("unsupported GLM53 KDA heterogeneous TP model state dimensions")
-                    self.glm53_kda_layouts[layer_name] = layout
-                    if os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR"):
-                        self._glm53_kda_verify_caches[layer_name] = cache
+                    try:
+                        layout = state_layout(
+                            layer_spec.shapes, layer_spec.dtypes, get_conv_state_layout(),
+                        )
+                        if (layout["heads"], layout["head_dim"], layout["conv_width"]) != (
+                            64 // self.tp_size, 128, 6,
+                        ):
+                            raise ValueError("unsupported GLM53 KDA state dimensions")
+                    except ValueError as error:
+                        # Registration precedes peer discovery. A whole-page
+                        # equal-TP transfer does not need component offsets.
+                        logger.warning("Disabling heterogeneous KDA transfer for %s: %s",
+                                       layer_name, error)
+                        self.glm53_kda_tp2_to_tp1 = False
+                        self.glm53_kda_tp4_to_tp1 = False
+                        self.glm53_kda_layouts.clear()
+                        self._glm53_kda_verify_caches.clear()
+                    else:
+                        self.glm53_kda_layouts[layer_name] = layout
+                        if os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR"):
+                            self._glm53_kda_verify_caches[layer_name] = cache
                 page_view_len = cache[0].numel() * cache.element_size()
                 if page_view_len < kv_block_len:
                     raise ValueError(
@@ -2518,7 +2533,7 @@ class MooncakeConnectorWorker:
             raise RuntimeError("Mooncake batch memory registration failed.")
 
         self.device_kv_caches = kv_caches
-        if self.glm53_kda_tp2_to_tp1:
+        if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
             logger.info(
                 "GLM53 KDA component-transfer cache registration: tp=%d, "
                 "state_layers=%d, layout=%s",

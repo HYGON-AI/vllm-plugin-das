@@ -246,6 +246,53 @@ def test_capability_is_limited_to_requested_topology(
     assert worker._glm53_kda_transfer_supported(8) is False
 
 
+@pytest.mark.parametrize("conv_dtype,width", [
+    (torch.float32, 6), (torch.bfloat16, 5), (torch.bfloat16, 6),
+])
+def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, conv_dtype, width):
+    from vllm.model_executor.layers.mamba import mamba_utils
+
+    monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: "SD")
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    worker = _worker(mooncake, blocks_first=False, tp_size=1)
+    worker._has_mamba = True
+    worker.block_size = 128
+    worker._glm53_kda_transfer_supported = lambda producer_tp_size=2: True
+    caches = {}
+    specs = []
+    for i, (dtype, size) in enumerate(((torch.bfloat16, 6), (conv_dtype, width))):
+        name = f"model.layers.{i}.self_attn"
+        spec = mooncake.MambaSpec(
+            block_size=128, shapes=((size, 3 * 64 * 128), (64, 128, 128)),
+            dtypes=(dtype, torch.float32),
+        )
+        worker._layer_specs[name] = spec
+        worker._layer_group_indices[name] = i
+        specs.append(SimpleNamespace(kv_cache_spec=spec))
+        caches[name] = torch.zeros((2, 1, 1, spec.page_size_bytes), dtype=torch.int8)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=specs)
+    worker.register_kv_caches(caches)
+    assert worker.registered_layer_names == list(caches)
+    assert worker.kv_block_len_per_layer == [g.kv_cache_spec.state_content_size_bytes for g in specs]
+    supported = conv_dtype == torch.bfloat16 and width == 6
+    assert worker.glm53_kda_tp2_to_tp1 is supported
+    assert worker.glm53_kda_tp4_to_tp1 is supported
+    expected = set(caches) if supported else set()
+    assert set(worker.glm53_kda_layouts) == set(worker._glm53_kda_verify_caches) == expected
+    regions = worker._get_transfer_regions(
+        worker.kv_caches_base_addr, worker.block_len_per_layer, worker.kv_block_len_per_layer,
+        worker.registered_layer_names, worker.registered_layer_indices,
+        worker.registered_group_indices, num_blocks_per_layer=worker.num_blocks_per_layer,
+    )
+    peer = _metadata(mooncake, remote_tp_size=1, req_blocks={"d": ("x", [[1], [1]])})
+    send = mooncake.SendBlockMeta("p", "x", [[1], [1]], asyncio.Event())
+    _, _, lengths, errors, message = asyncio.run(
+        worker._build_transfer_params([("d", send)], peer, regions, regions)
+    )
+    assert not errors and message is None
+    assert lengths == worker.kv_block_len_per_layer
+
+
 @pytest.mark.parametrize("mutate", ["old_consumer", "old_producer", "reverse", "layer_set", "payload", "layout"])
 @pytest.mark.parametrize("producer_tp_size", [2, 4])
 def test_unnegotiated_or_inconsistent_state_transfer_remains_blocked(mooncake, mutate, producer_tp_size):
