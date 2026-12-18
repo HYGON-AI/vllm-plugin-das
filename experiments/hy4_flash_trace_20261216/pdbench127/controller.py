@@ -238,6 +238,22 @@ def deepgemm_workers(log):
     return hits
 
 
+def joined_workers(log, hits):
+    """Only count physical-page joins made by the verified service processes."""
+    pattern = re.compile(r'HY4 P MQA joined pid=(\d+) live=(\d+) groups=(\d+)\b')
+    ranks = {data['pid']: rank for rank, data in hits.items()}
+    active = {}
+    with log.open(errors='replace') as stream:
+        for line in stream:
+            match = pattern.search(line)
+            if match:
+                pid, live, groups = map(int, match.groups())
+                require(pid in ranks and 0 < groups < live <= 2 * groups,
+                        'invalid MQA page join')
+                active[ranks[pid]] = dict(pid=pid, live=live, groups=groups)
+    return active
+
+
 def compact_workers(log):
     # Log strings are emitted only when score_prefix actually returned indices.
     expression=re.compile(r'Worker_PCP(\d+)_EP(\d+)\b.*Flash P16 IndexPool prefix selector=compact stride=(\d+)')
@@ -386,12 +402,16 @@ def run_role(mode,name,buckets,options,hold):
             from p_budget.dg_mqa_trace import review as review_dg
             evidence=review_dg(path/'profiles/p16')
             save(path/'deepgemm_mqa_trace.json',**evidence)
-            require(name=='p' and trial in ('p4dmap','p4drmap') and len(hits)==16,
+            require(name=='p' and trial in ('p4dmap','p4drmap','p4jmap') and len(hits)==16,
                     'missing native DeepGEMM MQA evidence on one or more ranks')
             require(evidence['verified'],'inspect native DeepGEMM and residual AITER launches')
+            if trial == 'p4jmap':
+                merged = joined_workers(path/'services/p16/server.log', hits)
+                save(path/'index_pages_active.json', workers=merged, verified=len(merged)==16)
+                require(len(merged)==16, 'missing actual MQA page joins on one or more ranks')
         if options.get('HY4_P_INDEX_STEP')=='1':
             from p_budget.communications import run as check_comm
-            require(name=='p' and trial in ('p4rmap','p4drmap') and __debug__,
+            require(name=='p' and trial in ('p4rmap','p4drmap','p4jmap') and __debug__,
                     'IndexPool step trial requires P16 with trace checks enabled')
             check_comm(path/'profiles/p16',path/'index_step_comm',index_step=True)
             save(path/'index_step_active.json',verified=True,workers=16,steps=5,

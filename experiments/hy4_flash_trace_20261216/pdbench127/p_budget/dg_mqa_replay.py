@@ -5,7 +5,6 @@ Use CPU math for both scorers. No HCU extension is imported or executed here.
 import argparse
 import ast
 from hashlib import sha256
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -14,6 +13,11 @@ import zipfile
 
 import torch
 import torch.nn.functional as F
+
+if __package__:
+    from .mqa_module import load_scorer
+else:
+    from mqa_module import load_scorer
 
 
 def check(condition, reason):
@@ -55,9 +59,7 @@ def forward(model, ns):
 
 def run(model, wheel, width, step=None):
     torch.manual_seed(412)
-    spec=importlib.util.spec_from_file_location('dgmqa',model/'indexpool_deepgemm.py')
-    mod=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod=load_scorer(model/'indexpool_deepgemm.py')
     rows=9
     cols=width//64
     upper=torch.tensor([0,64,511,512,width-10,width-1,width-63,width,0],dtype=torch.int32)

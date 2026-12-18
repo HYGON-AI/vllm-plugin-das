@@ -60,7 +60,7 @@ WARM = {"p4woff":"p41off","p4wmap":"p41map"}
 KV = {"p4koff":"p41off","p4kmap":"p41map"}
 CHUNKS = {"p4coff":"p41off","p4cmap":"p41map"}
 LARGE = {"p4boff":"p65off","p4bmap":"p65map"}
-REUSE = {"p4rmap":"p41map","p4drmap":"p41map"}
+REUSE = {"p4jmap":"p41map","p4rmap":"p41map","p4drmap":"p41map"}
 FOUR = {**REUSE,"p4off":"p41off","p4map":"p41map",**INDEX,**GRAPH,**LARGE,**CHUNKS,**KV,**WARM,"p4qmap":"p41map","p4dmap":"p41map"}
 MLS = ('pmlsencode', *BUDGETS, *MATCHED)
 for trial in MATCHED:
@@ -80,7 +80,7 @@ def budget_pin(name):
     return json.loads(Path(__file__).with_name('p_budget').joinpath('pins.json').read_bytes())[name]
 
 
-def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False,packed_kv=False,mqa=False,dg_mqa=False,index_step=False):
+def inventory(fix=False,combined=False,placement=False,pair=False,local=False,mls=False,budget=False,matched=False,tiled=False,indexed=False,chunks=False,packed_kv=False,mqa=False,dg_mqa=False,index_step=False,join_pages=False):
     root=ct.N/'variants'/('attn_f610f2e2' if fix else 'trace2f183ee')
     pin=FIX_PIN if fix else PIN
     if combined:
@@ -139,6 +139,11 @@ def inventory(fix=False,combined=False,placement=False,pair=False,local=False,ml
         root = ct.N/'variants'/f'{trial}_{bucket}_ef0832'
         pins = Path(__file__).with_name('p_budget')/'index_step_pins.json'
         pin = json.loads(pins.read_bytes())[trial][bucket]
+    if join_pages:
+        ct.require(index_step and dg_mqa, 'shared pages require DeepGEMM and step reuse')
+        root = ct.N/'variants'/f'p4jmap_{bucket}_ef0832'
+        pins = Path(__file__).with_name('p_budget')/'index_pages_pins.json'
+        pin = json.loads(pins.read_bytes())[bucket]
     if packed_kv:
         ct.require(matched and mls and budget and not (tiled or indexed or chunks),'need matched KV reference')
         root=ct.N/'variants'/'p_kv_ef0832'
@@ -271,7 +276,8 @@ def setup(choice,bucket):
             if bucket not in ('256k','1m'):
                 raise ValueError('unknown IndexPool profile')
             source=inventory(fix=True,local=True,mls=True,budget=True,matched=True,
-                             chunks=bucket=='1m',dg_mqa=choice!='p4rmap',index_step=choice in REUSE)
+                             chunks=bucket=='1m',dg_mqa=choice!='p4rmap',index_step=choice in REUSE,
+                             join_pages=choice=='p4jmap')
             opts['PYTHONPATH']=str(source)+':'+opts['PYTHONPATH'].split(':',1)[1]
             if choice in REUSE:
                 opts['HY4_P_INDEX_STEP']='1'

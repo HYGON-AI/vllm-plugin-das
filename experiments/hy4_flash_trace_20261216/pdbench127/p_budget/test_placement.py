@@ -88,13 +88,13 @@ class Paired(unittest.TestCase):
         if not (self.lab/'variants/p4rmap_256k_ef0832').exists():
             self.skipTest('build index step variants first')
         for bucket in ('256k','1m'):
-            for candidate in (f'p4rmap_{bucket}_ef0832',f'p4drmap_{bucket}_ef0832',
+            for candidate in (f'p4jmap_{bucket}_ef0832',f'p4rmap_{bucket}_ef0832',f'p4drmap_{bucket}_ef0832',
                               f'p_dgmqa_{bucket}_ef0832_v2'):
                 shutil.copytree(self.lab/'variants'/candidate,self.root/'variants'/candidate,symlinks=True)
             if bucket=='1m':
                 shutil.copytree(self.lab/'variants/p_ch2_ef0832',self.root/'variants/p_ch2_ef0832',symlinks=True)
-            for name in ('p4rmap','p4drmap'):
-                base='p4dmap' if name=='p4drmap' else ('p4cmap' if bucket=='1m' else 'p4map')
+            for name in ('p4rmap','p4drmap','p4jmap'):
+                base='p4dmap' if name!='p4rmap' else ('p4cmap' if bucket=='1m' else 'p4map')
                 role, env=rc.setup(name,bucket)
                 _, control=rc.setup(base,bucket)
                 self.assertEqual(role, 'p')

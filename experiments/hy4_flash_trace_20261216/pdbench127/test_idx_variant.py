@@ -176,12 +176,12 @@ class TestTraceReview(unittest.TestCase):
 
 class TestIndexStep(unittest.TestCase):
     def test_only_switch_overlay_and_step(self):
-        aliases = {key:'p41off' for key in ('p4map','p4cmap','p4dmap','p4rmap','p4drmap')}
+        aliases = {key:'p41off' for key in ('p4map','p4cmap','p4dmap','p4rmap','p4drmap','p4jmap')}
         with patch.object(rc,'inventory',side_effect=lambda **kw: Path('/reuse' if kw.get('index_step') else '/orig')), \
                 patch.object(rc,'prompt_env',return_value={'PATH':'/cli'}), patch.dict(rc.FOUR, aliases):
-            for name in ('p4rmap','p4drmap'):
+            for name in ('p4rmap','p4drmap','p4jmap'):
                 for bucket in ('256k','1m'):
-                    ref = 'p4dmap' if name == 'p4drmap' else ('p4map' if bucket=='256k' else 'p4cmap')
+                    ref = 'p4dmap' if name != 'p4rmap' else ('p4map' if bucket=='256k' else 'p4cmap')
                     _, control = rc.setup(ref, bucket)
                     role, test = rc.setup(name, bucket)
                     self.assertEqual(role, 'p')
@@ -194,6 +194,23 @@ class TestIndexStep(unittest.TestCase):
             self.assertEqual(rc.CHOICES[name],rc.CHOICES['p41map'])
         with self.assertRaises(RuntimeError):
             rc.inventory(index_step=True)
+
+    def test_page_join_evidence(self):
+        from tempfile import TemporaryDirectory
+        with self.assertRaises(RuntimeError):
+            rc.inventory(join_pages=True)
+        hits={i: {'pid': 2000+i} for i in range(16)}
+        with TemporaryDirectory() as root:
+            log=Path(root)/"server.log"
+            lines=[f"HY4 P MQA joined pid={2000+i} live=6 groups=3\n" for i in range(16)]
+            log.write_text("".join(lines[:-1]+lines[:1]))
+            self.assertEqual(len(rc.ct.joined_workers(log,hits)),15)
+            log.write_text("".join(lines))
+            self.assertEqual(set(rc.ct.joined_workers(log,hits)),set(range(16)))
+            for pid,g in [(777,3),(2000,2),(2000,6),(2000,0)]:
+                log.write_text(f"HY4 P MQA joined pid={pid} live=6 groups={g}\n")
+                with self.assertRaises(RuntimeError):
+                    rc.ct.joined_workers(log,hits)
 
     def test_require_all_position_and_key_calls(self):
         from p_budget.communications import validate_index_step
