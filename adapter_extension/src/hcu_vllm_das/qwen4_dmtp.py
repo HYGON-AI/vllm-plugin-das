@@ -80,7 +80,9 @@ def _has_native_mtp_prefix(spec):
     target = getattr(spec.target_model_config, "hf_config", None)
     draft = getattr(spec.draft_model_config, "hf_config", None)
     return (
-        getattr(target, "model_type", None) in ("qwen4_exp", "qwen4_moe")
+        getattr(target, "model_type", None) in (
+            "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
+        )
         and _is_qwen4_dmtp_draft_config(draft)
     )
 

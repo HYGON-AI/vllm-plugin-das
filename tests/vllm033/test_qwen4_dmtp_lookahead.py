@@ -8,8 +8,8 @@ import torch
 from hcu_vllm_das import qwen4_dmtp as dmtp
 
 
-@pytest.fixture
-def spec(monkeypatch):
+@pytest.fixture(params=["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"])
+def spec(monkeypatch, request):
     from vllm.config.speculative import SpeculativeConfig
 
     monkeypatch.setattr(SpeculativeConfig, "needs_eagle_block_drop",
@@ -17,7 +17,7 @@ def spec(monkeypatch):
     dmtp._patch_dmtp_prefix_dependency()
     cfg = object.__new__(SpeculativeConfig)
     cfg.method = "dflash"
-    cfg.target_model_config = NS(hf_config=NS(model_type="qwen4_exp"))
+    cfg.target_model_config = NS(hf_config=NS(model_type=request.param))
     cfg.draft_model_config = NS(hf_config=NS(
         dflash_config={"use_hc": True, "mtp_prefix": True}
     ))
@@ -104,9 +104,10 @@ def test_other_drafters_keep_core_policy(spec):
     spec.method = "mtp"
     assert spec.needs_eagle_block_drop()
     spec.method = "dflash"
+    target_type = spec.target_model_config.hf_config.model_type
     spec.target_model_config.hf_config.model_type = "other"
     assert not spec.needs_eagle_block_drop()
-    spec.target_model_config.hf_config.model_type = "qwen4_moe"
+    spec.target_model_config.hf_config.model_type = target_type
     assert spec.needs_eagle_block_drop()
     for key in ("use_hc", "mtp_prefix"):
         spec.draft_model_config.hf_config.dflash_config = {key: True}
