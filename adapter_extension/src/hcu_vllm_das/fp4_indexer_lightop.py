@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import os
 from importlib import import_module
 
 import torch
@@ -402,6 +403,13 @@ def rotate_bf16(q, positions, rope):
         raise ValueError('FP4 query requires BF16 [T,H,128]')
     if rope.ndim != 2 or rope.shape[1] != 64:
         raise ValueError('FP4 GPT-J RoPE table requires 64 columns')
+    if q.is_cuda and os.getenv("HCU_DSV41_PREFILL_ROPE") == "1":
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops")
+        rotate = getattr(ops, "rotate_prefill", None)
+        if rotate is not None:
+            rotated = rotate(q, positions, rope)
+            if rotated is not None:
+                return rotated
     pairs = q[..., -64:].float().reshape(*q.shape[:2], 32, 2)
     cs = rope.index_select(0, positions.long()).float().unsqueeze(1)
     even, odd = pairs[..., 0], pairs[..., 1]
@@ -468,6 +476,13 @@ def _validate(layer, meta, hidden, cache, query, weights):
 
 
 def _gather_prefill_chunk(flat, chunk, page_records, gather):
+    if flat.is_cuda and os.getenv("HCU_DSV41_PREFILL_SLOTS") == "1":
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops")
+        lookup = getattr(ops, "slots_for_prefill", None)
+        if lookup is not None:
+            slots = lookup(chunk, flat.device, page_records)
+            if slots is not None:
+                return gather(flat, slots, page_records)
     total = chunk.total_seq_lens
     positions = torch.arange(total, dtype=torch.int64, device=flat.device)
     requests = chunk.token_to_seq[:total].long()
