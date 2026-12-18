@@ -91,8 +91,8 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
         resume = threading.Event()
         copies = []
 
-        async def descriptors(ready, metadata, *_, descriptor_owners):
-            descriptor_owners.add('old')
+        async def descriptors(ready, metadata, *_, descriptor_spans):
+            descriptor_spans['old'] = slice(0, 1)
             if phase == 'descriptor_exception':
                 raise ValueError('injected descriptor failure')
             dst = metadata.req_blocks['old'][1][0][0]
@@ -349,7 +349,9 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
         assert not w._kv_unregistered
         for offer in stale:
             assert offer.state == 'issued'
-            assert (await message('commit', offer.ticket)).state == 'closed'
+            # Restoring KV storage starts a new ticket generation. A stale
+            # ticket must not be accepted against the new registration.
+            assert (await message('commit', offer.ticket)).state == 'unknown'
 
         # D sends a nonempty table even to a PCP peer with no local regions.
         await record_sender_pages(w, x=[])
@@ -367,6 +369,48 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
         assert w.engine.batch_unregister_memory.call_count == int(owns_memory) + int(unregister_fails)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('complete', [True, False])
+def test_shutdown_stops_admission_before_draining_writes(cpu_sender, monkeypatch, complete):
+    async def run():
+        worker = cpu_sender
+        worker.async_zmq_ctx = object()
+        worker._sender_executor = Mock()
+        worker.device_kv_caches = storage = object()
+        registration = worker._registration
+        assert registration.acquire()
+        native = Mock()
+        monkeypatch.setattr(m.core.MooncakeConnectorWorker, 'shutdown', native)
+        monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 5 if complete else 0)
+        stop = asyncio.create_task(asyncio.to_thread(worker.shutdown))
+        try:
+            while registration.open and not stop.done():
+                await asyncio.sleep(0.001)
+            assert not registration.open
+            assert not registration.acquire()
+            native.assert_not_called()
+            worker._sender_executor.shutdown.assert_not_called()
+            if complete:
+                assert not stop.done()
+                registration.release()
+                await stop
+                native.assert_called_once()
+                worker._sender_executor.shutdown.assert_called_once_with(wait=True)
+            else:
+                with pytest.raises(RuntimeError, match='not drained'):
+                    await stop
+                assert registration.active == 1 and worker.device_kv_caches is storage
+                native.assert_not_called()
+                worker._sender_executor.shutdown.assert_not_called()
+                assert not registration.acquire()
+        finally:
+            if registration.active:
+                registration.release()
+            await asyncio.gather(stop, return_exceptions=True)
+            del worker.async_zmq_ctx
+
+    asyncio.run(asyncio.wait_for(run(), 10))
 
 
 def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
@@ -396,18 +440,36 @@ def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
     w._registration.release()
 
 
-def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender):
+@pytest.mark.parametrize('published', [False, True])
+def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender, published):
     w = cpu_sender
     w.seen_base_addresses, w._kv_data_lens = [123], [4096]
     w._kv_unregistered = False
     w.engine = Mock()
     w.engine.batch_unregister_memory.side_effect = [OSError('transport lost'), 0]
-    with pytest.raises(OSError, match='transport lost'):
-        w.unregister_kv_caches()
-    with pytest.raises(RuntimeError, match='unregistration failed'):
-        w.restore_kv_caches()
-    w.shutdown()
+
+    async def fail_then_shutdown():
+        if published:
+            w.sender_loop = asyncio.get_running_loop()
+            metadata = m.core.MooncakeConnectorMetadata()
+            metadata.reqs_to_send['p'] = ('t', [])
+            w._start_load_kv_async_fence(metadata, None)
+            await asyncio.wrap_future(next(iter(w._tra170_publications)))
+            assert not w._tra170_publications and 't' in w.reqs_need_send
+        with pytest.raises(OSError, match='transport lost'):
+            w.unregister_kv_caches()
+        with pytest.raises(RuntimeError, match='unregistration failed'):
+            w.restore_kv_caches()
+        w.shutdown()
+
+    asyncio.run(fail_then_shutdown())
+    if published:
+        assert not w.sender_loop.is_running()
+        with pytest.raises(RuntimeError, match='sender loop stopped'):
+            w._check_sender()
     w.unregister_kv_caches()
+    w.unregister_kv_caches()
+    assert w.engine.batch_unregister_memory.call_count == 2
     with pytest.raises(RuntimeError, match='without a valid KV cache registration'):
         w.restore_kv_caches()
     w.engine.batch_register_memory.assert_not_called()
@@ -549,18 +611,25 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
         # The real plugin rejects bad at projection. The backend emits no
         # descriptors for noop and exactly one for writer.
         await record_sender_pages(w, bad=[[1], [3]], writer=[[1]], noop=[[1]])
-        async def native_plan(_, ready, *_args):
-            if any(req == 'writer' for req, _ in ready):
-                return [123], [456], [8], [], None
-            return [], [], [], [], None
+        # Exercise the vectorized planner itself. One real region, one
+        # malformed source, and one empty destination for the no-op.
+        def region(base):
+            return SimpleNamespace(layer_name='layer', group_index=0,
+                                   kv_block_len=8, block_len=8, base_addr=base)
+
+        w._prepare_transfer_regions = lambda _: (
+            [region(115)], m.PeerRegions([region(440)], 1), None)
+        w._cache_page_count = lambda name: 4
+        w._get_sender_transfer_plan = lambda **kwargs: (True, 0, 0, 8)
+        w.kv_cache_config.transfer_groups = [SimpleNamespace(kv_cache_spec=None)]
 
         def fail_write(remote, src, dst, sizes):
             assert (src, dst, sizes) == ([123], [456], [8])
             return -1
 
-        monkeypatch.setattr(m.core.MooncakeConnectorWorker, '_build_transfer_params', native_plan)
         w._send_blocks = fail_write
         reqs = {r: (r, [[2]]) for r in ('bad', 'writer', 'noop', 'waiting')}
+        reqs['noop'] = ('noop', [[]])
         meta = m.core.MooncakeXferMetadata('host', 1, 1, 0, reqs, [], [], [])
         encoded = wire_commit(w, meta)
         ticket = msgspec.msgpack.decode(encoded, type=m.fence.Command).ticket
@@ -578,6 +647,14 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             assert await w.fetch_finished_sending_reqs() == {'p-bad', 'p-noop'}
             assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
             assert not w._waiting_for_publication
+            # Shutdown cannot certify a failed write or discard its read pin.
+            with monkeypatch.context() as deadline:
+                deadline.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0)
+                with pytest.raises(RuntimeError, match='not drained'):
+                    await asyncio.to_thread(w.shutdown)
+            assert not w._registration.open and w._registration.active == 1
+            assert w._grants.live[ticket].writers == {'writer'}
+            assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
             results = [msgspec.msgpack.decode(f.result, type=m.core.MooncakeXferResponse)
                        for f in frames if f.state == 'result']
             assert {r for response in results for r in response.err_reqs or []} >= {'bad'}
@@ -983,3 +1060,33 @@ def test_completed_pull_tables_are_reclaimed_while_sibling_write_is_unknown(monk
             await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), 4))
+
+
+def test_stopped_sender_cannot_unregister_unconfirmed_writes(cpu_sender, monkeypatch):
+    w = cpu_sender
+    w._tra170_send_lock = asyncio.Lock()
+    w.sender_loop = Mock()
+    w.sender_loop.is_running.return_value = False
+    w.engine = Mock()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    assert w._registration.acquire()
+    with monkeypatch.context() as deadline:
+        deadline.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0)
+        with pytest.raises(RuntimeError, match='not drained'):
+            w.shutdown()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    w._registration.release()
+    w._tra170_publications = {Mock(): frozenset()}
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.shutdown()
+    assert not getattr(w, '_shutdown_complete', False)
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    w._tra170_publications.clear()
+    w._tra170_send_error = RuntimeError('unconfirmed')
+    with pytest.raises(RuntimeError, match='sender failed'):
+        w.unregister_kv_caches()
+    w.engine.batch_unregister_memory.assert_not_called()
+    w._tra170_send_error = None  # Allow the synthetic worker to be destroyed.
