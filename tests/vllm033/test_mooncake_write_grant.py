@@ -438,18 +438,36 @@ def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
     w._registration.release()
 
 
-def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender):
+@pytest.mark.parametrize('published', [False, True])
+def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender, published):
     w = cpu_sender
     w.seen_base_addresses, w._kv_data_lens = [123], [4096]
     w._kv_unregistered = False
     w.engine = Mock()
     w.engine.batch_unregister_memory.side_effect = [OSError('transport lost'), 0]
-    with pytest.raises(OSError, match='transport lost'):
-        w.unregister_kv_caches()
-    with pytest.raises(RuntimeError, match='unregistration failed'):
-        w.restore_kv_caches()
-    w.shutdown()
+
+    async def fail_then_shutdown():
+        if published:
+            w.sender_loop = asyncio.get_running_loop()
+            metadata = m.core.MooncakeConnectorMetadata()
+            metadata.reqs_to_send['p'] = ('t', [])
+            w._start_load_kv_async_fence(metadata, None)
+            await asyncio.wrap_future(next(iter(w._tra170_publications)))
+            assert not w._tra170_publications and 't' in w.reqs_need_send
+        with pytest.raises(OSError, match='transport lost'):
+            w.unregister_kv_caches()
+        with pytest.raises(RuntimeError, match='unregistration failed'):
+            w.restore_kv_caches()
+        w.shutdown()
+
+    asyncio.run(fail_then_shutdown())
+    if published:
+        assert not w.sender_loop.is_running()
+        with pytest.raises(RuntimeError, match='sender loop stopped'):
+            w._check_sender()
     w.unregister_kv_caches()
+    w.unregister_kv_caches()
+    assert w.engine.batch_unregister_memory.call_count == 2
     with pytest.raises(RuntimeError, match='without a valid KV cache registration'):
         w.restore_kv_caches()
     w.engine.batch_register_memory.assert_not_called()
@@ -1040,3 +1058,30 @@ def test_completed_pull_tables_are_reclaimed_while_sibling_write_is_unknown(monk
             await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), 4))
+
+
+def test_stopped_sender_cannot_unregister_unconfirmed_writes(cpu_sender, monkeypatch):
+    w = cpu_sender
+    w._tra170_send_lock = asyncio.Lock()
+    w.sender_loop = Mock()
+    w.sender_loop.is_running.return_value = False
+    w.engine = Mock()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    assert w._registration.acquire()
+    with monkeypatch.context() as deadline:
+        deadline.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0)
+        with pytest.raises(RuntimeError, match='not drained'):
+            w.shutdown()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    w._registration.release()
+    w._tra170_publications = {Mock(): frozenset()}
+    w.shutdown()
+    with pytest.raises(RuntimeError, match='sender loop stopped'):
+        w.unregister_kv_caches()
+    w._tra170_publications.clear()
+    w._tra170_send_error = RuntimeError('unconfirmed')
+    with pytest.raises(RuntimeError, match='sender failed'):
+        w.unregister_kv_caches()
+    w.engine.batch_unregister_memory.assert_not_called()

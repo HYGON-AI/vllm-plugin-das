@@ -434,7 +434,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             l3.close()
 
     def unregister_kv_caches(self):
-        self._check_sender()
+        self._check_sender(unregister=True)
         self._registration.close()
         # Core leaves _kv_unregistered false on a batch failure. A subsequent
         # no-op restore cannot prove that every address is still registered.
@@ -629,12 +629,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # Include initial empty registrations and cancellations in the same FIFO.
         self._start_load_kv_async_fence(metadata, written)
 
-    def _check_sender(self):
+    def _check_sender(self, *, unregister=False):
         error = getattr(self, '_tra170_send_error', None)
         if error is not None:
             # No safe expiry time exists for pages whose last write is unknown.
             raise RuntimeError('Mooncake sender failed, worker restart required') from error
         if hasattr(self, '_tra170_send_lock') and not self.sender_loop.is_running():
+            # Only teardown can tolerate the loop that Core deliberately
+            # stopped. The caller still closes the registration under its lock.
+            if (unregister and getattr(self, '_shutdown_complete', False)
+                    and not self._tra170_publications):
+                return
             raise RuntimeError('Mooncake sender loop stopped, worker restart required')
 
     def get_finished(self):
