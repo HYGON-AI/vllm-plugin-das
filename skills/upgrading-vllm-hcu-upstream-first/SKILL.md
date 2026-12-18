@@ -64,6 +64,12 @@ For v0.33, `adapter_extension` is the production project; repository-root
 
 For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
 
+For optional Mooncake Store compression, follow the [KVServe geometry and
+replay checks](../../examples/kvserve_033/README.md). Check actual E5M2
+layer strides and group ownership, not model names. Compare identical prompts
+with GPU hits cleared and external hits verified. Keep capacity-limited results
+separate from full-hit latency and from HiSparse or P/D transfer.
+
 For Qwen4 GPTQ W4A8 on BW1000, read [QSA host-backed decode](references/qwen4-hisparse-v033.md) before enabling HiSparse. Verify actual host gathers, graph replay and cache memory cost.
 
 For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
