@@ -205,7 +205,8 @@ setup(
             "csrc/*.cuh",
             "csrc/*.cu",
             "csrc/*.cpp",
-        ]
+        ],
+        "vllm_hcu.gfx936_fusions": ["assets/*.tar.gz", "assets/*.so", "policy/*.json"],
     },
     ext_modules=ext_modules,
     cmdclass={

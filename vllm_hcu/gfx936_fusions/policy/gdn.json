@@ -1,0 +1,75 @@
+{
+  "configs": {
+    "gdn_join": {
+      "": {
+        "351": {
+          "block": 8192,
+          "branch": false,
+          "warps": 2
+        },
+        "37": {
+          "native_cat": true
+        },
+        "68": {
+          "block": 8192,
+          "branch": false,
+          "warps": 4
+        },
+        "70": {
+          "block": 4096,
+          "branch": false,
+          "warps": 8
+        },
+        "8479": {
+          "block": 4096,
+          "branch": false,
+          "warps": 8
+        },
+        "band:10": {
+          "block": 2048,
+          "branch": false,
+          "warps": 4
+        },
+        "band:11": {
+          "block": 2048,
+          "branch": false,
+          "warps": 4
+        },
+        "band:12": {
+          "block": 2048,
+          "branch": false,
+          "warps": 4
+        },
+        "band:13": {
+          "block": 2048,
+          "branch": false,
+          "warps": 4
+        },
+        "band:14": {
+          "block": 4096,
+          "branch": true,
+          "warps": 8
+        },
+        "band:15": {
+          "block": 4096,
+          "branch": false,
+          "warps": 8
+        },
+        "band:16": {
+          "block": 4096,
+          "branch": false,
+          "warps": 8
+        },
+        "band:8": {
+          "block": 1024,
+          "branch": false,
+          "warps": 4
+        }
+      }
+    }
+  },
+  "source_sha256": {
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn": "f606cd94485911c03badb27f466d53243dd787a37e2198347971afcc2f558f1b",
+    "vllm.model_executor.models.qwen3_5": "3abeac36180df7bd1bd96b1a7c698a8f212d92c063026420cbdd16d1980e90e6"
+  }
+}

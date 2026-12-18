@@ -1,0 +1,49 @@
+{
+  "backend_sha256": "ba32c8acf571613fc96c76e4cb23ba8bfe8eabd94d87ff723db86897bfb5cd70",
+  "cells": {
+    "extend_few_long": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    },
+    "extend_few_medium": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    },
+    "extend_few_short": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    },
+    "extend_many_medium": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    },
+    "extend_one_long": {
+      "name": "compact_16",
+      "rows": 16,
+      "fixed": false
+    },
+    "extend_one_medium": {
+      "name": "compact_8_fixed",
+      "rows": 8,
+      "fixed": true
+    },
+    "extend_one_short": {
+      "name": "grouped_4",
+      "width": 4
+    },
+    "prompt_batch": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    },
+    "prompt_single": {
+      "name": "compact_8",
+      "rows": 8,
+      "fixed": false
+    }
+  }
+}
