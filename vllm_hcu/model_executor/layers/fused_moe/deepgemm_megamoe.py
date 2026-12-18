@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Standard deepgemm.mega adapter; backend/layout selection belongs to DeepGEMM."""
+"""Standard deepgemm.mega adapter; backend/layout selection belongs to DeepGEMM.
+
+Channel-FP8 at PCP1 (including DeepSeek-V4 and DSpark) uses the DeepGEMM
+MegaMoE extension for decode and unsplit serving. Dedicated prefill and
+PCP continue to use the standalone adapter where supported.
+"""
 from __future__ import annotations
 
 import math
@@ -22,6 +27,23 @@ def activation_clamp(moe, layer):
         if activation in ("swiglustep", "swiglu_step"):
             limit = 7.0
     return float("inf") if limit is None else float(limit)
+
+
+def _require_mega_api() -> None:
+    """Check the selected worker dependency before allocating expert weights."""
+    hint = (
+        "--moe-backend deep_gemm_mega_moe for Channel-FP8 requires deepgemm.mega. "
+        "Install a compatible HCU DeepGEMM wheel built with the MegaMoE extension "
+        "on each worker. The standalone megamoe package alone is insufficient."
+    )
+    try:
+        from deepgemm import mega
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(hint) from exc
+    for name in ("transform_weights_for_mega_moe", "get_symm_buffer_for_mega_moe",
+                 "mega_moe_preprocess", "fp8_mega_moe"):
+        if not callable(getattr(mega, name, None)):
+            raise RuntimeError(f"{hint} Missing callable deepgemm.mega.{name}.")
 
 
 def select_method(layer, quant_config, moe):
@@ -81,6 +103,7 @@ def select_method(layer, quant_config, moe):
             raise ValueError(
                 f"deepgemm.mega does not support parameterized SwiGLU ({parameter})"
             )
+    _require_mega_api()
     return DeepGemmMegaMoEMethod(moe, weights)
 
 

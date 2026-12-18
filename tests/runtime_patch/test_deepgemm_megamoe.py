@@ -261,6 +261,7 @@ def test_swiglustep_limit_reaches_quant_metadata(adapter, monkeypatch):
 
 @pytest.mark.parametrize("model_type", ["step5", "deepseek_v4", "future_model"])
 def test_selection_uses_quantization_contract_not_model_name(adapter, monkeypatch, model_type):
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
     strategy = NS(CHANNEL="channel", TOKEN="token")
     for name, fields in {
         "compressed_tensors.quantization": {"QuantizationStrategy": strategy},

@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -384,6 +385,7 @@ def megamoe_hook(monkeypatch, request):
     monkeypatch.setitem(sys.modules, f"{package}.megamoe_runtime", runtime)
     standard = load_file(monkeypatch, f"{package}.deepgemm_megamoe",
                          "vllm_hcu/model_executor/layers/fused_moe/deepgemm_megamoe.py")
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
 
     class RoutedExperts:
         def _get_quant_method(self, prefix, quant_config, moe_config):
@@ -407,6 +409,42 @@ def megamoe_hook(monkeypatch, request):
                get_scheme_dict=lambda *args: scheme, _is_fp8_w8a8=lambda *args: True)
     return NS(config=config, moe=moe, owner=owner, quant=quant,
               runtime=runtime, standard=standard)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark", "step5"])
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
+def test_channel_fp8_hook_reports_legacy_deepgemm_at_selection(
+    monkeypatch, megamoe_hook, model_type, role,
+):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = model_type
+    if role:
+        hook.config.kv_transfer_config = NS(kv_role=role)
+    monkeypatch.setitem(sys.modules, "deepgemm", ModuleType("deepgemm"))
+    monkeypatch.delitem(sys.modules, "deepgemm.mega", raising=False)
+    with pytest.raises(RuntimeError, match=r"deep_gemm_mega_moe.*deepgemm\.mega.*Install") as exc:
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(exc.value.__cause__, ImportError)
+
+
+def test_channel_fp8_hook_reports_incomplete_mega_api(monkeypatch, megamoe_hook):
+    hook = megamoe_hook
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock(fp8_mega_moe=None)))
+    with pytest.raises(RuntimeError, match=r"fp8_mega_moe"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+@pytest.mark.parametrize("pcp,role", [(8, None), (1, "kv_producer")])
+def test_standalone_hook_does_not_require_deepgemm_mega(
+    monkeypatch, megamoe_hook, pcp, role,
+):
+    hook = megamoe_hook
+    hook.moe.pcp_size = pcp
+    hook.config.kv_transfer_config = NS(kv_role=role) if role else None
+    monkeypatch.setitem(sys.modules, "deepgemm", None)
+    method = hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
+    assert method._backend(1) == "normal"
 
 
 @pytest.mark.parametrize("source", ["owner", "moe"])
