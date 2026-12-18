@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 import asyncio
+import ipaddress
 import logging
 import os
 import re
@@ -185,6 +186,23 @@ def _canonical_bootstrap_addr(addr: str) -> str:
         raise ValueError("Mooncake bootstrap requires HTTP(S)")
     # Some HTTPX releases look up default ports before lowercasing the scheme.
     parsed = httpx.URL(f"{scheme.lower()}:{rest}")
+    host = parsed.raw_host
+    if b":" in host:
+        # HTTPX keeps the input IPv6 spelling. Use one identity for ownership,
+        # bootstrap and cancellation, preserving the scope ID and URL authority.
+        literal = ipaddress.IPv6Address(parsed.host)
+        if literal.scope_id and any(c.isspace() for c in literal.scope_id):
+            raise ValueError("Invalid Mooncake IPv6 scope")
+        parsed = parsed.copy_with(host=literal.compressed)
+    else:
+        # Validate HTTPX's ASCII/IDNA representation locally. A final root dot
+        # and internal service names with underscores are both valid here.
+        name = host.removesuffix(b".")
+        if len(name) > 253 or not all(
+            re.fullmatch(rb"[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?", label)
+            for label in name.split(b".")
+        ):
+            raise ValueError("Invalid Mooncake bootstrap host")
     url = urlsplit(str(parsed))
     if not parsed.host or not url.hostname or url.port == 0:
         raise ValueError("Mooncake bootstrap requires an HTTP(S) host and valid port")

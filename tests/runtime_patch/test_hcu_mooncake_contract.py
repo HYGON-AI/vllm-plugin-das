@@ -2070,13 +2070,18 @@ def test_first_bootstrap_uses_live_request_route(
     ("HtTpS://NODE:443/", "https://node", "https://node"),
     ("https://NODE:443/Case", "https://node/Case", "https://node/Case"),
     ("http://node/", "http://node", "http://node"),
+    ("http://[2001:db8::1]:8998", "http://[2001:0db8:0000:0000:0000:0000:0000:0001]:8998",
+     "http://[2001:db8::1]:8998"),
+    ("https://[2001:0DB8:0:0:0:0:0:1]:443/Case/", "https://[2001:db8::1]/Case",
+     "https://[2001:db8::1]/Case"),
 ])
 def test_throttled_alias_cancel_preserves_original_pull(
     mooncake, receiver, bootstrap_transport, original, alias, canonical,
 ):
     io = bootstrap_transport
     producer = _producer_worker(mooncake)
-    io.producers = {"tcp://node-0": producer}
+    io.producers = {f"tcp://{mooncake.httpx.URL(addr).host}-0": producer
+                    for addr in (original, alias, canonical)}
     receiver.tp_size = 1
     receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
     receiver.kv_caches_base_addr = [2000]
@@ -2301,6 +2306,11 @@ def test_http_aliases_share_one_live_batch_and_cache(mooncake, receiver, bootstr
 @pytest.mark.parametrize("addr", [
     "node:8998", "node", "http:///node", "ftp://node:8998", "//node:8998",
     "http://node:invalid", "http://node:0", "https://node:65536",
+    "http://node bad:8998", "http://node%20bad:8998", "https://a..b:8998",
+    "http://.node", "http://node..", "http://node%09bad:8080",
+    "http://node%00bad", "http://-bad.example", "http://bad-.example",
+    "http://[fe80::1%bad name]:8998",
+    "http://" + "a" * 64 + ".example",
 ])
 @pytest.mark.parametrize("abort", [False, True])
 def test_invalid_bootstrap_does_not_claim_transfer_or_enter_remote_wait(
@@ -2322,6 +2332,7 @@ def test_invalid_bootstrap_does_not_claim_transfer_or_enter_remote_wait(
     batch = SimpleNamespace(finished_req_ids=set())
     assert not connector.build_connector_meta(batch).reqs_to_recv
     assert not scheduler._imports
+    assert not bootstrap_transport.queries and not bootstrap_transport.sends
 
     valid = _pd_request(2)
     valid.kv_transfer_params.update(
@@ -2352,6 +2363,12 @@ def test_invalid_bootstrap_does_not_claim_transfer_or_enter_remote_wait(
      "https://node/Case%2FPart/query?key=a%23b&key=c/"),
     ("http://NODE/?#", "http://node", "http://node/query"),
     ("http://node/#part", "http://node", "http://node/query"),
+    ("https://[2001:DB8:0:0::1]:8443/Case/?t=3#f",
+     "https://[2001:db8::1]:8443/Case?t=3", "https://[2001:db8::1]:8443/Case/query?t=3"),
+    ("http://NODE_1.cluster.local./", "http://node_1.cluster.local.", "http://node_1.cluster.local./query"),
+    ("http://bücher.example", "http://xn--bcher-kva.example", "http://xn--bcher-kva.example/query"),
+    ("http://[fe80:0:0:0:0:0:0:1%25eth0]:8998",
+     "http://[fe80::1%25eth0]:8998", "http://[fe80::1%25eth0]:8998/query"),
 ])
 def test_bootstrap_query_suffix_precedes_query_and_ignores_fragment(
     mooncake, receiver, bootstrap_transport, address, canonical, endpoint,
@@ -3068,6 +3085,10 @@ def test_step5_admission_honors_reservations_and_releases_headroom(mooncake):
     ("http://node:8998", "http://node:8999"),
     ("http://node/Case", "http://node/case"),
     ("http://node", "https://node"),
+    ("http://[2001:db8::1]", "http://[2001:db8::2]"),
+    ("http://[2001:db8::1]:8998", "http://[2001:db8::1]:8999"),
+    ("http://[2001:db8::1]/a", "http://[2001:db8::1]/A"),
+    ("http://[fe80::1%25eth0]", "http://[fe80::1%25eth1]"),
 ])
 def test_step5_transfer_ownership_is_scoped_to_the_bootstrap_address(mooncake, first, second):
     connector = _pd_scheduler(mooncake, "kv_consumer", 4)
