@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_conne
 MAX_GRANTS = 8192
 MAX_CLEANUP_GRANTS = 64
 CLEANUP_OFFER = 'release_only'
+_CANCEL_RETRY_DELAY = 0.05
 
 
 class Command(msgspec.Struct, array_like=True):
@@ -213,7 +214,7 @@ async def reply(sock, ticket=None):
 
 
 async def wait_closed(worker, addr, engine, ticket, settle_unsubmitted):
-    delay = 0.05
+    delay = _CANCEL_RETRY_DELAY
     while True:
         try:
             with dealer(worker, addr) as sock:
@@ -338,6 +339,13 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
                 await send(sock, 'cancel', engine, ticket)
                 frame = await pending
                 while True:
+                    # A transfer error can prompt cancellation just before the
+                    # owner handles our CANCEL. Its reply uses this same DEALER.
+                    notified = frame.state == 'unknown' and not frame.result
+                    if notified:
+                        # Spend at most one retry interval on the original socket.
+                        async with asyncio.timeout(_CANCEL_RETRY_DELAY):
+                            frame = await reply(sock, ticket)
                     if frame.state == 'closed':
                         return True
                     if frame.state == 'unknown':
@@ -353,8 +361,11 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
                         settle_result(frame)
                     if not remaining_writes:
                         return True
+                    if notified:
+                        # A partial result cannot certify the remaining pages.
+                        return False
                     frame = await reply(sock, ticket)
-            except (zmq.ZMQError, ValueError, msgspec.DecodeError):
+            except (TimeoutError, zmq.ZMQError, ValueError, msgspec.DecodeError):
                 return False
             finally:
                 # A send failure can leave the shielded receive outstanding.

@@ -120,7 +120,11 @@ def test_simultaneous_shutdown(monkeypatch, mode):
 
 
 
-@pytest.mark.parametrize('last', ['finish', 'closed', 'wrong_ticket', 'duplicate', 'incomplete', 'lost'])
+@pytest.mark.parametrize('last', [
+    'finish', 'closed', 'wrong_ticket', 'duplicate', 'incomplete', 'lost',
+    'notice_closed', 'notice_timeout', 'notice_wrong_ticket', 'notice_writers', 'notice_unknown',
+    'notice_partial',
+])
 def test_cancel_after_partial_result(monkeypatch, last):
     """Retire confirmed pages once and keep unresolved writes pinned on errors."""
     async def run():
@@ -147,7 +151,16 @@ def test_cancel_after_partial_result(monkeypatch, last):
             elif cmd.operation == 'cancel':
                 assert cmd.ticket == 't'
                 frames.put_nowait(result(status.CONTINUE, ['a']))
+                if last.startswith('notice_'):
+                    frames.put_nowait(m.fence.Reply('unknown', 't'))
+                    if last == 'notice_timeout':
+                        return
                 frames.put_nowait({
+                    'notice_partial': result(status.CONTINUE, ['b']),
+                    'notice_closed': m.fence.Reply('closed', 't'),
+                    'notice_wrong_ticket': m.fence.Reply('closed', 'other'),
+                    'notice_writers': m.fence.Reply('unknown', 't', msgspec.msgpack.encode(['c'])),
+                    'notice_unknown': m.fence.Reply('unknown', 't'),
                     'finish': result(status.FINISH, ['b', 'c']),
                     'closed': m.fence.Reply('closed', 't'),
                     'wrong_ticket': result(status.FINISH, ['b', 'c'], 'other'),
@@ -178,20 +191,30 @@ def test_cancel_after_partial_result(monkeypatch, last):
             receiver.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await receiver
-            if last not in ('finish', 'closed'):
+            needs_retry = last not in ('finish', 'closed', 'notice_closed')
+            successful = {'a', 'b'} if last == 'notice_partial' else {'a'}
+            failed = set()
+            if needs_retry:
                 await retry.wait()
-                assert worker.finished_recving_reqs == {'a'}
-                assert worker._registration.active == 1 and set(pulls) == {'b', 'c'}
+                if last == 'notice_writers':
+                    failed.add(worker._failed_recv_reqs.get_nowait())
+                    assert failed == {'b'}
+                assert worker.finished_recving_reqs == successful | failed
+                assert worker._registration.active == 1
+                assert set(pulls) == {'a', 'b', 'c'} - successful - failed
                 assert worker._failed_recv_reqs.empty()
                 release.set()
             await asyncio.gather(*worker._grant_recoveries)
             dealer.assert_called_once()
             assert commands == ['open', 'commit', 'cancel']
-            assert retry.is_set() == (last not in ('finish', 'closed'))
+            assert retry.is_set() == needs_retry
             assert worker._registration.active == 0 and not pulls
             assert worker.finished_recving_reqs == {'a', 'b', 'c'}
             if last != 'finish':
-                assert {worker._failed_recv_reqs.get_nowait() for _ in range(2)} == {'b', 'c'}
+                expected = {'a', 'b', 'c'} - successful
+                for _ in expected - failed:
+                    failed.add(worker._failed_recv_reqs.get_nowait())
+                assert failed == expected
             assert worker._failed_recv_reqs.empty()
         finally:
             release.set()
