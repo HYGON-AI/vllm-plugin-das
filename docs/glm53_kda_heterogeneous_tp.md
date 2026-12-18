@@ -25,8 +25,12 @@ The new metadata fields default to an absent capability for older peers:
 `glm53_kda_tp2_to_tp1`, `glm53_kda_tp4_to_tp1` and `glm53_kda_layouts`
 (versioned per-layer layouts). TP4 requires its own capability on both peers;
 an older TP2-only peer cannot accidentally opt in to TP4 transfers.
-Both peers must advertise the selected TP capability. The producer checks matching state layer sets, registered
-layers, expected dimensions and exact state-content byte counts before copying.
+Each pull advertises only the TP width discovered for its producer. The decoder
+checks the TP/PCP pairing and requires one distinct endpoint per shard. A TP1
+pull advertises neither heterogeneous capability. The producer rejects ambiguous
+or mismatched widths, so a partial bootstrap response cannot select fewer shards.
+Both ends must run the same revision. The PP1 handshake also checks the complete
+attention and state layer sets, dimensions and state-content byte counts.
 
 A P state page contains conv followed by recurrent state. Each conv is itself
 `q|k|v`: P0 `[q0,k0,v0]`, P1 `[q1,k1,v1]`, while D needs
@@ -61,6 +65,10 @@ Existing replicated-PCP registration exports PCP rank 0 from every P TP rank.
 The D fan-out waits for all two or four producers; the adapter does not mark a
 request ready after a single shard or after a failed shard. Existing N−1 state
 handoff, prefix-cache ownership and MTP state-window semantics are preserved.
+
+Planning, submission and transfer failures release the batch's reservations so
+expired requests can be reclaimed. If the sender coroutine is cancelled during
+a synchronous transfer, its source pages stay reserved until the executor finishes.
 
 ## Validation
 

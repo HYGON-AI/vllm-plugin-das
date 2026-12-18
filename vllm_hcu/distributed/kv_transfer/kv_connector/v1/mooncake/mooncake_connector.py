@@ -1897,76 +1897,92 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            expired_reqs: list[ReqId] = []
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
                 # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     if not send_meta.need_send:
                         self.resolve_need_send(send_meta, remote_tp_ranks)
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Otherwise (expired, very unlikely), just forget it.
+                    # Do not let FINISH silently omit a shard, or read pages
+                    # already reclaimed and reused under the same transfer ID.
+                    expired_reqs.append(d_req_id)
                     logger.warning(
                         "Request %s expired before sending on P side.", d_req_id
                     )
 
+            def release_batch(done_transfer, batch=ready_reqs):
+                if done_transfer is not None and not done_transfer.cancelled():
+                    # Observe a late executor error after sender cancellation.
+                    done_transfer.exception()
+                for _, held in batch:
+                    held.sending -= 1
+
             for _, send_meta in ready_reqs:
                 send_meta.sending += 1
+            transfer = None
             try:
                 src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = await self._build_transfer_params(
                     ready_reqs, meta, local_regions, remote_regions,
                 )
+                if expired_reqs:
+                    err_reqs.extend(expired_reqs)
+                    err_msg = err_msg or "Request expired before Mooncake transfer"
+                err_req_set = set(err_reqs)
+                ok_ready_reqs = [
+                    (d_req_id, send_meta)
+                    for d_req_id, send_meta in ready_reqs
+                    if d_req_id not in err_req_set
+                ]
+
+                if src_ptrs:
+                    for _, send_meta in ok_ready_reqs:
+                        if not send_meta.ttft_send_start_logged:
+                            log_ttft_event(
+                                "p_send_kv_start",
+                                transfer_id=send_meta.transfer_id,
+                                req_id=send_meta.p_req_id or None,
+                            )
+                            send_meta.ttft_send_start_logged = True
+                    remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                    transfer = self.sender_loop.run_in_executor(
+                        self._sender_executor,
+                        self._send_blocks,
+                        remote_session,
+                        src_ptrs,
+                        dst_ptrs,
+                        lengths,
+                    )
+
+                    ret_value = await asyncio.shield(transfer)
+                    if ret_value != 0:
+                        transfer_err_msg = f"Mooncake transfer engine returned {ret_value}"
+                        err_msg = (
+                            transfer_err_msg
+                            if err_msg is None
+                            else f"{err_msg}; {transfer_err_msg}"
+                        )
+                        err_reqs = list(err_reqs)
+                        for d_req_id, _ in ok_ready_reqs:
+                            err_reqs.append(d_req_id)
+                            err_req_set.add(d_req_id)
+                        ok_ready_reqs = []
             except BaseException:
-                # A diagnostic read or write can fail partway through planning.
-                # No RDMA has been submitted yet. Release only this batch's holds.
-                for _, send_meta in ready_reqs:
-                    send_meta.sending -= 1
                 for task in wait_tasks:
                     task.cancel()
                 raise
-            err_req_set = set(err_reqs)
-            ok_ready_reqs = [
-                (d_req_id, send_meta)
-                for d_req_id, send_meta in ready_reqs
-                if d_req_id not in err_req_set
-            ]
-
-            if src_ptrs:
-                for _, send_meta in ok_ready_reqs:
-                    if not send_meta.ttft_send_start_logged:
-                        log_ttft_event(
-                            "p_send_kv_start",
-                            transfer_id=send_meta.transfer_id,
-                            req_id=send_meta.p_req_id or None,
-                        )
-                        send_meta.ttft_send_start_logged = True
-                remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-                ret_value = await self.sender_loop.run_in_executor(
-                    self._sender_executor,
-                    self._send_blocks,
-                    remote_session,
-                    src_ptrs,
-                    dst_ptrs,
-                    lengths,
-                )
-
-                if ret_value != 0:
-                    transfer_err_msg = f"Mooncake transfer engine returned {ret_value}"
-                    err_msg = (
-                        transfer_err_msg
-                        if err_msg is None
-                        else f"{err_msg}; {transfer_err_msg}"
-                    )
-                    err_reqs = list(err_reqs)
-                    for d_req_id, _ in ok_ready_reqs:
-                        err_reqs.append(d_req_id)
-                        err_req_set.add(d_req_id)
-                    ok_ready_reqs = []
+            finally:
+                # Cancelling the coroutine cannot stop a synchronous RDMA write
+                # already running on the pool. Keep its pages pinned until done.
+                if transfer is not None and not transfer.done():
+                    transfer.add_done_callback(release_batch)
+                else:
+                    release_batch(transfer)
 
             for d_req_id, send_meta in ready_reqs:
-                send_meta.sending -= 1
-
                 if d_req_id in err_req_set:
                     continue
 
@@ -2639,7 +2655,14 @@ class MooncakeConnectorWorker:
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
+        if not pull_metas:
+            return
         req_ids = set(pull_metas)
+        # Bind the request to the fan-out selected for this engine. A TP1
+        # consumer can support both widths, but it must never advertise both
+        # on one pull, even if bootstrap returned only the first worker.
+        engine_id = next(iter(pull_metas.values())).remote_engine_id
+        producer_tp = self._tp_size[engine_id]
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -2656,12 +2679,12 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
-            glm53_kda_tp2_to_tp1=getattr(self, "glm53_kda_tp2_to_tp1", False),
+            glm53_kda_tp2_to_tp1=producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False),
             glm53_kda_layouts=getattr(self, "glm53_kda_layouts", {}),
             glm53_physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             glm53_kernel_block_size=self.block_size,
             glm53_prefill_tokens={req_id: pull_meta.prefill_tokens for req_id, pull_meta in pull_metas.items()},
-            glm53_kda_tp4_to_tp1=getattr(self, "glm53_kda_tp4_to_tp1", False),
+            glm53_kda_tp4_to_tp1=producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False),
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -2811,9 +2834,8 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
-            self._tp_size[remote_engine_id]
-        )
+        producer_tp = self._tp_size[remote_engine_id]
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(producer_tp)
         remote_pcp_size, remote_layer_split = self._remote_pcp_info.get(
             remote_engine_id, (1, False)
         )
@@ -2842,6 +2864,16 @@ class MooncakeConnectorWorker:
             worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
 
         count = len(worker_addrs)
+        if producer_tp != self.tp_size and (
+            getattr(self, "glm53_kda_tp2_to_tp1", False)
+            or getattr(self, "glm53_kda_tp4_to_tp1", False)
+        ):
+            # A prefix of the replicated PCP ranks also passes the generic
+            # bootstrap stride check. Require one distinct PP1 endpoint per shard.
+            if (remote_layer_split or (producer_tp, remote_pcp_size) not in ((2, 4), (4, 2))
+                    or count != producer_tp or len(set(worker_addrs)) != producer_tp):
+                self._fail_pull_metas(pull_metas, "Incomplete or incompatible GLM53 KDA producer topology")
+                return
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer virtual TP "
             "ranks %s (pcp_size=%d, layer_split=%s) and PP ranks %s",
@@ -3029,6 +3061,7 @@ class MooncakeConnectorWorker:
             capability is not None
             and getattr(self, capability, False)
             and getattr(meta, capability, False)
+            and meta.glm53_kda_tp2_to_tp1 != meta.glm53_kda_tp4_to_tp1
             and meta.remote_tp_size == 1
             and meta.remote_tp_rank == 0
         ):
@@ -3039,6 +3072,10 @@ class MooncakeConnectorWorker:
         for names in (self.registered_layer_names, meta.registered_layer_names):
             if len(names) != len(set(names)):
                 raise ValueError("GLM53 KDA transfer requires unique registered layers")
+        # Generic PP alignment permits a subset. KDA requires PP1 on both
+        # sides, so a consumer-only attention layer would never be populated.
+        if set(self.registered_layer_names) != set(meta.registered_layer_names):
+            raise ValueError("GLM53 KDA producer/consumer registered layer sets differ")
         for name, layout in local_layouts.items():
             if name not in meta.registered_layer_names or name not in self.registered_layer_names:
                 raise ValueError("GLM53 KDA transfer references an unregistered state layer")

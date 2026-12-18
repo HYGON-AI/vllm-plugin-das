@@ -128,7 +128,7 @@ def test_component_transfer_matches_golden_bytes(mooncake, conv_layout, padded, 
         registered_layer_indices=consumer.registered_layer_indices,
         registered_group_indices=consumer.registered_group_indices,
         num_blocks_per_layer=consumer.num_blocks_per_layer,
-        glm53_kda_tp2_to_tp1=True, glm53_kda_layouts=consumer.glm53_kda_layouts,
+        glm53_kda_tp2_to_tp1=producer_tp_size == 2, glm53_kda_layouts=consumer.glm53_kda_layouts,
         glm53_kda_tp4_to_tp1=producer_tp_size == 4,
     )
     metadata = msgspec.msgpack.decode(msgspec.msgpack.encode(metadata), type=mooncake.MooncakeXferMetadata)
@@ -293,11 +293,16 @@ def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, 
     assert lengths == worker.kv_block_len_per_layer
 
 
-@pytest.mark.parametrize("mutate", ["old_consumer", "old_producer", "reverse", "layer_set", "payload", "layout"])
+@pytest.mark.parametrize("mutate", [
+    "old_consumer", "old_producer", "reverse", "layer_set", "payload", "layout",
+    "extra_attention", "ambiguous_tp",
+])
 @pytest.mark.parametrize("producer_tp_size", [2, 4])
 def test_unnegotiated_or_inconsistent_state_transfer_remains_blocked(mooncake, mutate, producer_tp_size):
     worker = object.__new__(mooncake.MooncakeConnectorWorker)
     worker.shutdown = lambda: None
+    worker.block_size = 128
+    worker._physical_blocks_per_logical_kv_block = 1
     worker.tp_size = producer_tp_size
     worker.tp_rank = 0
     worker.glm53_kda_tp2_to_tp1 = True
@@ -308,7 +313,8 @@ def test_unnegotiated_or_inconsistent_state_transfer_remains_blocked(mooncake, m
     worker.kv_block_len_per_layer = [local.payload_bytes]
     metadata = _metadata(mooncake, remote_tp_size=1, remote_tp_rank=0,
                          registered_layer_names=["layer"], kv_block_lens=[layout(64).payload_bytes],
-                         glm53_kda_tp2_to_tp1=True, glm53_kda_tp4_to_tp1=producer_tp_size == 4,
+                         glm53_kda_tp2_to_tp1=producer_tp_size == 2,
+                         glm53_kda_tp4_to_tp1=producer_tp_size == 4,
                          glm53_kda_layouts={"layer": layout(64).metadata()})
     capability = f"glm53_kda_tp{producer_tp_size}_to_tp1"
     if mutate == "old_consumer":
@@ -319,6 +325,11 @@ def test_unnegotiated_or_inconsistent_state_transfer_remains_blocked(mooncake, m
         worker.tp_size, metadata.remote_tp_size = 1, 2
     elif mutate == "layer_set":
         metadata.glm53_kda_layouts = {}
+    elif mutate == "extra_attention":
+        metadata.registered_layer_names.append("attention")
+        metadata.kv_block_lens.append(128)
+    elif mutate == "ambiguous_tp":
+        metadata.glm53_kda_tp2_to_tp1 = metadata.glm53_kda_tp4_to_tp1 = True
     elif mutate == "payload":
         metadata.kv_block_lens[0] += 64
     else:
@@ -388,6 +399,7 @@ def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer
 @pytest.mark.parametrize("producer_tp_size", [2, 4])
 def test_replicated_pcp_receives_all_tp_shards_from_pcp_zero(mooncake, producer_tp_size):
     worker = _worker(mooncake, blocks_first=True, tp_size=1, tp_rank=0)
+    worker.glm53_kda_tp2_to_tp1 = worker.glm53_kda_tp4_to_tp1 = True
     worker.pp_rank, worker.pp_size = 0, 1
     pcp_size = 8 // producer_tp_size
     worker._tp_size = {"engine": producer_tp_size}
@@ -411,7 +423,63 @@ def test_replicated_pcp_receives_all_tp_shards_from_pcp_zero(mooncake, producer_
     assert pull.pull_tasks_count == producer_tp_size
 
 
-def test_failed_digest_releases_all_planning_reservations(mooncake, monkeypatch):
+@pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
+def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch, producer_tp_size):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+
+    worker = _worker(mooncake, blocks_first=True, tp_size=1)
+    worker.glm53_kda_tp2_to_tp1 = worker.glm53_kda_tp4_to_tp1 = True
+    worker._tp_size = {"engine": producer_tp_size}
+    worker.hostname, worker.rpc_port, worker.block_size = "host", 1234, 128
+    worker.kv_caches_base_addr = worker.block_len_per_layer = worker.kv_block_len_per_layer = []
+    worker.registered_layer_names = worker.registered_layer_indices = []
+    worker.registered_group_indices = worker.num_blocks_per_layer = []
+    worker.async_zmq_ctx = MagicMock()
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker._xfer_resp_decoder = msgspec.msgpack.Decoder(type=mooncake.MooncakeXferResponse)
+    response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
+    socket = MagicMock()
+    socket.send = AsyncMock()
+    socket.recv = AsyncMock(return_value=msgspec.msgpack.encode(response))
+    monkeypatch.setattr(mooncake, "make_zmq_socket", MagicMock(return_value=nullcontext(socket)))
+    pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap", pull_tasks_count=1)
+    asyncio.run(worker.receive_kv_from_single_worker("endpoint", {"d": pull}))
+    meta = msgspec.msgpack.decode(socket.send.await_args.args[0], type=mooncake.MooncakeXferMetadata)
+    assert meta.glm53_kda_tp2_to_tp1 is (producer_tp_size == 2)
+    assert meta.glm53_kda_tp4_to_tp1 is (producer_tp_size == 4)
+
+
+@pytest.mark.parametrize("ranks", [(0, 2), (0, 2, 4), (0, 2, 4, 6)])
+def test_incomplete_tp4_fanout_cannot_release_partial_state(mooncake, ranks):
+    worker = _worker(mooncake, blocks_first=True, tp_size=1)
+    worker.pp_rank, worker.pp_size = 0, 1
+    worker.glm53_kda_tp2_to_tp1 = worker.glm53_kda_tp4_to_tp1 = True
+    worker._tp_size = {"engine": len(ranks)}
+    worker._remote_pcp_info = {"engine": (2, False)}
+    # A complete rank list with a repeated endpoint also misses a shard.
+    workers = {rank: {0: f"worker-{rank % 6}"} for rank in ranks}
+    worker._remote_agents = {"engine": workers}
+    calls = []
+
+    async def receive(address, pulls):
+        calls.append(address)
+
+    worker.receive_kv_from_single_worker = receive
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap")
+
+    async def run():
+        worker.receive_kv("engine", {"d": pull})
+        await asyncio.sleep(0)
+        assert not calls and not worker.finished_recving_reqs
+        with pytest.raises(RuntimeError, match="KDA"):
+            await worker.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["digest", "submit", "write", "cancel", "expired"])
+def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeypatch, failure):
     from unittest.mock import Mock
 
     name = "model.layers.0.self_attn"
@@ -446,8 +514,12 @@ def test_failed_digest_releases_all_planning_reservations(mooncake, monkeypatch)
         glm53_kda_tp4_to_tp1=True, glm53_kda_layouts={name: remote.metadata()},
     )
     monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
-    worker._verify_glm53_kda_page = Mock(side_effect=[None, PermissionError("digest denied")])
-    worker._send_blocks = Mock()
+    worker._verify_glm53_kda_page = Mock()
+    if failure == "digest":
+        worker._verify_glm53_kda_page.side_effect = [None, PermissionError("digest denied")]
+    worker.engine = Mock()
+    worker.engine.batch_transfer_sync_write.side_effect = RuntimeError("write failed")
+    worker._sender_executor = None
     worker._encoder = msgspec.msgpack.Encoder()
     worker._xfer_meta_decoder = msgspec.msgpack.Decoder(type=mooncake.MooncakeXferMetadata)
     replies = []
@@ -456,17 +528,54 @@ def test_failed_digest_releases_all_planning_reservations(mooncake, monkeypatch)
         replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
 
     async def run():
+        loop = asyncio.get_running_loop()
+        worker.sender_loop = loop
+        submitted = asyncio.Event()
+        transfer = loop.create_future()
+
+        async def expire_before_dispatch():
+            # Reclaim the pages between readiness notification and dispatch.
+            await worker.fetch_finished_sending_reqs()
+
+        if failure == "expired":
+            for send in worker.reqs_need_send.values():
+                send.ready = SimpleNamespace(wait=expire_before_dispatch)
+
+        def submit(*args):
+            if failure == "submit":
+                raise RuntimeError("submit failed")
+            submitted.set()
+            return transfer
+
+        if failure in ("submit", "cancel"):
+            worker.sender_loop = SimpleNamespace(run_in_executor=submit)
         worker.sender_worker_queue = asyncio.Queue()
         worker.sender_worker_queue.put_nowait((b"id", msgspec.msgpack.encode(meta)))
         task = asyncio.create_task(worker._sender_worker(SimpleNamespace(send_multipart=reply)))
         try:
-            await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
+            if failure == "cancel":
+                await asyncio.wait_for(submitted.wait(), timeout=5)
+            else:
+                await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
         finally:
             task.cancel()
             await task
-        assert len(replies) == 1 and replies[0].status == mooncake.MooncakeXferResponseStatus.ERROR
-        assert "digest denied" in replies[0].err_msg
-        worker._send_blocks.assert_not_called()
+        if failure == "expired":
+            assert len(replies) == 1 and not replies[0].ok_reqs
+            assert set(replies[0].err_reqs or []) == {"dx", "dy"}
+            assert not worker.reqs_need_send
+            worker.engine.batch_transfer_sync_write.assert_not_called()
+            return
+        if failure == "cancel":
+            assert not transfer.done() and not replies
+            assert not await worker.fetch_finished_sending_reqs()
+            assert all(m.sending == 1 for m in worker.reqs_need_send.values())
+            transfer.set_result(0)
+            await asyncio.sleep(0)
+        else:
+            assert len(replies) == 1 and replies[0].status == mooncake.MooncakeXferResponseStatus.ERROR
+            assert failure in replies[0].err_msg
+        assert worker.engine.batch_transfer_sync_write.call_count == int(failure == "write")
         assert all(m.sending == m.sent == 0 for m in worker.reqs_need_send.values())
         assert await worker.fetch_finished_sending_reqs() == {"px", "py"}
         assert not worker.reqs_need_send
