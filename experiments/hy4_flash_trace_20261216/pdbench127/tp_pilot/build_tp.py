@@ -50,11 +50,19 @@ def _tp2_local_table():
     from .tp_moe import install
     from pathlib import Path
     info=install(Path(__file__).resolve().parents[4])
-    logger.info_once("TP2 AITER W4A8 table %s",info["sha256"])
+    print("TP2 AITER W4A8 table",info["sha256"],flush=True)
     return info
 
 def _vendor_api():
     _tp2_local_table()'''))
+    hook="        self._weights_processed = True"
+    payload=hook+'''
+        if not raw_offload and self._vendor_config.solution_type == self._api.moe_c:
+            print("HY4 W4A8 MoE: backend=aiter_moe/moe_c", experts, self.intermediate, self.hidden,
+                  self.moe.experts_per_token, prepared.layout, flush=True)'''
+    data=f.read_text()
+    assert data.count(hook)==1
+    f.write_text(data.replace(hook,payload))
     assert f.resolve().parents[4]==target
-    print(data)
+    print((target/'choice.json').read_text())
 if __name__=='__main__':build(sys.argv[1],sys.argv[2:])

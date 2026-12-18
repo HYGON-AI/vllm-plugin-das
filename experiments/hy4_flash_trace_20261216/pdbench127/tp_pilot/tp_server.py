@@ -15,7 +15,7 @@ def make(root,t,start,q):
         'VLLM_HOST_IP':'127.0.0.1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1',
         'TOKENIZERS_PARALLELISM':'false','PYTHONDONTWRITEBYTECODE':'1','VLLM_NO_USAGE_STATS':'1','OMP_NUM_THREADS':'1',
         'NO_PROXY':'*','no_proxy':'*','HY4_PARALLEL_PROMPT':'1',
-        'PYTHONPATH':str(BASE/('tpcheck18/atp1/src' if t==2 else 'variants/attn_f610f2e2/adapter_extension/src'))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'}
+        'PYTHONPATH':str(BASE/('tpcheck18/atp2/src' if t==2 else 'variants/attn_f610f2e2/adapter_extension/src'))+':/usr/local/lib/python3.12/site-packages:/usr/local/:'}
     for k,sub in [('VLLM_CACHE_ROOT','vllm'),('TRITON_CACHE_DIR','triton'),('TORCHINDUCTOR_CACHE_DIR','inductor'),
                   ('XDG_CACHE_HOME','xdg'),('TORCH_EXTENSIONS_DIR','extensions'),('TMPDIR','tmp')]:
         flags[k]=str(root/'cc'/sub)
