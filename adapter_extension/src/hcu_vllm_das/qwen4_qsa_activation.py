@@ -72,8 +72,13 @@ def activate(context):
     install_ipc_agrs()
     install_fast_metadata()
     install_moe_shared_expert_gated()
-    install_hc_combine_norm_boltops()
-    install_hc_combine_mix_tp1()
+    if os.environ.get("VLLM_HCU_QWEN4_STABLE_PREFIX") == "1":
+        from .qwen4_stable_prefix import install as install_stable_prefix
+
+        install_stable_prefix()
+    else:
+        install_hc_combine_norm_boltops()
+        install_hc_combine_mix_tp1()
     install_moe_router_topk()
     install_qsa_output_gate()
     install_mtp_share_qsa_indices()

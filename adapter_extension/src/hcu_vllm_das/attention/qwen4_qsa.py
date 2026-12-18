@@ -4,8 +4,10 @@
 import logging
 import os
 import sys
+import warnings
 from copy import copy
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
+from inspect import signature
 from importlib import import_module
 from types import ModuleType
 
@@ -148,6 +150,26 @@ class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
         return None
 
 
+def _prefix_selector(selector, cache):
+    # Unordered top-k can choose different tied blocks when replaying a
+    # cached suffix. Stabilize both the initial fill and subsequent hits.
+    if cache.cache_dtype != _E5M2 or not getattr(cache, "enable_prefix_caching", False):
+        return selector
+    try:
+        supported = "deterministic" in signature(selector).parameters
+    except (TypeError, ValueError):
+        supported = False
+    if not supported:
+        warnings.warn(
+            "FlashAttention lacks deterministic QSA selection; repeated "
+            "prefix hits may produce different outputs.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return selector
+    return partial(selector, deterministic=True)
+
+
 def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
@@ -170,6 +192,11 @@ def install():
         cache = vllm_config.cache_config
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
+        stable = False
+        if fp8_arch is not None and os.environ.get("VLLM_HCU_QWEN4_STABLE_PREFIX") == "1":
+            from ..qwen4_stable_prefix import eligible
+
+            stable = eligible(vllm_config)
         if fp8_arch is not None:
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
             if device.gcnArchName.split(":")[0] != fp8_arch:
@@ -197,6 +224,9 @@ def install():
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
+            if stable:
+                self.indexer._hcu_qsa_selector = _prefix_selector(select, cache)
+                self.impl._stable_prefix = True
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
             e5m2_fused_prepare = (
                 _resolve_e5m2_prepare()
@@ -341,7 +371,8 @@ def install():
             attention_query, attention_output = query[:n], output[:n]
             start = 0
             use_mmac = False
-            pad_g12 = os.getenv("VLLM_HCU_QSA_PAD_G12", "0") == "1"
+            stable = getattr(self, "_stable_prefix", False)
+            pad_g12 = not stable and os.getenv("VLLM_HCU_QSA_PAD_G12", "0") == "1"
             if (
                 pad_g12
                 and self.kv_cache_dtype in _FP8_ARCHES
@@ -398,14 +429,14 @@ def install():
                 # KV head. Each query head's attention is independent.
                 attention_query = torch.nn.functional.pad(attention_query, (0, 0, 0, 4))
                 attention_output = torch.empty_like(attention_query)
-            chunk_rows = int(os.getenv("VLLM_HCU_QSA_ATTN_CHUNK_ROWS", "40"))
+            chunk_rows = 64 if stable else int(os.getenv("VLLM_HCU_QSA_ATTN_CHUNK_ROWS", "40"))
             attn_n = attention_query.shape[0]
             if (
                 not use_mmac
                 and self.kv_cache_dtype == _E5M2
                 and chunk_rows > 0
-                and chunk_rows < attn_n <= 128
-                and getattr(attn_metadata, "max_query_len", 999) <= 16
+                and chunk_rows < attn_n
+                and (stable or (attn_n <= 128 and getattr(attn_metadata, "max_query_len", 999) <= 16))
             ):
                 t2r_slice = token_to_req[start:n]
                 for off in range(0, attn_n, chunk_rows):

@@ -8,6 +8,60 @@ import pytest
 import torch
 
 
+def test_stable_prefix_scope_and_fake(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hcu_vllm_das import qwen4_stable_prefix as stable
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, cache_dtype="fp8_e5m2"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(
+            model_type="qwen4_exp_text", hidden_size=2048, num_attention_heads=16,
+            num_key_value_heads=2, num_experts=256,
+        )),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    device = SimpleNamespace(gcnArchName="gfx936:sramecc+")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+    monkeypatch.delenv("VLLM_HCU_QWEN4_STABLE_PREFIX", raising=False)
+    assert not stable.eligible(config)
+    monkeypatch.setenv("VLLM_HCU_QWEN4_STABLE_PREFIX", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not stable.eligible(config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert stable.eligible(config)
+    for owner, key, value in (
+        (device, "gcnArchName", "gfx938"),
+        (config.parallel_config, "tensor_parallel_size", 2),
+        (config.cache_config, "enable_prefix_caching", False),
+        (config.model_config.hf_text_config, "num_attention_heads", 8),
+        (config.model_config.hf_text_config, "model_type", "other"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, key, value)
+            assert not stable.eligible(config)
+    with FakeTensorMode():
+        weight = torch.empty(128, 64, dtype=torch.bfloat16)
+        for rows in (0, 4, 64):
+            x = torch.empty(rows, 64, dtype=torch.bfloat16)
+            out = stable.stable_proj(x, weight, None)
+            assert out.shape == (rows, 128) and out.dtype == x.dtype
+
+
+def test_qsa_legacy_selector_preserves_abi():
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    cache = SimpleNamespace(cache_dtype="fp8_e5m2", enable_prefix_caching=True)
+
+    def legacy(*, out):
+        return out
+
+    with pytest.warns(RuntimeWarning, match="deterministic QSA"):
+        assert provider._prefix_selector(legacy, cache) is legacy
+    cache.enable_prefix_caching = False
+    assert provider._prefix_selector(legacy, cache) is legacy
+
+
 @pytest.mark.parametrize("wrapper,native", [(True, True), (True, False), (False, True), (True, None)])
 def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
     from hcu_vllm_das.attention import qwen4_qsa as provider
@@ -108,9 +162,10 @@ def restore_qsa_installation(monkeypatch):
     ("fp8_e5m2", "gfx936"),
     ("fp8_e4m3", "gfx938"),
 ])
+@pytest.mark.parametrize("stable", [False, True])
 def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
-    cache_dtype, arch,
+    cache_dtype, arch, stable,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
@@ -125,7 +180,11 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
     reader = Mock()
     writer = Mock()
-    monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (select, reader))
+
+    def selector(*args, deterministic=False, **kwargs):
+        return select(*args, deterministic=deterministic, **kwargs)
+
+    monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (selector, reader))
     monkeypatch.setattr(provider, "reshape_and_cache_e5m2", writer)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -163,10 +222,19 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     core_writer = Mock()
     monkeypatch.setattr(implementation, "do_kv_cache_update", core_writer)
     provider.install()
-    cache_config = SimpleNamespace(cache_dtype=cache_dtype, block_size=16)
+    monkeypatch.setenv("VLLM_HCU_QWEN4_STABLE_PREFIX", str(int(stable)))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cache_config = SimpleNamespace(
+        cache_dtype=cache_dtype, block_size=16, enable_prefix_caching=True,
+    )
     compilation_config = SimpleNamespace(static_forward_context={})
     vllm_config = SimpleNamespace(
         cache_config=cache_config, compilation_config=compilation_config,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(
+            model_type="qwen4_moe_text", hidden_size=2048, num_attention_heads=16,
+            num_key_value_heads=2, num_experts=256,
+        )),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
         num_speculative_tokens=num_speculative_tokens,
     )
     layer = SimpleNamespace()
@@ -206,6 +274,8 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert indexer._select(layer.indexer, index_query, side, idx) is idx
     assert select.call_args.args[2] is compressed_pages
     assert select.call_args.kwargs["out"] is idx
+    active = stable and cache_dtype == "fp8_e5m2"
+    assert select.call_args.kwargs["deterministic"] is active
     indexer._select(SimpleNamespace(), index_query, side, idx)
     original_select.assert_called_once()
 
@@ -253,16 +323,22 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     side.num_prefill_tokens = 512
     layer.indexer._metadata = lambda: (side, side)
     layer.topk_indices_buffer = torch.zeros((512, 2051), dtype=torch.int32)
-    query = torch.ones((512, 8, 256), dtype=torch.bfloat16)
+    query = torch.ones((512, 16 if active else 8, 256), dtype=torch.bfloat16)
     output = torch.empty_like(query)
     requests = torch.zeros(512, dtype=torch.int32)
     main.num_actual_tokens = 512
     kv = torch.zeros((2, 1, 16, 512), dtype=torch.uint8)
     reader.side_effect = lambda q, *args, out, **kwargs: out.copy_(q)
+    reader.reset_mock()
     implementation.forward_qsa(
         layer.impl, layer, query, None, None, kv, main, output, requests,
     )
     sent = reader.call_args.args[0]
+    if active:
+        assert reader.call_count == 8
+        assert all(call.args[0].shape == (64, 16, 256) for call in reader.call_args_list)
+        torch.testing.assert_close(output, query, rtol=0, atol=0)
+        return
     assert sent.shape[1] == 12
     torch.testing.assert_close(output, query, rtol=0, atol=0)
     assert not sent[:, 8:].count_nonzero()
