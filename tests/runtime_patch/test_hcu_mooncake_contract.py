@@ -119,6 +119,8 @@ def test_target_metadata_schema_and_round_trip(mooncake):
         "glm53_kernel_block_size",
         "glm53_prefill_tokens",
         "glm53_kda_tp4_to_tp1",
+        "glm53_indexer_producer_tp",
+        "glm53_indexer_kcache_layout",
     )
     metadata = _metadata(
         mooncake,

@@ -848,6 +848,10 @@ class MooncakeXferMetadata(
     glm53_kernel_block_size: int = 0
     glm53_prefill_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
     glm53_kda_tp4_to_tp1: bool = False
+    # Indexed pulls withhold the old flags so an older P cannot silently
+    # ignore the indexer encoding when decoding a newer request.
+    glm53_indexer_producer_tp: int = 0
+    glm53_indexer_kcache_layout: str = ""
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -1936,25 +1940,40 @@ class MooncakeConnectorWorker:
             waits[asyncio.create_task(send_meta.ready.wait())] = (req_ids, send_meta)
 
         try:
-            await self._send_batches(
+            timed_out = await self._send_batches(
                 identity, sock, meta, waits, remote_tp_ranks, local_regions, remote_regions,
             )
         finally:
             # A D pull can precede P allocation. Remove only orphan events
             # after the last waiter leaves, including timeout and cancellation.
+            cancelled = []
             for task, (_, send_meta) in waits.items():
-                task.cancel()
+                if not task.done():
+                    task.cancel()
+                    cancelled.append(task)
                 send_meta.waiters -= 1
                 if (not send_meta.waiters and not send_meta.p_req_id
                         and self.reqs_need_send.get(send_meta.transfer_id) is send_meta):
                     del self.reqs_need_send[send_meta.transfer_id]
+            if cancelled:
+                await asyncio.gather(*cancelled, return_exceptions=True)
+
+        if timed_out:
+            # A blocked reply socket must not keep ready waiters or orphan
+            # transfer IDs alive after the deadline.
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                err_reqs=timed_out,
+                err_msg="Timeout waiting for P side ready.",
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
 
     async def _send_batches(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata,
         waits: dict[asyncio.Task, tuple[list[ReqId], SendBlockMeta]],
         remote_tp_ranks: list[int], local_regions: list[TransferRegion],
         remote_regions: list[TransferRegion],
-    ) -> None:
+    ) -> list[ReqId] | None:
         wait_tasks = set(waits)
         rank = meta.remote_tp_rank
 
@@ -1970,13 +1989,7 @@ class MooncakeConnectorWorker:
                 logger.warning(
                     "Timeout waiting for P side ready: %s", pending_reqs
                 )
-                response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.FINISH,
-                    err_reqs=pending_reqs,
-                    err_msg="Timeout waiting for P side ready.",
-                )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
-                break
+                return pending_reqs
 
             wait_tasks = pending
             response_status = (
@@ -2089,6 +2102,7 @@ class MooncakeConnectorWorker:
                 err_msg=err_msg,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
+        return None
 
     def resolve_need_send(
         self,
@@ -2633,7 +2647,21 @@ class MooncakeConnectorWorker:
             raise RuntimeError("Mooncake batch memory registration failed.")
 
         self.device_kv_caches = kv_caches
+        self.glm53_indexer_kcache_layout = ""
         if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
+            # Glm5NextIndexerCache uses a compressed MLA spec. Also cover
+            # uncompressed indexer layers, excluding the raw K-pool tail.
+            if any(
+                isinstance(self._layer_specs[name], MLAAttentionSpec)
+                and ("indexer" in name.split(".")
+                     or getattr(self._layer_specs[name], "tokens_per_state", 1) > 1)
+                for name in self.registered_layer_names
+            ):
+                from vllm_hcu.patch.worker.core_fix.patch_glm5next_channel_fp8 import (
+                    installed_indexer_kcache_layout,
+                )
+
+                self.glm53_indexer_kcache_layout = installed_indexer_kcache_layout()
             logger.info(
                 "GLM53 KDA component-transfer cache registration: tp=%d, "
                 "state_layers=%d, layout=%s",
@@ -2747,6 +2775,9 @@ class MooncakeConnectorWorker:
         # on one pull, even if bootstrap returned only the first worker.
         engine_id = next(iter(pull_metas.values())).remote_engine_id
         producer_tp = self._tp_size[engine_id]
+        tp2 = producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False)
+        tp4 = producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False)
+        indexer_layout = getattr(self, "glm53_indexer_kcache_layout", "") if tp2 or tp4 else ""
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -2763,12 +2794,14 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
-            glm53_kda_tp2_to_tp1=producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False),
+            glm53_kda_tp2_to_tp1=tp2 and not indexer_layout,
             glm53_kda_layouts=getattr(self, "glm53_kda_layouts", {}),
             glm53_physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
             glm53_kernel_block_size=self.block_size,
             glm53_prefill_tokens={req_id: pull_meta.prefill_tokens for req_id, pull_meta in pull_metas.items()},
-            glm53_kda_tp4_to_tp1=producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False),
+            glm53_kda_tp4_to_tp1=tp4 and not indexer_layout,
+            glm53_indexer_producer_tp=producer_tp if indexer_layout else 0,
+            glm53_indexer_kcache_layout=indexer_layout,
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -3169,11 +3202,25 @@ class MooncakeConnectorWorker:
 
     def _validate_glm53_kda_hetero(self, meta: MooncakeXferMetadata) -> None:
         capability = {2: "glm53_kda_tp2_to_tp1", 4: "glm53_kda_tp4_to_tp1"}.get(self.tp_size)
+        local_encoding = getattr(self, "glm53_indexer_kcache_layout", "")
+        remote_encoding = meta.glm53_indexer_kcache_layout
+        if local_encoding or remote_encoding or meta.glm53_indexer_producer_tp:
+            if local_encoding not in ("normal", "preshuffle") or local_encoding != remote_encoding:
+                raise ValueError(
+                    "GLM53 indexer K-cache layout missing or incompatible: "
+                    f"producer={local_encoding or 'missing'}, consumer={remote_encoding or 'missing'}"
+                )
+            negotiated = (
+                meta.glm53_indexer_producer_tp == self.tp_size
+                and not meta.glm53_kda_tp2_to_tp1 and not meta.glm53_kda_tp4_to_tp1
+            )
+        else:
+            negotiated = (capability is not None and getattr(meta, capability, False)
+                          and meta.glm53_kda_tp2_to_tp1 != meta.glm53_kda_tp4_to_tp1)
         if not (
             capability is not None
             and getattr(self, capability, False)
-            and getattr(meta, capability, False)
-            and meta.glm53_kda_tp2_to_tp1 != meta.glm53_kda_tp4_to_tp1
+            and negotiated
             and meta.remote_tp_size == 1
             and meta.remote_tp_rank == 0
         ):

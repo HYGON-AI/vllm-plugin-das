@@ -456,9 +456,123 @@ def _pull_receiver(mooncake, monkeypatch, producer_tp_size):
     return worker, socket
 
 
+@pytest.mark.parametrize("producer_tp", [2, 4])
+@pytest.mark.parametrize("page_tokens", [32, 64])
+@pytest.mark.parametrize("producer_layout,consumer_layout", [
+    ("normal", "normal"), ("preshuffle", "preshuffle"),
+    ("normal", "preshuffle"), ("preshuffle", "normal"),
+    ("normal", "legacy"), ("unknown", "unknown"),
+])
+def test_indexer_encoding_checked_before_heterogeneous_write(
+    mooncake, monkeypatch, producer_tp, page_tokens, producer_layout, consumer_layout,
+):
+    import sys
+    from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm_hcu.patch.worker.core_fix import patch_glm5next_channel_fp8 as glm_patch
+
+    monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: "SD")
+    monkeypatch.delenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", raising=False)
+    state = "model.layers.0.self_attn"
+    indexer = "model.layers.1.self_attn.indexer.k_cache"
+
+    def register(worker, ratio, encoding):
+        # Both peers have identical page lengths for either encoding.
+        worker._has_mamba = True
+        worker.block_size = 128
+        worker._physical_blocks_per_logical_kv_block = ratio
+        worker._glm53_kda_transfer_supported = lambda producer_tp_size=2: producer_tp_size == producer_tp
+        heads = 64 // worker.tp_size
+        specs = [
+            mooncake.MambaSpec(
+                block_size=128 * ratio, shapes=((6, 3 * heads * 128), (heads, 128, 128)),
+                dtypes=(torch.bfloat16, torch.float32),
+            ),
+            mooncake.MLAAttentionSpec(
+                block_size=128 * ratio, num_kv_heads=1, head_size=132,
+                tokens_per_state=128 // page_tokens, dtype=torch.uint8,
+            ),
+        ]
+        worker._layer_specs = dict(zip([state, indexer], specs))
+        worker._layer_group_indices = {state: 0, indexer: 1}
+        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=spec) for spec in specs
+        ])
+        cache = torch.empty(2 * ratio, 1, 1, specs[1].page_size_bytes // ratio, dtype=torch.uint8)
+        cache[ratio].zero_()
+        kpool = SimpleNamespace()
+        if encoding != "unknown":
+            kpool._vllm_hcu_indexer_kcache_layout = encoding
+        monkeypatch.setitem(sys.modules, glm_patch.KPOOL_MODULE, kpool)
+        worker.register_kv_caches({
+            state: torch.empty(2, 1, 1, specs[0].page_size_bytes, dtype=torch.uint8),
+            indexer: cache,
+        })
+        assert worker.glm53_indexer_kcache_layout == encoding
+        return cache[ratio]
+
+    producer = _worker(mooncake, blocks_first=True, use_mla=True, tp_size=producer_tp)
+    consumer, socket = _pull_receiver(mooncake, monkeypatch, producer_tp)
+    source = register(producer, 18 if producer_tp == 4 else 35, producer_layout)
+    destination = register(consumer, 69, consumer_layout)
+    # Slot 1, channel 0 is at byte 128 in token-major order and 16 in
+    # 16 x 16 tiled order. Identical page lengths cannot distinguish them.
+    source.flatten()[128 if producer_layout == "normal" else 16] = 17
+    producer.finished_sending_reqs = set()
+    producer._encoder = msgspec.msgpack.Encoder()
+    producer._sender_executor = None
+    hold = mooncake.SendBlockMeta("p", "x", [[1], [1]], asyncio.Event(), prefill_tokens=128)
+    hold.ready.set()
+    producer.reqs_need_send = {"x": hold}
+    writes, replies = [], []
+
+    def submit(executor, fn, session, sources, destinations, lengths):
+        writes.extend(destinations)
+        for src, dst, length in zip(sources, destinations, lengths):
+            if dst == destination.data_ptr():
+                assert src == source.data_ptr() and length == source.numel()
+                destination.copy_(source)
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(0)
+        return future
+
+    async def reply(parts):
+        replies.append(consumer._xfer_resp_decoder.decode(parts[1]))
+        socket.recv.return_value = parts[1]
+
+    async def send(data):
+        meta = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferMetadata)
+        # Old producers only inspect these flags and must reject this request.
+        assert not meta.glm53_kda_tp2_to_tp1 and not meta.glm53_kda_tp4_to_tp1
+        assert meta.glm53_indexer_producer_tp == producer_tp
+        if consumer_layout == "legacy":
+            meta.glm53_indexer_kcache_layout = ""
+            meta.glm53_indexer_producer_tp = 0
+            setattr(meta, f"glm53_kda_tp{producer_tp}_to_tp1", True)
+        await producer.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+
+    socket.send.side_effect = send
+    producer.sender_loop = SimpleNamespace(run_in_executor=submit)
+    pull = mooncake.PullReqMeta("d", "x", [[1], [1]], "engine", "bootstrap",
+                                pull_tasks_count=producer_tp, prefill_tokens=128)
+    asyncio.run(consumer.receive_kv_from_single_worker("endpoint", {"d": pull}))
+    assert len(replies) == 1
+    if producer_layout == consumer_layout and producer_layout != "unknown":
+        assert replies[0].ok_reqs == ["d"] and writes
+        assert torch.equal(destination, source)
+        assert destination.flatten()[128 if consumer_layout == "normal" else 16] == 17
+        assert pull.pull_tasks_count == producer_tp - 1 and consumer._kv_load_error is None
+    else:
+        assert not writes and not destination.any() and not replies[0].ok_reqs
+        assert "indexer K-cache layout" in replies[0].err_msg
+        assert pull.pull_tasks_count == producer_tp and consumer._kv_load_error
+        assert not consumer.finished_recving_reqs and not producer.finished_sending_reqs
+
+
 @pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
 def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch, producer_tp_size):
     worker, socket = _pull_receiver(mooncake, monkeypatch, producer_tp_size)
+    if producer_tp_size == 1:
+        worker.glm53_indexer_kcache_layout = "normal"
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     socket.recv.return_value = msgspec.msgpack.encode(response)
     pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap", pull_tasks_count=1)
@@ -466,6 +580,7 @@ def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch,
     meta = msgspec.msgpack.decode(socket.send.await_args.args[0], type=mooncake.MooncakeXferMetadata)
     assert meta.glm53_kda_tp2_to_tp1 is (producer_tp_size == 2)
     assert meta.glm53_kda_tp4_to_tp1 is (producer_tp_size == 4)
+    assert not meta.glm53_indexer_producer_tp and not meta.glm53_indexer_kcache_layout
 
 
 @pytest.mark.parametrize("last_ids", [["a", "b"], ["b", "b"], ["unknown"], []])
@@ -838,6 +953,32 @@ def test_only_distinct_tp_consumers_complete_a_send(mooncake):
         assert [resp.ok_reqs for resp in replies] == [["d"], None, ["d"]]
         assert replies[1].err_reqs == ["d"]
         assert send.sent == send.need_send == 2
+
+    asyncio.run(run())
+
+
+def test_timeout_drains_waiters_before_reply_socket_can_block(mooncake, monkeypatch):
+    worker, meta, _, _ = _kda_sender(mooncake, monkeypatch)
+    worker.reqs_need_send.clear()
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0)
+
+    async def run():
+        before = asyncio.all_tasks()
+        replying = asyncio.Event()
+
+        async def blocked_reply(parts):
+            replying.set()
+            await asyncio.Event().wait()
+
+        sender = asyncio.create_task(worker.send_kv_to_decode(
+            b"timeout", SimpleNamespace(send_multipart=blocked_reply), meta,
+        ))
+        await asyncio.wait_for(replying.wait(), 5)
+        assert not worker.reqs_need_send
+        assert not (asyncio.all_tasks() - before - {sender})
+        sender.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sender
 
     asyncio.run(run())
 

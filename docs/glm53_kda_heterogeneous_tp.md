@@ -61,6 +61,15 @@ token positions, including an unhashed consumer suffix after prefix hits.
 Uncomputed final-page padding is not copied. Mismatched prefill boundaries,
 kernel sizes or insufficient block tables fail before any request is released.
 
+For GLM5Next sparse indexer pages, the TP2/TP4 to TP1 handshake also checks
+the FP8 K-cache encoding selected when the K-pool kernels were installed.
+The `normal` encoding requires gfx938 and enabled custom ops. Otherwise the
+kernel uses `preshuffle`. Equal page sizes do not imply compatible encoding.
+Both peers must report the same known encoding before any write. Indexed
+pulls advertise the producer width in a separate field so older producers
+cannot silently ignore the layout check. Upgrade both peers together.
+Equal-TP transfers keep their existing protocol.
+
 Existing replicated-PCP registration exports PCP rank 0 from every P TP rank.
 The D fan-out waits for all two or four producers; the adapter does not mark a
 request ready after a single shard or after a failed shard. Existing N−1 state
@@ -77,7 +86,8 @@ Children in one batch share a source hold. Concurrent pulls from distinct
 children can use disjoint destination pages while the source is still held.
 P rejects retries that overlap an active write or target an already counted
 rank. An early pull that times out or is cancelled leaves no placeholder after
-the last waiter exits unless P claimed it.
+the last waiter exits unless P claimed it. On timeout the sender drains
+pending ready tasks before attempting to send the error response.
 
 Route children sharing a transfer ID to the same D scheduler. It dispatches
 the first batch together and uses local prefill for queued siblings and for
