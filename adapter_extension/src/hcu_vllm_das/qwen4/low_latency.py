@@ -205,6 +205,25 @@ def enable_qwen4_decode_lm_head(module, dtype):
     if dtype != torch.bfloat16 or envs.VLLM_BATCH_INVARIANT:
         return
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
+    if arch == "gfx936":
+        from .low_latency_gfx936 import enable_bf16_tp2_head
+        enable_bf16_tp2_head(module, dtype)
+        if os.getenv("HCU_QWEN4_GFX936_INT8_DENSE", "0") == "1":
+            from .low_latency_gfx936_int8_dense import enable_dense
+            enable_dense(module, dtype)
+        from .low_latency_gfx936_swiglu import enable_shared_silu
+        enable_shared_silu(module, dtype)
+        from .low_latency_gfx936_hc import enable_hc_fusion
+        enable_hc_fusion(module, dtype)
+        if os.getenv("HCU_QWEN4_GFX936_HC_PREFILL", "0") == "1":
+            from .low_latency_gfx936_hc_prefill import enable_hc_prefill
+            enable_hc_prefill(module, dtype)
+        if os.getenv("HCU_QWEN4_GFX936_GDN_OUTPUT", "0") == "1":
+            from .low_latency_gfx936_gdn_output import enable as enable_gdn_output
+            enable_gdn_output(module, dtype)
+        if os.getenv("HCU_QWEN4_GFX936_DRAFT_INT8_HEAD", "0") == "1":
+            from .low_latency_draft_int8_head import install_draft_int8_head
+            install_draft_int8_head()
     if arch != "gfx938":
         return
     from vllm.logger import init_logger
