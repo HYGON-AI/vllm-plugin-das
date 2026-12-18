@@ -219,7 +219,11 @@ def test_completion_waits_for_all_producer_shards(mooncake, producer_tp_size):
 @pytest.mark.parametrize("consumer,tp,pcp,dp,expected", [
     (False, 2, 4, 1, True), (True, 1, 1, 8, True),
     (False, 4, 2, 1, False), (False, 2, 1, 1, False), (True, 2, 1, 4, False)])
-def test_capability_is_limited_to_requested_topology(mooncake, consumer, tp, pcp, dp, expected):
+@pytest.mark.parametrize("frozen,local", [(False, "1"), (True, "0"), (None, "0"), (None, "1")])
+def test_capability_is_limited_to_requested_topology(
+    mooncake, monkeypatch, consumer, tp, pcp, dp, expected, frozen, local,
+):
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_CP_HEAD_SHARD", local)
     worker = object.__new__(mooncake.MooncakeConnectorWorker)
     worker.shutdown = lambda: None
     worker.model_config = SimpleNamespace(
@@ -233,9 +237,12 @@ def test_capability_is_limited_to_requested_topology(mooncake, consumer, tp, pcp
         speculative_config=SimpleNamespace(num_speculative_tokens=3))
     worker.is_kv_consumer = consumer
     worker.tp_size = tp
-    assert worker._glm53_kda_transfer_supported() is expected
+    if frozen is not None:
+        worker.vllm_config.additional_config = {"hcu": {"glm53_kda_cp_head_shard": frozen}}
+    enabled = not (frozen if frozen is not None else local == "1")
+    assert worker._glm53_kda_transfer_supported() is (expected and enabled)
     expected_tp4 = (consumer, tp, pcp, dp) in ((False, 4, 2, 1), (True, 1, 1, 8))
-    assert worker._glm53_kda_transfer_supported(4) is expected_tp4
+    assert worker._glm53_kda_transfer_supported(4) is (expected_tp4 and enabled)
     assert worker._glm53_kda_transfer_supported(8) is False
 
 
@@ -298,8 +305,9 @@ def test_tp4_planner_rejects_unsupported_groups_and_ranks(producer_tp_size, rank
                        tp_rank=rank, local_payload=local.payload_bytes, remote_payload=remote.payload_bytes)
 
 
-@pytest.mark.parametrize("producer_tp_size", [2, 4])
-def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer_tp_size):
+@pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
+@pytest.mark.parametrize("blocks", [[], [[]], [[1]]])
+def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer_tp_size, blocks):
     worker = object.__new__(mooncake.MooncakeConnectorWorker)
     worker.shutdown = lambda: None
     worker.finished_recving_reqs = set()
@@ -315,12 +323,17 @@ def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer
     calls = []
     worker._verify_glm53_kda_page = lambda *arguments: calls.append(arguments)
     monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap", pull_tasks_count=producer_tp_size)
+    pull = mooncake.PullReqMeta("d", "x", blocks, "engine", "bootstrap", pull_tasks_count=producer_tp_size)
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     for rank in range(producer_tp_size - 1):
         worker.process_pulling_result(response, {"d": pull})
         assert not calls
     worker.process_pulling_result(response, {"d": pull})
+    assert worker.finished_recving_reqs == {"d"}
+    assert worker._kv_load_error is None
+    if producer_tp_size == 1 or not any(blocks):
+        assert not calls
+        return
     assert [arguments[5] for arguments in calls] == list(range(producer_tp_size))
     assert sum(segment[2] for arguments in calls for segment in arguments[6]) == remote.payload_bytes
 
@@ -349,6 +362,69 @@ def test_replicated_pcp_receives_all_tp_shards_from_pcp_zero(mooncake, producer_
     asyncio.run(run())
     assert calls == [f"producer-{rank}" for rank in range(producer_tp_size)]
     assert pull.pull_tasks_count == producer_tp_size
+
+
+def test_failed_digest_releases_all_planning_reservations(mooncake, monkeypatch):
+    from unittest.mock import Mock
+
+    name = "model.layers.0.self_attn"
+    local, remote = layout(16), layout(64)
+    worker = _worker(mooncake, blocks_first=False, tp_size=4)
+    worker._has_mamba = True
+    worker.block_size = 128
+    worker.glm53_kda_tp4_to_tp1 = True
+    worker.glm53_kda_layouts = {name: local.metadata()}
+    worker.registered_layer_names = [name]
+    worker.registered_layer_indices = worker.registered_group_indices = [0]
+    worker.kv_caches_base_addr = [4096]
+    worker.block_len_per_layer = worker.kv_block_len_per_layer = [local.payload_bytes]
+    worker.num_blocks_per_layer = [4]
+    spec = mooncake.MambaSpec(
+        block_size=16, shapes=((6, 3 * local.channels), (16, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)])
+    worker.finished_sending_reqs = set()
+    worker.xfer_stats = Mock()
+    worker.reqs_need_send = {}
+    for key in ("x", "y"):
+        send = mooncake.SendBlockMeta("p" + key, key, [[1]], asyncio.Event(), expire_time=0)
+        send.ready.set()
+        worker.reqs_need_send[key] = send
+    meta = _metadata(
+        mooncake, remote_tp_size=1, req_blocks={"dx": ("x", [[2]]), "dy": ("y", [[3]])},
+        kv_caches_base_addr=[8192], block_lens=[remote.payload_bytes],
+        kv_block_lens=[remote.payload_bytes], registered_layer_names=[name],
+        registered_layer_indices=[0], registered_group_indices=[0], num_blocks_per_layer=[4],
+        glm53_kda_tp4_to_tp1=True, glm53_kda_layouts={name: remote.metadata()},
+    )
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    worker._verify_glm53_kda_page = Mock(side_effect=[None, PermissionError("digest denied")])
+    worker._send_blocks = Mock()
+    worker._encoder = msgspec.msgpack.Encoder()
+    worker._xfer_meta_decoder = msgspec.msgpack.Decoder(type=mooncake.MooncakeXferMetadata)
+    replies = []
+
+    async def reply(parts):
+        replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
+
+    async def run():
+        worker.sender_worker_queue = asyncio.Queue()
+        worker.sender_worker_queue.put_nowait((b"id", msgspec.msgpack.encode(meta)))
+        task = asyncio.create_task(worker._sender_worker(SimpleNamespace(send_multipart=reply)))
+        try:
+            await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
+        finally:
+            task.cancel()
+            await task
+        assert len(replies) == 1 and replies[0].status == mooncake.MooncakeXferResponseStatus.ERROR
+        assert "digest denied" in replies[0].err_msg
+        worker._send_blocks.assert_not_called()
+        assert all(m.sending == m.sent == 0 for m in worker.reqs_need_send.values())
+        assert await worker.fetch_finished_sending_reqs() == {"px", "py"}
+        assert not worker.reqs_need_send
+
+    asyncio.run(run())
 
 
 def test_verification_digest_covers_transferred_bytes_only(mooncake, monkeypatch, tmp_path):

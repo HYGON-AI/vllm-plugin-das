@@ -62,6 +62,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
+from vllm_hcu.v1.glm53_kda_cp_config import glm53_kda_cp_head_shard_enabled
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1901,8 +1902,6 @@ class MooncakeConnectorWorker:
                 del pending_reqs[d_req_id]
                 # Do we still in reqs_need_send (not expired)?
                 if send_meta.transfer_id in self.reqs_need_send:
-                    # Mark it sending to avoid expiration.
-                    send_meta.sending += 1
                     if not send_meta.need_send:
                         self.resolve_need_send(send_meta, remote_tp_ranks)
                     ready_reqs.append((d_req_id, send_meta))
@@ -1912,18 +1911,20 @@ class MooncakeConnectorWorker:
                         "Request %s expired before sending on P side.", d_req_id
                     )
 
-            (
-                src_ptrs,
-                dst_ptrs,
-                lengths,
-                err_reqs,
-                err_msg,
-            ) = await self._build_transfer_params(
-                ready_reqs,
-                meta,
-                local_regions,
-                remote_regions,
-            )
+            for _, send_meta in ready_reqs:
+                send_meta.sending += 1
+            try:
+                src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = await self._build_transfer_params(
+                    ready_reqs, meta, local_regions, remote_regions,
+                )
+            except BaseException:
+                # A diagnostic read or write can fail partway through planning.
+                # No RDMA has been submitted yet. Release only this batch's holds.
+                for _, send_meta in ready_reqs:
+                    send_meta.sending -= 1
+                for task in wait_tasks:
+                    task.cancel()
+                raise
             err_req_set = set(err_reqs)
             ok_ready_reqs = [
                 (d_req_id, send_meta)
@@ -2717,24 +2718,9 @@ class MooncakeConnectorWorker:
             if pull_meta.pull_tasks_count == 0:
                 if ((getattr(self, "glm53_kda_tp2_to_tp1", False)
                      or getattr(self, "glm53_kda_tp4_to_tp1", False))
-                        and os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")):
-                    producer_tp_size = self._tp_size[pull_meta.remote_engine_id]
-                    if producer_tp_size not in (2, 4):
-                        raise ValueError("unsupported GLM53 KDA diagnostic producer TP")
-                    for name, remote_layout in self.glm53_kda_layouts.items():
-                        local_layout = dict(remote_layout, heads=remote_layout["heads"] // producer_tp_size)
-                        remote_payload = self.kv_block_len_per_layer[self.registered_layer_names.index(name)]
-                        blocks = pull_meta.local_block_ids[self._layer_group_indices[name]]
-                        for rank in range(producer_tp_size):
-                            segments = plan_tp_to_tp1(
-                                local_layout, remote_layout, tp_rank=rank,
-                                producer_tp_size=producer_tp_size,
-                                local_payload=remote_payload // producer_tp_size,
-                                remote_payload=remote_payload,
-                            )
-                            for block in blocks:
-                                if block != NULL_BLOCK_ID:
-                                    self._verify_glm53_kda_page("D", req_id, name, block, block, rank, segments)
+                        and os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")
+                        and any(pull_meta.local_block_ids)):
+                    self._verify_received_glm53_kda(req_id, pull_meta)
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
                     "d_kv_ready",
@@ -2948,6 +2934,28 @@ class MooncakeConnectorWorker:
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
 
+    def _verify_received_glm53_kda(self, req_id, pull_meta):
+        # A single consumer can serve TP1, TP2 and TP4 peers. Only a successful
+        # heterogeneous transfer has per-producer KDA segments to digest.
+        producer_tp_size = self._tp_size[pull_meta.remote_engine_id]
+        if not ((producer_tp_size == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False))
+                or (producer_tp_size == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False))):
+            return
+        for name, remote_layout in self.glm53_kda_layouts.items():
+            local_layout = dict(remote_layout, heads=remote_layout["heads"] // producer_tp_size)
+            remote_payload = self.kv_block_len_per_layer[self.registered_layer_names.index(name)]
+            blocks = pull_meta.local_block_ids[self._layer_group_indices[name]]
+            for rank in range(producer_tp_size):
+                segments = plan_tp_to_tp1(
+                    local_layout, remote_layout, tp_rank=rank,
+                    producer_tp_size=producer_tp_size,
+                    local_payload=remote_payload // producer_tp_size,
+                    remote_payload=remote_payload,
+                )
+                for block in blocks:
+                    if block != NULL_BLOCK_ID:
+                        self._verify_glm53_kda_page("D", req_id, name, block, block, rank, segments)
+
     def _verify_glm53_kda_page(self, role, request_id, name, block,
                              destination_block, producer_rank, segments):
         directory = os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")
@@ -2986,7 +2994,7 @@ class MooncakeConnectorWorker:
             )) != (64, 128, 4)
             or getattr(speculative, "num_speculative_tokens", 0) != 3
             or getattr(self, "dsa_layer_split_enabled", False)
-            or os.environ.get("VLLM_HCU_GLM53_KDA_CP_HEAD_SHARD", "0") != "0"
+            or glm53_kda_cp_head_shard_enabled(config)
             or getattr(parallel, "pipeline_parallel_size", 1) != 1
             or getattr(parallel, "decode_context_parallel_size", 1) != 1
         ):
