@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
 from importlib import import_module
-from importlib.machinery import PathFinder, SourceFileLoader, SourcelessFileLoader
+from importlib.machinery import NamespaceLoader, PathFinder, SourceFileLoader, SourcelessFileLoader
 from importlib.util import MAGIC_NUMBER, cache_from_source, find_spec
 import inspect
 import logging
@@ -15,10 +15,11 @@ import sys
 from threading import RLock
 from types import CodeType, MappingProxyType, UnionType
 from typing import Union, get_args, get_origin
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 import torch
 
+from ..environment import optional_custom_ops_allowed
 from .int8_identity import FrozenFiles
 
 
@@ -104,6 +105,9 @@ def _reject_unverified_imports(identity=None):
         if (identity is not None and isinstance(loader, _FrozenSourceLoader)
                 and loader.identity is identity and loader.pid == os.getpid()):
             continue
+        if (identity is not None and isinstance(loader, _FrozenNamespaceLoader)
+                and loader.owns(name, module, identity)):
+            continue
         raise RuntimeError(f'{name} already imported before verified BoltOps binding')
 
 
@@ -122,6 +126,8 @@ def _capture_package():
 @cache
 def _discovery():
     """Freeze success or failure before publishing the shared INT8 backend."""
+    if not optional_custom_ops_allowed():
+        return None, MappingProxyType({}), None
     try:
         return _capture_package()
     except (OSError, RuntimeError) as error:
@@ -226,6 +232,31 @@ class _FrozenSourceLoader(SourceFileLoader):
         return self.source_to_code(source, self.path)
 
 
+class _FrozenNamespaceLoader(NamespaceLoader):
+    def __init__(self, spec, identity):
+        locations = spec.submodule_search_locations
+        root = _discovery()[0]
+        expected = root.joinpath(*spec.name.split('.')[1:])
+        if len(locations) != 1 or Path(locations[0]).absolute() != expected:
+            raise RuntimeError(f'BoltOps namespace outside frozen package: {spec.name}')
+        super().__init__(spec.name, locations, PathFinder.find_spec)
+        self.spec = spec
+        self.location = locations[0]
+        self.identity = identity
+        self.pid = os.getpid()
+
+    def exec_module(self, module):
+        super().exec_module(module)
+        self.module = ref(module)
+
+    def owns(self, name, module, identity):
+        return (self.identity is identity and self.pid == os.getpid()
+                and self.module() is module and module.__spec__ is self.spec
+                and self.spec.name == name and self.spec.loader is self
+                and module.__path__ is self.spec.submodule_search_locations
+                and tuple(module.__path__) == (self.location,))
+
+
 class _LazyImports:
     binding = None
 
@@ -239,6 +270,9 @@ class _LazyImports:
         spec = PathFinder.find_spec(fullname, path, target)
         if spec is None:
             return None
+        if spec.loader is None and spec.submodule_search_locations is not None:
+            spec.loader = _FrozenNamespaceLoader(spec, identity)
+            return spec
         if isinstance(spec.loader, SourcelessFileLoader):
             _FAILED_IDENTITY = (os.getpid(), identity)
             raise RuntimeError(f'BoltOps requires Python source for {fullname}')
@@ -296,7 +330,7 @@ def target_geometry(config, architecture):
 
 
 def enabled_for_model(hf_config):
-    if getattr(hf_config, 'model_type', None) != 'minimax_m2':
+    if not optional_custom_ops_allowed() or getattr(hf_config, 'model_type', None) != 'minimax_m2':
         return False
     enabled = getattr(hf_config, 'minimax_int8_boltops_fallback', True)
     if not isinstance(enabled, bool):

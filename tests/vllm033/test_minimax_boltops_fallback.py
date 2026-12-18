@@ -606,11 +606,24 @@ def test_unsupported_layout_only_blocks_selected_fallback(monkeypatch, tmp_path,
 
     assert construct()._triton_fallback is None
     hf_config.model_type = 'minimax_m2'
+    with monkeypatch.context() as disabled:
+        disabled.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+        assert construct()._triton_fallback is None
+        hf_config.minimax_int8_boltops_fallback = True
+        assert construct()._triton_fallback is None
     hf_config.minimax_int8_boltops_fallback = False
     assert construct()._triton_fallback is None
     hf_config.minimax_int8_boltops_fallback = True
     with pytest.raises(RuntimeError, match='requires.*BoltOps'):
         construct()
+
+
+def test_master_off_skips_optional_identity(monkeypatch, discovery):
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', ' OFF ')
+    monkeypatch.setattr(owner, '_capture_package', lambda: pytest.fail('unexpected BoltOps probe'))
+    base = object()
+    assert owner.include_optional_identity(base) is base
+    assert not owner.identity_files()
 
 
 def _mock_entry_import(monkeypatch, module):
@@ -1039,15 +1052,48 @@ def test_initial_import_and_two_layers_share_verified_source(lazy_package, monke
         owner.prepare()
 
 
-def test_inactive_verified_package_can_bind_again(lazy_package):
+@pytest.mark.parametrize('namespace', [False, True])
+def test_inactive_verified_package_can_bind_again(lazy_package, namespace):
     import gc
 
+    if namespace:
+        (lazy_package.parent / 'fused_moe' / 'triton' / '__init__.py').unlink()
     first = owner.prepare()
     module = first.module
+    args = dict.fromkeys(inspect.signature(_plain_entry).parameters)
+    args['hidden_states'] = torch.tensor([1., 2.])
+    assert first(**args).tolist() == [2., 4.]
     del first
     gc.collect()
     assert owner._live_identity() is None
-    assert owner.prepare().module is module
+    second = owner.prepare()
+    assert second.module is module
+    assert second(**args).tolist() == [2., 4.]
+
+
+@pytest.mark.parametrize('change', ['path', 'module', 'preloaded'])
+def test_namespace_rebind_rejects_unverified_owners(lazy_package, monkeypatch, change):
+    import gc
+    from importlib import import_module
+
+    name = 'boltops.fused_moe.triton'
+    (lazy_package.parent / 'fused_moe' / 'triton' / '__init__.py').unlink()
+    assert owner.identity_files()
+    if change == 'preloaded':
+        import_module(name)
+    else:
+        prepared = owner.prepare()
+        del prepared
+        gc.collect()
+        namespace = sys.modules[name]
+        if change == 'path':
+            monkeypatch.setattr(namespace, '__path__', [str(lazy_package.parent)])
+        else:
+            replacement = ModuleType(name)
+            replacement.__dict__.update(vars(namespace))
+            monkeypatch.setitem(sys.modules, name, replacement)
+    with pytest.raises(RuntimeError, match='already imported'):
+        owner.prepare()
 
 
 def test_first_bind_rechecks_helper_source_and_restores_finder(lazy_package, monkeypatch):

@@ -73,6 +73,13 @@ and gains a `:boltops-invalid` suffix. The worker rejects subsequent calls and
 new bindings to that BoltOps package, even if the files are restored. Other
 AITER paths remain available. Restart after installing or replacing BoltOps.
 
+Set `VLLM_HCU_USE_CUSTOM_OPS=0` before worker startup to skip both package
+discovery and fallback binding, even if the HF child flag is true. Preserve
+explicit AITER, ASM hits and the independent FP32 option; use Core Triton on
+an ASM miss. Test with BoltOps absent as well as installed. For same-process
+rebuilds, only reuse a namespace package created by the guarded importer
+with its original module, process, frozen identity and single search path.
+
 The original command needs no new switch. For an explicit comparison/rollback,
 the existing public `--hf-overrides` option can carry
 `{"minimax_int8_boltops_fallback":false}`. This keeps AITER, FLASH_ATTN, E5M2,

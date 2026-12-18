@@ -603,14 +603,17 @@ keeps Core loading/routing and does not change the public AITER or
 attention backend, KV precision, prefix caching or Graph configuration. Other
 models/topologies keep the existing Core fallback. See the
 [migration scope and validation boundaries](../skills/upgrading-vllm-hcu-upstream-first/references/minimax-m25-boltops.md).
-On gfx936, register INT8 before importing BoltOps or any of its submodules.
+With `VLLM_HCU_USE_CUSTOM_OPS=0`, registration skips BoltOps discovery even
+if `minimax_int8_boltops_fallback` is true. Explicit AITER and ASM hits are
+unchanged; misses use Core Triton. The FP32 reduction option is independent.
+Otherwise on gfx936, register INT8 before importing BoltOps or any of its submodules.
 Previously imported code can differ from the files used for the compile key.
 If BoltOps is already imported, unreadable or unstable at registration, the
 shared AITER INT8 backend stays available. Selecting the unavailable fallback
 then fails during expert construction. Check the package and import order,
 then restart the workers in fresh processes, or use
 `--hf-overrides '{"minimax_int8_boltops_fallback":false}'`.
-The shared compile key includes the frozen BoltOps digest. Only workers using
+When available and allowed, the shared compile key includes the frozen BoltOps digest. Only workers using
 the fallback revalidate its files at first use and during compile checks.
 Install BoltOps with Python sources. A standalone executable `.pyc` without
 its source makes the optional fallback unavailable. At first use and during
