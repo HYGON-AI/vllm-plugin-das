@@ -7,6 +7,9 @@ def make(root,t,start,q):
     assert t in (2,4,8,16) and start%t==0 and 0<=start<=16-t and q in (4096,5120,8192,10240,16384,20480,24576,40960)
     port=31000+start
     flags={'HCU_ADAPTER_HOST':'vllm','VLLM_PLUGINS':'hcu_adapter','VLLM_USE_V2_MODEL_RUNNER':'1',
+        # Recognize the exact reviewed Core033 ABI backport. pcp_runtime.requested
+        # additionally requires hy4_flash_pcp=True, absent in this TP-only run.
+        'HCU_HY4_FLASH_EXPERIMENTAL_PCP':'1',
         'HIP_VISIBLE_DEVICES':','.join(map(str,range(start,start+t))),'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB':'128',
         'HCU_VLLM_HY4_HISPARSE':'0','HCU_HY4_FLASH_FAST_TEXT_MROPE':'1','HCU_HY4_FLASH_TUNE_IHC_PRE':'1',
         'VLLM_HOST_IP':'127.0.0.1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1',
@@ -30,6 +33,8 @@ def make(root,t,start,q):
           '--master-port',str(31100+start),'--data-parallel-rpc-port',str(31200+start),
           '--data-parallel-address','127.0.0.1']
     assert '--enable-expert-parallel' not in args and '--speculative-config' not in args
+    assert args[args.index('--prefill-context-parallel-size')+1]=='1'
+    assert 'hy4_flash_pcp' not in json.loads(args[args.index('--additional-config')+1])
     return flags,args
 def run():
     tag=sys.argv[2]
@@ -75,5 +80,14 @@ if __name__=='__main__':
         from vllm.entrypoints.cli.main import main
         from parallel_prompt import install
         install()
+        # CLI config resolution retries and discards the initial exception.
+        import traceback
+        import hcu_vllm_das.hyv4_flash_model_activation as activation
+        fatal = activation._fatal
+        def diagnose(message):
+            if sys.exception() is not None:
+                traceback.print_exc()
+            return fatal(message)
+        activation._fatal = diagnose
         sys.exit(main())
     run()
