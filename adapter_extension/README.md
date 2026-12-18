@@ -35,6 +35,30 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## K100_AI: optional operator fallback on vLLM 0.33
+
+Set `export VLLM_HCU_USE_CUSTOM_OPS=0` before launching the driver and all
+workers, then run the same `vllm serve` command. Restart every process after
+changing the switch. `unset VLLM_HCU_USE_CUSTOM_OPS` restores the original
+defaults; `1` is **not** equivalent to unset for explicit opt-in features.
+Accepted values are `0/false/no/off` and `1/true/yes/on` (case insensitive).
+
+OFF overrides managed child switches before GLM4 NN packing, Flash prefill
+gather, WO-A layout qualification, WQ-B INT8 shortcuts and shared-expert
+activation fusion. Existing RMS, GDN and FP8 gates still apply. Install the
+matching adapter for its quantization, scaled-MM, MLA, mHC and RoPE gates.
+Disabled GLM4 NN, QwQ and Distill-Qwen routes still publish their compile
+policies. Requiring a disabled `glm4-bf16-linear-nn`, `qwq-dense-nn-silu`
+or `distill-qwen-nn` through `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES` fails
+startup. Omit that requirement to use the ordinary fallback.
+V4.1 MXFP4 admission follows the matching Adapter's effective C4 selection.
+With the optional C4 provider disabled, a dormant `native` setting does not
+block the FP4 reader. Older Adapters without this policy API still require
+`HCU_VLLM_SPARSE_INDEXER_IMPL=stock` for FP4 admission.
+This is not a blanket ban on custom ops: explicit MoE backends, communication,
+required cache layouts and compatibility providers retain their own contracts.
+Do not infer K100_AI model support from a CPU policy test.
+
 ## DeepSeek-R1-Distill-Qwen-32B
 
 The scoped dense extension retains Core's Qwen2 model, checkpoint/TP loaders

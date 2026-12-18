@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP4 preallocation policy and one-owner publication, CPU only."""
 
-from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
+
+from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
 hcu_env = _adapter_module('hcu_env')
 from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
 applicable = _adapter_module('fp4_indexer').applicable
@@ -243,9 +245,67 @@ def test_speculation_domain(optin, method, n, adaptive, ok):
 
 
 def test_c4_conflict_is_explicit(optin, monkeypatch):
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
     monkeypatch.setenv('HCU_VLLM_SPARSE_INDEXER_IMPL', 'native')
     with pytest.raises(ValueError, match='C4 Adapter OOT'):
         validate_config(optin)
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+@pytest.mark.parametrize('master, mode, disabled, conflict', [
+    ('0', 'stock', '', False), ('0', 'native', '', False),
+    ('1', 'stock', '', False), ('1', 'native', '', True),
+    ('1', 'native', 'vllm_sparse_indexer', False),
+])
+def test_fp4_respects_effective_c4_policy(optin, monkeypatch, deferred, master, mode,
+                                          disabled, conflict):
+    from hcu_vllm_das import fp4_packer
+
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
+    monkeypatch.setenv('HCU_VLLM_SPARSE_INDEXER_IMPL', mode)
+    monkeypatch.setenv('HCU_DISABLE_OPS', disabled)
+    cfg = config_with(indexer_kv_dtype='mxfp4')
+    assert applicable(cfg)
+    # Older Adapter wheels cannot attest that C4 was suppressed.
+    if not hasattr(hcu_env, 'vllm_sparse_indexer_mode'):
+        conflict = mode == 'native'
+    loads = []
+    monkeypatch.setitem(sys.modules, 'hcu_vllm_das.fp4_indexer_lightop',
+                        NS(load_providers=lambda: loads.append('reader')))
+    monkeypatch.setattr(fp4_packer, '_state', {'mode': 'triton'})
+    monkeypatch.setattr(fp4_packer, 'check_health', lambda: None)
+    monkeypatch.setattr(activation, '_state', {'fp4': None})
+    monkeypatch.setattr(activation, '_failure', None)
+    monkeypatch.setattr(activation, '_publishing', False)
+    monkeypatch.setattr(activation, 'check_health', lambda: None)
+    monkeypatch.setattr(activation, '_compute_digest', lambda: 'digest')
+    monkeypatch.setattr(activation, '_digest_signature', lambda: ())
+    monkeypatch.setattr(activation, '_record_fp4', lambda: loads.append('record'))
+    if conflict:
+        if deferred:
+            with pytest.raises(ExtensionCommitError) as refusal:
+                activation.admit_config(cfg)
+            assert 'C4 and V41 FP4' in str(refusal.value.__cause__)
+        else:
+            with pytest.raises(RuntimeError, match='C4 and V41 FP4'):
+                activation._prepare_fp4()
+        assert not loads
+        return
+    if deferred:
+        activation.admit_config(cfg)
+        assert activation._state['fp4'] is True and loads == ['reader', 'record']
+    else:
+        assert activation._prepare_fp4() == ('digest', ())
+        assert loads == ['reader']
+    assert activation._failure is None
+
+
+def test_old_adapter_keeps_conservative_c4_check(optin, monkeypatch):
+    monkeypatch.delattr(hcu_env, 'vllm_sparse_indexer_mode', raising=False)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setenv('HCU_VLLM_SPARSE_INDEXER_IMPL', 'native')
+    with pytest.raises(RuntimeError, match='C4 and V41 FP4'):
+        activation._prepare_fp4()
 
 
 @pytest.mark.parametrize('setting', ['stock', 'disabled'])

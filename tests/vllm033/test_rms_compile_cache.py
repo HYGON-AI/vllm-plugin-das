@@ -15,6 +15,24 @@ sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 from hcu_vllm_das.environment import register_compile_factors, rms_norm_enabled
 
 
+@pytest.mark.parametrize('raw,expected', [(None, True), ('1', True), ('yes', True),
+                                         ('0', False), (' OFF ', False), ('false', False)])
+def test_master_worker_and_prefill_policy(monkeypatch, raw, expected):
+    from hcu_vllm_das import environment
+
+    name = 'VLLM_HCU_USE_CUSTOM_OPS'
+    if raw is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, raw)
+    monkeypatch.setenv('VLLM_HCU_FLASH_PREFILL_GATHER', '1')
+    envs = SimpleNamespace(environment_variables={}, compile_factors=lambda: {})
+    register_compile_factors(envs)
+    assert envs.environment_variables[name]() is expected
+    assert environment.prefill_gather_enabled() is expected
+    assert environment.custom_ops_enabled() is (expected and raw is not None)
+
+
 def test_compile_factor_registration_preserves_other_owners():
     other = lambda: "untouched"
     envs = SimpleNamespace(

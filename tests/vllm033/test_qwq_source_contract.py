@@ -32,12 +32,17 @@ def test_qwq_model_scope():
 def test_qwq_extension_declares_health_and_versioned_api():
     node=function(SRC/"qwq_activation.py","extension_spec")
     health=lambda:None
-    ns={"ExtensionSpec":lambda **kw:S(**kw),"check_health":health,"install":lambda:None}
+    ns={"ExtensionSpec":lambda **kw:S(**kw),"check_health":health,"install":lambda:None,
+        "enabled":lambda:True}
     exec(compile(ast.Module(body=[node],type_ignores=[]),"qwq-spec","exec"),ns)
     spec=ns["extension_spec"]()
     assert spec.api_version==1 and spec.name=="das-hcu-qwq-dense"
     assert spec.check_health is health and callable(spec.activate)
+    assert spec.capabilities==frozenset({"qwq-dense-nn-silu"})
     spec.activate(S())
+    ns["enabled"]=lambda:False
+    assert ns["extension_spec"]().capabilities==frozenset()
+
 def test_published_validation_evidence_excludes_private_paths_and_addresses():
     import json
     from pathlib import Path

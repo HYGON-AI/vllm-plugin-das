@@ -17,6 +17,10 @@ _ENV = 'HCU_DSV41_SHARED_EXPERT_INT8_FUSION'
 
 
 def bind_shared_expert(config, moe):
+    from .environment import optional_custom_ops_allowed
+
+    if not optional_custom_ops_allowed():
+        return
     from .moe.shared_act_quant import bind_shared_expert_fp8
 
     if bind_shared_expert_fp8(config, moe):
