@@ -35,7 +35,14 @@ def run(tag,start):
         assert not (root/'gpu0/end.json').exists()
     check()
     status=json.loads((root/'status.json').read_bytes())
-    assert status['phase']=='pilot_done' and status['tag']==tag
+    assert status['phase'] in ('pilot','pilot_done') and status['tag']==tag
+    rows=json.loads((root/'gpu0/pilot_256k/pilot.json').read_text())
+    low=[x for x in rows if x['c']==1][-2:]
+    assert len(low)==2 and all(x['ttir_delta']==x['failed']==x['preemptions']==0
+        and .9345<=x['hit']<=.9845 and x['completed']==x['n'] for x in low)
+    assert 0.92<low[0]['ttft_ms']/low[1]['ttft_ms']<1.08
+    assert not (root/'failure.json').exists()
+    assert int(next(x for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')).split()[1])>900*1024**2
     assert ct.is_ready('http://127.0.0.1:31000')
     assert shutil.disk_usage(BASE).free>60*2**30
     assert_free([31300]+[i+port for i in range(t,16,t) for port in (31000,31100,31200)])
@@ -45,11 +52,11 @@ def run(tag,start):
     lock=root/'expansion'
     lock.mkdir(mode=0o700)
     try:
-        # Start at most two cold groups at once. Recheck each group and its physical cards.
-        for step in range(t,16,2*t):
+        # Start at most four cold groups at once. Recheck each group and its physical cards.
+        for step in range(t,16,4*t):
             check()
             check_idle(range(step,16),t,cid,ct.scan('expand_'+tag+'_'+str(step))[1])
-            group=list(range(step,min(step+2*t,16),t))
+            group=list(range(step,min(step+4*t,16),t))
             for i in group:
                 with (lock/f'wrapper{i}.log').open('xb') as f:
                     children.append(subprocess.Popen([ct.DOCKER,'exec',cid,'python3','-Bu',str(code),
@@ -70,6 +77,9 @@ def run(tag,start):
                 assert 'HY4 W4A8 MoE: backend=' in text and 'GPU KV cache size:' in text
                 print(ct.now(),i,'ready',flush=True)
         check()
+        while json.loads((root/'status.json').read_text())['phase']!='pilot_done':
+            check()
+            time.sleep(4)
         check_idle([],t,cid,ct.scan('expanded_'+tag)[1])
         with (lock/'router.log').open('xb') as f:
             pool=subprocess.Popen(['/bin/bash','-c','source "$1/client_env.sh"; exec python3 -I "$2" "$3"',
