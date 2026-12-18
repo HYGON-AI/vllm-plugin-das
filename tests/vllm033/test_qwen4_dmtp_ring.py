@@ -1,13 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
 from hcu_vllm_das.qwen4_dmtp import (
+    _allow_private_ring,
     _mask_ring_overwrites,
     _ring_blocks_per_req,
     _ring_page_table,
 )
+
+
+@pytest.mark.parametrize("override", [None, "0", "1"])
+def test_prefix_reuse_requires_core_owned_draft_pages(monkeypatch, override):
+    key = "VLLM_HCU_DMTP_SELF_MANAGED_KV"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    assert not _allow_private_ring(SimpleNamespace(enable_prefix_caching=True))
+    assert not _allow_private_ring(SimpleNamespace(enable_prefix_caching=None))
+    assert not _allow_private_ring(SimpleNamespace())
+    assert _allow_private_ring(SimpleNamespace(enable_prefix_caching=False)) == (
+        override != "0"
+    )
 
 
 @pytest.mark.parametrize("windows", [(4096, None), (None, 4096), (2048, None)])

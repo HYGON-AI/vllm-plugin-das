@@ -25,6 +25,16 @@ logger = init_logger(__name__)
 _INSTALLED = False
 
 
+def _allow_private_ring(cache_config):
+    # Core restores prefix pages by block identity, not by request-state index.
+    # A recycled private ring has no valid copy of a skipped prefix. Even an
+    # explicit ring opt-in cannot make that storage safe for prefix reuse.
+    return (
+        getattr(cache_config, "enable_prefix_caching", None) is False
+        and os.environ.get("VLLM_HCU_DMTP_SELF_MANAGED_KV", "1") != "0"
+    )
+
+
 def _ring_blocks_per_req(windows, block_size, full_window):
     # One shared page table requires the same physical stride for every layer.
     largest = max((full_window if w is None else w for w in windows), default=0)
@@ -501,7 +511,7 @@ def _build_qwen4_dmtp_draft_classes():
                 self._use_fp8_e5m2_attn
                 and self._fp8_attn_mod is not None
                 and effective_ring_win is not None
-                and os.environ.get("VLLM_HCU_DMTP_SELF_MANAGED_KV", "1") != "0"
+                and _allow_private_ring(cache_config)
             )
             if self._use_self_managed_kv and self.sliding_window is None:
                 self.sliding_window = effective_ring_win
