@@ -45,13 +45,49 @@ def activate(context):
         raise RuntimeError("Qwen4 plugin requires the vLLM 0.33 or 0.35 release line")
     # Qwen4 runtime defaults live with the plugin, with explicit user overrides
     # retaining precedence. These process defaults apply when it is activated.
+    _ll = os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1"
     for name, value in {
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_ROCM_MOE_PADDING": "0",
         "VLLM_DISABLE_SHARED_EXPERTS_STREAM": "1",
         "HIP_GRAPH_ACCUMULATE_DISPATCH": "0",
+        # Qwen4 W4A8 gfx936 HT prefill best-performance defaults (validated on
+        # 2026-12-18 central 4/8/16/32; explicit user env still takes priority).
+        "DAS_QWEN4_HT_GDN_WIDE": "1",
+        "DAS_QWEN4_HT_STATE_READ": "1",
+        "DAS_QWEN4_HT_TAIL_ONCE": "1",
+        "DAS_QWEN4_HT_GROUP_GLU": "1",
+        "DAS_QWEN4_HT_FRONT_JOIN": "1",
+        "DAS_QWEN4_HT_STEP_FILL": "1",
+        "DAS_QWEN4_HT_RECV_FUSE": "1",
+        "DAS_QWEN4_HT_SUM_EXACT": "1",
+        "DAS_QWEN4_HT_TRANSPORT": "1",
+        "DAS_QWEN4_HT_WIRE_I8": "1",
+        "HCU_QWEN4_INT8_LM_HEAD": "draft",
+        "HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE": "1",
+        "HCU_QWEN4_GFX936_INT8_DENSE": "1",
+        "HCU_QWEN4_GFX936_QSA_INDEXER_BUCKET": "512",
+        "HCU_QWEN4_QSA_DETERMINISTIC": "1",
+        "HCU_QWEN4_GFX936_QSA_PROFILE": "bf16",
+        "HCU_QWEN4_GFX936_BF16_HEAD_BUCKETS": "1",
+        "HCU_QWEN4_GFX936_DRAFT_INT8_HEAD": "1",
+        "HCU_QWEN4_GFX936_QSA_PREFILL_CONST_SPLIT": "1",
+        "HCU_QWEN4_GFX936_QSA_PREFILL_SINGLE_SPLIT": "1",
+        "HCU_QWEN4_GFX936_QSA_PREFILL_BOUNDS": "1",
+        "HCU_QWEN4_033_QSA_METADATA_UPDATE": "1",
+        "HCU_QWEN4_GFX936_SHARED_SILU": "1",
+        "HCU_QWEN4_QSA_COMPACT_SCAN": "1",
+        "HCU_QWEN4_GFX936_QSA_MQA_PREFILL_N128": "1",
+        "HCU_QWEN4_GFX936_QSA_FLASH_ATTN": "1",
+        "HCU_QWEN4_GFX936_GDN_OUTPUT": "1",
+        "HCU_QWEN4_GFX936_SHARED_SILU_EXACT_GRID": "1",
+        "HCU_QWEN4_LONG_COMPLETION_IDS": "1",
     }.items():
+        if _ll and name.startswith("DAS_QWEN4_HT_"):
+            continue
         os.environ.setdefault(name, value)
+    if not _ll:
+        os.environ.setdefault("HCU_QWEN4_CT_DEEPEP_HT", "1")
     if Version(context.vllm_version).release[:2] == (0, 33):
         # Keep the established single-request fused decode path. The plugin
         # attention wrapper owns its graph boundary and output-buffer ABI.
