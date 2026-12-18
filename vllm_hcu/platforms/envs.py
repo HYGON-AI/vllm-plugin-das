@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
+    VLLM_HCU_FLASH_ATTN_SPLIT_PD: bool = False
     VLLM_HCU_USE_FLASHMLA: bool = False
     VLLM_USE_OPT_CAT: bool = False
     VLLM_HCU_USE_CAT_MLA: bool = True
@@ -352,6 +353,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HCU_USE_FLASH_ATTN_VARLEN":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "True").lower() in
              ("true", "1")),
+    # Split mixed D256 decoder batches without changing QSA model selection.
+    "VLLM_HCU_FLASH_ATTN_SPLIT_PD":
+    lambda: os.environ.get("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "0").lower() in ("1", "true"),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASHMLA", "False").lower() in

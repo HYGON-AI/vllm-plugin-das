@@ -2164,13 +2164,13 @@ def test_hcu_flash_attention_e5m2_keeps_compute_dtype_queries(
     torch.testing.assert_close(output, query)
 
 
-def _split_pd_impl(monkeypatch: pytest.MonkeyPatch, flash_attn):
+def _split_pd_impl(monkeypatch: pytest.MonkeyPatch, flash_attn, head_size=64):
     monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
     monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
     monkeypatch.setattr(flash_attn, "flash_attn_supports_quant_query_input", lambda: True)
     return flash_attn.FlashAttentionImpl(
-        num_heads=1, head_size=64, scale=0.125, num_kv_heads=1,
+        num_heads=1, head_size=head_size, scale=head_size**-0.5, num_kv_heads=1,
         alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
     )
 
@@ -3139,3 +3139,121 @@ def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     )
     assert result is output
     torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["off", "enabled", "classic", "cutlass", "spec", "dcp", "fp8", "window",
+     "d128", "invariant"],
+)
+def test_mixed_pd_graph_policy(monkeypatch, setting):
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm_hcu.platforms import hcu
+
+    monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", raising=False)
+    if setting != "off":
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", setting == "invariant")
+    mode = setting if setting in ("classic", "cutlass") else "varlen"
+    monkeypatch.setattr(hcu, "get_hcu_flash_attn_mode", lambda config: mode)
+    config = SimpleNamespace(
+        speculative_config=object() if setting == "spec" else None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=2 if setting == "dcp" else 1,
+        ),
+    )
+    spec = SimpleNamespace(
+        head_size=128 if setting == "d128" else 256,
+        dtype=torch.uint8 if setting == "fp8" else torch.bfloat16,
+        sliding_window=32 if setting == "window" else None,
+    )
+    builder = fa.FlashAttentionMetadataBuilder
+    assert not fa._SPLIT_PD
+    assert fa._use_mixed_pd(config, spec) == (setting == "enabled")
+    expected = (
+        AttentionCGSupport.UNIFORM_BATCH
+        if setting == "enabled" else builder._cudagraph_support
+    )
+    assert builder.get_cudagraph_support(config, spec) is expected
+    group = SimpleNamespace(kv_cache_specs={"other": object(), "attention": spec})
+    assert builder.get_cudagraph_support(config, group) is expected
+
+
+@pytest.mark.parametrize(
+    "starts,case,expected",
+    [
+        ([0, 1, 2, 7, 10], "mixed", [1, 5]),
+        ([0, 1, 6], "shared", [1, 5]),
+        ([0, 1, 6], "off", [5]),
+        ([0, 1, 6], "noncausal", [5]),
+        ([0, 1, 6], "sinks", [5]),
+        ([0, 1, 6], "softcap", [5]),
+        ([0, 1, 6], "alibi", [5]),
+        ([0, 1, 6], "scheduler", [5]),
+        ([0, 1, 6], "large_page", [5]),
+        ([0, 1, 6], "pcp", [5]),
+        ([0, 1, 2], "decode", [1]),
+        ([0, 5, 8], "prefill", [5]),
+        ([0, 1, 6, 7], "interleaved", [5]),
+        ([0, 1, 6, 6], "empty", [5]),
+    ],
+)
+def test_mixed_pd_forward_uses_real_paged_rows(monkeypatch, starts, case, expected):
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa, "_SPLIT_PD", False)
+    monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    builder = _bare_flash_attention_builder(fa)
+    builder.aot_schedule = False
+    builder.kv_cache_spec.sliding_window = None
+    builder._mixed_pd = case != "off"
+    total = starts[-1]
+    common = _padded_draft_metadata(num_actual_tokens=total, query_start_loc=starts)
+    common.causal = case != "noncausal"
+    if case == "mixed":
+        # Graph buffers can extend past the last real request.
+        common.query_start_loc = common.query_start_loc_cpu = torch.tensor(
+            starts + [total + 64], dtype=torch.int32
+        )
+        common.seq_lens = torch.tensor([8, 9, 10, 11, 0], dtype=torch.int32)
+        common.block_table_tensor = torch.arange(5, dtype=torch.int32)[:, None]
+    meta = builder.build(0, common, pcp_plan=object() if case == "pcp" else None)
+    if case == "scheduler":
+        meta.scheduler_metadata = torch.tensor([1])
+    impl = _split_pd_impl(monkeypatch, fa, head_size=256)
+    impl.dcp_world_size = 1
+    impl.kv_sharing_target_layer_name = "producer" if case == "shared" else None
+    impl.sinks = torch.zeros(1) if case == "sinks" else None
+    impl.logits_soft_cap = 1.0 if case == "softcap" else 0.0
+    impl.alibi_slopes = torch.ones(1) if case == "alibi" else None
+    scale = torch.ones(1)
+    layer = SimpleNamespace(_q_scale=scale, _k_scale=scale, _v_scale=scale)
+    q = torch.zeros(total + 2, 1, 256, dtype=torch.bfloat16)
+    out = torch.full_like(q, -1)
+    page_size = 128 if case == "large_page" else 64
+    cache = torch.zeros(5, 2, page_size, 1, 256, dtype=q.dtype)
+    calls = []
+
+    def record(**kw):
+        calls.append(kw)
+        assert kw["k"].data_ptr() == cache[:, 0].data_ptr()
+        assert kw["v"].data_ptr() == cache[:, 1].data_ptr()
+        assert kw["s_aux"] is impl.sinks
+        kw["out"].fill_(len(calls))
+
+    monkeypatch.setattr(fa, "_select_flash_attn_varlen_func", lambda: record)
+    assert impl.forward(layer, q, q, q, cache, meta, out) is out
+    assert [kw["max_seqlen_q"] for kw in calls] == expected
+    assert torch.all(out[total:] == -1)
+    if len(calls) == 1:
+        assert "scheduler_metadata" in calls[0]
+        return
+    boundary = meta.num_decodes
+    assert torch.all(out[:boundary] == 1) and torch.all(out[boundary:total] == 2)
+    for kw, lo, hi in ((calls[0], 0, boundary), (calls[1], boundary, common.num_reqs)):
+        assert kw["cu_seqlens_q"].tolist() == [v - starts[lo] for v in starts[lo:hi + 1]]
+        torch.testing.assert_close(kw["block_table"], common.block_table_tensor[lo:hi])
+        torch.testing.assert_close(kw["seqused_k"], common.seq_lens[lo:hi])
+        assert kw["k_descale"].shape == kw["v_descale"].shape == (hi - lo, 1)
