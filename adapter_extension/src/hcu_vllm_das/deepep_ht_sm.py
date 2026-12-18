@@ -184,8 +184,9 @@ def apply_ht_per_token_quant_to_module(module: ModuleType) -> bool:
                 quant_config,
                 True,
             )
-            expert_x_scale = None
-            if expert_x.numel() != 0:
+            # The core receiver also requantizes non-block inputs unless
+            # deferred. Keep the transported scales for pre-quantized tokens.
+            if not has_scales and expert_x.numel() != 0:
                 expert_x, expert_x_scale = module.moe_kernel_quantize_input(
                     expert_x,
                     a1_scale,
