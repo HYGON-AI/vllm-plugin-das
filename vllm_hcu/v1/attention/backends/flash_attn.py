@@ -141,7 +141,12 @@ if TYPE_CHECKING:
 # patch_qwen4_exp_disable_qsa) and splits mixed decode/prefill batches into
 # two varlen calls, each with its own max_query_len (decode rows lead the
 # reordered batch).  Varlen mode only; other modes keep their native dispatch.
-_SPLIT_PD = os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
+_LAST_QUERY = os.getenv("VLLM_HCU_QWEN_LAST_QUERY", "0") == "1"
+_SPLIT_PD = (
+    os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
+    or henvs.VLLM_HCU_FLASH_ATTN_SPLIT_PD
+)
+_PREFILL_DIRECT_KV = henvs.VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV
 
 
 def _get_flash_attn_mode() -> str:
@@ -430,11 +435,16 @@ class FlashAttentionMetadata:
 
     sliding_window: tuple[int, int] | None = None
 
-    # Decode/prefill batch split (populated only when VLLM_HCU_DISABLE_QSA=1).
+    # Decode/prefill batch split (populated when _SPLIT_PD is enabled).
+    num_reqs: int = 0
     num_decodes: int = 0
     num_decode_tokens: int = 0
     decode_query_len: int = 0
     prefill_max_query_len: int = 0
+    # All-or-nothing flag for the prefill tail: True iff every prefill row has
+    # seq_len == query_len (no prefix-cache hit / non-first chunk), avoiding
+    # splitting the prefill tail into extra kernel launches.
+    prefill_can_use_direct_kv: bool = False
 
 
 def _get_sliding_window_configs(
@@ -835,13 +845,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         num_decode_tokens = 0
         decode_query_len = 0
         prefill_max_query_len = 0
+        prefill_can_use_direct_kv = False
         if _SPLIT_PD and not use_cascade:
             num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.reorder_batch_threshold,
                 require_uniform=(self.reorder_batch_threshold > 1),
             )
-            if num_decodes > 0:
+            if num_decodes > 0 and self.reorder_batch_threshold == 1:
+                decode_query_len = 1
+            elif num_decodes > 0:
                 query_lens_cpu = torch.diff(
                     common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
                 )
@@ -850,11 +863,25 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     decode_query_len = int(nonzero_query_lens[0].item())
                     assert torch.all(nonzero_query_lens == decode_query_len)
             if num_decodes < num_reqs:
-                prefill_max_query_len = int(
-                    torch.diff(
-                        common_attn_metadata.query_start_loc_cpu[num_decodes:]
-                    ).max().item()
+                prefill_q_lens = torch.diff(
+                    common_attn_metadata.query_start_loc_cpu[num_decodes : num_reqs + 1]
                 )
+                prefill_max_query_len = int(prefill_q_lens.max().item())
+                if _PREFILL_DIRECT_KV:
+                    seq_lens_cpu = getattr(
+                        common_attn_metadata, "seq_lens_cpu_upper_bound", None
+                    )
+                    if seq_lens_cpu is None:
+                        seq_lens_cpu = getattr(
+                            common_attn_metadata, "_seq_lens_cpu", None
+                        )
+                    if seq_lens_cpu is not None:
+                        prefill_seq_lens = seq_lens_cpu[num_decodes:num_reqs]
+                        prefill_can_use_direct_kv = bool(
+                            prefill_q_lens.numel() > 0
+                            and prefill_seq_lens.shape == prefill_q_lens.shape
+                            and (prefill_seq_lens == prefill_q_lens).all().item()
+                        )
 
         group_sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
         base_window = (
@@ -872,10 +899,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             seq_lens=seq_lens,
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
+            num_reqs=num_reqs,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
             decode_query_len=decode_query_len,
             prefill_max_query_len=prefill_max_query_len,
+            prefill_can_use_direct_kv=prefill_can_use_direct_kv,
             max_dcp_context_kv_len=max_dcp_context_kv_len,
             dcp_context_kv_lens=dcp_context_kv_lens,
             pcp_plan=pcp_plan,
@@ -1153,7 +1182,13 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 return output
 
-            if _SPLIT_PD and _get_flash_attn_mode() == "varlen":
+            if (
+                _SPLIT_PD
+                and self.attn_type == AttentionType.DECODER
+                and _get_flash_attn_mode() == "varlen"
+                # Pure decode keeps the original dispatch and graph path.
+                and attn_metadata.num_decode_tokens < num_actual_tokens
+            ):
                 return self._forward_split_pd(
                     query,
                     key_cache,
@@ -1166,9 +1201,12 @@ class FlashAttentionImpl(AttentionImpl):
                     q_descale,
                     k_descale,
                     v_descale,
+                    key=key,
+                    value=value,
+                    layer=layer,
                 )
             else:
-                if _SPLIT_PD:
+                if _SPLIT_PD and _get_flash_attn_mode() != "varlen":
                     # The split's raw-varlen fast path only exists in varlen
                     # mode. classic/cutlass fall back to their native kernel
                     # dispatch: routing them through the varlen interface
@@ -1344,12 +1382,18 @@ class FlashAttentionImpl(AttentionImpl):
         q_descale: torch.Tensor | None,
         k_descale: torch.Tensor,
         v_descale: torch.Tensor,
+        key: torch.Tensor | None = None,
+        value: torch.Tensor | None = None,
+        layer: torch.nn.Module | None = None,
     ) -> torch.Tensor:
         """Forced flash_attn_varlen with the decode/prefill batch split.
 
         A mixed batch's decode rows lead the reordered batch and share one
         query length, so each segment gets its own max_seqlen_q (decode rows
-        are no longer inflated by the prefill's max_query_len).
+        are no longer inflated by the prefill's max_query_len). When prefill
+        requests have no prefix-cache hit (seqused_k == query_len) and KV cache
+        is unquantized, contiguous step K/V are passed directly with
+        block_table=None to avoid pagedkv_to_contiguouskv overhead.
         """
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_decode_tokens = attn_metadata.num_decode_tokens
@@ -1359,16 +1403,40 @@ class FlashAttentionImpl(AttentionImpl):
             attn_metadata.causal,
         )
         fa_func = _select_flash_attn_varlen_func()
-        common = dict(
-            k=key_cache,
-            v=value_cache,
+        if _LAST_QUERY:
+            from vllm_hcu.v1.last_query import select_prefill
+
+            fa_func = select_prefill(
+                self, layer, attn_metadata, query, output, fa_func
+            )
+        common_base = dict(
             softmax_scale=self.scale,
             causal=attn_metadata.causal,
             alibi_slopes=self.alibi_slopes,
-            window_size=sliding_window_size,
+            # The vendor non-paged entry indexes this tuple directly;
+            # unlike its paged branch it does not normalize None.
+            window_size=sliding_window_size or (-1, -1),
             softcap=self.logits_soft_cap,
             fa_version=self.vllm_flash_attn_version,
             s_aux=self.sinks,
+        )
+        common = dict(k=key_cache, v=value_cache, **common_base)
+        can_direct_kv = (
+            _PREFILL_DIRECT_KV
+            and self.attn_type == AttentionType.DECODER
+            # Shared-KV consumers must read their producer's cache, not
+            # potentially unrelated step projections from this layer.
+            and self.kv_sharing_target_layer_name is None
+            and getattr(attn_metadata, "prefill_can_use_direct_kv", False)
+            and key is not None
+            and value is not None
+            and not is_quantized_kv_cache(self.kv_cache_dtype)
+            and key.dtype == query.dtype
+            and value.dtype == query.dtype
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        num_reqs = getattr(attn_metadata, "num_reqs", 0) or (
+            cu_seqlens_q.shape[0] - 1
         )
         if 0 < num_decode_tokens < num_actual_tokens:
             num_decodes = attn_metadata.num_decodes
@@ -1388,23 +1456,82 @@ class FlashAttentionImpl(AttentionImpl):
                 **common,
             )
             # Prefill/extends follow with their own varlen layout.
-            fa_func(
-                q=query[num_decode_tokens:num_actual_tokens],
-                out=output[num_decode_tokens:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
-                max_seqlen_q=attn_metadata.prefill_max_query_len,
-                seqused_k=seqused_k[num_decodes:],
-                max_seqlen_k=attn_metadata.max_seq_len,
-                block_table=block_table[num_decodes:],
-                q_descale=None if q_descale is None else q_descale[num_decodes:],
-                k_descale=k_descale[num_decodes:],
-                v_descale=v_descale[num_decodes:],
-                **common,
+            cu_q_prefill = (
+                cu_seqlens_q[num_decodes : num_reqs + 1] - num_decode_tokens
             )
+            if can_direct_kv:
+                k_prefill = key[num_decode_tokens:num_actual_tokens]
+                v_prefill = value[num_decode_tokens:num_actual_tokens]
+                if not k_prefill.is_contiguous():
+                    k_prefill = k_prefill.contiguous()
+                if not v_prefill.is_contiguous():
+                    v_prefill = v_prefill.contiguous()
+                out_slice = output[num_decode_tokens:num_actual_tokens]
+                prefill_out = fa_func(
+                    q=query[num_decode_tokens:num_actual_tokens],
+                    out=out_slice,
+                    k=k_prefill,
+                    v=v_prefill,
+                    cu_seqlens_q=cu_q_prefill,
+                    cu_seqlens_k=cu_q_prefill,
+                    max_seqlen_q=attn_metadata.prefill_max_query_len,
+                    max_seqlen_k=attn_metadata.prefill_max_query_len,
+                    block_table=None,
+                    **common_base,
+                )
+                if isinstance(prefill_out, tuple):
+                    prefill_out = prefill_out[0]
+                if prefill_out is not None and prefill_out is not out_slice:
+                    out_slice.copy_(prefill_out)
+            else:
+                fa_func(
+                    q=query[num_decode_tokens:num_actual_tokens],
+                    out=output[num_decode_tokens:num_actual_tokens],
+                    cu_seqlens_q=cu_q_prefill,
+                    max_seqlen_q=attn_metadata.prefill_max_query_len,
+                    seqused_k=seqused_k[num_decodes:num_reqs],
+                    max_seqlen_k=attn_metadata.max_seq_len,
+                    block_table=block_table[num_decodes:num_reqs],
+                    q_descale=None
+                    if q_descale is None
+                    else q_descale[num_decodes:num_reqs],
+                    k_descale=k_descale[num_decodes:num_reqs],
+                    v_descale=v_descale[num_decodes:num_reqs],
+                    **common,
+                )
             logger.info_once(
-                "[HCU FLASH_ATTN PATH] split_pd flash_attn_varlen "
-                f"(decode {num_decodes} reqs / prefill "
-                f"{num_actual_tokens - num_decode_tokens} tokens)",
+                "[HCU FLASH_ATTN PATH] split_pd flash_attn_varlen (direct_kv=%s)",
+                can_direct_kv,
+                scope="local",
+            )
+            return output
+        if num_decode_tokens == 0 and can_direct_kv:
+            cu_q_prefill = cu_seqlens_q[: num_reqs + 1]
+            k_prefill = key[:num_actual_tokens]
+            v_prefill = value[:num_actual_tokens]
+            if not k_prefill.is_contiguous():
+                k_prefill = k_prefill.contiguous()
+            if not v_prefill.is_contiguous():
+                v_prefill = v_prefill.contiguous()
+            out_slice = output[:num_actual_tokens]
+            prefill_out = fa_func(
+                q=query[:num_actual_tokens],
+                out=out_slice,
+                k=k_prefill,
+                v=v_prefill,
+                cu_seqlens_q=cu_q_prefill,
+                cu_seqlens_k=cu_q_prefill,
+                max_seqlen_q=attn_metadata.max_query_len,
+                max_seqlen_k=attn_metadata.max_query_len,
+                block_table=None,
+                **common_base,
+            )
+            if isinstance(prefill_out, tuple):
+                prefill_out = prefill_out[0]
+            if prefill_out is not None and prefill_out is not out_slice:
+                out_slice.copy_(prefill_out)
+            logger.info_once(
+                "[HCU FLASH_ATTN PATH] flash_attn_varlen (split_pd, direct_kv=True)",
                 scope="local",
             )
             return output

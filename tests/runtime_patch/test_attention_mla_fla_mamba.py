@@ -3456,3 +3456,116 @@ def test_wrong_exact_module_name_fails_before_mutation():
     wrong = _module("vllm.wrong")
     with pytest.raises(RuntimeError, match="expected module"):
         adapter.apply_to_module(wrong)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "small", "capture", "spec", "dtype", "state", "padded", "align", "arch"],
+)
+def test_gdn_prefill_conv_contract(monkeypatch, case):
+    """Exercise all dispatch predicates on CPU, including the null-page mapping."""
+    patch = _adapter("patch_gdn_causal_conv1d")
+
+    class FakeDevice(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
+    calls = []
+
+    def backend(x, w, bias, **kwargs):
+        calls.append(kwargs)
+        return x
+
+    monkeypatch.setattr(
+        patch, "_prefill_backend", lambda _: None if case == "arch" else backend
+    )
+    n = 4095 if case == "small" else 8192
+    m = SimpleNamespace(
+        num_prefills=1, num_decodes=2, num_decode_tokens=2,
+        num_spec_decodes=int(case == "spec"), num_actual_tokens=n,
+        num_prefill_tokens=n - 2,
+    )
+    ids = torch.tensor([[1, 0], [0, 0], [4, 0]], dtype=torch.int32)[:, 0]
+    x = torch.empty(n, 12288, dtype=torch.bfloat16)[:, :8192].t().as_subclass(FakeDevice)
+    p = dict(
+        metadata=m, x=x,
+        weight=torch.empty(8192, 4, dtype=torch.float32 if case == "dtype" else torch.bfloat16),
+        conv_states=torch.empty(5, 3, 8192, dtype=torch.bfloat16).transpose(1, 2),
+        query_start_loc=torch.tensor([0, 1, 2, n], dtype=torch.int32),
+        cache_indices=ids, has_initial_state=torch.tensor([True, False, False]),
+    )
+    if case == "state":
+        p["conv_states"] = p["conv_states"].contiguous()
+    if case == "padded":
+        m.num_decodes += 1
+    if case == "align":
+        p["block_idx_last_scheduled_token"] = ids
+
+    result = patch._try_prefill(p)
+    if case != "valid":
+        assert result is None and not calls
+        return
+    assert result is x and len(calls) == 1
+    args = calls[0]
+    assert args["initial_states"] is p["conv_states"]
+    assert args["seq_lens_cpu"] == [n - 2]
+    assert args["cache_indices"].tolist() == [1, -1, 4]
+    assert args["cache_indices"].is_contiguous()
+    assert ids.tolist() == [1, 0, 4]
+    assert args["pad_slot_id"] == -1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "many", "padded", "different_cu", "norm", "grad", "capture", "state", "no_ck"],
+)
+def test_gdn_ck_single_prefill(monkeypatch, case):
+    ck = _adapter("_gdn_ck_prefill")
+
+    class FakeDevice(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    cu = torch.tensor([0, 513], dtype=torch.int32)
+    indices = torch.empty(9, 2, dtype=torch.int32)
+    cpu = torch.tensor([0, 64, 513]) if case == "many" else cu
+    ck._tag_single(cu, cpu, indices)
+
+    def bf(h):
+        return torch.empty(1, 513, h, 128, dtype=torch.bfloat16).as_subclass(FakeDevice)
+
+    p = dict(
+        q=bf(16), k=bf(16), v=bf(32),
+        g=torch.empty(1, 513, 32), beta=torch.empty(1, 513, 32),
+        initial_state=torch.empty(1, 32, 128, 128),
+        chunk_indices=indices, cu_seqlens=cu,
+        output_final_state=True, use_qk_l2norm_in_kernel=case == "norm",
+    )
+    if case == "different_cu":
+        p["cu_seqlens"] = cu.clone()
+    if case == "state":
+        p["initial_state"] = p["initial_state"].bfloat16()
+    if case == "padded":
+        p["q"] = torch.empty(1, 514, 16, 128, dtype=torch.bfloat16).as_subclass(FakeDevice)
+
+    calls = []
+
+    def kernel(q, k, v, g, beta, **kw):
+        calls.append(kw)
+        return v, kw["initial_state"]
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: case == "capture")
+    monkeypatch.setattr(ck, "_resolve", lambda _: None if case == "no_ck" else kernel)
+    with torch.set_grad_enabled(case == "grad"):
+        result = ck._try_ck(p)
+    if case != "ok":
+        assert result is None and not calls
+        return
+    assert result[0].shape == p["v"].shape
+    assert result[1] is p["initial_state"]
+    assert calls[0]["use_exp2"] is False
+    assert calls[0]["transpose_state"] is True
+    assert "cu_seqlens" not in calls[0]

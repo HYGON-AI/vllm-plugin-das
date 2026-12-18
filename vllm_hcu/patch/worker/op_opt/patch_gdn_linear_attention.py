@@ -433,6 +433,12 @@ def apply_to_module(module: ModuleType) -> bool:
             "_log_gdn_backend_decision",
             hcu_log_gdn_backend_decision,
         )
+    from vllm_hcu.platforms import envs as henvs
+
+    if getattr(henvs, "VLLM_HCU_GDN_PREFILL_CK", False) and henvs.custom_ops_enabled():
+        from ._gdn_ck_prefill import install
+
+        install(qwen)
     setattr(qwen, _MARKER, True)
     return True
 

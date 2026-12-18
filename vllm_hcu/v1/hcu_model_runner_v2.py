@@ -42,6 +42,7 @@ def _uses_global_pcp_batch(vllm_config) -> bool:
 from vllm_hcu.platforms import envs as henvs
 
 logger = init_logger(__name__)
+_LAST_QUERY = os.getenv("VLLM_HCU_QWEN_LAST_QUERY", "0") == "1"
 
 # Exact host mirror of num_computed_tokens / block tables (as vllm_hcu_21's V1
 # runner keeps). Without it a host-scheduling attention builder (step4 DSA)
@@ -524,6 +525,10 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             input_batch.seq_lens_cpu = None
             input_batch.num_computed_tokens_cpu = None
             self._hsl_batch = input_batch
+        if _LAST_QUERY:
+            from vllm_hcu.v1.last_query import bind_batch
+
+            bind_batch(self, input_batch)
         phase_batch = input_batch
         if self.pcp_manager is not None and is_deepseek_v4(self.vllm_config):
             # Empty PCP shards must choose the same DeepEP collective as
@@ -546,7 +551,12 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             scope = glm53_pcp_step_scope()
             if kwargs.get("dummy_run", False) and is_glm53_pcp(self.vllm_config):
                 dummy_scope = replicated_mtp_batch_scope()
-        with deepep_auto_request_phase_scope(), scope, dummy_scope:
+        query_scope = nullcontext()
+        if _LAST_QUERY:
+            from vllm_hcu.v1.last_query import step_scope
+
+            query_scope = step_scope()
+        with deepep_auto_request_phase_scope(), scope, dummy_scope, query_scope:
             dummy_phase = _DEEPEP_AUTO_DUMMY_PHASE.get()
             if (
                 dummy_phase is not None
