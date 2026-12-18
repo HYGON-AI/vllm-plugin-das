@@ -121,7 +121,8 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
     saved_modules = sys.modules.copy()
     calls: list[tuple] = []
     state = types.SimpleNamespace(
-        pages=None,
+        pages=types.SimpleNamespace(replay_layers=None),
+        prefill=True,
         fwd_ctx=types.SimpleNamespace(attn_metadata=object()),
         super_returns_none_tail=False,
         custom_ops=True,
@@ -178,6 +179,8 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
     triton_mod.SPLIT_K = 8
     triton_mod.supported = _supported
     triton_mod.bf16_to_fp32_mm = _mm
+    triton_mod.prefill_supported = _supported
+    triton_mod.prefill_bf16_to_fp32_mm = _mm
 
     hcu_adapter_pkg = _pkg("hcu_adapter")
     hcu_kernels_pkg = _pkg("hcu_adapter.kernels")
@@ -190,6 +193,7 @@ def _load_layer_split_with_stubs(*, missing_triton: bool = False):
         ),
         "hcu_vllm_das.environment": types.SimpleNamespace(
             fp8_fusions_enabled=lambda: state.custom_ops,
+            compressor_prefill_enabled=lambda: state.prefill,
         ),
         "hcu_adapter.kernels": hcu_kernels_pkg,
         "hcu_adapter.kernels.pcp_fork": types.SimpleNamespace(
@@ -489,6 +493,39 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
                         self.assertEqual(
                             [c[0] for c in calls], ["super._run_parallel_input_projections"]
                         )
+
+    def test_projection_api_uses_padded_rows_and_explicit_prefill_capability(self):
+        with _load_layer_split_with_stubs() as (_, cls, calls, state):
+            layer = _make_attn(cls, calls)
+            provider = sys.modules["hcu_adapter.kernels.compressor_gemm_triton"]
+            routes = []
+            fixed = provider.bf16_to_fp32_mm
+            provider.bf16_to_fp32_mm = lambda x, w: routes.append("split") or fixed(x, w)
+            provider.prefill_bf16_to_fp32_mm = lambda x, w: routes.append("prefill") or fixed(x, w)
+
+            def check(rows, expected):
+                calls.clear()
+                routes.clear()
+                layer._run_parallel_input_projections(_FakeTensor((rows, 5120)))
+                if expected == "native":
+                    self.assertEqual([c[0] for c in calls], ["super._run_parallel_input_projections"])
+                else:
+                    self.assertEqual(routes, [expected])
+
+            check(256, "split")
+            state.prefill = False
+            check(257, "native")
+            state.prefill = True
+            check(257, "prefill")
+            check(4096, "prefill")
+            state.pages = None
+            check(4096, "native")
+            state.pages = types.SimpleNamespace(replay_layers=types.SimpleNamespace(
+                replay_batch=types.SimpleNamespace(hcu_projection_rows=257, forward_context=state.fwd_ctx)))
+            check(256, "prefill")
+            del provider.prefill_supported
+            check(256, "native")
+            check(4096, "native")
 
     def test_provider_decline_falls_back_but_launch_errors_propagate(self):
         with _load_layer_split_with_stubs() as (_, attn_cls, calls, _state):

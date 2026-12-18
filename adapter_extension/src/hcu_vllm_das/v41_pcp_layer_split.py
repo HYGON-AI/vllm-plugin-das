@@ -110,16 +110,25 @@ class LayerSplitAttentionMixin:
             from .adapter_api import adapter_module, optional_adapter_module
             from .environment import fp8_fusions_enabled
 
-            # Match the FP4 path: older providers change reduction order at M=65/129.
+            # Dispatch on the actual (possibly replay-padded) input. SPLIT_K
+            # describes only the small-batch API, never the prefill backend.
             mod = None
             if (weight is not None and fp8_fusions_enabled()
                     and not adapter_module('kill_switch').op_disabled('vllm_compressor_gemm')):
                 mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
-            supported = getattr(mod, 'supported', None)
-            project = getattr(mod, 'bf16_to_fp32_mm', None)
+            supported = project = None
+            if inp.shape[0] <= 256:
+                if getattr(mod, 'SPLIT_K', None) == 8:
+                    supported = getattr(mod, 'supported', None)
+                    project = getattr(mod, 'bf16_to_fp32_mm', None)
+            elif mod is not None and pages is not None:
+                from .environment import compressor_prefill_enabled
+
+                if compressor_prefill_enabled():
+                    supported = getattr(mod, 'prefill_supported', None)
+                    project = getattr(mod, 'prefill_bf16_to_fp32_mm', None)
             kv_score = None
-            if (getattr(mod, 'SPLIT_K', None) == 8 and callable(supported)
-                    and callable(project) and supported(inp, weight) is True):
+            if callable(supported) and callable(project) and supported(inp, weight) is True:
                 kv_score = project(inp, weight)
             if kv_score is not None and kv_score is not NotImplemented:
                 qr_kv = self._fused_wqa_wkv_gemm(inp)
