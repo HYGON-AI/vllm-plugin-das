@@ -66,6 +66,9 @@ def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
 class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
     """Native AITER moe_c over channel-wise packed SlimQuant weights."""
 
+    # Only the CT subclass sets this, after an exact topology/context check.
+    _qwen4_ct_ht = False
+
     def __init__(self, moe):
         super().__init__(moe)
         config = get_current_vllm_config_or_none()
@@ -93,10 +96,21 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             if not (
                 Version(vllm.__version__).release[:2] == (0, 33)
                 and bool({"Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"}.intersection(architectures))
-                and getattr(parallel_config, "world_size", None) == 1
+                and getattr(parallel_config, "world_size", None)
+                in getattr(self, "_static_qwen4_tp_sizes", (1,))
+                and getattr(parallel_config, "tensor_parallel_size", None)
+                in getattr(self, "_static_qwen4_tp_sizes", (1,))
+                and getattr(parallel_config, "pipeline_parallel_size", None) == 1
+                and (
+                    self._qwen4_ct_ht
+                    or (
+                        getattr(parallel_config, "data_parallel_size", None) == 1
+                        and not getattr(parallel_config, "enable_expert_parallel", False)
+                    )
+                )
             ):
                 raise ValueError(
-                    "packed SlimQuant requires Core reload APIs or static Qwen4 TP1 on vLLM 0.33"
+                    "packed SlimQuant requires Core reload APIs or supported static Qwen4 TP on vLLM 0.33"
                 )
             # 0.33 has no derived-buffer or weight-update preflight seam.
             # Accept exactly one complete raw generation, then reject every
@@ -105,8 +119,9 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1
-            for name in ("pcp_size", "dp_size", "sp_size")
+            for name in ("pcp_size", "sp_size")
         )
+        unsupported |= parallel.dp_size != (2 if self._qwen4_ct_ht else 1)
         unsupported |= bool(parallel.enable_eplb)
         if parallel.use_ep:
             unsupported |= parallel.ep_size <= 1 or parallel.tp_size != 1

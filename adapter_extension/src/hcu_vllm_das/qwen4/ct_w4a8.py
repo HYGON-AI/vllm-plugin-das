@@ -2,6 +2,7 @@
 """Qwen4 channel-INT4/token-INT8 compressed-tensors on native AITER."""
 from __future__ import annotations
 
+import os
 import re
 from types import MethodType
 
@@ -93,10 +94,32 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
 class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
     """Convert only serialization; retain native routing and INT4 execution."""
 
+    # vLLM 0.33 has no weight-reload API. These fixed plain-TP topologies
+    # load one complete generation and reject subsequent writes.
+    _static_qwen4_tp_sizes = (1, 2)
+
+    def __init__(self, moe):
+        self._qwen4_ct_ht = os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"
+        if self._qwen4_ct_ht:
+            from .ct_w4a8_ht import check_ht_config
+
+            check_ht_config(moe, get_current_vllm_config_or_none())
+        super().__init__(moe)
+
     def create_weights(self, layer, num_experts, hidden_size,
                        intermediate_size_per_partition, params_dtype, **attrs):
-        if self.moe.moe_parallel_config.tp_size != 1 or self._use_ep:
-            raise ValueError("Qwen4 CT packed loading currently requires TP1/EP1")
+        tp = self.moe.moe_parallel_config.tp_size
+        if self._qwen4_ct_ht:
+            from .ct_w4a8_ht import check_local_map
+
+            self._ct_global_to_local = check_local_map(
+                self.moe, layer, num_experts, hidden_size,
+                intermediate_size_per_partition, params_dtype,
+            )
+        else:
+            self._ct_global_to_local = None
+            if tp not in self._static_qwen4_tp_sizes or self._use_ep:
+                raise ValueError("Qwen4 CT packed loading requires TP1/TP2 with EP1")
         super().create_weights(layer, num_experts, hidden_size,
                                intermediate_size_per_partition, params_dtype, **attrs)
         width = intermediate_size_per_partition
@@ -115,6 +138,13 @@ class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
             return result
 
         layer.get_expert_mapping = MethodType(mapping, layer)
+        ct_map = self._ct_global_to_local
+
+        def ht_local_slot(expert_id):
+            if not 0 <= expert_id < len(ct_map):
+                raise ValueError("Qwen4 CT checkpoint expert ID outside the global map")
+            return ct_map[expert_id]
+
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             parameter = getattr(layer, name)
             loader = parameter.weight_loader
@@ -122,6 +152,12 @@ class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
 
             def load(param, loaded_weight, weight_name, shard_id, expert_id,
                      return_success=False, *, _loader=loader, _scale=is_scale):
+                if ct_map is not None:
+                    if layer._slimquant_ready:
+                        raise RuntimeError("Static Qwen4 INT4 weights require restart to update")
+                    if ht_local_slot(expert_id) < 0:
+                        return False if return_success else None
+                # The underlying Core callback still consumes the GLOBAL ID.
                 if _scale:
                     if loaded_weight.dtype not in (torch.bfloat16, torch.float32):
                         raise ValueError("Qwen4 CT channel scales must be BF16/FP32")
@@ -143,7 +179,15 @@ class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
                            return_success=False):
                 if layer._slimquant_ready:
                     raise RuntimeError("Qwen4 CT metadata reload requires restart")
-                expected = (hidden_size, width) if shard_id == "w2" else (width, hidden_size)
+                if ct_map is not None:
+                    expert_id = ht_local_slot(expert_id)
+                    if expert_id < 0:
+                        return False if return_success else None
+                # weight_shape describes the full checkpoint projection;
+                # the existing Core loader slices packed weights and channel
+                # scales into rank-local storage using its TP rank.
+                expected = ((hidden_size, width * tp) if shard_id == "w2"
+                            else (width * tp, hidden_size))
                 if (loaded_weight.dtype != torch.int64 or tuple(loaded_weight.shape) != (2,)
                         or tuple(loaded_weight.tolist()) != expected
                         or shard_id not in ("w1", "w2", "w3") or not 0 <= expert_id < num_experts):
@@ -160,3 +204,24 @@ class Qwen4CTPackedAiterExperts(SlimQuantPackedAiterExperts):
         if self._ct_shapes_seen != expected:
             raise ValueError("Incomplete Qwen4 CT expert shape metadata")
         super().process_weights_after_loading(layer)
+        if self._qwen4_ct_ht:
+            from .ct_w4a8_ht import build_ht_kernel
+
+            self.moe_kernel = build_ht_kernel(self)
+
+    def get_fused_moe_quant_config(self, layer):
+        if self._qwen4_ct_ht:
+            from .ct_w4a8_ht import TRANSPORT_QUANT_CONFIG
+
+            return TRANSPORT_QUANT_CONFIG
+        return super().get_fused_moe_quant_config(layer)
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None,
+              shared_experts_input=None):
+        if not self._qwen4_ct_ht:
+            return super().apply(layer, x, topk_weights, topk_ids,
+                                 shared_experts, shared_experts_input)
+        from .ct_w4a8_ht import dispatch_ht
+
+        return dispatch_ht(self, layer, x, topk_weights, topk_ids,
+                           shared_experts, shared_experts_input)
