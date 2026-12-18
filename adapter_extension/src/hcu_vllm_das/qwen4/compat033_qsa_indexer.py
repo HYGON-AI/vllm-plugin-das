@@ -369,20 +369,17 @@ class QSAIndexer(nn.Module):
     ) -> torch.Tensor:
         from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
 
+        k = self.compressed_key_cache.kv_cache
+        single_row = metadata.num_prefills == 0 and metadata.decode_query_len == 1
+        policy = _ISOLATED_QSA_QUERY_POLICY
+        if policy is not None and metadata.num_prefills and not metadata.num_decodes:
+            return policy(q, k, metadata, self.token_topk, self.compress_ratio, out,
+                          selector=qsa_select_paged_tokens)
         return qsa_select_paged_tokens(
-            q,
-            self.compressed_key_cache.kv_cache,
-            metadata.block_table,
-            metadata.token_to_req,
-            metadata.logical_positions,
-            metadata.seq_lens,
-            self.token_topk,
-            self.compress_ratio,
-            out,
-            single_row_decode=(
-                metadata.num_prefills == 0 and metadata.decode_query_len == 1
-            ),
-            max_seq_len=metadata.max_seq_len,
+            q, k, metadata.block_table, metadata.token_to_req,
+            metadata.logical_positions, metadata.seq_lens,
+            self.token_topk, self.compress_ratio, out,
+            single_row_decode=single_row, max_seq_len=metadata.max_seq_len,
         )
 
     def forward(
@@ -452,6 +449,10 @@ class QSAIndexer(nn.Module):
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
         return self._select(q, compressed_metadata, out), main_outputs
+
+
+# Default-off; assigned only by a qualified isolated worker experiment.
+_ISOLATED_QSA_QUERY_POLICY = None
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

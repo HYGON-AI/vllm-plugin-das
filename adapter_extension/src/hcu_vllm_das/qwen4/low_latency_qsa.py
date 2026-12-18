@@ -30,12 +30,13 @@ def qsa_launch_audit():
 
 
 
-def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
+def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16, partial_kernel=None, gfx936_profile=False):
     if out is None:
         out = torch.empty_like(q)
     rows, heads, dim = q.shape
     use_fp8_f32_barrier = (
-        _gfx938_fp8_f32_barrier and k.dtype == torch.float8_e4m3fn
+        not gfx936_profile and _gfx938_fp8_f32_barrier
+        and k.dtype == torch.float8_e4m3fn
         and os.getenv('HCU_QWEN4_QSA_FP8_F32_BARRIER', '1') == '1'
     )
     if use_fp8_f32_barrier:
@@ -44,7 +45,9 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
             _fp8_f32_barrier_stats['max_query_rows'], rows)
     # Apply inside the shared launcher so the fused merge/gate path uses
     # the same profiles as the ordinary launch. Keep native FP8 cache pages.
-    if (k.dtype == torch.float8_e4m3fn and k.shape[1] == 2144
+    # gfx936 has separately qualified split/precision profiles. Do not let
+    # gfx938 launch retuning or its FP16-PV prefill override that dispatch.
+    if (not gfx936_profile and k.dtype == torch.float8_e4m3fn and k.shape[1] == 2144
             and idx.shape[1] in (2050, 2051)):
         if rows == 3:
             bn, ns = 64, 32
@@ -53,7 +56,7 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
     # Deterministic Qwen4 selection packs valid tokens before its -1 tail.
     # Use an independent large-prefill kernel; keep decode kernels and their
     # compiled artifacts unchanged (the qualified decode grid is <=512 rows).
-    if (rows > 512 and ns == 1 and idx.shape[1] == 2051
+    if (not gfx936_profile and rows > 512 and ns == 1 and idx.shape[1] == 2051
             and k.dtype == torch.float8_e4m3fn and k.shape[1] == 2144
             and os.getenv('HCU_QWEN4_QSA_DETERMINISTIC', '0') == '1'
             and os.getenv('HCU_QWEN4_QSA_PREFILL_SKIP_EMPTY_TAIL', '1') == '1'):
@@ -72,7 +75,13 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
         if ns > 1
         else out
     )
-    upstream._qsa_sparse_paged_gqa_splitk_kernel[(rows, kv, ns)](
+    kernel = (upstream._qsa_sparse_paged_gqa_splitk_kernel
+              if partial_kernel is None else partial_kernel)
+    # Only the upstream/new gfx938 kernel accepts this new constexpr.
+    # Preserve the existing gfx936 custom-kernel ABI and arithmetic.
+    kernel_options = (dict(USE_FP8_F32_BARRIER=use_fp8_f32_barrier)
+                      if partial_kernel is None else {})
+    kernel[(rows, kv, ns)](
         q,
         k,
         v,
@@ -108,7 +117,7 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
         BLOCK_M=bm,
         BLOCK_N=bn,
         IS_FP8=k.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz),
-        USE_FP8_F32_BARRIER=use_fp8_f32_barrier,
+        **kernel_options,
         num_warps=nw,
         num_stages=1,
     )
@@ -132,6 +141,8 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16):
 
 def enable_qwen4_qsa_profile():
     global _gfx938_fp8_f32_barrier
+    from .low_latency_gfx936 import enable_qsa_profile
+    enable_qsa_profile()
     from .low_latency_qsa_headpack_native import enable
     enable()
     from vllm import envs
