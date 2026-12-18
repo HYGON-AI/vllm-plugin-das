@@ -117,20 +117,38 @@ def _load_boltops_hc_combine_norm():
     return mod
 
 
+_HC_NORM_FACTOR = "VLLM_HCU_HC_COMBINE_NORM_PROVIDER"
+
+
+def _hc_norm_min_rows(mod):
+    # On gfx936 v4 loses at 256 rows and wins from 320 rows.
+    return max(
+        int(getattr(mod, "_MIN_ROW_TOKENS", 256)),
+        int(os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")),
+    )
+
+
+def _hc_norm_provider():
+    mod = _load_boltops_hc_combine_norm()
+    return "core" if mod is None else f"{mod.__name__}:{_hc_norm_min_rows(mod)}"
+
+
+def _resolve_hc_norm():
+    from vllm import envs
+
+    owner = envs.environment_variables.setdefault(_HC_NORM_FACTOR, _hc_norm_provider)
+    if owner is not _hc_norm_provider:
+        raise RuntimeError("HC norm compile factor already has another owner")
+    return _load_boltops_hc_combine_norm()
+
+
 def _build_hc_combine_norm_dispatch(mod, orig):
     """Opaque op that picks boltops v4 for large rows and the Core kernel otherwise.
 
     The N threshold is evaluated inside the op so torch.compile sees a single
     opaque call instead of a SymInt branch in model code.
     """
-    min_rows = int(getattr(mod, "_MIN_ROW_TOKENS", 256))
-    # Measured on BW gfx936 (real dims, inside CUDA graph): v4 loses 9% at
-    # N=256 (0.91x) and only wins from 320 up (1.13x-1.25x), so the vendor
-    # 256 floor is raised unless the operator overrides it.
-    min_rows = max(
-        min_rows,
-        int(os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")),
-    )
+    min_rows = _hc_norm_min_rows(mod)
     split_supported = getattr(mod, "_split_supported", None)
     row_split = mod._hc_combine_norm_row_split
 
@@ -200,9 +218,7 @@ def install_hc_combine_norm_boltops() -> None:
     importing module (`hyperconnection`) are rebound here, and the Core kernel
     stays the fallback for every shape v4 does not support (decode included).
     """
-    if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") == "0":
-        return
-    mod = _load_boltops_hc_combine_norm()
+    mod = _resolve_hc_norm()
     if mod is None:
         return
     import vllm.models.qwen4_exp.amd.hyperconnection as hc_conn

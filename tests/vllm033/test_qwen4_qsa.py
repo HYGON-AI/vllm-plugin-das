@@ -32,6 +32,24 @@ def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
     prepare.assert_not_called()
 
 
+@pytest.mark.parametrize("missing", ["wrapper", "native"])
+def test_flash_prepare_rejects_cached_missing(monkeypatch, missing):
+    from hcu_adapter._base import Missing
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    stub = Missing("qsa_prepare_fp8", "flash_attn")
+    wrapper = SimpleNamespace(qsa_prepare_fp8_func=stub if missing == "wrapper" else len)
+    native = SimpleNamespace(qsa_prepare_fp8=stub if missing == "native" else id)
+    modules = {
+        "flash_attn": wrapper,
+        "flash_attn.flash_attn_interface": SimpleNamespace(flash_attn_cuda=native),
+    }
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
+    monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+    assert provider._load_e5m2_fused_prepare.__wrapped__() is None
+
+
 def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from vllm import envs

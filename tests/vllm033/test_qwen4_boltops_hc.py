@@ -37,3 +37,28 @@ def test_hc_missing_internal_dependency_does_not_try_stale_module(monkeypatch):
     monkeypatch.setattr(kernels, "import_module", load)
     assert kernels._load_boltops_hc_combine_norm.__wrapped__() is None
     load.assert_called_once()
+
+
+def test_hc_norm_compile_key_tracks_provider_and_threshold(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm import envs
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    config = SimpleNamespace(compute_hash=lambda: "same-model")
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
+    monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
+    monkeypatch.setenv("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")
+    monkeypatch.setattr(kernels, "_load_boltops_hc_combine_norm", lambda: None)
+    assert kernels._resolve_hc_norm() is None
+    core = aot_compile_hash_factors(config)
+    mod = ModuleType("boltops.generic.triton.hc_combine")
+    monkeypatch.setattr(kernels, "_load_boltops_hc_combine_norm", lambda: mod)
+    assert kernels._resolve_hc_norm() is mod
+    fused = aot_compile_hash_factors(config)
+    assert core != fused
+    monkeypatch.setenv("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "512")
+    assert fused != aot_compile_hash_factors(config)
+    envs.environment_variables[kernels._HC_NORM_FACTOR] = lambda: None
+    with pytest.raises(RuntimeError, match="another owner"):
+        kernels._resolve_hc_norm()

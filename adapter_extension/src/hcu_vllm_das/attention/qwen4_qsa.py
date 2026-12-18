@@ -62,10 +62,12 @@ def _load_e5m2_fused_prepare():
         except (ImportError, OSError, AttributeError) as exc:
             logger.warning("FlashAttention QSA prepare unavailable: %s", exc)
             return None
+        from hcu_adapter._base import Missing
+
         prepare = vars(package).get("qsa_prepare_fp8_func")
         # A lazy stub may fabricate a callable for an absent native symbol.
         native = getattr(extension, "__dict__", {}).get("qsa_prepare_fp8")
-        if not callable(prepare) or not callable(native):
+        if any(isinstance(fn, Missing) or not callable(fn) for fn in (prepare, native)):
             logger.warning("FlashAttention lacks the FP8 QSA prepare API")
             return None
         logger.info("Qwen4Exp QSA enabled FlashAttention qsa_prepare_fp8_func")

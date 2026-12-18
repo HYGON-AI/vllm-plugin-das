@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from hcu_vllm_das.qwen4_dmtp_ops import flash_attn_provider, install_bounded_cow
@@ -51,11 +51,13 @@ def test_flash_attn_requires_both_real_exports(flash, name, case):
 
 
 def test_flash_attn_does_not_resolve_lazy_stubs(flash, monkeypatch):
-    class Stub:
+    class Stub(ModuleType):
         def __getattr__(self, name):
             pytest.fail(f"unexpected lazy lookup: {name}")
 
-    monkeypatch.setitem(sys.modules, "flash_attn", Stub())
+    stub = Stub("flash_attn")
+    assert stub.__spec__ is None
+    monkeypatch.setitem(sys.modules, "flash_attn", stub)
     assert flash_attn_provider() is None
     monkeypatch.delitem(sys.modules, "flash_attn.flash_attn_interface")
     assert flash_attn_provider() is None
