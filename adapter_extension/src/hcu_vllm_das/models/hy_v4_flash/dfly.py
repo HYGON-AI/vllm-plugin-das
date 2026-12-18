@@ -582,6 +582,17 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.lm_head: ParallelLMHead | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
+        # Resolve hardware once, outside the captured draft loop. The 120832
+        # token head has four equal 30208-token shards without padding.
+        self._wide_local_argmax = False
+        if (is_hcu_platform() and self.config.vocab_size == 120832
+                and vllm_config.parallel_config.tensor_parallel_size == 4
+                and torch.cuda.is_available()):
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            self._wide_local_argmax = (
+                props.gcnArchName.split(":")[0] == "gfx936"
+                and props.multi_processor_count == 80
+            )
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
@@ -621,8 +632,11 @@ class HYV4DFlyForCausalLM(nn.Module):
             callable(reduce_top_tokens)
             and is_hcu_platform()
             and hidden_states.dtype == torch.bfloat16
-            and 8 <= hidden_states.shape[0] <= 16
+            and 8 <= hidden_states.shape[0] <= 128
             and head is not None and head.tp_size == 4
+            and (hidden_states.shape[0] <= 16 or (
+                self._wide_local_argmax and head.org_vocab_size == 120832
+            ))
             and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size
             and head.num_embeddings == 4 * head.num_embeddings_per_partition
             and processor.use_all_gather and processor.scale == 1.0

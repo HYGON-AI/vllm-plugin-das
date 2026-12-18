@@ -415,6 +415,27 @@ class FlashEmbedding(nn.Module):
         return rows.float()
 
 
+def _project_packed(
+    x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
+) -> torch.Tensor:
+    # Keep the GEMMs separate: changing their shape can change BF16 rounding.
+    # Write straight into the collective input, avoiding a second 240 MiB
+    # allocation and concatenation during an 8192-token prefill.
+    out = x.new_empty((len(weights), x.shape[0], weights[0].shape[0]))
+    for idx, (weight, bias) in enumerate(zip(weights, biases, strict=True)):
+        torch.addmm(bias, x, weight.t(), out=out[idx])
+    return out.flatten(0, 1)
+
+
+def _project_packed_fake(x, weights, biases):
+    return x.new_empty((len(weights) * x.shape[0], weights[0].shape[0]))
+
+
+direct_register_custom_op(
+    "hcu_hyv4_flash_engram_project", _project_packed, fake_impl=_project_packed_fake
+)
+
+
 class FlashEngram(nn.Module):
     def __init__(self, vllm_config, layout, layer_id, prefix):
         super().__init__()
@@ -461,6 +482,16 @@ class FlashEngram(nn.Module):
         self.start = self.multi_head_embedding.head_start * layout.head_dim
         self.stop = self.multi_head_embedding.head_end * layout.head_dim
         self.rank = get_tensor_model_parallel_rank()
+        self._pack_projections = (
+            cpu_offload
+            and self.multi_head_embedding.tp_size == 4
+            and self.hc_mult == 4
+            and self.hidden_size == 3072
+            and local * layout.head_dim == 384
+            and torch.cuda.is_available()
+            and getattr(torch.cuda.get_device_properties(), "gcnArchName", "").split(":")[0]
+            == "gfx936"
+        )
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(
                 projection.weight, {"weight_loader": self._load_projection}
@@ -490,10 +521,20 @@ class FlashEngram(nn.Module):
             hidden.dtype
         )
         x = x.flatten(1)
+        # Every projection consumes the same local head shard. Keep the
+        # original GEMMs and rank-zero bias, but reduce contiguous rows once.
+        packed = None
+        if self._pack_projections and x.dtype == torch.bfloat16 and not torch.is_grad_enabled():
+            projections = [*self.key_projs, self.value_proj]
+            partial = torch.ops.vllm.hcu_hyv4_flash_engram_project(
+                x, [p.weight for p in projections], [p.bias for p in projections]
+            )
+            packed = tensor_model_parallel_all_reduce(partial)
+            packed = packed.view(self.hc_mult + 1, x.shape[0], self.hidden_size)
         gates = []
         for channel in range(self.hc_mult):
-            key = self.key_projs[channel](x)
-            if local.tp_size > 1:
+            key = self.key_projs[channel](x) if packed is None else packed[channel]
+            if packed is None and local.tp_size > 1:
                 key = tensor_model_parallel_all_reduce(key)
             gate = (
                 self.norm_key[channel](key)
@@ -502,8 +543,8 @@ class FlashEngram(nn.Module):
             gate = gate * self.hidden_size**-0.5
             gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
         gate = torch.stack(gates, dim=1)
-        value = self.value_proj(x)
-        if local.tp_size > 1:
+        value = self.value_proj(x) if packed is None else packed[-1]
+        if packed is None and local.tp_size > 1:
             value = tensor_model_parallel_all_reduce(value)
         value = value.float()
         signal = (

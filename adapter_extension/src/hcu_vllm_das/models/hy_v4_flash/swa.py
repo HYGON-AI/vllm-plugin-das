@@ -131,8 +131,24 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
-        rows = torch.arange(output.shape[0], device=output.device)
         starts = meta.query_start_loc
+        if (
+            self.window == 512 and output.ndim == 2 and output.shape[1] == 2048
+            and 0 < output.shape[0] <= 8192 and output.dtype == torch.int32
+            and output.is_cuda and output.is_contiguous()
+            and starts.device == meta.seq_lens.device == output.device
+            and starts.ndim == meta.seq_lens.ndim == 1
+            and starts.dtype == meta.seq_lens.dtype == torch.int32
+            and starts.is_contiguous() and meta.seq_lens.is_contiguous()
+            and 1 <= starts.numel() - 1 <= min(128, meta.seq_lens.numel())
+            and is_hcu_platform()
+            and torch.cuda.get_device_properties(output.device).gcnArchName.split(':')[0] == 'gfx936'
+        ):
+            from .window_rows import write_window_rows
+
+            write_window_rows(output, meta.seq_lens, starts, meta.num_actual_tokens)
+            return output
+        rows = torch.arange(output.shape[0], device=output.device)
         requests = torch.searchsorted(starts[1:], rows, right=True)
         requests = requests.clamp_max(starts.numel() - 2).long()
         logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])

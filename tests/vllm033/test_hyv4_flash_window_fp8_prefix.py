@@ -106,6 +106,9 @@ class Provider:
 
 @pytest.fixture
 def setup(monkeypatch):
+    # This CPU fixture owns a fake torch. Do not import a real optional
+    # extension (and its native torch dependency) while testing attention.
+    monkeypatch.setitem(sys.modules, 'lightop.kvcache', None)
     source = Path(__file__).resolve().parents[2] / 'adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/sparse_backend.py'
     tree = ast.parse(source.read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'FlashSparseImpl')
@@ -166,6 +169,7 @@ def setup(monkeypatch):
     exec(compile(ast.fix_missing_locations(module),str(source)+'::<actual-class-control-test>','exec'),namespace)
     cls = namespace['FlashSparseImpl']
     # HiSparse ownership has independent tests; this double does not simulate it.
+    install_hook = cls._install_hisparse_hook
     monkeypatch.setattr(cls, '_install_hisparse_hook', lambda self:None)
 
     def make(owner=None, heads=16):
@@ -177,7 +181,7 @@ def setup(monkeypatch):
         indices = Tensor((1,384,2048),'int32')
         metadata = NS(scheduler_metadata=Scheduler(2048),dummy_block_table=object(),cache_lens=object())
         return obj,q,cache,indices,metadata
-    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace,attention=attention)
+    return NS(make=make,provider=provider,cuda=cuda,cls=cls,namespace=namespace,attention=attention,install_hook=install_hook)
 
 
 def invoke(values):
@@ -345,3 +349,30 @@ def test_non_hcu_keeps_inherited_leaf(setup):
     values=setup.make(); values[0]._hcu_ops=None
     assert invoke(values)==('core-output','core-lse')
     assert not setup.provider.calls
+
+
+@pytest.mark.parametrize("batch,queries", [(1,6), (4,6), (33,6), (128,6)])
+def test_resident_hisparse_h8_uses_native_heads(setup, monkeypatch, batch, queries):
+    setup.cuda.current = 0
+    setup.attention.hisparse_config = NS()
+    setup.namespace['fp8_fusions_enabled'] = lambda: True
+    device = Device('cuda',0)
+    obj, _, _, _, metadata = setup.make(heads=8)
+    module = ModuleType('vllm.v1.attention.backends.mla.index_group')
+    class HiSparseGroup: pass
+    module.HiSparseMLAIndexGroup = HiSparseGroup
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    runner = sys.modules[setup.namespace['__package__']+'.fullgraph_runner']
+    monkeypatch.setattr(runner, '_uses_hisparse_graph', lambda config: True)
+    obj.index_group = HiSparseGroup()
+    setup.install_hook(obj)
+    assert obj._hcu_use_resident_hisparse
+    assert obj._hcu_small_head_device == device
+    q = Tensor((batch,queries,8,576),device=device)
+    cache = Tensor((1025,64,656),'uint8',device)
+    indices = Tensor((batch,queries,2048),'int32',device)
+    invoke((obj,q,cache,indices,metadata))
+    assert setup.provider.calls[-1]['q'].shape == q.shape
+    assert setup.provider.calls[-1]['tile_scheduler_metadata'] is not metadata.scheduler_metadata
+    for b, n in [(1,1), (1,7), (1,384), (129,6)]:
+        assert not obj._qualified_sparse_fp8_query_batch(Tensor((b,n,8,576),device=device))

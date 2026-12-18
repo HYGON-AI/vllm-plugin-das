@@ -238,6 +238,19 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         )
 
     def _prepare_routes(self, x, topk_weights, topk_ids, experts):
+        if (
+            experts == 512 and x.shape[1] == 1536 and topk_ids.shape[1] == 16
+            and 0 < x.shape[0] < 2**20 and x.is_cuda
+            and x.is_contiguous() and topk_weights.is_contiguous() and topk_ids.is_contiguous()
+            and torch.cuda.get_device_properties(x.device).gcnArchName.split(':')[0] == 'gfx936'
+        ):
+            from ...moe.packed_routes import prepare_routes
+
+            return prepare_routes(x, topk_weights, topk_ids, experts=experts)
+        return self._prepare_routes_reference(x, topk_weights, topk_ids, experts)
+
+    @staticmethod
+    def _prepare_routes_reference(x, topk_weights, topk_ids, experts):
         torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < experts)),
                             'AITER W4A8 expert ID out of range')
         valid = topk_ids >= 0

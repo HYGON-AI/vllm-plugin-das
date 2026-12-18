@@ -50,7 +50,15 @@ class Tensor:
     def clone(self):
         return Tensor(self.shape, self.dtype, self.device, self)
 
-    def view(self, dtype):
+    def copy_(self, source):
+        assert self.shape == source.shape and self.dtype == source.dtype
+        self.parent.written = self.shape
+        return self
+
+    def view(self, dtype, *dims):
+        if dims:
+            assert dims[0] == 1 and len(dims) == 2
+            return Tensor((self.shape[0], 1, self.shape[-1]), self.dtype, self.device, self)
         assert dtype == "uint8"
         return Tensor(self.shape, dtype, self.device, self)
 
@@ -243,6 +251,36 @@ class SmallHeadContracts(unittest.TestCase):
                 self.assertEqual(lse.shape, (1, heads, 33))
                 self.assertEqual(obj.fp8_decode_padded_heads, 64)
                 self.assertEqual(metadata.scheduler_metadata.h_q, 64)
+
+    def test_resident_prefill_keeps_padded_workspace_and_owned_indices(self):
+        impl = self.make()[0]
+        impl.prefill_padding = 64
+        q = Tensor((129, 8, 576), contiguous=False)
+        kv = Tensor((8200, 576))
+        lengths = Tensor((129,), 'int32')
+        for resident, enabled, cp, width, expected in (
+            (True, True, False, 2048, 8), (False, True, False, 2048, 64),
+            (True, False, False, 2048, 64), (True, True, True, 2048, 64),
+            (True, True, False, 512, 64),
+        ):
+            impl._hcu_h8_decode = enabled
+            impl._hcu_use_resident_hisparse = resident
+            impl.pcp_dcp_kv_gather = cp
+            ids = Tensor((129, width), 'int32')
+            workspace = Tensor((129, 64, 512))
+
+            def sparse(x, cache, indices, scale, *, attn_sink, topk_length):
+                self.assertEqual(x.shape, (129, expected, 576))
+                self.assertEqual(attn_sink.shape, (expected,))
+                self.assertIs(topk_length, lengths)
+                self.assertIs(indices.parent.parent, ids)
+                return Tensor((129, expected, 512)), None, Tensor((129, expected), 'float32')
+
+            self.provider.sparse_fwd = sparse
+            y, lse = impl._bf16_flash_mla_kernel(q, kv, ids, lengths, out=workspace)
+            self.assertEqual(workspace.written, (129, expected, 512))
+            self.assertEqual(y.shape, (129, 8, 512))
+            self.assertEqual(lse.shape, (129, 8))
 
     def test_window_prefix_and_compressed_have_fresh_schedulers(self):
         window = self.make(16, window=True)

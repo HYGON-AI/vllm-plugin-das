@@ -137,6 +137,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_small_head_device = None
         self._hcu_small_head_counts = (8, 16)
         self._hcu_fp8_grouped_batch = False
+        self._hcu_h8_decode = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
         if self._hcu_ops is not None and torch.cuda.is_available():
@@ -152,6 +153,11 @@ class FlashSparseImpl(CoreSinkImpl):
                     parallel.tensor_parallel_size, arch,
                     getattr(properties, "multi_processor_count", None))
             if qualified_worker:
+                self._hcu_h8_decode = (
+                    arch == "gfx936" and parallel.tensor_parallel_size == 4
+                    and properties.multi_processor_count == 80
+                    and self.num_heads == 8 and self.kv_cache_dtype == "fp8_ds_mla"
+                )
                 self._hcu_fp8_grouped_batch = (
                     arch == "gfx936" and parallel.tensor_parallel_size == 4
                     and properties.multi_processor_count == 80
@@ -195,7 +201,7 @@ class FlashSparseImpl(CoreSinkImpl):
                 # This path uses the Core-resident slots wired before capture.
                 # The eager reader hook performs synchronous CPU validation.
                 self._hcu_use_resident_hisparse = True
-                if not self._hcu_fp8_grouped_batch:
+                if not (self._hcu_fp8_grouped_batch or self._hcu_h8_decode):
                     self._hcu_small_head_device = None
                 return
             self._hcu_small_head_device = None
@@ -494,15 +500,32 @@ class FlashSparseImpl(CoreSinkImpl):
         heads = q.shape[1] if actual_num_heads is None else actual_num_heads
         if not 0 < heads <= q.shape[1]:
             raise ValueError("actual_num_heads must fit the query head layout")
-        kernel_heads = (heads + self.prefill_padding - 1) // self.prefill_padding * self.prefill_padding
+        padded_heads = (heads + self.prefill_padding - 1) // self.prefill_padding * self.prefill_padding
+        # Core gathers resident FP8 pages into a BF16 workspace for prefill.
+        # Keep its padded output ABI, but compute only the eight live heads.
+        native_h8 = (
+            self._hcu_h8_decode and self._hcu_use_resident_hisparse
+            and self._hcu_small_head_device == q.device
+            and heads == q.shape[1] == 8 and padded_heads == 64
+            and q.shape[2] == kv_c_and_k_pe_cache.shape[-1] == 576
+            and q.dtype == kv_c_and_k_pe_cache.dtype == torch.bfloat16
+            and topk_indices.shape == (q.shape[0], 2048)
+            and topk_indices.dtype == torch.int32 and q.shape[0] > 0
+            and not self.pcp_dcp_kv_gather
+        )
+        kernel_heads = heads if native_h8 else padded_heads
         sinks = self._sinks_for_query(q[:, :heads], 1, kernel_heads)
         # Never expose uninitialized workspace padding to the vendor kernel.
         q = q[:, :heads]
+        if native_h8:
+            q = q.contiguous()
+            if sinks is not None:
+                sinks = sinks.contiguous()
         if heads < kernel_heads:
             q = F.pad(q, (0, 0, 0, kernel_heads - heads))
         kv = kv_c_and_k_pe_cache.view(-1, 1, kv_c_and_k_pe_cache.shape[-1])
         if out is not None and (
-            out.shape != (q.shape[0], kernel_heads, 512)
+            out.shape != (q.shape[0], padded_heads, 512)
             or out.device != q.device or out.dtype != q.dtype
         ):
             raise ValueError("FlashMLA out must match the padded query output layout")
@@ -514,11 +537,15 @@ class FlashSparseImpl(CoreSinkImpl):
             attn_sink=sinks, topk_length=topk_length,
         )
         if out is not None:
-            out.copy_(result)
-            result = out
+            result = out[:, :kernel_heads].copy_(result)
         return result[:, :heads], lse[:, :heads]
 
     def _qualified_sparse_fp8_query_batch(self, q):
+        if getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8:
+            # Only the resident DFly5 decode contract. Non-window requests
+            # retain their individual physical top-k rows and batch layout.
+            return (self._hcu_h8_decode and q.ndim == 4 and 1 <= q.shape[0] <= 128
+                    and q.shape[1:3] == (6, 8))
         return (q.ndim == 4 and q.shape[1] > 0 and (
             q.shape[0] == 1 or (getattr(self, "_hcu_fp8_grouped_batch", False)
                                 and 1 < q.shape[0] <= 4 and q.shape[1] <= 6)
@@ -554,6 +581,9 @@ class FlashSparseImpl(CoreSinkImpl):
         )
 
     def _use_fp8_small_heads(self, q, cache, indices):
+        if (getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8
+                and (indices.ndim != 3 or indices.shape[-1] != 2048)):
+            return False
         # The public sparse API takes the real query head count. Qualification
         # covers the admitted gfx938/TP4 and gfx936/TP8 BF16 Q576 worker pairs;
         # other layouts retain Core's padding. No device/env probe during replay.

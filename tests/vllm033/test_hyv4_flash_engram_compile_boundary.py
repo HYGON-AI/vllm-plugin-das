@@ -34,6 +34,36 @@ class NativeEngramBoundaryContracts(unittest.TestCase):
         print(lines[0])
 
 
+def _check_packed_projection(torch, production):
+    # Exercise the installed schema and fake kernel in a process with no GPU.
+    name = "hcu_hyv4_flash_engram_project"
+    library = torch.library.Library("vllm", "IMPL", "CPU")
+    library.impl(name, production._project_packed)
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def project(x, weights, biases):
+        return torch.ops.vllm.hcu_hyv4_flash_engram_project(x, weights, biases)
+
+    with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(123)
+        weights = [torch.randn(64, 32, dtype=torch.bfloat16) for _ in range(5)]
+        biases = [torch.randn(64, dtype=torch.bfloat16) for _ in weights]
+        compiled = torch.compile(project, backend=backend, fullgraph=True, dynamic=True)
+        for rows in (6, 96, 768, 24):
+            x = torch.randn(rows, 32, dtype=torch.bfloat16)
+            weights[-1] = torch.randn_like(weights[-1])
+            biases[0].add_(1)
+            actual = compiled(x, weights, biases)
+            expected = torch.cat([torch.nn.functional.linear(x, w, b)
+                                  for w, b in zip(weights, biases, strict=True)])
+            assert actual.is_contiguous() and torch.equal(actual, expected)
+        assert len(graphs) == 1
+
+
 def _native_cpu_child():
     assert os.environ.get("HCU_ENGRAM_CPU_BOUNDARY_CHILD") == "1"
     assert all(os.environ.get(key) == "-1" for key in MASKS)
@@ -170,6 +200,7 @@ def _native_cpu_child():
             pass
         else:
             raise AssertionError("dead hash owner accepted")
+    _check_packed_projection(torch, production)
     assert not torch.cuda.is_initialized()
     print("ENGRAM_CPU_RESULT=" + json.dumps(dict(
         graphs=len(graphs), live_replays=3, cuda_initialized=False,
