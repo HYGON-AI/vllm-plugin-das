@@ -89,6 +89,12 @@ def warm(args,kit,root,models,bucket):
 def main(tag,bucket):
     check(re.fullmatch('tp2_q8192_v[0-9]+',tag) and bucket in ('256k','1m'),'trial identity')
     root=ROOT/tag
+    # Exclude follower cold starts from all preflights, preheat and measurement.
+    if (root/'priming').exists():
+        for _ in range(240):
+            if (root/'priming/complete.json').exists():break
+            time.sleep(5)
+        else:raise TimeoutError('follower priming did not complete')
     work=root/('kit_'+bucket)
     kit,_=load(bucket)
     url,models=setup(tag,bucket,root,kit,work)
