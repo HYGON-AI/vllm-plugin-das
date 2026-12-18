@@ -146,6 +146,16 @@ def head_range(sizes, tp, rank):
     return boundaries[rank], boundaries[rank + 1]
 
 
+def _all_shards_have_width(sizes, tp_size, head_dim, width):
+    # All ranks must choose the same collective count and tensor shape.
+    # Equal vocabulary load need not mean equal numbers of heads.
+    for rank in range(tp_size):
+        start, end = head_range(sizes, tp_size, rank)
+        if (end - start) * head_dim != width:
+            return False
+    return True
+
+
 class FlashNgramHashState(NgramHashState):
     def __init__(self, config, *, dummy=False):
         nn.Module.__init__(self)
@@ -487,7 +497,9 @@ class FlashEngram(nn.Module):
             and self.multi_head_embedding.tp_size == 4
             and self.hc_mult == 4
             and self.hidden_size == 3072
-            and local * layout.head_dim == 384
+            and _all_shards_have_width(
+                sizes, self.multi_head_embedding.tp_size, layout.head_dim, 384
+            )
             and torch.cuda.is_available()
             and getattr(torch.cuda.get_device_properties(), "gcnArchName", "").split(":")[0]
             == "gfx936"

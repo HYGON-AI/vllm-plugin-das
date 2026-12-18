@@ -13,6 +13,12 @@ def resolve_deepgemm_scorer(config, heads, ratio, budget):
             or config.attention_config.hisparse_config is None
             or not torch.cuda.is_available()):
         return None
+    # Use the same default-on master switch as IndexPool Top511 and its
+    # compile-cache factor. An explicit OFF must bypass the optional library.
+    from hcu_vllm_das.environment import fp8_fusions_enabled
+
+    if not fp8_fusions_enabled():
+        return None
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (props.gcnArchName.split(":")[0], props.multi_processor_count) != ("gfx936", 80):
         return None

@@ -63,6 +63,57 @@ def _check_packed_projection(torch, production):
             assert actual.is_contiguous() and torch.equal(actual, expected)
         assert len(graphs) == 1
 
+    # Keep the CPU implementation registered while exercising real forward.
+    _check_tp4_collectives(torch, production)
+
+
+def _check_tp4_collectives(torch, production):
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    config = NS(
+        model_config=NS(hf_text_config=NS(hidden_size=3072, hc_mult=4)),
+        load_config=NS(load_format="auto"),
+        additional_config={"hyv4_flash_engram_cpu_offload": True},
+    )
+
+    class Embedding(torch.nn.Module):
+        # Keep the production partitioner, avoiding pinned allocations on CPU.
+        def __init__(self, sizes, dim, dtype, cpu_offload):
+            super().__init__()
+            self.tp_size = 4
+            self.head_start, self.head_end = production.head_range(
+                sizes, self.tp_size, production.get_tensor_model_parallel_rank()
+            )
+            self.dim = dim
+
+        def forward(self, hashes):
+            return torch.ones(hashes.shape[0], self.head_end - self.head_start, self.dim)
+
+    def reduce(tensor):
+        calls.append(tuple(tensor.shape))
+        return tensor
+
+    hidden = torch.zeros(6, 4, 3072, dtype=torch.bfloat16)
+    hashes = torch.zeros(6, 16, dtype=torch.int32)
+    with (torch.inference_mode(), torch.random.fork_rng(devices=[]),
+          patch.object(production, "FlashEmbedding", Embedding),
+          patch.object(production, "tensor_model_parallel_all_reduce", reduce),
+          patch.object(torch.cuda, "is_available", return_value=True),
+          patch.object(torch.cuda, "get_device_properties", return_value=NS(gcnArchName="gfx936"))):
+        for sizes, widths, expected in (
+            ([199] * 6 + [149] * 4 + [101] * 6, [288, 288, 384, 576], [(6, 3072)] * 5),
+            ([149] * 16, [384] * 4, [(30, 3072)]),
+        ):
+            layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
+            for rank, width in enumerate(widths):
+                calls = []
+                with patch.object(production, "get_tensor_model_parallel_rank", return_value=rank):
+                    model = production.FlashEngram(config, layout, 0, "engram").bfloat16()
+                    assert model.stop - model.start == width
+                    model(hidden, hashes)
+                assert calls == expected, (widths, rank, calls)
+
 
 def _native_cpu_child():
     assert os.environ.get("HCU_ENGRAM_CPU_BOUNDARY_CHILD") == "1"

@@ -64,6 +64,7 @@ def test_dispatch(api, mode, rows, width, expected):
 
 
 def test_optional_provider_and_overrides(api, monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     config = NS(cache_config=NS(cache_dtype="fp8_ds_mla"),
                 parallel_config=NS(tensor_parallel_size=4),
                 attention_config=NS(hisparse_config={}))
@@ -88,6 +89,11 @@ def test_optional_provider_and_overrides(api, monkeypatch):
     dg.paged_mqa_logits = sentinel()
     assert resolve() is None
     dg.paged_mqa_logits = lambda: None
+    assert resolve() is dg.paged_mqa_logits
+    for value in ("0", "false", "NO", " off "):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", value)
+        assert resolve() is None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     assert resolve() is dg.paged_mqa_logits
     for backend in ("emu", "triton", "aiter"):
         ops["vllm_paged_mqa_logits"] = backend
