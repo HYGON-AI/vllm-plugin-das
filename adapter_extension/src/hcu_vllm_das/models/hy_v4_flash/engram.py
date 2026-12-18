@@ -146,6 +146,16 @@ def head_range(sizes, tp, rank):
     return boundaries[rank], boundaries[rank + 1]
 
 
+def _all_shards_have_width(sizes, tp_size, head_dim, width):
+    # All ranks must choose the same collective count and tensor shape.
+    # Equal vocabulary load need not mean equal numbers of heads.
+    for rank in range(tp_size):
+        start, end = head_range(sizes, tp_size, rank)
+        if (end - start) * head_dim != width:
+            return False
+    return True
+
+
 class FlashNgramHashState(NgramHashState):
     def __init__(self, config, *, dummy=False):
         nn.Module.__init__(self)
@@ -415,6 +425,63 @@ class FlashEmbedding(nn.Module):
         return rows.float()
 
 
+def _project_packed(
+    x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
+) -> torch.Tensor:
+    # Keep the GEMMs separate: changing their shape can change BF16 rounding.
+    # Write straight into the collective input, avoiding a second 240 MiB
+    # allocation and concatenation during an 8192-token prefill.
+    out = x.new_empty((len(weights), x.shape[0], weights[0].shape[0]))
+    for idx, (weight, bias) in enumerate(zip(weights, biases, strict=True)):
+        torch.addmm(bias, x, weight.t(), out=out[idx])
+    return out.flatten(0, 1)
+
+
+# Bound the merged BF16 message to the validated AITER range. Crossing
+# into PyNccl changes summation order even when the GEMMs match bitwise.
+_PACKED_BYTES = 8 * 1024 * 1024
+
+
+def _supports_packed_ar():
+    from vllm.distributed import get_tp_group
+
+    comm = get_tp_group().device_communicator
+    if not getattr(comm, "use_aiter_allreduce", False):
+        return False
+    ar = comm.aiter_ar_comm
+    if ar is None or ar.disabled:
+        return False
+    # Ask the live provider once, before the TP vote. Do not infer its
+    # effective capacity from the environment or a rank-local forward check.
+    probe = torch.empty((_PACKED_BYTES // 2,), device="cuda", dtype=torch.bfloat16)
+    return ar.should_custom_ar(probe)
+
+
+def _project_reduce(
+    x: torch.Tensor, weights: list[torch.Tensor], biases: list[torch.Tensor]
+) -> torch.Tensor:
+    # Keep the concrete row count inside the op. The compiled backbone
+    # uses the same dynamic graph for both sides of the size boundary.
+    shape = (len(weights), x.shape[0], weights[0].shape[0])
+    if shape[0] * shape[1] * shape[2] * x.element_size() <= _PACKED_BYTES:
+        return tensor_model_parallel_all_reduce(_project_packed(x, weights, biases))
+
+    out = x.new_empty(shape)
+    for idx, (weight, bias) in enumerate(zip(weights, biases, strict=True)):
+        partial = torch.nn.functional.linear(x, weight, bias)
+        out[idx].copy_(tensor_model_parallel_all_reduce(partial))
+    return out.flatten(0, 1)
+
+
+def _project_packed_fake(x, weights, biases):
+    return x.new_empty((len(weights) * x.shape[0], weights[0].shape[0]))
+
+
+direct_register_custom_op(
+    "hcu_hyv4_flash_engram_project_reduce", _project_reduce, fake_impl=_project_packed_fake
+)
+
+
 class FlashEngram(nn.Module):
     def __init__(self, vllm_config, layout, layer_id, prefix):
         super().__init__()
@@ -461,6 +528,26 @@ class FlashEngram(nn.Module):
         self.start = self.multi_head_embedding.head_start * layout.head_dim
         self.stop = self.multi_head_embedding.head_end * layout.head_dim
         self.rank = get_tensor_model_parallel_rank()
+        from .tp_policy import agree_tp4_fast_path
+
+        self._pack_projections = agree_tp4_fast_path(
+            self.multi_head_embedding.tp_size,
+            cpu_offload
+            and self.hc_mult == 4
+            and self.hidden_size == 3072
+            and _all_shards_have_width(
+                sizes, self.multi_head_embedding.tp_size, layout.head_dim, 384
+            ),
+            check_ar=_supports_packed_ar,
+        )
+        # The compiled forward specializes on this TP-wide decision. A peer
+        # can change it without any change to this rank's own environment.
+        # Both normal and AOT compilation hash additional_config with sorted
+        # keys. Replace (never mutate) a potentially shared caller dictionary.
+        vllm_config.additional_config = {
+            **(getattr(vllm_config, "additional_config", None) or {}),
+            f"_hcu_hyv4_engram_pack_v2_layer_{layer_id}": self._pack_projections,
+        }
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(
                 projection.weight, {"weight_loader": self._load_projection}
@@ -490,10 +577,19 @@ class FlashEngram(nn.Module):
             hidden.dtype
         )
         x = x.flatten(1)
+        # Every projection consumes the same local head shard. Keep the
+        # original GEMMs and rank-zero bias, but reduce contiguous rows once.
+        packed = None
+        if self._pack_projections and x.dtype == torch.bfloat16 and not torch.is_grad_enabled():
+            projections = [*self.key_projs, self.value_proj]
+            packed = torch.ops.vllm.hcu_hyv4_flash_engram_project_reduce(
+                x, [p.weight for p in projections], [p.bias for p in projections]
+            )
+            packed = packed.view(self.hc_mult + 1, x.shape[0], self.hidden_size)
         gates = []
         for channel in range(self.hc_mult):
-            key = self.key_projs[channel](x)
-            if local.tp_size > 1:
+            key = self.key_projs[channel](x) if packed is None else packed[channel]
+            if packed is None and local.tp_size > 1:
                 key = tensor_model_parallel_all_reduce(key)
             gate = (
                 self.norm_key[channel](key)
@@ -502,8 +598,8 @@ class FlashEngram(nn.Module):
             gate = gate * self.hidden_size**-0.5
             gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
         gate = torch.stack(gates, dim=1)
-        value = self.value_proj(x)
-        if local.tp_size > 1:
+        value = self.value_proj(x) if packed is None else packed[-1]
+        if packed is None and local.tp_size > 1:
             value = tensor_model_parallel_all_reduce(value)
         value = value.float()
         signal = (
