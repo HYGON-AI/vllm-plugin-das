@@ -1,0 +1,137 @@
+"""Install a process-local replacement for the channel-wise Marlin MoE bridge."""
+
+from functools import lru_cache
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+from textwrap import indent
+
+import torch
+
+from ..aot import BinaryUnavailable
+from .epilogue import Schedule, TOP_K, fuse, native_quant_backend
+
+
+_DISPATCH_NAME = "_gfx936_moe_swiglu_quant"
+_ACTIVATION = '        if (activation == "silu" and is_gated\n'
+_AFTER_ACTIVATION = "\n        if use_w16a16:\n"
+_DOWN = "invoke_fused_moe_kernel_marlin(intermediate_cache2,"
+_SCALE = "                                curr_a2_scale,"
+
+
+def fingerprint(module):
+    with open(module.__file__, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=None)
+def is_gfx936(device):
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
+
+
+class Dispatch:
+    def __init__(self, policy, audit=None, after=None):
+        self.cells = [
+            (cell["min_tokens"], cell["max_tokens"], cell["backend"],
+             Schedule(**cell["schedule"]))
+            for cell in policy["cells"]
+        ]
+        if not self.cells or any(lo < 512 or hi > 32768 or hi < lo or not cfg.legal()
+                                 for lo, hi, _, cfg in self.cells):
+            raise ValueError("Invalid measured MoE bridge policy")
+        self.audit = Path(audit) if audit else None
+        self.after = Path(after) if after else None
+        self.stream = None
+        self.pid = None
+        self.marker = json.dumps({"aiter_sha256": policy["aiter_sha256"], "cells": len(self.cells)}) + "\n"
+
+    def mark_installed(self, pid):
+        if self.audit is not None:
+            (self.audit / f"moe-installed-{pid}.json").write_text(self.marker)
+
+    def record(self, tokens, backend, schedule, mode):
+        if self.audit is None or (self.after is not None and not self.after.exists()):
+            return
+        self.after = None
+        pid = os.getpid()
+        if self.pid != pid:
+            self.mark_installed(pid)
+            self.stream = (self.audit / f"moe-routes-{pid}.tsv").open("a", buffering=1)
+            self.pid = pid
+        self.stream.write(f"{tokens}\t{backend}\t{schedule.rows}\t{schedule.warps}"
+                          f"\t{schedule.lanes}\t{schedule.vector}\t{mode}\n")
+
+    def __call__(self, gemm1, w1, w2, expert_map, block_shape, scale2,
+                 up_mode, activation, is_gated, alpha, limit, quant_flags):
+        tokens = gemm1.shape[0]
+        if (quant_flags != (True, False, False, False, False, False, False, False, False)
+                or activation != "silu" or not is_gated or alpha is not None
+                or limit is not None or expert_map is not None or block_shape is not None
+                or scale2 is not None or gemm1.shape != (tokens, TOP_K, 1024)
+                or w1.shape != (256, 1024, 1024) or w2.shape != (256, 2048, 256)
+                or gemm1.dtype != torch.bfloat16 or not gemm1.is_cuda
+                or not gemm1.is_contiguous() or tokens < 512):
+            return None
+        backend = native_quant_backend(tokens * TOP_K)
+        for first, last, native, schedule in self.cells:
+            if native == backend and first <= tokens <= last:
+                if not is_gfx936(gemm1.device) or torch.cuda.is_current_stream_capturing():
+                    return None
+                try:
+                    result = fuse(gemm1, schedule, backend)
+                except BinaryUnavailable:
+                    return None
+                self.record(tokens, backend, schedule, up_mode)
+                return result
+        return None
+
+
+def rewrite(original, namespace):
+    """Replace the observed activation call and the two down-projection inputs."""
+    lines, first_line = inspect.getsourcelines(original)
+    source = "".join(lines)
+    if (source.count(_ACTIVATION) != 1 or source.count(_DOWN) != 1
+            or not source.startswith("def fused_experts_impl_marlin(")):
+        raise ValueError("AITER Marlin activation call site changed")
+    start = source.index(_ACTIVATION)
+    stop = source.index(_AFTER_ACTIVATION, start)
+    native = source[start:stop].rstrip()
+    if "moe_c_silu_and_mul(" not in native or "_apply_activation(" not in native:
+        raise ValueError("AITER Marlin activation block changed")
+    before = source[:start]
+    after = source[stop:]
+    if after.count(_SCALE) != 1 or "is_bottom = True" not in after:
+        raise ValueError("AITER Marlin down-projection inputs changed")
+    before += f"""        _gfx936_moe_bridge = {_DISPATCH_NAME}(
+            intermediate_cache1, w1, w2, expert_map, block_shape, curr_a2_scale,
+            config["MODE"], activation, is_gated, gemm1_alpha, gemm1_limit,
+            (use_int8_w4a8, use_fp8_w8a8, use_int8_w8a8, use_fp4_w4a8,
+             use_int8_w8a16, use_int4_w4a16, use_fp4_w4a16,
+             use_int4_w4a16_base, use_w16a16))
+        if _gfx936_moe_bridge is None:
+"""
+    after = after.replace(
+        _DOWN, "invoke_fused_moe_kernel_marlin(\n"
+        "                                intermediate_cache2 if _gfx936_moe_bridge is None else _gfx936_moe_bridge[0],")
+    after = after.replace(
+        _SCALE, "                                curr_a2_scale if _gfx936_moe_bridge is None else _gfx936_moe_bridge[1],")
+    code = "\n" * (first_line - 1) + before + indent(native, "    ") + "\n" + after
+    replacement = {}
+    exec(compile(code, original.__code__.co_filename, "exec"), namespace, replacement)
+    return replacement[original.__name__]
+
+
+def install(module, policy_path, audit, after):
+    policy = json.loads(Path(policy_path).read_text())
+    if fingerprint(module) != policy["aiter_sha256"]:
+        raise ValueError("MoE bridge policy was measured with different AITER source")
+    if hasattr(module, _DISPATCH_NAME):
+        raise RuntimeError("MoE bridge has already been installed in this process")
+    dispatch = Dispatch(policy, audit, after)
+    replacement = rewrite(module.fused_experts_impl_marlin, vars(module))
+    setattr(module, _DISPATCH_NAME, dispatch)
+    module.fused_experts_impl_marlin = replacement
+    dispatch.mark_installed(os.getpid())
