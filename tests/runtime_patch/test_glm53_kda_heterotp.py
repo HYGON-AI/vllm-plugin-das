@@ -1,0 +1,368 @@
+import asyncio
+import ctypes
+from types import SimpleNamespace
+
+import msgspec
+import pytest
+import torch
+
+from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.glm53_kda_transfer import (
+    KDAStateLayout,
+    plan_tp2_to_tp1,
+    plan_tp_to_tp1,
+    state_layout,
+)
+from tests.runtime_patch.test_hcu_mooncake_contract import _mamba_worker, _metadata, _worker, mooncake
+from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.glm53_kda_transfer import plan_attention_blocks
+
+
+@pytest.mark.parametrize("tokens", [34, 35, 2303, 2304, 2305, 4479, 4480, 4481, 8832, 8833, 16418, 100000, 102400])
+@pytest.mark.parametrize("cached_pages", [0, 1])
+@pytest.mark.parametrize("local_ratio", [35, 18])
+def test_attention_page_geometry_is_independent_on_each_peer(tokens, cached_pages, local_ratio):
+    local_page_tokens = local_ratio * 128
+    local_pages = (tokens + local_page_tokens - 1) // local_page_tokens
+    remote_pages = (tokens + 8831) // 8832
+    cached_pages = min(cached_pages, remote_pages)
+    local = list(range(2, 2 + local_pages))
+    remote = list(range(8, 8 + remote_pages))[cached_pages:]
+    source, destination = plan_attention_blocks(
+        local, remote, local_ratio=local_ratio, remote_ratio=69,
+        kernel_block_size=128, prefill_tokens=tokens,
+    )
+    first = cached_pages * 69
+    last = (tokens + 127) // 128
+    assert len(source) == len(destination) == max(0, last - first)
+    for position, source_block, destination_block in zip(range(first, last), source, destination):
+        assert source_block == local[position // local_ratio] * local_ratio + position % local_ratio
+        assert destination_block == remote[position // 69 - cached_pages] * 69 + position % 69
+
+
+@pytest.mark.parametrize("arguments", [
+    {"local_ratio": 0}, {"remote_ratio": -1}, {"kernel_block_size": True},
+    {"prefill_tokens": 0}, {"local_blocks": []},
+    {"remote_blocks": [1, 2]}, {"local_blocks": [0]},
+])
+def test_attention_page_plan_rejects_unproven_geometry(arguments):
+    parameters = dict(local_blocks=[1], remote_blocks=[2], local_ratio=35,
+                      remote_ratio=69, kernel_block_size=128, prefill_tokens=35)
+    parameters.update(arguments)
+    with pytest.raises(ValueError):
+        plan_attention_blocks(**parameters)
+
+
+@pytest.mark.parametrize("tokens,cached_pages", [(35, 0), (16418, 0), (16418, 1), (100000, 5)])
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_real_transfer_planner_copies_attention_to_consumer_geometry(mooncake, tokens, cached_pages, producer_tp_size):
+    worker = _worker(mooncake, blocks_first=True, tp_size=producer_tp_size, tp_rank=0)
+    worker.block_size = 128
+    local_ratio = 35 if producer_tp_size == 2 else 18
+    local_page_tokens = local_ratio * worker.block_size
+    worker._physical_blocks_per_logical_kv_block = local_ratio
+    worker.glm53_kda_layouts = {"state": {}}
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(
+        kv_cache_spec=mooncake.FullAttentionSpec(block_size=local_page_tokens, num_kv_heads=1,
+                                               head_size=8, dtype=torch.float16))])
+    local_pages = (tokens + local_page_tokens - 1) // local_page_tokens
+    remote_pages = (tokens + 8831) // 8832
+    local = list(range(2, local_pages + 2))
+    remote = list(range(4, remote_pages + 4))[cached_pages:]
+    source_buffer = torch.arange((local_pages + 4) * local_ratio, dtype=torch.int64)
+    destination_buffer = torch.full(((remote_pages + 6) * 69,), -1, dtype=torch.int64)
+    source_region = mooncake.TransferRegion("attention", 0, source_buffer.data_ptr(), 8, 8,
+                                            num_blocks=source_buffer.numel())
+    destination_region = mooncake.TransferRegion("attention", 0, destination_buffer.data_ptr(), 8, 8,
+                                                 num_blocks=destination_buffer.numel())
+    metadata = _metadata(mooncake, remote_tp_size=1, req_blocks={"d": ("x", [remote])},
+                         glm53_physical_blocks_per_logical=69, glm53_kernel_block_size=128,
+                         glm53_prefill_tokens={"d": tokens})
+    send = mooncake.SendBlockMeta("p", "x", [local], asyncio.Event(), prefill_tokens=tokens)
+    source, destination, lengths, errors, message = asyncio.run(worker._build_transfer_params(
+        [("d", send)], metadata, [source_region], [destination_region]))
+    assert errors == [] and message is None
+    for source_ptr, destination_ptr, length in zip(source, destination, lengths):
+        ctypes.memmove(destination_ptr, source_ptr, length)
+    expected = torch.full_like(destination_buffer, -1)
+    for position in range(cached_pages * 69, (tokens + 127) // 128):
+        expected[remote[position // 69 - cached_pages] * 69 + position % 69] = local[position // local_ratio] * local_ratio + position % local_ratio
+    assert torch.equal(destination_buffer, expected)
+
+
+def layout(heads=32, conv_layout="SD"):
+    return KDAStateLayout(1, conv_layout, heads, 128, 6,
+                          "torch.bfloat16", "torch.float32")
+
+
+@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_component_transfer_matches_golden_bytes(mooncake, conv_layout, padded, wrapped, producer_tp_size):
+    name = "model.layers.0.self_attn"
+
+    def make_worker(heads, tp_size, tp_rank=0):
+        state = layout(heads, conv_layout)
+        conv_shape = (6, 3 * state.channels)
+        if conv_layout == "DS":
+            conv_shape = conv_shape[::-1]
+        spec = mooncake.MambaSpec(
+            block_size=16, shapes=(conv_shape, (heads, 128, 128)),
+            dtypes=(torch.bfloat16, torch.float32),
+            page_size_padded=state.payload_bytes + (64 if padded else 0),
+        )
+        worker, cache = _mamba_worker(mooncake, name, spec, tp_size=tp_size,
+                                     tp_rank=tp_rank, wrapped=wrapped, kernel_ratio=17)
+        worker.glm53_kda_layouts = {name: state_layout(spec.shapes, spec.dtypes, conv_layout)}
+        worker.glm53_kda_tp2_to_tp1 = producer_tp_size == 2
+        worker.glm53_kda_tp4_to_tp1 = producer_tp_size == 4
+        return worker, cache, state, spec
+
+    consumer, d_cache, remote, d_spec = make_worker(64, 1)
+    metadata = _metadata(
+        mooncake, remote_tp_size=1, remote_tp_rank=0,
+        req_blocks={"d": ("x", [[mooncake.NULL_BLOCK_ID, 3]])},
+        kv_caches_base_addr=consumer.kv_caches_base_addr,
+        block_lens=consumer.block_len_per_layer,
+        kv_block_lens=consumer.kv_block_len_per_layer,
+        registered_layer_names=consumer.registered_layer_names,
+        registered_layer_indices=consumer.registered_layer_indices,
+        registered_group_indices=consumer.registered_group_indices,
+        num_blocks_per_layer=consumer.num_blocks_per_layer,
+        glm53_kda_tp2_to_tp1=True, glm53_kda_layouts=consumer.glm53_kda_layouts,
+        glm53_kda_tp4_to_tp1=producer_tp_size == 4,
+    )
+    metadata = msgspec.msgpack.decode(msgspec.msgpack.encode(metadata), type=mooncake.MooncakeXferMetadata)
+
+    def regions(worker):
+        return worker._get_transfer_regions(
+            worker.kv_caches_base_addr, worker.block_len_per_layer,
+            worker.kv_block_len_per_layer, worker.registered_layer_names,
+            worker.registered_layer_indices, worker.registered_group_indices,
+            num_blocks_per_layer=worker.num_blocks_per_layer,
+        )
+
+    conv_parts, recurrent_parts, destination_ranges = [], [], []
+    for rank in range(producer_tp_size):
+        producer, p_cache, local, p_spec = make_worker(64 // producer_tp_size, producer_tp_size, rank)
+        conv = (torch.arange(3 * local.channels * 6).reshape(p_spec.shapes[0]) % 97 + rank * 100).to(torch.bfloat16)
+        recurrent = torch.full((local.heads, 128, 128), 11.25 + rank, dtype=torch.float32)
+        source_bytes = torch.cat((conv.flatten().view(torch.int8), recurrent.flatten().view(torch.int8)))
+        ctypes.memmove(producer.kv_caches_base_addr[0] + 2 * p_spec.page_size_bytes,
+                       source_bytes.data_ptr(), source_bytes.numel())
+        producer._validate_glm53_kda_hetero(metadata)
+        send = mooncake.SendBlockMeta(p_req_id="p", transfer_id="x",
+                                     local_block_ids=[[mooncake.NULL_BLOCK_ID, 2]], ready=asyncio.Event())
+        source, destination, lengths, errors, message = asyncio.run(
+            producer._build_transfer_params([("d", send)], metadata, regions(producer), regions(consumer)))
+        assert errors == [] and message is None
+        assert len(lengths) == (19 if conv_layout == "SD" else 4)
+        for source_ptr, destination_ptr, length in zip(source, destination, lengths):
+            destination_ranges.append((destination_ptr, destination_ptr + length))
+            ctypes.memmove(destination_ptr, source_ptr, length)
+        conv_parts.append(conv)
+        recurrent_parts.append(recurrent)
+    axis = 1 if conv_layout == "SD" else 0
+    components = [torch.chunk(part, 3, dim=axis) for part in conv_parts]
+    golden_conv = torch.cat([torch.cat([part[component] for part in components], dim=axis)
+                             for component in range(3)], dim=axis)
+    golden_state = torch.cat(recurrent_parts, dim=0)
+    golden_bytes = torch.cat((golden_conv.flatten().view(torch.int8), golden_state.flatten().view(torch.int8)))
+    actual = ctypes.string_at(consumer.kv_caches_base_addr[0] + 3 * d_spec.page_size_bytes, remote.payload_bytes)
+    assert actual == golden_bytes.numpy().tobytes()
+    destination_ranges.sort()
+    assert all(first[1] <= second[0] for first, second in zip(destination_ranges, destination_ranges[1:]))
+    assert sum(end - start for start, end in destination_ranges) == remote.payload_bytes
+    base = consumer.kv_caches_base_addr[0]
+    for page in range(3):
+        assert not any(ctypes.string_at(base + page * d_spec.page_size_bytes, d_spec.page_size_bytes))
+    assert not any(ctypes.string_at(base + 3 * d_spec.page_size_bytes + remote.payload_bytes,
+                                   d_spec.page_size_bytes - remote.payload_bytes))
+
+
+@pytest.mark.parametrize("field,value", [("version", 2), ("heads", 0), ("head_dim", -1),
+    ("conv_width", True), ("conv_dtype", "torch.float8_e4m3fn"),
+    ("recurrent_dtype", "torch.bfloat16"), ("conv_layout", "unknown")])
+def test_invalid_layout_is_rejected(field, value):
+    local, remote = layout(), layout(64)
+    metadata = local.metadata()
+    metadata[field] = value
+    with pytest.raises(ValueError):
+        plan_tp2_to_tp1(metadata, remote.metadata(), tp_rank=0,
+                       local_payload=local.payload_bytes, remote_payload=remote.payload_bytes)
+
+
+@pytest.mark.parametrize("remote_layout,rank,payload_delta", [("DS", 0, 0), ("SD", 2, 0), ("SD", 0, 64)])
+def test_layout_rank_and_payload_mismatch_is_rejected(remote_layout, rank, payload_delta):
+    local, remote = layout(), layout(64, remote_layout)
+    with pytest.raises(ValueError):
+        plan_tp2_to_tp1(local.metadata(), remote.metadata(), tp_rank=rank,
+                       local_payload=local.payload_bytes + payload_delta,
+                       remote_payload=remote.payload_bytes)
+
+
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_completion_waits_for_all_producer_shards(mooncake, producer_tp_size):
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.finished_recving_reqs = set()
+    worker._kv_load_error = None
+    worker.tp_rank = 0
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap", pull_tasks_count=producer_tp_size)
+    response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
+    for rank in range(producer_tp_size - 1):
+        worker.process_pulling_result(response, {"d": pull})
+        assert worker.finished_recving_reqs == set()
+    worker.process_pulling_result(response, {"d": pull})
+    assert worker.finished_recving_reqs == {"d"}
+
+
+@pytest.mark.parametrize("consumer,tp,pcp,dp,expected", [
+    (False, 2, 4, 1, True), (True, 1, 1, 8, True),
+    (False, 4, 2, 1, False), (False, 2, 1, 1, False), (True, 2, 1, 4, False)])
+def test_capability_is_limited_to_requested_topology(mooncake, consumer, tp, pcp, dp, expected):
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"]),
+        hf_text_config=SimpleNamespace(linear_num_heads=64, linear_head_dim=128,
+                                       linear_conv_kernel_dim=4),
+    )
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, data_parallel_size=dp,
+                                        data_parallel_size_local=dp, decode_context_parallel_size=1, pipeline_parallel_size=1),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3))
+    worker.is_kv_consumer = consumer
+    worker.tp_size = tp
+    assert worker._glm53_kda_transfer_supported() is expected
+    expected_tp4 = (consumer, tp, pcp, dp) in ((False, 4, 2, 1), (True, 1, 1, 8))
+    assert worker._glm53_kda_transfer_supported(4) is expected_tp4
+    assert worker._glm53_kda_transfer_supported(8) is False
+
+
+@pytest.mark.parametrize("mutate", ["old_consumer", "old_producer", "reverse", "layer_set", "payload", "layout"])
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_unnegotiated_or_inconsistent_state_transfer_remains_blocked(mooncake, mutate, producer_tp_size):
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.tp_size = producer_tp_size
+    worker.tp_rank = 0
+    worker.glm53_kda_tp2_to_tp1 = True
+    worker.glm53_kda_tp4_to_tp1 = producer_tp_size == 4
+    local = layout(64 // producer_tp_size)
+    worker.glm53_kda_layouts = {"layer": local.metadata()}
+    worker.registered_layer_names = ["layer"]
+    worker.kv_block_len_per_layer = [local.payload_bytes]
+    metadata = _metadata(mooncake, remote_tp_size=1, remote_tp_rank=0,
+                         registered_layer_names=["layer"], kv_block_lens=[layout(64).payload_bytes],
+                         glm53_kda_tp2_to_tp1=True, glm53_kda_tp4_to_tp1=producer_tp_size == 4,
+                         glm53_kda_layouts={"layer": layout(64).metadata()})
+    capability = f"glm53_kda_tp{producer_tp_size}_to_tp1"
+    if mutate == "old_consumer":
+        setattr(metadata, capability, False)
+    elif mutate == "old_producer":
+        setattr(worker, capability, False)
+    elif mutate == "reverse":
+        worker.tp_size, metadata.remote_tp_size = 1, 2
+    elif mutate == "layer_set":
+        metadata.glm53_kda_layouts = {}
+    elif mutate == "payload":
+        metadata.kv_block_lens[0] += 64
+    else:
+        metadata.glm53_kda_layouts["layer"]["conv_layout"] = "DS"
+    with pytest.raises(ValueError):
+        worker._validate_glm53_kda_hetero(metadata)
+
+
+@pytest.mark.parametrize("producer_tp_size,failed_rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
+def test_one_failed_shard_never_releases_request_for_decode(mooncake, producer_tp_size, failed_rank):
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.finished_recving_reqs = set()
+    worker._kv_load_error = None
+    worker.tp_rank = 0
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap", pull_tasks_count=producer_tp_size)
+    failure = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.ERROR,
+                                          err_reqs=["d"], err_msg="test failure")
+    success = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
+    for rank in range(producer_tp_size):
+        worker.process_pulling_result(failure if rank == failed_rank else success, {"d": pull})
+    assert worker.finished_recving_reqs == set()
+    assert "test failure" in worker._kv_load_error
+
+
+@pytest.mark.parametrize("producer_tp_size,rank", [(1, 0), (3, 0), (8, 0), (True, 0), (4, -1), (4, 4)])
+def test_tp4_planner_rejects_unsupported_groups_and_ranks(producer_tp_size, rank):
+    local, remote = layout(16), layout(64)
+    with pytest.raises(ValueError):
+        plan_tp_to_tp1(local.metadata(), remote.metadata(), producer_tp_size=producer_tp_size,
+                       tp_rank=rank, local_payload=local.payload_bytes, remote_payload=remote.payload_bytes)
+
+
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer_tp_size):
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.finished_recving_reqs = set()
+    worker._kv_load_error = None
+    worker.glm53_kda_tp2_to_tp1 = True
+    worker.glm53_kda_tp4_to_tp1 = True
+    worker._tp_size = {"engine": producer_tp_size}
+    remote = layout(64)
+    worker.glm53_kda_layouts = {"layer": remote.metadata()}
+    worker.registered_layer_names = ["layer"]
+    worker.kv_block_len_per_layer = [remote.payload_bytes]
+    worker._layer_group_indices = {"layer": 0}
+    calls = []
+    worker._verify_glm53_kda_page = lambda *arguments: calls.append(arguments)
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", "diagnostic-only")
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap", pull_tasks_count=producer_tp_size)
+    response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
+    for rank in range(producer_tp_size - 1):
+        worker.process_pulling_result(response, {"d": pull})
+        assert not calls
+    worker.process_pulling_result(response, {"d": pull})
+    assert [arguments[5] for arguments in calls] == list(range(producer_tp_size))
+    assert sum(segment[2] for arguments in calls for segment in arguments[6]) == remote.payload_bytes
+
+
+@pytest.mark.parametrize("producer_tp_size", [2, 4])
+def test_replicated_pcp_receives_all_tp_shards_from_pcp_zero(mooncake, producer_tp_size):
+    worker = _worker(mooncake, blocks_first=True, tp_size=1, tp_rank=0)
+    worker.pp_rank, worker.pp_size = 0, 1
+    pcp_size = 8 // producer_tp_size
+    worker._tp_size = {"engine": producer_tp_size}
+    worker._remote_pcp_info = {"engine": (pcp_size, False)}
+    worker._remote_agents = {"engine": {rank * pcp_size: {0: f"producer-{rank}"}
+                                       for rank in range(producer_tp_size)}}
+    calls = []
+
+    async def receive(address, pull_metas):
+        calls.append(address)
+
+    worker.receive_kv_from_single_worker = receive
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap")
+
+    async def run():
+        worker.receive_kv("engine", {"d": pull})
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert calls == [f"producer-{rank}" for rank in range(producer_tp_size)]
+    assert pull.pull_tasks_count == producer_tp_size
+
+
+def test_verification_digest_covers_transferred_bytes_only(mooncake, monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.dp_rank, worker.tp_rank = 0, 1
+    worker._glm53_kda_verify_caches = {"layer": torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 16)}
+    monkeypatch.setenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", str(tmp_path))
+    worker._verify_glm53_kda_page("P", "request", "layer", 0, 4, 1, [(2, 8, 6)])
+    records = [json.loads(line) for line in (tmp_path / "P.dp0.tp1.jsonl").read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["sha256"] == hashlib.sha256(bytes(range(2, 8))).hexdigest()
+    assert records[0]["destination_offset"] == 8
+    assert records[0]["destination_block"] == 4

@@ -54,6 +54,8 @@ def _request(request_id: str, **kv_transfer_params: object) -> SimpleNamespace:
     return SimpleNamespace(
         request_id=request_id,
         prompt_token_ids=[10, 11, 12, 13, 14],
+        num_prompt_tokens=5,
+        num_computed_tokens=5,
         kv_transfer_params=kv_transfer_params,
         status=None,
     )

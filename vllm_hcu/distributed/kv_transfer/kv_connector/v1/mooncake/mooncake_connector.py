@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
@@ -12,6 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -74,6 +77,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
+from .glm53_kda_transfer import plan_tp_to_tp1, state_layout
 
 logger = init_logger(__name__)
 
@@ -832,6 +836,12 @@ class MooncakeXferMetadata(
     registered_layer_indices: list[int] = msgspec.field(default_factory=list)
     registered_group_indices: list[int] = msgspec.field(default_factory=list)
     num_blocks_per_layer: list[int] = msgspec.field(default_factory=list)
+    glm53_kda_tp2_to_tp1: bool = False
+    glm53_kda_layouts: dict[str, dict[str, Any]] = msgspec.field(default_factory=dict)
+    glm53_physical_blocks_per_logical: int = 0
+    glm53_kernel_block_size: int = 0
+    glm53_prefill_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    glm53_kda_tp4_to_tp1: bool = False
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -864,6 +874,7 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    prefill_tokens: int = 0
 
 
 @dataclass
@@ -877,6 +888,7 @@ class SendBlockMeta:
     sent: int = 0
     sending: int = 0
     ttft_send_start_logged: bool = False
+    prefill_tokens: int = 0
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -886,6 +898,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         self.reqs_not_processed: set[TransferId] = set()
+        self.prefill_tokens: dict[ReqId, int] = {}
 
     def add_new_req(
         self,
@@ -893,8 +906,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         local_block_ids: list[list[int]],
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
+        prefill_tokens: int = 0,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
+        self.prefill_tokens[request_id] = prefill_tokens
         if load_remote_cache:
             remote_engine_id = kv_transfer_params["remote_engine_id"]
             self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
@@ -903,6 +918,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_engine_id=remote_engine_id,
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
+                prefill_tokens=prefill_tokens,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
@@ -1271,6 +1287,7 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    prefill_tokens=self._get_remote_prefill_token_count(req.num_prompt_tokens),
                 )
             self._reqs_need_recv.clear()
 
@@ -1282,6 +1299,7 @@ class MooncakeConnectorScheduler:
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
                     load_remote_cache=False,
+                    prefill_tokens=req.num_computed_tokens,
                 )
             self._reqs_need_send.clear()
             meta.reqs_not_processed = self._reqs_not_processed
@@ -1780,15 +1798,15 @@ class MooncakeConnectorWorker:
                 await reject_metadata(metadata_err)
                 return
         if self._has_mamba and self.transfer_topo.tp_ratio(meta.remote_tp_size) != 1:
-            # The TP offset math below slices a page by head. A GDN page packs
-            # conv and SSM state, so slicing it would copy the wrong bytes
-            # without raising. Only equal P/D TP is supported for now.
-            await reject_metadata(
-                "Mooncake Mamba/GDN state transfer requires equal producer and "
-                f"consumer TP size; producer={self.tp_size}, "
-                f"consumer={meta.remote_tp_size}."
-            )
-            return
+            try:
+                self._validate_glm53_kda_hetero(meta)
+            except ValueError as error:
+                await reject_metadata(
+                    "Mooncake Mamba/GDN state transfer requires equal producer and "
+                    f"consumer TP size; producer={self.tp_size}, "
+                    f"consumer={meta.remote_tp_size}. {error}"
+                )
+                return
         local_regions = self._get_transfer_regions(
             self.kv_caches_base_addr,
             self.block_len_per_layer,
@@ -1813,9 +1831,12 @@ class MooncakeConnectorWorker:
         if align_err is not None:
             await reject_metadata(align_err)
             return
+        hetero_kda = self._has_mamba and self.tp_size != meta.remote_tp_size
+        ordinary_pairs = [(local, remote) for local, remote in zip(local_regions, remote_regions)
+                          if not (hetero_kda and local.layer_name in self.glm53_kda_layouts)]
         validation_err = _validate_asymmetric_region_lengths(
-            local_regions=local_regions,
-            remote_regions=remote_regions,
+            local_regions=[local for local, _ in ordinary_pairs],
+            remote_regions=[remote for _, remote in ordinary_pairs],
             transfer_topo=self.transfer_topo,
             remote_tp_size=meta.remote_tp_size,
             producer_cache_replicated=self._producer_cache_is_replicated(),
@@ -2050,9 +2071,31 @@ class MooncakeConnectorWorker:
             remote_block_ids_by_group: list[list[int]] = []
             has_block_error = False
             group_specs = self.kv_cache_config.kv_cache_groups
+            hetero_kda = self.tp_size != agent_meta.remote_tp_size and bool(getattr(self, "glm53_kda_layouts", {}))
             for group_index, (local_group, remote_group) in enumerate(
                 zip(send_meta.local_block_ids, remote_block_ids_per_group)
             ):
+                if hetero_kda and _uses_kernel_block_ids(group_specs[group_index].kv_cache_spec):
+                    from .glm53_kda_transfer import plan_attention_blocks
+
+                    try:
+                        prefill_tokens = agent_meta.glm53_prefill_tokens.get(d_req_id, 0)
+                        if send_meta.prefill_tokens != prefill_tokens or self.block_size != agent_meta.glm53_kernel_block_size:
+                            raise ValueError("GLM53 producer/consumer prefill token boundary or kernel block size mismatch")
+                        local_group, remote_group = plan_attention_blocks(
+                            local_group, remote_group,
+                            local_ratio=self._physical_blocks_per_logical_kv_block,
+                            remote_ratio=agent_meta.glm53_physical_blocks_per_logical,
+                            kernel_block_size=self.block_size, prefill_tokens=prefill_tokens,
+                        )
+                    except ValueError as error:
+                        logger.error("req %s: %s", d_req_id, error)
+                        has_block_error = True
+                        err_msg = str(error)
+                        break
+                    local_block_ids_by_group.append(local_group)
+                    remote_block_ids_by_group.append(remote_group)
+                    continue
                 is_mamba_group = _is_mamba_group_spec(
                     group_specs[group_index].kv_cache_spec
                 )
@@ -2099,12 +2142,9 @@ class MooncakeConnectorWorker:
             if not any(local_block_ids_by_group):
                 continue
 
-            local_block_ids_by_group = self._logical_to_kernel_block_ids(
-                local_block_ids_by_group
-            )
-            remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-                remote_block_ids_by_group
-            )
+            if not hetero_kda:
+                local_block_ids_by_group = self._logical_to_kernel_block_ids(local_block_ids_by_group)
+                remote_block_ids_by_group = self._logical_to_kernel_block_ids(remote_block_ids_by_group)
 
             block_id_error = _validate_nonnegative_block_ids(
                 local_block_ids_by_group,
@@ -2158,6 +2198,26 @@ class MooncakeConnectorWorker:
                 local_block_ids = local_block_ids_by_group[group_index]
                 remote_block_ids = remote_block_ids_by_group[group_index]
                 if not local_block_ids:
+                    continue
+
+                if (self.tp_size != agent_meta.remote_tp_size and
+                        local_region.layer_name in getattr(self, "glm53_kda_layouts", {})):
+                    segments = plan_tp_to_tp1(
+                        self.glm53_kda_layouts[local_region.layer_name],
+                        agent_meta.glm53_kda_layouts[remote_region.layer_name],
+                        producer_tp_size=self.tp_size, tp_rank=self.tp_rank,
+                        local_payload=local_region.kv_block_len,
+                        remote_payload=remote_region.kv_block_len,
+                    )
+                    for local_block, remote_block in zip(local_block_ids, remote_block_ids):
+                        self._verify_glm53_kda_page(
+                            "P", d_req_id, local_region.layer_name,
+                            local_block, remote_block, self.tp_rank, segments,
+                        )
+                        for source, destination, length in segments:
+                            src_ptrs.append(local_region.base_addr + local_block * local_region.block_len + source)
+                            dst_ptrs.append(remote_region.base_addr + remote_block * remote_region.block_len + destination)
+                            lengths.append(length)
                     continue
 
                 # Group by indices within this region's KV-cache group only.
@@ -2301,6 +2361,10 @@ class MooncakeConnectorWorker:
         self.registered_layer_indices = []
         self.registered_group_indices = []
         self.num_blocks_per_layer = []
+        self.glm53_kda_layouts = {}
+        self._glm53_kda_verify_caches = {}
+        self.glm53_kda_tp2_to_tp1 = self._glm53_kda_transfer_supported()
+        self.glm53_kda_tp4_to_tp1 = self._glm53_kda_transfer_supported(4)
 
         for layer_name, cache in kv_caches.items():
             layer_index = extract_layer_index(layer_name)
@@ -2389,6 +2453,15 @@ class MooncakeConnectorWorker:
                 # page is therefore one region whose payload is the packed state
                 # content (stride(0) may exceed it when page_size_padded is set).
                 kv_block_len = layer_spec.state_content_size_bytes
+                if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
+                    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+                    layout = state_layout(layer_spec.shapes, layer_spec.dtypes, get_conv_state_layout())
+                    if layout["heads"] != 64 // self.tp_size or layout["head_dim"] != 128 or layout["conv_width"] != 6:
+                        raise ValueError("unsupported GLM53 KDA heterogeneous TP model state dimensions")
+                    self.glm53_kda_layouts[layer_name] = layout
+                    if os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR"):
+                        self._glm53_kda_verify_caches[layer_name] = cache
                 page_view_len = cache[0].numel() * cache.element_size()
                 if page_view_len < kv_block_len:
                     raise ValueError(
@@ -2444,6 +2517,13 @@ class MooncakeConnectorWorker:
             raise RuntimeError("Mooncake batch memory registration failed.")
 
         self.device_kv_caches = kv_caches
+        if self.glm53_kda_tp2_to_tp1:
+            logger.info(
+                "GLM53 KDA component-transfer cache registration: tp=%d, "
+                "state_layers=%d, layout=%s",
+                self.tp_size, len(self.glm53_kda_layouts),
+                next(iter(self.glm53_kda_layouts.values()), None),
+            )
         logger.debug(
             "registered block_lens=%s kv_block_lens=%s",
             self.block_len_per_layer,
@@ -2560,6 +2640,12 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
+            glm53_kda_tp2_to_tp1=getattr(self, "glm53_kda_tp2_to_tp1", False),
+            glm53_kda_layouts=getattr(self, "glm53_kda_layouts", {}),
+            glm53_physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
+            glm53_kernel_block_size=self.block_size,
+            glm53_prefill_tokens={req_id: pull_meta.prefill_tokens for req_id, pull_meta in pull_metas.items()},
+            glm53_kda_tp4_to_tp1=getattr(self, "glm53_kda_tp4_to_tp1", False),
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -2629,6 +2715,26 @@ class MooncakeConnectorWorker:
             # No race because we are in async loop.
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
+                if ((getattr(self, "glm53_kda_tp2_to_tp1", False)
+                     or getattr(self, "glm53_kda_tp4_to_tp1", False))
+                        and os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")):
+                    producer_tp_size = self._tp_size[pull_meta.remote_engine_id]
+                    if producer_tp_size not in (2, 4):
+                        raise ValueError("unsupported GLM53 KDA diagnostic producer TP")
+                    for name, remote_layout in self.glm53_kda_layouts.items():
+                        local_layout = dict(remote_layout, heads=remote_layout["heads"] // producer_tp_size)
+                        remote_payload = self.kv_block_len_per_layer[self.registered_layer_names.index(name)]
+                        blocks = pull_meta.local_block_ids[self._layer_group_indices[name]]
+                        for rank in range(producer_tp_size):
+                            segments = plan_tp_to_tp1(
+                                local_layout, remote_layout, tp_rank=rank,
+                                producer_tp_size=producer_tp_size,
+                                local_payload=remote_payload // producer_tp_size,
+                                remote_payload=remote_payload,
+                            )
+                            for block in blocks:
+                                if block != NULL_BLOCK_ID:
+                                    self._verify_glm53_kda_page("D", req_id, name, block, block, rank, segments)
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
                     "d_kv_ready",
@@ -2799,6 +2905,7 @@ class MooncakeConnectorWorker:
                 send_meta = self.reqs_need_send[transfer_id]
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
+                send_meta.prefill_tokens = metadata.prefill_tokens.get(p_req_id, 0)
                 send_meta.expire_time = (
                     time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
@@ -2840,6 +2947,96 @@ class MooncakeConnectorWorker:
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
+
+    def _verify_glm53_kda_page(self, role, request_id, name, block,
+                             destination_block, producer_rank, segments):
+        directory = os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")
+        if not directory:
+            return
+        cache = self._glm53_kda_verify_caches[name]
+        page = cache[block].contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        records = []
+        for source, destination, length in segments:
+            offset = source if role == "P" else destination
+            records.append({"request_id": request_id, "layer": name,
+                            "destination_block": destination_block,
+                            "producer_tp_rank": producer_rank,
+                            "destination_offset": destination, "length": length,
+                            "sha256": hashlib.sha256(page[offset:offset + length]).hexdigest()})
+        output = Path(directory)
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / f"{role}.dp{self.dp_rank}.tp{self.tp_rank}.jsonl").open("a") as stream:
+            stream.write("".join(json.dumps(record) + "\n" for record in records))
+
+    def _glm53_kda_transfer_supported(self, producer_tp_size: int = 2) -> bool:
+        if producer_tp_size not in (2, 4):
+            return False
+        model = getattr(self, "model_config", None)
+        architectures = getattr(getattr(model, "hf_config", None), "architectures", [])
+        text_config = getattr(model, "hf_text_config", None) or getattr(
+            getattr(model, "hf_config", None), "text_config", None
+        )
+        config = self.vllm_config
+        parallel = getattr(config, "parallel_config", None)
+        speculative = getattr(config, "speculative_config", None)
+        if (
+            "Glm5NextForConditionalGeneration" not in architectures
+            or tuple(getattr(text_config, field, None) for field in (
+                "linear_num_heads", "linear_head_dim", "linear_conv_kernel_dim"
+            )) != (64, 128, 4)
+            or getattr(speculative, "num_speculative_tokens", 0) != 3
+            or getattr(self, "dsa_layer_split_enabled", False)
+            or os.environ.get("VLLM_HCU_GLM53_KDA_CP_HEAD_SHARD", "0") != "0"
+            or getattr(parallel, "pipeline_parallel_size", 1) != 1
+            or getattr(parallel, "decode_context_parallel_size", 1) != 1
+        ):
+            return False
+        topology = (
+            self.tp_size,
+            getattr(parallel, "prefill_context_parallel_size", 1),
+            getattr(parallel, "data_parallel_size", 1),
+            getattr(parallel, "data_parallel_size_local", 1),
+        )
+        return topology == ((1, 1, 8, 8) if self.is_kv_consumer else
+                            (producer_tp_size, 8 // producer_tp_size, 1, 1))
+
+    def _validate_glm53_kda_hetero(self, meta: MooncakeXferMetadata) -> None:
+        capability = {2: "glm53_kda_tp2_to_tp1", 4: "glm53_kda_tp4_to_tp1"}.get(self.tp_size)
+        if not (
+            capability is not None
+            and getattr(self, capability, False)
+            and getattr(meta, capability, False)
+            and meta.remote_tp_size == 1
+            and meta.remote_tp_rank == 0
+        ):
+            raise ValueError("GLM53 KDA TP2/PCP4 or TP4/PCP2 to TP1/DP8 capability not negotiated")
+        local_layouts = self.glm53_kda_layouts
+        if not local_layouts or set(local_layouts) != set(meta.glm53_kda_layouts):
+            raise ValueError("GLM53 KDA producer/consumer state layer sets differ")
+        for names in (self.registered_layer_names, meta.registered_layer_names):
+            if len(names) != len(set(names)):
+                raise ValueError("GLM53 KDA transfer requires unique registered layers")
+        for name, layout in local_layouts.items():
+            if name not in meta.registered_layer_names or name not in self.registered_layer_names:
+                raise ValueError("GLM53 KDA transfer references an unregistered state layer")
+            local_index = self.registered_layer_names.index(name)
+            remote_index = meta.registered_layer_names.index(name)
+            plan_tp_to_tp1(
+                layout,
+                meta.glm53_kda_layouts[name],
+                producer_tp_size=self.tp_size, tp_rank=self.tp_rank,
+                local_payload=self.kv_block_len_per_layer[local_index],
+                remote_payload=meta.kv_block_lens[remote_index],
+            )
+        logger.info(
+            "GLM53 KDA TP%d/PCP%d to TP1/DP8 state transfer negotiated: "
+            "producer_tp_rank=%d, state_layers=%d; component-wise conv/SSM copies; "
+            "producer_kernel=%d, producer_page_factor=%d, "
+            "consumer_kernel=%d, consumer_page_factor=%d",
+            self.tp_size, 8 // self.tp_size, self.tp_rank, len(local_layouts), self.block_size,
+            self._physical_blocks_per_logical_kv_block,
+            meta.glm53_kernel_block_size, meta.glm53_physical_blocks_per_logical,
+        )
 
     def _get_transfer_regions(
         self,
