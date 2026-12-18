@@ -81,6 +81,7 @@ def clamped_int8_2304(x, metadata, *, masked, expected_m=32, output=None):
         # program must visit that row once, rather than walking all later rows.
         stride = min(t, max(1, int(expected_m))) if masked else t
         grid = (shape[0], stride) if masked else (t,)
-        _clamped_int8_2304[grid](x, output, scales, metadata, t, masked, stride,
-                                num_warps=4, enable_fp_fusion=False)
+        with torch.cuda.device(x.device):
+            _clamped_int8_2304[grid](x, output, scales, metadata, t, masked, stride,
+                                    num_warps=4, enable_fp_fusion=False)
     return output, scales
