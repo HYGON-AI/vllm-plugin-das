@@ -14,6 +14,7 @@ def setup(tag,bucket,root,kit,work):
     check(cfg['profile']=='hy4-flash-'+bucket and cfg['repeat']>=2,'workload')
     check(read(root/'expansion/status.json')['phase']=='ready','pool not ready')
     cfg['endpoints']['p']='http://127.0.0.1:31300'
+    cfg['tiers']['p']='8 4 1'  # representative isolated points, not a capacity sweep
     hardware=read(ROOT/'hardware.json')
     models=build(root)
     check(len(models)==8 and hardware['host']['gpu_count']==16,'physical card count')
