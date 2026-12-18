@@ -182,3 +182,69 @@ def test_actual_expert_apply_qualifies_before_replacing_native(
     assert calls == [('gemm', gemm_hint, small_hint), ('qualify', rows, want_hint),
                      ('optimized' if qualified else 'native', rows, want_hint),
                      ('gemm', gemm_hint, small_hint)]
+
+
+@pytest.mark.parametrize("arch, cus, experts, masked, supported", [
+    ("gfx938", 72, 16, True, True),
+    ("gfx938", 72, 48, True, True),
+    ("gfx938", 72, 32, True, False),
+    ("gfx938", 72, 16, False, False),
+    ("gfx938", 64, 16, False, True),
+    ("gfx938", 64, 32, True, True),
+    ("gfx936", 72, 16, True, False),
+])
+def test_native_activation_device_scope(monkeypatch, arch, cus, experts, masked, supported):
+    provider = NS(fuse_silu_mul_clamp_quant=object(), fuse_silu_mul_clamp_quant_ep=object())
+    ops = NS(clamp_quant=provider.fuse_silu_mul_clamp_quant,
+             clamp_quant_ep=provider.fuse_silu_mul_clamp_quant_ep)
+    monkeypatch.setattr(admission, "_verified_provider", lambda: provider)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: NS(gcnArchName=arch, multi_processor_count=cus))
+    result = admission._native_provider(
+        ops, (NS(device=torch.device("cuda:3")),), NS(shape=(experts, 4608, 1)),
+        NS(shape=(experts, 5120, 1)), 10, masked=masked)
+    expected = ops.clamp_quant_ep if masked else ops.clamp_quant
+    assert result is (expected if supported else None)
+
+
+@pytest.mark.parametrize("experts,hint", [(16, 16), (48, 2048)])
+def test_activation_launch_uses_input_device_on_probe_and_cache_hit(
+        qualification, monkeypatch, experts, hint):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from hcu_vllm_das.moe import clamped_int8_triton as activation
+
+    current = 0
+    streams = {0: 'caller', 3: 'non-default'}
+    launches = []
+
+    @contextmanager
+    def switch(target):
+        nonlocal current
+        previous, current = current, target.index
+        try:
+            yield
+        finally:
+            current = previous
+
+    device = torch.device('cuda:3')
+    x = MagicMock(spec=torch.Tensor)
+    x.device, x.shape, x.dtype, x.ndim = device, (experts, 2048, 4608), torch.bfloat16, 3
+    x.is_cuda = x.is_contiguous.return_value = True
+    x.numel.return_value = experts * 2048 * 4608
+    counts = NS(device=device, shape=(experts,), dtype=torch.int32, is_contiguous=lambda: True)
+    kernel = MagicMock()
+    kernel.__getitem__.return_value.side_effect = lambda *a, **kw: launches.append(
+        (current, streams[current]))
+    monkeypatch.setattr(activation, '_clamped_int8_2304', kernel)
+    monkeypatch.setattr(torch.cuda, 'device', switch)
+    monkeypatch.setattr(torch, 'empty', lambda shape, **kw: NS(
+        shape=shape, is_contiguous=lambda: True, **kw))
+    qualify = qualification.bind(experts=experts, device='cuda:3')
+    for _ in range(2):
+        assert qualify(2048, hint)
+        activation.clamped_int8_2304(x, counts, masked=True, expected_m=hint)
+        assert current == 0
+    assert len(qualification.probes) == 1
+    kernel.__getitem__.assert_called_with((experts, hint))
+    assert launches == [(3, 'non-default')] * 2

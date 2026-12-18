@@ -382,11 +382,18 @@ class HcuCTMaskedExperts(_Experts):
     def __init__(self,moe,quant,weights,ops,capacity,dispatchers):
         super().__init__(moe,quant,max_num_tokens=capacity,num_dispatchers=dispatchers)
         self.weights=weights;self.ops=ops
+        from .. import environment
+        # Older plugin bases expose the same default-on policy via FP8 fusions.
+        allowed = getattr(environment, 'optional_custom_ops_allowed', environment.fp8_fusions_enabled)
+        self._small_batch_hint = False
+        self._qualify_live_activation = None
+        self._live_row_activation = False
+        if not allowed():
+            return
         from .clamped_int8_admission import masked_qualifier
         self._qualify_live_activation = masked_qualifier(
             ops, weights, self.w1_scale, self.w2_scale, quant.gemm1_clamp_limit)
         self._live_row_activation = self._qualify_live_activation is not None
-        self._small_batch_hint = False
         hint_mode, _ = hcu_env.resolve('HCU_DSV41_W4A8_MOE_EXPECTED_M', host='vllm')
         local_experts = int(self.w1_scale.shape[0])
         if (hint_mode == '1'
@@ -397,7 +404,10 @@ class HcuCTMaskedExperts(_Experts):
                 and weights[0].device.type == 'cuda'):
             props = torch.cuda.get_device_properties(weights[0].device)
             arch = getattr(props, 'gcnArchName', '').split(':', 1)[0]
-            self._small_batch_hint = arch == 'gfx938' and props.multi_processor_count == 64
+            self._small_batch_hint = arch == 'gfx938' and (
+                props.multi_processor_count == 64
+                or (props.multi_processor_count == 72 and dispatchers == 8
+                    and local_experts in (16, 48) and capacity == 256))
     @staticmethod
     def activation_format(): return mk.FusedMoEActivationFormat.BatchedExperts
     def finalize_weight_and_reduce_impl(self): return TopKWeightAndReduceDelegate()
