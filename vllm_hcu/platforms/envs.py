@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN: bool = False
     VLLM_HCU_USE_FLASH_ATTN_UNIFIED: bool = False
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
+    VLLM_HCU_QWEN36_PERF_OPT: bool = False
     VLLM_HCU_FLASH_ATTN_D256_NATIVE_PA: bool = False
     VLLM_HCU_FLASH_ATTN_SPLIT_PD: bool = False
     VLLM_HCU_FLASH_ATTN_PREFILL_DIRECT_KV: bool = False
@@ -392,6 +393,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HCU_USE_FLASH_ATTN_VARLEN":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "True").lower() in
              ("true", "1")),
+    # Expanded at plugin import, before the backend caches its flags.
+    "VLLM_HCU_QWEN36_PERF_OPT":
+    lambda: os.environ.get("VLLM_HCU_QWEN36_PERF_OPT", "0").lower() in ("1", "true"),
     # Split mixed prefill/decode batches inside the FlashAttention varlen
     # backend so decode rows keep max_seqlen_q=1 (direct paged path) instead of
     # being dragged into the prefill contiguous-KV copy path.

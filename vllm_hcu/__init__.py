@@ -16,6 +16,10 @@ from __future__ import annotations
 import importlib
 import threading
 
+from vllm_hcu.qwen36_profile import apply_qwen36_profile
+
+apply_qwen36_profile()
+
 from vllm_hcu.lightop_env import configure_lightop_environment
 
 configure_lightop_environment()
