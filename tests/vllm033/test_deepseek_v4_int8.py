@@ -106,6 +106,9 @@ def test_clamp_uses_explicit_native_plan_or_fails_without_fallback(profile, monk
     if found and solution == 'triton' and layout is None:
         assert dispatch.apply_aiter_int8_moe(**arguments) is output
         assert calls[-1][1]['gemm1_limit'] == 10
+        for request in (dict(asm_only=True), dict(required_vendor_solution='asm')):
+            with pytest.raises(ValueError, match='clamp10'):
+                dispatch.apply_aiter_int8_moe(**arguments, **request)
         assert calls[-1][1]['moe_config'] is selected
         assert calls[-1][1]['expert_map'] is arguments['expert_map']
     else:

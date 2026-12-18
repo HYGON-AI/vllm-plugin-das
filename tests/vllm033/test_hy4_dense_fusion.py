@@ -23,6 +23,7 @@ def native_config():
 def config():
     return NS(model_config=NS(dtype=torch.bfloat16,
         hf_config=NS(model_type='hy_v4')), lora_config=None,
+        kernel_config=NS(moe_backend='auto'),
         use_v2_model_runner=True, compilation_config=NS(mode=0),
         speculative_config=None)
 

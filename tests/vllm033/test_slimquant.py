@@ -185,9 +185,6 @@ def test_optional_groups_keep_undeclared_dense_and_ple_unquantized(
         ReplicatedLinear,
         UnquantizedLinearMethod,
     )
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
-        CompressedTensorsLinearMethod,
-    )
 
     raw = checkpoint_config()
     if not dense:
@@ -208,7 +205,7 @@ def test_optional_groups_keep_undeclared_dense_and_ple_unquantized(
     torch.nn.Module.__init__(layer)
     method = config.get_quant_method(layer, "model.layers.0.self_attn.q_proj")
     assert type(method) is (
-        CompressedTensorsLinearMethod if dense else UnquantizedLinearMethod
+        implementation.SlimQuantInt8Linear if dense else UnquantizedLinearMethod
     )
     embedding = config.get_embedding_method(
         "model.layers.0.ple.ple_embedding.ngram_embedding", object
@@ -354,6 +351,7 @@ def test_legacy_dense_official_loader_and_changed_input_graph(
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsLinearMethod,
     )
+    from vllm.model_executor.utils import weights_already_processed
 
     dtype = getattr(torch, activation)
     with torch.device("cuda:0"):
@@ -376,6 +374,23 @@ def test_legacy_dense_official_loader_and_changed_input_graph(
     layer.weight_scale.weight_loader(layer.weight_scale, scales)
     assert layer.weight_scale.dtype == torch.float32
     layer.quant_method.process_weights_after_loading(layer)
+    expected = (layer.weight.data_ptr(), layer.weight.stride(), layer.weight_scale.data_ptr())
+    with torch.device("meta"):
+        restored = ReplicatedLinear(
+            256,
+            128,
+            bias=False,
+            params_dtype=dtype,
+            quant_config=SlimQuantConfig.from_config(checkpoint_config(legacy=True)),
+            prefix="model.layers.0.self_attn.q_a_proj",
+        )
+    restored.weight = layer.weight
+    restored.weight_scale = layer.weight_scale
+    with weights_already_processed():
+        restored.quant_method.process_weights_after_loading(restored)
+    assert (restored.weight.data_ptr(), restored.weight.stride(),
+            restored.weight_scale.data_ptr()) == expected
+    layer = restored
     x = torch.empty((3, 256), device="cuda:0", dtype=dtype)
     x.copy_(torch.linspace(-0.5, 0.5, 256, device="cuda:0"))
     layer(x)

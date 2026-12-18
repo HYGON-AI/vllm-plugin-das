@@ -262,9 +262,9 @@ jobs:
     runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.gfx936_runner) }}
     permissions:
       contents: read
-    # Portable startup plus cold provider components and the remaining native
-    # matrix exceeded 45 minutes in run 44107339682; keep every test gate.
-    timeout-minutes: 75
+    # Run 49800917680 needed 16 min for a cold image, 35 min for portable
+    # and 33 min for device tests on retry. Keep both suites and all gates.
+    timeout-minutes: 100
     container:
       image: ${{ needs.resolve-device-image.outputs.image }}
       credentials:
@@ -278,6 +278,8 @@ jobs:
           persist-credentials: false
       - name: Trust checked-out workspace for package metadata
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check installed Adapter interfaces before collection
+        run: python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter
       - name: Full v0.33 portable contracts (devices hidden)
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -314,6 +316,8 @@ jobs:
           persist-credentials: false
       - name: Trust checked-out workspace for package metadata
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check installed Adapter interfaces before collection
+        run: python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter
       - name: Installed gfx938 DeepGEMM and AITER INT8 Graph contracts
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

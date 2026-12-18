@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compose the existing eager iHC policy with the owned standard backbone."""
+"""Compose the iHC policy with admitted eager and Graph standard backbones."""
 from types import SimpleNamespace as NS
 
 import pytest
@@ -9,9 +9,10 @@ from vllm.models.hy_v4.amd import model as native_model
 
 
 @pytest.mark.parametrize("eager,selected,expected", [
-    (True, False, "native"), (True, True, "tuned"), (False, True, "native"),
+    (True, False, "native"), (True, True, "tuned"),
+    (False, False, "native"), (False, True, "tuned"),
 ])
-def test_standard_target_composes_eager_policy_only(monkeypatch, eager, selected, expected):
+def test_standard_target_composes_ihc_policy(monkeypatch, eager, selected, expected):
     from hcu_vllm_das import hy4_ihc_launch as ihc
     from hcu_vllm_das.models.hy4_standard import pd_runtime
     if not eager:

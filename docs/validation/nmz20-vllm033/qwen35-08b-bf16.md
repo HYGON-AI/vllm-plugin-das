@@ -1,0 +1,13 @@
+# Qwen3.5-0.8B BF16 BW1100 TP1, vLLM 0.33
+
+On nmz30 physical GPU 5 (gfx938, PCI 0000:bf:00.0), Qwen/Qwen3.5-0.8B passed the text-generation recipe and HumanEval/0–15 research gate: 9/16 against the 6/16 threshold, with isolated canonical control 16/16. This small sample does not establish general accuracy. Image and video inputs were not tested.
+
+- Cookbook `33b85621bbf70854e5d27b6965b3bf648d41f67c`, `qwen35-08b-ifb-bw1100-1x-vllm-0281`: BF16 TP1, FLASH_ATTN, default KV dtype, prefix match unit 64 and MTP3. The v0.33 replacement for the old fine-grained flag is shared Mamba prefix checkpoint. Requested HND resolved to LBHNC. FULL and PIECEWISE Graph executed; MTP metrics recorded 51 draft and 45 accepted tokens in the prefix cohort.
+- Checkpoint `/public4/opendas/DL_DATA/llm-models/Qwen/Qwen3.5-0.8B`: one shard, 1,746,942,600 bytes, 488 indexed tensors, shard-header-verified; no root or text quantization/compression configuration. Recipe, template, index, metadata and weight SHA-256 are retained.
+- Core `50bb10af668fed8d2aa2ce05b1f3288ec7965005`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c`, Plugin `1127fe324ec8d539d21ca4ad174a17c903d9f0ae`. The profile explicitly uses `/tmp/nmz20-core033-q3vl.j2bTYh`, not the shared default Core path. Actual import paths, native mappings, relevant Core HEAD comparisons, overlay and runtime package hashes are recorded; hashes passed before and after. Four unrelated Plugin Skill edits were preserved.
+- Strict IPC, fallback disabled: target daemon sent 429 tensors plus 6 aliases; draft sent 18 plus 1. Both consumers mapped 429 and 18 and returned the same real response. Producer PID/start and socket snapshots matched across engine-only restart.
+- Physical cache page 576 tokens: owner/junction/sibling/cold API hits 0/4800/4800/0 matched Prometheus deltas; 4800 is a multiple of the 64-token match unit but not the physical page.
+- Frozen greedy no-thinking HumanEval used eight workers, real SSE and 16,384 output tokens; all 16 finished `stop` with no reasoning. Original and normalized extraction scored 9/16, with individual results retained. The stock template enables thinking only if explicitly requested; the separate default request returned final content without reasoning. Explicit thinking, tool, image and video behavior are outside this run.
+- Both engines and supervisor exited 0; the deliberately stopped producer exited 241 and owned sockets were removed. Physical 4 and 5 each used 3 MiB after cleanup, without associated KFD PIDs. Logs retain zlib unbundle and HIP discovery warnings.
+
+Evidence and commands: `task_dir/nmz30-vllm033-2gpu/qwen35-08b.edZiVE9f`. The adjacent SHA-256 manifest binds the retained evidence. Fresh device and ownership checks are required for any new run.

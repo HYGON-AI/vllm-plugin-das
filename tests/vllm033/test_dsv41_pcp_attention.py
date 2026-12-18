@@ -46,10 +46,21 @@ def test_native_constructors_preparation_and_engram_are_reused():
     assert engram.HcuV41PcpEmbedding.lookup is engram.native.ParallelEngramEmbedding.lookup
     assert model._DECODER_INIT.__globals__["MHCPreDelayedOp"] is mhc.MHCPreDelayedOp
     assert model._BACKBONE_INIT.__globals__["MHCPostOp"] is mhc.MHCPostOp
-    assert bridge.HcuV41PcpAttention._prepare_and_attn is DeepseekV4Attention._prepare_and_attn
     assert bridge.HcuV41PcpAttention.forward is DeepseekV4Attention.forward
     assert bridge.HcuV41PcpBackend.get_builder_cls() is rocm.DeepseekV41ROCMAiterMLASparseMetadataBuilder
     assert bridge.HcuV41PcpBackend.supports_pcp()
+
+
+def test_serial_preparation_delegates_to_core(monkeypatch):
+    obj = object.__new__(bridge.HcuV41PcpAttention)
+    torch.nn.Module.__init__(obj)
+    monkeypatch.setattr(obj, "_pcp_kv_allgather_stream", lambda: None)
+    args = tuple(object() for _ in range(8))
+    calls = []
+    monkeypatch.setattr(DeepseekV4Attention, "_prepare_and_attn",
+                        lambda self, *values: calls.append((self, values)))
+    obj._prepare_and_attn(*args)
+    assert calls == [(obj, args)]
 
 
 @pytest.mark.parametrize("actual", [0, 2, 5])
@@ -288,8 +299,8 @@ def test_balanced_pcp_replay_delegates_other_batches(lengths, prefills, pages, m
 
 
 @pytest.mark.parametrize("length", [2048, 5120, 8192])
-def test_cached_prefill_rotates_core_segments_without_changing_boundaries(length, monkeypatch):
-    count = 8
+@pytest.mark.parametrize("count", [7, 8])
+def test_cached_prefill_rotates_core_segments_without_changing_boundaries(length, count, monkeypatch):
     import numpy as np
 
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -314,7 +325,7 @@ def test_cached_prefill_rotates_core_segments_without_changing_boundaries(length
     assert sum(tails) == 128 * count
     assert max(tails) == 128 * ((count + 7) // 8)
 
-@pytest.mark.parametrize("lengths", [[5120] * 7, [5120] * 9, [2048, 5120] * 4])
+@pytest.mark.parametrize("lengths", [[5121] * 7, [5120] * 9, [2048, 5120] * 4])
 def test_cached_prefill_preserves_core_owner_for_uneven_batches(lengths, monkeypatch):
     import numpy as np
     from vllm.v1.worker.gpu.pcp_manager import PCPManager

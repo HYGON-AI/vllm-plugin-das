@@ -1,19 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single native target buffer sized for both W4A8 LL passes.
 
-Keep the native cache entry and destructor. Owned complete-model entries record
-one native clean in each graph; unknown entries retain a clean per dispatch.
+Keep the native cache entry and destructor. For complete model entries,
+use a fixed signaling layout if DeepEP supports it. Otherwise capture a clean
+in each graph. Unknown entries retain a clean per dispatch.
 This transport policy is limited to single-node legacy IPC.
 """
 from __future__ import annotations
 
-from functools import lru_cache
 import logging
 import os
 import weakref
+from functools import lru_cache
+from typing import NamedTuple
+
+
+class _LayoutDecision(NamedTuple):
+    geometry: tuple[int, int]
+    # None means the native state may have changed without group confirmation.
+    pinned: bool | None
+    # A native clean may already be queued on a subset of ranks. The same
+    # buffer cannot safely be used to attempt another device barrier.
+    clean_failed: bool = False
 
 
 _MODEL_ENTRY_OWNERS = weakref.WeakKeyDictionary()
+# A captured graph keeps the original offsets, even when its Python entry
+# hook is never called again. Keep the decision for the native buffer's life.
+_SHARED_LAYOUTS = weakref.WeakKeyDictionary()
 
 
 def validate_legacy_ipc(buffer_cls, world_size):
@@ -32,13 +46,142 @@ def validate_legacy_ipc(buffer_cls, world_size):
         raise ValueError('W4A8 shared LL does not support forced routes')
 
 
-def install_model_entry_reset(model, config, num_experts):
-    """Record layout initialization on every complete model invocation.
+def _agree_on_layout(group, check, *, capacity=None):
+    """Vote on eligibility and geometry before mutation, then on readback."""
+    import torch
 
-    The clean is a GPU operation captured inside each full model graph. Never
-    infer the last GPU layout from Python state: graph replay skips Python.
-    Layers within one invocation finish dispatch/combine in the same layout.
-    Unsupported model geometry keeps the per-dispatch initialization policy.
+    error = None
+    try:
+        if capacity is None:
+            fields = [int(check())]
+        else:
+            can_pin, can_fallback, capturing = check()
+            # A single MIN also yields max(capacity) via -min(-capacity).
+            # Even the original entry clean needs identical offsets on all ranks.
+            # All peers must either record the clean or execute it immediately.
+            fields = [int(can_pin), capacity, -capacity,
+                      int(can_fallback and not capturing), int(can_fallback and capturing)]
+        vote = torch.tensor(fields, dtype=torch.int64, device="cpu")
+    except Exception as exc:
+        # Publish the failure with the same collective shape as our peers.
+        error = exc
+        vote = torch.full((1 if capacity is None else 5,), -1,
+                          dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group)
+    status, *details = vote.tolist()
+    if status < 0:
+        raise RuntimeError("DeepEP shared LL layout setup failed on an EP rank") from error
+    if capacity is not None:
+        smallest, neg_largest, eager, captured = details
+        if smallest != -neg_largest:
+            raise RuntimeError(
+                "DeepEP shared LL token capacity differs across EP ranks: "
+                f"min={smallest}, max={-neg_largest}")
+        if not (status or eager or captured):
+            raise RuntimeError(
+                "Unsafe DeepEP shared LL layout fallback. Retry eager setup or rebuild the buffer.")
+    return bool(status)
+
+
+def _layout_readbacks(buffer, runtime):
+    """Check each available view, including when only one side has the API."""
+    method = "get_low_latency_layout_num_experts"
+    native = getattr(runtime, method, None)
+    wrapper = getattr(buffer, method, None)
+    values = [native()] if callable(native) else []
+    if callable(wrapper):
+        try:
+            values.append(wrapper())
+        except AttributeError as exc:
+            # A new Python wrapper may delegate to a symbol absent from an
+            # older binary. Do not swallow unrelated failures in the getter.
+            if callable(native) or exc.obj is not runtime or exc.name != method:
+                raise
+    return values
+
+
+def _pin_shared_layout(buffer, experts, capacity, group):
+    """Negotiate once on the EP CPU group, before either model records a graph."""
+    import torch
+
+    geometry = (capacity, experts)
+    previous = _SHARED_LAYOUTS.get(buffer)
+    if previous is not None and previous.clean_failed:
+        raise RuntimeError("DeepEP initial clean failed, rebuild the shared LL buffer")
+    if previous is not None and previous.pinned is not None:
+        if previous.geometry != geometry:
+            raise RuntimeError("DeepEP shared LL geometry changed on a live buffer")
+        return previous.pinned
+
+    def supported():
+        if previous is not None and previous.geometry != geometry:
+            raise RuntimeError("DeepEP shared LL geometry changed during retry")
+        # A pre-pinned native buffer cannot safely use the per-model offsets,
+        # even if capture or an incomplete API prevents us from pinning it.
+        runtime = getattr(buffer, "runtime", None)
+        layouts = _layout_readbacks(buffer, runtime)
+        if len(set(layouts)) > 1 or any(value not in (0, experts) for value in layouts):
+            raise RuntimeError("Conflicting DeepEP shared LL layout")
+        can_fallback = previous is None and not any(layouts)
+        capturing = torch.cuda.is_current_stream_capturing()
+        can_pin = (not capturing and len(layouts) == 2
+                   and all(callable(getattr(obj, "set_low_latency_layout_num_experts", None))
+                           for obj in (buffer, runtime)))
+        if can_pin:
+            required = buffer.get_low_latency_rdma_size_hint(capacity, 5120, 8, experts)
+            can_pin = buffer.num_rdma_bytes >= required
+        return can_pin, can_fallback, capturing
+
+    def pin():
+        runtime = buffer.runtime
+        current = runtime.get_low_latency_layout_num_experts()
+        if (current not in (0, experts)
+                or buffer.get_low_latency_layout_num_experts() != current):
+            raise RuntimeError("Conflicting DeepEP shared LL layout")
+        if current == 0:
+            buffer.set_low_latency_layout_num_experts(experts)
+        return (runtime.get_low_latency_layout_num_experts() == experts
+                and buffer.get_low_latency_layout_num_experts() == experts)
+
+    # A failed read or a partially successful setter leaves the native layout
+    # unverified. Only a full eager retry can clear this state on a live buffer.
+    if previous is None:
+        _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, None)
+    fixed = _agree_on_layout(group, supported, capacity=capacity)
+    if fixed and not _agree_on_layout(group, pin):
+        raise RuntimeError("DeepEP did not apply the shared LL layout on every EP rank")
+    if fixed:
+        # Both entries address the same two signaling spans. Only the first
+        # eager owner initializes them. A second owner must not record another
+        # collective clean in just one graph.
+        def initialize():
+            buffer.clean_low_latency_buffer(capacity, 5120, experts,
+                                            quant_group_size=0, num_topk=6)
+            return True
+
+        # No rank may skip the entry clean on retry if the first attempt
+        # returned on some ranks and raised on others. Keep this buffer
+        # unusable unless every rank confirms submission. This is a host
+        # agreement, not a synchronization of the device stream.
+        _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, None, clean_failed=True)
+        try:
+            initialized = _agree_on_layout(group, initialize)
+        except Exception as exc:
+            raise RuntimeError(
+                "DeepEP initial clean failed on an EP rank, rebuild the shared LL buffer"
+            ) from exc
+        if not initialized:
+            raise RuntimeError("DeepEP initial clean unconfirmed, rebuild the shared LL buffer")
+    _SHARED_LAYOUTS[buffer] = _LayoutDecision(geometry, fixed)
+    return fixed
+
+
+def install_model_entry_reset(model, config, num_experts):
+    """Initialize a fixed layout once, or clean on every model entry.
+
+    With fixed offsets, dispatch/combine clean the full shared signaling
+    span even on graph replay. Without that guarantee the clean must be
+    captured in every graph because replay does not execute Python.
     """
     from .dspark_backend import native_draft_ll_requested
     if not native_draft_ll_requested(config):
@@ -54,30 +197,46 @@ def install_model_entry_reset(model, config, num_experts):
         return False
     if num_experts not in (128, 384):
         raise ValueError("Unsupported model entry IPC expert count")
-    from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+    from vllm.model_executor.layers.fused_moe.all2all_utils import (
+        get_ep_all2all_manager,
+    )
+
     from .dspark_graph import token_capacity
     manager = get_ep_all2all_manager()
     capacity = token_capacity(config).query_rows
     policy = SharedIPCManager(manager, capacity)
+    pin = (policy.world_size == 8
+           and getattr(getattr(mc, "hf_config", None), "model_type", None) == "deepseek_v41")
+    shared_experts = max(hf.n_routed_experts, hf.dspark_n_routed_experts)
+    entry_topk = (hf.num_experts_per_tok if num_experts == hf.n_routed_experts
+                  else hf.dspark_num_experts_per_tok)
     owners = _MODEL_ENTRY_OWNERS.setdefault(manager, {})
     previous = owners.get(num_experts)
     if previous is not None and previous() is not None:
         raise ValueError("Duplicate live model entry IPC reset owner")
     buffer = None
+    fixed = False
     kwargs = dict(max_num_tokens_per_dp_rank=capacity, token_hidden_size=5120,
                   num_ep_ranks=policy.world_size, num_global_experts=num_experts,
                   num_local_experts=num_experts // policy.world_size)
 
     def clean_at_entry(_module, _args):
-        nonlocal buffer
-        if buffer is None:
-            buffer = policy.get_handle(kwargs)
+        nonlocal buffer, fixed
+        if fixed:
+            return
+        first = buffer is None
+        handle = policy.get_handle(kwargs) if first else buffer
+        pinned = first and pin and _pin_shared_layout(
+            handle, shared_experts, capacity, manager.cpu_group)
+        if not pinned:
+            handle.clean_low_latency_buffer(capacity, hf.hidden_size, num_experts,
+                                            quant_group_size=0, num_topk=entry_topk)
+        if first:
+            buffer, fixed = handle, pinned
             logging.getLogger("vllm." + __name__).info(
-                "HCU W4A8 model entry IPC clean executing: experts=%d "
-                "capacity=%d buffer_id=%d", num_experts, capacity, id(buffer))
-        buffer.clean_low_latency_buffer(capacity, 5120, num_experts,
-                                        quant_group_size=0,
-                                        num_topk=6 if num_experts == 384 else 3)
+                "HCU W4A8 model entry IPC ready: experts=%d "
+                "capacity=%d buffer_id=%d pinned_layout=%s",
+                num_experts, capacity, id(buffer), fixed)
 
     model.register_forward_pre_hook(clean_at_entry)
     owners[num_experts] = weakref.ref(model)

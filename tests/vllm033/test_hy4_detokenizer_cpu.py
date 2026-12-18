@@ -48,6 +48,19 @@ def test_clean_short_suffix_after_replacement(skip_special_tokens):
         assert shortened.step(t, token) == original.step(t, token)
 
 
+@pytest.mark.parametrize('suffix', ['x', 'ab', '汉'])
+def test_short_clean_tail_after_replacement_run(suffix):
+    t = tokenizer()
+    ids = t.encode('\ufffd' * 40 + suffix).ids
+    assert choose_prompt_tail(t, ids, True) is ids
+    tail = choose_prompt_tail(t, ids, True, dsv4_decode=True)
+    assert tail == t.encode(suffix).ids
+    original = decoders.DecodeStream(ids=ids)
+    shortened = decoders.DecodeStream(ids=tail)
+    for token in t.encode('\ufffd' * 8 + '汉🙂 end').ids:
+        assert shortened.step(t, token) == original.step(t, token)
+
+
 def test_budget_and_fallback_keep_original_identity():
     class AlwaysReplacement:
         decoder = decoders.ByteLevel()
@@ -60,6 +73,41 @@ def test_budget_and_fallback_keep_original_identity():
     ids = [0] * 85000
     assert choose_prompt_tail(t, ids, True) is ids
     assert len(t.sizes) == 12 and sum(t.sizes) == 418
+    t.sizes.clear()
+    assert choose_prompt_tail(t, ids, True, dsv4_decode=True) is ids
+    assert len(t.sizes) == 15 and sum(t.sizes) == 424
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_short_tail_requires_explicit_dsv4_decode(monkeypatch, decode):
+    from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
+    from hcu_vllm_das import hy4_frontend as frontend
+
+    class Detokenizer:
+        def __init__(self, tokenizer, request):
+            self.tokenizer = tokenizer
+            self.skip_special_tokens = True
+            self.stream = decoders.DecodeStream(ids=request.prompt_token_ids)
+            self.original = self.stream
+
+    module = SimpleNamespace(FastIncrementalDetokenizer=Detokenizer)
+    monkeypatch.setenv("VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL", "1")
+    monkeypatch.setattr(frontend, "_state", None)
+    monkeypatch.setattr(frontend, "import_module", lambda _: module)
+
+    def context(enabled):
+        names = {"das_hcu_hy4_frontend"}
+        if enabled:
+            names.add("das_hcu_dsv4_decode")
+        return ExtensionContext("0.5.22", "0.33.0", requested_extensions=names)
+
+    frontend.activate(context(decode))
+    tok = tokenizer()
+    ids = tok.encode("\ufffd" * 40 + "ab").ids
+    result = Detokenizer(tok, SimpleNamespace(prompt_token_ids=ids))
+    assert (result.stream is not result.original) == decode
+    with pytest.raises(ExtensionCommitError, match="scope changed"):
+        frontend.activate(context(not decode))
 
 
 def test_constructor_is_idempotent_and_does_not_mutate_request():

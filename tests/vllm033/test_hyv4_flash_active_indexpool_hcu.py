@@ -10,7 +10,6 @@ This suite validates arithmetic/provider contracts, not an installed model/wheel
 
 import hashlib
 import importlib
-from importlib import metadata
 import inspect
 import json
 import os
@@ -24,7 +23,7 @@ pytestmark = pytest.mark.hcu
 
 
 @pytest.fixture(scope="session")
-def active():
+def active(check_plugin_origin):
     assert torch.version.hip is not None and torch.cuda.is_available()
     assert torch.cuda.device_count() == 1, "Assign exactly one logical HCU device"
     torch.cuda.set_device(0)
@@ -74,14 +73,9 @@ def active():
     assert modules["runtime"].is_hcu_platform()
     modules["runtime"].validate_flash_platform()
     root_override = os.environ.get("INDEXPOOL_ACTIVE_PACKAGE_ROOT")
-    expected = Path(
-        root_override if root_override is not None else
-        metadata.distribution("hcu-vllm-das-plugin").locate_file("")
-    ).resolve()
     provenance = {}
     for name, module in modules.items():
-        path = Path(module.__file__).resolve()
-        assert path.is_relative_to(expected), (path, expected)
+        path = check_plugin_origin(module, root_override)
         data = path.read_bytes()
         assert b"\0" not in data
         assert b"vllm_hcu" not in data

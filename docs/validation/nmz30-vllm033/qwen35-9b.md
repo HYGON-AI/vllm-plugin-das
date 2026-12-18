@@ -1,0 +1,12 @@
+# Qwen3.5-9B vLLM 0.33 on BW1100
+
+Accepted on nmz30 GPU 3, BW1100 gfx938 (PCI `0000:86:00.0`), TP1 with E4M3 KV, FLASH_ATTN, MTP3, Qwen3 reasoning and tools, and 16384 batched tokens and 64 sequences. The [pinned 0.28.1 recipe](https://github.com/HYGON-AI/inference-cookbook-das/blob/33b85621bbf70854e5d27b6965b3bf648d41f67c/docs/model-deployment/vllm/qwen3.5.md#L441) maps to v0.33's public `--enable-prefix-caching --prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`.
+
+- Tested Core `48fe50c9abad444a504bd22c8e361cee44e247f8`, Adapter `6815fcdc11505675dc94263438df58a2eb07df8c` and Plugin `742ae5017dedd220941a9eb9aaff78dfee25b973`. Adapter and Plugin were editable. The image was `sha256:6129f18f77c865a1237ee23cc2ce93b896184a469ce962d9333c52eb0a53a6e0`.
+- The first producer attempt hit a draft rendezvous port collision. The successful launch used the public preload options with distinct ports 40628 for target and 40629 for draft. The two engine processes mapped 700 target and 19 draft tensors each with zero-copy and disk fallback disabled. Both served real requests, exited zero and reused the same producer process birth identities and listening sockets.
+- All four cache groups resolved to 1088-token pages. Owner, junction, sibling and cache-salted cold sibling requests reported 0, 4800, 4800 and 0 hits. The sibling reuse is a multiple of 64 inside a physical page boundary. Draft and accepted tokens were positive. The sibling request's counters increased by 81 drafts and 37 accepted tokens.
+- Target FULL and PIECEWISE Graph appeared in request metrics. The speculator captured graphs and participated in MTP verification. The model returned the requested weather tool call for Shanghai and correctly classified the red image.
+- GSM8K scored **96/100**, meeting the 95% threshold, with 100 predictions and reviews. The EvalScope 1.15.1 profile used batch size 8, temperature 0, top_p 0.95, max_tokens 1024 and thinking disabled.
+- Both engines exited zero. The daemon stop recorded status 241 after operator SIGTERM. The selected GPU dropped to its idle allocation after cleanup. The retained logs include nanobind teardown diagnostics.
+
+Evidence is under `task_dir/nmz30-vllm033-2gpu/qwen35-9b-retry.sGUZK0`. The failed port attempt remains under `task_dir/nmz30-vllm033-2gpu/qwen35-9b`. See the adjacent digest manifest for the start arguments, runtime outputs, and quality artifacts.

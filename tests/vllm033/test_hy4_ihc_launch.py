@@ -17,6 +17,7 @@ def module():
 def config(**changes):
     result = NS(model_config=NS(dtype=torch.bfloat16,
         hf_config=NS(enable_ihc=True, hidden_size=6144, hc_mult=4)),
+        kernel_config=NS(moe_backend='auto'),
         compilation_config=NS(mode=0), use_v2_model_runner=True,
         speculative_config=None)
     for name, value in changes.items():

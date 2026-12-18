@@ -1,6 +1,6 @@
 ---
 name: upgrading-vllm-hcu-upstream-first
-description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Use for upgrade work, not ordinary model serving.
+description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Also use for HCU model adaptation on vLLM 0.33 and for model-weight preload or IPC migration. Ordinary model serving is out of scope.
 ---
 
 # Upgrade the HCU plugin upstream first
@@ -16,12 +16,44 @@ For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
 geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
 
+## Serial model queue and handoff
+
+For the shared nmz20 two-card queue, handle one model per Codex conversation.
+After hardware acceptance, make the model's local commit, update this Skill
+with the reusable finding in a separate local change, and open a fresh Codex
+conversation for the next eligible model. The
+[serial model handoff](references/serial-model-handoff.md) lists the reusable
+launch evidence and what to carry into the new conversation.
+
+## Preload is a prerequisite for model adaptation
+
+This project runs **vLLM 0.33**. A vLLM 0.28 Cookbook recipe is a source
+for the deployment profile. Resolve every flag and interface against
+the installed 0.33 runtime before using it.
+
+Before adapting a model, follow the [weight preload workflow](references/weight-preload.md)
+and establish strict IPC on the current 0.33 stack. Use an already-supported
+small checkpoint if the target cannot yet load. Show a real request and an
+engine-only restart that reuses the same live producer, with fallback disabled.
+Reuse matching evidence only after verifying the stack and the live cache identity.
+
+Then bring up the target's own preload path before broader model changes.
+If a target-specific load or initialization problem blocks IPC, fix only the
+preload prerequisite first. Require the target's own strict IPC request and
+restart before proceeding with broader adaptation. Once established, use
+preload for every model-adaptation service run and restart. Keep compatible
+producers alive, rebuild affected caches when their weight contract changes,
+and stop the adaptation loop if strict IPC cannot be restored. A disk-loaded
+reference run is separate evidence.
+
 Use the requested release, tag or commit; resolve it to an immutable SHA.
 Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
 For QwQ-32B dense ports, read [NN/LightOp and scoring contracts](references/qwq32b-nn-lightop-v033.md). Keep official TP loading and compiled RMS ownership.
+
+For Qwen4 GPTQ W4A8 on BW1000, read [QSA host-backed decode](references/qwen4-hisparse-v033.md) before enabling HiSparse. Verify actual host gathers, graph replay and cache memory cost.
 
 For coinstalled V4 mixed SlimQuant and Channel-FP8 providers, read
 [shared registration and dispatch checks](references/dsv4-coactivation.md).
@@ -73,12 +105,20 @@ Keep Core Qwen2/loaders/RMSNorm and the requested FLASH_ATTN/E4M3/HND contract;
 port NN physical layout only, retaining official compiled SwiGLU. The old
 HIP SwiGLU override was inactive under the original command's custom-op policy.
 
+Before changing any of the three repositories, read the paired Adapter's
+`skills/hcu-adapter-dev/SKILL.md`, its governance guide and its vLLM 0.33
+interface reference. The current host checkout of that Skill is
+`/public/home/xiesl/inference/vllm_033_updater/code_dir/adapter/skills/hcu-adapter-dev`.
+In other environments, resolve it relative to the bound Adapter checkout.
+Use the actual 0.33 call site and ownership guidance to record the responsible
+repository and why before editing, including for preload changes.
+
 - Core owns models, algorithms, scheduling, cache allocation and official
   execution interfaces. Reuse its supported implementation and registries.
-- Adapter owns genuine HCU identity, platform admission and common process
-  lifecycle. Do not copy an admission fix into every optional provider.
-- Plugin owns optional providers through Adapter extensions. Check defaults,
-  explicit enablement, required-owner failures and the existing kill switch.
+- Adapter owns HCU compatibility for existing Core behavior, including
+  device identity, platform admission, ABI bridges and common lifecycle.
+- Plugin owns HCU-only capabilities and model-specific extensions absent
+  from Core. Use Adapter extension seams and keep the Plugin → Adapter dependency.
 
 For model-specific v0.33 port checks, use the [serving profiles](references/vllm033-model-paths.md)
 for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
@@ -114,10 +154,11 @@ not infer E4M3 support from a successful E5M2 run.
 
 The shared-prefix option being accepted is not proof that a junction
 checkpoint was created. Validate an owner, junction and sibling request, and
-record the effective manager page, hit deltas, output equality and MTP/Graph
-configuration. A sibling hit must be a multiple of `prefix_match_unit` and
-not a multiple of the physical Mamba manager page to demonstrate fine-grained
-reuse. See [hybrid-prefix.md](references/hybrid-prefix.md).
+record the effective manager page, hit deltas, cold and cached responses,
+and MTP/Graph configuration. A sibling hit must be a multiple of
+`prefix_match_unit` and not a multiple of the physical Mamba manager page
+to demonstrate fine-grained junction reuse. See
+[hybrid-prefix.md](references/hybrid-prefix.md).
 
 For a standalone draft config missing from the official registry, first test
 public Transformers `AutoConfig.register()` from an Adapter extension before
@@ -364,11 +405,15 @@ structural admission still needs the original registry/native/device tests.
 3. Verify every hashed path from raw wheel RECORD CSV, including recorded
    startup hooks and console scripts. Check parent and actual worker origins;
    an interpreter path or a source-only test is insufficient.
-4. Preserve original evaluation requests, data revision, all samples, raw and
-   normalized scores, failure sets, finish reasons and token counts. Execute
-   generated evaluation code only in the isolated scorer. Report format,
-   truncation and numerical failures separately; do not infer acceptance
-   thresholds from a previous task or hide a score decrease.
+4. Judge model quality by the task's agreed evaluation protocol, metric and
+   threshold. For example, report the full-suite pass@1 and passed/total
+   task count for HumanEval with thinking disabled when requested. Treat
+   differences in generated text or token IDs as diagnostic evidence.
+   Preserve the original requests, data revision, raw responses, raw and
+   normalized scores, per-sample results, finish reasons and token counts.
+   Run generated evaluation code only in the isolated scorer. Report format,
+   truncation and numerical failures separately, and record score changes
+   even when the agreed threshold is met.
 5. On a shared node, observe available devices and other jobs before launch.
    Clean up only recorded owned process identities. Keep numerical success,
    process release and normal teardown as separate results.

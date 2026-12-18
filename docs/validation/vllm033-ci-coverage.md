@@ -37,8 +37,11 @@ the immutable official target `4ba787ec9959e566d3b587a796dff07673324da5`.
 It does not certify the whole portable suite, native ABI, or model quality.
 Portable collects ordinary contract files and uses `-m 'not hcu'` with devices
 hidden. Device uses AST marker discovery without importing pure portable modules,
-then `-m hcu` with the live flags. Module/class marks and decorated cases also
-cover a file containing
+then runs `-m 'hcu and not gfx938'` on gfx936 and `-m hcu` on gfx938.
+Mixed files with gfx938-only tests belong in `MIXED_GFX938_TESTS`.
+Mark those cases with both `hcu` and `gfx938` so that portable and gfx936
+do not attempt them. Shared HIP cases in those files run on both devices.
+Module/class marks and decorated cases also cover a file containing
 portable format contracts and native numerical cases together, including
 SlimQuant's six marked cases in `test_slimquant.py`. Device enables the existing
 `HCU_SLIMQUANT_LIVE=1` opt-in. Deselected cases belong to the other tier; executed
@@ -59,6 +62,16 @@ results, failures, errors, skips/xfails and unexpected passes
 fail the result gate. JUnit reports preserve each tier separately. The shared
 HCU registration assertion recognizes only files actually executed by this
 release runner; all other HCU files still require the legacy registry.
+
+Both device jobs check the installed Adapter before installing the Plugin.
+Run `python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter`
+with the image's system Python. This checks the Adapter RECORD and catalog
+without executing startup hooks. Release tests import `hcu_adapter.infra`
+directly, so legacy provider aliases alone cannot satisfy the runner.
+Missing operator contracts, replay, all-to-all or PCP modules indicate an
+incomplete image. Qualify a matching Adapter and sgl-kernel pair using the
+candidate image procedure below. The check neither replaces packages nor
+qualifies native libraries, Graph replay or model results.
 
 Installed-version and source-root discovery use a separate process with the
 same interpreter, sanitized environment and working directory as the tests.

@@ -14,13 +14,18 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
+    CompressedTensorsLinearMethod,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
     CompressedTensorsW8A8Int8MoEMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsW8A8Int8,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 
 
 def unpack_signed_int4(packed: torch.Tensor) -> torch.Tensor:
@@ -30,6 +35,45 @@ def unpack_signed_int4(packed: torch.Tensor) -> torch.Tensor:
     high = packed >> 4
     low = ((packed & 15) ^ 8) - 8
     return torch.stack((high, low), dim=-1).flatten(-2)
+
+
+class SlimQuantInt8Linear(CompressedTensorsLinearMethod):
+    """Reuse the official INT8 scheme and restore its transposed cache weights."""
+
+    def create_weights(self, layer, *args, **kwargs):
+        from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
+            AiterInt8ScaledMMLinearKernel,
+        )
+        from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+            TritonInt8ScaledMMLinearKernel,
+        )
+
+        super().create_weights(layer, *args, **kwargs)
+        self._raw_weight_shape = tuple(layer.weight.shape)
+        self.supports_pre_processed_weights = type(layer.scheme.kernel) in (
+            AiterInt8ScaledMMLinearKernel,
+            TritonInt8ScaledMMLinearKernel,
+        )
+
+    def process_weights_after_loading(self, layer):
+        if not is_weights_pre_processed():
+            return super().process_weights_after_loading(layer)
+
+        n, k = self._raw_weight_shape
+        if (
+            not self.supports_pre_processed_weights
+            or layer.weight.dtype != torch.int8
+            or tuple(layer.weight.shape) != (k, n)
+            or layer.weight.stride() != (1, k)
+            or layer.weight_scale.dtype != torch.float32
+            or tuple(layer.weight_scale.shape) != (n, 1)
+            or not layer.weight_scale.is_contiguous()
+            or any(
+                getattr(layer, name, None) is not None
+                for name in ("input_scale", "input_zero_point", "azp_adj")
+            )
+        ):
+            raise RuntimeError("Invalid SlimQuant preprocessed INT8 linear layout")
 
 
 class SlimQuantInt8Experts(CompressedTensorsW8A8Int8MoEMethod):
@@ -306,7 +350,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
             or (not self.legacy_format and not self._matches(prefix, self.dense_modules))
         ):
             return UnquantizedLinearMethod()
-        return super().get_quant_method(layer, prefix)
+        method = super().get_quant_method(layer, prefix)
+        if type(method) is CompressedTensorsLinearMethod and isinstance(
+            layer.scheme, CompressedTensorsW8A8Int8
+        ):
+            return SlimQuantInt8Linear(self)
+        return method
 
 
 class SlimQuantW8A8Config(SlimQuantConfig):

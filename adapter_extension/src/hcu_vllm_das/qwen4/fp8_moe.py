@@ -108,7 +108,6 @@ class Qwen4ChannelExperts(AiterFp8ChannelExperts):
         _validate(moe_config)
         super().__init__(moe_config, quant_config)
         self.prepared = None
-        self.configs = {}
 
     def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
               activation, global_num_experts, expert_map, a1q_scale, a2_scale,
@@ -127,12 +126,9 @@ class Qwen4ChannelExperts(AiterFp8ChannelExperts):
         tokens = hidden_states.shape[0]
         if tokens == 0:
             return
-        if tokens not in self.configs:
-            self.configs[tokens] = common.get_config(
-                _problem(tokens), use_shuffle=False, solution_type=None
-            )
+        config = common.shared_config(_problem(tokens), use_shuffle=False, solution_type=None)
         common.run(hidden_states, topk_weights, topk_ids, self.prepared,
-                   self.configs[tokens], output=output)
+                   config, output=output)
 
 
 class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
@@ -167,7 +163,7 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         tensors = tuple(getattr(layer, name) for name in names)
         if self.prepared is not None and self.prepared.is_current(tensors):
             return
-        selected = common.get_config(_problem(1), use_shuffle=False, solution_type=None)
+        selected = common.shared_config(_problem(1), use_shuffle=False, solution_type=None)
         self.prepared = common.prepare_weights(*tensors, selected).copy_into(tensors)
         from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
@@ -183,7 +179,6 @@ class Qwen4ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             routing_tables=layer._expert_routing_tables(),
         )
         self.moe_kernel.fused_experts.prepared = self.prepared
-        self.moe_kernel.fused_experts.configs = {1: selected}
         logger.info_once("Using Qwen4 HCU AITER channel-FP8 MoE with canonical weights")
 
 

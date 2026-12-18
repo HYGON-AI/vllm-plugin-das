@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 from vllm import envs
@@ -13,6 +15,12 @@ from .extension import get_lightop_norm
 
 
 _LIGHTOP_RMS_NORM_MIN_WIDTH = 64
+
+
+@lru_cache(maxsize=None)
+def _is_gfx936(device: torch.device) -> bool:
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
 
 def _rms_norm_impl(
@@ -113,6 +121,10 @@ class HcuRMSNorm(RMSNorm):
             residual.shape != x.shape
             or residual.dtype != x.dtype
             or not residual.is_contiguous()
+            # gfx936 LightOp's general BF16 fused kernel rounds the residual
+            # differently from Core. Keep the two verified specialized widths.
+            or (x.dtype == torch.bfloat16 and self.hidden_size not in (4096, 8192)
+                and _is_gfx936(x.device))
         ):
             return False
         return True

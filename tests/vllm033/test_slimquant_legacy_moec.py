@@ -87,7 +87,10 @@ def test_vendor_version_and_source_pin(monkeypatch, tmp_path, changed):
 def fake_host(monkeypatch, *, available=True, correct_family=True):
     family = object()
     calls = []
-    selected = SimpleNamespace(solution_type=family if correct_family else object())
+    selected = SimpleNamespace(
+        solution_type=family if correct_family else object(), quant_type="W4A8",
+        config={"MODE": 1}, need_shuffle=True, need_shuffle_scale=False,
+    )
 
     def get_config(**kwargs):
         calls.append(("config", kwargs))
@@ -135,7 +138,8 @@ def test_raw_checkpoint_scales_and_char_container_are_preserved(monkeypatch):
     assert options["use_weight_shuffle"] is True
     assert options["output_dtype"] == torch.bfloat16
     count = sum(call[0] == "config" for call in calls)
-    provider.config(8)
+    other = bridge.LegacyMoeC(layer)
+    assert other.config(8) is provider.config(8)
     assert sum(call[0] == "config" for call in calls) == count
     for tokens in (0, 16385):
         with pytest.raises(ValueError, match="1..16384"):

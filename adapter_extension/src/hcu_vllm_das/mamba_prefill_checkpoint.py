@@ -26,6 +26,7 @@ from .environment import (
     mamba_prefill_checkpoint_backend,
     mamba_prefill_checkpoint_enabled,
 )
+from .gdn_backend import matches_aiter_checkpoint_signature
 
 logger = logging.getLogger(__name__)
 
@@ -38,75 +39,10 @@ _ACTIVE_GDN: ContextVar[GDNCheckpointContext | None] = ContextVar(
 )
 
 _AITER_CHECKPOINT_MODULES = ("aiter.ops.fla", "aiter_kernel.ops.fla")
-_AITER_CHECKPOINT_POSITIONAL = (
-    "k",
-    "w",
-    "u",
-    "g",
-    "gk",
-    "initial_state",
-    "initial_state_indices",
-    "output_final_state",
-    "chunk_size",
-    "save_new_value",
-    "cu_seqlens",
-    "chunk_indices",
-    "chunk_offsets",
-    "use_exp2",
-    "transpose_state_layout",
-    "kernel_cfg",
-    "checkpoint_state",
-    "checkpoint_offsets",
-    "checkpoint_state_indices",
-    "null_state_index",
-)
-_AITER_CHECKPOINT_DEFAULTS = {
-    "g": None,
-    "gk": None,
-    "initial_state": None,
-    "initial_state_indices": None,
-    "output_final_state": True,
-    "chunk_size": 64,
-    "save_new_value": True,
-    "cu_seqlens": None,
-    "chunk_indices": None,
-    "chunk_offsets": None,
-    "use_exp2": False,
-    "transpose_state_layout": True,
-    "kernel_cfg": None,
-    "checkpoint_state": None,
-    "checkpoint_offsets": None,
-    "checkpoint_state_indices": None,
-    "null_state_index": -1,
-}
 
 
 def enabled() -> bool:
     return mamba_prefill_checkpoint_enabled()
-
-
-def _matches_aiter_checkpoint_signature(kernel: object) -> bool:
-    if not callable(kernel):
-        return False
-    try:
-        signature = inspect.signature(kernel)
-    except (TypeError, ValueError):
-        return False
-    params = tuple(signature.parameters.values())
-    if tuple(param.name for param in params) != _AITER_CHECKPOINT_POSITIONAL:
-        return False
-    for param in params:
-        if param.kind not in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
-            return False
-        if param.name in _AITER_CHECKPOINT_DEFAULTS:
-            if param.default != _AITER_CHECKPOINT_DEFAULTS[param.name]:
-                return False
-        elif param.default is not inspect.Parameter.empty:
-            return False
-    return True
 
 
 @functools.lru_cache(maxsize=1)
@@ -121,13 +57,15 @@ def aiter_checkpoint_kernel():
         try:
             module = importlib.import_module(module_name)
         except ModuleNotFoundError as exc:
-            if exc.name is None or not module_name.startswith(exc.name):
+            if not exc.name or not (
+                exc.name == module_name or module_name.startswith(exc.name + ".")
+            ):
                 raise
             continue
         kernel = getattr(
             module, "chunk_gated_delta_rule_fwd_vllm_hip_blockdim64", None
         )
-        if _matches_aiter_checkpoint_signature(kernel):
+        if matches_aiter_checkpoint_signature(kernel):
             return kernel
         # Installed package exists but lacks the checkpoint ABI.
         return None
@@ -454,6 +392,8 @@ def _slice_prefill_checkpoint(checkpoint, count: int):
 
 def patch_gdn(module=None) -> bool:
     """Enable HCU GDN internal prefill checkpoints without mutating Core files."""
+    from .gdn_conv1d import install_checkpoint_wrapper
+
     if module is None:
         module = importlib.import_module(GDN_TARGET_MODULE)
     layer_cls = module.QwenGatedDeltaNetAttention
@@ -564,10 +504,10 @@ def patch_gdn(module=None) -> bool:
         context.exported = True
         return result
 
+    install_checkpoint_wrapper(module, original_conv, conv)
     layer_cls.get_prefill_checkpoint_alignment = get_alignment
     layer_cls.get_kv_cache_spec = get_spec
     layer_cls._forward_core = core
-    module.causal_conv1d_fn = conv
     module.fla_chunk_gated_delta_rule = chunk
     setattr(layer_cls, _MARKER, True)
     return True
