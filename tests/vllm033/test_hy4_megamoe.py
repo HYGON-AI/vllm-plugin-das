@@ -182,16 +182,28 @@ def test_w4_without_r16_requires_hangfix(monkeypatch):
     assert validate_config(cfg, moe, w4a8=True) is False
 
 
-@pytest.mark.parametrize('hangfix,budget,expected', [
-    ('1', 65536, 2560), ('1', 40960, 2560), ('1', 4096, 256), ('0', 65536, 4096),
+@pytest.mark.parametrize('hangfix,budget,additional,expected', [
+    ('1', 65536, {}, 2560), ('1', 40960, {}, 2560),
+    ('1', 4096, {}, 256), ('0', 65536, {}, 4096),
+    ('1', 49152, object(), 2560),
+    ('1', 49152, {'hy4_megamoe_prefill_max_rows': 3072}, 3072),
+    ('1', 40960, {'hy4_megamoe_prefill_max_rows': 3072}, 2560),
+    ('1', 49152, {'hy4_megamoe_prefill_max_rows': 4097}, None),
+    ('1', 49152, {'hy4_megamoe_prefill_max_rows': 3073}, None),
 ])
-def test_hangfix_workspace_preserves_kv_headroom_without_reducing_budget(monkeypatch, hangfix, budget, expected):
+def test_hangfix_workspace_preserves_kv_headroom_without_reducing_budget(
+        monkeypatch, hangfix, budget, additional, expected):
     from hcu_vllm_das.moe import hy4_megamoe_method as methods
-    cfg = NS(scheduler_config=NS(max_num_batched_tokens=budget))
+    cfg = NS(scheduler_config=NS(max_num_batched_tokens=budget),
+             additional_config=additional)
     monkeypatch.setattr(methods, 'get_current_vllm_config', lambda: cfg)
     monkeypatch.setattr(methods, 'validate_config', lambda *a, **kw: False)
     monkeypatch.setattr(methods, 'provider', lambda **kw: NS())
     monkeypatch.setenv('W4A8_HANG_FIX', hangfix)
+    if expected is None:
+        with pytest.raises(ValueError, match='hy4_megamoe_prefill_max_rows'):
+            methods.HcuHY4W4A8MegaMoEMethod(None, None, NS(), 'model.layers.3')
+        return
     method = methods.HcuHY4W4A8MegaMoEMethod(None, None, NS(), 'model.layers.3')
     assert method.buffer_capacity == expected
     assert cfg.scheduler_config.max_num_batched_tokens == budget

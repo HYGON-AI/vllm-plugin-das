@@ -92,22 +92,24 @@ def _snapshot_indexer_constructor():
             or op_disabled('hy4_prefill_workspace')):
         return native_init
     from vllm.config import get_current_vllm_config
-    from .pd_policy import DIRECT_MOONCAKE_MODULE, is_standard_dfly_pd
+    from .pd_policy import DIRECT_MOONCAKE_MODULE, is_standard_vl_target
 
     cfg = get_current_vllm_config()
-    if not is_standard_dfly_pd(cfg):
-        return native_init
     model, p = cfg.model_config, cfg.parallel_config
     transfer = cfg.kv_transfer_config
     mm = model.multimodal_config
     if (
-        not cfg.use_v2_model_runner or model.enforce_eager is not True
+        not is_standard_vl_target(model.hf_config)
+        or getattr(cfg.speculative_config, "method", None) != "dfly"
+        or not cfg.use_v2_model_runner or model.enforce_eager is not True
         or str(model.dtype) != 'torch.bfloat16' or cfg.compilation_config.mode != 0
         or mm is None or any(mm.get_limit_per_prompt(kind) != 0
                             for kind in ('image', 'video'))
-        or transfer.kv_role != 'kv_producer'
-        or transfer.kv_connector != 'MooncakeConnector'
-        or transfer.kv_connector_module_path != DIRECT_MOONCAKE_MODULE
+        or (transfer is not None and (
+            transfer.kv_role != 'kv_producer'
+            or transfer.kv_connector != 'MooncakeConnector'
+            or transfer.kv_connector_module_path != DIRECT_MOONCAKE_MODULE
+        ))
         or (p.tensor_parallel_size, p.pipeline_parallel_size,
             p.prefill_context_parallel_size, p.decode_context_parallel_size,
             p.data_parallel_size) != (1, 1, 16, 1, 1)

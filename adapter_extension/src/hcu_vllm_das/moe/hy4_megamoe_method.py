@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """HY4 MegaMoE admission and native 0.33 compressed-tensors loading."""
 import os
+from collections.abc import Mapping
 from types import MethodType
 
 import torch
@@ -116,9 +117,17 @@ class HY4MegaMoEMethodMixin(DSV41MegaMoEMethodMixin):
             rows = (cfg.scheduler_config.max_num_batched_tokens + 15) // 16
             # Hang-fix owns two native workspaces: at 4096 rows HY4 EP16
             # consumes 29.27 GiB/rank, starving the 88K KV cache at 0.70 util.
-            # Keep the normal 2560-row PCP tile; forward consensus chunks
-            # larger scheduler batches without changing their token budget.
-            limit = 2560 if os.getenv('W4A8_HANG_FIX') == '1' else 4096
+            # Keep the default 2560-row tile. A larger tile can avoid splitting
+            # a prefill step when the deployment has sufficient KV headroom.
+            limit = 4096
+            if os.getenv('W4A8_HANG_FIX') == '1':
+                limit = 2560
+                if isinstance(cfg.additional_config, Mapping):
+                    limit = cfg.additional_config.get('hy4_megamoe_prefill_max_rows', limit)
+                if type(limit) is not int or not 64 <= limit <= 4096 or limit % 64:
+                    raise ValueError(
+                        'hy4_megamoe_prefill_max_rows must be a multiple of 64 in [64, 4096]'
+                    )
             self.buffer_capacity = min(limit, ((rows + 63) // 64) * 64)
         else:
             self.buffer_capacity = 2560
