@@ -433,6 +433,8 @@ def apply_to_module(module: ModuleType) -> bool:
             "_log_gdn_backend_decision",
             hcu_log_gdn_backend_decision,
         )
+    from ._ck_gdn_prefill import install as install_ck_prefill
+    install_ck_prefill(qwen)
     setattr(qwen, _MARKER, True)
     return True
 
