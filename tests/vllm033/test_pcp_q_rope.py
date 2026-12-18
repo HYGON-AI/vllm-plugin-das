@@ -471,3 +471,32 @@ def test_layer_split_non_owner_copied_swa_metadata_excludes_short_extend(monkeyp
         assert calls == [("native", case == "owner_replay")]
         assert short_extend_calls == []
         assert pages.local_swa_write is None
+
+
+@pytest.mark.parametrize("rows", [257, 320])
+def test_packed_launch_uses_query_device_and_restores_caller(monkeypatch, rows):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    current = 0
+    streams = {0: "caller", 3: "non-default"}
+    launches = []
+
+    @contextmanager
+    def device(target):
+        nonlocal current
+        previous, current = current, target.index
+        try:
+            yield
+        finally:
+            current = previous
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value.side_effect = lambda *a, **kw: launches.append(
+        (current, streams[current]))
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(pcp_q_rope, "_packed_forward_kernel", kernel)
+    q = SimpleNamespace(shape=(rows, 8), device=torch.device("cuda:3"))
+    pcp_q_rope._packed_forward(q, object(), object())
+    kernel.__getitem__.assert_called_once_with((rows * 8,))
+    assert launches == [(3, "non-default")] and current == 0

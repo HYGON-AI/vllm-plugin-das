@@ -71,9 +71,10 @@ def _packed_forward_kernel(query, positions, table):
 
 
 def _packed_forward(query, positions, table):
-    _packed_forward_kernel[(query.shape[0] * 8,)](
-        query, positions, table, num_warps=4, enable_fp_fusion=False,
-    )
+    with torch.cuda.device(query.device):
+        _packed_forward_kernel[(query.shape[0] * 8,)](
+            query, positions, table, num_warps=4, enable_fp_fusion=False,
+        )
 
 
 def _probe_device(device):

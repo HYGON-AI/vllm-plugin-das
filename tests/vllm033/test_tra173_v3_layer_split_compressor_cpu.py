@@ -304,9 +304,12 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
     def test_ast_contract_no_inner_closures_and_no_top_level_import_changes(self):
         tree = ast.parse(LAYER_SPLIT_PATH.read_text(encoding="utf-8"))
         for node in tree.body:
-            if isinstance(node, ast.ImportFrom):
-                self.assertNotIn("adapter_api", node.module or "")
-                self.assertNotIn("compressor_gemm_triton", node.module or "")
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                prefix = (node.module or "") if isinstance(node, ast.ImportFrom) else ""
+                for alias in node.names:
+                    name = f"{prefix}.{alias.name}"
+                    self.assertNotIn("adapter_api", name)
+                    self.assertNotIn("compressor_gemm_triton", name)
 
         ls_cls = [
             n
