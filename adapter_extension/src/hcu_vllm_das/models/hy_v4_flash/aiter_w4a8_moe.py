@@ -7,6 +7,7 @@ from the exact CT reference; full-model qualification is required separately.
 """
 from types import SimpleNamespace
 import math
+import os
 
 import torch
 from vllm.logger import init_logger
@@ -136,6 +137,18 @@ def _split_gate_up(tensor, parts):
     return (tensor.view(experts, 2, parts, rows // (2 * parts), tail)
             .permute(2, 0, 1, 3, 4).contiguous()
             .view(parts, experts, rows // parts, tail))
+
+
+def _ep_prefill_supported(values, weights, ids):
+    # Short inputs use a different scale rounding path in the HIP quantizer.
+    return (
+        4096 <= values.shape[0] <= 8192
+        and ids.dtype == torch.int32
+        and values.is_contiguous() and weights.is_contiguous() and ids.is_contiguous()
+        and not os.getenv('WHICH_TO_TEST')
+        and os.getenv('AITER_PTQ_I8_BACKEND', 'auto') == 'auto'
+        and os.getenv('AITER_PTQ_I8_HIP_MAX_ELEMS', '25000000') == '25000000'
+    )
 
 
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
@@ -292,9 +305,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         # the temporary GPU weights or PreparedMoe's strong scale references.
         self._native_weights = None if raw_offload else (w1, w2)
         self._batched_tiles = None
+        self._prefill = None
         if (self._expert_parallel and self._use_packed_routes
                 and self.intermediate == self.hidden == 1536):
             device = w1.device
+            if (limit == 10.0 and self._partitions == 4 and experts == 128
+                    and self.moe.experts_per_token == 16 and w1.is_cuda
+                    and w1.dtype == w2.dtype == torch.int8):
+                props = torch.cuda.get_device_properties(device)
+                if (props.gcnArchName.split(':')[0], props.multi_processor_count) == ('gfx936', 80):
+                    from .ep_prefill import resolve_prefill
+
+                    self._prefill = resolve_prefill()
             local = torch.arange(528, dtype=torch.int32, device=device)
             local[512:] = -1
             offsets = torch.arange(4, dtype=torch.int32, device=device) * 128
@@ -413,6 +435,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         elif self._batched_tiles is not None and x.shape[0] in (6, 12, 24, 48, 96, 192):
             result = self._run_batched_tiles(values, weights, ids)
         elif self._expert_parallel:
+            if self._prefill is not None and _ep_prefill_supported(values, weights, ids):
+                result = self._prefill(self, layer, values, weights, ids)
+                if result is not None:
+                    return torch.where(active, result, 0)
             config = self._config_for_tokens(x.shape[0])
             scales = layer.w13_weight_scale.view(self._partitions, self._experts, -1, 1)
             # Sum local tiles in FP32. Core still owns the one cross-rank

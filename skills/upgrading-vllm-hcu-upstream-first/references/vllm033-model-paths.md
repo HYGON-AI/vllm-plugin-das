@@ -120,9 +120,19 @@ Test mixed and remote-only routing, partial and full padding and changed
 inputs during Graph replay. Report HumanEval at concurrency 64 and performance
 against TP4 separately. With fusions enabled, batches of 6, 12, 24, 48, 96
 or 192 token rows can run the four tiles in a single AITER call. Check
-the projection counts and the additional scale memory. Other sizes still
-make four calls. For the three-axis IndexPool path, verify interleaved
-position selection and exact BF16 and FP8 outputs before comparing speed.
+the projection counts and the additional scale memory. For the three-axis
+IndexPool path, verify interleaved position selection and exact BF16 and
+FP8 outputs before comparing speed.
+
+For 4096 through 8192 contiguous rows and a SwiGLU limit of 10, EP can
+share sorting and input quantization across all four tiles. Each tile still
+uses two AITER W4A8 GEMMs. Check for four `_local_act_quant` launches per
+routed layer on the prefill trace. This kernel rounds to BF16 before INT8
+quantization. Check both values and scales on local and masked rows. Keep
+the default AITER quantizer and disable tuning overrides for this test.
+If prequantized Marlin inputs are unavailable, the block sizes differ or
+the quantizer is overridden, expect the original per-tile AITER calls.
+Compare with the same TP4+EP4 profile and identical graph capture sizes.
 [Server and validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/716)
 
 ### Measuring 8K input and 1K output on gfx936 TP4

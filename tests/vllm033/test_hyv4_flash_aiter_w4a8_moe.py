@@ -363,3 +363,38 @@ def test_ep_batched_routes(rank):
         local = ids // 128 == rank
         assert torch.equal(group[local], (ids % 128 + tile * 128)[local])
         assert torch.equal(group[~local], padding.expand_as(ids)[~local])
+
+
+@pytest.mark.parametrize("rows, qualified", [
+    (96, False), (768, False), (4095, False), (4096, True), (4097, True),
+    (8192, True), (8193, False),
+])
+def test_ep_prefill_quantizer_boundary(monkeypatch, rows, qualified):
+    for key in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS", "WHICH_TO_TEST"):
+        monkeypatch.delenv(key, raising=False)
+    x = torch.empty(rows, 1536, dtype=torch.bfloat16, device="meta")
+    weights = torch.empty(rows, 16, device="meta")
+    ids = torch.empty(rows, 16, dtype=torch.int32, device="meta")
+    assert provider()._ep_prefill_supported(x, weights, ids) is qualified
+    for key, value in (("AITER_PTQ_I8_BACKEND", "hip"), ("AITER_PTQ_I8_BACKEND", "triton"),
+                       ("AITER_PTQ_I8_HIP_MAX_ELEMS", "70000000"), ("WHICH_TO_TEST", "1")):
+        monkeypatch.setenv(key, value)
+        assert not provider()._ep_prefill_supported(x, weights, ids)
+        monkeypatch.delenv(key)
+
+
+def test_ep_prefill_requires_contiguous_inputs(monkeypatch):
+    for key in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS", "WHICH_TO_TEST"):
+        monkeypatch.delenv(key, raising=False)
+    rows = 4096
+    x = torch.empty(rows, 1536, dtype=torch.bfloat16, device="meta")
+    weights = torch.empty(rows, 16, device="meta")
+    ids = torch.empty((16, rows), dtype=torch.int32).t()
+    assert not ids.is_contiguous()
+    check = provider()._ep_prefill_supported
+    assert not check(x, weights, ids)
+    ids = ids.contiguous()
+    assert check(x, weights, ids)
+    assert not check(x.t().contiguous().t(), weights, ids)
+    assert not check(x, weights.t().contiguous().t(), ids)
+    assert not check(x, weights, ids.long())
