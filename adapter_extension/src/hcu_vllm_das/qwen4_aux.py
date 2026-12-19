@@ -80,7 +80,7 @@ def _install_config():
         draft = self.draft_model_config.hf_config
         layers = (getattr(draft, "dflash_config", None) or {}).get("target_layer_ids")
         dspark = getattr(draft, "dspark_target_layer_ids", None)
-        key = (base, "hcu-qwen4-aux-v1", _source(self), layers, dspark)
+        key = (base, "hcu-qwen4-aux-v2", _source(self), layers, dspark)
         return sha256(repr(key).encode()).hexdigest()
 
     verify._hcu_qwen4_aux = True
@@ -239,17 +239,25 @@ def _forward(
 
     final = self.hyper_connection_mixer
     if pending is None:
-        _, sample, _ = final.mix(hidden)
+        multi, sample, _ = final.mix(hidden)
     else:
-        _, sample, _ = final.combine_and_mix(hidden, pending, injection)
+        multi, sample, _ = final.combine_and_mix(hidden, pending, injection)
     if mixed and len(self.layers) in selected:
         taps[len(self.layers)] = sample
     aux = [taps[i] for i in selected]
+    mtp_buffer = getattr(self, "_mtp_hidden_buffer", None)
     if sp:
-        # All auxiliary streams have the same width as the sampled stream.
-        packed = sp_all_gather(torch.cat([sample, *aux], dim=-1))[: positions.shape[-1]]
-        sample, *aux = packed.split(width, dim=-1)
+        streams = [sample, *aux]
+        if mtp_buffer is not None:
+            streams.append(multi)
+        packed = sp_all_gather(torch.cat(streams, dim=-1))[: positions.shape[-1]]
+        sample, *aux = packed.split([x.shape[-1] for x in streams], dim=-1)
+        if mtp_buffer is not None:
+            multi = aux.pop()
         sample = sample.contiguous()
+    # Native MTP reads the pre-mixer HC streams even when DFlash consumes taps.
+    if mtp_buffer is not None:
+        mtp_buffer[: multi.shape[0]].copy_(multi)
     return sample, aux
 
 
