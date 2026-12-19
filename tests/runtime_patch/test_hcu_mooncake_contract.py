@@ -661,6 +661,109 @@ def sender(mooncake):
     return worker, send, transfer
 
 
+@pytest.mark.parametrize("step5,remote_layers,cleanup,valid", [
+    (True, [0, 0], False, True),
+    (True, [0], False, False),
+    (True, [0, 0, 0], False, False),
+    (True, [0, 0, 92, 92], False, False),
+    (True, [0, 0, 92, 92], True, True),
+    (False, [0, 0, 92, 92], False, True),
+])
+def test_step5_full_stage_requires_every_kv_region(
+    mooncake, sender, step5, remote_layers, cleanup, valid,
+):
+    worker, entry, _ = sender
+    worker._step5_pd = step5
+    worker.pp_size, worker.pcp_size = (1 if step5 else 2), 1
+    worker._step5_aux = None
+    # Two occurrences of the same layer are the explicit K and V regions.
+    worker.kv_caches_base_addr = [1000, 1100]
+    worker.block_len_per_layer = worker.kv_block_len_per_layer = [16, 16]
+    worker.registered_layer_names *= 2
+    worker.registered_layer_indices = worker.registered_group_indices = [0, 0]
+    worker.num_blocks_per_layer = [4, 4]
+    count = len(remote_layers)
+    meta = _metadata(
+        mooncake, remote_tp_size=1, req_blocks={"d": ("x", [] if cleanup else [[2]])},
+        kv_caches_base_addr=[2000 + 100 * i for i in range(count)],
+        block_lens=[16] * count, kv_block_lens=[16] * count,
+        registered_layer_names=[f"model.layers.{i}.self_attn" for i in remote_layers],
+        registered_layer_indices=remote_layers, registered_group_indices=[0] * count,
+        num_blocks_per_layer=[4] * count,
+    )
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        sock = AsyncMock()
+        await worker.send_kv_to_decode(b"id", sock, meta)
+        response = msgspec.msgpack.decode(
+            sock.send_multipart.await_args.args[0][1], type=mooncake.MooncakeXferResponse
+        )
+        if not valid:
+            assert response.status == mooncake.MooncakeXferResponseStatus.ERROR
+            worker._send_blocks.assert_not_called()
+            assert not entry.sent_ranks and not worker.finished_sending_reqs
+        else:
+            assert response.ok_reqs == ["d"] and worker.finished_sending_reqs == {"p"}
+            if cleanup:
+                worker._send_blocks.assert_not_called()
+            else:
+                worker._send_blocks.assert_called_once_with(
+                    "127.0.0.1:1234", [1016, 1116], [2032, 2132], [16, 16]
+                )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("producer_layers,consumer_layers,valid", [
+    ([], [0], False), ([0], [0, 1], False), ([0, 1], [0], False),
+    ([0, 1], [1, 0], True), ([], [], True),
+])
+def test_step5_full_stage_requires_matching_dsa_layers(
+    mooncake, sender, producer_layers, consumer_layers, valid,
+):
+    worker, entry, _ = sender
+    worker._step5_pd = True
+    worker.pp_size = worker.pcp_size = 1
+    names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+    worker.registered_layer_names = names
+    worker.registered_layer_indices = [0, 1]
+    worker.registered_group_indices = [0, 0]
+    worker.kv_caches_base_addr = [1000, 1100]
+    worker.block_len_per_layer = worker.kv_block_len_per_layer = [16, 16]
+    worker.num_blocks_per_layer = [4, 4]
+    if producer_layers:
+        worker._step5_aux.indexers = {names[i]: object() for i in producer_layers}
+    else:
+        worker._step5_aux = None
+    meta = _metadata(
+        mooncake, remote_tp_size=1, req_blocks={"d": ("x", [[2]])},
+        kv_caches_base_addr=[2000, 2100], block_lens=[16, 16], kv_block_lens=[16, 16],
+        registered_layer_names=names, registered_layer_indices=[0, 1],
+        registered_group_indices=[0, 0], num_blocks_per_layer=[4, 4],
+        dsa_aux={"d": {names[i]: (0, 3000, 4, 4, 3100, 3200, 4, 1) for i in consumer_layers}},
+    )
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        sock = AsyncMock()
+        await worker.send_kv_to_decode(b"id", sock, meta)
+        response = msgspec.msgpack.decode(
+            sock.send_multipart.await_args.args[0][1], type=mooncake.MooncakeXferResponse
+        )
+        if valid:
+            assert response.ok_reqs == ["d"] and worker.finished_sending_reqs == {"p"}
+            worker._send_blocks.assert_called_once()
+        else:
+            assert response.status == mooncake.MooncakeXferResponseStatus.ERROR
+            worker._send_blocks.assert_not_called()
+            assert not entry.sent_ranks and not worker.finished_sending_reqs
+            if worker._step5_aux is not None:
+                worker._step5_aux.pin_source.assert_not_called()
+
+    asyncio.run(run())
+
+
 def test_send_does_not_count_a_repeated_consumer_twice(sender):
     worker, _, transfer = sender
 

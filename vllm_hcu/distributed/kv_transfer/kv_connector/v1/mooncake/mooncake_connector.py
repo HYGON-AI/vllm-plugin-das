@@ -2595,6 +2595,21 @@ class MooncakeConnectorWorker:
             meta.registered_group_indices,
             num_blocks_per_layer=meta.num_blocks_per_layer,
         )
+        if (
+            has_transfer_blocks and getattr(self, "_step5_pd", False)
+            and self.pp_size == 1 and self.pcp_size == 1
+        ):
+            # A full-stage producer must cover every consumer region. The
+            # PP alignment below intentionally drops consumer-only layers.
+            if not local_regions or len(local_regions) != len(remote_regions):
+                await reject_metadata("Step5 P/D KV region counts differ or are empty")
+                return
+            auxiliary = getattr(self, "_step5_aux", None)
+            indexers = auxiliary.indexers if auxiliary is not None else {}
+            for rid, (_, destinations) in meta.req_blocks.items():
+                if any(destinations) and indexers.keys() != meta.dsa_aux.get(rid, {}).keys():
+                    await reject_metadata("Step5 P/D DSA layer sets differ")
+                    return
         local_regions, remote_regions, align_err = _align_transfer_regions(
             local_regions, remote_regions
         )
