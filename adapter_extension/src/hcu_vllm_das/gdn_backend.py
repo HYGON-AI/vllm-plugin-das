@@ -361,6 +361,25 @@ def make_aiter_gdn_resolver(
     return resolve
 
 
+def _import_boltops_gdn(importer: Callable[[str], object]) -> object:
+    # GDN preflight runs before INT8 registration. Even a missing GDN
+    # export can leave boltops._version in sys.modules, bypassing the
+    # MiniMax verified loader on all subsequent imports.
+    if importer is importlib.import_module:
+        from .environment import gdn_master_enabled
+
+        if gdn_master_enabled():
+            from hcu_adapter.bridges.vllm import detect_hcu
+
+            device = detect_hcu()
+            if device.detected and device.architecture == "gfx936":
+                from .moe.minimax_int8_boltops import verified_imports
+
+                with verified_imports():
+                    return importer(_BOLTOPS_MODULE)
+    return importer(_BOLTOPS_MODULE)
+
+
 def make_boltops_gdn_resolver(
     name: str,
     importer: Callable[[str], object] = importlib.import_module,
@@ -375,7 +394,7 @@ def make_boltops_gdn_resolver(
         if resolved:
             return kernel
         try:
-            module = importer(_BOLTOPS_MODULE)
+            module = _import_boltops_gdn(importer)
         except ModuleNotFoundError as exc:
             if exc.name not in {"boltops", "boltops.fla", _BOLTOPS_MODULE}:
                 raise

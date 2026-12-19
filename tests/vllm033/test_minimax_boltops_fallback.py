@@ -1052,6 +1052,37 @@ def test_initial_import_and_two_layers_share_verified_source(lazy_package, monke
         owner.prepare()
 
 
+@pytest.mark.parametrize("arch,master,verified", [
+    ("gfx936", "1", True), ("gfx936", "0", False), ("gfx938", "1", False),
+])
+def test_gdn_preflight_before_int8_registration(
+    lazy_package, monkeypatch, arch, master, verified,
+):
+    from hcu_adapter.bridges import vllm as bridge
+    from hcu_vllm_das import gdn_backend
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(
+        detected=True, architecture=arch,
+    ))
+    root = lazy_package.parent
+    (root / "__init__.py").write_text("from . import _version\n")
+    (root / "_version.py").write_text("version = 'test'\n")
+    (root / "fla").mkdir()
+    (root / "fla" / "__init__.py").touch()
+    (root / "fla" / "gdn.py").touch()
+    # A missing optional kernel is a normal fallback, but importing its
+    # parent package must not poison the subsequent MiniMax binding.
+    gdn_backend.preflight_vendor_abis(["chunk_fwd_o"], backend=gdn_backend.BOLTOPS)
+    loader = sys.modules["boltops._version"].__loader__
+    assert isinstance(loader, owner._FrozenSourceLoader) is verified
+    assert owner._LAZY_IMPORTS not in sys.meta_path
+    if verified:
+        assert owner.prepare() is not None
+    else:
+        assert owner._discovery.cache_info().currsize == 0
+
+
 def test_registration_import_verifies_vendor_modules_before_prepare(lazy_package):
     from importlib import import_module
 
