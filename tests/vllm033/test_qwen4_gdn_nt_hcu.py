@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Replay a small GDN graph after growing the eager NT workspace."""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
+def test_gdn_nt_graph_survives_workspace_growth(monkeypatch, tmp_path):
+    from hcu_vllm_das import qwen4_new_kernels as kernels
+    from hcu_vllm_das.build_qwen4_gfx936 import build_library
+
+    assert torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936")
+    library = Path(kernels.__file__).parent / "_gfx936/libgdn_conv_ssm_mtp_nt_v1.so"
+    if not os.getenv("VLLM_HCU_GDN_NT_SSM_LIB"):
+        if not library.is_file():
+            library = tmp_path / library.name
+            build_library("gdn_conv_ssm_mtp_nt", library)
+        monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM_LIB", str(library))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM", "1")
+    monkeypatch.setattr(kernels, "_GDN_NT_WS_CACHE", {})
+    run = kernels._load_gdn_conv_ssm_mtp_nt()
+    assert run is not None
+    device = torch.device("cuda", torch.cuda.current_device())
+    hk, hv = 2, 4
+    width = (2 * hk + hv) * 128
+
+    def batch(rows):
+        def rand(*shape):
+            return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+        slots = torch.arange(rows, dtype=torch.int32, device=device)
+        return dict(
+            raw_qkv=rand(rows, width),
+            conv_state=rand(rows, width, 6),
+            conv_weight=rand(width, 4),
+            a=rand(rows, hv),
+            b=rand(rows, hv),
+            A_log=torch.zeros(hv, device=device),
+            dt_bias=torch.zeros(hv, device=device),
+            state_indices=slots.view(-1, 4),
+            cu_seqlens=torch.arange(0, rows + 1, 4, device=device, dtype=torch.int32),
+            num_accepted_tokens=torch.ones(rows // 4, device=device, dtype=torch.int32),
+            ssm_state=torch.zeros(rows, hv, 128, 128, device=device),
+            output_gate=rand(rows, hv, 128),
+            norm_weight=torch.ones(128, device=device),
+            out=rand(rows, hv, 128),
+        )
+
+    def pointers():
+        return tuple(t.data_ptr() for t in kernels._get_gdn_nt_workspace(device, 32, hk))
+
+    small = batch(32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(**small)
+    torch.cuda.current_stream().wait_stream(stream)
+    before = pointers()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(**small)
+    for rows in (32, 516):
+        run(**batch(rows))
+        assert pointers() == before
+        small["raw_qkv"].normal_()
+        expected = {key: value.clone() for key, value in small.items()}
+        run(**expected)
+        graph.replay()
+        for key in ("out", "conv_state", "ssm_state"):
+            torch.testing.assert_close(small[key], expected[key], rtol=0, atol=0)

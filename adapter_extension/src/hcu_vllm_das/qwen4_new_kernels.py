@@ -7,8 +7,11 @@ import functools
 import logging
 import os
 import sys
+from importlib import import_module
 
 import torch
+
+from .environment import qwen4_optional_ops_enabled
 
 try:  # route through vLLM's handler so install receipts land in serve.log
     from vllm.logger import init_logger
@@ -90,14 +93,23 @@ def _load_boltops_hc_combine_norm():
     is statistically inert (decode always falls back to Core, prefill's HC
     share is under this machine's run-to-run spread).
     """
-    if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") != "1":
         return None
-    try:
-        from boltops.generic.triton import hc_combine_norm as mod
-    except Exception as exc:
-        logger.warning("Failed to load boltops hc_combine_norm: %s", exc)
-        return None
-    if not hasattr(mod, "_hc_combine_norm_row_split"):
+    # New wheels export hc_combine_norm as a function, not a module.
+    for name in ("boltops.generic.triton.hc_combine", "boltops.generic.triton.hc_combine_norm"):
+        try:
+            mod = import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name == name:
+                continue
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Failed to load %s: %s", name, exc)
+            return None
+        if callable(vars(mod).get("_hc_combine_norm_row_split")):
+            break
+    else:
         logger.warning("boltops hc_combine_norm has no row-split (v4) kernel")
         return None
     logger.info(
@@ -107,20 +119,38 @@ def _load_boltops_hc_combine_norm():
     return mod
 
 
+_HC_NORM_FACTOR = "VLLM_HCU_HC_COMBINE_NORM_PROVIDER"
+
+
+def _hc_norm_min_rows(mod):
+    # On gfx936 v4 loses at 256 rows and wins from 320 rows.
+    return max(
+        int(getattr(mod, "_MIN_ROW_TOKENS", 256)),
+        int(os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")),
+    )
+
+
+def _hc_norm_provider():
+    mod = _load_boltops_hc_combine_norm()
+    return "core" if mod is None else f"{mod.__name__}:{_hc_norm_min_rows(mod)}"
+
+
+def _resolve_hc_norm():
+    from vllm import envs
+
+    owner = envs.environment_variables.setdefault(_HC_NORM_FACTOR, _hc_norm_provider)
+    if owner is not _hc_norm_provider:
+        raise RuntimeError("HC norm compile factor already has another owner")
+    return _load_boltops_hc_combine_norm()
+
+
 def _build_hc_combine_norm_dispatch(mod, orig):
     """Opaque op that picks boltops v4 for large rows and the Core kernel otherwise.
 
     The N threshold is evaluated inside the op so torch.compile sees a single
     opaque call instead of a SymInt branch in model code.
     """
-    min_rows = int(getattr(mod, "_MIN_ROW_TOKENS", 256))
-    # Measured on BW gfx936 (real dims, inside CUDA graph): v4 loses 9% at
-    # N=256 (0.91x) and only wins from 320 up (1.13x-1.25x), so the vendor
-    # 256 floor is raised unless the operator overrides it.
-    min_rows = max(
-        min_rows,
-        int(os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")),
-    )
+    min_rows = _hc_norm_min_rows(mod)
     split_supported = getattr(mod, "_split_supported", None)
     row_split = mod._hc_combine_norm_row_split
 
@@ -190,9 +220,7 @@ def install_hc_combine_norm_boltops() -> None:
     importing module (`hyperconnection`) are rebound here, and the Core kernel
     stays the fallback for every shape v4 does not support (decode included).
     """
-    if os.environ.get("VLLM_HCU_HC_COMBINE_BOLTOPS", "1") == "0":
-        return
-    mod = _load_boltops_hc_combine_norm()
+    mod = _resolve_hc_norm()
     if mod is None:
         return
     import vllm.models.qwen4_exp.amd.hyperconnection as hc_conn
@@ -228,26 +256,29 @@ def install_hc_combine_norm_boltops() -> None:
     logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
 
 
-_GDN_NT_WS_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# HIP graphs embed both data_ptr values. Never replace or evict a live
+# allocation on growth. Geometric buckets bound retained rows to <2x the
+# largest bucket, even if every intermediate request size is observed.
+_GDN_NT_WS_CACHE: dict[tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_gdn_nt_workspace(
     device: torch.device, L: int, HK: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = device.index if device.index is not None else 0
-    key = (dev_idx, HK)
-    cap_l = max(512, L)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    cap_l = 1 << (max(512, L) - 1).bit_length()
+    key = (device, HK, cap_l)
     cached = _GDN_NT_WS_CACHE.get(key)
-    if cached is not None and cached[0].size(0) >= cap_l:
-        return cached[0][:L], cached[1][:L]
-    ws_q = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
-    ws_k = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
-    _GDN_NT_WS_CACHE[key] = (ws_q, ws_k)
-    return ws_q[:L], ws_k[:L]
+    if cached is None:
+        ws_q = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
+        ws_k = torch.empty_like(ws_q)
+        cached = _GDN_NT_WS_CACHE.setdefault(key, (ws_q, ws_k))
+    return cached[0][:L], cached[1][:L]
 
 
 def _load_gdn_conv_ssm_mtp_nt():
-    if os.environ.get("VLLM_HCU_GDN_NT_SSM", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_GDN_NT_SSM", "1") == "0":
         return None
     import ctypes
     import math
@@ -417,12 +448,13 @@ def _load_gdn_conv_ssm_mtp_nt():
         return out
 
     logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
+    fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt = True
     return fused_gdn_conv_ssm_mtp_nt_decode
 
 
 @functools.lru_cache(maxsize=1)
 def _load_gdn_conv_ssm_mtp_decode():
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
         return None
     nt_fn = _load_gdn_conv_ssm_mtp_nt()
     if nt_fn is not None:
@@ -442,6 +474,42 @@ def _load_gdn_conv_ssm_mtp_decode():
     return fused_gdn_conv_ssm_mtp_decode
 
 
+_GDN_FACTOR = "VLLM_HCU_QWEN4_GDN_DECODE_PROVIDER"
+
+
+def _explicit_triton_decode() -> bool:
+    from .gdn_aiter import TRITON, requested_decode_backend
+
+    # Core can also select Triton as its implicit ROCm fallback. Only an
+    # explicit user selection vetoes the optional Qwen4 replacement.
+    return (
+        os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() == TRITON
+        or requested_decode_backend() == TRITON
+    )
+
+
+def _selected_gdn_decode():
+    if _explicit_triton_decode():
+        return None
+    return _load_gdn_conv_ssm_mtp_decode()
+
+
+def _gdn_provider():
+    fn = _selected_gdn_decode()
+    if fn is None:
+        return "core"
+    return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
+
+
+def _resolve_gdn_decode():
+    from vllm import envs
+
+    owner = envs.environment_variables.setdefault(_GDN_FACTOR, _gdn_provider)
+    if owner is not _gdn_provider:
+        raise RuntimeError("GDN decode compile factor already has another owner")
+    return _selected_gdn_decode()
+
+
 def install_gdn_conv_ssm_mtp_decode() -> None:
     """Patch QwenGatedDeltaNetAttention to use 3-stage fused HIP MTP decode.
 
@@ -449,9 +517,7 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     (eliminating separate causal_conv1d_update, hcu-aiter SSM, and RMSNormGated)
     while leaving prefill (hcu-ck / hcu-aiter) and mixed batches untouched.
     """
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_GDN_DECODE", "1") == "0":
-        return
-    fused_fn = _load_gdn_conv_ssm_mtp_decode()
+    fused_fn = _resolve_gdn_decode()
     if fused_fn is None:
         return
 
@@ -486,16 +552,24 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         )
 
     @functools.wraps(orig_init)
-    def patched_init(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        if _supports_layer(self):
+    def patched_init(self, config, *args, **kwargs):
+        orig_init(self, config, *args, **kwargs)
+        # Qwen3.5 shares this Core class, including the non-interleaved layout.
+        if (
+            getattr(config, "model_type", None) in (
+                "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
+            )
+            and not _explicit_triton_decode()
+            and _supports_layer(self)
+        ):
             self.enable_fused_gdn_spec_decode = True
             self._hcu_fused_gdn_mtp_enabled = True
-            if torch.cuda.is_available():
+            if getattr(fused_fn, "_hcu_nt", False) is True and torch.cuda.is_available():
+                # Match the local QKV shard used by the NT custom op.
                 _get_gdn_nt_workspace(
                     torch.device("cuda", torch.cuda.current_device()),
                     512,
-                    int(self.num_k_heads),
+                    self.num_k_heads // self.tp_size,
                 )
         else:
             self._hcu_fused_gdn_mtp_enabled = False
@@ -643,10 +717,66 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
     logger.info("Qwen4 patched QwenGatedDeltaNetAttention -> gdn_conv_ssm_mtp_decode")
 
 
+def _hc_tp1_active() -> bool:
+    # Hooks can be installed before distributed initialization. HC projections
+    # are replicated, so check the live TP group inside the opaque op.
+    from vllm.distributed import parallel_state
+
+    return (
+        parallel_state.model_parallel_is_initialized()
+        and parallel_state.get_tensor_model_parallel_world_size() == 1
+    )
+
+
+def _bolt_hc_eligible(hidden, block, injection, norm, down, up, *, with_inj):
+    # The Triton kernels take row strides for the block and previous injection,
+    # but assume unit inner stride. Core pads the merged 256+4 projection to 272.
+    rows = hidden.size(0)
+    return (
+        hidden.is_cuda
+        and 4 <= rows <= 10240
+        and _hc_tp1_active()
+        and hidden.shape == (rows, 8192)
+        and block.shape == (rows, 2048)
+        and injection.shape == (rows, 4)
+        and norm.numel() in (2048, 8192)
+        and down.shape == (272 if with_inj else 256, 8192)
+        and up.shape == (8192, 256)
+        and block.stride(1) == injection.stride(1) == 1
+        and all(t.is_contiguous() for t in (hidden, norm, down, up))
+        and all(t.device == hidden.device and t.dtype == torch.bfloat16
+                for t in (hidden, block, injection, norm, down, up))
+    )
+
+
+def _load_bolt_hc_mix():
+    from importlib import import_module
+    from inspect import signature
+
+    if not qwen4_optional_ops_enabled() or not torch.cuda.is_available():
+        return None
+    arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
+                   "gcnArchName", "").split(":")[0]
+    if arch != "gfx936":
+        return None
+    try:
+        mod = import_module("boltops.generic.triton.hc_combine")
+        combine = vars(mod)["hc_combine_and_mix"]
+        signature(combine).bind(*([None] * 6), eps=1e-6, use_combine=True)
+    except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("BoltOPs hc_combine_and_mix unavailable: %s", exc)
+        return None
+    # Leave the first layer's standalone mix on Core; its hidden output aliases
+    # the input and has a different contract from combine_and_mix.
+    return combine, None
+
+
 @functools.lru_cache(maxsize=1)
 def _load_hc_combine_mix_tp1():
-    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
+    if not qwen4_optional_ops_enabled() or os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
         return None
+    if os.environ.get("VLLM_HCU_QWEN4_HC_TP1") == "boltops":
+        return _load_bolt_hc_mix()
     kdir = os.environ.get(
         "VLLM_HCU_HC_TP1_DIR",
         os.path.join(_NEW_KERNEL_ROOT, "hc_combine_mix_tp1"),
@@ -671,7 +801,18 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     min_batch_rows = int(os.environ.get("VLLM_HCU_HC_TP1_MIN_BATCH_ROWS", "128"))
 
     def _use_hc_tp1(rows: int) -> bool:
-        return rows == 1 or (min_batch_rows <= rows <= max_rows)
+        return (
+            hc_mix_tp1 is not None
+            and (rows == 1 or min_batch_rows <= rows <= max_rows)
+            and _hc_tp1_active()
+        )
+
+    def _use_combine(hidden, block, injection, norm, down, up, *, with_inj):
+        if hc_mix_tp1 is None:
+            return _bolt_hc_eligible(hidden, block, injection, norm, down, up,
+                                     with_inj=with_inj)
+        return (_use_hc_tp1(hidden.size(0)) and hidden.is_cuda
+                and hidden.dtype == torch.bfloat16)
 
     if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
         torch.ops.hcu_das_qwen4, "hc_combine_and_mix_with_inj"
@@ -690,8 +831,8 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             w_up: torch.Tensor,
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            rows = hidden_states.size(0)
-            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_combine(hidden_states, prev_block_output, prev_injection,
+                            norm_weight, w_down_inject, w_up, with_inj=True):
                 out_h, out_blk, out_inj = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -744,8 +885,8 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
             w_up: torch.Tensor,
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            rows = hidden_states.size(0)
-            if _use_hc_tp1(rows) and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            if _use_combine(hidden_states, prev_block_output, prev_injection,
+                            norm_weight, w_down, w_up, with_inj=False):
                 out_h, out_blk, _ = hc_combine_and_mix_tp1(
                     prev_block_output,
                     hidden_states,
@@ -874,15 +1015,32 @@ def _build_hc_tp1_ops(hc_combine_and_mix_tp1, hc_mix_tp1):
     )
 
 
+def _bolt_hc_mix_enabled():
+    loaded = _load_hc_combine_mix_tp1()
+    return loaded is not None and loaded[1] is None
+
+
 def install_hc_combine_mix_tp1() -> None:
-    """Patch GatedResidual.combine_and_mix & mix to use pure-HIP hc_combine_mix_tp1 for decode
-    (T <= 256) and seamlessly keep BoltOPs v4 / Core for prefill (T > 256).
+    """Select a Qwen4 TP1 backend before graph capture.
+
+    VLLM_HCU_QWEN4_HC_TP1=boltops uses BoltOPs combine_and_mix on gfx936
+    for eligible BF16 batches of 4..10240 rows, leaving standalone mix on
+    Core. Set 0 to disable this patch; the default retains HIP decode.
     """
     if os.environ.get("VLLM_HCU_QWEN4_HC_TP1", "1") == "0":
         return
     loaded = _load_hc_combine_mix_tp1()
     if loaded is None:
         return
+    if _bolt_hc_mix_enabled():
+        from vllm import envs
+
+        # AOT must not restore these custom ops when the backend is disabled.
+        owner = envs.environment_variables.setdefault(
+            "VLLM_HCU_BOLTOPS_HC_MIX_ENABLED", _bolt_hc_mix_enabled
+        )
+        if owner is not _bolt_hc_mix_enabled:
+            raise RuntimeError("BoltOPs HC mix compile factor already has another owner")
     from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
     if getattr(GatedResidual.combine_and_mix, "_hcu_hc_tp1", False):
@@ -976,6 +1134,9 @@ def install_hc_combine_mix_tp1() -> None:
     fused_combine_and_mix._hcu_hc_tp1 = True
     fused_mix._hcu_hc_tp1 = True
     GatedResidual.combine_and_mix = fused_combine_and_mix
+    if hc_mix_tp1 is None:
+        logger.info("Qwen4 enabled BoltOPs hc_combine_and_mix on gfx936")
+        return
     GatedResidual.mix = fused_mix
     logger.info("Qwen4 patched GatedResidual -> hc_combine_mix_tp1 + boltops v4 full-range dispatch")
 

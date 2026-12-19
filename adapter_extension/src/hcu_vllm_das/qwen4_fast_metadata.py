@@ -12,6 +12,8 @@ from pathlib import Path
 
 import torch
 
+from .environment import qwen4_optional_ops_enabled
+
 logger = logging.getLogger("vllm.hcu_das_fast_metadata")
 
 
@@ -26,6 +28,8 @@ def _default_lib_path() -> Path:
 
 @functools.lru_cache(maxsize=1)
 def _load_fast_metadata_lib():
+    if not qwen4_optional_ops_enabled():
+        return None
     if os.environ.get("VLLM_HCU_FAST_METADATA", "1") == "0":
         return None
     lib_path = _default_lib_path()

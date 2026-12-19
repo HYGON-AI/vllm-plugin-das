@@ -386,8 +386,7 @@ def _patch_amd_model(model_module: ModuleType) -> bool:
                 ngram_context,
                 first.layer_name,
             )
-        return orig_forward(
-            self,
+        return self._hcu_pre_ple_forward(
             input_ids,
             positions,
             intermediate_tensors,
@@ -398,6 +397,8 @@ def _patch_amd_model(model_module: ModuleType) -> bool:
         )
 
     model_cls.__init__ = hcu_init
+    # Keep the replaced method out of the AOT-serialized forward closure.
+    model_cls._hcu_pre_ple_forward = orig_forward
     model_cls.forward = hcu_forward
     setattr(model_module, _MODEL_MARKER, True)
     return True

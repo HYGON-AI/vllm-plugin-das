@@ -8,14 +8,138 @@ import pytest
 import torch
 
 
+def test_stable_prefix_scope_and_fake(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hcu_vllm_das import qwen4_stable_prefix as stable
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, cache_dtype="fp8_e5m2"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(
+            model_type="qwen4_exp_text", hidden_size=2048, num_attention_heads=16,
+            num_key_value_heads=2, num_experts=256,
+        )),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    device = SimpleNamespace(gcnArchName="gfx936:sramecc+")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+    monkeypatch.delenv("VLLM_HCU_QWEN4_STABLE_PREFIX", raising=False)
+    assert not stable.eligible(config)
+    monkeypatch.setenv("VLLM_HCU_QWEN4_STABLE_PREFIX", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not stable.eligible(config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert stable.eligible(config)
+    for owner, key, value in (
+        (device, "gcnArchName", "gfx938"),
+        (config.parallel_config, "tensor_parallel_size", 2),
+        (config.cache_config, "enable_prefix_caching", False),
+        (config.model_config.hf_text_config, "num_attention_heads", 8),
+        (config.model_config.hf_text_config, "model_type", "other"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, key, value)
+            assert not stable.eligible(config)
+    with FakeTensorMode():
+        weight = torch.empty(128, 64, dtype=torch.bfloat16)
+        for rows in (0, 4, 64):
+            x = torch.empty(rows, 64, dtype=torch.bfloat16)
+            out = stable.stable_proj(x, weight, None)
+            assert out.shape == (rows, 128) and out.dtype == x.dtype
+
+
+def test_qsa_legacy_selector_preserves_abi():
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    cache = SimpleNamespace(cache_dtype="fp8_e5m2", enable_prefix_caching=True)
+
+    def legacy(*, out):
+        return out
+
+    with pytest.warns(RuntimeWarning, match="deterministic QSA"):
+        assert provider._prefix_selector(legacy, cache) is legacy
+    cache.enable_prefix_caching = False
+    assert provider._prefix_selector(legacy, cache) is legacy
+
+
+@pytest.mark.parametrize("wrapper,native", [(True, True), (True, False), (False, True), (True, None)])
+def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    prepare = Mock()
+    modules = {
+        "flash_attn": SimpleNamespace(qsa_prepare_fp8_func=prepare if wrapper else None),
+        "flash_attn.flash_attn_interface": SimpleNamespace(
+            # Mock fabricates a callable on arbitrary attribute access.
+            flash_attn_cuda=Mock() if native is None else SimpleNamespace(
+                qsa_prepare_fp8=Mock() if native else None
+            )
+        ),
+    }
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
+    monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+    load = provider._load_e5m2_fused_prepare.__wrapped__
+    assert load() is (prepare if wrapper and native else None)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "0")
+    assert load() is None
+    prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["wrapper", "native"])
+def test_flash_prepare_rejects_cached_missing(monkeypatch, missing):
+    from hcu_adapter._base import Missing
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    stub = Missing("qsa_prepare_fp8", "flash_attn")
+    wrapper = SimpleNamespace(qsa_prepare_fp8_func=stub if missing == "wrapper" else len)
+    native = SimpleNamespace(qsa_prepare_fp8=stub if missing == "native" else id)
+    modules = {
+        "flash_attn": wrapper,
+        "flash_attn.flash_attn_interface": SimpleNamespace(flash_attn_cuda=native),
+    }
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
+    monkeypatch.setattr(provider, "import_module", modules.__getitem__)
+    assert provider._load_e5m2_fused_prepare.__wrapped__() is None
+
+
+def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm import envs
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    config = SimpleNamespace(compute_hash=lambda: "same-model")
+    key = provider._QSA_PREPARE_FACTOR
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
+    monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    # Identical switch, but one wheel lacks the native op.
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: None)
+    assert provider._resolve_e5m2_prepare() is None
+    assert envs.compile_factors()[key] is False
+    unfused = aot_compile_hash_factors(config)
+    prepare = Mock()
+    monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: prepare)
+    assert provider._resolve_e5m2_prepare() is prepare
+    assert envs.compile_factors()[key] is True
+    assert aot_compile_hash_factors(config) != unfused
+    envs.environment_variables[key] = lambda: False
+    with pytest.raises(RuntimeError, match="another owner"):
+        provider._resolve_e5m2_prepare()
+
+
 @pytest.fixture(autouse=True)
 def restore_qsa_installation(monkeypatch):
     from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm import envs
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
+        (provider.QSAIndexer, '_fused_prepare'),
         (provider.QSAIndexer, '_select'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
@@ -38,9 +162,10 @@ def restore_qsa_installation(monkeypatch):
     ("fp8_e5m2", "gfx936"),
     ("fp8_e4m3", "gfx938"),
 ])
+@pytest.mark.parametrize("stable", [False, True])
 def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
-    cache_dtype, arch,
+    cache_dtype, arch, stable,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
@@ -55,7 +180,11 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
     reader = Mock()
     writer = Mock()
-    monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (select, reader))
+
+    def selector(*args, deterministic=False, **kwargs):
+        return select(*args, deterministic=deterministic, **kwargs)
+
+    monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (selector, reader))
     monkeypatch.setattr(provider, "reshape_and_cache_e5m2", writer)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -93,10 +222,19 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     core_writer = Mock()
     monkeypatch.setattr(implementation, "do_kv_cache_update", core_writer)
     provider.install()
-    cache_config = SimpleNamespace(cache_dtype=cache_dtype, block_size=16)
+    monkeypatch.setenv("VLLM_HCU_QWEN4_STABLE_PREFIX", str(int(stable)))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cache_config = SimpleNamespace(
+        cache_dtype=cache_dtype, block_size=16, enable_prefix_caching=True,
+    )
     compilation_config = SimpleNamespace(static_forward_context={})
     vllm_config = SimpleNamespace(
         cache_config=cache_config, compilation_config=compilation_config,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(
+            model_type="qwen4_moe_text", hidden_size=2048, num_attention_heads=16,
+            num_key_value_heads=2, num_experts=256,
+        )),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
         num_speculative_tokens=num_speculative_tokens,
     )
     layer = SimpleNamespace()
@@ -136,6 +274,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert indexer._select(layer.indexer, index_query, side, idx) is idx
     assert select.call_args.args[2] is compressed_pages
     assert select.call_args.kwargs["out"] is idx
+    active = stable and cache_dtype == "fp8_e5m2"
+    assert getattr(layer.indexer, "_hcu_stable_prefix", False) is active
+    assert select.call_args.kwargs["deterministic"] is active
     indexer._select(SimpleNamespace(), index_query, side, idx)
     original_select.assert_called_once()
 
@@ -177,21 +318,28 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert reader.call_args.args[3].shape == idx.shape
 
     # The native FP8 G12 path preserves the real eight Q heads and scales.
+    monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", "1")
     main.max_seq_len = 2144
     main.max_query_len = 512
     side.num_prefill_tokens = 512
     layer.indexer._metadata = lambda: (side, side)
     layer.topk_indices_buffer = torch.zeros((512, 2051), dtype=torch.int32)
-    query = torch.ones((512, 8, 256), dtype=torch.bfloat16)
+    query = torch.ones((512, 16 if active else 8, 256), dtype=torch.bfloat16)
     output = torch.empty_like(query)
     requests = torch.zeros(512, dtype=torch.int32)
     main.num_actual_tokens = 512
     kv = torch.zeros((2, 1, 16, 512), dtype=torch.uint8)
     reader.side_effect = lambda q, *args, out, **kwargs: out.copy_(q)
+    reader.reset_mock()
     implementation.forward_qsa(
         layer.impl, layer, query, None, None, kv, main, output, requests,
     )
     sent = reader.call_args.args[0]
+    if active:
+        assert reader.call_count == 8
+        assert all(call.args[0].shape == (64, 16, 256) for call in reader.call_args_list)
+        torch.testing.assert_close(output, query, rtol=0, atol=0)
+        return
     assert sent.shape[1] == 12
     torch.testing.assert_close(output, query, rtol=0, atol=0)
     assert not sent[:, 8:].count_nonzero()
@@ -302,3 +450,60 @@ def test_qwen4_bf16_native_selector_ignores_flash_attention_stubs(monkeypatch):
         assert provider._load_native_selector() is None
     finally:
         provider._load_native_selector.cache_clear()
+
+
+def test_fast_hip_selector_defers_to_stable_indexer(monkeypatch):
+    from hcu_vllm_das import qwen4_fast_qsa_select as fast
+    from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+    from vllm.models.qwen4_exp.common.qsa_cache import QSACompressedKeyCache
+
+    previous = Mock()
+
+    def select(self, query, metadata, out):
+        return previous(self, query, metadata, out)
+
+    probe = Mock(return_value="unsupported")
+    monkeypatch.setattr(QSAIndexer, "_select", select)
+    monkeypatch.setattr(QSACompressedKeyCache, "bind_kv_cache", Mock())
+    monkeypatch.setenv("VLLM_HCU_FAST_QSA_SELECT", "1")
+    monkeypatch.setattr(fast, "_load_fast_qsa_select_lib", lambda: Mock())
+    monkeypatch.setattr(fast, "_can_use_fast_select_reason", probe)
+    fast.install_fast_qsa_select()
+    indexer = SimpleNamespace(_hcu_stable_prefix=True)
+    query = torch.zeros(4, 4, 128)
+    assert QSAIndexer._select(indexer, query, None, None) is previous.return_value
+    previous.assert_called_once_with(indexer, query, None, None)
+    probe.assert_not_called()
+    indexer._hcu_stable_prefix = False
+    QSAIndexer._select(indexer, query, None, None)
+    probe.assert_called_once()
+
+
+def test_final_mixer_stable_scope(monkeypatch):
+    from hcu_vllm_das import qwen4_stable_prefix as stable
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.amd import model
+
+    class Decoder:
+        pass
+
+    class Model:
+        def __init__(self, *, vllm_config, mixer):
+            self.hyper_connection_mixer = mixer
+
+    monkeypatch.setattr(model, "Qwen4ExpDecoderLayer", Decoder)
+    monkeypatch.setattr(model, "Qwen4ExpModel", Model)
+    monkeypatch.setattr(stable, "eligible", bool)
+    method = object.__new__(UnquantizedLinearMethod)
+    method._gemm_impl = Mock()
+    projections = [SimpleNamespace(quant_method=method) for _ in range(2)]
+    mixer = SimpleNamespace(modules=lambda: iter(projections))
+    stable.install()
+    stable.install()
+    Model(vllm_config=True, mixer=None)
+    Model(vllm_config=False, mixer=mixer)
+    assert all(p.quant_method is method for p in projections)
+    Model(vllm_config=True, mixer=mixer)
+    for proj in projections:
+        assert proj.quant_method._gemm_impl is stable._gemm
+        assert proj._qwen4_original_gemm is method._gemm_impl

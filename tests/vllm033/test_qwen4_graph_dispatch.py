@@ -64,7 +64,8 @@ def worker_seams(monkeypatch):
 
 
 @pytest.fixture
-def call_reader(worker_seams):
+def call_reader(worker_seams, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", "1")
     def vendor(query, *_args, out, **_kwargs):
         out.copy_(query + 3)
 
@@ -130,6 +131,15 @@ def test_real_prompt_tail4_keeps_g8(call_reader):
     # Core's QSA classification has one uniform decode row and four tokens,
     # even though all four still come from the prompt.
     assert call_reader() == 8
+
+
+@pytest.mark.parametrize("mode", [None, "0"])
+def test_large_prefill_without_g12_opt_in(call_reader, mode, monkeypatch):
+    if mode is None:
+        monkeypatch.delenv("VLLM_HCU_QSA_PAD_G12")
+    else:
+        monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", mode)
+    assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512) == 8
 
 
 def test_existing_large_prefill_path(call_reader):

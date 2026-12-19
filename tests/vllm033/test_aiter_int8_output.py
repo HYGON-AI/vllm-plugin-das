@@ -45,7 +45,10 @@ def cpu_stage_fixture(monkeypatch):
         # count is arg6 after the output in the actual stage ABI.
         count, stage = args[6], args[-5]
         seen['stages'].append(stage)
-        assert torch.count_nonzero(output) == 0
+        # Stage 0 is scratch: only routed rows are consumed by stage 1.
+        # The unmasked reduction needs zeroes for untouched stage-1 rows.
+        if stage == 1:
+            assert torch.count_nonzero(output) == 0
         if int(count):
             output.fill_(2 if stage == 0 else 4)
 
@@ -111,8 +114,13 @@ def test_zero_remote_routes_overwrite_poisoned_destination(monkeypatch):
     assert torch.equal(output, torch.zeros_like(output))
 
 
+@pytest.mark.parametrize('model_type,eligible', [
+    ('qwen4_moe', True), ('qwen4_exp', True), ('qwen3_moe', False), (None, False),
+])
 @pytest.mark.parametrize('returns_destination', [True, False])
-def test_expert_forwards_destination_and_copies_only_allocated_fallback(monkeypatch, returns_destination):
+def test_expert_forwards_destination_and_copies_only_allocated_fallback(
+    monkeypatch, returns_destination, model_type, eligible,
+):
     monkeypatch.setattr(int8_experts, '_require_active', lambda: 'gfx936')
     monkeypatch.setattr(int8_experts, '_device_architecture', lambda _=None: 'gfx936')
     cfg = FusedMoEConfig(num_experts=4, experts_per_token=2, hidden_dim=8,
@@ -123,7 +131,11 @@ def test_expert_forwards_destination_and_copies_only_allocated_fallback(monkeypa
     a = arguments()
     quant = int8_w8a8_moe_quant_config(w1_scale=a['w1_scale'], w2_scale=a['w2_scale'],
         a1_scale=None, a2_scale=None, per_act_token_quant=True)
+    model = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
+    current = SimpleNamespace(model_config=model) if model_type else None
+    monkeypatch.setattr(int8_experts, 'get_current_vllm_config_or_none', lambda: current)
     expert = int8_experts.HcuAiterInt8Experts(cfg, quant)
+    current = None  # forward runs outside the loading context
 
     class CountCopy(torch.Tensor):
         def copy_(self, other, *args, **kwargs):
@@ -145,6 +157,7 @@ def test_expert_forwards_destination_and_copies_only_allocated_fallback(monkeypa
     expert.apply(output, a['hidden_states'], a['w1'], a['w2'], a['topk_weights'],
         a['topk_ids'], MoEActivation.SILU, 4, None, None, None, empty, empty, None, False)
     assert seen[0].get('output') is output
+    assert seen[0]['qwen4_ops'] is eligible
     assert output.copies == (0 if returns_destination else 1)
     assert torch.equal(output, torch.full_like(output, 7))
     monkeypatch.setattr(int8_experts, '_device_architecture', lambda _=None: 'gfx938')
@@ -154,7 +167,8 @@ def test_expert_forwards_destination_and_copies_only_allocated_fallback(monkeypa
     assert len(seen) == 1
 
 
-def test_public_provider_forwards_hint_to_native_api(monkeypatch):
+@pytest.mark.parametrize('eligible', [True, False])
+def test_public_provider_forwards_hint_to_native_api(monkeypatch, eligible):
     a = arguments()
     output = torch.empty_like(a['hidden_states'])
     seen = []
@@ -165,8 +179,29 @@ def test_public_provider_forwards_hint_to_native_api(monkeypatch):
     result = provider.apply_aiter_int8_moe(
         **{k: a[k] for k in ('hidden_states', 'w1', 'w2', 'topk_weights', 'topk_ids',
                              'expert_map', 'output_dtype', 'activation')},
-        moe_config=SimpleNamespace(num_experts=4), quant_config=quant, asm_only=True, output=output)
+        moe_config=SimpleNamespace(num_experts=4), quant_config=quant, asm_only=True,
+        output=output, qwen4_ops=eligible)
     assert result is output and seen[0]['output'] is output
+    assert seen[0].get('qwen4_ops', False) is eligible
+
+
+def test_only_qwen4_resolves_prebuilt_ops_on_shared_device(monkeypatch):
+    native, _ = cpu_stage_fixture(monkeypatch)
+    native.asm_fmoe_a8 = lambda out, *args: out.fill_(1)
+    monkeypatch.setattr(torch.Tensor, 'is_cuda', property(lambda self: True))
+    for name in ('MOE_MAP_SORT', 'DPEP_ACT_QUANT', 'MASKED_MOE_SUM', 'QWEN4_AITER_OPS'):
+        monkeypatch.setenv('VLLM_HCU_' + name, '1')
+    monkeypatch.setattr(int8_asm, '_load_moe_map_sort', lambda: None)
+    monkeypatch.setattr(int8_asm, '_load_dpep_act_quant', lambda: None)
+    builds, lookups = [], []
+    monkeypatch.setattr(int8_asm, '_load_masked_moe_sum', builds.append)
+    monkeypatch.setattr(int8_asm, 'prebuilt', lambda device, module, op, *args: lookups.append(op))
+    for eligible in (True, False, True):
+        lookups.clear()
+        int8_asm.execute(native=native, **arguments(), qwen4_ops=eligible)
+        assert lookups == (['moe_map_and_sort_fwd', 'fused_silu_mul_per_token_quant_int8',
+                            'masked_moe_sum'] if eligible else [])
+    assert builds == [True, False, True]
 
 
 def test_optional_destination_does_not_leak_to_generic_vendor_api(monkeypatch):

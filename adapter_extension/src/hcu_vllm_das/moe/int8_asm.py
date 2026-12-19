@@ -11,6 +11,9 @@ from pathlib import Path
 
 import torch
 
+from ..environment import qwen4_optional_ops_enabled
+from ..qwen4_aiter_ops import prebuilt
+
 _LOG = logging.getLogger(f"vllm.{__name__}")
 
 
@@ -79,8 +82,8 @@ def _load_moe_map_sort():
     return fn
 
 
-@functools.lru_cache(maxsize=1)
-def _load_masked_moe_sum():
+@functools.lru_cache(maxsize=2)
+def _load_masked_moe_sum(qwen4_ops=False):
     if os.environ.get("VLLM_HCU_MASKED_MOE_SUM", "1") == "0":
         return None
     lib_path = Path(
@@ -89,23 +92,28 @@ def _load_masked_moe_sum():
             "~/.local/lib/vllm-hcu/libmasked_moe_sum_v1.so",
         )
     ).expanduser()
-    if not lib_path.is_file():
-        build_sh = (
-            Path(__file__).resolve().parent.parent
-            / "csrc"
-            / "masked_moe_sum"
-            / "build.sh"
-        )
+    if not lib_path.is_file() and not qwen4_ops:
+        # Preserve the existing standalone build for other INT8 models.
+        build_sh = Path(__file__).resolve().parents[1] / "csrc/masked_moe_sum/build.sh"
         if build_sh.is_file():
             try:
-                subprocess.run(
-                    ["bash", str(build_sh), str(lib_path)],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-            except Exception as exc:
+                subprocess.run(["bash", str(build_sh), str(lib_path)], check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
                 _LOG.warning("Failed to build masked_moe_sum (%s): %s", build_sh, exc)
+                return None
+    elif not lib_path.is_file() and not os.environ.get("VLLM_HCU_MASKED_MOE_SUM_LIB"):
+        from ..build_qwen4_gfx936 import build_library
+
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+            return None
+        # Do not expose a gfx936-only binary via the legacy, shared default.
+        lib_path = lib_path.parent / "gfx936" / lib_path.name
+        if not lib_path.is_file():
+            try:
+                build_library("masked_moe_sum", lib_path)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                _LOG.warning("Failed to build masked_moe_sum: %s; using moe_sum", exc)
                 return None
     try:
         fn = ctypes.CDLL(str(lib_path)).hcu_masked_moe_sum_v1
@@ -266,6 +274,7 @@ def execute(
     global_num_experts,
     output_dtype,
     output=None,
+    qwen4_ops=False,
     **unused,
 ):
     """Run ASM stages; reuse a compatible hint for the final reduction only."""
@@ -305,16 +314,19 @@ def execute(
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
 
-    fused_sort = _load_moe_map_sort()
+    optional = not qwen4_ops or qwen4_optional_ops_enabled()
+    sort_op = None
+    if optional and qwen4_ops and os.getenv("VLLM_HCU_MOE_MAP_SORT", "1") != "0":
+        sort_op = prebuilt(device, "moe_sorting", "moe_map_and_sort_fwd", "moe_map_sort",
+                           "VLLM_HCU_MOE_MAP_SORT_LIB")
+    fused_sort = None if not optional or sort_op or not topk_ids.is_cuda else _load_moe_map_sort()
     default_max_m = "192" if domain <= 128 else "128"
     max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
-    if (
-        fused_sort is not None
-        and m <= max_fused_m
-        and global_num_experts <= 256
-        and domain <= 256
-        and topk_ids.is_cuda
-    ):
+    can_sort = m <= max_fused_m and global_num_experts <= 256 and domain <= 256 and topk_ids.is_cuda
+    if can_sort and sort_op is not None:
+        sort_op(topk_ids, topk_weights, expert_map, ids, weights, experts, positions,
+                count, global_num_experts, domain, block)
+    elif can_sort and fused_sort is not None:
         rc = fused_sort(
             topk_ids.data_ptr(),
             1 if topk_ids.dtype == torch.int64 else 0,
@@ -397,8 +409,17 @@ def execute(
         0,
         0,
     )
-    fused_aq = _load_dpep_act_quant() if output_dtype == torch.bfloat16 else None
-    if fused_aq is not None and routes > 0:
+    use_aq = optional and output_dtype == torch.bfloat16 and first.is_cuda and os.getenv("VLLM_HCU_DPEP_ACT_QUANT", "1") != "0"
+    # AITER rounds differently from Core's two-step quantization. Only opt in
+    # explicitly; keep the existing external library policy for old installs.
+    quant_op = None
+    if qwen4_ops and use_aq and os.getenv("VLLM_HCU_DPEP_ACT_QUANT") == "1":
+        quant_op = prebuilt(device, "activation", "fused_silu_mul_per_token_quant_int8",
+                            "moe_act_quant_int8", "VLLM_HCU_DPEP_ACT_QUANT_LIB")
+    fused_aq = _load_dpep_act_quant() if use_aq and quant_op is None else None
+    if quant_op is not None and routes > 0:
+        bridge_q, bridge_scale = quant_op(first)
+    elif fused_aq is not None and routes > 0:
         inter = w2.shape[2]
         bridge_q = torch.empty((routes, inter), dtype=torch.int8, device=device)
         bridge_scale = torch.empty((routes, 1), dtype=torch.float32, device=device)
@@ -417,8 +438,13 @@ def execute(
         torch.ops._C.silu_and_mul(activated, first)
         bridge_q, bridge_scale = per_token_quant_int8(activated)
 
-    masked_sum = _load_masked_moe_sum() if (w2.shape[1] & 7) == 0 else None
-    if masked_sum is not None:
+    use_mask = optional and (w2.shape[1] & 7) == 0 and first.is_cuda and os.getenv("VLLM_HCU_MASKED_MOE_SUM", "1") != "0"
+    sum_op = None
+    if qwen4_ops and use_mask:
+        sum_op = prebuilt(device, "moe_op", "masked_moe_sum", "masked_moe_sum",
+                          "VLLM_HCU_MASKED_MOE_SUM_LIB")
+    masked_sum = _load_masked_moe_sum(qwen4_ops) if use_mask and sum_op is None else None
+    if masked_sum is not None or sum_op is not None:
         second = torch.empty((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     else:
         second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
@@ -446,7 +472,7 @@ def execute(
     )
     ipc_sizes = getattr(hidden_states, "_hcu_ipc_sizes", None)
     if (
-        masked_sum is not None
+        (masked_sum is not None or sum_op is not None)
         and ipc_sizes is not None
         and reuse_output
         and output_dtype == torch.bfloat16
@@ -459,7 +485,9 @@ def execute(
         # Defer masked_moe_sum directly into 2-GPU HSW IPC ReduceScatter!
         result._hcu_deferred_moe_sum = (second, topk_ids, expert_map, global_num_experts)
         return result
-    if masked_sum is not None:
+    if sum_op is not None:
+        sum_op(second, topk_ids, expert_map, result, global_num_experts)
+    elif masked_sum is not None:
         rc = masked_sum(
             second.data_ptr(),
             topk_ids.data_ptr(),

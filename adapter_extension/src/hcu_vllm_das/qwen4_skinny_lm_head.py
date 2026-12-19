@@ -14,6 +14,8 @@ from pathlib import Path
 
 import torch
 
+from .environment import qwen4_optional_ops_enabled
+
 logger = logging.getLogger("vllm.hcu_das_skinny_lm_head")
 
 _TLS = threading.local()
@@ -33,6 +35,8 @@ def _default_lib_path() -> Path:
 
 @functools.lru_cache(maxsize=1)
 def _load_skinny_lm_head_lib():
+    if not qwen4_optional_ops_enabled():
+        return None
     if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD", "1") == "0":
         return None
     lib_path = _default_lib_path()
@@ -91,6 +95,8 @@ def _load_skinny_lm_head_lib():
 
 def _select_gemm_variant(M: int, N: int) -> int:
     """Return HIP BK=128 variant (>0) when pure-HIP beats hipBLASLt, else 0."""
+    if M <= 0:
+        return 0
     # Measured on Hygon BW (gfx936), K=2048:
     # - N <= 160000 (e.g. TP=2 N=124160): HIP wins across M=1..64 (440-500us vs 612-645us).
     # - N > 160000 (e.g. TP=1 N=248320): hipBLASLt hits 741-875us for M<=16 & M==32,
@@ -117,6 +123,8 @@ def _select_gemm_variant(M: int, N: int) -> int:
 
 def _select_argmax_cfg(M: int, N: int) -> tuple[int, int]:
     """Return (variant, G) when fused HIP argmax beats F.linear+max, else (0, 0)."""
+    if M <= 0:
+        return 0, 0
     if N <= 160000:
         if M <= 16:
             return 1, 128
@@ -243,7 +251,18 @@ def _is_eligible_bf16_lm_head(
     hidden_states: torch.Tensor,
     embedding_bias: torch.Tensor | None,
 ) -> bool:
-    if embedding_bias is not None:
+    from vllm import envs
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    # Core owns invariant projection for both logits and token selection.
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        or embedding_bias is not None
+        or hidden_states.numel() == 0
+        or type(getattr(lm_head, "quant_method", None)) is not UnquantizedEmbeddingMethod
+    ):
         return False
     if (
         logits_processor.head_dtype is not None
@@ -262,10 +281,45 @@ def _is_eligible_bf16_lm_head(
         return False
     N, K = weight.shape
     return (
-        N >= 65536
+        N in (124160, 248320)
         and hidden_states.shape[-1] == K
-        and K % 128 == 0
+        and K == 2048
     )
+
+
+def _can_split_vocab(valid_n: int) -> bool:
+    return valid_n >= 131072 and valid_n % 256 == 0
+
+
+def _can_init_dp2_lm_head_comm(speculator) -> bool:
+    """Use only rank-uniform model/config facts before collective IPC setup."""
+    from vllm import envs
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    model = getattr(speculator, "model", None)
+    processor = getattr(model, "logits_processor", None)
+    head = getattr(model, "lm_head", None)
+    if (
+        not getattr(speculator, "use_local_argmax_reduction", False)
+        or getattr(speculator, "dp_size", 1) != 2
+        or envs.VLLM_BATCH_INVARIANT
+        or os.getenv("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0"
+        or os.getenv("VLLM_HCU_IPC_AGRS", "1") == "0"
+        or not getattr(processor, "_hcu_skinny_lm_head", False)
+        or getattr(head, "tp_size", None) != 1
+        or type(getattr(head, "quant_method", None)) is not UnquantizedEmbeddingMethod
+        or processor.soft_cap is not None
+        or processor.scale != 1.0
+        or processor.head_dtype not in (None, torch.bfloat16)
+    ):
+        return False
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.dtype != torch.bfloat16 or weight.shape != (248320, 2048):
+        return False
+    valid_n = weight.shape[0] - head.shard_indices.num_org_vocab_padding
+    return _can_split_vocab(valid_n)
 
 
 def _init_dp2_lm_head_comm(device: torch.device):
@@ -317,7 +371,7 @@ def _init_dp2_lm_head_comm(device: torch.device):
 
 
 def _install_dp2_draft_lockstep_hooks() -> None:
-    """Enable draft local argmax reduction and mark lockstep FULL-graph scopes for DP2 vocab-split lm_head."""
+    """Mark lockstep FULL-graph scopes without overriding Core's sampling policy."""
     try:
         from vllm.config.compilation import CUDAGraphMode
         from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -336,22 +390,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
 
     @functools.wraps(orig_capture)
     def patched_capture(self, *args, **kwargs):
-        # Auto-enable local argmax reduction for greedy draft sampling whenever the
-        # draft model exposes get_top_tokens() so fused skinny_lm_head_argmax and
-        # DP2 vocab-split Draft lm_head are actually dispatched!
-        if (
-            not getattr(self, "use_local_argmax_reduction", False)
-            and getattr(self, "draft_logits", None) is None
-            and getattr(self, "acceptance_predictor", None) is None
-            and getattr(self.speculative_config, "draft_sample_method", None)
-            != "probabilistic"
-            and hasattr(self.model, "get_top_tokens")
-        ):
-            self.use_local_argmax_reduction = True
-            logger.info(
-                "Qwen4 auto-enabled draft use_local_argmax_reduction for fused skinny_lm_head"
-            )
-        if getattr(self, "dp_size", 1) == 2:
+        # Local argmax bypasses Core's confidence update for adaptive verification.
+        if _can_init_dp2_lm_head_comm(self):
             _init_dp2_lm_head_comm(self.device)
         return orig_capture(self, *args, **kwargs)
 
@@ -454,6 +494,24 @@ def _install_dp2_draft_lockstep_hooks() -> None:
     TargetDependentARSpeculator._generate_draft = patched_generate_draft
 
 
+def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
+    init = model_cls.__init__
+    if getattr(init, "_hcu_skinny_lm_head", False):
+        return
+
+    @functools.wraps(init)
+    def init_with_skinny(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        processor = getattr(self, "logits_processor", None)
+        if type(processor) is processor_cls:
+            processor._apply_head = apply_head.__get__(processor)
+            processor.get_top_tokens = get_top_tokens.__get__(processor)
+            processor._hcu_skinny_lm_head = True
+
+    init_with_skinny._hcu_skinny_lm_head = True
+    model_cls.__init__ = init_with_skinny
+
+
 def install_skinny_lm_head() -> None:
     """Patch LogitsProcessor._apply_head and .get_top_tokens with pure-HIP MMAC kernels."""
     if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD", "1") == "0":
@@ -467,8 +525,8 @@ def install_skinny_lm_head() -> None:
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
-    if getattr(LogitsProcessor._apply_head, "_hcu_skinny_lm_head", False):
-        return
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+    from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMTP
 
     orig_apply_head = LogitsProcessor._apply_head
     orig_get_top_tokens = LogitsProcessor.get_top_tokens
@@ -511,8 +569,7 @@ def install_skinny_lm_head() -> None:
                 tp_size == 1
                 and _DP2_LM_HEAD_COMM is not None
                 and getattr(_TLS, "dp2_lockstep_draft_full", False)
-                and valid_n >= 131072
-                and (valid_n % 256) == 0
+                and _can_split_vocab(valid_n)
                 and 1 <= M <= 24
             ):
                 half = valid_n // 2
@@ -576,9 +633,9 @@ def install_skinny_lm_head() -> None:
                 return top_tokens.squeeze(-1).to(torch.int64)
         return orig_get_top_tokens(self, lm_head, hidden_states, embedding_bias)
 
-    patched_apply_head._hcu_skinny_lm_head = True
-    patched_get_top_tokens._hcu_skinny_lm_head = True
-    LogitsProcessor._apply_head = patched_apply_head
-    LogitsProcessor.get_top_tokens = patched_get_top_tokens
+    for cls in (Qwen4ExpForCausalLM, Qwen4ExpMTP):
+        _bind_qwen4_processor(
+            cls, LogitsProcessor, patched_apply_head, patched_get_top_tokens
+        )
     _install_dp2_draft_lockstep_hooks()
-    logger.info("Qwen4 patched LogitsProcessor.{_apply_head,get_top_tokens} -> pure-HIP skinny_lm_head")
+    logger.info("Enabled skinny_lm_head for Qwen4 target and MTP instances")

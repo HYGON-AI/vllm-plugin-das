@@ -18,14 +18,92 @@ from torch import nn
 
 from vllm.logger import init_logger
 
+from .environment import qwen4_optional_ops_enabled
+
 logger = init_logger(__name__)
 
 _INSTALLED = False
 
 
+def _allow_private_ring(cache_config):
+    # Core restores prefix pages by block identity, not by request-state index.
+    # A recycled private ring has no valid copy of a skipped prefix. Even an
+    # explicit ring opt-in cannot make that storage safe for prefix reuse.
+    return (
+        getattr(cache_config, "enable_prefix_caching", None) is False
+        and os.environ.get("VLLM_HCU_DMTP_SELF_MANAGED_KV", "1") != "0"
+    )
+
+
+def _draft_windows(windows):
+    # Truncating full attention is an explicit approximation, independent
+    # of prefix reuse and the physical owner of each layer's KV.
+    limit = int(os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "0"))
+    return [limit if w is None and limit > 0 else w for w in windows]
+
+
+def _ring_blocks_per_req(windows, block_size):
+    # One shared page table requires the same physical stride for every layer.
+    largest = max((w for w in windows if w is not None), default=0)
+    return (max(0, largest) + block_size - 1) // block_size + 2
+
+
+def _ring_page_table(num_reqs, width, stride, device):
+    # Block zero is reserved. Every layer owns the same span per request.
+    states = torch.arange(num_reqs, dtype=torch.int32, device=device)
+    pages = torch.arange(width, dtype=torch.int32, device=device)
+    return 1 + states[:, None] * stride + pages % stride
+
+
+def _mask_ring_overwrites(slots, query_start_loc, rejected, capacity, pad):
+    """Keep the last valid ring of contiguous context rows per request."""
+    if slots.numel() <= capacity or query_start_loc.numel() < 2:
+        return
+    # Use Core's device offsets: scheduled counts can be upper bounds during
+    # adaptive verification. No row in the last capacity entries can wrap.
+    ends = query_start_loc[1:]
+    valid_ends = ends - rejected[:ends.numel()]
+    old = slots[:-capacity]
+    rows = torch.arange(old.numel(), device=slots.device, dtype=ends.dtype)
+    req = torch.bucketize(rows, ends[:-1], right=True)
+    old.masked_fill_(rows + capacity < valid_ends.index_select(0, req), pad)
+
+
 def _is_qwen4_dmtp_draft_config(hf_config: Any) -> bool:
     dc = getattr(hf_config, "dflash_config", None) or {}
     return bool(dc.get("use_hc", False) and dc.get("mtp_prefix", False))
+
+
+def _has_native_mtp_prefix(spec):
+    if spec.method != "dflash":
+        return False
+    target = getattr(spec.target_model_config, "hf_config", None)
+    draft = getattr(spec.draft_model_config, "hf_config", None)
+    return (
+        getattr(target, "model_type", None) in (
+            "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
+        )
+        and _is_qwen4_dmtp_draft_config(draft)
+    )
+
+
+def _patch_dmtp_prefix_dependency():
+    from functools import wraps
+
+    from vllm.config.speculative import SpeculativeConfig
+
+    original = SpeculativeConfig.needs_eagle_block_drop
+    if getattr(original, "_hcu_dmtp_prefix", False):
+        return
+
+    @wraps(original)
+    def needs_eagle_block_drop(self):
+        # Stage 1 shifts IDs left. Let Core hash token p+1 or drop the
+        # trailing match when lookahead hashes are unavailable.
+        return _has_native_mtp_prefix(self) or original(self)
+
+    needs_eagle_block_drop._hcu_dmtp_prefix = True
+    SpeculativeConfig.needs_eagle_block_drop = needs_eagle_block_drop
 
 
 def _patch_qwen4_config_verification() -> None:
@@ -46,6 +124,14 @@ def _patch_qwen4_config_verification() -> None:
             and spec_config.draft_model_config is not None
             and _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
         ):
+            if (
+                vllm_config.cache_config.enable_prefix_caching
+                and spec_config.disable_eagle_block_drop
+            ):
+                raise ValueError(
+                    "Qwen4 DMTP prefix caching requires disable_eagle_block_drop=False "
+                    "to protect Native MTP's next-token dependency"
+                )
             # Temporarily hide speculative_config while running the rest of
             # Qwen4Exp's verification (PP/PLE/MRoPE checks), then restore.
             vllm_config.speculative_config = None
@@ -115,7 +201,9 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
     Qwen4ExpDecoderLayer.forward = wrapped_layer_forward  # type: ignore[method-assign]
 
     # Patch Qwen4ExpModel.forward to collect aux hidden states when configured.
-    orig_model_forward = Qwen4ExpModel.forward
+    # AOT pickles the forward closure. The displaced method no longer
+    # resolves by its original qualified name, so bind it on the class.
+    Qwen4ExpModel._hcu_pre_dmtp_forward = Qwen4ExpModel.forward
 
     def wrapped_model_forward(
         self,
@@ -129,8 +217,7 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
     ):
         aux_layers: tuple[int, ...] = getattr(self, "_aux_hidden_state_layers", ())
         if not aux_layers:
-            return orig_model_forward(
-                self,
+            return self._hcu_pre_dmtp_forward(
                 input_ids,
                 positions,
                 intermediate_tensors,
@@ -154,8 +241,7 @@ def _patch_qwen4_target_aux_hidden_states() -> None:
                 self.layers[lid]._hcu_dmtp_capture_sink = sink
 
         try:
-            out = orig_model_forward(
-                self,
+            out = self._hcu_pre_dmtp_forward(
                 input_ids,
                 positions,
                 intermediate_tensors,
@@ -273,11 +359,15 @@ def _build_qwen4_dmtp_draft_classes():
         _FP8_ATTN_TRIED = True
         if os.environ.get("VLLM_HCU_DMTP_FP8_ATTN", "1") == "0":
             return None
-        kdir = os.environ.get(
-            "VLLM_HCU_DMTP_FP8_ATTN_DIR",
-            "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/dmtp_paged_attn_fp8_e5m2",
-        )
-        if os.path.isdir(kdir):
+        kdir = os.environ.get("VLLM_HCU_DMTP_FP8_ATTN_DIR")
+        if not kdir:
+            from .qwen4_dmtp_ops import flash_attn_provider
+
+            _FP8_ATTN_MOD = flash_attn_provider()
+            if _FP8_ATTN_MOD is not None:
+                logger.info("Qwen4 DMTP using FlashAttention E5M2 paged attention.")
+                return _FP8_ATTN_MOD
+        if kdir and os.path.isdir(kdir):
             import sys as _sys
             if kdir not in _sys.path:
                 _sys.path.insert(0, kdir)
@@ -298,6 +388,10 @@ def _build_qwen4_dmtp_draft_classes():
         return _FP8_ATTN_MOD
 
     def _get_dmtp_fp8_ws(mod, device: torch.device):
+        # FlashAttention allocates split scratch on the current stream; only
+        # the standalone HIP library requires a persistent workspace.
+        if not hasattr(mod, "DMTPAttnWorkspace"):
+            return None
         idx = device.index if device.index is not None else torch.cuda.current_device()
         ws = _FP8_ATTN_WS_CACHE.get(idx)
         if ws is None:
@@ -361,6 +455,7 @@ def _build_qwen4_dmtp_draft_classes():
             head_dim: int,
             rms_norm_eps: float,
             sliding_window: int | None,
+            ring_blocks_per_req: int,
             causal: bool,
             is_neox_style: bool,
             use_output_gate: bool,
@@ -451,29 +546,14 @@ def _build_qwen4_dmtp_draft_classes():
                     draft_cache_config.cache_dtype = os.environ.get(
                         "VLLM_HCU_QWEN4_DMTP_KV_DTYPE", "auto"
                     )
-            full_layer_ring_win = int(
-                os.environ.get("VLLM_HCU_DMTP_FULL_LAYER_RING_WIN", "2048")
-            )
-            effective_ring_win = (
-                sliding_window
-                if sliding_window is not None
-                else (full_layer_ring_win if full_layer_ring_win > 0 else None)
-            )
             self._use_self_managed_kv = (
                 self._use_fp8_e5m2_attn
                 and self._fp8_attn_mod is not None
-                and effective_ring_win is not None
-                and os.environ.get("VLLM_HCU_DMTP_SELF_MANAGED_KV", "1") != "0"
+                and sliding_window is not None
+                and _allow_private_ring(cache_config)
             )
-            if self._use_self_managed_kv and self.sliding_window is None:
-                self.sliding_window = effective_ring_win
             self._ring_block_size = _RING_BLOCK_SIZE
-            self._ring_blocks_per_req = (
-                ((int(effective_ring_win) + _RING_BLOCK_SIZE - 1) // _RING_BLOCK_SIZE)
-                + 2
-                if effective_ring_win is not None
-                else 10
-            )
+            self._ring_blocks_per_req = ring_blocks_per_req
             self._self_k_cache: torch.Tensor | None = None
             self._self_v_cache: torch.Tensor | None = None
             self._bound_ring_bt: torch.Tensor | None = None
@@ -481,12 +561,7 @@ def _build_qwen4_dmtp_draft_classes():
             self._bound_query_sm: torch.Tensor | None = None
 
             if self._use_self_managed_kv:
-                # Keep all 5 DFlash2 sliding-window layers completely outside
-                # vLLM's hybrid KV cache pool! Each request slot gets a tiny
-                # fixed ring of 10 x 256 = 2560 fp8_e5m2 slots (~0.82 GiB total
-                # across all 5 layers for 64 seqs), reclaiming ~4-5 GiB of
-                # shared KV pool for Target + Native MTP AND preserving
-                # fine-grained prefix caching (--prefix-match-unit 32) on P.
+                # The allocation stride is shared, the attention window is per layer.
                 dev = torch.device(f"cuda:{torch.cuda.current_device()}")
                 num_ring_blocks = 1 + int(max_num_seqs) * self._ring_blocks_per_req
                 self._self_k_cache = torch.zeros(
@@ -665,6 +740,8 @@ def _build_qwen4_dmtp_draft_classes():
             *,
             config,
             layer_idx: int,
+            sliding_window: int | None,
+            ring_blocks_per_req: int,
             cache_config: CacheConfig | None = None,
             quant_config: QuantizationConfig | None = None,
             prefix: str = "",
@@ -704,9 +781,6 @@ def _build_qwen4_dmtp_draft_classes():
                 **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
             )
 
-            sliding_window, _ = _resolve_layer_attention(config, layer_idx)
-            if layer_idx in set(dc.get("full_attention_layer_ids", [])):
-                sliding_window = None
             causal = _dflash_layer_causal(config, layer_idx)
 
             rope_params = dict(getattr(config, "rope_parameters", None) or {})
@@ -737,6 +811,7 @@ def _build_qwen4_dmtp_draft_classes():
                 head_dim=config.head_dim,
                 rms_norm_eps=config.rms_norm_eps,
                 sliding_window=sliding_window,
+                ring_blocks_per_req=ring_blocks_per_req,
                 causal=causal,
                 is_neox_style=bool(dc.get("rope_is_neox_style", True)),
                 use_output_gate=bool(dc.get("use_attn_output_gate", True)),
@@ -859,12 +934,20 @@ def _build_qwen4_dmtp_draft_classes():
             # Shift DFlash2 layer names by +1 (41..45) so Native MTP can own
             # layer 40 (model.layers.40.self_attn.attn) without static_forward_context collision.
             dflash_start_id = start_layer_id + 1
+            full_ids = set(dc.get("full_attention_layer_ids", []))
+            windows = _draft_windows([
+                None if i in full_ids else _resolve_layer_attention(self.config, i)[0]
+                for i in range(self.config.num_hidden_layers)
+            ])
+            ring_blocks = _ring_blocks_per_req(windows, _RING_BLOCK_SIZE)
             self.layers = nn.ModuleList(
                 [
                     Qwen4DMTPDecoderLayer(
                         current_vllm_config,
                         config=self.config,
                         layer_idx=layer_idx,
+                        sliding_window=windows[layer_idx],
+                        ring_blocks_per_req=ring_blocks,
                         cache_config=current_vllm_config.cache_config,
                         quant_config=self.quant_config,
                         prefix=maybe_prefix(
@@ -1132,11 +1215,15 @@ def _patch_dflash2_model_and_speculator() -> None:
 
         def __init__(self, vllm_config, device):
             import copy as _copy
+
             from vllm.config import SpeculativeConfig
+            from vllm.v1.worker.gpu import model_runner
             from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
                 CandidateSampler,
             )
             from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+            from .qwen4_dmtp_ops import install_bounded_cow
 
             spec_cfg = vllm_config.speculative_config
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
@@ -1150,6 +1237,8 @@ def _patch_dflash2_model_and_speculator() -> None:
                 if restored and isinstance(dc, dict):
                     dc["sample_from_anchor"] = True
 
+            if qwen4_optional_ops_enabled():
+                install_bounded_cow(model_runner, Qwen4DMTPSpeculator)
             self._dc = dc or {}
             full_scored_slots = list(
                 self._dc.get("scored_query_slots", [1, 2, 3, 4, 5, 6])
@@ -1302,17 +1391,18 @@ def _patch_dflash2_model_and_speculator() -> None:
                 first_attn = self._self_managed_layers[0]
                 bs = first_attn._ring_block_size
                 bpr = first_attn._ring_blocks_per_req
+                if any(
+                    (sa._ring_block_size, sa._ring_blocks_per_req) != (bs, bpr)
+                    for sa in self._self_managed_layers
+                ):
+                    raise ValueError("DMTP ring layers must share one page-table stride")
                 self._ring_block_size = bs
                 self._ring_blocks_per_req = bpr
+                self._ring_capacity = bs * bpr * self.dcp_size
                 max_ring_blocks = (self.max_model_len + bs - 1) // bs + 2
-                s_idx = torch.arange(
-                    self.max_num_reqs, dtype=torch.int32, device=self.device
-                ).unsqueeze(1)
-                b_idx = torch.arange(
-                    max_ring_blocks, dtype=torch.int32, device=self.device
-                ).unsqueeze(0)
-                # Block 0 is reserved as null block; state s owns [1 + s*bpr .. s*bpr + bpr].
-                self._ring_bt_by_state = (1 + s_idx * bpr + (b_idx % bpr)).contiguous()
+                self._ring_bt_by_state = _ring_page_table(
+                    self.max_num_reqs, max_ring_blocks, bpr, self.device
+                )
                 self._active_ring_bt = self._ring_bt_by_state.clone()
                 self._ring_context_sm = torch.full(
                     (self.max_num_tokens,),
@@ -1564,6 +1654,20 @@ def _patch_dflash2_model_and_speculator() -> None:
                         PAD_SLOT_ID
                     )
                     self._ring_context_sm[: input_batch.num_tokens].fill_(PAD_SLOT_ID)
+                elif (
+                    input_batch.num_tokens > self._ring_capacity
+                    and input_batch.num_scheduled_tokens[:num_reqs].max(initial=0)
+                    > self._ring_capacity
+                ):
+                    # FULL stores the tail before replaying the prefix. Remove
+                    # stale aliases before either write, including eager batches.
+                    _mask_ring_overwrites(
+                        self._ring_context_sm[:input_batch.num_tokens],
+                        input_batch.query_start_loc[:num_reqs + 1],
+                        num_rejected,
+                        self._ring_capacity,
+                        PAD_SLOT_ID,
+                    )
 
             # Stage 2: DFlash2 conditioned on [A, T1 + cond(h_MTP), MASK x 6]
             if self._all_self_managed_kv:
@@ -1826,6 +1930,7 @@ def install_qwen4_dmtp() -> None:
         return
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
+    _patch_dmtp_prefix_dependency()
     _patch_qwen4_config_verification()
     _patch_qwen4_target_aux_hidden_states()
     _patch_dflash2_model_and_speculator()
